@@ -2,6 +2,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { z } from "zod"
 import { isActiveDirectoryUser } from "./auth/accounts.js"
 import { usesDirectory, type AuthUser } from "./auth/auth.js"
+import { can } from "./auth/roles.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
 import { SecretBox } from "./workspace/messages.js"
@@ -98,7 +99,7 @@ export class GitHubConnections {
   }
 
   private assertCanManage(user: AuthUser, settings: AppSettings | null): void {
-    if (!this.canManage(user.id, user.role === "admin", settings)) {
+    if (!this.canManage(user.id, can(user, "github.manage"), settings)) {
       throw new GitHubAccessError("Only the connection owner or a Moyai administrator can manage GitHub.", 403)
     }
   }
@@ -199,7 +200,7 @@ export class GitHubConnections {
   }
 
   async saveApp(user: AuthUser, loadApp: () => Promise<Pick<AppSettings, "app" | "installations">>): Promise<void> {
-    if (user.role !== "admin") throw new GitHubAccessError("Only a Moyai administrator can configure GitHub.", 403)
+    if (!can(user, "github.manage")) throw new GitHubAccessError("Your role does not include configuring GitHub.", 403)
     if (this.legacyApp || this.legacyClient) {
       throw new GitHubAccessError("GitHub credentials are already configured by this deployment.", 409)
     }

@@ -9,10 +9,31 @@ export const MAX_CHECKPOINT_MAX_BYTES = 1024 ** 3
 
 export type WarmPoolOverflow = "queue" | "create"
 
+export const memoryQuantityPattern = /^(\d+)(?:\.(\d+))?([KMGTPE]i|[kMGTPE])$/
+
+export function memoryBytes(quantity: string): bigint | undefined {
+  const match = memoryQuantityPattern.exec(quantity)
+  if (!match) return undefined
+  const [, whole, fraction = "", unit] = match
+  const binary = unit.endsWith("i")
+  const exponent = BigInt("KMGTPE".indexOf(unit[0].toUpperCase()) + 1)
+  const denominator = 10n ** BigInt(fraction.length)
+  // Compare at Kubernetes quantity precision, without dropping fractional bytes.
+  const numerator = BigInt(whole + fraction) * (binary ? 1024n : 1000n) ** exponent * 1_000_000_000n
+  return (numerator + denominator - 1n) / denominator
+}
+
+export function memoryRequestExceedsLimit(request: string, limit: string): boolean {
+  const requestBytes = memoryBytes(request)
+  const limitBytes = memoryBytes(limit)
+  return requestBytes !== undefined && limitBytes !== undefined && requestBytes > limitBytes
+}
+
 export interface BlueprintOverrideInput {
   cpu?: string | null
   cpuRequest?: string | null
   memory?: string | null
+  memoryRequest?: string | null
   idleTimeoutSeconds?: number | null
   prepareCommands?: string[] | null
 }
@@ -33,6 +54,7 @@ export interface BlueprintSettingsSnapshot {
   cpu: string
   cpuRequest: string | null
   memory: string
+  memoryRequest: string | null
   idleTimeoutSeconds: number
   prepareCommands: string[]
 }
@@ -41,6 +63,7 @@ export interface BlueprintSettingsOverrides {
   cpu: string | null
   cpuRequest: string | null
   memory: string | null
+  memoryRequest: string | null
   idleTimeoutSeconds: number | null
   prepareCommands: string[] | null
 }
@@ -54,7 +77,7 @@ export interface BlueprintSettingsView {
   effective: BlueprintSettingsSnapshot
 }
 
-export interface RuntimeSettingsView {
+export interface RuntimeGlobalSettingsSnapshot {
   sandboxIdleTimeoutSeconds: number
   releaseTaskSandboxesAfterTurn: boolean
   openSandboxWarmPoolMin: number
@@ -63,6 +86,22 @@ export interface RuntimeSettingsView {
   openSandboxWarmPoolOverflow: WarmPoolOverflow
   openSandboxReadyTimeoutSeconds: number
   checkpointMaxBytes: number
+}
+
+export interface RuntimeGlobalSettingsOverrides {
+  sandboxIdleTimeoutSeconds: number | null
+  releaseTaskSandboxesAfterTurn: boolean | null
+  openSandboxWarmPoolMin: number | null
+  openSandboxWarmPoolMax: number | null
+  openSandboxWarmPoolMaxConcurrentCreates: number | null
+  openSandboxWarmPoolOverflow: WarmPoolOverflow | null
+  openSandboxReadyTimeoutSeconds: number | null
+  checkpointMaxBytes: number | null
+}
+
+export interface RuntimeSettingsView extends RuntimeGlobalSettingsSnapshot {
+  defaults?: RuntimeGlobalSettingsSnapshot
+  overrides?: RuntimeGlobalSettingsOverrides
   blueprints: BlueprintSettingsView[]
   updatedAt: string | null
 }

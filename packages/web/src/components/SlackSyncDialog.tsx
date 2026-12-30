@@ -6,7 +6,7 @@ import { ErrorNotice, ManagementDialog, errorMessage, useLoad } from "./Manageme
 import { SearchSelect } from "./SearchSelect"
 
 export function SlackSyncDialog({ sessionId, onClose, onSetup }: {
-  sessionId: string; onClose(): void; onSetup(): void
+  sessionId: string; onClose(): void; onSetup(workspace: boolean): void
 }) {
   const { data: sync, setData: setSync, error: loadError, refresh } = useLoad(React.useCallback(() => api.slackSync(sessionId), [sessionId]))
   const [channel, setChannel] = React.useState("dm")
@@ -31,7 +31,8 @@ export function SlackSyncDialog({ sessionId, onClose, onSetup }: {
     footer={<>
       <Button variant="ghost" disabled={busy} onClick={onClose}>{linked ? "Done" : "Cancel"}</Button>
       {loadError && <Button onClick={refresh}>Retry</Button>}
-      {(sync?.state === "setup" || sync?.state === "link") && <Button onClick={onSetup}>Open integrations</Button>}
+      {(sync?.state === "setup" || sync?.state === "link") &&
+        <Button onClick={() => onSetup(sync.state === "setup")}>Open Connections</Button>}
       {sync?.state === "ready" && <Button disabled={busy} onClick={() => void submit()}>
         <Slack />{busy ? "Syncing…" : "Sync with Slack"}
       </Button>}
@@ -40,8 +41,8 @@ export function SlackSyncDialog({ sessionId, onClose, onSetup }: {
       </a></Button>}
     </>}>
     {!sync && !loadError && <p role="status">Checking Slack access…</p>}
-    {sync?.state === "setup" && <p>Connect your Slack workspace in Integrations to continue this session in Slack.</p>}
-    {sync?.state === "link" && <p>Link one Slack profile in Integrations so Moyai can identify your replies.</p>}
+    {sync?.state === "setup" && <p>Connect your Slack workspace in Settings → Connections to continue this session in Slack.</p>}
+    {sync?.state === "link" && <p>Link one Slack profile in Settings → Connections so Moyai can identify your replies.</p>}
     {linked && <p role="status">Reply in Slack to continue this session with its existing context.</p>}
     {sync?.state === "ready" && <div className="management-form">
       <p>Moyai will post <strong>“{sync.title}”</strong> and a session link in {sync.workspace}, then each new message you send here.
@@ -54,7 +55,7 @@ export function SlackSyncDialog({ sessionId, onClose, onSetup }: {
       {sync.channels === null && <p className="management-muted">Couldn’t load shared channels. You can still sync to your DM.</p>}
       {channel === "dm" ? <p>Reply in the DM thread to continue this session.</p>
         : <p>Everyone in the channel can see your new web messages and the thread’s replies. {sync.allowOrganization
-          ? "Linked teammates in this channel can direct the session using your tools."
+          ? "Linked teammates in this channel can open this session in Moyai, including its earlier messages, and direct it using your tools."
           : "Only you can direct the session unless you grant access."}</p>}
     </div>}
     {(loadError || error) && <ErrorNotice>{loadError || error}</ErrorNotice>}

@@ -47,6 +47,20 @@ a.integration-connect:hover { text-decoration: underline; text-underline-offset:
   .integration-link .management-row-copy { flex-basis: 0; }
   .integration-link small { white-space: normal; overflow-wrap: anywhere; }
 }
+.teams-setup-code { display: grid; justify-items: start; gap: 10px; }
+.teams-setup-code strong { font-family: var(--font-mono, ui-monospace, monospace); font-size: 28px; letter-spacing: 0.12em; }
+.teams-setup-code p { display: inline-flex; align-items: center; gap: 6px; margin: 0; }
+.teams-connect-steps { display: grid; gap: 12px; list-style: decimal; padding-inline-start: 22px; }
+.teams-connect-steps li { padding-inline-start: 4px; }
+.teams-connect-steps li::marker { color: var(--ui-muted); font-weight: 600; }
+.teams-connect-steps li > p { margin-block: 4px; }
+.teams-connect-steps .integration-copy-field { margin-top: 8px; }
+.teams-bot-details {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+  gap: 16px 24px; padding: 16px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius);
+}
+.teams-bot-details dt { color: var(--ui-muted); font-size: 13px; }
+.teams-bot-details dd { margin: 4px 0 0; font-size: 13px; }
 .connector-brand { flex-shrink: 0; }
 .integration-card-main > .connector-brand { width: 22px; height: 22px; }
 .connector-heading { font-size: 14px; font-weight: 560; margin: 22px 0 8px; display: flex; gap: 8px; align-items: baseline; }

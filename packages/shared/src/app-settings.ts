@@ -6,6 +6,7 @@ export interface GatewayLoginRegistrationSummary {
 }
 
 export interface GatewayOptionsInput {
+  adminMcpEnabled?: boolean
   requestTagsEnabled?: boolean | null
   extraRequestTags?: string[] | null
   /** JSON string of a static LiteLLM OAuth registration, null to clear, undefined to keep existing. */
@@ -13,6 +14,7 @@ export interface GatewayOptionsInput {
 }
 
 export interface GatewayOptionsView {
+  adminMcpEnabled: boolean
   requestTagsEnabled: boolean
   extraRequestTags: string[]
   hasLoginRegistration: boolean
@@ -20,22 +22,14 @@ export interface GatewayOptionsView {
   updatedAt: string | null
 }
 
-export interface HindsightEntryInput {
-  userId: string
-  botId: string
-  url: string
-  /** Required when creating an entry; omit or pass empty string to keep existing token when updating. */
-  token?: string
+export interface A2AGatewayOptionsInput {
+  enabled?: boolean
+  /** Gateway agent name template with a {botId} placeholder, null to restore the default. */
+  agentTemplate?: string | null
 }
 
-export interface HindsightEntryView {
-  userId: string
-  botId: string
-  url: string
-  hasToken: boolean
-}
-
-export interface HindsightSettingsView {
-  entries: HindsightEntryView[]
+export interface A2AGatewayOptionsView {
+  enabled: boolean
+  agentTemplate: string
   updatedAt: string | null
 }

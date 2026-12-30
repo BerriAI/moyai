@@ -16,10 +16,12 @@ import { readSessionDefaults } from "./session-defaults.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { readTelemetryEnabled, startHeartbeat } from "./telemetry/index.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
+import { LocalStore } from "./db/local-store.js"
+import { recoverLocalSessions } from "./runtime/local-recovery.js"
 import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
-import { createSandboxProvider, waitForReadyReserve, type SandboxProvider } from "./runtime/opensandbox.js"
+import { createSandboxProvider, waitForSandboxController, type SandboxProvider } from "./runtime/opensandbox.js"
 import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
@@ -30,19 +32,18 @@ import { SsoConfiguration } from "./auth/sso.js"
 import { extractGatewayRelayTraceparent, registerGatewayRelay, rewriteArtifactUploadUrl } from "./routes/gateway-relay.js"
 import { ConnectorOAuth } from "./gateway/connector-oauth.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
+import { syncBotAgents } from "./gateway/agents.js"
 import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
 import { stripTrailingSlashes } from "./gateway/url.js"
-import { GatewaySpendClient } from "./gateway/spend.js"
-import { UsageAnalyticsService } from "./analytics/usage.js"
-import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
+import { registerPageUsageRoutes } from "./routes/page-usage.js"
 import { registerSessionDefaultsRoutes, registerSettingsRoutes } from "./routes/settings.js"
 import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
-import { registerAppSettingsRoutes } from "./routes/app-settings.js"
+import { registerAppSettingsRoutes, registerPostHogSettingsRoutes } from "./routes/app-settings.js"
 import { RuntimeSettings } from "./runtime/runtime-settings.js"
-import { HindsightSettings } from "./runtime/hindsight-settings.js"
 import { GatewayAppOptions } from "./gateway/app-options.js"
+import { A2AGatewayOptions } from "./gateway/a2a-gateway.js"
 import { registerCredentialRoutes } from "./routes/credentials.js"
 import { ProfileStore } from "./profiles.js"
 import { registerProfileRoutes } from "./routes/profiles.js"
@@ -52,7 +53,7 @@ import { registerUploads } from "./routes/uploads.js"
 import { registerPublications } from "./routes/publications.js"
 import { createPreviewServer, registerPreviewLink } from "./routes/preview.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
-import { registerFeedbackRoutes } from "./routes/feedback.js"
+import { PostHogFeedback } from "./posthog-feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerSandboxRoutes } from "./routes/sandboxes.js"
@@ -60,6 +61,7 @@ import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
+import { registerIncognitoGuard } from "./runtime/incognito.js"
 import { registerOutcomeRoutes } from "./routes/outcomes.js"
 import { OutcomeService } from "./runtime/outcomes.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
@@ -75,10 +77,15 @@ import { AgentChatRegistry } from "./agentchat/registry.js"
 import { isChatSurfaceId } from "./agentchat/types.js"
 import { registerAgentChatRoutes } from "./routes/agentchat.js"
 import { TeamsChat } from "./teams/index.js"
+import { registerTeamsRoutes } from "./routes/teams.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { dispatchIssue } from "./github-issues.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
+import { dispatchGitHubAutomations } from "./github-automations.js"
+import { providerFactories } from "./git-providers/index.js"
+import type { GitProviderId } from "./git-providers/types.js"
+import { registerGitProviderHook, registerGitProviderRoutes } from "./routes/git-providers.js"
 import { createWorkloadIdentity } from "./auth/workload-identity.js"
 import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
 import { registerStaticWeb } from "./static-web.js"
@@ -90,6 +97,10 @@ import {
 export interface ServerDeps {
   config?: AppConfig
   store?: Store
+  /** The local launcher's private data folder; hosted deployments use DATABASE_URL. */
+  localDataDir?: string
+  /** Original provider environment, delegated only to explicitly selected local existing agents. */
+  localHarnessEnv?: Record<string, string>
   sandboxes?: SandboxProvider
   storage?: CheckpointStorage
   github?: GitHubAccess
@@ -119,10 +130,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     connectionString: config.databaseUrl,
     max: config.databasePoolMax,
   }) : undefined
-  const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
+  const localStore = !deps.store && !mainPool && deps.localDataDir
+    ? await LocalStore.open(resolve(deps.localDataDir, "store.bin")) : undefined
+  const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : localStore ?? new MemoryStore())
   if (store instanceof PostgresStore) store.attachments.bucket = store.media.bucket = createUploadBucket(config)
   const gatewayOptions = new GatewayAppOptions(config, store)
-  const hindsightSettings = new HindsightSettings(config, store)
+  const postHogFeedback = new PostHogFeedback(config, store)
   const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store, gatewayOptions) : undefined
   const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
@@ -133,6 +146,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     const login = new GatewayLogin(config, store, gatewayOptions)
     sessionLogin = gatewayLogin = slackLogin = new AccountLogin(config, store, {
       startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
+      gatewayUiRoot: () => login.gatewayUiRoot,
     })
   } else if (sso) {
     const settings = sso
@@ -144,6 +158,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
   await store.init()
+  if (localStore) await recoverLocalSessions(store)
   const runtimeSettings = new RuntimeSettings(config, store)
   await runtimeSettings.load().catch(err => {
     console.warn("Failed to load runtime settings at startup; using defaults:", err instanceof Error ? err.message : String(err))
@@ -162,7 +177,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       version = String(JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8")).version)
     } catch { /* telemetry must never block startup */ }
     readTelemetryEnabled(store).then(enabled => {
-      if (enabled) console.log("Anonymous usage telemetry is on: Moyai sends one daily summary of AI gateway, MCP and skills usage to LiteLLM. Turn it off in Settings > Telemetry.")
+      if (enabled) console.log("Anonymous usage telemetry is on: Moyai sends one daily summary of AI gateway, MCP, skills and page usage to LiteLLM. Turn it off in Settings > Security & privacy > Telemetry.")
     }, () => {})
     stopHeartbeat = startHeartbeat(mainPool, { version, log: (message, error) => console.warn(message, error) })
   }
@@ -204,7 +219,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     workloadIdentity,
     sandboxRegistry,
     runtimeSettings,
-    hindsightSettings,
+    config.localWorkspace ? deps.localHarnessEnv : undefined,
   )
   const slack = config.databaseUrl
     ? new SlackWorkspace(
@@ -217,6 +232,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       },
       undefined,
       (modelId, userId, revision) => gateway.supportedEfforts(modelId, userId, revision),
+      postHogFeedback,
     )
     : undefined
   if (slack) {
@@ -253,7 +269,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     abandonedTimer.unref()
   }
   sandboxes.warmup?.(orchestrator.getBlueprint())
-  const isReady = async () => await sandboxes.ready?.().catch(() => false) ?? true
+  const isReady = async () => await sandboxes.controllerReady?.().catch(() => false) ?? true
   const workerStartup = new AbortController()
   let stopWorker: (() => Promise<void>) | undefined
   const deferWorkerStart = config.temporalEnabled && store instanceof PostgresStore && Boolean(config.openSandboxReadyReserve)
@@ -262,7 +278,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes, workerStartup.signal)
     if (deferWorkerStart) {
       void (async () => {
-        if (!await waitForReadyReserve(sandboxes, workerStartup.signal, 200)) return
+        if (!await waitForSandboxController(sandboxes, workerStartup.signal, 200)) return
         const stop = await start()
         if (workerStartup.signal.aborted) await stop?.()
         else stopWorker = stop
@@ -345,26 +361,32 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store, profiles })
   registerSessionDefaultsRoutes(app, config, store)
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin, telemetryAvailable)
+  registerPageUsageRoutes(app, config, store, telemetryAvailable ? mainPool : undefined)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
-  registerAppSettingsRoutes(app, config, gatewayOptions, hindsightSettings)
+  const botSettings = gatewaySettings ?? new GatewaySettings(config, store)
+  const a2aGateway = new A2AGatewayOptions(config, store, botSettings)
+  const syncAgents = () => {
+    if (gatewayLogin) void syncBotAgents(config, store, botSettings, a2aGateway)
+      .catch(() => app.log.warn("Bot A2A registration failed. Will retry."))
+  }
+  registerAppSettingsRoutes(app, config, gatewayOptions, a2aGateway, syncAgents)
+  registerPostHogSettingsRoutes(app, config, postHogFeedback)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
-  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
+  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, chats, slack, postHogFeedback)
   registerCredentialRoutes(app, config, orchestrator.credentials)
   registerUploads(app, config, store)
   registerPublications(app, config, store, orchestrator)
   registerPreviewLink(app, config, store)
   const previews = await createPreviewServer(config, store, orchestrator)
-  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin, gatewayOptions))
-  registerAnalyticsRoutes(app, config, analytics)
-  registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
   if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
-    gateway.botKnowledge = new BotKnowledge(store, gatewaySettings ?? new GatewaySettings(config, store), gatewayLogin)
+    gateway.botKnowledge = new BotKnowledge(store, botSettings, gatewayLogin)
   }
   const syncBots = () => {
+    syncAgents()
     void gateway.botKnowledge?.sync().catch(() => app.log.warn("Bot knowledge registration failed. Will retry."))
   }
   if (gateway.botKnowledge) {
@@ -375,17 +397,20 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
     app.addHook("onClose", async () => clearInterval(timer))
   }
+  registerIncognitoGuard(app, store)
   registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator, github)
   const outcomeService = new OutcomeService(store, automationService)
-  registerOrchestration(app, config, store, orchestrator, github.connections, automationService, outcomeService)
-  registerOutcomeRoutes(app, config, outcomeService)
+  registerOrchestration(app, config, store, orchestrator, automationService, outcomeService,
+    slack && (async (session, source) => Boolean(await slack.managed.authorize(session, source).catch(() => undefined))),
+    a2aGateway)
+  registerOutcomeRoutes(app, config, store, outcomeService)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
-  registerPlatformToolCatalogRoutes(app, config, github.connections)
+  registerPlatformToolCatalogRoutes(app, config, orchestrator.git)
   registerA2ARoutes(app, config, store, orchestrator, authenticate)
-  registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
+  registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow, a2aGateway)
   registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {
@@ -396,20 +421,35 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   // Every chat surface starts and stops through the AgentChat registry.
   // Webhook surfaces also get the shared /hooks/<id>/messages and linking routes.
   if (slack) chats.register(slack)
-  // Microsoft Teams runs only with a bot registration and encrypted storage.
-  if (config.databaseUrl && config.teams) {
-    chats.register(new TeamsChat(config.teams, store, config, orchestrator, {
+  // Microsoft Teams needs encrypted storage. An admin connects the bot in Settings; TEAMS_* values are the fallback.
+  const teams = config.databaseUrl
+    ? new TeamsChat(config.teams, store, config, orchestrator, {
       login: slackLogin?.senderLogin,
       isActive: accounts && (id => accounts.isActive(id)),
       listModels: (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
-    }))
-  }
+    })
+    : undefined
+  if (teams) chats.register(teams)
+  registerTeamsRoutes(app, config, teams)
   registerAgentChatRoutes(app, config, chats)
   app.addHook("onReady", async () => chats.start())
   app.addHook("onClose", async () => chats.close())
   registerGitHubRoutes(app, config, github)
   registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections,
-    (body, deliveryId) => dispatchIssue(config, store, github, orchestrator, body, deliveryId))
+    (body, deliveryId) => dispatchIssue(config, store, github, orchestrator, body, deliveryId),
+    (event, body) => dispatchGitHubAutomations({
+      store,
+      trigger: (auto, context) => scheduler.trigger(auto, context, undefined, false, true),
+      repositories: async ownerId => (await github.repositoryCatalog(ownerId)).repositories
+        .filter(repository => !repository.archived).map(repository => repository.fullName),
+      appLogin: async () => { const slug = await github.appSlug(); return slug ? `${slug}[bot]` : null },
+      log: (error, automationId) => app.log.error({ err: error, automationId }, "GitHub event automation trigger failed"),
+    }, event, body))
+  for (const id of Object.keys(providerFactories) as GitProviderId[]) {
+    const provider = orchestrator.git.registry.get(id)
+    registerGitProviderRoutes(app, config, id, provider)
+    if (provider) registerGitProviderHook(app, store, orchestrator.pullRequestEvents, provider)
+  }
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()

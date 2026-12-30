@@ -46,6 +46,60 @@ assert not Path("/home/moyai-agent/.git-credentials").exists()
 assert pid_file.exists(), "principal reset must preserve shared work"
 print("UID teardown killed the setsid double-fork child and wiped its private home")
 
+# A personal subscription CLI must not run as the runner or as the agent.
+probe = """
+import os, pathlib, subprocess, sys
+assert (os.getuid(), os.geteuid(), os.getgid()) == (1002, 1002, 1002)
+assert os.getgroups() == [1000]
+assert pathlib.Path.home() == pathlib.Path("/home/moyai-subscription")
+assert os.environ["TMPDIR"] == "/home/moyai-subscription/tmp"
+assert "NoNewPrivs:\\t1" in pathlib.Path("/proc/self/status").read_text()
+for private in (f"/proc/{sys.argv[1]}/environ", "/home/moyai-agent", "/home/runner-secret"):
+    try:
+        os.listdir(private) if os.path.isdir(private) else open(private).close()
+    except PermissionError:
+        continue
+    raise AssertionError(private)
+for mode in (["reset"], ["exec", "/usr/bin/id"], ["subscription", "reset"]):
+    assert subprocess.run(["/usr/local/bin/moyai-agent-isolation", *mode]).returncode
+pathlib.Path.home().joinpath(".credentials.json").write_text("token")
+pathlib.Path("/workspace/subscription.txt").write_text("shared")
+if os.fork():
+    os._exit(0)
+os.setsid()
+pathlib.Path("/workspace/child.pid").write_text(str(os.getpid()))
+import time
+while True:
+    time.sleep(1)
+"""
+secret = Path("/home/runner-secret")
+secret.write_text("gateway key")
+os.chown(secret, 1000, 1000)
+secret.chmod(0o600)
+pid_file.write_text("")
+run_as_runner(control, "subscription", "reset")
+keeper = subprocess.Popen(["sleep", "30"], user=1000, group=1000, extra_groups=[], env={"MOYAI_GATEWAY_KEY": "secret"})
+run_as_runner(control, "subscription", "exec", sys.executable, "-c", probe, str(keeper.pid))
+for _ in range(100):
+    if pid_file.read_text():
+        break
+    time.sleep(0.01)
+status = Path(f"/proc/{int(pid_file.read_text())}/status")
+assert "Uid:\t1002\t1002\t1002\t1002" in status.read_text()
+assert Path("/workspace/subscription.txt").read_text() == "shared"
+credentials = "/home/moyai-subscription/.credentials.json"
+assert subprocess.run([control, "exec", "/usr/bin/cat", credentials], user=1000, group=1000, extra_groups=[]).returncode
+assert subprocess.run(["cat", credentials], user=1000, group=1000, extra_groups=[]).returncode
+assert Path(credentials).exists()
+run_as_runner(control, "subscription", "reset")
+if status.exists():
+    assert "State:\tZ" in status.read_text()
+assert not Path(credentials).exists() and not Path("/home/moyai-subscription/tmp").exists()
+keeper.kill()
+secret.unlink()
+Path("/workspace/subscription.txt").unlink()
+print("Subscription CLI ran under its own UID, away from the runner and the agent")
+
 run_as_runner("node", "--input-type=module", "-e", """
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
@@ -97,36 +151,64 @@ with tempfile.TemporaryDirectory(dir="/workspace") as workspace, tempfile.Tempor
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { access, writeFile } from "node:fs/promises"
+import { access, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { pathToFileURL } from "node:url"
 import { resetAgent } from "/app/packages/runner/dist/agent-isolation.js"
-import { createWorkspaceBundle, extractWorkspaceBundle, restoreNativeState } from "/app/packages/runner/dist/workspace.js"
+import { createWorkspaceBundle, extractWorkspaceBundle, extractWorkspaceStream, restoreNativeState, streamBundle } from "/app/packages/runner/dist/workspace.js"
 const workspace = process.argv[1]
 const exec = promisify(execFile)
 const agent = (command, ...args) => exec("/usr/local/bin/moyai-agent-isolation", ["exec", command, ...args])
 const sessionFile = "/home/moyai-agent/.codex/sessions/conversation.jsonl"
+const copilotSession = "/home/moyai-agent/.copilot/session-state/conversation/state.json"
+const copilotConfig = "/home/moyai-agent/.copilot/config.json"
 const alice = randomBytes(32).toString("base64url")
 const bob = randomBytes(32).toString("base64url")
-await agent("/usr/bin/mkdir", "-p", "/home/moyai-agent/.codex/sessions")
-await agent("/usr/bin/touch", sessionFile, "/home/moyai-agent/.codex/auth.json")
 await writeFile(join(workspace, "shared.txt"), "shared work")
-await resetAgent({ preserveHome: true })
-await agent("/usr/bin/test", "-f", sessionFile)
-await createWorkspaceBundle(workspace, [".codex"], async bundle => {
-  const { stdout } = await exec("tar", ["-tzf", bundle.path])
-  assert.doesNotMatch(stdout, /conversation.jsonl|auth.json/)
+await writeFile(join(workspace, "large.bin"), randomBytes(3 * 1024 * 1024))
+const restored = process.argv[2]
+const verifyBundle = async bundle => {
+  assert.ok(bundle.bytes > 2 * 1024 * 1024)
+  const { stdout } = await exec("tar", ["-tf", bundle.path])
+  assert.doesNotMatch(stdout, /conversation.jsonl|auth.json|state.json|config.json/)
+  assert.equal(stdout.split("\\n")[0], ".moyai-private-native-state-v1")
   await resetAgent()
   assert.equal(await restoreNativeState(bundle, bob), false)
   await assert.rejects(agent("/usr/bin/test", "-e", sessionFile))
   assert.equal(await restoreNativeState(bundle, alice), true)
   await agent("/usr/bin/test", "-f", sessionFile)
+  await agent("/usr/bin/test", "-f", copilotSession)
   await assert.rejects(agent("/usr/bin/test", "-e", "/home/moyai-agent/.codex/auth.json"))
-  const restored = process.argv[2]
+  await assert.rejects(agent("/usr/bin/test", "-e", copilotConfig))
   await extractWorkspaceBundle(restored, bundle, true)
   await access(join(restored, "shared.txt"))
   await assert.rejects(access(join(restored, ".moyai-private-native-state-v1")))
+  await rm(join(restored, "shared.txt"))
+  await resetAgent()
+  const result = await streamBundle(pathToFileURL(bundle.path).href, new Set(), body => extractWorkspaceStream(restored, body, alice))
+  assert.equal(result.nativeRestored, true)
+  assert.equal(result.bytes, bundle.bytes)
+  await access(join(restored, "shared.txt"))
+  await agent("/usr/bin/test", "-f", sessionFile)
+  await assert.rejects(agent("/usr/bin/test", "-e", "/home/moyai-agent/.codex/auth.json"))
+  await assert.rejects(access(join(restored, ".moyai-private-native-state-v1")))
+}
+await agent("/usr/bin/mkdir", "-p", "/home/moyai-agent/.codex/sessions", "/home/moyai-agent/.copilot/session-state/conversation")
+await agent("/usr/bin/touch", sessionFile, "/home/moyai-agent/.codex/auth.json", copilotSession, copilotConfig)
+await resetAgent({ preserveHome: true })
+await agent("/usr/bin/test", "-f", sessionFile)
+await createWorkspaceBundle(workspace, [".codex", ".copilot"], async bundle => {
+  assert.equal((await readFile(bundle.path)).subarray(0, 4).toString("hex"), "28b52ffd")
+  await rm(join(restored, "shared.txt"), { force: true })
+  await verifyBundle(bundle)
 }, undefined, alice)
+const legacy = join(workspace, "legacy.tar.gz")
+await exec("tar", ["-czf", legacy, "-C", workspace, "shared.txt"])
+await rm(join(restored, "shared.txt"), { force: true })
+await extractWorkspaceBundle(restored, { path: legacy, bytes: 0 })
+assert.equal(await readFile(join(restored, "shared.txt"), "utf8"), "shared work")
+await rm(legacy)
 await resetAgent()
 """, workspace, restored)
 print("Checkpoint restores encrypted native state only for its original principal")
@@ -238,7 +320,7 @@ import { mkdir, readFile, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { openAttachment } from "/app/packages/runner/dist/attachments.js"
-import { checkoutChanges, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "/app/packages/runner/dist/session-git.js"
+import { checkoutChanges, exportLocalHandoff, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "/app/packages/runner/dist/session-git.js"
 import { createWorkspaceBundle } from "/app/packages/runner/dist/workspace.js"
 const root = process.argv[1]
 const exec = promisify(execFile)
@@ -251,6 +333,22 @@ assert.equal((await workspaceRepositories(root, "repo")).repositories[0]?.dirty,
 assert.ok(await checkoutChanges(root, "repo"))
 assert.match((await workspaceFilePatch(root, "repo", "tracked")).toString(), /changed-again/)
 const checkout = join(root, "repo")
+const gitInCheckout = (...args) => exec("/usr/local/bin/moyai-agent-isolation", ["exec", "/usr/bin/git", ...args], { cwd: checkout })
+const base = (await gitInCheckout("rev-parse", "HEAD")).stdout.trim()
+const branch = (await gitInCheckout("branch", "--show-current")).stdout.trim()
+await gitInCheckout("add", "tracked")
+await gitInCheckout("-c", "user.name=Example", "-c", "user.email=example@example.test", "commit", "-qm", "local change")
+const commit = (await gitInCheckout("rev-parse", "HEAD")).stdout.trim()
+const objects = join(checkout, ".git", "objects")
+await agent("/usr/bin/chmod", "0700", objects)
+try {
+  await assert.rejects(readFile(join(objects, commit.slice(0, 2), commit.slice(2))), { code: "EACCES" })
+  const patch = await exportLocalHandoff(root, { path: "repo", repository: "example/repo", branch, base, commit })
+  const lines = patch.toString().split(String.fromCharCode(10))
+  assert.ok(lines.includes("-initial") && lines.includes("+changed-again"))
+} finally {
+  await agent("/usr/bin/chmod", "0755", objects)
+}
 const privateDir = join(root, "runner-only")
 await mkdir(privateDir, { mode: 0o700 })
 const privateFile = join(privateDir, "file")
@@ -268,7 +366,7 @@ await agent("/bin/rm", shallow)
 await symlink(privateFile, join(root, "attachment-link"))
 await assert.rejects(openAttachment(root, "attachment-link"))
 await createWorkspaceBundle(root, [], async bundle => {
-  const { stdout } = await exec("tar", ["-tzf", bundle.path])
+  const { stdout } = await exec("tar", ["-tf", bundle.path])
   assert.doesNotMatch(stdout, /runner-only[/]file/)
   assert.match(stdout, /example-secret.txt/)
 })

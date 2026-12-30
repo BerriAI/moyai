@@ -57,6 +57,11 @@ export class SandboxRegistry {
           this.custom.set(plugin.id, plugin)
         }
       }
+      for (const [id, plugin] of this.custom) {
+        if (plugin.inheritsDefaultImage === undefined && this.inheritsDefaultImage(plugin)) {
+          this.custom.set(id, { ...plugin, inheritsDefaultImage: true })
+        }
+      }
       this.lastLoadedAt = Date.now()
     })().finally(() => {
       this.inflightLoad = null
@@ -133,6 +138,7 @@ export class SandboxRegistry {
       enabled: input.enabled,
       allowedTeamIds: input.allowedTeamIds ?? null,
       imageRef,
+      inheritsDefaultImage: input.imageRef === undefined && (base?.source === "builtin" || base?.inheritsDefaultImage === true),
       imagePullSecret: input.imagePullSecret !== undefined ? input.imagePullSecret : (base?.imagePullSecret ?? null),
       entrypoint: input.entrypoint ?? base?.entrypoint,
       computerUseEnabled: input.computerUseEnabled ?? base?.computerUseEnabled ?? false,
@@ -178,7 +184,7 @@ export class SandboxRegistry {
       ...(patch.name !== undefined && { name: patch.name }),
       ...(patch.description !== undefined && { description: patch.description }),
       ...(patch.version !== undefined && { version: patch.version }),
-      ...(patch.imageRef !== undefined && { imageRef: patch.imageRef }),
+      ...(patch.imageRef !== undefined && { imageRef: patch.imageRef, inheritsDefaultImage: false }),
       ...(patch.imagePullSecret !== undefined && { imagePullSecret: patch.imagePullSecret }),
       ...(patch.entrypoint !== undefined && { entrypoint: patch.entrypoint }),
       ...(patch.computerUseEnabled !== undefined && { computerUseEnabled: patch.computerUseEnabled }),
@@ -301,6 +307,20 @@ export class SandboxRegistry {
     })
     if (deleted) this.custom.delete(id)
     return deleted
+  }
+
+  private inheritsDefaultImage(plugin: SandboxPlugin): boolean {
+    const visited = new Set<string>()
+    let current = plugin
+    while (!visited.has(current.id)) {
+      if (current.source === "builtin") return true
+      if (current.inheritsDefaultImage !== undefined) return current.inheritsDefaultImage
+      visited.add(current.id)
+      const parent = current.extendsTemplateId ? this.get(current.extendsTemplateId) : undefined
+      if (!parent || current.imageRef !== parent.imageRef) return false
+      current = parent
+    }
+    return false
   }
 
   private requireTemplate(id: string): SandboxPlugin {

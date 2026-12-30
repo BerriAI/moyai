@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { Cron } from "croner"
-import { AutomationSchema, type Automation, type LiveSessionWake } from "@moyai/shared"
+import { AutomationSchema, DEFAULT_HARNESSES, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
@@ -15,7 +15,9 @@ const EditableAutomationSchema = AutomationSchema.pick({
   webhookProvider: true,
   triggerFilter: true,
   prompt: true,
+  conditionScript: true,
   harnessId: true,
+  modelId: true,
   blueprintId: true,
   maxConcurrency: true,
   enabled: true,
@@ -24,12 +26,14 @@ const EditableAutomationSchema = AutomationSchema.pick({
 export type CreateAutomationInput = {
   name: string
   prompt: string
+  conditionScript?: string | null
   botId?: string | null
   triggerType?: "cron" | "webhook"
   cronExpression?: string | null
   timezone?: string
-  webhookProvider?: "slack" | "webhook" | null
+  webhookProvider?: "slack" | "webhook" | "github" | null
   harnessId?: string
+  modelId?: string | null
   blueprintId?: string
   maxConcurrency?: number
   enabled?: boolean
@@ -37,8 +41,23 @@ export type CreateAutomationInput = {
 
 export type UpdateAutomationInput = Partial<CreateAutomationInput>
 
+const GITHUB_BOT_REQUIRED = "GitHub event triggers need a bot whose GitHub identity is the Moyai GitHub App."
+
 function serviceError(statusCode: number, message: string): Error & { statusCode: number } {
   return Object.assign(new Error(message), { statusCode })
+}
+
+// Blank or absent means no condition. Any other non-string is left for the
+// schema to reject, so a malformed condition never silently stores no gate.
+function normalizedCondition(value: unknown): unknown {
+  if (value === undefined || value === null) return null
+  return typeof value === "string" && !value.trim() ? null : value
+}
+
+// Only a harness picked in this request is checked, so an automation whose saved
+// harness has since gone can still be edited or paused.
+function assertKnownHarness(id: unknown) {
+  if (id != null && !DEFAULT_HARNESSES.some(harness => harness.id === id)) throw serviceError(400, "Choose an available harness.")
 }
 
 export function isValidTimezone(timezone: string): boolean {
@@ -54,7 +73,11 @@ export function validateAutomationSchedule(auto: Automation): string | null {
   if (!auto.name.trim()) return "Give this automation a name."
   if (!auto.prompt.trim()) return "Add instructions for each run."
   if (auto.triggerType === "webhook") {
-    return auto.webhookProvider ? null : "Choose a trigger: Slack mention or webhook."
+    if (!auto.webhookProvider) return "Choose a trigger: Slack mention, webhook or GitHub event."
+    if (auto.webhookProvider === "github" && !auto.triggerFilter?.repository) {
+      return "Choose the GitHub repository, as owner/name, whose events start this automation."
+    }
+    return null
   }
   if (!auto.cronExpression?.trim()) return "Choose when this automation should run."
   if (!isValidTimezone(auto.timezone)) return `Enter a valid IANA timezone, for example UTC or America/Los_Angeles.`
@@ -77,6 +100,10 @@ export class AutomationService {
 
   private save(auto: Automation, previous?: Automation, pauseOnly = false): Promise<Automation | null> {
     const botId = auto.botId
+    // A GitHub event run has no human principal, so only a bot acting as the
+    // Moyai GitHub App gets GitHub tools. Refuse triggers that could never act.
+    const github = auto.triggerType === "webhook" && auto.webhookProvider === "github"
+    if (github && !pauseOnly && !botId) throw serviceError(400, GITHUB_BOT_REQUIRED)
     if (!botId && !previous) return this.store.upsertAutomation(auto)
     return this.store.withTaskLock(botId ?? null, previous ? auto.id : null, async (tx) => {
       // The legacy timezone repair preserves the revision for pending
@@ -88,6 +115,7 @@ export class AutomationService {
         if (auto.enabled && !bot.enabled) {
           throw serviceError(400, "Choose an available bot.")
         }
+        if (github && bot.githubIdentity !== "app") throw serviceError(400, GITHUB_BOT_REQUIRED)
       }
       return tx.upsertAutomation(auto, previous?.updatedAt)
     })
@@ -102,19 +130,18 @@ export class AutomationService {
     return `${this.config.publicUrl.replace(/\/+$/, "")}/hooks/automations/${auto.id}`
   }
 
-  async listForUser(ownerId: string): Promise<{
+  async listForUser(ownerId: string, sessions: Pick<Session, "id" | "title">[], hidden = new Set<string>()): Promise<{
     automations: Automation[]
     schedulerTimezone: string
     nextRuns: Record<string, string | null>
     sessionWakes: LiveSessionWake[]
   }> {
-    const [all, wakes, sessions] = await Promise.all([
+    const [all, wakes] = await Promise.all([
       this.store.listAutomations(),
       this.store.sessionWakes({ userId: ownerId }),
-      this.store.listSessions(ownerId),
     ])
     const automations = all
-      .filter((auto) => auto.ownerId === ownerId)
+      .filter((auto) => auto.ownerId === ownerId && !(auto.botId && hidden.has(auto.botId)))
       .map((auto) => ({ ...auto, webhookToken: null }))
     const titles = new Map(sessions.map((s) => [s.id, s.title]))
     const sessionWakes: LiveSessionWake[] = wakes
@@ -143,6 +170,7 @@ export class AutomationService {
     body: Record<string, unknown>,
     defaults?: { harnessId?: string; blueprintId?: string },
   ): Promise<Automation> {
+    assertKnownHarness(body.harnessId)
     const now = new Date().toISOString()
     const fallbackHarness = defaults?.harnessId ?? (await resolveSessionDefaults(this.store, this.config)).harnessId
     const triggerType = body.triggerType ?? "cron"
@@ -159,7 +187,9 @@ export class AutomationService {
       triggerFilter: body.triggerFilter ?? null,
       webhookToken: triggerType === "webhook" && webhookProvider === "webhook" ? randomBytes(24).toString("hex") : null,
       prompt: body.prompt,
+      conditionScript: normalizedCondition(body.conditionScript),
       harnessId: body.harnessId ?? fallbackHarness,
+      modelId: body.modelId ?? null,
       blueprintId: body.blueprintId ?? defaults?.blueprintId ?? "portable-default",
       maxConcurrency: body.maxConcurrency ?? 1,
       enabled: body.enabled ?? true,
@@ -185,14 +215,23 @@ export class AutomationService {
     if (!parsed.success) {
       throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
     }
+    if (parsed.data.harnessId !== current.harnessId) assertKnownHarness(parsed.data.harnessId)
     const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
     const pauseOnly = parsed.data.enabled === false && Object.keys(parsed.data).length === 1
+    // A GitHub filter, or a filter sent with a new trigger kind, replaces the old one
+    // outright so a cleared event list or another trigger's filter cannot linger.
+    const provider = parsed.data.webhookProvider === undefined ? current.webhookProvider : parsed.data.webhookProvider
+    const replaceFilter = provider === "github" || provider !== current.webhookProvider
     const triggerFilter = parsed.data.triggerFilter === undefined
-      ? current.triggerFilter
-      : parsed.data.triggerFilter === null
-        ? null
+      ? (provider === current.webhookProvider ? current.triggerFilter : null)
+      : parsed.data.triggerFilter === null || replaceFilter
+        ? parsed.data.triggerFilter
         : { ...(current.triggerFilter ?? {}), ...parsed.data.triggerFilter }
-    const merged: Automation = { ...current, ...parsed.data, triggerFilter, updatedAt: revision }
+    const merged: Automation = {
+      ...current, ...parsed.data, triggerFilter, updatedAt: revision,
+      conditionScript: parsed.data.conditionScript === undefined
+        ? current.conditionScript : parsed.data.conditionScript?.trim() ? parsed.data.conditionScript : null,
+    }
     const needsToken = merged.triggerType === "webhook" && merged.webhookProvider === "webhook"
     const wasWebhook = current.triggerType === "webhook" && current.webhookProvider === "webhook"
     const auto: Automation = pauseOnly ? merged : {
@@ -208,6 +247,14 @@ export class AutomationService {
     this.scheduler.schedule(saved)
     // Disclose a newly issued credential once, never on ordinary edits.
     return needsToken && !wasWebhook ? saved : { ...saved, webhookToken: null }
+  }
+
+  /** How each run went, limited to the sessions this request may list. */
+  async runStatuses(ownerId: string, id: string, sessions: Pick<Session, "id">[]): Promise<Record<string, RunStatus>> {
+    const auto = await this.store.getAutomation(id)
+    if (!auto || auto.ownerId !== ownerId) throw serviceError(404, "Automation not found")
+    const visible = new Set(sessions.map(session => session.id))
+    return Object.fromEntries(Object.entries(await this.store.automationRunStatuses(id)).filter(([sessionId]) => visible.has(sessionId)))
   }
 
   async runNow(ownerId: string, id: string, teamId?: string | null): Promise<{ ok: boolean; sessionId: string | null }> {

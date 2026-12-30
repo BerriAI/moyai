@@ -1,4 +1,5 @@
 import { z } from "zod"
+import rawHarnesses from "./harnesses.json" with { type: "json" }
 
 export const RuntimeProfileSchema = z.enum(["portable", "fast-sandbox"])
 export type RuntimeProfile = z.infer<typeof RuntimeProfileSchema>
@@ -13,6 +14,17 @@ export const HarnessCapabilitiesSchema = z.object({
   supportsComputerUse: z.boolean().default(false),
 })
 export type HarnessCapabilities = z.infer<typeof HarnessCapabilitiesSchema>
+
+// "yolo" auto-approves every harness permission request; "ask" surfaces them for a decision.
+export const PermissionModeSchema = z.enum(["yolo", "ask"])
+export type PermissionMode = z.infer<typeof PermissionModeSchema>
+
+// Per-harness launch defaults. Env values apply only when neither the turn nor the runner sets them.
+export const HarnessDefaultsSchema = z.object({
+  permissionMode: PermissionModeSchema.default("yolo"),
+  env: z.record(z.string()).default({}),
+})
+export type HarnessDefaults = z.infer<typeof HarnessDefaultsSchema>
 
 export const HarnessEntrySchema = z.object({
   id: z.string(),
@@ -29,8 +41,23 @@ export const HarnessEntrySchema = z.object({
   capabilities: HarnessCapabilitiesSchema,
   certified: z.boolean().default(true),
   description: z.string().default(""),
+  defaults: HarnessDefaultsSchema.optional(),
 })
 export type HarnessEntry = z.infer<typeof HarnessEntrySchema>
+
+/** Local harnesses can keep their existing sign-in, provider and model configuration. */
+export const NATIVE_DEFAULT_MODEL = "native-default"
+export function supportsLocalHarnessAuth(harness: Pick<HarnessEntry, "id" | "command" | "args">): boolean {
+  const launch: Record<string, { commands: string[]; args: string[] }> = {
+    "claude-code": { commands: ["claude-code-acp", "claude-agent-acp"], args: [] },
+    codex: { commands: ["codex-acp"], args: [] },
+    antigravity: { commands: ["agy"], args: ["acp"] },
+    copilot: { commands: ["copilot"], args: ["--acp"] },
+  }
+  const expected = Object.hasOwn(launch, harness.id) ? launch[harness.id] : undefined
+  return Boolean(expected && expected.commands.includes(harness.command)
+    && JSON.stringify(expected.args) === JSON.stringify(harness.args))
+}
 
 export const PrepareCommands = z.array(z.string().max(8192).refine(command => command.trim().length > 0)).max(32)
 
@@ -45,6 +72,7 @@ export const BlueprintSchema = z.object({
   // Scheduler CPU reservation; without it the sandbox requests its full cpuLimit.
   cpuRequest: z.string().optional(),
   memoryLimit: z.string().default("4Gi"),
+  memoryRequest: z.string().optional(),
   warmPoolMin: z.number().int().min(0).default(1),
   warmPoolMax: z.number().int().min(1).default(5),
   idleTimeoutSeconds: z.number().int().min(30).default(900),
@@ -75,160 +103,25 @@ export const BlueprintSchema = z.object({
   }).optional(),
   cleanupMode: z.enum(["idle_timeout", "after_turn"]).optional(),
   pluginSource: z.enum(["builtin", "custom"]).optional(),
+  inheritsDefaultImage: z.boolean().optional(),
   computerUseEnabled: z.boolean().optional(),
 })
 export type Blueprint = z.infer<typeof BlueprintSchema>
 
-export const DEFAULT_HARNESSES: HarnessEntry[] = [
-  {
-    id: "claude-code",
-    slug: "claude-code",
-    name: "Claude Code",
-    version: "0.118.0",
-    adapterType: "acp",
-    command: "claude-code-acp",
-    args: [],
-    nativeStatePaths: [".claude"],
-    settingsFile: ".claude/settings.json",
-    capabilities: {
-      acpVersion: "1",
-      supportsLoadSession: true,
-      supportsResume: true,
-      supportsInterrupt: true,
-      supportsPermissions: true,
-      supportsStreaming: true,
-      supportsComputerUse: true,
-    },
-    certified: true,
-    description: "Anthropic Claude Code via Zed ACP v1 stdio adapter",
-  },
-  {
-    id: "codex",
-    slug: "codex",
-    name: "Codex",
-    version: "2.16.0",
-    adapterType: "acp",
-    command: "codex-acp",
-    args: [],
-    nativeStatePaths: [".codex"],
-    capabilities: {
-      acpVersion: "1",
-      supportsLoadSession: true,
-      supportsResume: true,
-      supportsInterrupt: true,
-      supportsPermissions: true,
-      supportsStreaming: true,
-      supportsComputerUse: true,
-    },
-    certified: true,
-    description: "OpenAI Codex via ACP v1 stdio adapter",
-  },
-  {
-    id: "hermes",
-    slug: "hermes",
-    name: "Hermes",
-    version: "1.0.0",
-    adapterType: "acp",
-    command: "hermes",
-    args: ["acp"],
-    nativeStatePaths: [".hermes"],
-    capabilities: {
-      acpVersion: "1",
-      supportsLoadSession: true,
-      supportsResume: true,
-      supportsInterrupt: true,
-      supportsPermissions: true,
-      supportsStreaming: true,
-      supportsComputerUse: false,
-    },
-    certified: true,
-    description: "Hermes coding harness via native ACP v1 stdio mode",
-  },
-  {
-    id: "antigravity",
-    slug: "antigravity",
-    name: "Antigravity",
-    version: "1.5.32",
-    adapterType: "acp",
-    command: "agy",
-    args: ["acp"],
-    nativeStatePaths: [".antigravity"],
-    capabilities: {
-      acpVersion: "1",
-      supportsLoadSession: true,
-      supportsResume: true,
-      supportsInterrupt: true,
-      supportsPermissions: true,
-      supportsStreaming: true,
-      supportsComputerUse: false,
-    },
-    certified: true,
-    description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode",
-  },
-  {
-    id: "opencode",
-    slug: "opencode",
-    name: "OpenCode",
-    version: "2.6.6",
-    adapterType: "acp",
-    command: "opencode",
-    args: ["acp"],
-    nativeStatePaths: [".local/share/opencode"],
-    capabilities: {
-      acpVersion: "1",
-      supportsLoadSession: true,
-      supportsResume: true,
-      supportsInterrupt: true,
-      supportsPermissions: true,
-      supportsStreaming: true,
-      supportsComputerUse: false,
-    },
-    certified: true,
-    description: "OpenCode coding agent via native ACP v1 stdio mode",
-  },
-  {
-    id: "pi",
-    slug: "pi",
-    name: "Pi",
-    version: "1.10.0",
-    adapterType: "acp",
-    command: "pi-acp",
-    args: [],
-    nativeStatePaths: [".pi"],
-    capabilities: {
-      acpVersion: "1",
-      supportsLoadSession: true,
-      supportsResume: true,
-      supportsInterrupt: true,
-      supportsPermissions: false,
-      supportsStreaming: true,
-      supportsComputerUse: false,
-    },
-    certified: true,
-    description: "Pi coding agent via the pi-acp ACP v1 stdio adapter",
-  },
-  {
-    id: "custom",
-    slug: "custom",
-    name: "Custom ACP Harness",
-    version: "1.0.0",
-    adapterType: "acp",
-    command: "moyai-custom-acp",
-    args: [],
-    nativeStatePaths: [".moyai-harness"],
-    capabilities: {
-      acpVersion: "1",
-      supportsLoadSession: true,
-      supportsResume: true,
-      supportsInterrupt: true,
-      supportsPermissions: true,
-      supportsStreaming: true,
-      supportsComputerUse: false,
-    },
-    certified: false,
-    description: "Bring your own ACP v1 compliant coding harness",
-  },
-]
+// The single source of harness configuration: identity, launch command, capabilities and defaults.
+// Edit harnesses.json to change a harness's default permission mode or launch env. Current env defaults:
+// - claude-code MCP_TOOL_TIMEOUT=900000: a user sign-in can outlive the one-minute default tool timeout.
+// - claude-code CLAUDE_CODE_EFFORT_LEVEL=medium.
+// - claude-code CLAUDE_CODE_DISABLE_AUTO_MEMORY=1: use Moyai Knowledge instead of harness-local memory.
+// - codex CODEX_CONFIG enables network in workspace-write; OpenSandbox still constrains egress.
+export const DEFAULT_HARNESSES: HarnessEntry[] = z.array(HarnessEntrySchema).parse(rawHarnesses)
+
+const BUILTIN_DEFAULTS = HarnessDefaultsSchema.parse({})
+
+/** Defaults from the catalog this build ships, so an entry from an older control plane still gets them. */
+export function harnessDefaults(harnessId: string): HarnessDefaults {
+  return DEFAULT_HARNESSES.find(harness => harness.id === harnessId)?.defaults ?? BUILTIN_DEFAULTS
+}
 
 export const DEFAULT_BLUEPRINTS: Blueprint[] = [
   {
@@ -240,6 +133,7 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
     cpuLimit: "1",
     cpuRequest: "500m",
     memoryLimit: "4Gi",
+    memoryRequest: "4Gi",
     warmPoolMin: 1,
     warmPoolMax: 3,
     idleTimeoutSeconds: 900,

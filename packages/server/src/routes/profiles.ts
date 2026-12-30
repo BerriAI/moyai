@@ -18,7 +18,7 @@ export function registerProfileRoutes(
     return { profiles: await profiles.all(user.id) }
   })
 
-  app.put("/api/profiles/:name", async (request, reply) => {
+  app.route({ method: ["POST", "PUT"], url: "/api/profiles/:name", handler: async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
     const name = profileParams.safeParse(request.params)
@@ -28,9 +28,10 @@ export function registerProfileRoutes(
     if (!listHarnesses().some(harness => harness.id === profile.data.harnessId)) {
       return reply.code(400).send({ error: "Choose a known harness." })
     }
-    const saved = await profiles.save(user.id, name.data.name, profile.data)
+    const saved = await profiles[request.method === "POST" ? "create" : "save"](user.id, name.data.name, profile.data)
+    if (!saved) return reply.code(409).send({ error: "That name is taken. Edit the existing profile in Settings." })
     return { profiles: saved }
-  })
+  } })
 
   app.delete("/api/profiles/:name", async (request, reply) => {
     const user = getRequestUser(request, config)

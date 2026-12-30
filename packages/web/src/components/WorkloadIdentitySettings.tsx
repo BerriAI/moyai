@@ -62,8 +62,8 @@ export function WorkloadIdentitySettings() {
   }
 
   return <section className="settings-section">
-    <PanelHeader title="Cloud access"
-      description="Give sessions federated access to your clouds with short-lived OIDC workload identity tokens — no stored cloud keys. Targets you add here are announced to sessions automatically, so nobody writes role ARNs into prompts.">
+    <PanelHeader as="h2" title="Cloud access"
+      description="Moyai sessions can mint short-lived identity tokens instead of using stored cloud keys. Your cloud provider decides which sessions can access its resources.">
       {settings?.enabled && !settings.requirement && <span className="management-status active">Enabled</span>}
     </PanelHeader>
     {error && <ErrorNotice>{error}</ErrorNotice>}
@@ -80,7 +80,7 @@ export function WorkloadIdentitySettings() {
             Enable workload identity
           </label>
           <p className="management-muted">
-            Commit acts as an OIDC issuer: each active turn can mint identity tokens that AWS STS, Google Cloud,
+            Moyai acts as an OIDC issuer: each active turn can mint identity tokens that AWS STS, Google Cloud,
             Vault, or your own APIs verify against this deployment’s public JWKS and exchange for temporary credentials.
           </p>
           {settings.requirement && <ErrorNotice>{settings.requirement}</ErrorNotice>}
@@ -90,7 +90,7 @@ export function WorkloadIdentitySettings() {
           </>}
         </div>
       </div>
-      <PanelHeader title="Targets"
+      <PanelHeader as="h3" title="Targets"
         description="The roles and audiences sessions may assume. Every session is told its targets at the start of each turn and uses the moyai-oidc CLI to mint credentials.">
         <Button disabled={busy || Boolean(settings.requirement)} onClick={() => { setActionError(""); setDialog({}) }}>
           <Plus size={14} /> Add target

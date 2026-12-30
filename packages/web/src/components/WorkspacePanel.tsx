@@ -11,7 +11,7 @@ import { formatByteSize, parseUnifiedDiff, type FileDiff } from "./diff"
 import { tabKey, type ArtifactTab } from "./artifactTabs"
 import "./workspace.css"
 
-const STATUS_LABELS: Record<SessionGitChange["status"], { letter: string; label: string }> = {
+export const STATUS_LABELS: Record<SessionGitChange["status"], { letter: string; label: string }> = {
   added: { letter: "A", label: "Added" },
   modified: { letter: "M", label: "Modified" },
   deleted: { letter: "D", label: "Deleted" },
@@ -201,7 +201,7 @@ function ChangedFile({ sessionId, path, change, completedTurn, refreshedAt }: {
   )
 }
 
-function DiffView({ diff }: { diff: FileDiff }) {
+export function DiffView({ diff }: { diff: FileDiff }) {
   if (diff.binary) return <p className="workspace-note">This is a binary file.</p>
   if (!diff.hunks.length) return <p className="workspace-note">No line changes to show. The file may only be renamed or change mode.</p>
   return (

@@ -5,9 +5,11 @@ import { z } from "zod"
 import type { Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
+import { reachableSessions } from "../runtime/incognito.js"
 import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
+import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
 
 const SNIPPET_CHARS = 200
 const MESSAGE_CHARS = 2000
@@ -60,10 +62,14 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
       },
     }, async ({ query, limit = 20 }) => {
       try {
+        const reachable = await reachableSessions(store, caller, principal)
+        const ids = new Set(reachable.map(session => session.id))
+        // Ask for enough matches that hidden sessions never take a result slot.
+        const hidden = (await store.listSessions(principal)).length - reachable.length
         const matches = query
-          ? await store.searchSessions(principal, query, limit)
-          : (await store.listSessions(principal)).slice(0, limit).map(session => ({ session, match: null }))
-        const sessions = matches.map(({ session, match }) => ({
+          ? (await store.searchSessions(principal, query, limit + hidden)).filter(({ session }) => ids.has(session.id))
+          : reachable.map(session => ({ session, match: null }))
+        const sessions = matches.slice(0, limit).map(({ session, match }) => ({
           ...listedSession(session, caller.id),
           ...(match && query ? { match: snippet(match, query) } : {}),
         }))
@@ -74,7 +80,7 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
     })
 
     server.registerTool("read_session", {
-      description: "Read one of the current requester's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq to page back through older messages.",
+      description: "Read one of the current requester's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq to page back through older messages. " + terminalSessionLookupInstruction,
       inputSchema: {
         sessionId: z.string().trim().min(1),
         limit: z.number().int().min(1).max(200).optional(),
@@ -82,9 +88,9 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
       },
     }, async ({ sessionId, limit = 40, beforeSeq }) => {
       try {
-        const target = await store.getSession(sessionId)
-        if (!target || target.userId !== principal) {
-          return { isError: true, content: [{ type: "text", text: "Session not found." }] }
+        const target = (await reachableSessions(store, caller, principal)).find(session => session.id === sessionId)
+        if (!target) {
+          return terminalSessionLookup()
         }
         // One extra row and character tell us if there is another page or a truncated message.
         const page = await store.conversationPage(target.id, beforeSeq, limit + 1, MESSAGE_CHARS + 1)

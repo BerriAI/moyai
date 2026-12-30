@@ -5,10 +5,15 @@ import { GitHubAccessError } from "../github.js"
 import type { SessionPullRequest, Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
 import { BotPolicy } from "./bot-policy.js"
+import { ownerFollowupKey } from "./tasks.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
 export class SessionWakeError extends Error {
-  constructor(readonly errorClass: OrchestrationToolErrorClass, message: string) { super(message) }
+  constructor(
+    readonly errorClass: OrchestrationToolErrorClass,
+    message: string,
+    readonly details?: { field?: string; retryable?: boolean },
+  ) { super(message) }
 }
 export type Watch = {
   repository: string
@@ -45,37 +50,52 @@ export type SessionWake = {
 }
 export type WakeQuery = { sessionId: string } | { userId: string } | { pullRequest: string } | { ciRepository: string } | { due: string }
 
+function invalidSchedule(field: string, message: string) {
+  return new SessionWakeError("orchestration.invalid_schedule", message, { field, retryable: false })
+}
+
 function nextTime(expression: string, timezone: string, now: Date) {
-  if (expression.split(/\s+/).length !== 5) throw new SessionWakeError("orchestration.invalid_schedule", "Use a five-field cron expression.")
+  if (expression.split(/\s+/).length !== 5) throw invalidSchedule("cron", "Use a five-field cron expression.")
   try {
     new Intl.DateTimeFormat("en", { timeZone: timezone })
+  } catch { throw invalidSchedule("timezone", "Use a valid IANA timezone, for example America/Los_Angeles.") }
+  try {
     const job = new Cron(expression, { timezone, paused: true })
     try {
       const next = job.nextRun(now)
       if (next) return next.toISOString()
     } finally { job.stop() }
-  } catch { throw new SessionWakeError("orchestration.invalid_schedule", "Check the cron expression and IANA timezone.") }
-  throw new SessionWakeError("orchestration.invalid_schedule", "This schedule has no future occurrences.")
+  } catch { throw invalidSchedule("cron", "Check the cron expression.") }
+  throw invalidSchedule("cron", "This schedule has no future occurrences.")
 }
 
 function summary({ id, prompt, dueAt, cron, timezone, watch, slack }: SessionWake) {
   return { id, prompt, dueAt, cron, timezone, watch, destination: slack ? "slack" : "session" }
 }
 
+/** Whether this is the owner's own conversation, whose authorized timers and results keep its access. */
+export async function sessionKeepsAccess(store: Store, session: Session) {
+  return !session.taskKey && !session.automationId && !session.parentSessionId
+    && (session.botId ? (await BotPolicy.load(store, session))?.keepsOwnerAccessOnScheduledWake === true : !session.isBotChat)
+}
+
 // A timer or cron wake replays a request the owner authorized in their own
 // conversation, so it keeps that conversation's access. A GitHub watch fires
 // on untrusted external events, task sessions carry delegated authority, and
-// timers minted by background turns or system wakes carry no owner authority,
-// so those wakes stay restricted.
+// timers minted by restricted background turns carry no owner authority, so
+// those wakes stay restricted. Timers chained from an authorized wake keep it.
 export async function wakeKeepsAccess(store: Store, session: Session, wake: SessionWake) {
-  if (wake.watch || wake.connectorId || wake.authorized !== true) return false
-  if (session.taskKey || session.automationId || session.parentSessionId) return false
-  return session.botId ? (await BotPolicy.load(store, session))?.keepsOwnerAccessOnScheduledWake === true : !session.isBotChat
+  return !wake.watch && !wake.connectorId && wake.authorized === true && await sessionKeepsAccess(store, session)
 }
 
 const restrictedWakeNotice = "This wake will run without the owner's access: no pull request, Slack, scheduling or session tools, so it cannot schedule another check. "
-  + "Only timers scheduled in a turn the owner started, in their own conversation, keep that access. "
-  + "For repeated checks, one cron timer scheduled in such a turn keeps it on every tick. If the task needs those tools, tell the owner now and ask them to reply here."
+  + "Only timers scheduled in the owner's own conversation, from a turn that has the owner's access, keep it; GitHub watches never do. "
+  + "If the task needs those tools, tell the owner now and ask them to reply here."
+
+/** When a quiet session will next resume by itself. Goal ticks already show as the goal's own state. */
+export function nextCheckIn(wakes: SessionWake[]): string | undefined {
+  return wakes.flatMap(wake => wake.dueAt && !wake.goalId ? [wake.dueAt] : []).sort()[0]
+}
 
 type Enqueue = (tx: Store, session: Session, wake: SessionWake) => Promise<(() => void) | undefined>
 
@@ -138,9 +158,11 @@ export class SessionWakes {
       const slack = source ? {
         linkId: source.linkId, senderId: source.senderId, channel: source.channel, threadTs: source.threadTs,
       } : false
-      // Background wakes and delegated followups may schedule timers, but only a
-      // turn the owner started can mint a timer that keeps the owner's access.
-      const authorized = !!turn && !turn.background && !turn.taskOrigin
+      // Any background turn may schedule timers, but only the owner's own turn,
+      // or a timer wake or child result that already runs with the owner's access,
+      // can mint one that keeps it. GitHub watch wakes and other results never do.
+      const ownerWake = ownerFollowupKey(live.operationKey) && turn?.interactive === true
+      const authorized = !!turn && (!turn.background || ownerWake) && !turn.taskOrigin
         && live.initiatorUserId === current.userId && live.initiatorSource === (source ? "slack" : "web")
       const visible = rows.filter(w => {
         if (w.userId !== current.userId || w.teamId !== current.teamId) return false
@@ -177,20 +199,23 @@ export class SessionWakes {
 
   schedule(session: Session, run: Run, prompt: string, schedule: Schedule, now = new Date()) {
     const { at, delaySeconds, cron, timezone = "UTC" } = schedule
-    if ([at, delaySeconds, cron].filter(v => v !== undefined).length !== 1 || (!cron && schedule.timezone)) {
-      throw new SessionWakeError("orchestration.invalid_schedule", "Choose exactly one of at, delaySeconds or cron. Only cron uses timezone.")
+    if ([at, delaySeconds, cron].filter(v => v !== undefined).length !== 1) {
+      throw invalidSchedule("schedule", "Choose exactly one of at, delaySeconds or cron.")
     }
-    if (cron) return this.save(session, run, prompt, { cron, timezone, dueAt: nextTime(cron, timezone, now) })
-    const when = at ? Date.parse(at) : now.getTime() + delaySeconds! * 1000
+    if (cron === undefined && schedule.timezone !== undefined) {
+      throw invalidSchedule("timezone", "Only cron schedules accept timezone.")
+    }
+    if (cron !== undefined) return this.save(session, run, prompt, { cron, timezone, dueAt: nextTime(cron, timezone, now) })
+    const when = at !== undefined ? Date.parse(at) : now.getTime() + delaySeconds! * 1000
     if (!Number.isFinite(new Date(when).getTime()) || when <= now.getTime()) {
-      throw new SessionWakeError("orchestration.invalid_schedule", "Choose a future time.")
+      throw invalidSchedule(at !== undefined ? "at" : "delaySeconds", "Choose a valid future time.")
     }
     return this.save(session, run, prompt, { dueAt: new Date(when).toISOString(), delaySeconds })
   }
 
   async watch(session: Session, run: Run, prompt: string, watch: Watch) {
     if (watch.checkName && watch.event !== "ci_completed") {
-      throw new SessionWakeError("orchestration.invalid_schedule", "Only CI watches accept checkName.")
+      throw invalidSchedule("checkName", "Only CI watches accept checkName.")
     }
     const repository = watch.repository.toLowerCase()
     const pr = await this.github.sessionPullRequestDetails(session.userId, repository, watch.prNumber)
@@ -323,10 +348,11 @@ export class SessionWakes {
         deliveryId: `verify-close:${repository}#${prNumber}:${row.closeCheckAt}`,
       })
       await this.store.updateSessionPullRequest(repository, prNumber,
-        live ? { status: "closed", headSha: live.headSha, closeCheckAt: null } : { closeCheckAt: null }, row)
+        live ? { status: live.state, headSha: live.headSha, closeCheckAt: null } : { closeCheckAt: null }, row)
     } catch {
       await this.store.updateSessionPullRequest(repository, prNumber, {
-        closeCheckAt: new Date(now.getTime() + 60_000).toISOString(),
+        // A routine check without a pending close waits for the next round instead.
+        closeCheckAt: row.closeCheckAt ? new Date(now.getTime() + 60_000).toISOString() : null,
       }, row).catch(() => console.warn("Could not reschedule a pull request check."))
     }
   }
@@ -334,7 +360,10 @@ export class SessionWakes {
   private async deliver(row: SessionWake, now: Date) {
     try {
       const session = await this.store.getSession(row.sessionId)
-      if (!session || await this.store.hasUnfinishedRun(session.id) || this.stopping) return
+      if (!session) return
+      // A paused schedule skips its occurrence even while the chat is busy, so it can't run late after a resume.
+      const paused = row.cron && session.botId && (await this.store.getBot(session.botId))?.schedulePaused
+      if ((!paused && await this.store.hasUnfinishedRun(session.id)) || this.stopping) return
       // Never hold a database lock during a GitHub request. Recheck local
       // eligibility under the lock even if GitHub is unreachable.
       const pr = row.watch && await this.github.sessionPullRequestDetails(row.userId, row.watch.repository, row.watch.prNumber)
@@ -344,10 +373,13 @@ export class SessionWakes {
       const dispatch = await this.store.withSession(session.id, async (tx, current) => {
         const wake = (await tx.sessionWakes({ sessionId: current.id })).find(w => w.id === row.id)
         if (!wake?.dueAt || wake.dueAt !== row.dueAt || wake.pending?.[0]?.deliveryId !== row.pending?.[0]?.deliveryId) return
+        const bot = current.botId ? await tx.getBot(current.botId) : null
         if (current.status === "archived" || current.userId !== wake.userId || current.teamId !== wake.teamId ||
-          pr?.state === "closed" || (current.botId && !(await tx.getBot(current.botId))?.enabled)) {
+          (pr && pr.state !== "open") || (current.botId && !bot?.enabled)) {
           return tx.removeWake(current.id, wake.id)
         }
+        // Skip this occurrence rather than let missed ones pile up for when the owner resumes.
+        if (wake.cron && bot?.schedulePaused) return tx.saveWake({ ...wake, dueAt: nextTime(wake.cron, wake.timezone!, now) })
         if (current.status === "checkpointing" || await tx.hasUnfinishedRun(current.id)) return
         if (pr === null) {
           await tx.saveWake({ ...wake, dueAt: new Date(now.getTime() + 60_000).toISOString() })

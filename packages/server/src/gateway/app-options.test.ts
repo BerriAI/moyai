@@ -6,7 +6,6 @@ import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { gatewayIdentityHeaders } from "./identity.js"
 import { GatewayAppOptions, GatewayOptionsError } from "./app-options.js"
-import { HindsightSettings, HindsightSettingsError } from "../runtime/hindsight-settings.js"
 import type { SandboxProvider } from "../runtime/opensandbox.js"
 import type { CheckpointStorage } from "../runtime/storage.js"
 
@@ -90,66 +89,12 @@ test("GatewayAppOptions persists tags and encrypts login registration", async ()
   assert.equal(reset.hasLoginRegistration, false)
 })
 
-test("HindsightSettings encrypts bearer tokens, validates bank URLs, and supports upsert/delete", async () => {
-  const config = testConfig()
-  const store = new MemoryStore()
-  const hindsight = new HindsightSettings(config, store)
-  const runtimeToken = ["tok", "hindsight", "value"].join("-")
-
-  const saved = await hindsight.upsert({
-    userId: "user-1",
-    botId: "bot-1",
-    url: "https://hindsight.example.com/mcp/team-bank",
-    token: runtimeToken,
-  })
-  assert.equal(saved.entries.length, 1)
-  assert.equal(saved.entries[0]!.url, "https://hindsight.example.com/mcp/team-bank/")
-  assert.equal(saved.entries[0]!.hasToken, true)
-  // View never exposes token
-  assert.ok(!JSON.stringify(saved).includes(runtimeToken))
-  // Storage never stores plaintext token
-  const rawRow = await store.getSetting("hindsight_memory")
-  assert.ok(rawRow)
-  assert.ok(!JSON.stringify(rawRow.value).includes(runtimeToken))
-
-  // Lookup returns decrypted token
-  const lookedUp = await hindsight.lookup("user-1", "bot-1")
-  assert.deepEqual(lookedUp, { url: "https://hindsight.example.com/mcp/team-bank/", token: runtimeToken })
-
-  // Updating URL without token preserves existing token
-  await hindsight.upsert({
-    userId: "user-1",
-    botId: "bot-1",
-    url: "https://hindsight.example.com/mcp/new-bank",
-  })
-  assert.deepEqual(await hindsight.lookup("user-1", "bot-1"), {
-    url: "https://hindsight.example.com/mcp/new-bank/",
-    token: runtimeToken,
-  })
-
-  // Rejects non-bank URL and missing token on create
-  await assert.rejects(
-    () => hindsight.upsert({ userId: "user-2", botId: "bot-1", url: "https://hindsight.example.com/not-mcp", token: runtimeToken }),
-    HindsightSettingsError,
-  )
-  await assert.rejects(
-    () => hindsight.upsert({ userId: "user-2", botId: "bot-1", url: "https://hindsight.example.com/mcp/bank-2" }),
-    HindsightSettingsError,
-  )
-
-  // Delete removes entry
-  const afterDelete = await hindsight.remove("user-1", "bot-1")
-  assert.equal(afterDelete.entries.length, 0)
-  assert.equal(await hindsight.lookup("user-1", "bot-1"), undefined)
-})
-
-test("admin routes for gateway options and hindsight enforce admin auth", async () => {
+test("admin routes for gateway options enforce admin auth and legacy memory routes are gone", async () => {
   const store = new MemoryStore()
   const config = testConfig()
   const server = await createServer({ config, store, storage: stubStorage, sandboxes: stubSandboxes })
   try {
     assert.equal((await server.app.inject({ method: "GET", url: "/api/admin/settings/gateway-options" })).statusCode, 401)
-    assert.equal((await server.app.inject({ method: "GET", url: "/api/admin/settings/hindsight" })).statusCode, 401)
 
     const setup = await server.app.inject({
       method: "POST",
@@ -169,27 +114,11 @@ test("admin routes for gateway options and hindsight enforce admin auth", async 
     assert.equal(gwPut.statusCode, 200)
     assert.deepEqual(gwPut.json().extraRequestTags, ["env:product-dev"])
 
-    const hsPut = await server.app.inject({
-      method: "PUT",
-      url: "/api/admin/settings/hindsight",
-      headers: { cookie, origin: "http://127.0.0.1:4100" },
-      payload: {
-        userId: "user-1",
-        botId: "bot-1",
-        url: "https://hindsight.example.com/mcp/main",
-        token: ["runtime", "hs", "token"].join("-"),
-      },
-    })
-    assert.equal(hsPut.statusCode, 200)
-    assert.equal(hsPut.json().entries.length, 1)
-
-    const hsDel = await server.app.inject({
-      method: "DELETE",
-      url: "/api/admin/settings/hindsight/user-1/bot-1",
-      headers: { cookie, origin: "http://127.0.0.1:4100" },
-    })
-    assert.equal(hsDel.statusCode, 200)
-    assert.equal(hsDel.json().entries.length, 0)
+    for (const method of ["GET", "PUT", "DELETE"] as const) {
+      const url = "/api/admin/settings/hindsight" + (method === "DELETE" ? "/user-1/bot-1" : "")
+      const result = await server.app.inject({ method, url, headers: { cookie, origin: "http://127.0.0.1:4100" } })
+      assert.equal(result.statusCode, 404, method)
+    }
   } finally {
     await server.close()
   }

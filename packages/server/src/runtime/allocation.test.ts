@@ -10,15 +10,16 @@ import { createRunnerApp } from "@moyai/runner"
 import { metrics, trace } from "@opentelemetry/api"
 import { MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { DEFAULT_BLUEPRINTS, type RunnerTurnRequest } from "@moyai/shared"
+import { BotSchema, DEFAULT_BLUEPRINTS, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox } from "../workspace/messages.js"
 import type { WorkspaceTools } from "../credentials/slack.js"
-import { RunnerDisconnected, SessionOrchestrator } from "./lifecycle.js"
+import { RunnerDisconnected, SessionOrchestrator, toolFirstProgress } from "./lifecycle.js"
 import { OpenSandboxProvider, type SandboxProvider } from "./opensandbox.js"
+import { wakePrefix } from "./tasks.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
@@ -264,6 +265,8 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   let reattachRun: string | undefined
   let fallbackRun: string | undefined
   let warmFollowUp: string | undefined
+  let unobservedModel = false
+  let deltas: string[] | undefined
   const submit = t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
     if (reattachRun) {
       assert.match(url, new RegExp(`^http://runner[.]test/turns/${reattachRun}/events[?]`))
@@ -283,13 +286,28 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
         ["user_message", undefined], ["status", "running"],
       ], "a warm follow-up must publish its start before runner output")
     }
-    const compaction = warmFollowUp ? [
+    const compaction = warmFollowUp || fallbackRun ? [
       { type: "tool_call", callId: "compact", name: "Compact conversation", input: {} },
       { type: "tool_result", callId: "compact", output: "", isError: false },
     ] : []
-    const output = warmFollowUp ? [] : [{ type: "delta", text: "Warm turn worked" }]
-    return new Response([...compaction, ...output, { type: "complete", text: "Warm turn worked" }]
-      .map(event => JSON.stringify(event) + "\n").join(""))
+    const output = warmFollowUp ? [] : (deltas ?? ["Warm turn worked"]).map((text, index) => ({ type: "delta", text,
+      ...(fallbackRun || reattachRun || index ? {} : {
+        ttfr: { preparationMs: 1, setupMs: 2, promptMs: 3, ...(unobservedModel ? {} : { modelMs: 2 }) },
+      }) }))
+    if (!fallbackRun && !reattachRun && !warmFollowUp) await delay(10)
+    const lines = [...compaction, ...output, { type: "complete", text: deltas?.join("").trim() ?? "Warm turn worked" }]
+      .map(event => JSON.stringify(event) + "\n")
+    if (!deltas) return new Response(lines.join(""))
+    // Scripted deltas arrive apart, so a wait after the first one is measurable.
+    return new Response(new ReadableStream({
+      async start(controller) {
+        for (const [index, line] of lines.entries()) {
+          if (index) await delay(30)
+          controller.enqueue(new TextEncoder().encode(line))
+        }
+        controller.close()
+      },
+    }))
   })
   const execute = (runId: string) => sessions.recoverTurn({ id: runId, runId, sessionId: session.id, kind: "turn" }, new AbortController().signal)
   const principal = { source: "web" as const, userId: session.userId }
@@ -352,16 +370,60 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   assert.equal((await store.getRun(fallback.id))?.status, "completed")
   assert.equal(submit.mock.callCount(), 5)
 
+  // A scheduled wake answers nobody, so its closing report is not a first reply.
+  const { run: wake } = await sessions.startTurn({
+    sessionId: session.id, userId: session.userId, prompt: "Poll", followup: true, operationKey: wakePrefix + randomUUID(),
+  })
+  await execute(wake.id)
+  assert.equal((await store.getRun(wake.id))?.status, "completed")
+
   for (const [id, mode] of [[run.id, "fresh"], [followUp.id, "fresh"], [reattach.id, "resumed"], [fallback.id, "fresh"]]) {
     const traced = exporter.getFinishedSpans().find(span => span.name === "moyai.session.run" && span.attributes["moyai.run_id"] === id)
     assert.equal(traced?.attributes["moyai.run.stream_mode"], mode)
+    assert.equal(traced?.events.filter(event => event.name === "runner_first_output").length, mode === "fresh" ? 1 : 0)
+    if (mode === "fresh") {
+      assert.equal(traced?.attributes["moyai.runner.output.kind"], id === run.id ? "delta" : "tool_call")
+      assert.ok(Number(traced?.attributes["moyai.run.runner_first_output_ms"]) >= 0)
+      assert.equal(traced?.attributes["moyai.run.initiator_source"], "web")
+      // First activity shares first_token_ms's clock. A tool-first turn has it without any reply text.
+      const firstActivityMs = traced?.attributes["moyai.run.first_activity_ms"]
+      assert.ok(typeof firstActivityMs === "number" && firstActivityMs >= 0)
+      const firstTokenMs = traced?.attributes["moyai.run.first_token_ms"]
+      if (id === followUp.id) assert.equal(firstTokenMs, undefined)
+      else assert.ok(firstActivityMs <= Number(firstTokenMs))
+    } else {
+      assert.equal(traced?.attributes["moyai.run.first_activity_ms"], undefined)
+    }
   }
-  for (const [id, count] of [[run.id, 1], [reattach.id, 0], [fallback.id, 1]] as const) {
+  assert.equal(exporter.getFinishedSpans().find(span => span.name === "moyai.session.run"
+    && span.attributes["moyai.run_id"] === wake.id)?.attributes["moyai.run.first_activity_ms"], undefined)
+  for (const [id, count] of [[run.id, 1], [followUp.id, 0], [reattach.id, 0], [fallback.id, 1], [wake.id, 0]] as const) {
+    const firstTokenTimes: number[] = []
     for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
       const span = exporter.getFinishedSpans().find(span => span.name === name && span.attributes["moyai.run_id"] === id)
       assert.ok(span, name)
       assert.equal(span.events.filter(event => event.name === "first_token").length, count, `${name} first_token count for ${id}`)
+      const firstTokenMs = span.attributes["moyai.run.first_token_ms"]
+      const stages = ["pre_admission", "admission", "runner_transport", "runner_preparation", "harness_setup",
+        "model_stream_active", "harness_prompt_other", "runner_unresolved"].map(stage => span.attributes[`moyai.run.ttfr.${stage}_ms`])
+      if (count) {
+        assert.ok(typeof firstTokenMs === "number" && firstTokenMs >= 0)
+        assert.ok(stages.every(stage => typeof stage === "number" && stage >= 0), "missing TTFR stages")
+        assert.equal(stages.reduce<number>((sum, stage) => sum + Number(stage), 0), firstTokenMs)
+        assert.deepEqual(stages.slice(3, 7), id === run.id ? [1, 2, 2, 1] : [0, 0, 0, 0])
+        if (id === run.id) assert.equal(stages[7], 0)
+        else assert.equal(stages[2], 0, "legacy runner has no phase timings")
+        firstTokenTimes.push(firstTokenMs)
+      } else {
+        assert.equal(firstTokenMs, undefined)
+        assert.deepEqual(stages, Array(8).fill(undefined))
+      }
+      if (id === fallback.id) {
+        assert.deepEqual(span.events.filter(event => event.name === "runner_first_output" || event.name === "first_token")
+          .map(event => event.name), ["runner_first_output", "first_token"])
+      }
     }
+    assert.equal(firstTokenTimes[0], firstTokenTimes[1])
   }
   const { resourceMetrics } = await reader.collect()
   const instruments = resourceMetrics.scopeMetrics.flatMap(scope => scope.metrics)
@@ -376,6 +438,172 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       count: typeof point.value === "object" && "count" in point.value ? point.value.count : undefined,
     })), [{ mode, count }])
   }
+  fallbackRun = undefined
+  unobservedModel = true
+  const { run: bypass } = await sessions.startTurn({
+    sessionId: session.id, userId: session.userId, prompt: "Bypass relay", initiator: principal,
+  })
+  await execute(bypass.id)
+  for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
+    const span = exporter.getFinishedSpans().find(span => span.name === name && span.attributes["moyai.run_id"] === bypass.id)
+    assert.ok(span, name)
+    const attributes = span.attributes
+    assert.equal(attributes["moyai.run.ttfr.harness_prompt_unobserved_ms"], 3)
+    assert.equal(attributes["moyai.run.ttfr.model_stream_active_ms"], undefined)
+    assert.equal(attributes["moyai.run.ttfr.harness_prompt_other_ms"], undefined)
+    const stages = Object.entries(attributes).filter(([key]) => key.startsWith("moyai.run.ttfr."))
+    assert.equal(stages.reduce((sum, [, value]) => sum + Number(value), 0), attributes["moyai.run.first_token_ms"])
+  }
+  unobservedModel = false
+
+  // A turn that streams only blank text showed nobody anything, so it is neither
+  // a first reply nor first activity. Blank text ahead of the answer does not
+  // start the clock early, and the runner's phase timings still apply.
+  // An entity split across deltas is not visible until it turns out to be more than blank.
+  // A reply that ends on an unfinished entity is visible text, counted when the reply ends.
+  for (const [texts, replied] of [
+    [["\n\n"], false], [["&nb", "sp;"], false], [["\n\n", "Answer"], true], [["&nb", "sp;", "Answer"], true],
+    [["&copy"], true],
+  ] as const) {
+    deltas = [...texts]
+    const { run: turn } = await sessions.startTurn({
+      sessionId: session.id, userId: session.userId, prompt: "Blank", initiator: principal,
+    })
+    await execute(turn.id)
+    assert.equal((await store.getRun(turn.id))?.status, "completed")
+    for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
+      const span = exporter.getFinishedSpans().find(span => span.name === name && span.attributes["moyai.run_id"] === turn.id)
+      assert.ok(span, name)
+      assert.equal(span.events.filter(event => event.name === "first_token").length, replied ? 1 : 0, name)
+      assert.equal(typeof span.attributes["moyai.run.first_token_ms"], replied ? "number" : "undefined", name)
+      assert.equal(typeof span.attributes["moyai.run.first_activity_ms"], replied ? "number" : "undefined", name)
+      if (replied) {
+        assert.deepEqual(["runner_preparation", "harness_setup", "model_stream_active", "harness_prompt_other"]
+          .map(stage => span.attributes[`moyai.run.ttfr.${stage}_ms`]), [1, 2, 2, 1])
+        // The wait between the blank lead and the answer is harness time, not transport.
+        assert.ok(Number(span.attributes["moyai.run.ttfr.harness_prompt_unobserved_ms"]) >= 20 * (texts.length - 1), name)
+        const stages = Object.entries(span.attributes).filter(([key]) => key.startsWith("moyai.run.ttfr."))
+        assert.equal(stages.reduce((sum, [, value]) => sum + Number(value), 0), span.attributes["moyai.run.first_token_ms"])
+      }
+    }
+  }
+  deltas = undefined
+})
+
+// A worker handoff must not silence the tool-first fallback: the replacement
+// resumes the stream from the committed cursor, so committed events prove what
+// the user already saw and the replay covers everything after it.
+it("a resumed silent tool-first turn still gets the server fallback notice", { skip: !databaseUrl }, async t => {
+  const store = new PostgresStore(databaseUrl!)
+  await store.init()
+  const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
+  const saved = { ...toolFirstProgress }
+  Object.assign(toolFirstProgress, { deadlineMs: 50, serverGraceMs: 25 })
+  t.after(() => { Object.assign(toolFirstProgress, saved) })
+  const endpoint = "http://runner.test"
+  const sandboxes: SandboxProvider = {
+    allocate: async () => ({ sandboxId: "resumed-sandbox", endpoint, fromWarmPool: false, profile: "portable" }),
+    release: async () => {},
+    renew: async () => {},
+    checkActivity: async () => ({ activeTurns: 0, backgroundProcesses: 0, canRelease: true,
+      writerEpoch: 0, sessionId: null, turnAdmissionScope: "test-scope" }),
+    status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 }),
+    close: async () => {},
+  }
+  const gateway = new LiteLLMGateway(config)
+  t.mock.method(gateway, "directModelMetadata", async () => undefined)
+  const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, gateway)
+  const session = await sessions.createSession({ userId: "resumed-tool-first-test" })
+  t.after(async () => { await store.deleteSession(session.id); await store.close() })
+  let stream: ReadableStreamDefaultController<Uint8Array> | undefined
+  // Journaled events the runner replays in one burst when the stream attaches.
+  let backlog: object[] = []
+  t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+    if ((options?.method ?? "GET") === "GET") {
+      assert.match(url, /\/events\?/)
+      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        stream = controller
+        if (backlog.length) controller.enqueue(Buffer.from(backlog.map(event => JSON.stringify(event) + "\n").join("")))
+      } }))
+    }
+    assert.equal(url, endpoint + "/turns")
+    return new Response([{ type: "delta", text: "Bound." }, { type: "complete", text: "Bound." }]
+      .map(event => JSON.stringify(event) + "\n").join(""))
+  })
+  const execute = (runId: string) => sessions.recoverTurn({ id: runId, runId, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+  const principal = { source: "web" as const, userId: session.userId }
+  const waits = async (runId: string) => (await store.listEvents(session.id)).filter(event =>
+    event.runId === runId && event.kind === "status" && event.payload.code === "long_wait")
+  const emit = (event: object) => stream!.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  // Bind the session to a sandbox with a fresh turn first.
+  const { run: bind } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Bind", initiator: principal })
+  await execute(bind.id)
+  assert.equal((await store.getRun(bind.id))?.status, "completed")
+
+  // A handoff mid-turn: the replacement worker resumes the stream and replays a
+  // silent tool-first turn. The fallback notice must still fire.
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Resume", initiator: principal })
+  await store.markSubmitted(run.id, "test-scope", false)
+  const executing = execute(run.id)
+  for (let i = 0; !stream && i < 200; i++) await delay(5)
+  emit({ type: "tool_call", callId: "run", name: "Bash", input: {} })
+  for (let i = 0; !(await waits(run.id)).length && i < 200; i++) await delay(5)
+  assert.deepEqual((await waits(run.id)).map(event => event.payload.message), ["I’m running a command."])
+  emit({ type: "delta", text: "Done." })
+  emit({ type: "complete", text: "Done." })
+  stream!.close()
+  await executing
+  assert.equal((await store.getRun(run.id))?.status, "completed")
+
+  // Visible output committed before the handoff proves the user already saw
+  // text: the resumed worker must stand the fallback down.
+  stream = undefined
+  const { run: spoke } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Spoke", initiator: principal })
+  await store.appendEvent(session.id, spoke.id, "assistant_delta", { text: "Checking the repo." })
+  await store.markSubmitted(spoke.id, "test-scope", false)
+  const resuming = execute(spoke.id)
+  for (let i = 0; !stream && i < 200; i++) await delay(5)
+  emit({ type: "tool_call", callId: "run", name: "Bash", input: {} })
+  await delay(200)
+  assert.deepEqual(await waits(spoke.id), [], "committed visible text must suppress the fallback notice")
+  emit({ type: "complete", text: "Done." })
+  stream!.close()
+  await resuming
+  assert.equal((await store.getRun(spoke.id))?.status, "completed")
+
+  // The previous worker committed the tool call before the handoff, so the
+  // replay after the cursor never repeats it. The notice is restored from the
+  // committed event while the tool keeps running silently.
+  stream = undefined
+  const { run: committed } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Committed", initiator: principal })
+  await store.appendEvent(session.id, committed.id, "tool_call", { callId: "edit", name: "Edit", input: {} })
+  await store.markSubmitted(committed.id, "test-scope", false)
+  const restoring = execute(committed.id)
+  for (let i = 0; !(await waits(committed.id)).length && i < 200; i++) await delay(5)
+  assert.deepEqual((await waits(committed.id)).map(event => event.payload.message), ["I’m editing files."])
+  emit({ type: "complete", text: "Done." })
+  stream!.close()
+  await restoring
+  assert.equal((await store.getRun(committed.id))?.status, "completed")
+
+  // A replay backlog that takes longer to commit than the grace ends in
+  // visible text the runner already produced: the notice must wait for it.
+  stream = undefined
+  backlog = [
+    ...Array.from({ length: 150 }, (_, index) => ({ type: "thought_delta", text: `step ${index}` })),
+    { type: "delta", text: "Done." },
+  ]
+  const { run: replayed } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Replayed", initiator: principal })
+  await store.appendEvent(session.id, replayed.id, "tool_call", { callId: "run", name: "Bash", input: {} })
+  await store.markSubmitted(replayed.id, "test-scope", false)
+  const replaying = execute(replayed.id)
+  for (let i = 0; !(await store.listEvents(session.id)).some(event => event.runId === replayed.id && event.kind === "assistant_delta") && i < 400; i++) await delay(5)
+  await delay(200)
+  assert.deepEqual(await waits(replayed.id), [], "replayed visible text must suppress the fallback notice")
+  emit({ type: "complete", text: "Done." })
+  stream!.close()
+  await replaying
+  assert.equal((await store.getRun(replayed.id))?.status, "completed")
 })
 
 // Regression: a warm sandbox with an orphaned active run must be rejected at attach
@@ -874,3 +1102,85 @@ it(failure === "fresh-prompt-disconnect"
   if (failure !== "delete-rejection") assert.equal(released, false)
 })
 }
+
+// A bot session runs the same gateway MCP handshake as any other first turn, so it
+// must start that handshake before the turn is submitted. With an empty tool
+// selection the turn carries no gateway MCP token, and the early attach must match.
+for (const noMcpTools of [false, true]) it(noMcpTools
+  ? "leaves the gateway out of a bot session's early MCP attach when the bot selects no MCP tools"
+  : "attaches prepared MCP early for a bot session", { skip: !databaseUrl }, async t => {
+  const store = new PostgresStore(databaseUrl!)
+  t.after(() => store.close())
+  await store.init()
+  const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
+  const endpoint = "http://runner.bot-early-attach-test"
+  const admissionScope = "bot-attach-scope"
+  const sandboxes: SandboxProvider = {
+    allocate: async () => ({ sandboxId: "bot-early-attach-sandbox", endpoint, fromWarmPool: false, profile: "portable" }),
+    release: async () => {},
+    checkActivity: async () => ({
+      activeTurns: 0, backgroundProcesses: 0, canRelease: true,
+      writerEpoch: 0, sessionId: null, turnAdmissionScope: admissionScope,
+      supportsPreparedMcpAttach: true,
+    }),
+    status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 0, boundActive: 0, totalCapacity: 1 }),
+    close: async () => {},
+  }
+  const github = new GitHubAccess(config)
+  const githubGate = deferred<void>()
+  t.mock.method(github, "workspaceContext", async () => {
+    await githubGate.promise
+    throw new Error("GitHub unavailable")
+  })
+  const gateway = new LiteLLMGateway(config)
+  t.mock.method(gateway, "directModelMetadata", async () => undefined)
+  const slackToken = randomUUID()
+  const gatewayMcpToken = randomUUID()
+  const workspaceTools: WorkspaceTools = async () => (noMcpTools ? { slackToken, instructions: "" } : undefined)
+  const sessions = new SessionOrchestrator(config, store, sandboxes, {} as never, gateway, github, workspaceTools)
+  const forTurn = sessions.credentials.gateway.forTurn.bind(sessions.credentials.gateway)
+  t.mock.method(sessions.credentials.gateway, "forTurn", async (...args: Parameters<typeof forTurn>) =>
+    ({ ...await forTurn(...args), gatewayMcpToken }))
+  const ownerId = `bot-early-attach-${randomUUID()}`
+  const botId = `bot-${randomUUID()}`
+  const now = new Date().toISOString()
+  await store.upsertBot(BotSchema.parse({
+    id: botId, name: botId, ownerId, visibility: "organization", createdAt: now, updatedAt: now,
+    ...(noMcpTools && { mcpAccess: [] }),
+  }))
+  const session = await sessions.createSession({ userId: ownerId, botId })
+  t.after(async () => {
+    const cleanup = new PostgresStore(databaseUrl!)
+    try {
+      await cleanup.deleteSession(session.id)
+      await cleanup.deleteBot(botId)
+    } finally { await cleanup.close() }
+  })
+  assert.equal((await store.getSession(session.id))?.botId, botId)
+  const attached = deferred<Record<string, unknown>>()
+  t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+    const u = new URL(url)
+    if (u.host === new URL(endpoint).host && u.pathname === "/acp/prepared-mcp-attach") {
+      if ((options?.method ?? "POST").toUpperCase() === "DELETE") return Response.json({ disposed: true })
+      attached.resolve(JSON.parse(String(options?.body)))
+      return Response.json({ attached: true, servers: ["litellm"] })
+    }
+    return Response.json({})
+  })
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test",
+    initiator: { source: "web", userId: session.userId } })
+  const executing = sessions.recoverTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+  void executing.catch(() => {})
+  t.after(() => githubGate.resolve())
+  const body = await Promise.race([
+    attached.promise,
+    delay(3_000, undefined, { ref: false }).then(() => { throw new Error("early attach POST did not arrive") }),
+  ])
+  assert.equal(body.runId, run.id)
+  assert.equal(body.admissionScope, admissionScope)
+  assert.equal(body.gatewayMcpToken, noMcpTools ? undefined : gatewayMcpToken)
+  assert.equal(body.slackToken, noMcpTools ? slackToken : undefined)
+  githubGate.resolve()
+  await executing
+  assert.equal((await store.getRun(run.id))?.status, "failed")
+})

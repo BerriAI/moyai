@@ -6,8 +6,9 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { GitHubAccess, RepositoryWorkspaceContext } from "../github.js"
 import { SecretBox } from "../workspace/messages.js"
 import { GatewayCredentials } from "./gateway.js"
+import type { GitProviderRegistry } from "../git-providers/registry.js"
 import { GitHubCredentials } from "./github.js"
-import { humanRunPrincipal, inheritedTaskScope } from "./grants.js"
+import { inheritedTaskScope, runPrincipal } from "./grants.js"
 import { OnePasswordSecrets } from "./onepassword.js"
 import { PersonalSecrets } from "./personal-secrets.js"
 import { SlackCredentials, type WorkspaceTools } from "./slack.js"
@@ -22,10 +23,10 @@ export class CredentialBroker {
   readonly onePassword: OnePasswordSecrets
 
   constructor(private readonly config: AppConfig, private readonly store: Store, github: GitHubAccess, gateway: LiteLLMGateway,
-    workspaceTools?: WorkspaceTools) {
+    workspaceTools?: WorkspaceTools, providers?: GitProviderRegistry) {
     const box = new SecretBox(config.sessionSecret)
     const gitBox = new SecretBox(config.sessionSecret.length >= 32 ? config.sessionSecret : fallbackRelaySecret, "moyai-git-relay-v1")
-    this.github = new GitHubCredentials(config, store, github, box, gitBox)
+    this.github = new GitHubCredentials(config, store, github, box, gitBox, providers)
     this.gateway = new GatewayCredentials(store, gateway)
     this.slack = new SlackCredentials(workspaceTools)
     this.personalSecrets = new PersonalSecrets(config, store, box)
@@ -35,8 +36,8 @@ export class CredentialBroker {
   async turnBundle(session: Session, run: Run, harnessId: string, repositories: RepositoryWorkspaceContext,
     gateway: Awaited<ReturnType<GatewayCredentials["forTurn"]>>, slack: Awaited<ReturnType<SlackCredentials["forTurn"]>>,
     gatewayMcpToken: typeof gateway.gatewayMcpToken) {
-    const userId = humanRunPrincipal(run)
-    const { env, redactions } = this.github.workspaceEnv(session, run, repositories)
+    const userId = await runPrincipal(this.store, run)
+    const { env, redactions } = await this.github.workspaceEnv(session, run, repositories)
     const personalSecrets = userId && !await inheritedTaskScope(this.store, run) ? await this.personalSecrets.read(userId) : {}
     const { sessionSecret } = this.config
     const nativeStateKey = userId && sessionSecret !== DEFAULT_SESSION_SECRET && sessionSecret.length >= 32
@@ -47,7 +48,7 @@ export class CredentialBroker {
       credentials: {
         initiatorUserId: run.initiatorSource === "automation" ? `automation:${run.id}` : userId,
         nativeStateKey, personalSecrets,
-        slackToken: slack?.slackToken, slackScope: slack?.slackScope,
+        slackToken: slack?.slackToken, slackScope: slack?.slackScope, slackOrigin: slack?.slackOrigin,
         gatewayBaseUrl: gateway.gatewayBaseUrl, gatewayApiKey: gateway.gatewayApiKey,
         gatewayImageToken: gateway.gatewayImageToken, gatewayScriptToken: gateway.gatewayScriptToken,
         gatewayMcpToken, skills: gateway.skills,

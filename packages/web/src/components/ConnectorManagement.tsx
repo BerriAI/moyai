@@ -1,7 +1,9 @@
 import React from "react"
-import { catalogInstallServer, mcpOperation, type CatalogEntry, type McpOperation, type GatewayMcpServer } from "@moyai/shared"
+import { ExternalLink } from "lucide-react"
+import { catalogInstallServer, mcpOperation, type CatalogEntry, type CatalogOAuthClient, type McpOperation, type GatewayMcpServer } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import { api } from "../v2-api"
+import { CopyValue, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { gatewayAction, useGatewayTask } from "./gatewayActions"
 
 const manage = <T,>(operation: McpOperation, signal?: AbortSignal) => gatewayAction<T>({ group: "mcp", operation }, signal)
@@ -60,6 +62,35 @@ export function ConnectorEditor({ server, request, done, close }: DialogProps & 
         </select>
       </Field>}
       <Field label="Description (optional)"><textarea rows={2} value={description} onChange={e => setDescription(e.target.value)} /></Field>
+      {error && <ErrorNotice>{error}</ErrorNotice>}
+    </form>
+  </ManagementDialog>
+}
+
+/** Saves the OAuth client an admin registered with the vendor. The secret goes to the gateway and is never read back. */
+export function ConnectorSetup({ server, client, done, close }: DialogProps & { server: GatewayMcpServer; client?: CatalogOAuthClient }) {
+  const [clientId, setClientId] = React.useState("")
+  const [clientSecret, setClientSecret] = React.useState("")
+  const { busy, error, run, clearError } = useGatewayTask()
+  const vendor = client?.vendor ?? "the vendor"
+  return <ManagementDialog open title={"Set up " + server.name}
+    description={`Create an OAuth client with ${vendor} once. After that, each person can connect their own account.`}
+    onOpenChange={open => { if (!open && !busy) close() }}
+    footer={<><Button variant="ghost" disabled={busy} onClick={close}>Cancel</Button>
+      <Button type="submit" form="connector-setup" disabled={busy || !clientId.trim() || !clientSecret.trim()}>{busy ? "Saving…" : "Save"}</Button></>}>
+    <form id="connector-setup" className="gateway-form" onChange={clearError} onSubmit={e => {
+      e.preventDefault()
+      void run(async () => {
+        await api.saveConnectorOAuthClient(server.id, { clientId: clientId.trim(), clientSecret: clientSecret.trim() })
+        done(`${server.name} is set up. Connect your account to use it.`)
+      })
+    }}>
+      {client?.setupUrl && <a className="integration-doc-link" href={client.setupUrl} target="_blank" rel="noreferrer">
+        Open {vendor} setup page<ExternalLink size={13} /></a>}
+      {client?.redirectUri && <CopyValue value={client.redirectUri} label="Redirect URI" />}
+      <Field label="Client ID"><input required autoComplete="off" spellCheck={false} disabled={busy} value={clientId} onChange={e => setClientId(e.target.value)} /></Field>
+      <Field label="Client secret" hint="Stored on your gateway. Moyai doesn't keep it or show it again.">
+        <input required type="password" autoComplete="new-password" disabled={busy} value={clientSecret} onChange={e => setClientSecret(e.target.value)} /></Field>
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </form>
   </ManagementDialog>

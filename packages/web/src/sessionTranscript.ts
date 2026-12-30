@@ -168,7 +168,8 @@ export function settleSessionSnapshot<
 
 export async function openCreatedSession<S extends { id: string }>(
   create: () => Promise<{ session: S; event?: SessionEvent | null; run?: Run | null }>,
-  activeSessionId: () => string | null,
+  /** Null while the new-session composer that sent this is still open. */
+  activeSessionId: () => string | null | undefined,
   open: (detail: { session: S; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }) => void,
   generation: { current: number },
 ) {
@@ -368,8 +369,8 @@ export async function refreshSessionSnapshot<D>(
 }
 
 /**
- * Bot chats persist harness/model switches in place. Other sessions only adopt
- * the first snapshot, so refreshes do not overwrite local composer choices.
+ * Adopt the model on a harness change, preserving local model picks on ordinary
+ * refreshes. Bot chats also persist model-only changes immediately.
  * The caller clears `initialized` only when leaving to no session.
  */
 export function initializeSessionChoice(
@@ -377,8 +378,9 @@ export function initializeSessionChoice(
   session: { id: string; isBotChat?: boolean; harnessId: string; modelId: string },
   setChoice: (choice: { harnessId: string; modelId: string }) => void,
 ) {
-  if (initialized.current === session.id && !session.isBotChat) return
-  initialized.current = session.id
+  const key = JSON.stringify([session.id, session.harnessId])
+  if (initialized.current === key && !session.isBotChat) return
+  initialized.current = key
   setChoice({ harnessId: session.harnessId, modelId: session.modelId })
 }
 

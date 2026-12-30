@@ -6,6 +6,7 @@ import type { DirectoryUser, Store, UserPatch } from "../db/store.js"
 import { SESSION_SECONDS } from "../gateway/login.js"
 import { teamAlias } from "../team-aliases.js"
 import { isUserScopedAuth, type AuthUser } from "./auth.js"
+import { resolveRolePermissions } from "./roles.js"
 
 const scryptAsync = promisify(scrypt) as (password: string, salt: Buffer, keylen: number, options: object) => Promise<Buffer>
 const SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }
@@ -98,6 +99,7 @@ export class Accounts {
 
   /** With single sign-on ready and no admin yet, the first person to sign in becomes admin instead. */
   async setupRequired(): Promise<boolean> {
+    if (this.config.localWorkspace) return false
     if (await this.store.hasActiveAdmin()) return false
     return !(this.config.authMode === "accounts" && await this.sso?.signInAvailable(this.store))
   }
@@ -134,18 +136,23 @@ export class Accounts {
     if (!session) return null
     const user = await this.store.getUser(session.userId)
     if (!user?.passwordHash || user.disabled || user.sessionEpoch !== session.epoch) return null
-    return { id: user.id, email: user.email, name: user.name, role: user.role, teamId: user.teamId }
+    return {
+      id: user.id, email: user.email, name: user.name, role: user.role, teamId: user.teamId,
+      permissions: await resolveRolePermissions(this.store, user.role),
+    }
   }
 
   /** Applies the directory role to an identity from SSO, LiteLLM or a proxy, adding new people as members. */
   async resolve(identity: AuthUser): Promise<AuthUser> {
-    const user = (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.store.ensureUser(this.member(identity))
+    const user = this.config.localWorkspace ? await this.localOwner(identity)
+      : (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.store.ensureUser(this.member(identity))
     if (user.disabled) throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
-    return { ...identity, role: user.role }
+    return { ...identity, role: user.role, permissions: await resolveRolePermissions(this.store, user.role) }
   }
 
   async recordSignIn(identity: AuthUser): Promise<void> {
-    const found = (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.provision(identity)
+    const found = this.config.localWorkspace ? await this.localOwner(identity)
+      : (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.provision(identity)
     const user = await this.reconcileDuplicate(found, identity)
     if (user.disabled) {
       await this.store.updateGatewayGrant(identity.id, async () => null)
@@ -237,20 +244,36 @@ export class Accounts {
     }
   }
 
-  async createUser(input: NewUser): Promise<MoyaiUser> {
-    return publicUser(await this.store.createUser(await this.newUser(input)))
+  async createUser(
+    input: NewUser,
+    /** Runs under the directory lock so caller authority and duplicate-email checks cannot race. */
+    authorize?: (store: Store) => Promise<void> | void,
+  ): Promise<MoyaiUser> {
+    const user = await this.newUser(input)
+    return publicUser(await this.store.withDirectoryLock(async store => {
+      await authorize?.(store)
+      return store.createUser(user)
+    }))
   }
 
-  async updateUser(id: string, change: UserChange): Promise<MoyaiUser> {
-    const updated = await this.store.withDirectoryLock(store => this.applyChange(store, id, change))
+  async updateUser(
+    id: string, change: UserChange,
+    /** Runs under the directory lock with the stored user, so authority checks cannot race a role change. */
+    authorize?: (current: DirectoryUser, store: Store) => Promise<void> | void,
+  ): Promise<MoyaiUser> {
+    const updated = await this.store.withDirectoryLock(store => this.applyChange(store, id, change, authorize))
     if (change.disabled) await this.revokeGrants(updated)
     return publicUser(updated)
   }
 
-  private async applyChange(store: Store, id: string, change: UserChange): Promise<DirectoryUser> {
+  private async applyChange(
+    store: Store, id: string, change: UserChange, authorize?: (current: DirectoryUser, store: Store) => Promise<void> | void,
+  ): Promise<DirectoryUser> {
     const current = await store.getUser(id)
     if (!current) throw new AccountError("User not found.", 404)
-    if (isActiveAdmin(current) && (change.role === "member" || change.disabled === true)) await this.keepReachableAdmin(store, id)
+    await authorize?.(current, store)
+    const removesAdmin = change.role !== undefined && change.role !== "admin"
+    if (isActiveAdmin(current) && (removesAdmin || change.disabled === true)) await this.keepReachableAdmin(store, id)
     if (!current.passwordHash && (change.password !== undefined || change.teamId !== undefined)) {
       throw new AccountError("Your identity provider manages this person's team and sign-in.", 400)
     }
@@ -267,10 +290,11 @@ export class Accounts {
     return updated
   }
 
-  async deleteUser(id: string): Promise<void> {
+  async deleteUser(id: string, authorize?: (current: DirectoryUser, store: Store) => Promise<void> | void): Promise<void> {
     const removed = await this.store.withDirectoryLock(async store => {
       const current = await store.getUser(id)
       if (!current) throw new AccountError("User not found.", 404)
+      await authorize?.(current, store)
       if (isActiveAdmin(current)) await this.keepReachableAdmin(store, id)
       if (!(await store.deleteUser(id))) throw new AccountError("User not found.", 404)
       return current
@@ -339,6 +363,17 @@ export class Accounts {
       lastSignInAt: null,
       emailVerified: true,
     }
+  }
+
+  /** A local workspace belongs to its first signed-in person, including an existing unclaimed account. */
+  private localOwner(identity: AuthUser): Promise<DirectoryUser> {
+    return this.store.withDirectoryLock(async store => {
+      const user = await findDirectoryUser(store, directoryId(identity))
+      // A returning identity must never re-enable a disabled account.
+      if (user?.disabled || user?.role === "admin") return user
+      return (await store.createFirstAdmin({ ...(user ?? this.member(identity)), role: "admin" }))
+        ?? user ?? store.ensureUser(this.member(identity))
+    })
   }
 
   /**

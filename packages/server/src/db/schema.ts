@@ -1,5 +1,5 @@
 import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { BoardStage, Bot, Run, Session, UserRole } from "@moyai/shared"
+import type { BoardStage, Bot, PermissionMode, Run, Session, UserRole } from "@moyai/shared"
 
 // IANA zone names are plain identifiers, so they can be inlined into the
 // bootstrap SQL below; anything unexpected falls back to UTC.
@@ -20,6 +20,8 @@ export const sessionsTable = pgTable("sessions", {
   linkedFromSessionId: text("linked_from_session_id"),
   botId: text("bot_id"),
   isBotChat: boolean("is_bot_chat").notNull().default(false),
+  incognito: boolean("incognito").notNull().default(false),
+  unpersonalized: boolean("unpersonalized").notNull().default(false),
   botChatModelOverride: boolean("bot_chat_model_override").notNull().default(false),
   automationId: text("automation_id"),
   taskKey: text("task_key"),
@@ -28,8 +30,10 @@ export const sessionsTable = pgTable("sessions", {
   modelId: text("model_id").notNull(),
   reasoningEffort: text("reasoning_effort").$type<Session["reasoningEffort"]>(),
   runtimeProfile: text("runtime_profile").notNull().default("portable"),
+  permissionMode: text("permission_mode").$type<PermissionMode>().notNull().default("yolo"),
   status: text("status").notNull().default("idle"),
   boardStage: text("board_stage").$type<BoardStage>(),
+  needsYou: text("needs_you"),
   backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
   nativeSessionId: text("native_session_id"),
   sandboxId: text("sandbox_id"),
@@ -38,6 +42,10 @@ export const sessionsTable = pgTable("sessions", {
   workspaceRestartNotice: text("workspace_restart_notice"),
   writerEpoch: integer("writer_epoch").notNull().default(0),
   checkpointStartedAt: timestamp("checkpoint_started_at", { withTimezone: true }),
+  checkpointAfterFailure: boolean("checkpoint_after_failure").notNull().default(false),
+  checkpointKeepsSandbox: boolean("checkpoint_keeps_sandbox").notNull().default(false),
+  liveSaveRefusedFor: text("live_save_refused_for"),
+  idleCheckpointRetry: jsonb("idle_checkpoint_retry").$type<NonNullable<Session["idleCheckpointRetry"]>>(),
   latestCheckpointKey: text("latest_checkpoint_key"),
   checkpointNativeSessionId: text("checkpoint_native_session_id"),
   latestEventSeq: integer("latest_event_seq").notNull().default(0),
@@ -64,7 +72,11 @@ export const runsTable = pgTable(
     traceId: text("trace_id"),
     error: text("error"),
     startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+    executingAt: timestamp("executing_at", { withTimezone: true }),
     finishedAt: timestamp("finished_at", { withTimezone: true }),
+    ttfrObservations: jsonb("ttfr_observations").$type<string[]>().notNull().default([]),
+    githubPermissionDenials: jsonb("github_permission_denials").$type<Record<string, string>>().notNull().default({}),
+    moyaiApiDenials: jsonb("moyai_api_denials").notNull().default({}),
   },
   (t) => [uniqueIndex("runs_session_op_idx").on(t.sessionId, t.operationKey)],
 )
@@ -83,20 +95,6 @@ export const sessionEventsTable = pgTable(
   (t) => [uniqueIndex("session_events_seq_idx").on(t.sessionId, t.seq)],
 )
 
-// No FK to sessions: a feedback record must outlive the session it reports on.
-export const sessionFeedbackTable = pgTable("session_feedback", {
-  id: text("id").primaryKey(),
-  sessionId: text("session_id").notNull(),
-  sessionTitle: text("session_title").notNull(),
-  reporter: text("reporter").notNull(),
-  surface: text("surface").notNull(),
-  expectations: text("expectations").notNull(),
-  snapshotSeq: integer("snapshot_seq").notNull(),
-  trajectory: jsonb("trajectory").notNull().$type<Record<string, unknown>>(),
-  status: text("status").notNull().default("new"),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-})
-
 export const approvalsTable = pgTable("approvals", {
   id: text("id").primaryKey(),
   sessionId: text("session_id").notNull(),
@@ -107,6 +105,8 @@ export const approvalsTable = pgTable("approvals", {
   status: text("status").notNull().default("pending"),
   decidedBy: text("decided_by"),
   decidedAt: timestamp("decided_at", { withTimezone: true }),
+  // The decider chose Always allow; durable delivery forwards it to the runner.
+  always: boolean("always").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
@@ -120,12 +120,15 @@ export const botsTable = pgTable("bots", {
   visibility: text("visibility").$type<NonNullable<Bot["visibility"]>>().notNull().default("private"),
   chatGuests: jsonb("chat_guests").$type<NonNullable<Bot["chatGuests"]>>().notNull().default([]),
   workspaceEdit: jsonb("workspace_edit").$type<NonNullable<Bot["workspaceEdit"]>>(),
+  incognito: boolean("incognito").notNull().default(false),
   mcpAccess: jsonb("mcp_access").$type<NonNullable<Bot["mcpAccess"]>>().notNull().default("all"),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   modelId: text("model_id").notNull().default("anthropic/claude-fable-5"),
   systemPrompt: text("system_prompt").notNull().default(""),
   maxChildSessions: integer("max_child_sessions").notNull().default(5),
+  githubIdentity: text("github_identity").$type<NonNullable<Bot["githubIdentity"]>>().notNull().default("owner"),
+  schedulePaused: boolean("schedule_paused").notNull().default(false),
   enabled: boolean("enabled").notNull().default(true),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -143,7 +146,9 @@ export const automationsTable = pgTable("automations", {
   triggerFilter: jsonb("trigger_filter").$type<Record<string, unknown> | null>(),
   webhookToken: text("webhook_token"),
   prompt: text("prompt").notNull(),
+  conditionScript: text("condition_script"),
   harnessId: text("harness_id").notNull().default("claude-code"),
+  modelId: text("model_id"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   maxConcurrency: integer("max_concurrency").notNull().default(1),
   enabled: boolean("enabled").notNull().default(true),
@@ -175,6 +180,9 @@ export const sessionPullRequestsTable = pgTable(
     repository: text("repository").notNull(),
     prNumber: integer("pr_number").notNull(),
     sessionId: text("session_id").notNull(),
+    // Every session that ever published this pull request, so follow-up sessions keep their link
+    // after a newer session takes over session_id.
+    sessionIds: text("session_ids").array().notNull().default([]),
     branch: text("branch").notNull(),
     headSha: text("head_sha").notNull(),
     status: text("status").notNull().default("open"),
@@ -312,14 +320,18 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 )`,
 `ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS board_stage TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS needs_you TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS incognito BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS unpersonalized BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS bot_chat_model_override BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_started_at TIMESTAMPTZ`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_after_failure BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE OR REPLACE FUNCTION clear_session_checkpoint_start() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   NEW.checkpoint_started_at := NULL;
@@ -332,8 +344,18 @@ $$`,
   EXECUTE FUNCTION clear_session_checkpoint_start()`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_native_session_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS sandbox_boot_id TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS idle_checkpoint_retry JSONB`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_keeps_sandbox BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS live_save_refused_for TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS workspace_restart_notice TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE`,
+// Dot chats, and the sessions they started, become incognito once. Only the chats themselves are pinned.
+`WITH RECURSIVE dot AS (
+  SELECT id FROM sessions WHERE id LIKE 'sess-dot-%' AND NOT incognito
+  UNION SELECT child.id FROM sessions child JOIN dot ON dot.id IN (child.parent_session_id, child.linked_from_session_id)
+)
+UPDATE sessions SET incognito = TRUE, pinned = pinned OR id LIKE 'sess-dot-%' WHERE id IN (SELECT id FROM dot)`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS permission_mode TEXT NOT NULL DEFAULT 'yolo'`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS reasoning_effort TEXT`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
@@ -390,11 +412,22 @@ $$`,
 )`,
 `CREATE INDEX IF NOT EXISTS web_uploads_session ON web_uploads(session_id, id)`,
 `CREATE INDEX IF NOT EXISTS web_uploads_id ON web_uploads(id)`,
+`ALTER TABLE web_uploads ADD COLUMN IF NOT EXISTS staged BOOLEAN NOT NULL DEFAULT false`,
 `CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
   bytes BYTEA NOT NULL,
   PRIMARY KEY (session_id, name)
+)`,
+`CREATE TABLE IF NOT EXISTS session_local_handoffs (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL,
+  repository TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  head_commit TEXT NOT NULL,
+  bytes BYTEA NOT NULL,
+  PRIMARY KEY (session_id, run_id)
 )`,
 `CREATE TABLE IF NOT EXISTS session_media (
   storage_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -440,6 +473,10 @@ $$`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_user_id TEXT`,
 `CREATE INDEX IF NOT EXISTS runs_started_at ON runs (started_at)`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS ttfr_observations JSONB NOT NULL DEFAULT '[]'::jsonb`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS github_permission_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS moyai_api_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS executing_at TIMESTAMPTZ`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
 CREATE TABLE IF NOT EXISTS session_commands (
   id TEXT PRIMARY KEY,
@@ -510,6 +547,16 @@ WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_sou
   AND NULLIF(legacy.payload->'source'->>'senderId', '') IS NOT NULL
   AND (legacy.payload->'source'->>'ownerId' IS NULL
     OR legacy.payload->'source'->>'ownerId' = legacy.payload->'source'->>'senderId')`,
+`CREATE INDEX IF NOT EXISTS runs_initiator ON runs (initiator_user_id, session_id) WHERE initiator_user_id IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS sessions_linked_from ON sessions (linked_from_session_id) WHERE linked_from_session_id IS NOT NULL`,
+// People who added someone else's session to their own sidebar. The owner's pin stays on the session.
+`CREATE TABLE IF NOT EXISTS session_members (
+  user_id TEXT NOT NULL,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  pinned BOOLEAN NOT NULL,
+  PRIMARY KEY (user_id, session_id)
+)`,
+`CREATE INDEX IF NOT EXISTS session_members_session ON session_members (session_id)`,
 `CREATE TABLE IF NOT EXISTS request_budgets (
   subject TEXT NOT NULL,
   bucket TEXT NOT NULL,
@@ -525,19 +572,9 @@ WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_sou
 `CREATE INDEX IF NOT EXISTS consumed_preview_tickets_expiry ON consumed_preview_tickets (expires_at)`,
 `CREATE INDEX IF NOT EXISTS session_events_preview_id ON session_events ((payload->>'id'))
 WHERE kind = 'preview_published'`,
-`CREATE TABLE IF NOT EXISTS session_feedback (
-  id TEXT PRIMARY KEY,
-  session_id TEXT NOT NULL,
-  session_title TEXT NOT NULL,
-  reporter TEXT NOT NULL,
-  surface TEXT NOT NULL,
-  expectations TEXT NOT NULL,
-  snapshot_seq INTEGER NOT NULL,
-  trajectory JSONB NOT NULL DEFAULT '{}'::jsonb,
-  status TEXT NOT NULL DEFAULT 'new',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-)`,
-`CREATE INDEX IF NOT EXISTS session_feedback_created ON session_feedback (created_at DESC)`,
+`CREATE INDEX IF NOT EXISTS session_events_publications ON session_events (session_id, seq)
+WHERE kind IN ('artifact_published', 'preview_published')`,
+`DROP TABLE IF EXISTS session_feedback`,
 `CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -550,6 +587,7 @@ WHERE kind = 'preview_published'`,
   decided_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`ALTER TABLE approvals ADD COLUMN IF NOT EXISTS always BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE TABLE IF NOT EXISTS bots (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -570,10 +608,13 @@ WHERE kind = 'preview_published'`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS chat_guests JSONB NOT NULL DEFAULT '[]'::jsonb`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS workspace_edit JSONB`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS incognito BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS mcp_access JSONB NOT NULL DEFAULT '"all"'::jsonb`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'moyai', ALTER COLUMN avatar_color SET DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN model_id SET DEFAULT 'anthropic/claude-fable-5'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS github_identity TEXT NOT NULL DEFAULT 'owner'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS schedule_paused BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE TABLE IF NOT EXISTS automations (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -611,6 +652,8 @@ END $tz$`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_start_error TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS trigger_filter JSONB`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS webhook_token TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS condition_script TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS model_id TEXT`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,
@@ -686,8 +729,11 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
 )`,
 `CREATE INDEX IF NOT EXISTS session_pull_requests_session ON session_pull_requests (session_id)`,
 `ALTER TABLE session_pull_requests ADD COLUMN IF NOT EXISTS close_check_at TIMESTAMPTZ`,
+`ALTER TABLE session_pull_requests ADD COLUMN IF NOT EXISTS session_ids TEXT[] NOT NULL DEFAULT '{}'`,
 `CREATE INDEX IF NOT EXISTS session_pull_requests_close_check ON session_pull_requests (close_check_at, repository, pr_number)
   WHERE close_check_at IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS session_pull_requests_open_check ON session_pull_requests (updated_at)
+  WHERE close_check_at IS NULL AND status IN ('open', 'clean')`,
 `CREATE TABLE IF NOT EXISTS outcomes (
   id TEXT PRIMARY KEY,
   owner_id TEXT NOT NULL,
@@ -712,4 +758,25 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `CREATE INDEX IF NOT EXISTS outcome_posts_outcome ON outcome_posts (outcome_id, created_at DESC, id DESC)`,
+`DELETE FROM app_settings WHERE key = 'hindsight_memory'`,
+`CREATE TABLE IF NOT EXISTS page_usage (
+  day DATE NOT NULL,
+  page TEXT NOT NULL,
+  views INTEGER NOT NULL,
+  visitors INTEGER NOT NULL,
+  PRIMARY KEY (day, page)
+)`,
+// Work already counted toward an outcome, so counting the same work again changes nothing.
+`CREATE TABLE IF NOT EXISTS outcome_counts (
+  outcome_id TEXT NOT NULL REFERENCES outcomes(id) ON DELETE CASCADE,
+  key TEXT NOT NULL,
+  PRIMARY KEY (outcome_id, key)
+)`,
+// An outcome no longer needs a schedule. Its old check-in prompts named two
+// tools that are gone, so drop just those lines and keep any edits.
+`ALTER TABLE outcomes ALTER COLUMN cron_expression DROP NOT NULL`,
+`UPDATE automations SET prompt = REPLACE(REPLACE(prompt,
+  E'\\nKeep one to three simple dashboards current with upsert_dashboard so a person can see how it''s going at a glance.', ''),
+  E'\\nPost to your feed with post_feed when there''s something worth saying: what you did, what you''re seeing, what''s blocking you, or what you learned. Keep posts short and specific.', '')
+  WHERE (prompt LIKE '%upsert_dashboard%' OR prompt LIKE '%post_feed%') AND id IN (SELECT automation_id FROM outcomes)`,
 ]

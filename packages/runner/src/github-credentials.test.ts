@@ -346,14 +346,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 
       const permissionBridge = new AcpBridge()
       let approvals = 0
-      await permissionBridge.runTurn({ ...request, runId: "permission-once" }, root, new AbortController().signal, (event) => {
+      await permissionBridge.runTurn({ ...request, runId: "permission-once", permissionMode: "ask" }, root, new AbortController().signal, (event) => {
         if (event.type === "approval_request") {
           approvals++
           queueMicrotask(() => permissionBridge.resolveApproval(event.approvalId, true))
         }
       })
       assert.equal(approvals, 1)
-      await permissionBridge.runTurn({ ...request, runId: "persistent-only" }, root, new AbortController().signal, event => {
+      await permissionBridge.runTurn({ ...request, runId: "persistent-only", permissionMode: "ask" }, root, new AbortController().signal, event => {
         if (event.type === "approval_request") {
           approvals++
           permissionBridge.resolveApproval(event.approvalId, true)
@@ -462,6 +462,38 @@ describe("Sandbox Git identity", () => {
     } finally {
       lease.close()
       if (repo) await rm(repo, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it("commits as each provider's own account, chosen by the checkout's remote", async () => {
+    const { home, env: base } = await identityFreeHome()
+    const lease = new GitHubCredentialLease(home)
+    const repos: string[] = []
+    const checkout = async (env: NodeJS.ProcessEnv, remote: string) => {
+      const repo = await initRepo(env)
+      repos.push(repo)
+      execFileSync("git", ["remote", "add", "origin", remote], { cwd: repo, env })
+      return repo
+    }
+    try {
+      const env = lease.environment(base)
+      const relay = (identities?: unknown) => JSON.stringify({
+        baseUrl: "https://moyai.example/api/internal/git/", token: "relay-token", hosts: ["gitlab.example.com"], identities,
+      })
+      const gitlab = "alice <7-alice@users.noreply.gitlab.example.com>"
+      const identities = { "gitlab.example.com": { name: "alice", email: "7-alice@users.noreply.gitlab.example.com" } }
+      lease.begin({ MOYAI_GIT_COMMITTER: JSON.stringify(identity), MOYAI_GIT_READ_RELAY: relay(identities) })
+      const onGitLab = await checkout(env, "https://gitlab.example.com/group/sub/api.git")
+      const onGitHub = await checkout(env, "https://github.com/org/repo.git")
+      assert.equal(commit(onGitLab, env, "gitlab"), `${gitlab}|${gitlab}`)
+      assert.equal(commit(onGitHub, env, "github"), `${grantedIdent}|${grantedIdent}`)
+      lease.end()
+      lease.begin({ MOYAI_GIT_COMMITTER: JSON.stringify(identity), MOYAI_GIT_READ_RELAY: relay() })
+      assert.equal(commit(onGitLab, env, "no gitlab identity"), `${grantedIdent}|${grantedIdent}`, "the previous turn's identity is gone")
+    } finally {
+      lease.close()
+      for (const repo of repos) await rm(repo, { recursive: true, force: true })
       await rm(home, { recursive: true, force: true })
     }
   })

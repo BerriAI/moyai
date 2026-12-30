@@ -15,6 +15,7 @@ import { LiteLLMGateway } from "./litellm.js"
 import { GatewayLogin, SignInRequired } from "./login.js"
 import { GatewaySettings } from "./settings.js"
 import { AccountLogin } from "../auth/account-login.js"
+import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import { Accounts, directoryId } from "../auth/accounts.js"
 import type { Store } from "../db/store.js"
 
@@ -205,6 +206,45 @@ describe("delegated LiteLLM sign-in", () => {
     const second = await signIn()
     const me = (await server.app.inject({ url: "/api/me", cookies: second })).json().user
     assert.deepEqual([me.role, me.teamId], ["admin", "finance"])
+  })
+
+  it("automatically makes the local workspace's first gateway sign-in its admin", async t => {
+    const origin = "http://127.0.0.1:8787"
+    const local = { ...config, host: "127.0.0.1", publicUrl: origin, localWorkspace: true,
+      gatewayLoginRegistration: JSON.stringify({ issuer, gateway: issuer, callback: `${origin}/auth/litellm/callback`,
+        authorize: `${issuer}/authorize`, client_id: "test-client" }) }
+    const server = await createServer({ config: local })
+    t.after(() => server.close())
+    let person = "one"
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ...token, user_id: person }))
+    const signIn = async () => {
+      const start = await server.app.inject({ method: "POST", url: "/api/auth/litellm/start", headers: { origin } })
+      assert.equal(start.statusCode, 200)
+      const authorization = new URL(start.json().url)
+      const raw = start.headers["set-cookie"]
+      const flow = (Array.isArray(raw) ? raw : [raw]).find(value => value?.startsWith("moyai_gateway_login="))!
+      const callback = await server.app.inject({ url: `/auth/litellm/callback?code=code&state=${authorization.searchParams.get("state")}`,
+        cookies: { moyai_gateway_login: flow.split(";")[0]!.slice("moyai_gateway_login=".length) } })
+      assert.equal(callback.headers.location, "/")
+      const cookies = callback.headers["set-cookie"]
+      const session = (Array.isArray(cookies) ? cookies : [cookies]).find(value => value?.startsWith("moyai_session="))!
+      assert.ok(session)
+      return { moyai_session: session.split(";")[0]!.slice("moyai_session=".length) }
+    }
+    const options = (await server.app.inject({ url: "/api/auth/config" })).json()
+    assert.equal(options.localWorkspace, true)
+    assert.equal(options.setupRequired, false)
+    assert.equal((await server.app.inject({ url: "/api/me" })).statusCode, 401)
+    const first = await signIn()
+    assert.equal(await server.store.hasActiveAdmin(), true, "the callback initializes the owner before returning to the app")
+    const me = (await server.app.inject({ url: "/api/me", cookies: first })).json().user
+    assert.equal(me.role, "admin")
+    assert.equal(me.teamId, "engineering")
+    assert.equal((await server.app.inject({ url: "/api/auth/config" })).json().setupRequired, false)
+    person = "two"
+    const second = await signIn()
+    assert.equal((await server.app.inject({ url: "/api/me", cookies: second })).json().user.role, "member")
+    assert.equal((await server.store.listUsers()).filter(user => user.role === "admin").length, 1)
   })
 
   it("resolves password accounts for background work alongside LiteLLM sign-ins", async () => {
@@ -539,6 +579,43 @@ describe("delegated LiteLLM sign-in", () => {
     }
   })
 
+  it("leaves an unpersonalized chat without its owner's memory, preferences and connections", async t => {
+    const { app, store, orchestrator, userId, task } = await taskMcpFixture(t)
+    await writeResponsePreference(store, userId, "Answer in haiku")
+    await writeOrganizationInstructions(store, "Cite sources")
+    const slack = t.mock.method(orchestrator.credentials.slack, "forTurn", async () => ({ slackToken: "slack" }))
+    const vault = t.mock.method(orchestrator.credentials.onePassword, "forTurn", async () => "vault")
+    const turn = async (unpersonalized: boolean) => {
+      const session = await orchestrator.createSession({ userId, incognito: true, unpersonalized })
+      await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: true, initiator: { source: "web", userId } })
+      return task(session.id, true)
+    }
+    const usual = await turn(false)
+    assert.match(usual.prompt, /Answer in haiku/)
+    assert.ok(usual.gatewayMcpToken && usual.skills && usual.sessionLookup && usual.slackToken && usual.onePasswordGrant)
+    const calls = [slack.mock.callCount(), vault.mock.callCount()]
+
+    const clean = await turn(true)
+    assert.doesNotMatch(clean.prompt, /Answer in haiku/)
+    assert.match(clean.prompt, /Cite sources/)
+    assert.match(clean.prompt, /started this chat as unpersonalized/)
+    for (const key of ["gatewayMcpToken", "skills", "sessionLookup", "slackToken", "onePasswordGrant", "knowledge"] as const) {
+      assert.equal(clean[key], undefined, key)
+    }
+    assert.deepEqual([slack.mock.callCount(), vault.mock.callCount()], calls)
+    // Connectors declared inline in a model request are off too, for the harness and for scripts.
+    const infer = (key: string | undefined, path: string, tools?: object[]) => app.inject({
+      method: "POST", url: `/api/internal/gateway${path}`, headers: { authorization: `Bearer ${key}` }, payload: { model: "test", input: "hi", tools },
+    })
+    const inline = [{ type: "mcp", server_url: "litellm_proxy" }]
+    assert.equal((await infer(usual.gatewayApiKey, "/v1/responses", inline)).statusCode, 200)
+    assert.match((await infer(clean.gatewayApiKey, "/v1/responses", inline)).body, /Connectors are off/)
+    assert.match((await infer(clean.gatewayScriptToken, "/scripts/v1/responses", inline)).body, /Connectors are off/)
+    assert.equal((await infer(clean.gatewayApiKey, "/v1/responses")).statusCode, 200)
+    // It can still work: models, the computer and child sessions stay.
+    assert.ok(clean.gatewayApiKey && clean.computerKey && clean.orchestration)
+  })
+
   async function taskMcpFixture(t: TestContext) {
     const sandboxes = new WarmEndpointPoolProvider(["https://runner.example.test"])
     const { app, store, orchestrator, scheduler, close } = await createServer({ config, sandboxes })
@@ -582,9 +659,10 @@ describe("delegated LiteLLM sign-in", () => {
       }
       return turn
     }
+    // An automation without a bot acts as its creator; one that runs a bot keeps the bot's limits.
     const automate = async (botId?: string) => {
       const { automation } = await post("/api/automations", { botId, name: "Daily review", prompt: "Read", cronExpression: "0 9 * * *" })
-      return task((await post(`/api/automations/${automation.id}/run`, {})).sessionId)
+      return task((await post(`/api/automations/${automation.id}/run`, {})).sessionId, !botId)
     }
     const call = (turn: RunnerTurnRequest, name: string) => app.inject({
       method: "POST", url: "/api/internal/gateway/mcp",
@@ -595,7 +673,7 @@ describe("delegated LiteLLM sign-in", () => {
     return { app, store, orchestrator, scheduler, creator, userId, post, task, automate, call, bot }
   }
 
-  it("grants only MCP to automation and delegated task runs and rechecks the bot's selection", async t => {
+  it("grants only MCP to bot automation and delegated task runs and rechecks the bot's selection", async t => {
     const { store, orchestrator, userId, post, task, automate, call, bot } = await taskMcpFixture(t)
     const defaultTurn = await automate()
     assert.ok(defaultTurn.gatewayMcpToken)
@@ -609,7 +687,7 @@ describe("delegated LiteLLM sign-in", () => {
     const run = await store.getRun(scheduled.runId)
     assert.equal(run?.initiatorUserId, userId)
     assert.equal(run?.initiatorSource, "automation")
-    // The admitted automation task turn may orchestrate children, but gets no
+    // A bot's automation task turn may orchestrate children, but gets no
     // GitHub delegation, git relay, or personal secrets.
     assert.ok(scheduled.orchestration)
     assert.equal(scheduled.delegation, undefined)
@@ -701,11 +779,13 @@ describe("delegated LiteLLM sign-in", () => {
     const [webhook] = response.json().triggeredSessions
     assert.ok(webhook)
     for (const sessionId of [scheduled, webhook]) {
-      const turn = await task(sessionId)
+      const turn = await task(sessionId, true)
       const run = await store.getRun(turn.runId)
       assert.equal(run?.initiatorUserId, userId)
       assert.equal(run?.initiatorSource, "automation")
       assert.equal((await call(turn, "files-read")).statusCode, 200)
+      // Both triggers act as the stored creator, with the creator's own tools.
+      assert.ok(turn.skills?.token && turn.delegation && turn.sessionLookup)
     }
   })
 
@@ -725,6 +805,87 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(turn.delegation, undefined)
     assert.equal(turn.orchestration, undefined)
     assert.equal(await store.getRun(run.id).then(live => live?.initiatorUserId), null)
+  })
+
+  it("runs an automation's task turn with its creator's credentials and nothing after it", async t => {
+    const { app, store, orchestrator, creator, userId, post, task, bot } = await taskMcpFixture(t)
+    t.mock.method(orchestrator.credentials.personalSecrets, "read", async (principal: string) => {
+      assert.equal(principal, userId)
+      return { TEST: "test value" }
+    })
+    const skills = (token?: string) => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/skills", headers: { authorization: `Bearer ${token}` },
+      payload: { action: "search", query: "", offset: 0 },
+    })
+    const finish = async (turn: Awaited<ReturnType<typeof task>>) => {
+      turn.finish()
+      for (let i = 0; i < 400 && !(await store.getRun(turn.runId))?.finishedAt; i++) await new Promise(resolve => setTimeout(resolve, 5))
+      assert.ok((await store.getRun(turn.runId))?.finishedAt)
+    }
+    const { automation } = await post("/api/automations", { name: "Nightly", prompt: "Post", cronExpression: "0 9 * * *" })
+    const turn = await task((await post(`/api/automations/${automation.id}/run`, {})).sessionId, true)
+    const run = await store.getRun(turn.runId)
+    assert.equal(run?.initiatorSource, "automation")
+    assert.equal(run?.initiatorUserId, userId)
+    assert.deepEqual(turn.personalSecrets, { TEST: "test value" })
+    assert.ok(turn.gatewayMcpToken && turn.gatewayImageToken && turn.gatewayScriptToken)
+    assert.ok(turn.delegation && turn.sessionLookup && turn.computerKey && turn.orchestration)
+    assert.deepEqual(turn.skills?.selected, [])
+    // Inference stays on the service credential, apart from the creator's tokens.
+    for (const token of [turn.gatewayMcpToken, turn.gatewayImageToken, turn.gatewayScriptToken, turn.skills?.token]) {
+      assert.notEqual(token, turn.gatewayApiKey)
+    }
+    // The relay accepts the creator's skills token while the run is live. The hub is a stub here.
+    assert.notEqual((await skills(turn.skills?.token)).statusCode, 403)
+
+    // A later wake in the automation's session is not the task turn and gets nothing.
+    const session = await store.getSession(turn.sessionId)
+    assert.ok(session && run)
+    const wake = await orchestrator.wakes.schedule(session, run, "Check again", { delaySeconds: 60 })
+    assert.ok(wake.dueAt)
+    await finish(turn)
+    assert.equal((await skills(turn.skills?.token)).statusCode, 403)
+    await orchestrator.wakes.tick(new Date(wake.dueAt))
+    const woke = await task(turn.sessionId)
+    assert.equal(woke.gatewayMcpToken, undefined)
+    assert.equal(woke.delegation, undefined)
+    assert.deepEqual(woke.personalSecrets, {})
+    await finish(woke)
+
+    // An automation that runs a bot stays on the bot's policy.
+    const { automation: botAutomation } = await post("/api/automations", { botId: bot.id, name: "Bot nightly", prompt: "Read", cronExpression: "0 9 * * *" })
+    const botTurn = await task((await post(`/api/automations/${botAutomation.id}/run`, {})).sessionId)
+    assert.ok(botTurn.gatewayMcpToken)
+    assert.equal(botTurn.delegation, undefined)
+    assert.deepEqual(botTurn.personalSecrets, {})
+    await finish(botTurn)
+
+    // GitHub and session search recheck the creator on every call.
+    const { automation: second } = await post("/api/automations", { name: "Hourly", prompt: "Check", cronExpression: "0 * * * *" })
+    const live = await task((await post(`/api/automations/${second.id}/run`, {})).sessionId, true)
+    const tools = (grant?: { url: string; token: string }) => app.inject({
+      method: "POST", url: new URL(grant!.url).pathname,
+      headers: { authorization: `Bearer ${grant!.token}`, accept: "application/json, text/event-stream" },
+      payload: { id: 1, jsonrpc: "2.0", method: "tools/list", params: {} },
+    })
+    for (const grant of [live.delegation, live.sessionLookup]) {
+      assert.equal((await tools(grant)).statusCode, 200)
+    }
+
+    // A disabled creator's automation runs with no personal credentials at all.
+    await store.updateUser(directoryId(creator), { disabled: true })
+    for (const grant of [live.delegation, live.sessionLookup]) {
+      assert.equal((await tools(grant)).statusCode, 403)
+    }
+    await finish(live)
+    const stored = await store.getAutomation(automation.id)
+    assert.ok(stored)
+    const started = await orchestrator.startTask({ automation: stored, userId: "someone-else", prompt: stored.prompt })
+    assert.ok(started)
+    const orphan = await task(started.session.id)
+    assert.equal(orphan.gatewayMcpToken, undefined)
+    assert.equal(orphan.delegation, undefined)
+    assert.deepEqual(orphan.personalSecrets, {})
   })
 
   it("withholds MCP on a session wake and rejects the completed automation's token", async t => {
@@ -809,26 +970,29 @@ describe("delegated LiteLLM sign-in", () => {
       const personal = kind === "personal session"
       assert.equal(!!resumed.gatewayImageToken, personal)
       assert.equal(!!resumed.sessionLookup, personal)
-      // A timer minted by the background wake turn itself carries no owner authority.
-      const chained = await orchestrator.wakes.schedule(
-        (await store.getSession(session.id))!, (await store.getRun(resumed.runId))!, "Check later", { delaySeconds: 60 })
-      assert.ok(chained.dueAt)
-      assert.match(chained.notice ?? "", /without the owner's access/)
-      resumed.finish()
-      for (let i = 0; i < 400 && !(await store.getRun(resumed.runId))?.finishedAt; i++) {
-        await new Promise(resolve => setTimeout(resolve, 5))
+      // Repeated checks chain one-shot timers, so each link keeps the owner's access.
+      let previous = resumed
+      for (const count of [3, 4]) {
+        const chained = await orchestrator.wakes.schedule(
+          (await store.getSession(session.id))!, (await store.getRun(previous.runId))!, "Check later", { delaySeconds: 60 })
+        assert.ok(chained.dueAt)
+        previous.finish()
+        for (let i = 0; i < 400 && !(await store.getRun(previous.runId))?.finishedAt; i++) {
+          await new Promise(resolve => setTimeout(resolve, 5))
+        }
+        await orchestrator.wakes.tick(new Date(chained.dueAt))
+        const link = await next(count)
+        assert.equal(chained.notice, undefined)
+        assert.ok(link.prompt.includes("keeps the access of the conversation"))
+        assert.doesNotMatch(link.prompt, /without the owner's access/)
+        assert.equal(link.initiatorUserId, userId)
+        assert.ok(link.gatewayMcpToken)
+        assert.ok(link.skills?.token)
+        assert.ok(link.computerKey)
+        assert.equal(!!link.sessionLookup, personal)
+        previous = link
       }
-      await orchestrator.wakes.tick(new Date(chained.dueAt))
-      const restricted = await next(3)
-      assert.ok(restricted.prompt.includes("not new authorization"))
-      assert.match(restricted.prompt, /without the owner's access/)
-      assert.equal(restricted.orchestration, undefined)
-      assert.equal(restricted.delegation, undefined)
-      assert.equal(restricted.gatewayMcpToken, undefined)
-      assert.equal(restricted.skills, undefined)
-      assert.equal(restricted.computerKey, undefined)
-      assert.equal(restricted.sessionLookup, undefined)
-      restricted.finish()
+      previous.finish()
     })
   }
 
@@ -939,7 +1103,7 @@ describe("delegated LiteLLM sign-in", () => {
     }
     assert.equal((await post({ model: "vision" }, key, primary)).statusCode, 401)
     assert.equal((await post({ model: "vision", api_base: "https://example.test" })).statusCode, 400)
-    assert.equal((await post({})).statusCode, 400)
+    assert.equal((await post({ model: 1 })).statusCode, 400)
     assert.equal((await post({ model: "blocked" })).statusCode, 403)
     assert.equal(calls.length, 0)
     const input = [{ role: "user", content: ["one", "two"].map(image_url => ({ type: "input_image", image_url })) }]

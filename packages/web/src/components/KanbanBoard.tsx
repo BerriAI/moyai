@@ -3,6 +3,7 @@ import { DropdownMenu } from "radix-ui"
 import {
   Archive,
   Bot,
+  Check,
   CircleAlert,
   CircleCheck,
   CircleDot,
@@ -10,54 +11,60 @@ import {
   Ellipsis,
   Folder,
   FolderInput,
+  FolderPlus,
   GitBranch,
-  Inbox,
+  GitPullRequest,
   Layers,
+  Minimize2,
   ListFilter,
   LoaderCircle,
   MessageSquare,
   Pencil,
   Plus,
   Slack,
-  Star,
+  SquarePen,
   Trash2,
   X,
 } from "lucide-react"
 import type { HarnessEntry, ManualBoardStage, ReasoningEffort, Session, SessionFolder } from "@moyai/shared"
+import { archiveAfterDays, subscribeArchiveAfter } from "../archivePreference"
 import { Button } from "@/components/ui/button"
 import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
-import { draftSessionOptions, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
+import { draftSessionOptions, modelLabel, modelsForHarness, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
+import { IncognitoIcon } from "./Incognito"
 import { EffortSelect } from "./EffortSelect"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
-import { SlackSyncAction, type OrganizationAction } from "./SessionHistory"
+import { prStates, SlackSyncAction, UnseenDot, useMinuteClock, type OrganizationAction } from "./SessionHistory"
 import { SlackSessions } from "./SlackThread"
+import { UnseenSessions } from "../desktop"
+import { usePhone } from "../phone"
 import {
   boardTasks,
+  cardNote,
   canMoveToStage,
   defaultFolderForNewTask,
   filterBoardTasks,
   formatRelativeTime,
   groupBoardColumns,
-  groupBoardByProject,
   isStaleNeedsInput,
   isWorkingStatus,
-  PRIMARY_COLUMNS,
+  liveBoardTask,
   resolveBoardScope,
   scopeHeading,
   summarizeBoard,
-  type BoardLayout,
   type BoardScope,
   type BoardSummary,
   type KanbanTask,
 } from "./kanbanState"
+import { MuteAction, MutedBell } from "./Notifications"
 import "./kanban.css"
 
 const DRAG_MIME = "text/x-moyai-session-id"
+const FINISHED_PREVIEW = 6
 const stageActions = [
   { stage: "done", label: "Mark done", Icon: CircleCheck },
-  { stage: "backlog", label: "Move to backlog", Icon: Inbox },
-  { stage: "in_review", label: "Move to review", Icon: CircleDot },
+  { stage: "in_review", label: "Move to Open PRs", Icon: GitPullRequest },
 ] as const satisfies readonly { stage: ManualBoardStage; label: string; Icon: typeof CircleCheck }[]
 
 function harnessDisplayName(harnessId: string, harnesses: HarnessEntry[]): string {
@@ -66,21 +73,22 @@ function harnessDisplayName(harnessId: string, harnesses: HarnessEntry[]): strin
   return harnessId.split("-").map(part => part ? part[0].toUpperCase() + part.slice(1) : "").join(" ")
 }
 
-function shortTaskKey(sessionId: string): string {
-  const cleaned = sessionId.replace(/^sess[-_]?/i, "").replace(/[^a-zA-Z0-9]/g, "")
-  return `MOY-${(cleaned.slice(0, 4) || sessionId.slice(0, 4)).toUpperCase()}`
+/** A pointer release that ends a text selection is a copy gesture, not an activation.
+    A keyboard activation (click detail 0) always acts, whatever selection is left on the page. */
+function selectionClick(event: React.MouseEvent): boolean {
+  if (!event.detail) return false
+  const selection = window.getSelection()
+  return Boolean(selection && !selection.isCollapsed)
 }
 
 function ColumnIcon({ id }: { id: KanbanTask["column"] }) {
   switch (id) {
-    case "backlog":
-      return <Inbox size={14} className="kanban-col-icon" data-tone="muted" aria-hidden />
     case "in_progress":
       return <CircleDot size={14} className="kanban-col-icon" data-tone="active" aria-hidden />
     case "needs_input":
       return <CircleAlert size={14} className="kanban-col-icon" data-tone="warning" aria-hidden />
     case "in_review":
-      return <CircleDot size={14} className="kanban-col-icon" data-tone="ready" aria-hidden />
+      return <GitPullRequest size={14} className="kanban-col-icon" data-tone="ready" aria-hidden />
     case "done":
       return <CircleCheck size={14} className="kanban-col-icon" data-tone="done" aria-hidden />
     case "archived":
@@ -88,139 +96,10 @@ function ColumnIcon({ id }: { id: KanbanTask["column"] }) {
   }
 }
 
-export function BoardSidebarContent({
-  folders,
-  summary,
-  scope,
-  onSelectScope,
-  onAction,
-  onMoveToFolder,
-  onOrganized,
-}: {
-  folders: SessionFolder[]
-  summary: BoardSummary
-  scope: BoardScope
-  onSelectScope: (scope: BoardScope) => void
-  onAction: (action: OrganizationAction) => void
-  onMoveToFolder: (sessionId: string, folderId: string | null) => Promise<void>
-  onOrganized: () => Promise<void>
-}) {
-  const [dropTarget, setDropTarget] = React.useState<string | null>(null)
-  const [defaultError, setDefaultError] = React.useState("")
-  const [changingDefault, setChangingDefault] = React.useState(false)
-
-  async function changeDefault(folder: SessionFolder) {
-    setDefaultError("")
-    setChangingDefault(true)
-    try {
-      await api.setDefaultFolder(folder.id, !folder.isDefault)
-      await onOrganized()
-    } catch (err) {
-      setDefaultError(errorMessage(err))
-    } finally {
-      setChangingDefault(false)
-    }
-  }
-
-  function handleDragOver(targetKey: string, event: React.DragEvent) {
-    if (!event.dataTransfer.types.includes(DRAG_MIME) && !event.dataTransfer.types.includes("text/plain")) return
-    event.preventDefault()
-    event.dataTransfer.dropEffect = "move"
-    if (dropTarget !== targetKey) setDropTarget(targetKey)
-  }
-
-  function handleDrop(folderId: string | null, event: React.DragEvent) {
-    event.preventDefault()
-    setDropTarget(null)
-    const sessionId = event.dataTransfer.getData(DRAG_MIME) || event.dataTransfer.getData("text/plain")
-    if (sessionId) void onMoveToFolder(sessionId, folderId)
-  }
-
-  return <div className="board-nav-section board-nav-projects" role="group" aria-label="Projects">
-      <div className="board-nav-label">
-        <span>Projects</span>
-        <button className="board-nav-add" aria-label="New project" title="New project" onClick={() => onAction({ kind: "New folder" })}>
-          <Plus size={14} aria-hidden />
-        </button>
-      </div>
-      <div className="board-nav-item">
-        <button className="sidebar-link" aria-current={scope.kind === "all" ? "page" : undefined}
-          onClick={() => onSelectScope({ kind: "all" })}>
-          <Layers size={15} aria-hidden /><span>All projects</span><small>{summary.counts.all}</small>
-        </button>
-      </div>
-      {defaultError && <ErrorNotice>{defaultError}</ErrorNotice>}
-          {folders.map(folder => {
-            const selected = scope.kind === "project" && scope.folderId === folder.id
-            const count = summary.counts.byFolder[folder.id] ?? 0
-            const needsInput = summary.counts.needsInputByFolder[folder.id] ?? 0
-            return (
-              <div
-                className="board-nav-item has-menu"
-                key={folder.id}
-                data-drop-target={dropTarget === folder.id || undefined}
-                onDragOver={event => handleDragOver(folder.id, event)}
-                onDragLeave={() => setDropTarget(current => current === folder.id ? null : current)}
-                onDrop={event => handleDrop(folder.id, event)}
-              >
-                <button
-                  className="sidebar-link"
-                  aria-current={selected ? "page" : undefined}
-                  onClick={() => onSelectScope({ kind: "project", folderId: folder.id })}
-                  title={folder.name}
-                >
-                  <Folder size={15} aria-hidden />
-                  <span>{folder.name}</span>
-                  {folder.isDefault && <Star size={12} aria-label="Default project" />}
-                  {needsInput > 0 && <small className="board-needs-input" aria-label={`${needsInput} need input`} title={`${needsInput} need input`}>{needsInput}</small>}
-                  <small>{count}</small>
-                </button>
-                <DropdownMenu.Root>
-                  <DropdownMenu.Trigger className="session-actions board-project-menu" aria-label={`Actions for project ${folder.name}`}>
-                    <Ellipsis size={15} />
-                  </DropdownMenu.Trigger>
-                  <DropdownMenu.Portal>
-                    <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
-                      <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename folder", folder })}>
-                        <Pencil size={15} />Rename project
-                      </DropdownMenu.Item>
-                      <DropdownMenu.Item disabled={changingDefault} onSelect={() => void changeDefault(folder)}>
-                        <Star size={15} />{folder.isDefault ? "Unset default" : "Set as default"}
-                      </DropdownMenu.Item>
-                      <DropdownMenu.Item data-danger onSelect={() => onAction({ kind: "Delete folder", folder })}>
-                        <Trash2 size={15} />Delete project
-                      </DropdownMenu.Item>
-                    </DropdownMenu.Content>
-                  </DropdownMenu.Portal>
-                </DropdownMenu.Root>
-              </div>
-            )
-          })}
-          <div
-            className="board-nav-item"
-            data-drop-target={dropTarget === "__unassigned__" || undefined}
-            onDragOver={event => handleDragOver("__unassigned__", event)}
-            onDragLeave={() => setDropTarget(current => current === "__unassigned__" ? null : current)}
-            onDrop={event => handleDrop(null, event)}
-          >
-            <button
-              className="sidebar-link"
-              aria-current={scope.kind === "unassigned" ? "page" : undefined}
-              onClick={() => onSelectScope({ kind: "unassigned" })}
-            >
-              <Inbox size={15} aria-hidden />
-              <span>No project</span>
-              <small>{summary.counts.unassigned}</small>
-            </button>
-          </div>
-    </div>
-}
-
 function KanbanCard({
   task,
   harnesses,
   showProjectTag,
-  layout,
   pending,
   dragging,
   onDragTask,
@@ -229,12 +108,12 @@ function KanbanCard({
   onAction,
   onDelete,
   onMoveStage,
+  onAcknowledge,
   onStart,
 }: {
   task: KanbanTask
   harnesses: HarnessEntry[]
   showProjectTag: boolean
-  layout: BoardLayout
   pending: boolean
   dragging: boolean
   onDragTask: (id: string | null) => void
@@ -243,27 +122,81 @@ function KanbanCard({
   onAction: (action: OrganizationAction) => void
   onDelete: (session: Session) => void
   onMoveStage: (session: Session, stage: ManualBoardStage) => void
+  onAcknowledge: (session: Session) => void
   onStart: (session: Session) => void
 }) {
   const { session, title, isSlack, folderName } = task
   const isChild = Boolean(session.parentSessionId)
   const isBotTask = Boolean(session.botId && !session.isBotChat)
-  const SourceIcon = isChild ? GitBranch : isSlack ? Slack : isBotTask ? Bot : MessageSquare
+  const SourceIcon = isChild ? GitBranch : session.incognito ? IncognitoIcon : isSlack ? Slack : isBotTask ? Bot : MessageSquare
   const agentName = harnessDisplayName(session.harnessId, harnesses)
-  const working = isWorkingStatus(session.status)
-  const statusLabel = working ? "Working" : session.status === "waiting_approval" ? "Approval" :
-    session.status === "failed" ? "Failed" : session.status === "paused" ? "Paused" :
-    session.status === "archived" ? "Archived" : "Idle"
-  const statusTone = working ? "active" : session.status === "waiting_approval" ? "warning" :
-    session.status === "failed" ? "danger" : "muted"
+  // A card reads as live exactly when its placement says so: a goal or an awaited child holds it in
+  // Working between turns, while hand stages, approval, failure and the archive keep their own labels.
+  const working = liveBoardTask(task)
   const updated = new Date(session.updatedAt)
-  const list = layout === "list"
+  const note = cardNote(task)
+  const time = <time className="kanban-card-time" dateTime={session.updatedAt} title={updated.toLocaleString()}>
+    {formatRelativeTime(updated)}
+  </time>
+  const agent = <span className="kanban-card-agent" title={agentName}>
+    <HarnessLogo harnessId={session.harnessId} size={13} />
+  </span>
+  const project = showProjectTag && folderName && session.folderId && (
+    <button className="kanban-project-link" onClick={() => onSelectProject(session.folderId!)} title={`Project: ${folderName}`}>
+      <span>·</span>
+      <span>{folderName}</span>
+    </button>
+  )
+  // A disabled button loses pointer events, so the wrapper keeps a click during a start from reaching the card's onOpen.
+  // A session archived by hand doesn't offer its draft, matching the session view; one merely tucked away by age still does.
+  const start = !!session.backlogDraft && session.status !== "archived" && <span onClick={event => event.stopPropagation()}>
+    <Button size="sm" variant="secondary" disabled={pending} onClick={() => onStart(session)}>Start</Button>
+  </span>
+  const menu = <DropdownMenu.Root>
+    <DropdownMenu.Trigger className="kanban-card-menu" aria-label={`Actions for ${title}`}>
+      <Ellipsis size={14} />
+    </DropdownMenu.Trigger>
+    <DropdownMenu.Portal>
+      <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
+        <DropdownMenu.Item onSelect={() => onOpen(session.id)}>
+          <MessageSquare size={15} />Open session
+        </DropdownMenu.Item>
+        {stageActions.filter(({ stage }) => stage !== task.column && canMoveToStage(session, stage)).map(({ stage, label, Icon }) => (
+          <DropdownMenu.Item key={stage} disabled={pending} onSelect={() => onMoveStage(session, stage)}>
+            <Icon size={15} />{label}
+          </DropdownMenu.Item>
+        ))}
+        <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}>
+          <Pencil size={15} />Rename session
+        </DropdownMenu.Item>
+        <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}>
+          <FolderInput size={15} />Move to project
+        </DropdownMenu.Item>
+        <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
+        {!isChild && <MuteAction kind="session" id={session.id} />}
+        <DropdownMenu.Item data-danger onSelect={() => onDelete(session)}>
+          <Trash2 size={15} />Delete session
+        </DropdownMenu.Item>
+      </DropdownMenu.Content>
+    </DropdownMenu.Portal>
+  </DropdownMenu.Root>
+  // A press starting on card text disarms dragging for that gesture, so the text stays selectable and copyable.
+  const [dragArmed, setDragArmed] = React.useState(true)
 
   return (
     <article
-      className={list ? "kanban-card kanban-list-row" : "kanban-card"}
-      draggable={!pending && task.column !== "archived"}
+      className="kanban-card"
+      draggable={dragArmed && !pending && task.column !== "archived"}
       data-dragging={dragging || undefined}
+      onPointerDown={event => setDragArmed(
+        !(event.target as HTMLElement).closest(".kanban-card-title, .kanban-pr, .kanban-card-agent, .kanban-card-reason"),
+      )}
+      // The whole card opens the session (and the view returns to the list); inner controls keep their own actions.
+      onClick={event => {
+        if ((event.target as HTMLElement).closest("button, a, [role='menu'], input")) return
+        if (selectionClick(event)) return
+        onOpen(session.id)
+      }}
       onDragStart={event => {
         onDragTask(session.id)
         event.dataTransfer.setData(DRAG_MIME, session.id)
@@ -273,88 +206,44 @@ function KanbanCard({
       onDragEnd={() => onDragTask(null)}
     >
       <div className="kanban-card-meta">
-        {list ? <span aria-label={PRIMARY_COLUMNS.find(column => column.id === task.column)?.label ?? "Archived"}
-          title={PRIMARY_COLUMNS.find(column => column.id === task.column)?.label ?? "Archived"}><ColumnIcon id={task.column} /></span>
-        : <span className="kanban-card-key">
-          <SourceIcon size={11} aria-hidden />
-          <span>{shortTaskKey(session.id)}</span>
-        </span>}
+        <span className="kanban-card-footer-left"><SourceIcon size={12} aria-hidden />{agent}{project}</span>
         <div className="kanban-card-meta-right">
-          {isStaleNeedsInput(task) && <span className="kanban-status-tag" data-tone="warning" title="Needs input for at least 24 hours">
+          {isStaleNeedsInput(task) && <span className="kanban-status-tag" data-tone="warning" title="Waiting on you for at least 24 hours">
             <Clock3 size={11} aria-hidden />24h+
           </span>}
-          {!list && <span className="kanban-status-tag" data-tone={statusTone}>
-            {working && <LoaderCircle size={11} className="spinning" aria-hidden />}
-            {statusLabel}
-          </span>}
+          {working ? <span className="kanban-status-tag" data-tone="active">
+            <LoaderCircle size={11} className="spinning" aria-hidden />
+            {!isWorkingStatus(session.status) && session.goal?.state === "verifying" ? "Verifying" : "Working"}
+          </span> : time}
+          {menu}
         </div>
       </div>
 
       <div className="kanban-card-content">
-        <button className="kanban-card-title" onClick={() => onOpen(session.id)} title={title}>
-          {title}
+        <button className="kanban-card-title" onClick={event => { if (!selectionClick(event)) onOpen(session.id) }} title={title}>
+          <span>{title}</span><MutedBell kind="session" id={session.id} /><UnseenDot id={session.id} />
         </button>
+        {note && <p className="kanban-card-reason">{note}</p>}
         {!!session.pullRequests?.length && <div className="kanban-prs">{session.pullRequests.map(pr => {
           const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")
-          return <a className="kanban-pr" key={`${pr.repository}#${pr.prNumber}`}
+          const { Icon } = prStates[pr.status as keyof typeof prStates] ?? prStates.open
+          return <a className="kanban-pr" data-state={pr.status} key={`${pr.repository}#${pr.prNumber}`}
             href={`https://github.com/${repositoryPath}/pull/${pr.prNumber}`}
+            onClick={event => { if (selectionClick(event)) event.preventDefault() }}
             title={`Pull request · ${pr.status}`} target="_blank" rel="noopener noreferrer">
-            <GitBranch size={12} aria-hidden />{pr.repository}#{pr.prNumber}
+            <Icon size={12} aria-hidden />{pr.repository}#{pr.prNumber}{pr.status !== "open" && ` ${pr.status}`}
           </a>
         })}</div>}
       </div>
 
-      <div className="kanban-card-footer">
-        <div className="kanban-card-footer-left">
-          <span className="kanban-card-agent" title={agentName}>
-            <HarnessLogo harnessId={session.harnessId} size={13} />
-            <span>{agentName}</span>
-          </span>
-          {showProjectTag && folderName && session.folderId && (
-            <button
-              className="kanban-project-link"
-              onClick={() => onSelectProject(session.folderId!)}
-              title={`Project: ${folderName}`}
-            >
-              <span>·</span>
-              <span>{folderName}</span>
-            </button>
-          )}
-        </div>
-        <time className="kanban-card-time" dateTime={session.updatedAt} title={updated.toLocaleString()}>
-          {formatRelativeTime(updated)}
-        </time>
-        {task.column === "backlog" && <Button size="sm" variant="secondary" disabled={pending} onClick={() => onStart(session)}>Start</Button>}
-        <div className="kanban-task-actions">
-          <DropdownMenu.Root>
-            <DropdownMenu.Trigger className="kanban-card-menu" aria-label={`Actions for ${title}`}>
-              <Ellipsis size={14} />
-            </DropdownMenu.Trigger>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
-                <DropdownMenu.Item onSelect={() => onOpen(session.id)}>
-                  <MessageSquare size={15} />Open task
-                </DropdownMenu.Item>
-                {stageActions.filter(({ stage }) => stage !== task.column && canMoveToStage(session, stage)).map(({ stage, label, Icon }) => (
-                  <DropdownMenu.Item key={stage} disabled={pending} onSelect={() => onMoveStage(session, stage)}>
-                    <Icon size={15} />{label}
-                  </DropdownMenu.Item>
-                ))}
-                <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}>
-                  <Pencil size={15} />Rename task
-                </DropdownMenu.Item>
-                <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to folder", session })}>
-                  <FolderInput size={15} />Move to project
-                </DropdownMenu.Item>
-                <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
-                <DropdownMenu.Item data-danger onSelect={() => onDelete(session)}>
-                  <Trash2 size={15} />Delete task
-                </DropdownMenu.Item>
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
-        </div>
-      </div>
+      {(task.column === "needs_input" || start) && <div className="kanban-card-footer">
+        {start || <Button size="sm" variant="secondary" aria-label={`Open ${title}`} onClick={() => onOpen(session.id)}>Open</Button>}
+        {task.column === "needs_input"
+          ? <button className="kanban-card-menu" aria-label={`Acknowledge: ${title}`} title="Acknowledge"
+            disabled={pending} onClick={() => onAcknowledge(session)}><Check size={15} aria-hidden /></button>
+          : canMoveToStage(session, "done") && <button className="kanban-card-menu" aria-label={`Mark done: ${title}`} title="Mark done"
+            disabled={pending} onClick={() => onMoveStage(session, "done")}><Check size={15} aria-hidden /></button>}
+      </div>}
     </article>
   )
 }
@@ -386,7 +275,7 @@ function NewTaskDialog({
   modelError: string
   signedIn: boolean
   onFolderCreated: (folder: SessionFolder) => void
-  onCreated: (session: Session, folderCreated: boolean, backlog: boolean) => Promise<void>
+  onCreated: (session: Session, folderCreated: boolean) => Promise<void>
 }) {
   const [prompt, setPrompt] = React.useState("")
   const [folderChoice, setFolderChoice] = React.useState<string>(defaultFolderId ?? "")
@@ -407,7 +296,7 @@ function NewTaskDialog({
     setNewFolderName("")
     setPendingFolder(null)
     setDraftChoice(undefined)
-    setDraftEffort(null)
+    setDraftEffort(defaultEffort)
     setError("")
     setBusy(false)
     createdFolderIdRef.current = null
@@ -427,7 +316,9 @@ function NewTaskDialog({
     setDraftChoice(current => ({ ...current, modelId: next }))
   }
   const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
-  React.useEffect(() => setDraftEffort(null), [selectedModel])
+  // A task on the Settings default's model starts at the effort saved with that default.
+  const defaultEffort = selectedModel === defaults?.modelId ? defaults.reasoningEffort ?? null : null
+  React.useEffect(() => setDraftEffort(defaultEffort), [selectedModel, defaultEffort])
 
   const folderOptions = React.useMemo(() => {
     if (!pendingFolder || folders.some(folder => folder.id === pendingFolder.id)) return folders
@@ -439,7 +330,7 @@ function NewTaskDialog({
   const needsNewFolder = folderChoice === "__new__"
   const disabled = busy || catalogLoading || !prompt.trim() || (needsNewFolder && !newFolderName.trim())
 
-  async function submit(backlog: boolean) {
+  async function submit() {
     if (disabled) return
     setBusy(true)
     setError("")
@@ -463,10 +354,9 @@ function NewTaskDialog({
         modelId: options.modelId,
         ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId,
-        ...(backlog && { boardStage: "backlog" }),
         operationKey: `op-${crypto.randomUUID()}`,
       })
-      await onCreated(created.session, folderCreated, backlog)
+      await onCreated(created.session, folderCreated)
       onOpenChange(false)
     } catch (err) {
       setError(errorMessage(err))
@@ -483,16 +373,15 @@ function NewTaskDialog({
       open={open}
       onOpenChange={next => { if (!next && !busy) onOpenChange(false) }}
       title="New task"
-      description="Start work now or save the task to start later."
+      description="Describe the task and start it right away."
       footer={<>
         <Button variant="ghost" disabled={busy} onClick={() => onOpenChange(false)}>Cancel</Button>
-        <Button variant="secondary" type="button" disabled={disabled} onClick={() => void submit(true)}>Add to backlog</Button>
         <Button form="kanban-new-task" type="submit" disabled={disabled}>
           {busy ? "Saving…" : "Start task"}
         </Button>
       </>}
     >
-      <form id="kanban-new-task" className="management-form" onSubmit={event => { event.preventDefault(); void submit(false) }}>
+      <form id="kanban-new-task" className="management-form" onSubmit={event => { event.preventDefault(); void submit() }}>
         <Field label="Task prompt">
           <textarea
             autoFocus
@@ -563,7 +452,7 @@ function NewTaskDialog({
               onChange={event => selectModel(event.target.value)}
             >
               {!selectedModel && <option value="" disabled>Select a model…</option>}
-              {models.map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
+              {modelsForHarness(models, harnessId).map(item => <option key={item.id} value={item.id}>{modelLabel(item.id)}</option>)}
             </select>
           </Field>
         )}
@@ -592,12 +481,11 @@ export function KanbanBoard({
   scope,
   search,
   harnessFilter,
-  layout,
-  sidebarCollapsed,
+  onDock,
+  onNewSession,
   onSelectScope,
   onSearchChange,
   onHarnessFilterChange,
-  onLayoutChange,
   onClearFilters,
   onOpenSession,
   onOrganized,
@@ -617,12 +505,13 @@ export function KanbanBoard({
   scope: BoardScope
   search: string
   harnessFilter: string | null
-  layout: BoardLayout
-  sidebarCollapsed: boolean
+  /** Returns to the docked sessions list, restoring the session that was open. */
+  onDock?: () => void
+  /** Opens the home composer, the same place the list's New session goes. */
+  onNewSession?: () => void
   onSelectScope: (scope: BoardScope) => void
   onSearchChange: (search: string) => void
   onHarnessFilterChange: (agent: string | null) => void
-  onLayoutChange: (layout: BoardLayout) => void
   onClearFilters: () => void
   onOpenSession: (id: string) => void
   onOrganized: () => Promise<void>
@@ -633,8 +522,13 @@ export function KanbanBoard({
   const slack = React.useContext(SlackSessions)
   const [filtersOpen, setFiltersOpen] = React.useState(false)
   const [showArchived, setShowArchived] = React.useState(false)
+  const [showFinished, setShowFinished] = React.useState(false)
   const [creating, setCreating] = React.useState(false)
-  const [notice, setNotice] = React.useState<{ session: Session; backlog: boolean } | null>(null)
+  // A phone shows one column at a time, with tabs that follow the swipe.
+  const phone = usePhone()
+  const boardScroll = React.useRef<HTMLDivElement>(null)
+  const [shownColumn, setShownColumn] = React.useState(0)
+  const [notice, setNotice] = React.useState<{ session: Session } | null>(null)
   const [moveError, setMoveError] = React.useState("")
   const [dropStage, setDropStage] = React.useState<ManualBoardStage | null>(null)
   const [draggedTaskId, setDraggedTaskId] = React.useState<string | null>(null)
@@ -662,24 +556,33 @@ export function KanbanBoard({
     void changeTask(session, () => api.editSession(session.id, { boardStage: stage }))
   }
 
+  function acknowledge(session: Session) {
+    void changeTask(session, () => api.editSession(session.id, { acknowledge: session.needsYou! }))
+  }
+
   function startTask(session: Session) {
     const draft = session.backlogDraft
     if (!draft) return onOpenSession(session.id)
     void changeTask(session, async () => {
       await startBacklogTask(session.id, draft)
-      setNotice({ session, backlog: false })
+      setNotice({ session })
     })
   }
 
   const resolvedScope = React.useMemo(() => resolveBoardScope(scope, folders), [scope, folders])
-  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack), [sessions, folders, slack])
+  // The configured auto-archive window moves tasks in and out of the archived column,
+  // the shared minute clock ages quiet sessions across the deadline even when no new data arrives,
+  // and an unread update keeps a session visible, like the sidebar keeping unseen families out of its Archive.
+  const archiveAfter = React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays)
+  const clock = useMinuteClock()
+  const unseen = React.useContext(UnseenSessions)
+  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack, clock, unseen), [sessions, folders, slack, archiveAfter, clock, unseen])
   const summary = React.useMemo(() => summarizeBoard(allTasks, folders), [allTasks, folders])
   const visibleTasks = React.useMemo(
     () => filterBoardTasks(allTasks, resolvedScope, search, harnessFilter, showArchived),
     [allTasks, resolvedScope, search, harnessFilter, showArchived],
   )
   const columns = React.useMemo(() => groupBoardColumns(visibleTasks), [visibleTasks])
-  const projectGroups = React.useMemo(() => groupBoardByProject(visibleTasks, folders), [visibleTasks, folders])
   const draggedTask = draggedTaskId ? visibleTasks.find(task => task.session.id === draggedTaskId) : undefined
 
   const title = scopeHeading(resolvedScope, folders)
@@ -710,22 +613,26 @@ export function KanbanBoard({
   }
 
   function renderTask(task: KanbanTask) {
-    return <KanbanCard key={task.session.id} task={task} harnesses={harnesses} layout={layout}
-      pending={pending.has(task.session.id)} showProjectTag={layout === "board" && resolvedScope.kind === "all"}
+    return <KanbanCard key={task.session.id} task={task} harnesses={harnesses}
+      pending={pending.has(task.session.id)} showProjectTag={resolvedScope.kind === "all"}
       dragging={draggedTaskId === task.session.id} onDragTask={id => { setDraggedTaskId(id); setDropStage(null) }}
       onOpen={onOpenSession} onSelectProject={folderId => onSelectScope({ kind: "project", folderId })}
-      onAction={onAction} onDelete={onDeleteSession} onMoveStage={moveStage} onStart={startTask} />
+      onAction={onAction} onDelete={onDeleteSession} onMoveStage={moveStage} onAcknowledge={acknowledge} onStart={startTask} />
   }
 
   return (
-    <section className="kanban-panel" aria-label="Task board">
+    <section className="kanban-panel" aria-label="Sessions">
       <header className="kanban-header">
         <div className="kanban-heading">
-          {resolvedScope.kind === "project" ? <Folder size={15} aria-hidden /> : <Layers size={15} aria-hidden />}
-          <h1>{title}</h1>
+          {/* Same corner as the list's Expand control, so full screen and docked toggle in one spot. */}
+          {onDock && <Button size="sm" variant="secondary" onClick={onDock} title="Back to the docked list">
+            <Minimize2 size={13} aria-hidden />Dock
+          </Button>}
+          {/* The project picker already shows the name, so the heading is for screen readers. */}
+          <h1 className="sr-only">{title}</h1>
           <select
             aria-label="Filter by project"
-            className={`kanban-scope-select ${sidebarCollapsed ? "visible" : ""}`}
+            className="kanban-scope-select visible"
             value={scopeSelectValue(resolvedScope)}
             onChange={event => handleScopeSelect(event.target.value)}
           >
@@ -737,13 +644,17 @@ export function KanbanBoard({
             ))}
             <option value="unassigned">No project ({summary.counts.unassigned})</option>
           </select>
+          <button type="button" className="kanban-filter-toggle" title="New project" aria-label="New project"
+            onClick={() => onAction({ kind: "New project" })}>
+            <FolderPlus size={14} aria-hidden />
+          </button>
           <button
             type="button"
             className="kanban-filter-toggle"
             aria-label="Toggle filters"
             aria-expanded={filtersOpen}
             data-active={hasFilters || undefined}
-            title="Filter tasks"
+            title="Filter sessions"
             onClick={() => setFiltersOpen(open => !open)}
           >
             <ListFilter size={14} aria-hidden />
@@ -751,10 +662,6 @@ export function KanbanBoard({
         </div>
 
         <div className="kanban-header-actions">
-          <div className="kanban-layout" role="group" aria-label="Board layout">
-            <button type="button" aria-pressed={layout === "board"} onClick={() => onLayoutChange("board")}>Board</button>
-            <button type="button" aria-pressed={layout === "list"} onClick={() => onLayoutChange("list")}>List</button>
-          </div>
           {summary.workingCount > 0 && (
             <span className="kanban-working-pill">
               <span className="kanban-working-logos" aria-hidden>
@@ -763,6 +670,9 @@ export function KanbanBoard({
               <span>{summary.workingCount} {summary.workingCount === 1 ? "task" : "tasks"} working</span>
             </span>
           )}
+          {onNewSession && <Button size="sm" variant="secondary" onClick={onNewSession}>
+            <SquarePen size={14} />New session
+          </Button>}
           <Button size="sm" onClick={() => setCreating(true)}>
             <Plus size={14} />New task
           </Button>
@@ -771,7 +681,7 @@ export function KanbanBoard({
 
       {filtersOpen && (
         <div className="kanban-toolbar">
-          <SearchField value={search} onChange={onSearchChange} placeholder="Search tasks" />
+          <SearchField value={search} onChange={onSearchChange} placeholder="Search sessions" />
 
           {filterHarnessIds.length > 0 && (
             <div className="kanban-harness-filters" role="group" aria-label="Filter by harness">
@@ -811,9 +721,9 @@ export function KanbanBoard({
       {moveError && <ErrorNotice>{moveError}</ErrorNotice>}
       {notice && (
         <div className="kanban-banner" role="status">
-          <span>{notice.backlog ? "Added to backlog:" : "Started"} “{notice.session.title}”.</span>
+          <span>Started “{notice.session.title}”.</span>
           <div className="kanban-banner-actions">
-            <Button size="sm" variant="secondary" onClick={() => onOpenSession(notice.session.id)}>Open task</Button>
+            <Button size="sm" variant="secondary" onClick={() => onOpenSession(notice.session.id)}>Open session</Button>
             <Button size="sm" variant="ghost" onClick={() => setNotice(null)}>Dismiss</Button>
           </div>
         </div>
@@ -824,7 +734,7 @@ export function KanbanBoard({
           {hasFilters ? (
             <EmptyState
               icon={Layers}
-              title="No matching tasks"
+              title="No matching sessions"
               description="Try a different search term or clear your harness filter."
             >
               <Button variant="secondary" onClick={clearFilters}>
@@ -834,10 +744,10 @@ export function KanbanBoard({
           ) : (
             <EmptyState
               icon={resolvedScope.kind === "project" ? Folder : Layers}
-              title={resolvedScope.kind === "project" ? `No tasks in ${title} yet` : "No tasks yet"}
+              title={resolvedScope.kind === "project" ? `No sessions in ${title} yet` : "No sessions yet"}
               description={resolvedScope.kind === "project"
-                ? "Start a new task in this project, or drag an existing task card onto it."
-                : "Start a task now or save it to the backlog for later."}
+                ? "Start a new task in this project, or drag an existing session card onto it."
+                : "Start a task to see it on the board."}
             >
               <Button onClick={() => setCreating(true)}>
                 <Plus size={15} />New task
@@ -845,23 +755,16 @@ export function KanbanBoard({
             </EmptyState>
           )}
         </div>
-      ) : layout === "list" ? (
-        <div className="kanban-board-scroll kanban-list">
-          {projectGroups.filter(group => group.tasks.length > 0).map(group => (
-            <section className="kanban-list-group" key={group.folderId ?? "unassigned"} aria-label={group.name}>
-              <header><h2>{group.name}</h2>
-                <div className="kanban-stage-pills">{PRIMARY_COLUMNS.map(column => (
-                  <span key={column.id} className="kanban-status-tag" data-tone={column.tone}>
-                    <ColumnIcon id={column.id} />{column.label} {group.counts[column.id]}
-                  </span>
-                ))}</div>
-              </header>
-              {group.tasks.map(renderTask)}
-            </section>
-          ))}
-        </div>
       ) : (
-        <div className="kanban-board-scroll">
+        <>
+        {phone && <div className="kanban-tabs" role="group" aria-label="Board columns">
+          {columns.map((column, index) => <button key={column.id} type="button" aria-pressed={index === Math.min(shownColumn, columns.length - 1)}
+            onClick={() => { const board = boardScroll.current; board?.scrollTo({ left: index * board.clientWidth, behavior: "smooth" }) }}>
+            {column.label}<small>{column.tasks.length}</small>
+          </button>)}
+        </div>}
+        <div className="kanban-board-scroll" ref={boardScroll}
+          onScroll={phone ? event => setShownColumn(Math.round(event.currentTarget.scrollLeft / event.currentTarget.clientWidth)) : undefined}>
           <div className="kanban-columns">
             {columns.map(column => {
               const stage = stageActions.find(action => action.stage === column.id)?.stage
@@ -893,28 +796,25 @@ export function KanbanBoard({
                     <h2>{column.label}</h2>
                     <span className="kanban-column-count">{column.tasks.length}</span>
                   </div>
-                  {column.id === "backlog" && (
-                    <button
-                      className="kanban-column-add"
-                      aria-label="New task"
-                      title="New task"
-                      onClick={() => setCreating(true)}
-                    >
-                      <Plus size={14} />
-                    </button>
-                  )}
+                  {column.hint && <p>{column.hint}</p>}
                 </header>
                 <div className="kanban-column-body">
                   {column.tasks.length === 0 ? (
-                    <div className="kanban-column-empty">No tasks</div>
+                    <div className="kanban-column-empty">No sessions</div>
                   ) : (
-                    column.tasks.map(renderTask)
+                    column.tasks.slice(0, column.id === "done" && !showFinished && !hasFilters ? FINISHED_PREVIEW : undefined).map(renderTask)
+                  )}
+                  {column.id === "done" && !hasFilters && column.tasks.length > FINISHED_PREVIEW && (
+                    <button type="button" className="kanban-show-more" aria-expanded={showFinished} onClick={() => setShowFinished(shown => !shown)}>
+                      {showFinished ? "Show fewer" : `Show ${column.tasks.length - FINISHED_PREVIEW} more`}
+                    </button>
                   )}
                 </div>
               </section>
             })}
           </div>
         </div>
+        </>
       )}
 
       <NewTaskDialog
@@ -930,8 +830,8 @@ export function KanbanBoard({
         modelError={modelError}
         signedIn={signedIn}
         onFolderCreated={onFolderCreated}
-        onCreated={async (session, folderCreated, backlog) => {
-          setNotice({ session, backlog })
+        onCreated={async (session, folderCreated) => {
+          setNotice({ session })
           if (folderCreated && session.folderId) {
             onSelectScope({ kind: "project", folderId: session.folderId })
           }

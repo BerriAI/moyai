@@ -109,6 +109,13 @@ it("runs signed preparation before the agent and versions the result in the boun
   ], false, { MOYAI_GIT_READ_RELAY: JSON.stringify({ baseUrl: relayUrl, token: relayToken }) })
   assert.ok(events(withRelay.body).some(event => event.type === "status" && /Workspace preparation completed/.test(event.message)))
   assert.ok(!withRelay.body.includes(relayToken))
+
+  // GitLab hosts are rewritten into the same relay, keeping the host as the first path segment.
+  const withGitLab = await submit([
+    `test "$(git config --get url.${relayUrl}.insteadOf)" = https://github.com/ || exit 1`,
+    `test "$(git config --get url.${relayUrl}gitlab.example.com/.insteadOf)" = https://gitlab.example.com/ || exit 1`,
+  ], false, { MOYAI_GIT_READ_RELAY: JSON.stringify({ baseUrl: relayUrl, token: relayToken, hosts: ["gitlab.example.com"] }) })
+  assert.ok(events(withGitLab.body).some(event => event.type === "status" && /Workspace preparation completed/.test(event.message)))
 })
 
 it("reports failure and timeout without blocking the agent or leaking turn credentials", async t => {
