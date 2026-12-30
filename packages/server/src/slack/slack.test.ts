@@ -15,7 +15,7 @@ import { GatewayLogin, SignInRequired } from "../gateway/login.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerSessionRoutes } from "../routes/sessions.js"
 import { registerSlackRoutes } from "../routes/slack.js"
-import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
+import { platformFailure, SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
 import { writeSessionPreference } from "../session-defaults.js"
 import { ProfileStore } from "../profiles.js"
 import { PostHogFeedback } from "../posthog-feedback.js"
@@ -139,7 +139,8 @@ async function setup(
         const error = params.prompt === "invalid-model"
           ? 'Internal error: API Error: 400 litellm.BadRequestError: BedrockException - {"message":"The provided model identifier is invalid."}'
           : params.prompt === "reclaimed" ? reclaimed
-          : "Internal error: API Error: 400 invalid messages: private request detail"
+          // A harness error that starts like a platform message must not reach Slack.
+          : "The sandbox restarted. Internal error: API Error: 400 invalid messages: private request detail"
         await store.updateRun(run.id, { status: "failed", error, finishedAt: now })
         await store.appendEvent(params.sessionId, run.id, "error", { status: "failed", message: error })
       } else {
@@ -4035,6 +4036,20 @@ test("a turn without a reply tool sends one private notice and keeps its final t
 })
 
 const reclaimed = "The sandbox was reclaimed. The next turn will restore the last checkpoint if one exists."
+
+test("only a complete platform failure message is repeated outside the session", () => {
+  const oom = "Sandbox ran out of memory (4Gi limit); the process was killed."
+  const restarted = "The sandbox restarted before a checkpoint was saved. The workspace was lost."
+  const timedOut = "The turn activity timed out. Review the workspace and any external actions before retrying."
+  for (const text of [reclaimed, oom, restarted, timedOut]) assert.equal(platformFailure(text), text)
+  for (const text of [
+    `${reclaimed} private request detail`,
+    "Sandbox ran out of memory while sending private request detail; the process was killed.",
+    "The sandbox restarted: private request detail",
+    "The turn activity timed out. private request detail",
+    "",
+  ]) assert.equal(platformFailure(text), undefined)
+})
 
 test("a failed turn's private Slack notice names the turn and gives only a cause Moyai worded", async t => {
   const { send, signIn, link, workspace, store, turns, login, starts } = await setup()
