@@ -3959,6 +3959,12 @@ describe("ACP process reuse", () => {
           '"description":"Total time to wait, up to 600 seconds. On timeout the task keeps running."},' +
           '"watch_id":{"type":"string","description":"Resume a pending watch. If it expired or was not found, start a fresh wait."}}}\n' +
           "If your input does not match this schema, correct it and call the tool again.")) } },
+      // A schema longer than the retained error tail leaves a fragment without the note's opening sentence.
+      { name: "mcp__wait__wait_for_task", reason: "tool call failed", errorClass: "mcp.tool_failed", detail: "The call was refused.",
+        terminal: { rawOutput: { error: "The call was refused.\n\nThis tool's input schema was not in your prompt when you called it. " +
+          'The input schema is: {"type":"object","properties":{"pad":{"description":"' + "x".repeat(6000) + '"},"timeout_seconds":{"type":"integer",' +
+          '"description":"On timeout the task keeps running."}}}\n' +
+          "If your input does not match this schema, correct it and call the tool again." } } },
       // A tool the turn's server never registered is not a schema rejection.
       { name: "mcp__orchestration__update_automation", reason: "tool unavailable in this turn", errorClass: "mcp.tool_unavailable",
         terminal: { content: content(output("MCP error -32602: MCP error -32602: Tool update_automation not found")) } },

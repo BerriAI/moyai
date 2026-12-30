@@ -575,8 +575,13 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
   // The appended schema describes the tool and can hold any wording ("On
   // timeout", "not found"), so it is dropped before the text is classified.
-  const nonemptySignals = signals.map(signal => signal && !tool.shell ? signal.replace(APPENDED_INPUT_SCHEMA, "") : signal)
-    .filter((signal): signal is string => !!signal)
+  // A retained tail of the same output can start inside the note, past its
+  // opening sentence, so a signal that is only the end of a dropped note goes too.
+  const schemaNotes: string[] = []
+  const nonemptySignals = signals
+    .map(signal => signal && !tool.shell
+      ? signal.replace(APPENDED_INPUT_SCHEMA, note => { schemaNotes.push(note); return "" }) : signal)
+    .filter((signal): signal is string => !!signal && !schemaNotes.some(note => note.endsWith(signal)))
   const boundedSignals = nonemptySignals.map(signal =>
     signal.length > FAILURE_SIGNAL_WINDOW * 2
       ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
