@@ -62,6 +62,10 @@ async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, r
 // request timeout. The turn then starts as it does when gateway memory is unavailable.
 const TURN_KNOWLEDGE_BUDGET_MS = 3_000
 
+class BudgetExceeded extends Error {
+  constructor() { super("Knowledge lookup exceeded the turn budget") }
+}
+
 // On expiry the signal stops the lookup from sending further gateway requests, and the
 // enclosing span records the outcome so a stalled read is not mistaken for an empty one.
 function withinBudget<T>(read: (budget: AbortSignal) => Promise<T>, budgetMs: number): Promise<T> {
@@ -71,7 +75,7 @@ function withinBudget<T>(read: (budget: AbortSignal) => Promise<T>, budgetMs: nu
   const expired = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       span?.setAttribute("moyai.knowledge.outcome", "budget_exceeded")
-      const error = new Error("Knowledge lookup exceeded the turn budget")
+      const error = new BudgetExceeded()
       budget.abort(error)
       reject(error)
     }, budgetMs)
@@ -81,30 +85,55 @@ function withinBudget<T>(read: (budget: AbortSignal) => Promise<T>, budgetMs: nu
   return Promise.race([work, expired]).finally(() => clearTimeout(timer))
 }
 
+/** Why a turn that should have gateway memory starts without it. Safe to record: a fixed word, never gateway text. */
+export type KnowledgeUnavailable = "budget_exceeded" | "sign_in_required" | "denied" | "not_provisioned" | "space_missing" | "unreachable"
+
+function unavailableReason(error: unknown): KnowledgeUnavailable {
+  if (error instanceof BudgetExceeded) return "budget_exceeded"
+  if (error instanceof SignInRequired) return "sign_in_required"
+  const status = error instanceof AccountError ? error.statusCode : undefined
+  // 503 is bot memory that was never registered with the gateway; see BotKnowledge.forBot.
+  return status === 503 ? "not_provisioned" : status !== undefined && status < 500 ? "denied" : "unreachable"
+}
+
+/**
+ * The knowledge connector for this turn. Undefined when the turn is not offered one or the gateway has no
+ * memory to set up. `unavailable` when the lookup failed, so the turn can say so instead of looking unconfigured.
+ */
 export async function knowledgeAccess(config: AppConfig, store: Store, gateway: LiteLLMGateway, session: Session, run: Run, revision?: string,
   budgetMs = TURN_KNOWLEDGE_BUDGET_MS) {
   const { sandboxId } = session
   const userId = run.initiatorUserId
   if (!sandboxId || !userId || !gateway.login?.connectorRequest) return
+  const unavailable = (reason: KnowledgeUnavailable) => {
+    trace.getActiveSpan()?.setAttribute("moyai.knowledge.outcome", reason)
+    return { unavailable: reason }
+  }
   try {
     const access = await withinBudget(async budget => {
       const access = await forRun(store, gateway, session, run, revision)
       if (!access) return
       budget.throwIfAborted()
       const page = await access.knowledge.search({ scope: access.knowledge.defaultScope, page_size: 1 })
-      if ("setup" in page || !page.spaces.some(s => s.scope === access.knowledge.defaultScope)) return
+      if ("setup" in page) return
+      if (!page.spaces.some(s => s.scope === access.knowledge.defaultScope)) return "space_missing" as const
       return access
     }, budgetMs)
     if (!access) return
+    if (access === "space_missing") return unavailable(access)
     return internalMcpAccess(config, "knowledge", {
       sessionId: session.id, runId: run.id, userId, sandboxId,
       writerEpoch: session.writerEpoch, revision: access.revision, botId: session.botId ?? null,
     })
-  } catch {
+  } catch (error) {
     // A gateway without memory must not prevent an otherwise valid turn.
-    return
+    return unavailable(unavailableReason(error))
   }
 }
+
+/** Told to the agent when the lookup failed, so it does not report a save it could not make. */
+export const knowledgeUnavailablePrompt = "Saved memory is unavailable this turn: the knowledge tools (search_knowledge, save_knowledge) are not attached. " +
+  "If asked to remember or recall something, say that memory is unavailable right now. Never say a fact was saved."
 
 export const KNOWLEDGE_DIR = ".moyai/memories"
 const knowledgeFileScopes = ["personal", "team", "org", "agent"] as const
@@ -145,9 +174,10 @@ export async function knowledgeFiles(store: Store, gateway: LiteLLMGateway, sess
         }
         return { memories, unread }
       }, budgetMs))
-    } catch {
+    } catch (error) {
       // A sender without gateway memory, a failed later page, or a read past the turn
       // budget still rotates out the previous sender's files instead of writing a partial view.
+      trace.getActiveSpan()?.setAttribute("moyai.knowledge.outcome", unavailableReason(error))
       memories = []
       unread = 0
     }

@@ -6,16 +6,17 @@ import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { BotSchema, RunSchema, SessionSchema } from "@moyai/shared"
+import { AccountError } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { BotKnowledge } from "../gateway/bot-knowledge.js"
 import { Knowledge, knowledgeFor } from "../gateway/knowledge.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
-import type { DelegatedGatewayLogin } from "../gateway/login.js"
+import { SignInRequired, type DelegatedGatewayLogin } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
 import { readKnowledgeSkips, writeKnowledgeSkip } from "../response-preferences.js"
 import { SecretBox } from "../workspace/messages.js"
-import { KNOWLEDGE_DIR, knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt, registerKnowledge } from "./knowledge.js"
+import { KNOWLEDGE_DIR, knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt, knowledgeUnavailablePrompt, registerKnowledge } from "./knowledge.js"
 
 const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false" })
 const bot = BotSchema.parse({
@@ -163,6 +164,93 @@ it("uses the deployment connection for native LiteLLM sign-in", async () => {
   assert.equal((await settings.botConnection())?.url, url)
 })
 
+it("provisions bot memory with the deployment credential when the saved connection stores no service token", async () => {
+  const url = "https://gateway.example.test"
+  const deployment = randomUUID()
+  const store = new MemoryStore()
+  const settings = new GatewaySettings({ ...config, authMode: "accounts", litellmApiUrl: url, litellmApiKey: deployment }, store)
+  // People sign in to this gateway themselves, so the saved connection holds no token.
+  settings.current = async () => ({ url, method: "token-exchange" })
+  let reader = ""
+  settings.request = async (connection, path, init) => {
+    assert.equal(connection.url, url)
+    const body = init.body && JSON.parse(String(init.body))
+    if (path === "/v1/memory") {
+      assert.equal(connection.token, reader)
+      return page([agent])
+    }
+    assert.equal(connection.token, deployment)
+    if (path === "/memory/settings") return Response.json({ enabled: true })
+    if (path === "/v1/agents" && !body) return Response.json([])
+    if (path === "/user/update") return Response.json({})
+    if (path === "/key/generate") {
+      reader = body.key
+      return Response.json({ key: reader })
+    }
+    return Response.json({ agent_id: agent.scope_id, agent_name: body.agent_name })
+  }
+  const registry = new BotKnowledge(store, settings, new SecretBox(randomUUID()))
+  await store.upsertBot(bot)
+  const grant = await registry.forBot(bot.id)
+  assert.equal(grant.id, agent.scope_id)
+  await grant.request("/v1/memory", {})
+  // The deployment credential never follows the connection to another gateway.
+  settings.current = async () => ({ url: "https://other.example.test", method: "token-exchange" })
+  await assert.rejects(() => registry.forBot(bot.id), { statusCode: 503 })
+})
+
+it("keeps one bot's saved facts out of another bot's reach on the shared reader credential", async () => {
+  const other = { ...agent, scope_id: randomUUID(), name: "Other" }
+  const rows = [
+    { ...fact, ...agent, value: "First bot's fact" },
+    { ...fact, ...other, memory_id: randomUUID(), value: "Second bot's fact" },
+  ]
+  const theirs = rows[1].memory_id
+  let leak = false
+  // The reader credential can reach every registered agent, as it does on the gateway.
+  const reader = async (path: string, init: RequestInit) => {
+    const target = new URL(path, "https://example.test")
+    const method = init.method ?? "GET"
+    if (target.pathname.includes("/fact/")) {
+      const row = rows.find(r => target.pathname.endsWith(r.memory_id))
+      if (!row) return new Response("", { status: 404 })
+      if (method === "PUT") row.value = JSON.parse(String(init.body)).content
+      if (method === "DELETE") rows.splice(rows.indexOf(row), 1)
+      return Response.json(row)
+    }
+    if (method === "POST") {
+      const body = JSON.parse(String(init.body))
+      const row = { ...fact, ...[agent, other].find(s => s.scope_id === body.scope_id)!, memory_id: randomUUID(), value: body.content }
+      rows.push(row)
+      return Response.json(row)
+    }
+    const memories = rows.filter(r => leak || r.scope_id === target.searchParams.get("scope_id"))
+    return Response.json({ spaces: [agent, other], memories, total: memories.length })
+  }
+  const user = async () => page([])
+  const first = new Knowledge(user, { id: agent.scope_id, name: "First", request: reader })
+  const second = new Knowledge(user, { id: other.scope_id, name: "Second", request: reader })
+  const values = async (knowledge: Knowledge) => {
+    const data = await knowledge.search({})
+    assert.ok("memories" in data)
+    return data.memories.map(m => m.value)
+  }
+  assert.deepEqual(await values(first), ["First bot's fact"])
+  assert.deepEqual(await values(second), ["Second bot's fact"])
+  await assert.rejects(() => first.search({ scope: "agent", scope_id: other.scope_id }), { statusCode: 403 })
+  await assert.rejects(() => first.save("Planted", "agent", other.scope_id), { statusCode: 403 })
+  await assert.rejects(() => first.change(theirs, "Rewritten"), { statusCode: 403 })
+  await assert.rejects(() => first.change(theirs, "Moved", "agent", agent.scope_id), { statusCode: 403 })
+  await assert.rejects(() => first.change(theirs), { statusCode: 403 })
+  await first.save("Learned by the first bot")
+  assert.deepEqual(await values(first), ["First bot's fact", "Learned by the first bot"])
+  assert.deepEqual(await values(second), ["Second bot's fact"])
+  // A gateway that answers with another agent's rows is refused, not passed through.
+  leak = true
+  await assert.rejects(() => first.search({}), { statusCode: 403 })
+  await assert.rejects(() => second.search({ scope: "agent" }), { statusCode: 403 })
+})
+
 it("withholds the knowledge connector from delegated bot task runs", async () => {
   const store = new MemoryStore()
   const login = {
@@ -189,14 +277,68 @@ it("withholds the knowledge connector from delegated bot task runs", async () =>
     id: "run-human", initiatorUserId: "owner", initiatorSource: "web", sessionId: session.id, sandboxId: "box",
     writerEpoch: 0, prompt: "", operationKey: "task-2", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
   }))
-  assert.ok(await knowledgeAccess(config, store, gateway, session, human))
+  const attached = await knowledgeAccess(config, store, gateway, session, human)
+  assert.ok(attached && "token" in attached)
   // A stalled gateway read starts the turn without the connector at the turn budget.
   gateway.botKnowledge = { forBot: async () => ({
     id: agent.scope_id, request: () => new Promise<Response>(() => {}),
   }) } as unknown as BotKnowledge
   const stalledAt = performance.now()
-  assert.equal(await knowledgeAccess(config, store, gateway, session, human, undefined, 50), undefined)
+  assert.deepEqual(await knowledgeAccess(config, store, gateway, session, human, undefined, 50), { unavailable: "budget_exceeded" })
   assert.ok(performance.now() - stalledAt < 2_000)
+})
+
+it("names why a turn starts without memory instead of looking unconfigured", async t => {
+  const store = new MemoryStore()
+  let memory = () => page([personal, team])
+  const login = {
+    account: async (id: string) => ({ user: { id, teamId: null }, revision: "one" }),
+    connectorRequest: async () => memory(),
+  } as unknown as DelegatedGatewayLogin
+  const gateway = new LiteLLMGateway(config, login)
+  await store.upsertBot(bot)
+  const session = await store.createSession(SessionSchema.parse({
+    id: "session-reason", title: "", userId: "owner", botId: bot.id, isBotChat: true, sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  }))
+  const run = await store.createRun(RunSchema.parse({
+    id: "run-reason", initiatorUserId: "owner", initiatorSource: "web", sessionId: session.id, sandboxId: "box",
+    writerEpoch: 0, prompt: "", operationKey: "turn", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
+  }))
+  const recorded: Record<string, unknown> = {}
+  t.mock.method(trace, "getActiveSpan", () => ({ setAttribute(key: string, value: unknown) { recorded[key] = value } }))
+  const outcome = async () => {
+    delete recorded["moyai.knowledge.outcome"]
+    const result = await knowledgeAccess(config, store, gateway, session, run)
+    assert.equal(recorded["moyai.knowledge.outcome"], result && "unavailable" in result ? result.unavailable : undefined)
+    return result
+  }
+  // The bot was never registered with the gateway: the silent case this guards against.
+  const secret = randomUUID()
+  gateway.botKnowledge = { forBot: async () => { throw new AccountError("Not ready " + secret, 503) } } as unknown as BotKnowledge
+  assert.deepEqual(await outcome(), { unavailable: "not_provisioned" })
+  assert.ok(!JSON.stringify(recorded).includes(secret))
+  gateway.botKnowledge = undefined
+  assert.deepEqual(await outcome(), { unavailable: "denied" })
+  const space = (request: () => Promise<Response>) => {
+    gateway.botKnowledge = { forBot: async () => ({ id: agent.scope_id, request }) } as unknown as BotKnowledge
+  }
+  space(async () => new Response("", { status: 500 }))
+  assert.deepEqual(await outcome(), { unavailable: "unreachable" })
+  space(async () => { throw new SignInRequired() })
+  assert.deepEqual(await outcome(), { unavailable: "sign_in_required" })
+  space(async () => page([agent]))
+  assert.ok("token" in (await outcome() ?? {}))
+  // A gateway with no memory to set up is not a failure, and neither is a turn that is not offered memory.
+  space(async () => new Response("", { status: 404 }))
+  assert.equal(await outcome(), undefined)
+  const personalSession = await store.createSession(SessionSchema.parse({ ...session, id: "session-personal", botId: null, isBotChat: false }))
+  const personalRun = await store.createRun(RunSchema.parse({ ...run, id: "run-personal", sessionId: personalSession.id }))
+  assert.ok("token" in (await knowledgeAccess(config, store, gateway, personalSession, personalRun) ?? {}))
+  memory = () => page([team])
+  assert.deepEqual(await knowledgeAccess(config, store, gateway, personalSession, personalRun), { unavailable: "space_missing" })
+  assert.equal(recorded["moyai.knowledge.outcome"], "space_missing")
+  assert.match(knowledgeUnavailablePrompt, /Never say a fact was saved/)
 })
 
 it("binds the four MCP tools to the current bot, principal and active turn", async t => {
@@ -231,7 +373,7 @@ it("binds the four MCP tools to the current bot, principal and active turn", asy
     writerEpoch: 0, prompt: "", operationKey: "test", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
   }))
   const access = await knowledgeAccess(config, store, gateway, session, run)
-  assert.ok(access)
+  assert.ok(access && "token" in access)
   const call = (method: string, params = {}, token = access.token) => app.inject({
     method: "POST", url: new URL(access.url).pathname,
     headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
@@ -413,7 +555,7 @@ it("keeps team knowledge out of the turns of a person who turned it off", async 
     writerEpoch: 0, prompt: "", operationKey: "test", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
   }))
   const access = await knowledgeAccess(config, store, gateway, session, run)
-  assert.ok(access)
+  assert.ok(access && "token" in access)
   const tool = async (name: string, args: object) => JSON.parse((await app.inject({
     method: "POST", url: new URL(access.url).pathname,
     headers: { authorization: "Bearer " + access.token, accept: "application/json, text/event-stream" },
