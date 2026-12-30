@@ -3950,6 +3950,15 @@ describe("ACP process reuse", () => {
         terminal: { content: content(output('Invalid arguments for tool "mcp__moyai__github_list_prs": Unexpected end of JSON input\n\nReceived arguments:\n{')) } },
       { name: "Computer", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
         terminal: { content: content(output("MCP error -32602: Invalid arguments for tool desktop: action: Required")) } },
+      // Claude Code appends the input schema to a call made before that schema was loaded. The schema's own
+      // wording ("On timeout", "not found") is not the failure.
+      { name: "mcp__wait__wait_for_task", reason: "invalid arguments", errorClass: "mcp.invalid_arguments", detail: "status_file: required",
+        terminal: { content: content(output("MCP error -32602: Input validation error: Invalid arguments for tool wait_for_task: Required at status_file" +
+          "\n\nThis tool's input schema was not in your prompt when you called it. " +
+          'The input schema is: {"type":"object","properties":{"status_file":{"type":"string"},"timeout_seconds":{"type":"integer",' +
+          '"description":"Total time to wait, up to 600 seconds. On timeout the task keeps running."},' +
+          '"watch_id":{"type":"string","description":"Resume a pending watch. If it expired or was not found, start a fresh wait."}}}\n' +
+          "If your input does not match this schema, correct it and call the tool again.")) } },
       // A tool the turn's server never registered is not a schema rejection.
       { name: "mcp__orchestration__update_automation", reason: "tool unavailable in this turn", errorClass: "mcp.tool_unavailable",
         terminal: { content: content(output("MCP error -32602: MCP error -32602: Tool update_automation not found")) } },

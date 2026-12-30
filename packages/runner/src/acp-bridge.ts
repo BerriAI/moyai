@@ -427,6 +427,10 @@ const TOOL_UNAVAILABLE = new RegExp("^\\s*(?:`{3,}\\w*\\r?\\n)?(?:"
   + "|(?:<tool_use_error>)?(?:Error: )?No such tool available\\b[^\\n]*"
   + ")\\s*(?:\\n|$)")
 
+// Claude Code appends a tool's input schema to a failed call made before that
+// schema was loaded. It follows the error's own text and runs to the end.
+const APPENDED_INPUT_SCHEMA = /\n\nThis tool's input schema was not in your prompt when you called it\.[\s\S]*$/
+
 const HTTP_FAILURE_STATUS = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i
 const MCP_FAILURE_STATUS_PREFIX = /^\s*(?:Error:\s*)?([45]\d{2}):(?=\s|$)/i
 const MCP_FAILURE_STATUS_LABEL = /\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b/i
@@ -569,7 +573,10 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     if (unfinished) return { reason: unfinished, type: unfinished }
   }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
-  const nonemptySignals = signals.filter((signal): signal is string => !!signal)
+  // The appended schema describes the tool and can hold any wording ("On
+  // timeout", "not found"), so it is dropped before the text is classified.
+  const nonemptySignals = signals.map(signal => signal && !tool.shell ? signal.replace(APPENDED_INPUT_SCHEMA, "") : signal)
+    .filter((signal): signal is string => !!signal)
   const boundedSignals = nonemptySignals.map(signal =>
     signal.length > FAILURE_SIGNAL_WINDOW * 2
       ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
