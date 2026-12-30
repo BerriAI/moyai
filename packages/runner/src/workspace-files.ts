@@ -1,7 +1,7 @@
 import { constants } from "node:fs"
-import { lstat, open, opendir } from "node:fs/promises"
+import { lstat, open, opendir, type FileHandle } from "node:fs/promises"
 import { basename, dirname, join } from "node:path"
-import { SESSION_WORKSPACE_LIMITS, type SessionWorkspaceEntry, type SessionWorkspaceFile, type SessionWorkspaceListing } from "@moyai/shared"
+import { MEDIA_SNIFF_BYTES, SESSION_WORKSPACE_LIMITS, workspaceMediaType, type SessionWorkspaceEntry, type SessionWorkspaceFile, type SessionWorkspaceListing, type WorkspaceMediaType } from "@moyai/shared"
 import { invalidRelativePath, withCheckout } from "./session-git.js"
 
 export class WorkspaceReadError extends Error {
@@ -59,36 +59,50 @@ function looksBinary(bytes: Buffer): boolean {
 }
 
 /**
- * Reads the start of a workspace file for preview. The parent directory is pinned like a
- * checkout and the file itself is opened with O_NOFOLLOW, so symlinks never escape the root.
+ * Opens a regular workspace file. The parent directory is pinned like a checkout and the
+ * file itself is opened with O_NOFOLLOW, so symlinks never escape the root.
  */
+async function openWorkspaceFile(root: string, file: string): Promise<{ handle: FileHandle; size: number }> {
+  if (file.length > 1024 || invalidRelativePath(file)) throw new WorkspaceReadError("Invalid file path.", 400)
+  const opened = await withCheckout(root, dirname(file), async cwd => {
+    // O_NONBLOCK keeps a reader-less FIFO from blocking the open; regular file reads are unaffected.
+    const handle = await open(join(cwd, basename(file)), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null)
+    if (!handle) return
+    const stats = await handle.stat().catch(() => null)
+    if (stats?.isFile()) return { handle, size: stats.size }
+    await handle.close()
+  })
+  if (!opened) throw new WorkspaceReadError("This file does not exist in the workspace.", 404)
+  return opened
+}
+
+/** Opens a PDF or video to stream, typed from its bytes. The caller closes the handle. */
+export async function openWorkspaceMedia(root: string, file: string): Promise<{ handle: FileHandle; size: number; type: WorkspaceMediaType }> {
+  const { handle, size } = await openWorkspaceFile(root, file)
+  try {
+    const head = Buffer.alloc(Math.min(size, MEDIA_SNIFF_BYTES))
+    await handle.read(head, 0, head.length, 0)
+    const type = workspaceMediaType(head)
+    if (!type) throw new WorkspaceReadError("This file has no preview.", 415)
+    return { handle, size, type }
+  } catch (error) {
+    await handle.close()
+    throw error
+  }
+}
+
+/** Reads the start of a workspace file for preview. */
 export async function readWorkspaceFile(
   root: string, file: string, maxBytes: number = SESSION_WORKSPACE_LIMITS.fileBytes,
 ): Promise<SessionWorkspaceFile> {
-  if (file.length > 1024 || invalidRelativePath(file)) throw new WorkspaceReadError("Invalid file path.", 400)
-  const parent = dirname(file)
-  const name = basename(file)
-  const content = await withCheckout(root, parent === "." ? "." : parent, async cwd => {
-    // O_NONBLOCK keeps a reader-less FIFO from blocking the open; regular file reads are unaffected.
-    const handle = await open(join(cwd, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null)
-    if (!handle) return null
-    try {
-      const stats = await handle.stat()
-      if (!stats.isFile()) return null
-      const length = Math.min(stats.size, maxBytes)
-      const bytes = Buffer.alloc(length)
-      const { bytesRead } = await handle.read(bytes, 0, length, 0)
-      const read = bytes.subarray(0, bytesRead)
-      return {
-        content: read.toString("base64"),
-        size: stats.size,
-        truncated: stats.size > bytesRead,
-        binary: looksBinary(read),
-      }
-    } finally {
-      await handle.close()
-    }
-  })
-  if (!content) throw new WorkspaceReadError("This file does not exist in the workspace.", 404)
-  return content
+  const { handle, size } = await openWorkspaceFile(root, file)
+  try {
+    const length = Math.min(size, maxBytes)
+    const bytes = Buffer.alloc(length)
+    const { bytesRead } = await handle.read(bytes, 0, length, 0)
+    const read = bytes.subarray(0, bytesRead)
+    return { content: read.toString("base64"), size, truncated: size > bytesRead, binary: looksBinary(read) }
+  } finally {
+    await handle.close()
+  }
 }

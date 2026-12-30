@@ -190,3 +190,122 @@ test("paginated inherited bot view scopes empty-group copy to the current page",
   assert.deepEqual(readGroups(), ["Saved for Release Bot", "Inherited from team and organization"])
   assert.match(container.textContent ?? "", /No inherited team or organization entries on this page\./)
 })
+
+test("a member can turn team knowledge off from the Teams tab", async t => {
+  const choices: object[] = []
+  let fail = true
+  const props = {
+    skips: { team: false, entries: [] as string[] },
+    onSkip: async (change: object) => {
+      if (fail) throw new Error("Couldn’t save.")
+      choices.push(change)
+    },
+  }
+  const { container, render } = await mountKnowledge(t, async () => json({
+    spaces: [{ scope: "personal", scope_id: "u1", name: "Personal" }, { scope: "team", scope_id: "t1", name: "Platform" }],
+    memories: [], total: 0,
+  }), props)
+  const checkbox = () => container.querySelector<HTMLInputElement>("input[type=checkbox]")
+  assert.equal(checkbox(), null)
+  const teams = [...container.querySelectorAll("button")].find(b => b.textContent === "Teams")
+  assert.ok(teams)
+  await act(async () => teams.click())
+  assert.equal(checkbox()?.checked, true)
+
+  await act(async () => checkbox()!.click())
+  assert.match(container.textContent ?? "", /Couldn’t save/)
+  assert.equal(checkbox()?.checked, true)
+
+  fail = false
+  await act(async () => checkbox()!.click())
+  assert.deepEqual(choices, [{ team: true }])
+  await render({ ...props, skips: { team: true, entries: [] } })
+  assert.equal(checkbox()?.checked, false)
+  assert.match(container.textContent ?? "", /Your sessions skip entries from all your teams/)
+})
+
+test("a member can turn off single shared entries, but not personal ones", async t => {
+  const [own, shared, policy] = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"]
+  const entry = (memory_id: string, scope: string, scope_id: string, value: string) =>
+    ({ memory_id, scope, scope_id, value, updated_at: new Date().toISOString(), can_edit: scope === "personal" })
+  const changes: object[] = []
+  const props = { skips: { team: false, entries: [policy] }, onSkip: async (change: object) => { changes.push(change) } }
+  const { container, render } = await mountKnowledge(t, async () => json({
+    spaces: [{ scope: "personal", scope_id: "u1", name: "Personal" }, { scope: "team", scope_id: "t1", name: "Platform" }, { scope: "org", scope_id: "o1", name: "Acme" }],
+    memories: [entry(own, "personal", "u1", "Mine."), entry(shared, "team", "t1", "Deploy on Tuesdays."), entry(policy, "org", "o1", "Use tabs.")],
+    total: 3,
+  }), props)
+  const box = (value: string) => container.querySelector<HTMLInputElement>(`input[aria-label="Use in my sessions: ${value}"]`)
+  assert.equal(box("Mine."), null)
+  assert.equal(box("Deploy on Tuesdays.")?.checked, true)
+  assert.equal(box("Use tabs.")?.checked, false)
+
+  await act(async () => box("Deploy on Tuesdays.")!.click())
+  await act(async () => box("Use tabs.")!.click())
+  assert.deepEqual(changes, [{ entry: shared, skip: true }, { entry: policy, skip: false }])
+
+  // With all team knowledge off, a single team entry can't be turned on. Organization entries still can.
+  await render({ ...props, skips: { team: true, entries: [] } })
+  assert.equal(box("Deploy on Tuesdays.")?.checked, false)
+  assert.equal(box("Deploy on Tuesdays.")?.disabled, true)
+  assert.equal(box("Use tabs.")?.checked, true)
+  assert.equal(box("Use tabs.")?.disabled, false)
+})
+
+test("an editable personal entry can be moved to a team from the Personal tab", async t => {
+  const own = "11111111-1111-4111-8111-111111111111"
+  const personal = { scope: "personal", scope_id: "u1", name: "Personal" }
+  const team = { scope: "team", scope_id: "t1", name: "Platform" }
+  const memories = [{ memory_id: own, ...personal, name: undefined, value: "Mine.", updated_at: new Date().toISOString(), can_edit: true }]
+  const writes: [string, string, unknown][] = []
+  const { container } = await mountKnowledge(t, async (input, init) => {
+    const url = new URL(String(input), "http://localhost")
+    if (init?.method && init.method !== "GET") {
+      writes.push([init.method, url.pathname, JSON.parse(String(init.body))])
+      return json({ ok: true })
+    }
+    // A scoped tab lists only its own spaces.
+    return json({ spaces: url.searchParams.get("scope") ? [personal] : [personal, team], memories, total: 1 })
+  })
+  const press = (label: string) => act(async () => {
+    [...document.querySelectorAll("button")].find(b => b.textContent === label || b.getAttribute("aria-label") === label)!.click()
+  })
+  await press("Personal")
+  await settle(() => !(container.textContent ?? "").includes("Loading knowledge"))
+  await press("Edit entry")
+  await settle(() => document.querySelectorAll("select option").length === 2)
+  const select = document.querySelector("select")!
+  assert.deepEqual([...select.options].map(o => o.textContent), ["Personal · Personal", "Platform · Teams"])
+  await act(async () => {
+    select.value = "1"
+    select.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  assert.match(document.body.textContent ?? "", /Shared with everyone on the Platform team\./)
+  assert.match(document.body.textContent ?? "", /Saving moves this entry out of Personal\./)
+  await press("Save changes")
+  await settle(() => writes.length > 0)
+  assert.deepEqual(writes, [["PUT", "/api/knowledge/" + own, { content: "Mine.", scope: "team", scope_id: "t1" }]])
+})
+
+test("the editor says when it cannot list other spaces and lets you retry", async t => {
+  const personal = { scope: "personal", scope_id: "u1", name: "Personal" }
+  const team = { scope: "team", scope_id: "t1", name: "Platform" }
+  const memories = [{ memory_id: "11111111-1111-4111-8111-111111111111", scope: "personal", scope_id: "u1", value: "Mine.", updated_at: new Date().toISOString(), can_edit: true }]
+  let down = false
+  await mountKnowledge(t, async () => down
+    ? new Response(JSON.stringify({ error: "Couldn’t reach LiteLLM memory." }), { status: 502, headers: { "content-type": "application/json" } })
+    : json({ spaces: [personal, team], memories, total: 1 }))
+  const press = (label: string) => act(async () => {
+    [...document.querySelectorAll("button")].find(b => b.textContent === label || b.getAttribute("aria-label") === label)!.click()
+  })
+  down = true
+  await press("Edit entry")
+  await settle(() => (document.body.textContent ?? "").includes("Couldn’t load the other spaces"))
+  assert.match(document.body.textContent ?? "", /Couldn’t load the other spaces this entry can move to\./)
+  assert.equal(document.querySelectorAll("select option").length, 1)
+  down = false
+  await press("Try again")
+  await settle(() => document.querySelectorAll("select option").length === 2)
+  assert.equal(document.querySelectorAll("select option").length, 2)
+  assert.doesNotMatch(document.body.textContent ?? "", /Couldn’t load the other spaces/)
+})

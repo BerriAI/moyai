@@ -2,6 +2,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import type { FastifyInstance } from "fastify"
+import { trace } from "@opentelemetry/api"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { addManagement } from "./management.js"
 import { registerTurnMcp } from "./turn-mcp.js"
@@ -31,13 +32,34 @@ class SkillsError extends Error {
   constructor(readonly errorClass: SkillsErrorClass, message: string) { super(message) }
 }
 
+const SAFE_IDENTIFIER = /^[A-Za-z][A-Za-z0-9_]{0,63}$/
+
+function transportErrorType(error: unknown): string {
+  const name = error instanceof DOMException ? error.name : error instanceof Error ? error.constructor.name : ""
+  return SAFE_IDENTIFIER.test(name) ? name : "UnknownError"
+}
+
+function transportErrorCode(error: unknown): string | undefined {
+  const seen = new Set<unknown>()
+  let current: unknown = error
+  for (let depth = 0; depth < 4 && current && typeof current === "object" && !seen.has(current); depth++) {
+    seen.add(current)
+    const code = "code" in current ? (current as { code?: unknown }).code : undefined
+    if (typeof code === "string" && SAFE_IDENTIFIER.test(code)) return code
+    current = "cause" in current ? (current as { cause?: unknown }).cause : undefined
+  }
+  return undefined
+}
+
 function hubFailure(status: number, action: "load" | "search") {
+  trace.getActiveSpan()?.setAttribute("moyai.skills.relay_status", status)
   if (status === 401 || status === 403) {
     return new SkillsError("skills.access_denied", "Your LiteLLM account doesn’t have access to these skills. Ask the user to check their LiteLLM access.")
   }
   if (action === "load") {
     if (status === 404) {
-      return new SkillsError("skills.not_found", "This skill is no longer available. Use search_skills to check the name against the current catalog.")
+      // The Hub answers 404 both for a skill that is gone and for a private one this account cannot open.
+      return new SkillsError("skills.not_found", "This skill can’t be loaded: it was removed or renamed, or it is private and not shared with this account. Use search_skills to check the name. If the name is right, tell the user the skill’s owner has to share it; loading it again will not help.")
     }
     if (status === 409) {
       return new SkillsError("skills.not_found", "This skill changed since it was selected. Use search_skills and load the current version.")
@@ -95,6 +117,11 @@ class TurnSkills {
   // rely on AbortError to stop the turn instead of degrading the load.
   private classifyTransport(error: unknown) {
     if (this.done.signal.aborted || this.signal.aborted) return error
+    const code = transportErrorCode(error)
+    trace.getActiveSpan()?.setAttributes({
+      "moyai.skills.transport_error": transportErrorType(error),
+      ...(code ? { "moyai.skills.transport_code": code } : {}),
+    })
     if (error instanceof DOMException && error.name === "TimeoutError") {
       return new SkillsError("skills.hub_unavailable", "Skills Hub timed out. Try again shortly.")
     }
@@ -117,6 +144,7 @@ class TurnSkills {
       const response = await this.request({ action: "search", query, offset })
       if (!response.ok) {
         await response.body?.cancel()
+        trace.getActiveSpan()?.setAttribute("moyai.skills.relay_status", response.status)
         if (builtins.length > 0) return JSON.stringify({ skills: builtins, nextOffset: null })
         throw hubFailure(response.status, "search")
       }
@@ -284,7 +312,7 @@ export function registerSkills(app: FastifyInstance, serverUrl?: string) {
         catch {
           signal.throwIfAborted()
           warn?.(`Couldn’t load /${skill.name}. Select it again or send without it.`)
-          selected.push(`The selected skill /${skill.name} failed to load, so its instructions and files are unavailable this turn. Mention this when replying.`)
+          selected.push(`The selected skill /${skill.name} failed to load, so its instructions and files are unavailable this turn. Say so to the user in text before your next tool call.`)
         }
       }
       return {

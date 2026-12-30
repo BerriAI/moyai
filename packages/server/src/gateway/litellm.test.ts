@@ -722,15 +722,18 @@ describe("gateway MCP connector OAuth endpoints", () => {
     assert.equal(paths[0], "/v1/mcp/server/linear%2F1/oauth-user-credential/status")
   })
 
-  it("sends the browser through gateway authorization so it receives the state cookie", async () => {
+  it("signs the browser in to the gateway, then returns it to authorization for the state cookie", async () => {
     const login = loginFor(path => {
       assert.ok(path.endsWith("/oauth-user-credential/status"))
       return Response.json({ has_credential: false })
     })
     const gateway = new LiteLLMGateway(config, login)
     const params = { redirectUri: "https://app.example/cb", state: "state-1", codeChallenge: "challenge" }
-    const url = new URL(await gateway.mcpAuthorizeLocation("user-1", "linear-1", params))
-    assert.equal(url.origin, "https://gateway.example")
+    const signIn = new URL(await gateway.mcpAuthorizeLocation("user-1", "linear-1", params))
+    assert.equal(signIn.origin + signIn.pathname, "https://gateway.example/prefix/sso/key/generate")
+    const returnTo = signIn.searchParams.get("return_to")!
+    assert.match(returnTo, /^\/prefix\//)
+    const url = new URL(returnTo, signIn)
     assert.equal(url.pathname, "/prefix/v1/mcp/server/oauth/linear-1/authorize")
     assert.equal(url.searchParams.get("state"), "state-1")
     assert.equal(url.searchParams.get("code_challenge_method"), "S256")
@@ -822,6 +825,25 @@ describe("gateway MCP metadata cache", () => {
     fail = false
     assert.equal(await gateway.connectedMcpScope("user-3", "rev-1", "docs"), "docs")
     assert.equal(await gateway.connectedMcpScope("user-3", "rev-1", "docs"), "docs")
+  })
+
+  it("keeps connectors whose access token expired, which the gateway renews on use", async () => {
+    const oauth = { auth_type: "oauth2", oauth2_flow: "authorization_code" }
+    const login = {
+      connectorRequest: async (_userId: string, path: string) => {
+        if (path === "/v1/mcp/server") return Response.json(["pylon", "notion", "linear"]
+          .map(id => ({ server_id: id, alias: id, ...oauth })))
+        if (path === "/v1/mcp/user-credentials") return Response.json([
+          { server_id: "pylon", has_credential: true, expires_at: new Date(Date.now() - 1_000).toISOString() },
+          { server_id: "notion", has_credential: true, expires_at: new Date(Date.now() + 3_600_000).toISOString() },
+        ])
+        if (path === "/v1/mcp/user-env-vars/status") return Response.json([])
+        return new Response("not found", { status: 404 })
+      },
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "pylon,notion,linear"), "pylon,notion",
+      "only the connector with no stored sign-in is left out")
   })
 
   it("refreshes listed MCP tools after a connector change without a login revision change", async () => {

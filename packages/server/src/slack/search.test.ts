@@ -272,3 +272,33 @@ test("a long miss returns the collected roots and resumes at the next page", asy
   assert.equal(resumed.matches[0].text, "release")
   assert.equal(requests[1].params.get("cursor"), "more")
 })
+
+test("search requires a channel in its schema when the conversation has none to default to", async t => {
+  const schema = async (origin?: string) => {
+    const server = new McpServer({ name: "slack", version: "1.0.0" })
+    registerSearch(server, {
+      binding: { botUserId: "UBOT" }, fromSlack: Boolean(origin), origin: origin ? { channel: origin } : undefined,
+      async channel() { throw new WorkspaceError("Channel access denied.", 403) },
+    })
+    const client = new Client({ name: "test", version: "1.0.0" })
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    await server.connect(serverTransport)
+    await client.connect(clientTransport)
+    t.after(async () => { await client.close(); await server.close() })
+    const [tool] = (await client.listTools()).tools
+    const input = tool.inputSchema as unknown as { required?: string[]; properties: { channel: { description: string } } }
+    return { client, required: input.required ?? [], description: input.properties.channel.description }
+  }
+  const inChannel = await schema("C1")
+  assert.deepEqual(inChannel.required, ["query"])
+  assert.match(inChannel.description, /Defaults to the invoking channel/)
+  // A Moyai chat and a Slack DM have no channel to search by default.
+  for (const origin of [undefined, "D1"]) {
+    const { client, required, description } = await schema(origin)
+    assert.deepEqual(required.sort(), ["channel", "query"])
+    assert.match(description, /Required: this conversation has no channel to default to/)
+    const response = await client.callTool({ name: "search_messages", arguments: { query: "roadmap" } })
+    assert.equal(response.isError, true)
+    assert.match((response.content as { text: string }[])[0].text, /channel/)
+  }
+})

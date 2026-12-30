@@ -2,7 +2,7 @@ import React from "react"
 import { useLocation, useNavigate } from "react-router"
 import { ArrowLeft, ArrowRight } from "lucide-react"
 import "./sign-in.css"
-import type { AuthOptions, Permission, SessionPreference, UserRole } from "@moyai/shared"
+import type { AuthOptions, KnowledgeSkips, Permission, SessionPreference, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
@@ -22,6 +22,7 @@ export interface GatewayAccount {
   teamAlias?: string | null
   sessionPreference?: SessionPreference | null
   responsePreference?: string | null
+  knowledgeSkips?: KnowledgeSkips | null
   role: UserRole
   /** Resolved for the session's role; gates which settings surfaces appear. */
   permissions?: Permission[]
@@ -90,7 +91,7 @@ export function GatewaySignIn({ children }: {
         if (straightToSso(config, location.search)) {
           try {
             saveCurrentRoute()
-            const { url } = await api.startOidcLogin(signal)
+            const { url } = config.mode === "litellm" ? await api.startGatewayLogin(signal) : await api.startOidcLogin(signal)
             if (!isCurrent()) return
             return location.replace(url)
           } catch (err) {
@@ -102,10 +103,10 @@ export function GatewaySignIn({ children }: {
       }
       if (signedIn && !response?.ok) throw new Error()
       if (response?.ok) {
-        const { user, directoryId, teamAlias, sessionPreference, responsePreference, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl } = await response.json()
+        const { user, directoryId, teamAlias, sessionPreference, responsePreference, knowledgeSkips, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl } = await response.json()
         if (!isCurrent()) return
         setAccount({
-          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl, mode: config.mode,
+          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, knowledgeSkips, signIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl, mode: config.mode,
           gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
           canSignOut: config.mode === "accounts" || config.mode === "litellm",
         })
@@ -151,6 +152,7 @@ export function GatewaySignIn({ children }: {
         options,
         search: location.search,
         startOidcLogin: api.startOidcLogin,
+        startGatewayLogin: api.startGatewayLogin,
         savePendingRoute: saveCurrentRoute,
         replace: url => location.replace(url),
         showLogin: () => setStatus("login"),
@@ -258,7 +260,7 @@ export function GatewaySignIn({ children }: {
       {error && <ErrorNotice>{error}</ErrorNotice>}
       {showSso && <div className="sign-in-actions">
         <Button size="lg" onClick={() => void startSso()} disabled={busy}>
-          {busy ? "Signing in…" : options.mode === "litellm" ? "Continue with LiteLLM" : "Continue with SSO"}
+          {busy ? "Signing in…" : options.mode === "litellm" && !options.localWorkspace ? "Continue with LiteLLM" : "Continue with SSO"}
           <ArrowRight aria-hidden />
         </Button>
         {inBrowser && <p className="muted" role="status">Finish signing in in your browser. Nothing opened? Try again.</p>}

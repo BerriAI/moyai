@@ -31,11 +31,39 @@ export function botMcpServers(selection: Selection, request?: Request) {
   }
 }
 
-// MCP Streamable HTTP allows either JSON or SSE. Return just the matching
-// JSON-RPC response, preserving pagination and the gateway's tool schemas.
+// MCP Streamable HTTP allows either JSON or SSE, and an SSE stream need not
+// close after its response. Return the first message `pick` accepts and stop
+// reading there.
+async function firstMessage<T>(response: Response, pick: (raw: unknown) => T | undefined) {
+  if (response.body && response.headers.get("content-type")?.toLowerCase().startsWith("text/event-stream")) {
+    const events = response.body.pipeThrough(new TextDecoderStream())
+      .pipeThrough(new EventSourceParserStream({ maxBufferSize: GATEWAY_REQUEST_BYTES }))
+    for await (const event of events) {
+      if (!event.data) continue
+      const message = pick(JSON.parse(event.data))
+      if (message) return message
+    }
+    return undefined
+  }
+  return pick(await response.json())
+}
+
+// The JSON-RPC response to request `id`, whether the gateway answered with
+// JSON or SSE.
+export async function jsonRpcReply(response: Response, id: RequestId) {
+  const message = await firstMessage(response, raw => {
+    const { data } = JSONRPCResponseSchema.safeParse(raw)
+    return data?.id === id ? data : undefined
+  })
+  if (!message) throw new Error("Missing gateway MCP response.")
+  return message
+}
+
+// Return just the matching JSON-RPC response, preserving pagination and the
+// gateway's tool schemas.
 export async function selectedToolList(response: Response, selection: Selection | undefined, id: RequestId | undefined) {
   const allowed = selection && new Set(selection.flatMap(entry => entry.tools))
-  function filter(raw: unknown) {
+  const message = await firstMessage(response, raw => {
     const { data } = JSONRPCResponseSchema.safeParse(raw)
     if (!data || data.id !== id) return
     if ("error" in data) return data
@@ -46,18 +74,7 @@ export async function selectedToolList(response: Response, selection: Selection 
       return schema?.properties?.litellm_tool_target?.const !== "litellm_memory" && (!allowed || allowed.has(tool.name))
     })
     return { ...data, result: { ...data.result, tools } }
-  }
-  if (response.body && response.headers.get("content-type")?.toLowerCase().startsWith("text/event-stream")) {
-    const events = response.body.pipeThrough(new TextDecoderStream())
-      .pipeThrough(new EventSourceParserStream({ maxBufferSize: GATEWAY_REQUEST_BYTES }))
-    for await (const event of events) {
-      if (!event.data) continue
-      const message = filter(JSON.parse(event.data))
-      if (message) return message
-    }
-  } else {
-    const message = filter(await response.json())
-    if (message) return message
-  }
+  })
+  if (message) return message
   throw new Error("Missing gateway MCP tool list.")
 }

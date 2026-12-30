@@ -78,7 +78,7 @@ test("manifest review keeps app-specific features, scopes, events and configures
   assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl, botRedirectUrl])
   assert.deepEqual(updated.settings.event_subscriptions, {
     request_url: urls.eventsUrl,
-    bot_events: ["file_shared", "app_mention", "message.im", "message.channels", "message.groups"],
+    bot_events: ["file_shared", "app_mention", "message.im", "message.channels", "message.groups", "agent_session_stopped"],
   })
   assert.equal(updated.settings.socket_mode_enabled, false)
   assert.equal(updated.features.app_home.messages_tab_read_only_enabled, false)

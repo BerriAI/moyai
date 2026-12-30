@@ -39,7 +39,7 @@ async function chooseFirst(target: Session) {
   const items = () => [...document.querySelectorAll<HTMLElement>("[role=menuitem]")]
   try {
     await act(async () => root.render(createElement(SessionHistory, {
-      rows: historyRows([target], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+      rows: historyRows([target], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
     })))
     await act(async () => {
       document.querySelector("[aria-label='Actions for Fix billing']")!

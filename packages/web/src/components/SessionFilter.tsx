@@ -1,15 +1,22 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, ChevronRight, ListFilter, Monitor, Slack, Users } from "lucide-react"
+import { Check, ChevronRight, Folder, ListFilter, Monitor, Slack, Users } from "lucide-react"
 import { Initials } from "../brand"
+import type { SessionFolder } from "@moyai/shared"
 import {
-  availableSessionFilter, matchesSessionFilter, noSessionFilter, sessionFilterLabel, sessionFilterOptions,
+  availableSessionFilter, matchesSessionFilter, matchesSessionProject, noSessionFilter, sessionFilterLabel, sessionFilterOptions,
   type FilterRow, type SessionFilter, type SessionFilterOptions,
 } from "./sessionFilterState"
 
 /** What the sidebar needs to narrow Recent and draw the control beside search. */
 export interface SessionFilterControl {
   matches(row: FilterRow): boolean
+  /** The project facet alone, present while it narrows: unlike matches, it applies per session, not per family. */
+  inProject?(row: FilterRow): boolean
+  /** The chosen project when one is, so its section can reveal itself. */
+  projectId?: string
+  /** The project sections the list should render under this filter. */
+  folders: SessionFolder[]
   /** Names the active filter, such as "Mine · Slack". Empty when nothing is filtered. */
   label: string
   menu: React.ReactNode
@@ -66,6 +73,17 @@ export function SessionFilterMenu({ filter, options, teamName, onChange }: {
             <Choice value="web"><Monitor size={15} aria-hidden />Web app</Choice>
           </DropdownMenu.RadioGroup>
         </>}
+        {/* The same project choices as the board's select, so filtering means one thing in both views. */}
+        {options.folders.length > 0 && <>
+          {(options.shared || options.sources) && <DropdownMenu.Separator className="filter-menu-separator" />}
+          <DropdownMenu.Label className="filter-menu-label">Project</DropdownMenu.Label>
+          <DropdownMenu.RadioGroup value={filter.project} onValueChange={project => onChange({ ...filter, project: project as SessionFilter["project"] })}>
+            <Choice value="any">All projects</Choice>
+            {options.folders.map(folder =>
+              <Choice key={folder.id} value={`folder:${folder.id}`}><Folder size={15} aria-hidden /><span>{folder.name}</span></Choice>)}
+            <Choice value="none">No project</Choice>
+          </DropdownMenu.RadioGroup>
+        </>}
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
   </DropdownMenu.Root>
@@ -75,14 +93,18 @@ export function SessionFilterMenu({ filter, options, teamName, onChange }: {
  * The sidebar filter, built from the rows it is about to narrow so the menu offers exactly what they can separate.
  * It yields nothing when those rows give it nothing to separate.
  */
-export function useSessionFilter(rows: FilterRow[], team: { id: string | null; name?: string | null }): SessionFilterControl | undefined {
+export function useSessionFilter(rows: FilterRow[], team: { id: string | null; name?: string | null }, folders: SessionFolder[] = []): SessionFilterControl | undefined {
   const [chosen, setChosen] = React.useState(noSessionFilter)
-  const options = React.useMemo(() => sessionFilterOptions(rows, team.id), [rows, team.id])
-  if (!options.shared && !options.sources) return undefined
+  const options = React.useMemo(() => sessionFilterOptions(rows, team.id, folders), [rows, team.id, folders])
+  if (!options.shared && !options.sources && !options.folders.length) return undefined
   const filter = availableSessionFilter(chosen, options)
   return {
     matches: row => matchesSessionFilter(row, filter, team.id),
+    inProject: filter.project === "any" ? undefined : row => matchesSessionProject(row.session, filter),
+    projectId: filter.project.startsWith("folder:") ? filter.project.slice("folder:".length) : undefined,
     label: sessionFilterLabel(filter, options),
+    // With one project chosen, only its section renders; non-matching rows outside sections fall to matches.
+    folders: filter.project === "any" ? folders : folders.filter(folder => filter.project === `folder:${folder.id}`),
     menu: <SessionFilterMenu filter={filter} options={options} teamName={team.name} onChange={setChosen} />,
     onClear: () => setChosen(noSessionFilter),
   }

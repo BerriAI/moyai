@@ -62,7 +62,7 @@ export async function slackContinuation(store: Store, box: SecretBox, parent: Se
     else delete source.agentAuthored
   }
   return {
-    ownerTools, ownerText,
+    ownerTools, ownerText, ownerRequest: sameOwner && !!request?.text,
     message: { text: scheduled ?? "Continue after the delegated task result.", source },
     onQueued: (tx: Store, runId: string, cursor: number) => watchTurn(tx, box, runId, {
       installation: settings.installation, target: { channel, threadTs, senderId },

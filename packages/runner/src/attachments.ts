@@ -13,7 +13,7 @@ import { agentFileMode } from "./agent-isolation.js"
 
 // Checkpoint rules can preserve tracked source files with sensitive names.
 // Sharing a file outside the workspace is a separate decision.
-const privateName = /^(?:\.|node_modules$)|credentials|secret|\.(?:pem|key|p12)$/i
+export const privateName = /^(?:\.|node_modules$)|credentials|secret|\.(?:pem|key|p12)$/i
 
 type Attachment = { handle: FileHandle; size: number }
 export type ReadCapture = (path: string) => Promise<Attachment | undefined> | undefined
@@ -26,6 +26,12 @@ export class AttachmentError extends Error {
 
 const defaultAttachmentError = "Choose a regular, non-secret workspace file or a saved desktop capture."
 
+// What the file tools accept, stated once so each tool's schema tells the model before it calls.
+export const workspacePathHint = "Absolute path, or a path relative to the workspace root (not the shell's current directory). " +
+  "Must be a regular file inside the workspace that everyone can read (chmod a+r)."
+export const capturePathHint = workspacePathHint + " A desktop capture path saved in this sandbox also works; " +
+  "captures are lost when the sandbox restarts."
+
 export function attachmentErrorMessage(error: unknown) {
   return error instanceof AttachmentError ? error.message : defaultAttachmentError
 }
@@ -35,45 +41,56 @@ export function attachmentErrorMessage(error: unknown) {
 export async function openAttachment(workspace: string, path: string, capture?: ReadCapture): Promise<Attachment> {
   const denied = (message = defaultAttachmentError, code?: string) => new AttachmentError(message, code)
   if (path.split(sep).includes("..") || /[\\\p{Cc}]/u.test(path)) {
-    throw denied("path cannot contain '..', backslashes, or control characters.")
+    throw denied("path cannot contain '..', backslashes, or control characters.", "INVALID_PATH")
   }
   const local = relative(workspace, resolve(workspace, path))
   if (isAbsolute(local) || local.split(sep)[0] === "..") {
     const file = await capture?.(path)
     if (!file) {
-      throw denied("path is outside the workspace and not a saved desktop capture. Copy the file into the workspace or pass a saved capture path.")
+      // A capture path remembered from an earlier turn outlives its sandbox: say so, or the model looks for a file that is gone.
+      throw denied(`path is outside the workspace (${workspace}) and not a saved desktop capture in this sandbox. ` +
+        "Desktop captures are temporary and are lost when the sandbox restarts, so a capture path from an earlier turn may no longer exist. " +
+        "Take a new capture, or send a copy kept inside the workspace.", "OUTSIDE_WORKSPACE")
     }
     return file
   }
   const parts = local.split(sep)
   if (parts.some(name => !name || privateName.test(name))) {
-    throw denied("Hidden files, node_modules, and secret/credential filenames (.pem, .key, .p12, credentials, secret) cannot be shared. Copy or rename the file if it is safe to share.")
+    throw denied("Hidden files, node_modules, and secret/credential filenames (.pem, .key, .p12, credentials, secret) cannot be shared. Copy or rename the file if it is safe to share.", "PRIVATE_NAME")
   }
 
   const root = await realpath(workspace)
   const target = join(root, local)
   const mapFsError = (error: unknown): never => {
     const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : undefined
-    if (code === "ENOENT") throw denied("File not found at that path. Verify the file exists and is saved before calling send_file.", code)
-    if (code === "EACCES" || code === "EPERM") throw denied("File is not readable due to permissions. Check file permissions before trying again.", code)
+    if (code === "ENOENT") {
+      throw denied(`File not found at ${target}. Relative paths resolve against the workspace root (${root}), not the shell's current directory. ` +
+        "Check that the file is saved there, then try again.", code)
+    }
+    // The runner reads as a different user than the agent, so an owner-only file (mode 600, as mktemp and
+    // atomic-write helpers create) or directory is invisible to it even though the agent can read it.
+    if (code === "EACCES" || code === "EPERM") {
+      throw denied(`Moyai cannot read ${target}: the file or one of its directories is readable only by its owner. ` +
+        "Run chmod a+r on the file (and chmod a+rx on any private parent directory inside the workspace), then try again.", code)
+    }
     if (code === "EISDIR") throw denied("Path must be a regular file, not a directory or special file.", code)
     if (code === "ELOOP") throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.", code)
     throw denied(defaultAttachmentError, code)
   }
   const resolved = await realpath(target).catch(mapFsError)
   if (resolved !== target) {
-    throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.")
+    throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.", "ELOOP")
   }
   const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(mapFsError)
   try {
     const info = await handle.stat()
     // Recheck the opened file, including an ancestor replaced during open.
     const check = await lstat(target)
-    if (!info.isFile()) throw denied("Path must be a regular file, not a directory or special file.")
+    if (!info.isFile()) throw denied("Path must be a regular file, not a directory or special file.", "EISDIR")
     if (info.nlink !== 1 || info.dev !== check.dev || info.ino !== check.ino ||
         await realpath(target) !== target ||
         (process.platform === "linux" && await realpath(`/proc/self/fd/${handle.fd}`) !== target)) {
-      throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.")
+      throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.", "ELOOP")
     }
     return { handle, size: info.size }
   } catch (error) {

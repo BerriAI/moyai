@@ -9,11 +9,10 @@ import {
 } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { DirectoryUser, Store } from "../db/store.js"
-import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { SecretBox } from "../workspace/messages.js"
 import { usesDirectory } from "./auth.js"
-import { automationCreator, revokedDelegatedAutomation } from "../credentials/grants.js"
+import { automationCreator, revokedDelegatedAutomation, turnGrantExpiry, unexpiredGrant } from "../credentials/grants.js"
 import { findDirectoryUser } from "./accounts.js"
 
 export { DEFAULT_WORKLOAD_SUBJECT_KEYS, WORKLOAD_SUBJECT_KEYS, type WorkloadSubjectKey }
@@ -79,6 +78,7 @@ export interface WorkloadTurnBinding {
 }
 
 interface SealedTurnGrant extends WorkloadTurnBinding {
+  renews?: true
   expires: number
 }
 
@@ -262,10 +262,10 @@ export class WorkloadIdentity {
 
   /** Seals a redemption capability for one turn; it stops working when the run ends. */
   turnGrant(binding: WorkloadTurnBinding): { capability: string; expiresAt: number } {
-    const expires = this.now() + RUN_CREDENTIAL_TTL_MS
+    const expiry = turnGrantExpiry(this.now())
     return {
-      capability: this.box.seal(CAPABILITY_PURPOSE, { ...binding, expires } satisfies SealedTurnGrant),
-      expiresAt: expires,
+      capability: this.box.seal(CAPABILITY_PURPOSE, { ...binding, ...expiry } satisfies SealedTurnGrant),
+      expiresAt: expiry.expires,
     }
   }
 
@@ -281,7 +281,7 @@ export class WorkloadIdentity {
     // An admin turning the feature off cuts off capabilities already inside sandboxes.
     if (!(await this.enabled())) throw new WorkloadTokenDenied("Workload identity token request denied")
     const grant = this.box.open<SealedTurnGrant>(CAPABILITY_PURPOSE, capability)
-    if (!grant || grant.expires <= this.now()) throw new WorkloadTokenDenied("Workload identity token request denied")
+    if (!grant || !await unexpiredGrant(this.store, grant, this.now())) throw new WorkloadTokenDenied("Workload identity token request denied")
     const run = await this.store.getRun(grant.runId)
     const session = run && await this.store.getSession(run.sessionId)
     // An approval prompt pauses the run without ending the turn; processes in the sandbox still refresh credentials.

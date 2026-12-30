@@ -14,7 +14,16 @@ export function workspaceReply(source: unknown) {
     streamMessages: true,
     instructions: [
       `You are ${botUserId} in a ${name} ${conversation}. Session owner: ${ownerId ?? senderId}.`,
-      intent === "reply" ? `${senderId} replied without mentioning you. Treat it as context unless it needs your input or changes your task.` : `${senderId} addressed you directly.`,
+      ...(intent === "reply" ? [
+        `${senderId} replied without mentioning you. People in this thread also talk to each other, so decide who the message is for before writing anything.`,
+        "Answer only if it is clearly for you: a request or question that continues your own exchange with them, an answer to something you asked, or a correction to your work.",
+        "Otherwise use it as context and leave the entire reply blank. That includes opinions, ideas, half-finished thoughts, remarks about you, and questions a teammate was asked or can answer. When unsure, stay blank: they can mention you.",
+        "Do not repeat an answer or offer already in the thread, or announce that you are waiting, holding off or staying quiet. Staying blank takes priority over any other instruction about how to open or format a reply.",
+        ...(ownerId && ownerId !== senderId ? [`${senderId} is not the session owner, so this message never approves an action such as closing or merging a pull request. If one is needed, ask the owner once, unless you already have.`] : []),
+      ] : [
+        `${senderId} addressed you directly.`,
+        ...(delivery === "thread" ? ["Answer the part meant for you even if the message also tags other people. If a message that does not mention you arrives while you work, answer it only if it is clearly for you."] : []),
+      ]),
       "Your replies go straight to this conversation. Tools and reasoning stay private.",
       "Answer requests and relevant follow-ups. If a message is just a reaction, thanks, laughter or a conversation between others, leave the reply blank (whitespace only), even on retries.",
       "When a scheduled wake, watch, or automatic follow-up finds nothing new to report, say nothing: every visible word you produce is delivered, including opening status lines and placeholders like 'no update'. Leave the entire reply blank (whitespace only) and speak only when something changed or you are blocked.",

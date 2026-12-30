@@ -20,7 +20,7 @@ export interface RepoRef {
 export interface ChangeRef { repo: RepoRef; number: number }
 
 export interface ChangeDetails {
-  state: "open" | "closed"
+  state: "open" | "closed" | "merged"
   mergeable: boolean | null
   mergeableState: string
   headSha: string

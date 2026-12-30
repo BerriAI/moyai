@@ -136,6 +136,9 @@ test("keeps other sites out of the main window", async t => {
   await page.waitForSelector("text=Moyai UI")
   await page.evaluate(() => { window.open("https://example.com/docs"); window.open("file:///etc/passwd") })
   await assertEventually(async () => assert.deepEqual(await opened(app), ["https://example.com/docs"]))
+  await page.evaluate(() => { window.open("/api/integrations/connectors/linear-1/oauth/start") })
+  await assertEventually(async () => assert.equal((await opened(app))[1], `${server.origin}/api/integrations/connectors/linear-1/oauth/start`))
+  assert.equal(app.windows().length, 1)
 
   // A connect flow leaves Moyai in its own window and hands the result back.
   const elsewhere = await fakeServer(t)
