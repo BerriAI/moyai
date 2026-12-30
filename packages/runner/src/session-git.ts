@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { trace } from "@opentelemetry/api"
-import { GitHubRepoName, GitRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type LocalHandoffInput, type RunnerGitPush, type RunnerGitPushConflictReason, type RunnerGitRebase, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
+import { GIT_PUSH_MISSING_OBJECTS_GUIDANCE, GitHubRepoName, GitRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type LocalHandoffInput, type RunnerGitPush, type RunnerGitPushConflictReason, type RunnerGitRebase, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness } from "./agent-isolation.js"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
@@ -536,8 +536,9 @@ async function prefetchPushTips(bare: string, isolatedEnv: NodeJS.ProcessEnv, ur
     }
     // Without a remote tip to stop at, the walk would cover all of history, where a partial clone lacks most blobs.
     if (!tips.size) return
-    const objects = (await localGit(["rev-list", "--objects", "--no-object-names", "--missing=print",
-      input.commit, "--not", ...new Set(tips.values())])).split("\n")
+    // With --quiet only the missing objects are printed, so a large range does not overflow the output buffer.
+    const objects = (await git(bare, ["rev-list", "--quiet", "--objects", "--missing=print",
+      input.commit, "--not", ...new Set(tips.values())], isolatedEnv, SESSION_GIT_TIMEOUTS.pushPrefetchMs, signal, true)).split("\n")
       .flatMap(line => /^\?[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(line) ? [line.slice(1)] : [])
     if (!objects.length) return
     trace.getActiveSpan()?.setAttribute("moyai.git.push.missing_objects", objects.length)
@@ -597,7 +598,7 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
       // Git could not build the pack, so nothing was sent. The disconnect it then reports is its own, not the relay's.
       if (!relayStatus && !timedOut && /^(?:fatal|error): (?:unable to read|Could not read|bad (?:tree|blob) object|missing (?:blob|tree|commit) object) '?[a-f0-9]{40,64}\b/m.test(stderr)) {
         span?.setAttribute("moyai.git.push.error_class", "missing_objects")
-        throw new GitPushError(`Objects the push needs are missing from the checkout, for example files a partial clone never downloaded. In the checkout, list them with \`git rev-list --objects --missing=print ${input.commit} --not --remotes\`, fetch each id on a line that starts with ? using \`git fetch origin <id>...\`, then try again. Repeating the call without them fails the same way.`, 422, "missing_objects")
+        throw new GitPushError(GIT_PUSH_MISSING_OBJECTS_GUIDANCE, 422, "missing_objects")
       }
       if (relayStatus) span?.setAttribute("moyai.git.push.relay_status", Number(relayStatus))
       span?.setAttribute("moyai.git.push.error_class", relayStatus === "413" ? "request_body_limit"

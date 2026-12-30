@@ -11,7 +11,7 @@ import { it } from "node:test"
 import { promisify } from "node:util"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
+import { GIT_PUSH_MISSING_OBJECTS_GUIDANCE, SESSION_GIT_TIMEOUTS } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
 import { parseGitStatus, pushDeniedMessage, pushWorkspaceBranch, rebaseWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 
@@ -409,10 +409,7 @@ it("fetches the objects a partial clone never downloaded, or says they are missi
   })
   const errorClass = (branch: string) =>
     exporter.getFinishedSpans().find(span => span.name === branch)?.attributes["moyai.git.push.error_class"]
-  const missingObjects = {
-    statusCode: 422, reason: "missing_objects",
-    message: /^Objects the push needs are missing from the checkout.*git rev-list --objects --missing=print.*git fetch origin.*Repeating the call without them fails the same way\.$/s,
-  }
+  const missingObjects = { statusCode: 422, reason: "missing_objects", message: GIT_PUSH_MISSING_OBJECTS_GUIDANCE }
 
   const fetched = reuseOldBlob("fetched")
   await push("fetched", fetched, "<TEST_READ_CAPABILITY>")
@@ -431,6 +428,14 @@ it("fetches the objects a partial clone never downloaded, or says they are missi
   await assert.rejects(push("denied", denied, "<TEST_READ_CAPABILITY>"), missingObjects)
   assert.equal(errorClass("denied"), "missing_objects")
   denyReads = false
+
+  // The command the error gives fetches the objects in the checkout, after which the same push goes through.
+  git(checkout, "remote", "set-url", "origin", url)
+  await promisify(execFile)("sh", ["-c", /`(git rev-list [^`]+)`/.exec(GIT_PUSH_MISSING_OBJECTS_GUIDANCE)![1]], { cwd: checkout })
+  git(checkout, "remote", "set-url", "origin", "https://github.com/example/project.git")
+  assert.deepEqual(missing(), [])
+  await push("denied", denied)
+  assert.equal(git(origin, "rev-parse", "refs/heads/denied"), denied)
 
   // A connection that drops while the pack is being sent is still a transport failure.
   dropPush = true

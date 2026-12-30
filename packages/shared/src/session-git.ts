@@ -149,6 +149,12 @@ export const RunnerGitRebaseResult = z.object({
   commit: commitId,
 })
 
+/**
+ * What to do when a push fails because the checkout lacks objects. It walks every commit the remote lacks without
+ * skipping files other branches share, so it cannot miss an object the push needs.
+ */
+export const GIT_PUSH_MISSING_OBJECTS_GUIDANCE = "Objects the push needs are missing from the checkout, for example files a partial clone never downloaded. Fetch them by running this in the checkout, then try again: `git rev-list HEAD --not --remotes | git rev-list --quiet --objects --missing=print --no-walk --stdin | sed 's/^?//' | xargs -r git fetch origin`. Repeating the call without them fails the same way."
+
 export const RunnerGitPushConflictReason = z.enum([
   "sandbox_mismatch", "push_in_progress", "stale_writer", "run_inactive", "desktop_in_use",
   "checkout_changed",

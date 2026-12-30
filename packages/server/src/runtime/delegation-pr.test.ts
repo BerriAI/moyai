@@ -1077,7 +1077,7 @@ it("reports a push that lacks objects as a request to fix, not as an outage", as
     payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
   })
   assert.equal(response.json().result.isError, true)
-  assert.match(response.json().result.content[0].text, /^Moyai tool error: github\.open_pull_request_missing_objects\n.*git rev-list --objects --missing=print.*Repeating the call without them fails the same way\.$/)
+  assert.match(response.json().result.content[0].text, /^Moyai tool error: github\.open_pull_request_missing_objects\n.*git rev-list HEAD --not --remotes.*Repeating the call without them fails the same way\.$/)
   const span = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request")
   assert.equal(span?.attributes["moyai.pull_request.stage"], "push")
   assert.equal(span?.attributes["moyai.pull_request.status_code"], 422)
