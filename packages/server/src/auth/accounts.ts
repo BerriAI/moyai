@@ -7,12 +7,12 @@ import { SESSION_SECONDS } from "../gateway/login.js"
 import { teamAlias } from "../team-aliases.js"
 import { isUserScopedAuth, type AuthUser } from "./auth.js"
 import { resolveRolePermissions } from "./roles.js"
+import { assignTeam, expireGroups, groupsKey } from "./saved-groups.js"
 
 const scryptAsync = promisify(scrypt) as (password: string, salt: Buffer, keylen: number, options: object) => Promise<Buffer>
 const SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }
 const KEY_LENGTH = 64
 export const personalKey = (id: string) => "personal-gateway:" + id
-export const groupsKey = (id: string) => "gateway-groups:" + id
 export const MIN_PASSWORD_LENGTH = 12
 export const SSO_SETTING_KEY = "sso"
 
@@ -224,6 +224,7 @@ export class Accounts {
         merged = (await store.updateUser(account.id, { addGrantId: grantId })) ?? merged
       }
       await store.deleteUser(duplicate.id)
+      await store.putSetting(groupsKey(duplicate.id), null)
       return { user: merged, removed: account.disabled ? duplicate : null }
     })
     // The duplicate's sessions must not outlive the disabled account it merged into.
@@ -288,8 +289,9 @@ export class Accounts {
     }
     const updated = await store.updateUser(id, patch)
     if (!updated) throw new AccountError("User not found.", 404)
-    // An admin's assignment outranks what LiteLLM said about the team before.
-    if (change.teamId !== undefined) await store.putSetting(groupsKey(id), null)
+    // The user editor sends the team with every save, so an unchanged one is not an assignment.
+    if (change.teamId !== undefined && change.teamId !== current.teamId) await assignTeam(store, id, change.teamId)
+    if (change.disabled) await expireGroups(store, id)
     return updated
   }
 
@@ -300,6 +302,7 @@ export class Accounts {
       await authorize?.(current, store)
       if (isActiveAdmin(current)) await this.keepReachableAdmin(store, id)
       if (!(await store.deleteUser(id))) throw new AccountError("User not found.", 404)
+      await store.putSetting(groupsKey(id), null)
       return current
     })
     await this.revokeGrants(removed)
@@ -324,7 +327,6 @@ export class Accounts {
     for (const grantId of new Set([user.id, personalKey(user.id), ...user.grantIds])) {
       await this.store.updateGatewayGrant(grantId, async () => null)
     }
-    await this.store.putSetting(groupsKey(user.id), null)
   }
 
   async updateProfile(id: string, name: string): Promise<MoyaiUser> {

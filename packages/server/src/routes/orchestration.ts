@@ -26,7 +26,7 @@ import { CountMetricInput, SetOutcomeInput, type OutcomeService } from "../runti
 import { isChatSurfaceId } from "../agentchat/types.js"
 import { SessionWakeError } from "../runtime/session-wakes.js"
 import { injectAsUser, usesDirectory, type AuthUser } from "../auth/auth.js"
-import { findDirectoryUser } from "../auth/accounts.js"
+import { findDirectoryUser, isActiveDirectoryUser } from "../auth/accounts.js"
 import { getActiveRecordingSpan } from "../telemetry.js"
 import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
 
@@ -273,6 +273,8 @@ export function registerOrchestration(
     const { run, session: caller } = live
     const principal = run.initiatorUserId
     if (!caller || !principal || caller.userId !== principal) return reply.code(403).send()
+    // A turn can outlive its person's account. Scheduled runs go on without the owner's credentials.
+    if (usesDirectory(config) && run.initiatorSource !== "automation" && !await isActiveDirectoryUser(store, principal)) return reply.code(403).send()
 
     // A background turn can delegate, but cannot borrow another session's
     // interactive permissions through steering, peer ACP or a nested child.
@@ -485,7 +487,7 @@ export function registerOrchestration(
 
       registerTool("update_automation", {
         title: "Update automation",
-        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it. On an automation shared by someone else (another ownerId), changing anything beyond its name, schedule or pause makes later runs use this user's access instead, so confirm that with them first.",
+        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it. On an automation shared by someone else (another ownerId), changing anything beyond its name, schedule or pause makes later runs use this user's access instead, so confirm that with them first, read the prompt and condition script you would take on, and send expectedUpdatedAt.",
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID from list_automations or create_automation."),
           name: z.string().trim().min(1).max(160).optional(),
@@ -506,6 +508,7 @@ export function registerOrchestration(
           modelId: z.string().trim().min(1).max(512).nullable().optional().describe("Gateway model ID for each run. Null uses the workspace default model. Ignored while a bot is set."),
           maxConcurrency: z.number().int().min(1).optional(),
           enabled: z.boolean().optional(),
+          expectedUpdatedAt: z.string().optional().describe("The updatedAt list_automations returned. Needed when the edit makes runs use this user's access."),
         },
       }, async ({ id, ...patch }) => scheduled(async () => {
         await assertAutomation(id)
@@ -527,7 +530,7 @@ export function registerOrchestration(
 
       registerTool("run_automation", {
         title: "Run automation now",
-        description: "Trigger a standalone automation immediately and return the started session ID so you can verify it works.",
+        description: "Trigger a standalone automation immediately and return the started session ID so you can verify it works. The session ID is null for one that runs as someone else.",
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to run now."),
         },

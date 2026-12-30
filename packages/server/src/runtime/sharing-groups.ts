@@ -1,6 +1,7 @@
 import { z } from "zod"
 import type { SharingGroups } from "@moyai/shared"
-import { findDirectoryUser, groupsKey } from "../auth/accounts.js"
+import { findDirectoryUser } from "../auth/accounts.js"
+import { saveGroups, savedGroups, type Membership } from "../auth/saved-groups.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -15,11 +16,6 @@ const LOAD_TIMEOUT_MS = 6_000
 const MAX_TEAM_PAGES = 20
 const ORGANIZATION_NAMES_KEY = "gateway-organization-names"
 
-const Team = z.object({ id: z.string(), name: z.string().nullable(), organizationId: z.string().nullable() })
-const Membership = z.object({ teams: z.array(Team), organizationIds: z.array(z.string()) })
-type Membership = z.infer<typeof Membership>
-// `left` names teams LiteLLM once listed for the person and no longer does.
-const Saved = Membership.extend({ checkedAt: z.number(), left: z.array(z.string()).default([]) })
 const Names = z.record(z.string())
 
 type GroupSource = (userId: string) => Promise<Membership>
@@ -32,22 +28,16 @@ export function useGroupSource(store: Store, source: GroupSource) {
   refreshes.set(store, { source, running: new Map(), retryAt: new Map() })
 }
 
-async function saved(store: Store, key: string) {
-  return Saved.safeParse((await store.getSetting(key))?.value).data
-}
-
 async function membership(store: Store, userId: string, directoryId?: string): Promise<{ found?: Membership; left: readonly string[] }> {
-  const key = groupsKey(directoryId ?? userId)
-  let last = await saved(store, key)
+  const key = directoryId ?? userId
+  let last = await savedGroups(store, key)
   const refresh = refreshes.get(store)
   if (refresh && !(last && Date.now() - last.checkedAt < FRESH_MS) && !((refresh.retryAt.get(key) ?? 0) > Date.now())) {
     let run = refresh.running.get(key)
     if (!run) {
-      const before = [...last?.left ?? [], ...last?.teams.map(team => team.id) ?? []]
       run = refresh.source(userId)
         .then(async found => {
-          const left = [...new Set(before)].filter(id => !found.teams.some(team => team.id === id))
-          await store.putSetting(key, { ...found, left, checkedAt: Date.now() })
+          await saveGroups(store, key, found)
           refresh.retryAt.delete(key)
         })
         .catch(() => { refresh.retryAt.set(key, Date.now() + RETRY_MS) })
@@ -55,7 +45,7 @@ async function membership(store: Store, userId: string, directoryId?: string): P
       refresh.running.set(key, run)
     }
     await run
-    last = await saved(store, key)
+    last = await savedGroups(store, key)
   }
   return { found: last && Date.now() - last.checkedAt < USABLE_MS ? last : undefined, left: last?.left ?? [] }
 }
@@ -128,7 +118,7 @@ const TeamPage = z.object({
   teams: z.array(z.object({ team_id: z.string(), team_alias: z.string().nullish(), organization_id: z.string().nullish() })),
   total_pages: z.number().int().nullish(),
 })
-const Organization = z.object({ organization_id: z.string(), organization_alias: z.string().min(1) })
+const Organization = z.object({ organization_id: z.string(), organization_alias: z.string().nullish() })
 const Organizations = z.array(Organization.extend({ members: z.array(z.object({ user_id: z.string() })).nullish() }))
 
 /** Reads a person's own teams and organizations from LiteLLM, with their own sign-in. */
@@ -168,13 +158,13 @@ export function gatewayGroupSource(config: AppConfig, store: Store, gateway: Lit
 // team, so remember the names others could see and ask the service account last.
 async function learnNames(store: Store, gateway: LiteLLMGateway, listed: z.infer<typeof Organization>[], needed: string[], signal: AbortSignal) {
   const known = Names.safeParse((await store.getSetting(ORGANIZATION_NAMES_KEY))?.value).data ?? {}
-  const next = { ...known, ...Object.fromEntries(listed.map(item => [item.organization_id, item.organization_alias])) }
+  const next = { ...known, ...Object.fromEntries(listed.flatMap(item => item.organization_alias ? [[item.organization_id, item.organization_alias]] : [])) }
   for (const id of new Set(needed)) {
     if (next[id]) continue
     const response = await gateway.serviceModelRequest(`/organization/info?${new URLSearchParams({ organization_id: id })}`, { signal }).catch(() => undefined)
     const found = response?.ok ? Organization.safeParse(await response.json().catch(() => null)).data : undefined
     if (!response?.ok) await response?.body?.cancel()
-    if (found) next[id] = found.organization_alias
+    if (found?.organization_alias) next[id] = found.organization_alias
   }
   if (JSON.stringify(next) !== JSON.stringify(known)) await store.putSetting(ORGANIZATION_NAMES_KEY, next)
 }

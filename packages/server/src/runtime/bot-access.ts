@@ -77,7 +77,10 @@ export async function canUseBot(store: Store, bot: Bot, userId: string, teamId: 
   }
   if (bot.visibility === "groups" || bot.visibility === "groups_edit") {
     const share = { teamIds: bot.sharedTeamIds, organizationId: bot.sharedOrganizationId }
-    return (await findDirectoryUser(store, bot.ownerId))?.disabled !== true && sharedWithGroups(share, await groups())
+    const owner = await findDirectoryUser(store, bot.ownerId)
+    // Without sign-in nobody has a directory row. Otherwise an owner without one was removed.
+    if (owner ? owner.disabled : await viewer()) return false
+    return sharedWithGroups(share, await groups())
   }
   if (bot.visibility !== "team" || !teamId) return false
   const owner = await findDirectoryUser(store, bot.ownerId)

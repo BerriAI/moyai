@@ -1,4 +1,4 @@
-import { groupsKey } from "../auth/accounts.js"
+import { groupsKey } from "../auth/saved-groups.js"
 import { wakePrefix } from "../runtime/tasks.js"
 import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import assert from "node:assert/strict"
@@ -57,6 +57,11 @@ async function activeRun(store: Store, sessionId: string, id: string, initiatorS
     startedAt: new Date().toISOString(),
     finishedAt: null,
   })
+}
+
+function person(store: Store, id: string) {
+  return store.ensureUser({ id, email: `${id}@example.test`, name: id, role: "member", teamId: null, passwordHash: null,
+    disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null })
 }
 
 type ToolResult = { isError?: boolean; content: Array<{ type: string; text: string }> }
@@ -202,6 +207,7 @@ describe("control plane orchestration MCP", () => {
         assert.equal((await app.inject({ method: "POST", url: "/api/auth/setup", headers })).statusCode, 200)
         assert.equal((await app.inject({ method: "PUT", url: webhookSettings, headers, payload: { secret } })).statusCode, 200)
       }
+      await person(store, "alex")
       const session = await orchestrator.createSession({ userId: "alex" })
       const runId = "run-tool-list"
       await activeRun(store, session.id, runId)
@@ -253,7 +259,13 @@ describe("control plane orchestration MCP", () => {
     assert.equal((await app.inject({ method: "GET", url: "/api/sessions" })).statusCode, 401)
     assert.equal((await call("run-auth", "wrong", "list_sessions")).statusCode, 401)
     assert.equal((await call("run-missing", undefined, "list_sessions")).statusCode, 403)
+    // The run outlives the account, and stops acting for it.
+    assert.equal((await call("run-auth", undefined, "list_sessions")).statusCode, 403)
+    await person(store, "alex")
     assert.equal((await call("run-auth", undefined, "list_sessions")).statusCode, 200)
+    await store.updateUser("alex", { disabled: true })
+    assert.equal((await call("run-auth", undefined, "list_automations")).statusCode, 403)
+    await store.updateUser("alex", { disabled: false })
 
     // moyai_api acts as the owner's directory account, with that account's role.
     const now = new Date().toISOString()
@@ -278,6 +290,7 @@ describe("control plane orchestration MCP", () => {
     const save = (secret: string | null) => app.inject({ method: "PUT", url: settings, headers: admin, payload: { secret } })
     const secret = randomBytes(32).toString("hex")
     const session = await orchestrator.createSession({ userId: "alex" })
+    await person(store, "alex")
     const runId = "run-dynamic-watch"
     await activeRun(store, session.id, runId)
     const run = (await store.getRun(runId))!

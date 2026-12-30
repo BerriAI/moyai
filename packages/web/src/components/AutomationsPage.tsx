@@ -112,9 +112,9 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
   const action = useMutation({
     mutationFn: async ({ item, kind }: { item: Automation; kind: "run" | "toggle" }) => {
       if (kind === "run") {
-        const { sessionId } = await api.runAutomation(item.id)
+        const { ok } = await api.runAutomation(item.id)
         // The server does not say which limit held it back.
-        if (!sessionId) throw new Error("Not started. A previous run is still active or the bot is at its task limit. Try again when one finishes.")
+        if (!ok) throw new Error("Not started. A previous run is still active or the bot is at its task limit. Try again when one finishes.")
         onRunStarted()
         setNotice(`${item.name} is running.`)
         return
@@ -248,7 +248,7 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
     {takingOver && <ManagementDialog open title="Run with your access?" onOpenChange={open => { if (!open && !takeOver.isPending) setTakingOver(undefined) }}
       footer={<><Button variant="ghost" disabled={takeOver.isPending} onClick={() => setTakingOver(undefined)}>Cancel</Button>
         <Button disabled={takeOver.isPending} onClick={() => takeOver.mutate(takingOver)}>{takeOver.isPending ? "Saving…" : "Use my access"}</Button></>}>
-      <p>Read the prompt first. Later runs of “{takingOver.name}” will use your connectors, secrets, GitHub and Slack instead of {actingName(takingOver)}’s. A run in progress loses its access.
+      <p>Read the prompt and any condition script first. Later runs of “{takingOver.name}” will use your connectors, secrets, GitHub and Slack instead of {actingName(takingOver)}’s. A run in progress loses its access.
         {takingOver.webhookProvider === "webhook" && " Its webhook token is replaced, so senders need the new one."}</p>
       {takeOver.error && <ErrorNotice>{errorMessage(takeOver.error)}</ErrorNotice>}
     </ManagementDialog>}

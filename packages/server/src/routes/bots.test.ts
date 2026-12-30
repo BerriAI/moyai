@@ -11,7 +11,7 @@ import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import { AutomationScheduler } from "./automations.js"
 import { resultSummary } from "./bots.js"
-import { groupsKey } from "../auth/accounts.js"
+import { groupsKey } from "../auth/saved-groups.js"
 import { signSessionToken, type AuthUser } from "../auth/auth.js"
 import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
 
@@ -267,6 +267,11 @@ describe("bot customization and delegation", () => {
     await store.updateUser("owner", { disabled: true })
     assert.equal((await call(outsider, "GET", path)).statusCode, 404)
     await store.updateUser("owner", { disabled: false })
+    // Removing the owner must not open again what disabling them closed.
+    const account = (await store.getUser("owner"))!
+    await store.deleteUser("owner")
+    assert.equal((await call(outsider, "GET", path)).statusCode, 404)
+    await store.createUser(account)
     const closed = (await call(owner, "PATCH", path, { visibility: "private" })).json().bot
     assert.deepEqual([closed.sharedTeamIds, closed.sharedOrganizationId], [[], null])
   })

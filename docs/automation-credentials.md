@@ -43,12 +43,12 @@ An automation has no originating thread, so it behaves like a private Moyai chat
 
 An automation can be shared with certain teams or an organization. Sharing gives people control of the automation, never the access of the person it runs as.
 
-- Whoever last changed what a run does is the person it runs as (`ownerId`). That covers the prompt, condition script, bot, trigger, filter, harness, model and sandbox. A teammate's text therefore never runs with someone else's secrets, GitHub or Slack.
+- Whoever last changed what a run does is the person it runs as (`ownerId`). That covers the prompt, condition script, bot, trigger, filter, harness, model and sandbox. An edit that moves it must name the version it was made from (`expectedUpdatedAt`), so nobody takes on a change they have not seen. A teammate's text therefore never runs with someone else's secrets, GitHub or Slack.
 - Changing the name, schedule times or concurrency, pausing, resuming and **Run now** leave that person in place, because the same work runs either way.
 - **Run with my access** takes over without changing the work, for example when the person it runs as leaves.
 - When the person changes, a run still waiting to start is stopped, so the new person's condition script never runs in the previous person's workspace. A run in progress loses its credentials at its next check, and a webhook gets a new token. The old token could otherwise send tasks to the new person's access.
 - Made private by the person it runs as, it is theirs alone. If the person who shared it stops sharing instead, both keep access until the person it runs as makes it only theirs.
-- A run belongs to the person it ran as, so only they see its session and any error it reported. When the person changes, the automation’s last result is cleared.
+- A run belongs to the person it ran as, so only they see its session and any error it reported. When the person changes, the automation’s last result is cleared. Others who choose **Run now** learn only whether it started, and cannot start it once that person’s account is disabled or removed.
 - An automation that runs a bot keeps the bot owner's access. Other people can rename, reschedule, pause and run it. To change what it does they must switch it to Moyai or a bot of their own.
 - An automation that runs an incognito bot, or belongs to a bot's outcome, cannot be shared.
 

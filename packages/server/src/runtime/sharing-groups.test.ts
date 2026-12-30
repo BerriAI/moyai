@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
-import { groupsKey } from "../auth/accounts.js"
+import { groupsKey } from "../auth/saved-groups.js"
+import { Accounts } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -116,4 +117,55 @@ it("rechecks an old answer, and keeps it for at most a day while LiteLLM is unav
   assert.deepEqual(ids(await groupIdsOf(store, "ana", null)), [["t-support"], ["org-1"]])
   await age(25 * 60)
   assert.deepEqual(ids(await groupIdsOf(store, "ana", "signed-in")), [["signed-in"], []])
+})
+
+it("remembers a left team through disabling, overlapping answers and an admin's edits, and keeps other groups", async () => {
+  const store = new MemoryStore()
+  const accounts = new Accounts(loadConfig({ MOYAI_AUTH_MODE: "accounts", DATABASE_URL: "postgres://unused", MOYAI_SESSION_SECRET: "x".repeat(40) }), store)
+  await store.createUser({ id: "ana", email: "ana@example.test", name: "Ana", role: "member", teamId: "old", passwordHash: "set",
+    disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null })
+  const team = (id: string, organizationId: string | null = null) => ({ id, name: id, organizationId })
+  let answer: () => Promise<{ teams: ReturnType<typeof team>[]; organizationIds: string[] }>
+  useGroupSource(store, () => answer())
+  const lists = (...teams: ReturnType<typeof team>[]) => { answer = async () => ({ teams, organizationIds: ["direct"] }) }
+  const age = async (minutes = 6) => store.putSetting(groupsKey("ana"), { ...(await store.getSetting(groupsKey("ana")))!.value, checkedAt: Date.now() - minutes * 60_000 })
+  const groups = async () => ids(await groupIdsOf(store, "ana", null))
+
+  lists(team("old"), team("kept", "acme"))
+  assert.deepEqual(await groups(), [["kept", "old"], ["acme", "direct"]])
+  lists(team("kept", "acme"))
+  await age()
+  assert.deepEqual(await groups(), [["kept"], ["acme", "direct"]])
+  // Disabling and enabling, or renaming with the same team, does not bring the left team back.
+  await accounts.updateUser("ana", { disabled: true })
+  await accounts.updateUser("ana", { disabled: false })
+  await accounts.updateUser("ana", { name: "Ana B", teamId: "old" })
+  assert.deepEqual(await groups(), [["kept"], ["acme", "direct"]])
+
+  // An admin assigns a team while an answer without it is on its way.
+  let deliver!: () => void
+  answer = () => new Promise(resolve => { deliver = () => resolve({ teams: [team("kept", "acme")], organizationIds: ["direct"] }) })
+  await age()
+  const late = groups()
+  await new Promise(resolve => setImmediate(resolve))
+  await accounts.updateUser("ana", { teamId: "assigned" })
+  deliver()
+  assert.deepEqual(await late, [["kept"], ["acme", "direct"]])
+  assert.deepEqual(await groups(), [["assigned", "kept"], ["acme", "direct"]])
+
+  // While LiteLLM is away, assigning a team leaves the other groups in place.
+  answer = async () => { throw new Error("away") }
+  await age(60)
+  await accounts.updateUser("ana", { teamId: "old" })
+  assert.deepEqual(await groups(), [["kept", "old"], ["acme", "direct"]])
+  await accounts.deleteUser("ana")
+  assert.equal(await store.getSetting(groupsKey("ana")), null)
+})
+
+it("still reads a person's groups when an organization has no name", async () => {
+  const store = new MemoryStore()
+  const fake = gateway(() => ({ user: { user_id: "ana", teams: ["t-support"] }, teams: [{ teams: [support], total_pages: 1 }],
+    organizations: [{ organization_id: "org-2", organization_alias: "", members: [{ user_id: "ana" }] }] }))
+  useGroupSource(store, gatewayGroupSource(config, store, fake.value)!)
+  assert.deepEqual(ids(await groupIdsOf(store, "ana", null)), [["t-support"], ["org-1", "org-2"]])
 })

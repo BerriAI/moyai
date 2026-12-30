@@ -4,11 +4,13 @@ import { z } from "zod"
 import { Cron } from "croner"
 import { AutomationSchema, AutomationVisibility, DEFAULT_HARNESSES, managesAutomation, SharedOrganizationId, SharedTeamIds, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
 import { findDirectoryUser } from "../auth/accounts.js"
+import { usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { groupIdsOf, sharedWithGroups, shareRefusal, type GroupIds } from "./sharing-groups.js"
+import { titleLine } from "./tasks.js"
 
 const EditableAutomationSchema = AutomationSchema.pick({
   name: true,
@@ -258,7 +260,7 @@ export class AutomationService {
     if (!parsed.success) {
       throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
     }
-    const auto = parsed.data
+    const auto = { ...parsed.data, name: titleLine(parsed.data.name) }
     const error = validateAutomationSchedule(auto)
     if (error) throw serviceError(400, error)
     await this.save(auto)
@@ -311,6 +313,7 @@ export class AutomationService {
       conditionScript: parsed.data.conditionScript === undefined
         ? current.conditionScript : parsed.data.conditionScript?.trim() ? parsed.data.conditionScript : null,
     }
+    if (patch.name !== undefined) merged.name = titleLine(patch.name)
     if (visibility !== undefined) {
       merged.visibility = visibility
       merged.teamIds = visibility === "team" ? [...new Set(teamIds ?? [])] : []
@@ -323,9 +326,18 @@ export class AutomationService {
     // Runs hold ownerId's secrets, GitHub and Slack. Whoever decides what a run
     // does must be the person it runs as, or an edit could borrow that access.
     const handover = current.ownerId !== userId && (takeOver === true || !isDeepStrictEqual(runContent(current), runContent(merged)))
+    if (!handover && current.ownerId !== userId) {
+      // Only whitespace differs, and bash reads some of it as part of a command.
+      merged.prompt = current.prompt
+      merged.conditionScript = current.conditionScript
+    }
     if (handover) {
       if (merged.botId && (await this.store.getBot(merged.botId))?.ownerId !== userId) {
         throw serviceError(403, "This automation runs with someone else’s bot, so only the bot’s owner can change what it does. To run it with your own access, choose Moyai or one of your bots under Run with.")
+      }
+      // Everything else in it comes along too, such as a condition script someone just added.
+      if (expectedUpdatedAt === undefined) {
+        throw serviceError(400, "This change makes later runs use your access. Read the automation’s current version, then send its updatedAt as expectedUpdatedAt.")
       }
       merged.ownerId = userId
     }
@@ -356,8 +368,18 @@ export class AutomationService {
 
   async runNow(userId: string, id: string, teamId?: string | null): Promise<{ ok: boolean; sessionId: string | null }> {
     const { auto } = await this.reachable(id, userId, teamId ?? null)
-    const sessionId = await this.scheduler.trigger(auto, undefined, undefined, false, false, teamId)
-    return { ok: Boolean(sessionId), sessionId }
+    const start = () => this.scheduler.trigger(auto, undefined, undefined, false, false, teamId)
+    if (auto.ownerId === userId) {
+      const sessionId = await start()
+      return { ok: Boolean(sessionId), sessionId }
+    }
+    const owner = await findDirectoryUser(this.store, auto.ownerId)
+    if (owner ? owner.disabled : usesDirectory(this.config)) {
+      throw serviceError(409, "The person this runs as no longer has an active account. Choose Run with my access to run it as yourself.")
+    }
+    // The session and any error are the owner's, as in shownTo.
+    const sessionId = await start().catch(() => { throw serviceError(409, "This automation could not start. The person it runs as can see why.") })
+    return { ok: Boolean(sessionId), sessionId: null }
   }
 
   async remove(userId: string, id: string, teamId: string | null = null): Promise<boolean> {
