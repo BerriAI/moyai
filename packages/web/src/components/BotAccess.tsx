@@ -194,7 +194,7 @@ export function BotAccessSettings({ bot, busy, update, refresh }: {
       {slack?.audience === "owner" && access.kind !== "me" && <p className="bot-access-note"><span>In Slack, only you can use it right now.</span>
         <button type="button" disabled={busy} onClick={() => void saveSlack({ audience: "shared" })}>Use this setting in Slack</button></p>}
       {unsaved && <p className="bot-access-note" role="status"><span>No team is chosen, so nothing has changed. It is still shared with {unsaved}.</span>
-        <button type="button" disabled={busy} onClick={() => { setDraft(undefined); commit({ kind: "me" }) }}>Stop sharing</button></p>}
+        <button type="button" disabled={busy} onClick={() => select({ kind: "me" })}>Stop sharing</button></p>}
       {!draft && who && <label className="management-check">
         <input type="checkbox" disabled={busy} checked={editable}
           onChange={event => event.target.checked ? setPending("edit") : setPending({ to: saved, edit: false })} />{who} can edit it too</label>}

@@ -158,6 +158,23 @@ it("remembers a left team through disabling, overlapping answers and an admin's 
   await age(60)
   await accounts.updateUser("ana", { teamId: "old" })
   assert.deepEqual(await groups(), [["kept", "old"], ["acme", "direct"]])
+
+  // A team assigned while LiteLLM lists it still counts, with its organization, once LiteLLM does not.
+  await accounts.updateUser("ana", { teamId: "kept" })
+  assert.deepEqual(await groups(), [["kept"], ["acme", "direct"]])
+  useGroupSource(store, () => answer())
+  lists()
+  await age()
+  assert.deepEqual(await groups(), [["kept"], ["direct"]])
+
+  // What was known before someone was disabled does not count again until LiteLLM confirms it.
+  lists(team("other"))
+  await age()
+  assert.deepEqual(await groups(), [["kept", "other"], ["direct"]])
+  await accounts.updateUser("ana", { disabled: true })
+  await accounts.updateUser("ana", { disabled: false })
+  useGroupSource(store, async () => { throw new Error("away") })
+  assert.deepEqual(await groups(), [["kept"], []])
   await accounts.deleteUser("ana")
   assert.equal(await store.getSetting(groupsKey("ana")), null)
 })

@@ -24,7 +24,7 @@ const harnesses = [{ id: "claude-code", name: "Claude Code" }, { id: "codex", na
 const models = [{ id: "anthropic/claude-fable-5" }, { id: "bedrock/us.anthropic.claude-opus-5-6" }, { id: "openai/gpt-6.2-sol" }] as ModelItem[]
 const defaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 
-async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean; sessions?: Session[]; wakes?: object[]; desktop?: Map<string, string>; models?: ModelItem[]; defaults?: typeof defaults | null }) {
+async function mount(t: TestContext, options: { automations: Automation[]; route?: Partial<AutomationRoute>; fail?: () => boolean; run?: { ok: boolean; sessionId: string | null }; sessions?: Session[]; wakes?: object[]; desktop?: Map<string, string>; models?: ModelItem[]; defaults?: typeof defaults | null }) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/automations", pretendToBeVisual: true })
   if (options.desktop) window.moyaiDesktop = { notify() {}, setBadge() {}, onCommand: () => () => {} } as unknown as typeof window.moyaiDesktop
   const cleanup: (() => unknown)[] = [() => window.close()]
@@ -45,7 +45,7 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
     if (path.endsWith("/runs")) return Response.json({ statuses: { "sess-1": "failed" } })
     if (path.startsWith("/api/automations/wakes/")) return Response.json({ ok: true })
     const id = path.split("/")[3]
-    if (path.endsWith("/run")) return Response.json({ ok: false, sessionId: null })
+    if (path.endsWith("/run")) return Response.json(options.run ?? { ok: false, sessionId: null })
     if (method === "POST") {
       automations = [make({ ...JSON.parse(String(init!.body)), id: "made" }), ...automations]
       return Response.json({ automation: automations[0] })
@@ -442,6 +442,14 @@ test("sharing picks several teams or one organization by name", { timeout: 20000
   await act(async () => saveButton().click())
   await view.until(() => /Shared withAcme/.test(view.page()))
   assert.deepEqual(view.requests.at(-1)?.body, { visibility: "organization", organizationId: "org-1" })
+  await view.settled()
+})
+
+test("a teammate's run counts as started without a session to open", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({ ownerId: "ana", sharedBy: "ana", visibility: "team", teamIds: ["alpha"] })], route: { automationId: "inbox" }, run: { ok: true, sessionId: null } })
+  await view.click("Run now")
+  await view.until(() => view.page().includes("Triage inbox is running."))
+  assert.doesNotMatch(view.page(), /Not started/)
   await view.settled()
 })
 

@@ -265,6 +265,10 @@ describe("control plane orchestration MCP", () => {
     assert.equal((await call("run-auth", undefined, "list_sessions")).statusCode, 200)
     await store.updateUser("alex", { disabled: true })
     assert.equal((await call("run-auth", undefined, "list_automations")).statusCode, 403)
+    // A scheduled run goes on without its person's credentials.
+    const scheduled = await orchestrator.createSession({ userId: "alex" })
+    await activeRun(store, scheduled.id, "run-scheduled", "automation")
+    assert.equal((await call("run-scheduled", undefined, "list_sessions")).statusCode, 200)
     await store.updateUser("alex", { disabled: false })
 
     // moyai_api acts as the owner's directory account, with that account's role.

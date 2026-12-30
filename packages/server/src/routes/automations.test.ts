@@ -7,6 +7,7 @@ import { signSessionToken, type AuthUser } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { SignInRequired } from "../gateway/login.js"
 import { MemoryStore } from "../db/store.js"
+import { AutomationService } from "../runtime/automation-service.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { scheduleExpressions, scheduleSpec } from "../runtime/schedules.js"
 import { admitTask } from "../runtime/tasks.js"
@@ -981,6 +982,10 @@ describe("shared automations", () => {
     trigger.mock.restore()
     await store.updateUser("ana", { disabled: true })
     assert.equal((await call(ben, "POST", `/${id}/run`)).status, 409)
+    // Where people sign in, someone without a directory row was removed.
+    await store.deleteUser("ana")
+    const signedIn = new AutomationService(loadConfig({ MOYAI_AUTH_MODE: "accounts", DATABASE_URL: "postgres://unused", MOYAI_SESSION_SECRET: "x".repeat(40) }), store, scheduler)
+    await assert.rejects(signedIn.runNow("ben", id, "alpha"), /no longer has an active account/)
     assert.equal(started.length, 2)
   })
 
