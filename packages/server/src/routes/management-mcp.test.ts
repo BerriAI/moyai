@@ -268,7 +268,7 @@ describe("management MCP sign-in", () => {
     const identity = { id: "oidc-ann", subject: "sub-ann", email: "ann@example.test", emailVerified: true, name: "Ann", role: "member" as const, teamId: "team-a" }
     await accounts.recordSignIn(identity)
     assert.equal((await store.listUsers()).length, 1)
-    const password = { id: "user-ann", email: "ann@example.test", name: "Ann", role: "member" as const, teamId: "team-a" }
+    const byForm = { id: "user-ann", email: "ann@example.test", name: "Ann", role: "member" as const, teamId: "team-a" }
     const sso = await accounts.resolve(identity)
     const { client_id } = await oauth.register({ redirect_uris: [gatewayCallback] })
     const verifier = "v".repeat(43)
@@ -277,11 +277,11 @@ describe("management MCP sign-in", () => {
         code_challenge: s256(verifier), code_challenge_method: "S256" }, true)).searchParams.get("code")!
       return oauth.token({ grant_type: "authorization_code", client_id, redirect_uri: gatewayCallback, code_verifier: verifier, code })
     }
-    const [first, second] = [await connect(password), await connect(sso)]
+    const [first, second] = [await connect(byForm), await connect(sso)]
     assert.deepEqual([await oauth.authenticate(first.access_token), (await oauth.authenticate(second.access_token))?.id], [null, "oidc-ann"])
-    const [listed] = await oauth.connections(password)
-    assert.deepEqual([(await oauth.connections(password)).length, (await oauth.connections(sso)).length], [1, 1])
-    assert.equal(await oauth.disconnect(password, listed.id), true)
+    const [listed] = await oauth.connections(byForm)
+    assert.deepEqual([(await oauth.connections(byForm)).length, (await oauth.connections(sso)).length], [1, 1])
+    assert.equal(await oauth.disconnect(byForm, listed.id), true)
     assert.equal(await oauth.authenticate(second.access_token), null)
   })
 
