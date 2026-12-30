@@ -85,10 +85,12 @@ it("returns a resumable result when the user steers during or just before a wait
   const steering = new TurnSteering({ runId: "run", sessionId: "session", writerEpoch: 1 }, undefined, wait.steered)
   steering.connect(async text => ({ outcome: text === "idle" ? "promptRequired" : "injected" }))
 
-  // One message frees every wait in progress.
+  // Messages sent close together free every wait in progress, once.
   const pending = Promise.all([call("one.status"), call("two.status")])
   await waiting
   assert.equal(await steering.submit("1", "update"), "injected")
+  await delay(100)
+  assert.equal(await steering.submit("1b", "and this"), "injected")
   const [one, two] = await pending
   for (const result of [one, two]) {
     assert.equal(result.outcome, "pending")

@@ -203,8 +203,13 @@ const STEERED = "A new user message arrived. Respond to it first. The background
 // the message to be seen. One that lands between waits ends the next wait.
 class Steers {
   private current = new AbortController()
+  private settling?: NodeJS.Timeout
   get signal() { return this.current.signal }
-  arrived() { setTimeout(() => this.current.abort(), STEER_SETTLE_MS).unref() }
+  // Messages sent close together share one release, once the last has settled.
+  arrived() {
+    clearTimeout(this.settling)
+    this.settling = setTimeout(() => this.current.abort(), STEER_SETTLE_MS).unref()
+  }
   delivered(signal: AbortSignal) {
     if (signal.aborted && signal === this.signal) this.current = new AbortController()
   }

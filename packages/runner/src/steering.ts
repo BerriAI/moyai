@@ -67,7 +67,8 @@ export class TurnSteering {
       return this.inject(text, images)
     }
     const result = deliver().then<SteeringOutcome>(({ outcome }) => {
-      if (outcome === "injected") this.onInjected?.()
+      // A reply can outlast disconnect's grace period, when the next turn may be running.
+      if (outcome === "injected" && !this.ended) this.onInjected?.()
       return outcome === "injected" || outcome === "promptRequired" ? outcome : "uncertain"
     }).catch(() => "uncertain" as const)
     this.receipts.set(id, { digest, result })
