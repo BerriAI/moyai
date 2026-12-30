@@ -14,15 +14,17 @@ function decoded(value: string) {
 
 /** The gateway server names a URL selects: `.../mcp/a,b/...` or `litellm_proxy/mcp/a`, and `.../<name>/mcp`. */
 function selectedServers(url: string) {
-  const [raw] = decoded(url).trim().replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, "").split(/[?#]/, 1)
+  // The query is cut before decoding, and a decoded `?` or `#` is put back, so neither can hide what follows it.
+  // Clients read a backslash as a slash.
+  const [raw] = url.trim().replace(/\\/g, "/").replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "").split(/[?#]/, 1)
+  const literal = decoded(raw).replace(/\\/g, "/").replace(/[?#]/g, encodeURIComponent)
   // Dot segments are resolved the way the receiving server would, so `/mcp/x/../moyai` is read as `/mcp/moyai`.
   // The host is fixed first, so a doubled leading slash cannot turn the first segment into a host.
-  const path = decoded(new URL(`http://path.invalid/${raw}`).pathname)
+  const path = decoded(new URL(`http://path.invalid/${literal}`).pathname)
   // `litellm_proxy` stands for the gateway itself, so it is the front of a path, not a server.
   const segments = path.split("/").map(segment => segment.trim()).filter(Boolean).filter((segment, at) => !(at === 0 && segment === "litellm_proxy"))
-  const mcp = segments.findIndex(segment => segment.toLowerCase() === "mcp")
-  if (mcp < 0) return []
-  const named = [segments[mcp + 1], mcp === segments.length - 1 ? segments[mcp - 1] : undefined]
+  const named = segments.flatMap((segment, at) => segment.toLowerCase() !== "mcp" ? []
+    : [segments[at + 1], at === segments.length - 1 ? segments[at - 1] : undefined])
   return named.flatMap(name => name?.split(",").map(item => item.trim().toLowerCase()).filter(Boolean) ?? [])
 }
 

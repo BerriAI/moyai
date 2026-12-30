@@ -6,7 +6,7 @@ Moyai serves an MCP endpoint at `<MOYAI_PUBLIC_URL>/api/mcp` (Streamable HTTP). 
 
 | Tool | What it does |
 | --- | --- |
-| `create_session` | Starts an agent on a task in its own sandbox. Returns the session ID and URL at once, before the work finishes. |
+| `create_session` | Starts an agent on a task in its own sandbox. Returns the session ID and URL at once, before the work finishes. A retry starts a second session, so check `search_sessions` first. |
 | `get_session` | Status, latest turn, failure reason, final reply once the turn ends, and pending approvals. Poll this, waiting at least 30 seconds between checks. |
 | `search_sessions`, `read_session` | Find sessions by title or conversation text and read their transcripts. |
 | `send_message` | Follow up on, or steer, a session. Pass `operationKey` when retrying so the message arrives once. |
@@ -78,7 +78,7 @@ Moyai advertises `/.well-known/oauth-protected-resource/api/mcp` and `/.well-kno
 - Access tokens last 60 minutes. A refresh token lasts 30 days and rotates on each use. An approval ends 90 days after it was given, however often the client refreshes, and the person approves again. Near that deadline the tokens report only the time that is left.
 - An approval given from a single sign-on session ends when the identity provider rejects that sign-in, the same moment the browser stops working. Signing in to the browser again also ends it, whether or not the earlier sign-in was rejected, because a rejected sign-in can be renewed unseen: the client asks for approval again. Signing out of the browser, or a sign-in that merely lapsed, does not end it until the next sign-in. If the stored sign-in cannot be found or read, the approval is refused until it can be, but not deleted. A client that tries to refresh during that time is told to connect again. Using a replaced refresh token more than a minute after its replacement, or one older than that at any time, ends the whole approval. So does replaying an authorization code within its one-minute life. Two near-simultaneous refreshes from one client are tolerated.
 - A person can end any approval under **Settings → Connections → Connected apps**. Connecting the same client again replaces its earlier approval: the latest completed sign-in wins.
-- Tokens and registrations are sealed with `MOYAI_SESSION_SECRET`. Set it to a private value of at least 32 characters. Any private value works and is shared by every replica, but the built-in development default is never used: a proxy deployment without a private value seals with its proxy secret, and any other deployment with a secret that lasts only until the server restarts, so everyone signs in again after a restart.
+- Tokens and registrations are sealed with `MOYAI_SESSION_SECRET`. Set it to a private value of at least 32 characters, shared by every replica. A shorter value and the built-in development default are never used: without a long enough private value, a proxy deployment seals with its proxy secret, and any other deployment with a secret that lasts only until the server restarts, so everyone signs in again after a restart.
 - Deployments with a user directory (accounts, LiteLLM or proxy sign-in) check the person's directory row on every call. In dev mode the identity stays fixed.
 
 ## Verify

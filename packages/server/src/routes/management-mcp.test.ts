@@ -458,12 +458,12 @@ describe("management MCP sign-in", () => {
   it("never seals tokens with the built-in development secret", async () => {
     const tokenFor = async (env: Record<string, string>) =>
       new McpOAuth(loadConfig({ MOYAI_PUBLIC_URL: publicUrl, ...env }), new MemoryStore(), async () => [gatewayCallback])
-    const short = await Promise.all([tokenFor({ MOYAI_AUTH_MODE: "dev", MOYAI_SESSION_SECRET: "a-private-short-secret" }),
-      tokenFor({ MOYAI_AUTH_MODE: "dev", MOYAI_SESSION_SECRET: "a-private-short-secret" })])
+    // A private secret under 32 characters is not used: these two share it, and seal with their different proxy secrets.
+    const short = await Promise.all([secret, `${secret}-other`].map(proxySecret =>
+      tokenFor({ MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: proxySecret, MOYAI_SESSION_SECRET: "a-private-short-secret" })))
     const shortClient = (await short[0].register({ redirect_uris: [gatewayCallback] })).client_id
-    // Replicas that share a private secret of any length agree, so a restart or a second replica keeps everyone in.
-    assert.equal((await short[1].review({ response_type: "code", client_id: shortClient, redirect_uri: gatewayCallback,
-      code_challenge: s256("x"), code_challenge_method: "S256" })).redirectUri, gatewayCallback)
+    await assert.rejects(short[1].review({ response_type: "code", client_id: shortClient, redirect_uri: gatewayCallback,
+      code_challenge: s256("x"), code_challenge_method: "S256" }), { code: "invalid_request" })
     const proxy = { MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret }
     const [unset, sameProxy, otherProxy, dev] = await Promise.all([tokenFor(proxy), tokenFor(proxy),
       tokenFor({ ...proxy, MOYAI_AUTH_PROXY_SECRET: `${secret}-other` }), tokenFor({ MOYAI_AUTH_MODE: "dev" })])
@@ -666,7 +666,9 @@ describe("management MCP and Moyai's own agents", () => {
       assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: url }] }, "https://gateway.example.test/v1"), true, url)
     }
     for (const url of ["https://gateway.example.test/mcp/x/../moyai", "litellm_proxy/mcp/x/../moyai", "litellm_proxy/mcp/github/%2e%2e/moyai",
-      "https://gateway.example.test//mcp/moyai", "https://gateway.example.test/%2Fmcp/moyai", "https://gateway.example.test/\\mcp\\moyai", "https://gateway.example.test///mcp//moyai"]) {
+      "https://gateway.example.test//mcp/moyai", "https://gateway.example.test/%2Fmcp/moyai", "https://gateway.example.test/\\mcp\\moyai", "https://gateway.example.test///mcp//moyai",
+      "https://gateway.example.test/mcp/other%23/../moyai", "https://gateway.example.test/mcp/other%3F/../moyai", "https://gateway.example.test\\mcp\\moyai",
+      "https://gateway.example.test/mcp/x/mcp/moyai", "https://gateway.example.test/mcp/%2523/../moyai"]) {
       assert.equal(namesManagementServer({ tools: [{ type: "mcp", server_url: url }] }), true, url)
     }
     assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: "https://gateway.example.test/mcp" }] },
