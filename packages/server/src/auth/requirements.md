@@ -7,3 +7,4 @@
 - A working link never moves, disabled users stay refused, tokens never leave sealed grant rows.
 - Known gap: a crash in the rotation-to-commit instant still loses the token chain; needs a reuse grace window on the gateway.
 - An MCP client's approval is person-scoped and follows the account: disabling it, changing its password or moving its team ends the approval, and the client is told to sign in again.
+- An MCP client's approval never outlives the single sign-on session it was given from being rejected or removed, and never lasts past ninety days.

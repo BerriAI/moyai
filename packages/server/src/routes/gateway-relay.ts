@@ -5,7 +5,7 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
-import { botMcpServers, hasInlineMcp, isManagementTool, jsonRpcReply, mcpRequest, selectedToolList } from "./bot-mcp.js"
+import { botMcpServers, hasInlineMcp, isManagementTool, namesManagementServer, jsonRpcReply, mcpRequest, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { createParser } from "eventsource-parser"
@@ -603,6 +603,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const inlineMcp = modelRelay && hasInlineMcp(request.body)
         if ((access.service || run.initiatorSource === "connector") && inlineMcp) return refuseInactive("service_inline_mcp")
         if (session.unpersonalized && inlineMcp) return reply.code(403).send({ error: "Connectors are off in this unpersonalized chat." })
+        if (inlineMcp && namesManagementServer(request.body)) {
+          return reply.code(403).send({ error: "Use this session's own Moyai tools instead." })
+        }
         // Every creator credential an automation holds is rechecked against the
         // stored automation, creator and team on each request.
         if (automation && !access.service) {

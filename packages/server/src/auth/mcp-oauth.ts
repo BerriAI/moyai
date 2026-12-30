@@ -14,6 +14,8 @@ export const ACCESS_SECONDS = 60 * 60
 const REDIRECT_URI_CHARS = 400
 const CODE_MS = 60_000
 const IDLE_MS = 30 * 24 * 60 * 60_000
+// However often a client refreshes, the person approves it again after this long.
+const LIFETIME_MS = 90 * 24 * 60 * 60_000
 // Two gateway replicas can refresh with the same token at once, and a response can get lost.
 const ROTATION_GRACE_MS = 60_000
 
@@ -25,6 +27,8 @@ interface Grant {
   account?: string
   clientId: string
   clientName: string
+  /** Approved from a single sign-on session. Ends when that sign-in is rejected or removed. */
+  signIn?: true
   /** Present until the client exchanges its authorization code. */
   code?: { redirectUri: string; challenge: string }
   /** Counts refresh-token rotations. A token from an earlier generation was already used. */
@@ -101,6 +105,8 @@ export class McpOAuth {
     /** Callbacks allowed besides loopback addresses, such as the AI gateway's. */
     private readonly callbacks: () => Promise<string[]>,
     private readonly now = Date.now,
+    /** The stored single sign-on session behind an identity, when the deployment keeps one. */
+    private readonly signIn?: (userId: string) => Promise<{ active: boolean; reason?: string } | undefined>,
   ) {
     this.origin = applicationOrigin(config)
     this.resource = this.origin + MCP_PATH
@@ -146,6 +152,7 @@ export class McpOAuth {
     const ref: Reference = { owner, id: randomUUID(), generation: 0, expiresAt: now + CODE_MS }
     await this.save(ref, {
       user: { id, email, name, role, teamId, subject, emailVerified }, account: account && accountKey(account),
+      ...(await this.signIn?.(id) && { signIn: true as const }),
       clientId: client.id, clientName: client.name,
       code: { redirectUri: request.redirect_uri, challenge: request.code_challenge },
       generation: 0, rotatedAt: now, createdAt: now, expiresAt: ref.expiresAt,
@@ -230,7 +237,7 @@ export class McpOAuth {
         || grant.code.challenge !== sha256(input.code_verifier) || !await this.currentUser(grant, store)) return grant
       issued = true
       const { code: _code, ...rest } = grant
-      return { ...rest, generation: 1, rotatedAt: now, expiresAt: now + IDLE_MS }
+      return { ...rest, generation: 1, rotatedAt: now, expiresAt: Math.min(now + IDLE_MS, rest.createdAt + LIFETIME_MS) }
     })
     if (!issued) throw invalidGrant()
     // Connecting again replaces the client's earlier approvals. Replacements for one person and client take turns,
@@ -266,7 +273,7 @@ export class McpOAuth {
       if (!await this.currentUser(grant, store)) return null
       if (ref.generation === grant.generation) {
         generation = grant.generation + 1
-        return { ...grant, generation, rotatedAt: now, expiresAt: now + IDLE_MS }
+        return { ...grant, generation, rotatedAt: now, expiresAt: Math.min(now + IDLE_MS, grant.createdAt + LIFETIME_MS) }
       }
       if (ref.generation === grant.generation - 1 && now - grant.rotatedAt < ROTATION_GRACE_MS) {
         generation = grant.generation
@@ -318,6 +325,12 @@ export class McpOAuth {
   }
 
   private async currentUser(grant: Grant, store = this.store): Promise<AuthUser | null> {
+    if (grant.signIn) {
+      // Removed at the identity provider, or signed out for good: the browser stopped working too. A sign-in
+      // that only lapsed or was interrupted renews itself, so it is not a reason to end anything.
+      const status = await this.signIn?.(grant.user.id)
+      if (!status || (!status.active && status.reason === "rejected")) return null
+    }
     const row = await this.account(grant.user, store)
     if (row === undefined) return grant.user
     if (!row || accountKey(row) !== grant.account) return null

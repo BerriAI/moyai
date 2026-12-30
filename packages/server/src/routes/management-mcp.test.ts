@@ -15,7 +15,7 @@ import { MCP_PATH, McpOAuth } from "../auth/mcp-oauth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { createServer } from "../index.js"
-import { isManagementTool, selectedToolList } from "./bot-mcp.js"
+import { isManagementTool, namesManagementServer, selectedToolList } from "./bot-mcp.js"
 import { apiTarget } from "./orchestration.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 
@@ -285,6 +285,49 @@ describe("management MCP sign-in", () => {
     assert.equal(await oauth.authenticate(second.access_token), null)
   })
 
+  it("ends with the single sign-on session behind it, and after ninety days whatever the client does", async () => {
+    let now = Date.now()
+    let status: { active: boolean; reason?: string } | undefined = { active: true }
+    const oauth = new McpOAuth(loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_PUBLIC_URL: publicUrl }), new MemoryStore(),
+      async () => [gatewayCallback], () => now, async () => status)
+    const user = { id: "oidc-eve", email: "", name: "", role: "member" as const, teamId: null }
+    const { client_id } = await oauth.register({ redirect_uris: [gatewayCallback] })
+    const verifier = "v".repeat(43)
+    const connect = async () => {
+      const code = new URL(await oauth.decide(user, { response_type: "code", client_id, redirect_uri: gatewayCallback,
+        code_challenge: s256(verifier), code_challenge_method: "S256" }, true)).searchParams.get("code")!
+      return oauth.token({ grant_type: "authorization_code", client_id, redirect_uri: gatewayCallback, code_verifier: verifier, code })
+    }
+    const refresh = (refresh_token: string) => oauth.token({ grant_type: "refresh_token", refresh_token, client_id })
+    const works = async (tokens: { access_token: string }) => Boolean(await oauth.authenticate(tokens.access_token))
+
+    // A sign-in that lapsed or was interrupted renews itself. One the provider rejected, or that is gone, does not.
+    const lapsed = await connect()
+    for (const reason of ["expired", "interrupted"]) {
+      status = { active: false, reason }
+      assert.equal(await works(lapsed), true, reason)
+    }
+    status = { active: false, reason: "rejected" }
+    assert.equal(await works(lapsed), false)
+    status = { active: true }
+    assert.equal(await works(lapsed), false, "a rejected sign-in ends the approval for good")
+    const removed = await connect()
+    status = undefined
+    await assert.rejects(refresh(removed.refresh_token), { code: "invalid_grant" })
+
+    // Refreshing every few weeks keeps a client connected, but not past ninety days from the approval.
+    status = { active: true }
+    let tokens = await connect()
+    for (let day = 0; day < 80; day += 20) {
+      now += 20 * 24 * 60 * 60_000
+      tokens = await refresh(tokens.refresh_token)
+    }
+    assert.equal(await works(tokens), true)
+    now += 10 * 24 * 60 * 60_000 + 1
+    assert.equal(await works(tokens), false)
+    await assert.rejects(refresh(tokens.refresh_token), { code: "invalid_grant" })
+  })
+
   it("never seals tokens with the built-in development secret", async () => {
     const tokenFor = async (env: Record<string, string>) => {
       const oauth = new McpOAuth(loadConfig({ MOYAI_PUBLIC_URL: publicUrl, ...env }), new MemoryStore(), async () => [gatewayCallback])
@@ -450,6 +493,19 @@ describe("management MCP and Moyai's own agents", () => {
       assert.ok("error" in apiTarget("POST", path), path)
     }
     assert.ok("url" in apiTarget("GET", "/api/integrations/mcps"))
+    // LiteLLM runs inline declarations itself, so one that names the server is refused before it gets there.
+    for (const declared of [
+      { tools: [{ type: "mcp", server_label: "x", server_url: "litellm_proxy/mcp/moyai" }] },
+      { tools: [{ type: "mcp", server_label: "x", server_url: "https://gateway.example.test/Moyai/mcp" }] },
+      { tools: [{ type: "mcp", server_label: "moyai", server_url: "litellm_proxy" }] },
+      { mcp_servers: [{ type: "url", url: "https://gateway.example.test/mcp/moyai?x=1", name: "tools" }] },
+      { tools: [{ type: "mcp_toolset", mcp_server_name: "MOYAI" }] },
+    ]) assert.equal(namesManagementServer(declared), true, JSON.stringify(declared))
+    for (const declared of [
+      { tools: [{ type: "mcp", server_label: "github", server_url: "litellm_proxy/mcp/github" }] },
+      { tools: [{ type: "mcp", server_label: "docs", server_url: "https://moyai.example.test/docs/mcp" }] },
+      { tools: [{ type: "function", name: "moyai" }], mcp_servers: [] }, {}, null,
+    ]) assert.equal(namesManagementServer(declared), false, JSON.stringify(declared))
   })
 })
 

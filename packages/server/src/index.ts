@@ -412,7 +412,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerManagementMcp(app, config, store, new McpOAuth(config, store, async () => {
     const gateway = (await botSettings.botConnection())?.url ?? config.litellmApiBase
     return [...config.mcpRedirectUris, `${stripTrailingSlashes(gateway).replace(/\/v1$/, "")}/callback`]
-  }))
+  }, undefined, gatewayLogin?.senderLogin.grantStatus))
   registerAutomationRoutes(app, config, store, scheduler, automationService)
   registerPlatformToolCatalogRoutes(app, config, orchestrator.git)
   registerA2ARoutes(app, config, store, orchestrator, authenticate)

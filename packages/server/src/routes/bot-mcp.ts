@@ -6,6 +6,24 @@ import { EventSourceParserStream } from "eventsource-parser/stream"
 // server, registered on the gateway as `moyai`, would act with all of its owner's.
 export const isManagementTool = (name: unknown) => typeof name === "string" && name.startsWith("moyai-")
 
+const MANAGEMENT_SERVER = /(^|[/:])moyai($|[/?#])/i
+
+/**
+ * Whether an inline MCP declaration points LiteLLM at Moyai's external server, by its gateway path or label.
+ * LiteLLM would run those tools itself, so `isManagementTool` never sees the calls.
+ */
+export function namesManagementServer(body: unknown) {
+  if (!body || typeof body !== "object") return false
+  const declared = [..."mcp_servers" in body && Array.isArray(body.mcp_servers) ? body.mcp_servers : [],
+    ...("tools" in body && Array.isArray(body.tools) ? body.tools : []).filter((tool: unknown) =>
+      !!tool && typeof tool === "object" && "type" in tool && (tool.type === "mcp" || tool.type === "mcp_toolset"))]
+  return declared.some((entry: unknown) => !!entry && typeof entry === "object"
+    && ["server_url", "url", "server_label", "name", "mcp_server_name"].some(key => {
+      const value: unknown = Reflect.get(entry, key)
+      return typeof value === "string" && (MANAGEMENT_SERVER.test(value) || value.trim().toLowerCase() === "moyai")
+    }))
+}
+
 type Selection = Exclude<BotMcpAccess, "all">
 // Notifications omit the request ID.
 export const mcpRequest = JSONRPCRequestSchema.partial({ id: true })
