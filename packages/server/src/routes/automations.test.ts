@@ -896,8 +896,8 @@ describe("shared automations", () => {
     }
   })
 
-  it("does not give control back to a sharer who left when it is shared again", async t => {
-    for (const stopped of [true, false]) {
+  it("does not give control back to an earlier sharer who joins the new audience later", async t => {
+    for (const [stopped, left] of [[true, true], [false, true], [true, false], [false, false]]) {
       const { store, call, edit, create, listed, inGroups, ana, ben, cam } = await shared(t)
       for (const id of ["ana", "ben"]) await inGroups(id, [["old", null], ["new", null]])
       await inGroups("cam", [["new", null]])
@@ -905,10 +905,11 @@ describe("shared automations", () => {
       await call(ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["old"] })
       await edit(ben, id, { prompt: "Ben's work" })
       if (stopped) await call(ana, "PATCH", `/${id}`, { visibility: "private" })
-      await inGroups("ana", [["new", null]])
-      assert.deepEqual(await listed(ana), [])
+      await inGroups("ana", [[left ? "new" : "old", null]])
+      assert.deepEqual(await listed(ana), left ? [] : [id])
       assert.equal((await call(ben, "PATCH", `/${id}`, { visibility: "team", teamIds: ["new"] })).status, 200)
       assert.equal((await store.getAutomation(id))?.sharedBy, "ben")
+      await inGroups("ana", [["new", null]])
       // She is a member like any other, and Ben keeps his say after someone else takes it over.
       assert.deepEqual(await listed(ana), [id])
       assert.deepEqual([(await call(ana, "DELETE", `/${id}`)).status, (await call(ana, "PATCH", `/${id}`, { visibility: "private" })).status], [403, 403])
@@ -976,13 +977,15 @@ describe("shared automations", () => {
     }
   })
 
-  it("keeps the first sharer when the new person shares it again, until that sharer leaves the team", async t => {
+  it("makes whoever last shared it the sharer, and the earlier one a member", async t => {
     const { store, call, edit, create, ana, ben } = await shared(t)
     const { id } = await create()
     await call(ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
     await edit(ben, id, { prompt: "Ben's work" })
     await call(ben, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
-    assert.equal((await store.getAutomation(id))?.sharedBy, "ana")
+    assert.equal((await store.getAutomation(id))?.sharedBy, "ben")
+    assert.equal((await call(ana, "PATCH", `/${id}`, { enabled: false })).status, 200)
+    assert.equal((await call(ana, "DELETE", `/${id}`)).status, 403)
     await store.updateUser("ana", { teamId: "beta" })
     assert.equal((await call(ana, "DELETE", `/${id}`)).status, 404)
   })

@@ -506,8 +506,12 @@ test("the person it runs as can end the say of someone who shared and then unsha
   await view.settled()
 })
 
-test("someone who shared, unshared and runs it is not warned about themselves", { timeout: 20000 }, async t => {
-  const view = await mount(t, { automations: [make({ sharedBy: "moe" })], route: { automationId: "inbox" } })
+for (const [name, change] of [
+  ["runs what they shared and unshared", { sharedBy: "moe" }],
+  ["never shared it", {}],
+  ["shared and unshared what someone else runs", { sharedBy: "moe", ownerId: "ben" }],
+] as const) test(`someone who ${name} is not warned about another sharer`, { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make(change)], route: { automationId: "inbox" } })
   await openMenu("More actions")
   await chooseItem("Share")
   assert.doesNotMatch(view.page(), /The person who shared it/)
