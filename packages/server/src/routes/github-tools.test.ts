@@ -1812,7 +1812,7 @@ describe("GitHub tool failure classification", () => {
     // and session-git paths. Their messages are withheld, so the hint map must cover them.
     const reasons = [
       ...RunnerGitPushConflictReason.options,
-      "request_body_limit", "runner_unreachable", "runner_unauthorized", "invalid_rebase_response",
+      "request_body_limit", "missing_objects", "runner_unreachable", "runner_unauthorized", "invalid_rebase_response",
       "workspace_inactive", "workspace_changed", "workspace_changed_before_push",
       "turn_inactive", "automation_initiator", "original_requester_unverified", "handoff_invalid",
       "app_permission_missing", "repo_outside_org", "repo_archived", "default_branch_head",
