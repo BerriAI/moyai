@@ -284,6 +284,7 @@ function apiReadPermission(resource: string) {
   if (/^branches\/[^/]+\/protection$/.test(resource)) return "Administration: read"
   if (/^issues\/\d+\/comments$/.test(resource) || resource === "labels") return
   if (/^issues(?:\/|$)/.test(resource)) return "Issues: read"
+  if (/^discussions(?:\/|$)/.test(resource)) return "Discussions: read"
 }
 
 function permissionKey(permissions: Record<string, string>): string {
