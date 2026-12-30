@@ -1777,6 +1777,78 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.ok(!JSON.stringify(attrs).includes("marker"))
   })
 
+  it("saves a running workspace without stopping the agent, and refuses an archive over the limit", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-live-checkpoint-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const workspaceDir = join(root, "workspace")
+    await mkdir(workspaceDir)
+    await writeFile(join(workspaceDir, "notes.md"), "notes")
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    const clear = t.mock.method(AcpBridge.prototype, "clear", async () => {})
+    const save = (name: string, options: object) => app.inject({ method: "POST", url: "/checkpoint", payload: {
+      sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(root, name)).href, ...options,
+    } })
+    assert.equal((await app.inject("/activity")).json().supportsLiveCheckpoint, true)
+    const live = await save("live", { keepRunning: true, maxBytes: 1024 * 1024 })
+    assert.equal(live.statusCode, 200, live.body)
+    await access(join(root, "live"))
+    const oversized = await save("oversized", { keepRunning: true, maxBytes: 1 })
+    assert.equal(oversized.statusCode, 413, oversized.body)
+    await assert.rejects(access(join(root, "oversized")), { code: "ENOENT" })
+    assert.equal(clear.mock.callCount(), 0)
+    assert.equal((await save("release", {})).statusCode, 200)
+    assert.equal(clear.mock.callCount(), 1)
+  })
+
+  it("keeps git reads available during a live save, but not during a release checkpoint", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-live-checkpoint-reads-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const workspaceDir = join(root, "workspace")
+    await mkdir(workspaceDir)
+    await writeFile(join(workspaceDir, "notes.md"), "notes")
+    const realTar = execFileSync("sh", ["-c", "command -v tar"]).toString().trim()
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    t.mock.method(AcpBridge.prototype, "clear", async () => {})
+    const read = () => app.inject("/git?sessionId=session&writerEpoch=1")
+    // Holds each archive in flight until the test has probed the runner.
+    const during = async (name: string, options: object, probe: () => Promise<void>) => {
+      const started = join(root, `${name}-started`)
+      const release = join(root, `${name}-release`)
+      const gatedTar = [
+        "#!/bin/sh",
+        'echo 1 > "$(dirname "$0")/attempts"',
+        `echo "$$" > "${started}"`,
+        `while [ ! -e "${release}" ]; do sleep 0.05; done`,
+        `exec "${realTar}" "$@"`,
+      ].join("\n")
+      await withStubTar(t, gatedTar, async () => {
+        const checkpoint = app.inject({ method: "POST", url: "/checkpoint", payload: {
+          sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(root, name)).href, ...options,
+        } })
+        try {
+          const deadline = performance.now() + 5_000
+          while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
+          await access(started)
+          await probe()
+        } finally {
+          await writeFile(release, "1")
+          assert.equal((await checkpoint).statusCode, 200)
+        }
+      })
+    }
+    await during("live", { keepRunning: true }, async () => {
+      assert.equal((await read()).statusCode, 200)
+      // No turn starts while the archive is being built.
+      assert.equal((await app.inject("/activity")).json().canStartTurn, false)
+    })
+    await during("release", {}, async () => {
+      assert.equal((await read()).statusCode, 409)
+    })
+    assert.equal((await read()).statusCode, 200)
+  })
+
   it("reports a retryable busy admission while a checkpoint is in flight and keeps scope fencing", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-busy-"))
     t.after(() => rm(root, { recursive: true, force: true }))
@@ -1955,6 +2027,53 @@ createInterface({ input: process.stdin }).on("line", line => {
       sessionId: "session", writerEpoch: 1, uploadUrl: pathToFileURL(join(checkpoints, "next.tar.gz")).href,
     } })
     assert.equal(checkpoint.statusCode, 200, checkpoint.body)
+  })
+
+  it("keeps a local session folder instead of restoring over it, and restores an empty one", async t => {
+    await installReportingAdapter(t)
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-local-ws-"))
+    const checkpoints = await mkdtemp(join(tmpdir(), "moyai-local-cp-"))
+    t.after(async () => {
+      await rm(workspaceDir, { recursive: true, force: true })
+      await rm(checkpoints, { recursive: true, force: true })
+    })
+    const restoreUrl = await checkpointBundleUrl(t, checkpoints)
+    await writeFile(join(workspaceDir, ".env.local"), "newer than the checkpoint")
+    const app = createRunnerApp({ workspaceDir, local: true })
+    t.after(() => app.close())
+    const headers = { host: "127.0.0.1:8080" }
+    const kept = await app.inject({ method: "POST", url: "/turns", headers, payload: restoreTurnPayload("kept-run", restoreUrl) })
+    assert.equal(kept.statusCode, 200)
+    assert.match(kept.body, /"type":"complete"/)
+    assert.deepEqual(await readdir(workspaceDir), [".env.local"])
+
+    await rm(join(workspaceDir, ".env.local"))
+    const restored = await app.inject({ method: "POST", url: "/turns", headers, payload: restoreTurnPayload("restored-run", restoreUrl) })
+    assert.equal(restored.statusCode, 200)
+    assert.deepEqual(await readdir(workspaceDir), ["restored.txt"])
+  })
+
+  it("answers only loopback requests that no other website sent when local", async t => {
+    const app = createRunnerApp({ local: true })
+    t.after(() => app.close())
+    const status = async (headers: Record<string, string>) => (await app.inject({ url: "/health", headers })).statusCode
+    assert.equal(await status({ host: "127.0.0.1:4100" }), 200)
+    assert.equal(await status({ host: "localhost:4100", origin: "http://127.0.0.1:8787" }), 200)
+    assert.equal(await status({ host: "rebound.example:4100" }), 403)
+    assert.equal(await status({ host: "127.0.0.1:4100", origin: "https://other.example" }), 403)
+  })
+
+  it("answers only requests with its key when a local runner has one", async t => {
+    const app = createRunnerApp({ local: true, localKey: "runner-key" })
+    t.after(() => app.close())
+    const status = async (headers: Record<string, string>) => (await app.inject({ url: "/health", headers: { host: "127.0.0.1:4100", ...headers } })).statusCode
+    assert.equal(await status({}), 401)
+    assert.equal(await status({ "x-moyai-local-key": "another-key" }), 401)
+    assert.equal(await status({ "x-moyai-local-key": "runner-key" }), 200)
+    // Agents call these with their own token and never hold the runner's key. 403 is that token's check answering.
+    for (const url of ["/background-wait/mcp", "/skills/mcp", "/publications/mcp", "/acp"]) {
+      assert.equal((await app.inject({ method: "POST", url, headers: { host: "localhost:4100" }, payload: {} })).statusCode, 403, url)
+    }
   })
 
   it("keeps needsRestore and rejects checkpoints while restore cleanup keeps failing, then recovers on retry", async t => {

@@ -118,6 +118,10 @@ export const SessionSchema = z.object({
   checkpointStartedAt: z.string().nullable().optional(),
   // Whether the session was failed when its latest checkpoint started, since "checkpointing" hides that.
   checkpointAfterFailure: z.boolean().optional(),
+  // Whether the checkpoint in progress is a save that leaves the sandbox and the agent's processes running.
+  checkpointKeepsSandbox: z.boolean().optional(),
+  // The sandbox whose workspace was too large or slow to save while it runs. Shared by every server replica.
+  liveSaveRefusedFor: z.string().nullable().optional(),
   // Backoff after a failed idle checkpoint, shared by every server replica. It applies only while the
   // session keeps this sandbox and has not been active since.
   idleCheckpointRetry: z.object({

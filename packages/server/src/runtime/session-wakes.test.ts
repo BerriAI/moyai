@@ -247,6 +247,29 @@ it("upgrades a duplicate schedule to the owner's authority without ever downgrad
   assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].authorized, true)
 })
 
+it("keeps the owner's authority on every cron tick", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const delivered: Array<boolean | undefined> = []
+  const wakes = new SessionWakes(store, { async sessionPullRequestDetails() { throw new Error() } },
+    async (_tx, _session, wake) => { delivered.push(wake.authorized); return () => {} })
+  const turn = async (payload: Record<string, unknown>) => {
+    const live = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID(),
+      initiatorUserId: session.userId, initiatorSource: "web" })
+    await store.appendEvent(session.id, live.id, "user_message", { text: "check", ...payload })
+    return live
+  }
+  await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
+  const owner = await turn({ userId: session.userId })
+  const now = new Date("2027-01-01T00:00:00Z")
+  const cron = await wakes.schedule(session, owner, "Check", { cron: "*/15 * * * *" }, now)
+  assert.equal(cron.notice, undefined)
+  await store.updateRun(owner.id, { finishedAt: now.toISOString(), status: "completed" })
+  await wakes.tick(new Date("2027-01-01T00:15:00Z"))
+  await wakes.tick(new Date("2027-01-01T00:30:00Z"))
+  assert.deepEqual(delivered, [true, true])
+})
+
 it("keeps the owner's authority only for timers chained from an owner-authorized wake", async () => {
   const store = new MemoryStore()
   const { sessions, session, run } = await setup(store)
@@ -265,9 +288,11 @@ it("keeps the owner's authority only for timers chained from an owner-authorized
   for (const item of cases) {
     const caller = await store.createRun({ ...run, ...item.run, id: randomUUID(), operationKey: item.key })
     await store.appendEvent(session.id, caller.id, "user_message", item.event)
-    const { id } = await sessions.wakes.schedule(session, caller, item.name, { delaySeconds: 60 })
+    const { id, notice } = await sessions.wakes.schedule(session, caller, item.name, { delaySeconds: 60 })
     const saved = (await store.sessionWakes({ sessionId: session.id })).find(w => w.id === id)
     assert.equal(saved?.authorized, item.authorized, item.name)
+    if (item.authorized) assert.equal(notice, undefined, item.name)
+    else assert.match(notice ?? "", /without the owner's access/, item.name)
   }
 })
 

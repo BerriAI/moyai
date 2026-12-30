@@ -2,9 +2,24 @@
 
 Everyday features for people working in Moyai sessions: watching the sandbox desktop, skills and connectors, session search, bot chats and automations, and calling other models from scripts.
 
+Start local Moyai in your terminal with `npm run moyai`. The CLI stays open while `/ui` opens the web app in your browser. Both use the same workspace and chats.
+
+Chats, history, preferences, and valid gateway sign-ins survive restarts in `~/.moyai` (or your `MOYAI_HOME`). A turn interrupted by shutdown stays interrupted; send a message to continue it.
+
+Local Moyai remembers your agents, their connections, and your default agent. First-run setup offers **Claude Code**, **Codex**, **Antigravity**, and **GitHub Copilot**. Choose any combination, then choose how each agent connects:
+
+- **Keep its current setup** uses that CLI's existing sign-in, subscription, or custom endpoint. The CLI must be installed on your `PATH`; detecting it does not verify sign-in or account access. Sign in with the CLI first if needed.
+- **Use Moyai gateway settings** connects that agent to a shared AI gateway or to `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` from your environment. Moyai includes the Claude Code and Codex adapters for a fresh setup; install Antigravity (`agy`) or GitHub Copilot (`copilot`) separately.
+
+You can keep an existing Claude Code subscription while using a gateway for Codex, or use the gateway for an already installed agent's Moyai sessions. A gateway is optional, and setup asks for its connection details only once when needed. Run `npm run moyai -- --setup` to change your choices.
+
+With an SSO gateway in use, the browser opens its sign-in flow directly and the first signed-in person becomes the local workspace owner automatically. There is no separate **Become admin** step. Your gateway may still ask you to sign in, choose a team, or approve access.
+
 ## Computer
 
-In a Codex or Claude Code chat, use **Computer** to watch the sandbox desktop, take control, and return it to the harness. [Try a handoff or test the runner image](computer.md).
+In a Codex or Claude Code chat, **Computer** uses the machine where Moyai runs. Starting Moyai locally on macOS 14 or later lets it operate your actual apps and existing browser. Open **Computer → Set up computer access** to grant **Open Computer Use** Accessibility and Screen Recording permissions, then choose **Check access**. The terminal command `npm run moyai -- --computer-setup` opens the same setup. This also enables computer tools in the terminal interface.
+
+Hosted sandbox sessions have a separate Linux desktop you can watch, take control of, and return to the harness. [Set up local access, try a sandbox handoff, or test the runner image](computer.md).
 
 ## Skills and connectors
 
@@ -18,7 +33,7 @@ OpenSandbox sets `MOYAI_PUBLIC_URL` on new runners automatically. For a static r
 
 ## Session lookup
 
-In an interactive chat, ACP harnesses that advertise HTTP MCP get a `sessions` MCP server with two read-only tools: `search_sessions` (title and conversation text search) and `read_session` (paged transcript reads). Both are scoped to the session owner: the harness can see exactly the sessions its user can already see, nothing more. Access is granted per turn with a run-scoped token that expires when the turn finishes, and bot turns never receive it. Ask the harness things like “find my session about the Helm migration and summarize what we decided.”
+In an interactive chat, ACP harnesses that advertise HTTP MCP get a `sessions` MCP server with two read-only tools: `search_sessions` (title and conversation text search, with an optional `activeSince` window and `offset` paging) and `read_session` (paged transcript reads). Both are scoped to the session owner: the harness can see exactly the sessions its user can already see, nothing more. Access is granted per turn with a run-scoped token that expires when the turn finishes, and bot turns never receive it. Ask the harness things like “find my session about the Helm migration and summarize what we decided.”
 
 ## Incognito chats and bots
 
@@ -48,7 +63,7 @@ A bot is a teammate with one job. **Bots** opens the last one you talked to, wit
 
 ## Automations
 
-- Select a bot under **Automations** to deliver results to the automation owner’s chat. The bot’s concurrent task limit covers manual, delegated and automated tasks. Set it to zero for chat only. Automations also enforce their own concurrency limit. An occurrence at capacity is skipped.
+- Select a bot under **Automations** to deliver results to the automation owner’s chat. The bot’s concurrent task limit covers manual, delegated and automated tasks. Set it to zero for chat only. Automations also enforce their own concurrency limit. An occurrence at capacity is skipped. When a scheduled run ends by asking you for something, later occurrences are skipped until you reply in that run, with one new run every 6 hours in case things changed elsewhere. Running it by hand always starts a run.
 - An automation without a bot can pick its own **harness** and **model**. The harness starts as the workspace default. Leave the model on **Workspace default** to follow the admin’s setting, read when each run starts. A bot brings its own harness and model, so these are not offered while one is selected.
 - An automation can set a **condition script**: a bash script that runs in the run’s sandbox before the agent starts. Exit 0 starts the agent; any other exit (or a script that cannot run) ends the run as *condition not met* without a model call. The script runs in the workspace with the sandbox’s non-secret environment, so it can poll HTTP endpoints or inspect checked-out files, but turn credentials are withheld. It needs `MOYAI_RUNNER_BIND_PRIVATE_KEY`, like workspace preparation.
 

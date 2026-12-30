@@ -421,7 +421,7 @@ test("send_file in a private Moyai web chat shows media inline without hitting S
   await writeFile(join(root, "notes.md"), "# notes")
   const turn = new AbortController()
   const local = files.begin({ url, token: "example-turn" }, turn.signal)!
-  files.setOrigin(false)
+  files.setTurn({ origin: false })
   const client = new Client({ name: "example", version: "1" })
   await client.connect(new StreamableHTTPClientTransport(new URL(local.url),
     { requestInit: { headers: { authorization: "Bearer " + local.token } } }))
@@ -431,7 +431,7 @@ test("send_file in a private Moyai web chat shows media inline without hitting S
   // Omitting channel in a private web chat shares inline in Moyai without calling Slack upload.
   const shown = await call({ path: "shot.png", text: "UI proof" })
   assert.equal(shown.isError, false, JSON.stringify(shown))
-  assert.match(JSON.stringify(shown), /Shown inline in the Moyai chat as an image/)
+  assert.match(JSON.stringify(shown), /Shown inline in the Moyai web chat only, as an image/)
   assert.equal(uploadCalls, 0)
   assert.deepEqual(shared, ["shot.png"])
 

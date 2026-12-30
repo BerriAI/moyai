@@ -55,32 +55,41 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
 
     const server = new McpServer({ name: "sessions", version: "1.0.0" })
     server.registerTool("search_sessions", {
-      description: "Search the current requester's Moyai sessions by title and conversation text, most recently active first. Omit query to list recent sessions.",
+      description: "Search the current requester's Moyai sessions by title and conversation text, most recently active first. Omit query to list recent sessions. Pass activeSince to keep only sessions active at or after a time, such as the last 24 hours. When hasMore is true, call again with offset raised by the number of sessions returned.",
       inputSchema: {
         query: z.string().trim().min(1).max(200).optional(),
         limit: z.number().int().min(1).max(50).optional(),
+        activeSince: z.string().datetime({ offset: true }).optional().describe("ISO 8601 timestamp with UTC offset. Only sessions last active at or after it are returned."),
+        offset: z.number().int().min(0).max(10_000).optional().describe("Sessions to skip, for the next page."),
       },
-    }, async ({ query, limit = 20 }) => {
+    }, async ({ query, limit = 20, activeSince, offset = 0 }) => {
       try {
         const reachable = await reachableSessions(store, caller, principal)
         const ids = new Set(reachable.map(session => session.id))
         // Ask for enough matches that hidden sessions never take a result slot.
         const hidden = (await store.listSessions(principal)).length - reachable.length
-        const matches = query
-          ? (await store.searchSessions(principal, query, limit + hidden)).filter(({ session }) => ids.has(session.id))
-          : reachable.map(session => ({ session, match: null }))
-        const sessions = matches.slice(0, limit).map(({ session, match }) => ({
+        const since = activeSince ? Date.parse(activeSince) : undefined
+        // Every page is cut from one activity-ordered list, so pages neither repeat
+        // nor skip a session. The store orders plain listings by last write, which a
+        // checkpoint also bumps; rank by the activity time shown to the caller.
+        const eligible = query
+          ? (await store.searchSessions(principal, query, offset + limit + 1 + hidden, activeSince)).filter(({ session }) => ids.has(session.id))
+          : reachable
+              .filter(session => since === undefined || Date.parse(session.lastActiveAt) >= since)
+              .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt) || b.id.localeCompare(a.id))
+              .map(session => ({ session, match: null }))
+        const sessions = eligible.slice(offset, offset + limit).map(({ session, match }) => ({
           ...listedSession(session, caller.id),
           ...(match && query ? { match: snippet(match, query) } : {}),
         }))
-        return { content: [{ type: "text", text: JSON.stringify({ sessions }) }] }
+        return { content: [{ type: "text", text: JSON.stringify({ sessions, hasMore: eligible.length > offset + limit }) }] }
       } catch {
         return { isError: true, content: [{ type: "text", text: "Session search failed. Try again." }] }
       }
     })
 
     server.registerTool("read_session", {
-      description: "Read one of the current requester's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq to page back through older messages. A message with role error is a turn that failed, with the failure shown in place of a reply. " + terminalSessionLookupInstruction,
+      description: "Read one of the current requester's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq to page back through older messages. A user message with automatic: true is a scheduled wake or delegated result the platform queued, not something the person typed then; in Slack sessions its text repeats their earlier request. A message with role error is a turn that failed, with the failure shown in place of a reply. " + terminalSessionLookupInstruction,
       inputSchema: {
         sessionId: z.string().trim().min(1),
         limit: z.number().int().min(1).max(200).optional(),

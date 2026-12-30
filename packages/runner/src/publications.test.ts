@@ -20,6 +20,7 @@ test("send_file streams workspace images and videos to the run's chat, and leave
   const uploads: { metadata: Record<string, unknown>; bytes: Buffer; headers: Record<string, unknown> }[] = []
   let status = 201
   api.addContentTypeParser("application/vnd.moyai.media", (_, stream, done) => done(null, stream))
+  api.post("/api/internal/publications/:runId", async (_, reply) => reply.code(201).send())
   api.post("/api/internal/publications/:runId/media", async (request, reply) => {
     assert.equal((request.params as { runId: string }).runId, "run-1")
     const length = Number(request.headers["x-moyai-upload-length"])
@@ -81,9 +82,10 @@ test("send_file streams workspace images and videos to the run's chat, and leave
       "the file or one of its directories is readable only by its owner. " +
       "Run chmod a+r on the file (and chmod a+rx on any private parent directory inside the workspace), then try again.")
   }
+  assert.match(await attach("notes.md"), /^Attached in the Moyai web chat only\. It was not posted to Slack/)
   const shown = await call({ path: "chart.png", text: "Weekly signups" })
   assert.equal(shown.isError, false, JSON.stringify(shown))
-  assert.match(JSON.stringify(shown), /inline in the Moyai chat as an image/)
+  assert.match(JSON.stringify(shown), /inline in the Moyai web chat only, as an image\. It was not posted to Slack/)
   assert.equal(uploads.length, 1)
   const [upload] = uploads
   assert.deepEqual(upload.bytes, png)

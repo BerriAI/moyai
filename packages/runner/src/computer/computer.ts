@@ -22,7 +22,7 @@ type HandoffOutcome = "confirmed" | "cancelled" | "timed_out"
 
 const desktopConflicts = {
   "computer.desktop_busy": "A person is using the computer. Wait for control to return.",
-  "computer.desktop_observation_required": "Control changed. Inspect the current screen before acting.",
+  "computer.desktop_observation_required": "Control changed. Look at the current screen before acting: capture inspect or screenshot, browser snapshot, or desktop get_app_state.",
   "computer.handoff_pending": "A handoff is still waiting on the user, so the computer is unavailable until they finish or dismiss it in Moyai. " +
     "Retrying will not change that. If your own request_handoff call is still running, wait for its result. " +
     "Otherwise tell the user what is needed and continue without the computer.",
@@ -56,6 +56,16 @@ export class Computer {
   private observeFirst = false
   private closed = false
   private pending = 0
+  // Passwords a person approved as fake, by the only site each may be typed on.
+  private readonly testPasswords = new Map<string, string[]>()
+
+  allowTestPassword(site: string, password: string) {
+    this.testPasswords.set(site, [...this.testPasswordsFor(site), password])
+  }
+
+  testPasswordsFor(site: string | undefined): readonly string[] {
+    return (site && this.testPasswords.get(site)) || []
+  }
 
   get busy() {
     return !!(this.pending || this.viewers.size || this.handoff || this.capture?.recording)

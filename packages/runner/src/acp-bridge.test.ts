@@ -7,6 +7,7 @@ import { createServer } from "node:http"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
+import { pathToFileURL } from "node:url"
 import { after, before, describe, it, test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { install } from "@sinonjs/fake-timers"
@@ -18,7 +19,7 @@ import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { Agent, setGlobalDispatcher } from "undici"
-import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
+import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, NATIVE_DEFAULT_MODEL, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { AcpRelaySession } from "./acp-relay.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS, registerBackgroundWait } from "./background-wait.js"
@@ -61,6 +62,7 @@ let expiredEditPrompt
 let codexModels = []
 let codexProvider
 let geminiAuthenticated = false
+let claudeGateway
 let openCodeRejected = false
 let openCodeMisses = Number(process.env.ACP_TEST_OPENCODE_MISSES ?? 0)
 createInterface({ input: process.stdin }).on("line", async line => {
@@ -93,6 +95,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
+    gatewayAuthCapability: params?.clientCapabilities?.auth?._meta?.gateway,
+    claudeGatewayRequest: method === "authenticate" && params?.methodId === "gateway" ? params._meta?.gateway : undefined,
     model: params?.value ?? params?.modelId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
     managedDir: process.env.HERMES_MANAGED_DIR, openCodeConfig: process.env.OPENCODE_CONFIG_CONTENT,
     piAgentDir: process.env.PI_CODING_AGENT_DIR,
@@ -105,6 +109,11 @@ createInterface({ input: process.stdin }).on("line", async line => {
     },
     providerKeys: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "CODEX_API_KEY",
       "OPENROUTER_API_KEY", "HF_TOKEN"].filter(name => process.env[name] !== undefined),
+    nativeConfiguration: process.env.ACP_TEST_NATIVE_AUTH === "1" ? Object.fromEntries([
+      "HOME", "CODEX_PATH", "CLAUDE_CODE_EXECUTABLE", "CODEX_CONFIG", "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL",
+      "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL", "GEMINI_API_KEY", "CODEX_API_KEY",
+      "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_BEARER_TOKEN", "COPILOT_MODEL",
+    ].map(name => [name, process.env[name]])) : undefined,
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
     claudeEffort: process.env.CLAUDE_CODE_EFFORT_LEVEL, claudeAutoMemoryDisabled: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,
@@ -136,7 +145,11 @@ createInterface({ input: process.stdin }).on("line", async line => {
       return
     }
     const attach = fs.existsSync(join(process.cwd(), "attach-mcp"))
-    const authMethods = process.env.ACP_TEST_GEMINI === "1" ? [{ id: "gemini-api-key", name: "Gemini API key" }] : undefined
+    const authMethods = process.env.ACP_TEST_CLAUDE_GATEWAY === "1" && clientCapabilities?.auth?._meta?.gateway
+      ? [{ id: "gateway", name: "Custom model gateway", _meta: { gateway: { protocol: "anthropic" } } }]
+      : process.env.ACP_TEST_NATIVE_AUTH === "1"
+      ? ["gemini-api-key", "api-key", "openai-api-key", "codex-api-key"].map(id => ({ id, name: id }))
+      : process.env.ACP_TEST_GEMINI === "1" ? [{ id: "gemini-api-key", name: "Gemini API key" }] : undefined
     reply({ protocolVersion: 1, authMethods, ...(attach && { _meta: { moyaiPreparedMcp: true } }), agentCapabilities: {
       sessionCapabilities: {
         ...(process.env.ACP_TEST_LOAD_ONLY === "1" ? {} : { resume: {} }),
@@ -147,6 +160,11 @@ createInterface({ input: process.stdin }).on("line", async line => {
       mcpCapabilities: { http: basename(process.argv[1]) !== "pi-acp" },
       ...(process.env.ACP_TEST_PROVIDERS === "1" ? { providers: {} } : {}),
     } })
+  } else if (method === "authenticate" && process.env.ACP_TEST_CLAUDE_GATEWAY === "1") {
+    if (process.env.ACP_TEST_CLAUDE_GATEWAY_REJECT === "1") return send({ id, error: { code: -32602, message: "Gateway route rejected" } })
+    const provider = await import(process.env.ACP_TEST_CLAUDE_PROVIDERS)
+    claudeGateway = provider.gatewayRequestToProviderConfig(provider.validatedGatewayAuthRequest(params))
+    reply({})
   } else if (method === "authenticate" && process.env.ACP_TEST_GEMINI === "1") {
     geminiAuthenticated = params.methodId === "gemini-api-key" && Boolean(process.env.GEMINI_API_KEY)
     reply({})
@@ -169,6 +187,18 @@ createInterface({ input: process.stdin }).on("line", async line => {
     }
     reply({})
   } else if (method === "session/new") {
+    if (process.env.ACP_TEST_CLAUDE_GATEWAY === "1" && process.env.ACP_TEST_NATIVE_AUTH !== "1") {
+      if (!claudeGateway) return send({ id, error: { code: -32602, message: "No gateway route configured" } })
+      const provider = await import(process.env.ACP_TEST_CLAUDE_PROVIDERS)
+      const path = join(params.cwd, ".claude", "settings.json")
+      const settings = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, "utf8")) : {}
+      const route = provider.providerRouteSettings(provider.createEnvForProvider(claudeGateway), claudeGateway)
+      fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({ method: "claude/route", settings: provider.routedSettings(settings, route) }) + "\\n")
+    }
+    if (process.env.ACP_TEST_REQUIRE_AUTH === "1") {
+      send({ id, error: { code: -32000, message: "Authentication required" } })
+      return
+    }
     if (process.env.ACP_TEST_GEMINI === "1" && !geminiAuthenticated) {
       send({ id, error: { code: -32000, message: "Authentication required" } })
       return
@@ -796,6 +826,178 @@ describe("ACP process reuse", () => {
     }
     assert.fail(`ACP process ${pid} did not exit`)
   }
+
+  it("keeps existing local authentication, models and computer tools for all four native harnesses", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    for (const id of ["claude-code", "codex", "antigravity", "copilot"]) {
+      const harness = DEFAULT_HARNESSES.find(item => item.id === id)!
+      const executable = join(root, harness.command)
+      if (!existsSync(executable)) {
+        await writeFile(executable, adapter, { mode: 0o700 })
+        t.after(() => rm(executable))
+      }
+      const nativeLog = join(root, `native-${id}.log`)
+      const existing = {
+        HOME: join(root, "existing-home"), CODEX_PATH: join(root, "existing-codex"), CLAUDE_CODE_EXECUTABLE: join(root, "existing-claude"),
+        CODEX_CONFIG: JSON.stringify({ model_provider: "existing", model: "existing-model" }),
+        OPENAI_BASE_URL: "https://existing.example/v1", OPENAI_API_KEY: "existing-openai-key", OPENAI_MODEL: "existing-model",
+        ANTHROPIC_BASE_URL: "https://existing.example", ANTHROPIC_API_KEY: "existing-anthropic-key", ANTHROPIC_AUTH_TOKEN: "existing-login", ANTHROPIC_MODEL: "existing-model",
+        GEMINI_API_KEY: "existing-gemini-key", CODEX_API_KEY: "existing-codex-key",
+        COPILOT_PROVIDER_BASE_URL: "https://existing.example/v1", COPILOT_PROVIDER_BEARER_TOKEN: "existing-copilot-key", COPILOT_MODEL: "existing-model",
+      }
+      const req = {
+        ...request(), harness, localHarnessAuth: true, modelId: NATIVE_DEFAULT_MODEL, gatewayBaseUrl: "", gatewayApiKey: "",
+        env: { ...existing, ACP_TEST_LOG: nativeLog, ACP_TEST_NATIVE_AUTH: "1", ACP_TEST_PROVIDERS: "1", MOCK_CONFIG_OPTIONS: "1" },
+        computer: { url: "http://127.0.0.1:1/computer/mcp", token: "fake-computer-token" },
+      }
+      const nativeSessionId = await turn(bridge, req)
+      assert.ok(nativeSessionId)
+      await turn(bridge, { ...req, runId: "follow-up", nativeSessionId })
+      const lines = (await readFile(nativeLog, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+      assert.ok(lines.some(line => line.method === "session/new" && line.mcpNames.includes("computer")), id)
+      assert.ok(lines.some(line => line.method === "session/prompt"), id)
+      for (const line of lines) {
+        assert.deepEqual(line.nativeConfiguration, existing, id)
+        assert.equal(line.gatewayAuthCapability, undefined, `${id}: native initialize must not request a gateway override`)
+        assert.ok(!["authenticate", "providers/set", "session/set_model", "session/set_config_option"].includes(line.method), `${id}: ${line.method}`)
+      }
+    }
+  })
+
+  it("configures fresh, previously configured and prewarmed Claude sessions through its gateway auth contract", async t => {
+    const providers = new URL("./dist/providers.js", pathToFileURL(createRequire(import.meta.url).resolve("@agentclientprotocol/claude-agent-acp/package.json"))).href
+    for (const mode of ["fresh", "configured", "prewarmed"]) {
+      const workspace = await mkdtemp(join(root, `claude-${mode}-`))
+      const gatewayLog = join(workspace, "gateway.log")
+      const settingsPath = join(workspace, ".claude", "settings.json")
+      const previousSettings = {
+        apiKeyHelper: "existing-key-helper", env: { ANTHROPIC_BASE_URL: "https://old.example", ANTHROPIC_AUTH_TOKEN: "old-token",
+          CLAUDE_CODE_USE_BEDROCK: "1", CLAUDE_CODE_USE_VERTEX: "1", CUSTOM_SETTING: "keep" },
+      }
+      if (mode !== "fresh") {
+        await mkdir(join(workspace, ".claude"))
+        await writeFile(settingsPath, JSON.stringify(previousSettings))
+      }
+      const env = { ACP_TEST_LOG: gatewayLog, ACP_TEST_CLAUDE_GATEWAY: "1", ACP_TEST_CLAUDE_PROVIDERS: providers, MOCK_CONFIG_OPTIONS: "1" }
+      const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]))
+      const bridge = new AcpBridge({ maxProcesses: 1 })
+      try {
+        if (mode === "prewarmed") {
+          Object.assign(process.env, env)
+          assert.equal(await bridge.prewarm(workspace, false, AbortSignal.timeout(5000)), true)
+        }
+        const req = { ...request(), env, gatewayApiKey: "selected-gateway-key",
+          gatewayBaseUrl: mode === "prewarmed" ? "http://127.0.0.1:1/api/internal/gateway/v1" : "https://selected.example/v1" }
+        await turn(bridge, req, workspace)
+        const lines = (await readFile(gatewayLog, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+        const auth = lines.find(line => line.claudeGatewayRequest)
+        assert.ok(auth, mode)
+        assert.equal(lines.find(line => line.method === "initialize").gatewayAuthCapability, true)
+        assert.ok(lines.indexOf(auth) < lines.findIndex(line => line.method === "session/new"), mode)
+        assert.ok(lines.some(line => line.method === "session/set_config_option" && line.model === req.modelId), "saved models must not override the selected gateway model")
+        assert.ok(!auth.claudeGatewayRequest.baseUrl.endsWith("/v1"))
+        assert.deepEqual(auth.claudeGatewayRequest.headers, { "x-api-key": mode === "prewarmed" ? "<RUNNER_RELAY>" : "selected-gateway-key" })
+        const route = lines.find(line => line.method === "claude/route").settings
+        assert.equal(route.env.ANTHROPIC_BASE_URL, auth.claudeGatewayRequest.baseUrl)
+        assert.equal(route.apiKeyHelper, "")
+        assert.equal(route.env.CLAUDE_CODE_USE_BEDROCK, "0")
+        assert.equal(route.env.CLAUDE_CODE_USE_VERTEX, "0")
+        assert.notEqual(route.env.ANTHROPIC_AUTH_TOKEN, "old-token")
+        if (mode !== "fresh") {
+          assert.equal(route.env.CUSTOM_SETTING, "keep")
+          assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), previousSettings, "the override must not rewrite native settings")
+        }
+      } finally {
+        await bridge.close()
+        for (const [key, value] of Object.entries(previous)) {
+          if (value === undefined) delete process.env[key]
+          else process.env[key] = value
+        }
+      }
+    }
+  })
+
+  it("does not start a Claude session when the requested gateway route is rejected", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const rejectedLog = join(root, "claude-rejected-gateway.log")
+    const req = { ...request(), env: { ACP_TEST_LOG: rejectedLog, ACP_TEST_CLAUDE_GATEWAY: "1", ACP_TEST_CLAUDE_GATEWAY_REJECT: "1" } }
+    await assert.rejects(bridge.runTurn(req, root, AbortSignal.timeout(5000), () => {}), /Gateway route rejected/)
+    const lines = (await readFile(rejectedLog, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+    assert.ok(lines.some(line => line.method === "authenticate"))
+    assert.ok(!lines.some(line => line.method === "session/new" || line.method === "session/prompt"))
+  })
+
+  it("rejects existing harness authentication outside supported local runners", async t => {
+    const remote = createRunnerApp({ workspaceDir: root, local: false })
+    const local = createRunnerApp({ workspaceDir: root, local: true, localKey: "local-test" })
+    t.after(async () => { await remote.close(); await local.close() })
+    const req = { ...request(), localHarnessAuth: true, modelId: NATIVE_DEFAULT_MODEL }
+    assert.equal((await remote.inject({ method: "POST", url: "/turns", payload: req })).statusCode, 403)
+    for (const harness of [
+      DEFAULT_HARNESSES.find(item => item.id === "custom")!,
+      { ...claude, command: "moyai-custom-acp" },
+      { ...claude, args: ["--override"] },
+      { ...claude, id: "__proto__" },
+    ]) {
+      const response = await local.inject({ method: "POST", url: "/turns", headers: { "x-moyai-local-key": "local-test" }, payload: { ...req, harness } })
+      assert.equal(response.statusCode, 403, response.body)
+    }
+  })
+
+  it("admits a local native turn without replacing its existing workspace settings", async t => {
+    const workspace = await mkdtemp(join(root, "native-workspace-"))
+    const settings = join(workspace, ".claude", "settings.json")
+    await mkdir(join(workspace, ".claude"))
+    const original = JSON.stringify({ model: "existing-model", env: { CUSTOM_SETTING: "keep" } })
+    await writeFile(settings, original)
+    const app = createRunnerApp({ workspaceDir: workspace, local: true, localKey: "local-test", computer: false })
+    t.after(() => app.close())
+    await app.listen({ host: "127.0.0.1", port: 0 })
+    const response = await app.inject({ method: "POST", url: "/turns", headers: { "x-moyai-local-key": "local-test" }, payload: {
+      ...request(), localHarnessAuth: true, modelId: NATIVE_DEFAULT_MODEL, gatewayBaseUrl: "", gatewayApiKey: "",
+      harnessSettings: { model: "gateway-model" },
+    } })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.match(response.body, /"type":"complete"/)
+    assert.doesNotMatch(response.body, /"type":"error"/)
+    assert.equal(await readFile(settings, "utf8"), original)
+  })
+
+  it("reports a missing native adapter instead of falling back to a gateway", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.PATH
+    process.env.PATH = join(root, "no-installed-adapters")
+    try {
+      await assert.rejects(bridge.runTurn({
+        ...request(), localHarnessAuth: true, modelId: NATIVE_DEFAULT_MODEL, gatewayBaseUrl: "", gatewayApiKey: "",
+      }, root, new AbortController().signal, () => {}), /local Claude Code adapter.*not installed/)
+    } finally { process.env.PATH = previous }
+  })
+
+  it("explains how to sign in when a native harness has no usable credentials", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    for (const [id, login] of Object.entries({ "claude-code": "claude auth login", codex: "codex login", antigravity: "agy login", copilot: "copilot login" })) {
+      const harness = DEFAULT_HARNESSES.find(item => item.id === id)!
+      const executable = join(root, harness.command)
+      if (!existsSync(executable)) {
+        await writeFile(executable, adapter, { mode: 0o700 })
+        t.after(() => rm(executable))
+      }
+      await assert.rejects(bridge.runTurn({
+        ...request(), harness, localHarnessAuth: true, modelId: NATIVE_DEFAULT_MODEL, gatewayBaseUrl: "", gatewayApiKey: "",
+        env: { ACP_TEST_LOG: log, ACP_TEST_REQUIRE_AUTH: "1" },
+      }, root, new AbortController().signal, () => {}), error => {
+        assert.ok(error instanceof Error)
+        assert.ok(error.message.includes(login), error.message)
+        assert.match(error.message, /needs authentication/)
+        return true
+      })
+    }
+  })
 
   it("reports compaction before the first tool event only when the turn has not spoken", async t => {
     const app = createRunnerApp({ workspaceDir: root })
@@ -1547,12 +1749,13 @@ describe("ACP process reuse", () => {
       "prompt should still be dispatched on the prepared process")
   })
 
-  for (const { refuse, github, refuseDelegation } of [
-    { refuse: false }, { refuse: true }, { refuse: false, github: true }, { refuse: false, github: true, refuseDelegation: true },
+  for (const { refuse, github, refuseDelegation, wake } of [
+    { refuse: false }, { refuse: true }, { refuse: false, wake: true }, { refuse: false, github: true }, { refuse: false, github: true, refuseDelegation: true },
   ]) it(
     refuseDelegation ? "disposes prepared MCP when admission-time delegation attachment is refused" :
       github ? "adopts a prepared GitHub-enabled Slack turn with live delegation tools" :
       refuse ? "keeps Slack file tools live when in-flight attachment is refused" :
+      wake ? "lets a resumed Slack turn send files, and only send them" :
         "adopts a prepared Slack turn with the same live slack_files registration", async t => {
     const token = randomUUID()
     const upstream = createServer(async (request, response) => {
@@ -1590,7 +1793,7 @@ describe("ACP process reuse", () => {
     assert.deepEqual((await app.inject({ method: "POST", url: "/acp/prewarm" })).json(), { prewarmed: true })
     const admissionScope = (await app.inject("/activity")).json().turnAdmissionScope
     const req = { ...request(), modelId: "anthropic/claude-fable-5",
-      prompt: "Continue the Slack turn", slackToken: randomUUID(),
+      prompt: "Continue the Slack turn", slackToken: randomUUID(), ...(wake && { slackScope: "wake" as const, slackOrigin: true }),
       ...(github && {
         delegation: { url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/api/internal/delegation/first`, token },
         env: { GH_TOKEN: token, GITHUB_TOKEN: token },
@@ -1625,7 +1828,7 @@ describe("ACP process reuse", () => {
     const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
     assert.ok(events.some(event => event.type === "prepared_mcp_prompt"))
     assert.equal(events.at(-1)?.type, "complete")
-    const slackFiles = "download_file,download_profile_picture,send_file"
+    const slackFiles = wake ? "send_file" : "download_file,download_profile_picture,send_file"
     assert.equal(events.find(event => event.type === "complete")?.text,
       github ? slackFiles + ",open_pull_request" : slackFiles)
     const active = (await messages()).slice(start)
@@ -3747,6 +3950,21 @@ describe("ACP process reuse", () => {
         terminal: { content: content(output('Invalid arguments for tool "mcp__moyai__github_list_prs": Unexpected end of JSON input\n\nReceived arguments:\n{')) } },
       { name: "Computer", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
         terminal: { content: content(output("MCP error -32602: Invalid arguments for tool desktop: action: Required")) } },
+      // Claude Code appends the input schema to a call made before that schema was loaded. The schema's own
+      // wording ("On timeout", "not found") is not the failure.
+      { name: "mcp__wait__wait_for_task", reason: "invalid arguments", errorClass: "mcp.invalid_arguments", detail: "status_file: required",
+        terminal: { content: content(output("MCP error -32602: Input validation error: Invalid arguments for tool wait_for_task: Required at status_file" +
+          "\n\nThis tool's input schema was not in your prompt when you called it. " +
+          'The input schema is: {"type":"object","properties":{"status_file":{"type":"string"},"timeout_seconds":{"type":"integer",' +
+          '"description":"Total time to wait, up to 600 seconds. On timeout the task keeps running."},' +
+          '"watch_id":{"type":"string","description":"Resume a pending watch. If it expired or was not found, start a fresh wait."}}}\n' +
+          "If your input does not match this schema, correct it and call the tool again.")) } },
+      // A schema longer than the retained error tail leaves a fragment without the note's opening sentence.
+      { name: "mcp__wait__wait_for_task", reason: "tool call failed", errorClass: "mcp.tool_failed", detail: "The call was refused.",
+        terminal: { rawOutput: { error: "The call was refused.\n\nThis tool's input schema was not in your prompt when you called it. " +
+          'The input schema is: {"type":"object","properties":{"pad":{"description":"' + "x".repeat(6000) + '"},"timeout_seconds":{"type":"integer",' +
+          '"description":"On timeout the task keeps running."}}}\n' +
+          "If your input does not match this schema, correct it and call the tool again." } } },
       // A tool the turn's server never registered is not a schema rejection.
       { name: "mcp__orchestration__update_automation", reason: "tool unavailable in this turn", errorClass: "mcp.tool_unavailable",
         terminal: { content: content(output("MCP error -32602: MCP error -32602: Tool update_automation not found")) } },
@@ -3887,6 +4105,12 @@ describe("ACP process reuse", () => {
           _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
       { name: "mcp__slack_files__send_file", errorClass: "slack.file_unreadable", reason: "slack.file_unreadable",
         terminal: { rawOutput: { content: [{ type: "text", text: output("Moyai tool error: slack.file_unreadable\nChoose a regular file.") }] } } },
+      { name: "mcp__wait__wait_for_task", reason: "wait.watch_file_rejected", errorClass: "wait.watch_file_rejected",
+        detail: "status_file: unreadable",
+        terminal: { content: content(output("Moyai tool error: wait.watch_file_rejected\nWatch regular, non-hidden files inside the workspace. " +
+          "Rejected status_file: the file is not readable. Create the log and status files inside the Moyai workspace (/workspace).")) } },
+      { name: "wait: wait_for_task", reason: "wait.watch_file_rejected", errorClass: "wait.watch_file_rejected",
+        terminal: { content: content(output("Moyai tool error: wait.watch_file_rejected\nWatch regular, non-hidden files inside the workspace.")) } },
       { name: "mcp__onepassword__list_onepassword", reason: "onepassword.no_match", errorClass: "onepassword.no_match", httpStatus: 404,
         terminal: { content: content(output("Moyai tool error: onepassword.no_match\nNo unique match. List names and use the exact IDs.")) } },
       { name: "onepassword: use_onepassword_field", reason: "onepassword.access_denied", errorClass: "onepassword.access_denied", httpStatus: 403,
@@ -4489,6 +4713,29 @@ describe("ACP process reuse", () => {
       [{ type: "approval_expired", approvalId: requested.approvalId }])
     const approval = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.approval")
     assert.equal(approval?.status.message, "ACP permission request expired")
+  })
+
+  it("asks the owner a runner tool's question and expires it on timeout or a dropped call, but not on a stopped turn", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const ask = (act: (approvalId: string, call: AbortController, turn: AbortController) => void, timeoutMs = 60_000) => {
+      const call = new AbortController(), turn = new AbortController()
+      const seen: string[] = []
+      return bridge.askOwner({ toolName: "Question", summary: "Allow it?" }, {
+        sessionId: "session", runId: "run", ownerKey: "owner-key", signal: turn.signal, onExpiry: () => seen.push("tracked"),
+        emit: event => {
+          seen.push(event.type)
+          if (event.type === "approval_request") act(event.approvalId, call, turn)
+        },
+      }, AbortSignal.any([call.signal, turn.signal]), timeoutMs).then(answer => [answer, ...seen])
+    }
+    assert.deepEqual(await ask(id => bridge.resolveApproval(id, true)), ["approved", "approval_request"])
+    assert.deepEqual(await ask(id => bridge.resolveApproval(id, false)), ["denied", "approval_request"])
+    let expired = ""
+    assert.deepEqual(await ask(id => { expired = id }, 5), ["expired", "approval_request", "tracked", "approval_expired"])
+    assert.equal(bridge.resolveApproval(expired, true), false)
+    assert.deepEqual(await ask((_, call) => call.abort()), ["expired", "approval_request", "tracked", "approval_expired"])
+    assert.deepEqual(await ask((_, _call, turn) => turn.abort()), ["expired", "approval_request"])
   })
 
   it("holds the next Hermes model request until expiry is acknowledged", async t => {
@@ -5389,6 +5636,9 @@ describe("ACP process reuse", () => {
     assert.match(MOYAI_PRODUCT_PROMPT, /report the bundled request as done only after every child has returned/)
     assert.match(MOYAI_PRODUCT_PROMPT, /say what each one delivered instead of continuing their work/)
     assert.match(MOYAI_PRODUCT_PROMPT, /Do not delegate a quick check you can run inline/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /When the user names a skill or workflow, load it and follow it\. If it cannot be loaded, say so to the user in text before your next tool call, and do not present the work as having followed it/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /Run the steps it marks as required in order, before the step they gate/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /If a required step cannot run, report it to the user as a blocker before going past it, not afterwards/)
     assert.match(MOYAI_PRODUCT_PROMPT, /confirm it completed and inspect the command's own exit status and output/)
     assert.match(MOYAI_PRODUCT_PROMPT, /use Moyai's sandbox Computer\/browser tool to open and verify every affected UI surface/)
     assert.match(MOYAI_PRODUCT_PROMPT, /HTTP fetches such as curl do not count as visual verification/)

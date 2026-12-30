@@ -16,14 +16,14 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, supportsLocalHarnessAuth, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   isMcpArgumentParseFailure, safeMcpErrorDetail, skillManagementErrorClass, skillManagementErrorClasses,
   TOOL_ERROR_CLASS_PREFIX, TOOL_UNAVAILABLE_ERROR_CLASS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
-import { backgroundWaitInstructions } from "./background-wait.js"
+import { backgroundWaitInstructions, watchRejectionRule } from "./background-wait.js"
 import { cgroupConcurrencyEnv, readCgroupCpuQuota } from "./cgroup-limits.js"
 import { AcpRelay, ALL_DEPLOYMENTS_IN_COOLDOWN, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
@@ -427,6 +427,10 @@ const TOOL_UNAVAILABLE = new RegExp("^\\s*(?:`{3,}\\w*\\r?\\n)?(?:"
   + "|(?:<tool_use_error>)?(?:Error: )?No such tool available\\b[^\\n]*"
   + ")\\s*(?:\\n|$)")
 
+// Claude Code appends a tool's input schema to a failed call made before that
+// schema was loaded. It follows the error's own text and runs to the end.
+const APPENDED_INPUT_SCHEMA = /\n\nThis tool's input schema was not in your prompt when you called it\.[\s\S]*$/
+
 const HTTP_FAILURE_STATUS = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i
 const MCP_FAILURE_STATUS_PREFIX = /^\s*(?:Error:\s*)?([45]\d{2}):(?=\s|$)/i
 const MCP_FAILURE_STATUS_LABEL = /\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b/i
@@ -569,7 +573,15 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     if (unfinished) return { reason: unfinished, type: unfinished }
   }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
-  const nonemptySignals = signals.filter((signal): signal is string => !!signal)
+  // The appended schema describes the tool and can hold any wording ("On
+  // timeout", "not found"), so it is dropped before the text is classified.
+  // A retained tail of the same output can start inside the note, past its
+  // opening sentence, so a signal that is only the end of a dropped note goes too.
+  const schemaNotes: string[] = []
+  const nonemptySignals = signals
+    .map(signal => signal && !tool.shell
+      ? signal.replace(APPENDED_INPUT_SCHEMA, note => { schemaNotes.push(note); return "" }) : signal)
+    .filter((signal): signal is string => !!signal && !schemaNotes.some(note => note.endsWith(signal)))
   const boundedSignals = nonemptySignals.map(signal =>
     signal.length > FAILURE_SIGNAL_WINDOW * 2
       ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
@@ -586,6 +598,11 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     }
     // An oversized read only recovers through a narrower request.
     if (errorClass === "read.too_large") return { reason: errorClass, type: errorClass, detail: "retry with a bounded read (offset and limit)" }
+    // Which argument was refused and why, so a bad path can be told from a task file that could not be read.
+    if (errorClass === "wait.watch_file_rejected") {
+      const detail = boundedSignals.map(watchRejectionRule).find(rule => rule !== undefined)
+      return { reason: errorClass, type: errorClass, detail }
+    }
     const moyaiApiStatus = moyaiApiErrorStatus(errorClass)
     if (moyaiApiStatus) return { reason: errorClass, type: errorClass, httpStatus: moyaiApiStatus }
     if (errorClass === "onepassword.no_match") return { reason: errorClass, type: errorClass, httpStatus: 404 }
@@ -914,6 +931,7 @@ function asksPermission(req: Pick<AcpTurn, "harness" | "permissionMode">) {
 function spawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string,
   gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, moyaiGateway: boolean, ask = false,
+  localHarnessAuth = false,
 ): NodeJS.ProcessEnv {
   // The runner's own NODE_ENV (production in deployments) must not reach workloads,
   // where it changes build and dependency behavior; only an explicit override sets it.
@@ -924,6 +942,15 @@ function spawnEnvironment(
   // so prewarm and claim environments always match.
   const defaults = Object.fromEntries(Object.entries(harnessDefaults(harness.id).env)
     .filter(([name]) => !overrides[name] && !process.env[name]))
+  if (localHarnessAuth) {
+    // The existing CLI's HOME, credentials, provider and selected model remain its own.
+    // Moyai supplies tool integration without changing the harness's authentication.
+    return {
+      ...env, ...defaults, ...cgroupConcurrencyEnv(readCgroupCpuQuota(), env),
+      ...(harness.id === "claude-code" && env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined
+        ? { CLAUDE_CODE_MCP_STARTUP_WAIT_MS: DEFAULT_MCP_STARTUP_WAIT_MS } : {}),
+    }
+  }
   const suppliedOpenCodeConfig = overrides.OPENCODE_CONFIG_CONTENT || process.env.OPENCODE_CONFIG_CONTENT
   const spawnEnv: NodeJS.ProcessEnv = {
     ...env,
@@ -1162,6 +1189,15 @@ function relaySpawnEnvironment(
   return env
 }
 
+function configureClaudeGateway(agent: ClientConnection["agent"], baseUrl: string, apiKey: string) {
+  // The adapter puts this route above user/project settings and disables their
+  // apiKeyHelper. Process env alone can be overwritten by Claude's settings env.
+  return agent.request(methods.agent.authenticate, {
+    methodId: "gateway",
+    _meta: { gateway: { baseUrl: baseUrl.replace(/\/v1\/?$/, ""), headers: apiKey ? { "x-api-key": apiKey } : {} } },
+  })
+}
+
 function configureCodexProvider(
   agent: LiveProcess["connection"]["agent"], baseUrl: string, apiKey: string, traceHeaders: Record<string, string> = {},
   refreshCatalog = false,
@@ -1320,12 +1356,20 @@ type LiveProcess = {
 }
 
 function canUsePrewarm(req: AcpTurn): boolean {
-  return !Object.keys(req.personalSecrets ?? {}).length
+  return !req.localHarnessAuth && !Object.keys(req.personalSecrets ?? {}).length
     && (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.harness.command === "hermes")
 }
 
 const MAX_STDERR_BYTES = 8 * 1024
 const MAX_ERROR_DETAIL_CHARS = 300
+const LOCAL_SIGN_IN_COMMANDS: Record<string, string> = {
+  "claude-code": "claude auth login", codex: "codex login", antigravity: "agy login", copilot: "copilot login",
+}
+
+function needsLocalSignIn(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && "code" in error && error.code === -32000)
+    || /\b(authentication required|not (?:authenticated|logged in)|sign[ -]?in required)\b/i.test(error instanceof Error ? error.message : "")
+}
 
 function appendBoundedStderr(current: string, chunk: string, redact?: (text: string) => string): string {
   const combined = redact ? redact(current + chunk) : current + chunk
@@ -1451,6 +1495,7 @@ function signalHarness(child: ChildProcessWithoutNullStreams, signal: "SIGTERM" 
  */
 export class AcpBridge {
   private pendingApprovals = new Map<string, ApprovalResolver>()
+  private readonly ownerKeys = new Map<string, string>()
   private readonly processes = new Map<string, LiveProcess>()
   private readonly prepared = new Map<string, {
     entry: LiveProcess
@@ -1638,13 +1683,14 @@ export class AcpBridge {
     return disposal
   }
 
-  private async initialize(entry: LiveProcess, harnessId: string): Promise<InitializeResponse> {
+  private async initialize(entry: LiveProcess, harnessId: string, localHarnessAuth = false): Promise<InitializeResponse> {
     const init = await withRunnerSpan("moyai.runner.acp.initialize", { "moyai.harness_id": harnessId },
       () => entry.connection.agent.request(methods.agent.initialize, {
         protocolVersion: PROTOCOL_VERSION,
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
+          ...(harnessId === "claude-code" && !localHarnessAuth ? { auth: { _meta: { gateway: true } } } : {}),
           // Keep CLI notices out of assistant chunks; standalone notices are not replies.
           session: { notices: {} },
           _meta: { terminal_output: true, terminal_output_delta: true },
@@ -1688,7 +1734,7 @@ export class AcpBridge {
   }
 
   async prepareRestoredResume(req: RunnerTurnRequest, workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<void> {
-    if (!req.nativeSessionId || !REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
+    if (req.localHarnessAuth || !req.nativeSessionId || !REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
       || !stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1")
       || this.closed || this.prepared.size || this.processes.size || this.disposingEntries.size) return
     const [cwd, available] = await Promise.all([repositoryCwd(resolve(workspaceDir)), isCommandAvailable(req.harness.command)])
@@ -1745,6 +1791,9 @@ export class AcpBridge {
     try {
       signal.throwIfAborted()
       entry.initialized = await this.initialize(entry, harness.id)
+      if (harness.id === "claude-code" && entry.initialized.authMethods?.some(method => method.id === "gateway")) {
+        await configureClaudeGateway(entry.connection.agent, entry.relay!.gatewayUrl, "<RUNNER_RELAY>")
+      }
       if (restore) {
         const capabilities = entry.initialized.agentCapabilities
         if (!capabilities?.sessionCapabilities?.resume && !capabilities?.loadSession) {
@@ -2021,6 +2070,54 @@ export class AcpBridge {
     return true
   }
 
+  /** The agent can reach the runner's port, so an owner question needs the key only the control plane holds. */
+  mayDecide(approvalId: string, key: unknown) {
+    const ownerKey = this.ownerKeys.get(approvalId)
+    return ownerKey === undefined || ownerKey === key
+  }
+
+  /** Puts a runner tool's own question to the session owner, whatever the session's permission mode. */
+  async askOwner(
+    request: { toolName: string; summary: string },
+    turn: { sessionId: string; runId: string; ownerKey: string; signal: AbortSignal; emit: (event: RunnerStreamEvent) => void; onExpiry: (approvalId: string) => void },
+    signal: AbortSignal,
+    timeoutMs: number,
+  ): Promise<"approved" | "denied" | "expired"> {
+    const approvalId = randomUUID()
+    return withRunnerSpan("moyai.runner.approval", {
+      "moyai.session_id": turn.sessionId, "moyai.run_id": turn.runId,
+      "moyai.approval_id": approvalId, "moyai.tool.name": request.toolName,
+    }, async span => {
+      signal.throwIfAborted()
+      let expire = () => {}
+      let timer: NodeJS.Timeout | undefined
+      try {
+        const answer = await new Promise<"approved" | "denied" | "expired">(resolve => {
+          this.ownerKeys.set(approvalId, turn.ownerKey)
+          this.pendingApprovals.set(approvalId, ({ approved }) => resolve(approved ? "approved" : "denied"))
+          expire = () => {
+            if (!this.pendingApprovals.delete(approvalId)) return
+            // The server expires a stopped turn's approvals itself.
+            if (!turn.signal.aborted) {
+              turn.onExpiry(approvalId)
+              turn.emit({ type: "approval_expired", approvalId })
+            }
+            resolve("expired")
+          }
+          timer = setTimeout(expire, timeoutMs)
+          signal.addEventListener("abort", expire, { once: true })
+          turn.emit({ type: "approval_request", approvalId, ...request, input: {} })
+        })
+        span.setAttribute("moyai.approval.approved", answer === "approved")
+        return answer
+      } finally {
+        this.ownerKeys.delete(approvalId)
+        clearTimeout(timer)
+        signal.removeEventListener("abort", expire)
+      }
+    })
+  }
+
   async runTurn(
     req: AcpTurn,
     workspaceDir: string,
@@ -2032,6 +2129,9 @@ export class AcpBridge {
     const prepared = this.prepared.get(req.harness.id)
     try {
       if (this.closed) throw new Error("ACP bridge is closed")
+      if (req.localHarnessAuth && !supportsLocalHarnessAuth(req.harness)) {
+        throw new Error("Existing harness authentication is unavailable for this harness.")
+      }
       signal.throwIfAborted()
       const workspaceRoot = resolve(workspaceDir)
       if (prepared && !prepared.restore && !prepared.claim && !prepared.entry.disposal && prepared.entry.busy
@@ -2095,6 +2195,9 @@ export class AcpBridge {
     }
     if (cached && !cached.busy) await this.dispose(cached)
     await Promise.all([...this.prepared.values()].filter(({ claim }) => !claim || claim === req).map(({ entry }) => this.dispose(entry)))
+    if (req.localHarnessAuth) {
+      throw new Error(`The local ${req.harness.name} adapter '${req.harness.command}' is not installed. Install it, run '${LOCAL_SIGN_IN_COMMANDS[req.harness.id]}' on this machine, then retry.`)
+    }
     emit({
       type: "status",
       code: req.replyServer ? "reply_unavailable" : undefined,
@@ -2156,15 +2259,16 @@ export class AcpBridge {
         }
         if (turnScoped) reportCache("turn_scoped")
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
-        const moyaiGateway = gatewayBase.endsWith("/api/internal/gateway/v1")
+        const localHarnessAuth = req.localHarnessAuth === true
+        const moyaiGateway = !localHarnessAuth && gatewayBase.endsWith("/api/internal/gateway/v1")
         const isAntigravity = req.harness.command === "agy"
-        const taggedDirectGateway = !moyaiGateway && Boolean(req.attribution["x-litellm-tags"])
+        const taggedDirectGateway = !localHarnessAuth && !moyaiGateway && Boolean(req.attribution["x-litellm-tags"])
         const hasGitCredentials = hasGitHubCredentials(req.env)
         const prewarmEligible = canUsePrewarm(req)
         const scriptToken = req.gatewayScriptToken && gatewayBase === configuredRelay() ? req.gatewayScriptToken : undefined
         const isHermes = req.harness.command === "hermes"
-        const useGatewayRelay = isAntigravity || Boolean(scriptToken || req.gatewayModelMetadata) || taggedDirectGateway ||
-          (moyaiGateway && (!turnScoped || isHermes))
+        const useGatewayRelay = !localHarnessAuth && (isAntigravity || Boolean(scriptToken || req.gatewayModelMetadata) || taggedDirectGateway ||
+          (moyaiGateway && (!turnScoped || isHermes)))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
           const headers = injectRunnerTraceHeaders()
@@ -2198,7 +2302,7 @@ export class AcpBridge {
             ...(useGatewayRelay
               ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!, asksPermission(req))
               : spawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId,
-                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req))),
+                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req), localHarnessAuth)),
             MOYAI_SESSION_ID: req.sessionId,
             ...personalEnv,
             ...(turnScoped ? { MOYAI_RUN_ID: req.runId } : {}),
@@ -2208,11 +2312,11 @@ export class AcpBridge {
           return git ? git.environment(env) : withGitHubCredentials(env, req.env, githubFiles)
         }
 
-        const directGatewayKey = useGatewayRelay ? undefined : req.gatewayApiKey
+        const directGatewayKey = useGatewayRelay || localHarnessAuth ? undefined : req.gatewayApiKey
         const fingerprint = createHmac("sha256", this.fingerprintKey).update(JSON.stringify([
           // Admin harness settings are read by the harness at startup, so a
           // changed document must invalidate a kept process.
-          req.harness, req.harnessSettings ?? null, req.modelId, req.gatewayBaseUrl, useGatewayRelay,
+          req.harness, req.harnessSettings ?? null, req.modelId, req.gatewayBaseUrl, useGatewayRelay, localHarnessAuth,
           Object.entries(turnScoped ? req.env : withoutGitHubCredentials(req.env)).sort(([left], [right]) => left.localeCompare(right)),
           // Harnesses cache MCP discovery for the lifetime of a process.
           upstreamMcp.map(server => server.name), req.gatewayMcpScope, req.slackScope, leaseGit,
@@ -2736,16 +2840,21 @@ export class AcpBridge {
               // every retry carries it again, so a new native session can be published before the prompt.
               const promptHasContext = req.priorContext === "handoff"
               if (rebindingCheckout || !sessionId || !entry.capabilities) {
-                const init = rebindingCheckout ? undefined : entry.initialized ?? await this.initialize(entry, req.harness.id)
+                const init = rebindingCheckout ? undefined : entry.initialized ?? await this.initialize(entry, req.harness.id, localHarnessAuth)
                 const caps = init?.agentCapabilities ?? entry.capabilities ?? {}
                 const useCodexCatalog = codexGatewayCatalog && Boolean(caps.providers)
-                if (isCodex && caps.providers && !isOpenAiDirect) {
+                const claudeGatewayConfigured = !localHarnessAuth && isClaude && Boolean(init?.authMethods?.some(method => method.id === "gateway"))
+                if (claudeGatewayConfigured) {
+                  await withRunnerSpan("moyai.runner.acp.authenticate", { "moyai.harness_id": req.harness.id },
+                    () => configureClaudeGateway(agent, useGatewayRelay ? modelBaseUrl : anthropicBaseUrl,
+                      useGatewayRelay ? modelApiKey : anthropicApiKey))
+                } else if (!localHarnessAuth && isCodex && caps.providers && !isOpenAiDirect) {
                   await configureCodexProvider(agent, modelBaseUrl, modelApiKey, turnScoped ? acpTraceHeaders : {}, useCodexCatalog)
                 } else {
                   const auth = init?.authMethods?.find(m => isAntigravity
                     ? m.id === "gemini-api-key"
                     : ["api-key", "openai-api-key", "codex-api-key"].includes(m.id))
-                  if (auth && modelApiKey) {
+                  if (!localHarnessAuth && auth && modelApiKey) {
                     await withRunnerSpan(
                       "moyai.runner.acp.authenticate",
                       { "moyai.harness_id": req.harness.id },
@@ -2847,7 +2956,7 @@ export class AcpBridge {
                 const hermesGatewayModel = req.harness.command === "hermes" && (moyaiGateway || taggedDirectGateway) &&
                   /^(?:anthropic\/)?claude-/.test(req.modelId) ? `custom:${req.modelId}` : undefined
                 const modelChanged = entry.prewarmModel !== undefined && entry.prewarmModel !== req.modelId
-                const retryModelSwitch = modelChanged || (req.harness.command === "hermes" && entry.prewarmModel !== undefined)
+                const retryModelSwitch = claudeGatewayConfigured || modelChanged || (req.harness.command === "hermes" && entry.prewarmModel !== undefined)
                 const modelInOptions = Boolean(
                   model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId),
                 )
@@ -2859,8 +2968,8 @@ export class AcpBridge {
                     : (model.currentValue === req.modelId && !openCodeConfigured) ||
                       (req.harness.command === "opencode" && model.currentValue === openCodeModelId(req.modelId)) ||
                       (req.harness.command === "pi-acp" && model.currentValue === piModelId(req.modelId)) ||
-                      (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
-                if (!modelAlreadySelected) {
+                      (!claudeGatewayConfigured && !resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
+                if (!localHarnessAuth && !modelAlreadySelected) {
                   try {
                     await withRunnerSpan("moyai.runner.acp.set_model", { "moyai.model_id": req.modelId }, async () => {
                       if (openCodeConfigured) {
@@ -2870,7 +2979,7 @@ export class AcpBridge {
                         await agent.request(methods.agent.session.setConfigOption, {
                           sessionId: sessionId!, configId: "model", value: req.modelId,
                         })
-                      } else if (!hermesGatewayModel && model?.type === "select" && (modelInOptions || (modelChanged && req.harness.id === "claude-code"))) {
+                      } else if (!hermesGatewayModel && model?.type === "select" && (modelInOptions || ((modelChanged || claudeGatewayConfigured) && req.harness.id === "claude-code"))) {
                         await agent.request(methods.agent.session.setConfigOption, {
                           sessionId: sessionId!, configId: model.id, value: req.modelId,
                         })
@@ -3017,6 +3126,9 @@ export class AcpBridge {
             } catch (error) {
               flushThought(true)
               signal.throwIfAborted()
+              if (localHarnessAuth && needsLocalSignIn(error)) {
+                throw new Error(`${req.harness.name} needs authentication. Run '${LOCAL_SIGN_IN_COMMANDS[req.harness.id]}' on this machine, or update its existing provider credentials, then retry.`)
+              }
               const gatewayError = entry.relay?.lastGatewayError()
               const stderrTail = entry.stderrTail.trim()
               if (stderrTail) {

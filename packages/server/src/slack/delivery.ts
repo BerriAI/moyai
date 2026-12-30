@@ -25,6 +25,9 @@ export function definitelyRejected(error: unknown) {
     || slackDeliveryPolicy.rejected(error)
 }
 
+/** Set once the agent's own progress update reached Slack during a run. */
+export const updateSentKey = (runId: string) => `slack:turn:${runId}:update`
+
 // Native messages and explicit MCP posts use separate IDs but share the
 // same rule for distinguishing a rejection from an uncertain delivery.
 export function deliverOnce(

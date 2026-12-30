@@ -1,6 +1,28 @@
-# Take control of the sandbox desktop
+# Computer
 
-Start a chat with **Codex** or **Claude Code** using the Moyai image for the sandbox runner. The harness and the **Computer** panel share one Linux desktop inside the sandbox. They cannot control your local desktop through this feature.
+Computer works with **Codex** and **Claude Code**. Local Moyai on macOS controls your Mac's running applications. A hosted Moyai sandbox uses its own Linux desktop.
+
+## Use your Mac
+
+When you start Moyai with `npm run moyai` or `npx @berriai/moyai` on macOS 14 or later, computer tools are available in supported chats in both the browser and terminal interfaces. The bundled **Open Computer Use** helper operates your actual apps, including the Safari or Chrome windows you already use. It does not need a browser extension, a debugging port, or a separate browser profile.
+
+Before the first computer task:
+
+1. Open **Computer** in a chat and choose **Set up computer access**.
+2. Follow the native setup to grant **Open Computer Use** both **Accessibility** and **Screen Recording** permission in **System Settings → Privacy & Security**.
+3. Return to Moyai and choose **Check access**, then ask it to use an app. For example: “Inspect my open Google Chrome window and tell me which page is active.”
+
+In the terminal, run `npm run moyai -- --computer-setup` from a checkout, or `npx @berriai/moyai --computer-setup`. This opens the same native setup before model configuration; no API key is needed. Retry your task after granting access. You can also open the web app with `/browser` to check access there.
+
+Ordinary chat and tool discovery do not open native permission prompts. If access is missing, Moyai reports which setup step is needed. macOS requires you to approve the permission switches yourself.
+
+Computer actions happen on your visible desktop. One local session can use it at a time; **Stop task** cancels the active turn. The Computer panel shows access status and saved captures instead of streaming a copy of your own screen. Sign in or enter private credentials directly in the app when needed, then tell Moyai to continue. Ending a turn or closing Moyai leaves your applications and browser tabs open.
+
+To disable local computer tools, start Moyai with `MOYAI_COMPUTER_ENABLED=false npm run moyai` (or set the same environment variable before `npx @berriai/moyai`). Native local computer control currently supports macOS; the Linux sandbox features below remain separate.
+
+## Use a sandbox desktop
+
+With the Moyai runner image, the harness and the **Computer** panel share one Linux desktop inside the sandbox. It cannot control your local desktop. The streaming, recording, subscription sign-in, and handoff features below apply to this sandbox desktop.
 
 ## Use a Claude or ChatGPT subscription
 
@@ -31,6 +53,8 @@ Use **Cancel request** to end the request without confirming it. If the browser 
 ## Sign in and save results
 
 When the harness asks you to sign in, take control and enter the details in the sandbox browser. Close any password prompts before choosing **I’m signed in**. Keep credentials out of chat.
+
+For an app running inside the sandbox, such as a dev server on `localhost`, the harness can type a made-up test password itself. It first asks you to approve the exact password and site, and the request appears with your other approvals even if the session runs tools without asking. Slack only tells you a request is waiting. Open the session in Moyai to see the password and answer it. Other people in a shared session see that you were asked, but not the password. Approve it only if the password is fake. The harness can then use that password on that site again until the desktop restarts. Sites outside the sandbox and passwords found in saved session secrets always need a private sign-in. An unanswered request expires after four minutes.
 
 Computer blocks harness desktop actions and pauses screen capture during a handoff or while you have control. A confirmed handoff resumes recording. Cancelling finishes the existing clip. Anything still visible after you return control can appear in the next observation or recording. The browser and the harness share a sandbox. In the Moyai image the browser runs under its own operating system account, so it cannot read files private to the runner or the harness, but the harness still drives it. Use a trusted workspace and a test account with limited permissions.
 

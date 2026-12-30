@@ -1,9 +1,10 @@
 import React from "react"
 import { DropdownMenu, Tabs } from "radix-ui"
-import { BarChart3, Blocks, Check, Cpu, ExternalLink, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BarChart3, Bell, Blocks, Check, Cpu, ExternalLink, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import { BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS, PERMISSIONS, PERMISSION_GROUPS, isBuiltInRole, type GatewayAuthMethod, type GatewaySettingsInput, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type Permission, type RoleView, type SessionProfiles, type SsoSettingsView, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
+import { modelAfterHarnessChange, modelLabel, modelsForHarness } from "../modelSelection"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, Select, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
@@ -26,6 +27,8 @@ import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecret
 import { resolveSettingsSection, type PeopleAccessTab, type SettingsSection } from "../appRoute"
 import { currentAppearance, setAppearance, subscribeAppearance, type Appearance } from "../appearance"
 import { archiveAfterDays, setArchiveAfterDays, subscribeArchiveAfter, type ArchiveAfterDays } from "../archivePreference"
+import { desktop } from "../desktop"
+import { NotificationSettings } from "./NotificationSettings"
 import "./settings.css"
 
 const BUILT_IN_ROLE_LABEL: Record<string, string> = { admin: "Admin", member: "Member" }
@@ -120,6 +123,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
     { label: "Personal", items: [
       ["profile", "Profile", UserRound], ["session-preferences", "Session preferences", SlidersHorizontal], ["personal-credentials", "Personal credentials", KeyRound],
     ] },
+    ...(desktop ? [{ label: "Desktop App", items: [["notifications", "Notifications", Bell] as SettingsNavItem] }] : []),
     { label: "Workspace", items: workspace },
     ...(administration.length ? [{ label: "Administration", items: administration }] : []),
   ]
@@ -196,6 +200,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
           <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
             onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />
         </div>}
+        {active === "notifications" && <NotificationSettings />}
         {active === "usage" && <UsageSettings usageUrl={account?.usageUrl} canManageGateway={canDo("gateway.manage")} />}
         {active === "people-and-access" && <Tabs.Root className="settings-section" value={selectedPeopleTab} activationMode="manual"
           onValueChange={value => {
@@ -955,9 +960,12 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
-  const modelOptions = models.map(({ id, isAutoRouter }) => ({ value: id, label: isAutoRouter ? `${id} (auto router)` : id }))
-  if (data?.modelId && !models.some(model => model.id === data.modelId)) {
-    modelOptions.push({ value: data.modelId, label: data.modelId + " (unavailable)" })
+  const chosenHarness = (draft.harnessId === undefined ? data?.harnessId : draft.harnessId) || data?.fallback.harnessId || ""
+  const chosenModel = (draft.modelId === undefined ? data?.modelId : draft.modelId) ?? ""
+  const offered = modelsForHarness(models, chosenHarness)
+  const modelOptions = offered.map(({ id, isAutoRouter }) => ({ value: id, label: isAutoRouter ? `${modelLabel(id)} (auto router)` : modelLabel(id) }))
+  if (chosenModel && !offered.some(model => model.id === chosenModel)) {
+    modelOptions.push({ value: chosenModel, label: modelLabel(chosenModel) + " (unavailable)" })
   }
 
   return <div className="settings-section-group">
@@ -970,14 +978,16 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
         <div className="settings-form-grid">
           <Field label="Default harness">
             <SearchSelect label="Default harness" value={(draft.harnessId === undefined ? data.harnessId : draft.harnessId) ?? ""}
-              disabled={busy} onChange={harnessId => edit({ harnessId })}
+              disabled={busy} onChange={harnessId => edit({ harnessId,
+                ...(chosenModel ? { modelId: modelAfterHarnessChange(models, harnessId || data.fallback.harnessId, chosenModel) } : {}),
+              })}
               options={[{ value: "", label: "Automatic (based on model)" },
                 ...harnesses.map(harness => ({ value: harness.id, label: harness.name, icon: <HarnessLogo harnessId={harness.id} size={15} /> }))]} />
           </Field>
           <Field label="Default model">
             <SearchSelect label="Default model" value={(draft.modelId === undefined ? data.modelId : draft.modelId) ?? ""}
               disabled={busy} onChange={modelId => edit({ modelId })}
-              options={[{ value: "", label: "Deployment default (" + data.fallback.modelId + ")" }, ...modelOptions]} />
+              options={[{ value: "", label: "Deployment default (" + modelLabel(modelAfterHarnessChange(models, chosenHarness, data.fallback.modelId)) + ")" }, ...modelOptions]} />
           </Field>
         </div>
       </div>
