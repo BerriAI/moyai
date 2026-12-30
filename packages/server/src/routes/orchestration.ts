@@ -24,7 +24,7 @@ import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
 import { CountMetricInput, SetOutcomeInput, type OutcomeService } from "../runtime/outcomes.js"
 import { isChatSurfaceId } from "../agentchat/types.js"
-import { SessionWakeError } from "../runtime/session-wakes.js"
+import { ownerTools, SessionWakeError } from "../runtime/session-wakes.js"
 import { injectAsUser, usesDirectory, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { getActiveRecordingSpan } from "../telemetry.js"
@@ -608,7 +608,8 @@ export function registerOrchestration(
     }
 
     registerTool("schedule_task", {
-      description: "Resume this session once or periodically. Choose one of delaySeconds, at or cron. For requested heartbeats use cron. Finish your turn after scheduling.",
+      description: "Resume this session once or periodically. Choose one of delaySeconds, at or cron. For requested heartbeats use cron. "
+        + "A timer scheduled in the owner's own conversation, from a turn that has the owner's access, keeps that access on every tick; the result carries a notice when it will not. Finish your turn after scheduling.",
       inputSchema: {
         prompt: wakePrompt,
         delaySeconds: z.number().int().positive().optional().describe("Seconds from now for a one-time check."),
@@ -1013,6 +1014,10 @@ export function registerOrchestration(
           delivery: "started",
           sessionId: target.id,
           run: { id: started.run.id, status: started.run.status },
+          ...(!target.botId && !started.run.initiatorUserId && {
+            notice: `This turn started without the owner's access, so it has no ${ownerTools(target)}${target.unpersonalized ? "" : ", and no connectors"}. `
+              + "Access passes only from the owner's own turn, to the owner's own chats and sessions created under this one. If the task needs those tools, ask the owner to message that session directly, or its parent session to send the request.",
+          }),
         })
       } catch (error) {
         return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")

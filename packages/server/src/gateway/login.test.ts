@@ -960,6 +960,8 @@ describe("delegated LiteLLM sign-in", () => {
       const resumed = await next(2)
       assert.notEqual(resumed.runId, first.runId)
       assert.ok(resumed.prompt.includes("keeps the access of the conversation"))
+      assert.equal(wake.notice, undefined)
+      assert.doesNotMatch(resumed.prompt, /without the owner's access/)
       assert.ok(resumed.gatewayMcpToken)
       assert.ok(resumed.gatewayScriptToken)
       assert.ok(resumed.skills?.token)
@@ -980,7 +982,9 @@ describe("delegated LiteLLM sign-in", () => {
         }
         await orchestrator.wakes.tick(new Date(chained.dueAt))
         const link = await next(count)
+        assert.equal(chained.notice, undefined)
         assert.ok(link.prompt.includes("keeps the access of the conversation"))
+        assert.doesNotMatch(link.prompt, /without the owner's access/)
         assert.equal(link.initiatorUserId, userId)
         assert.ok(link.gatewayMcpToken)
         assert.ok(link.skills?.token)
