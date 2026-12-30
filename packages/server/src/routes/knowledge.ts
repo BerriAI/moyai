@@ -131,9 +131,12 @@ export async function knowledgeAccess(config: AppConfig, store: Store, gateway: 
   }
 }
 
-/** Told to the agent when the lookup failed, so it does not report a save it could not make. */
-export const knowledgeUnavailablePrompt = "Saved memory is unavailable this turn: the knowledge tools (search_knowledge, save_knowledge) are not attached. " +
-  "If asked to remember or recall something, say that memory is unavailable right now. Never say a fact was saved."
+/**
+ * Told to the agent when the lookup failed, so it does not report a save it could not make.
+ * It is about saving only: the memory files are read separately and may still hold this turn's facts.
+ */
+export const knowledgeUnavailablePrompt = "The knowledge tools (search_knowledge, save_knowledge) are not attached this turn, so nothing can be saved to memory. " +
+  "If asked to remember something, say it could not be saved right now. Never say a fact was saved."
 
 export const KNOWLEDGE_DIR = ".moyai/memories"
 const knowledgeFileScopes = ["personal", "team", "org", "agent"] as const

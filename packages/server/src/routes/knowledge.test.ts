@@ -339,6 +339,8 @@ it("names why a turn starts without memory instead of looking unconfigured", asy
   assert.deepEqual(await knowledgeAccess(config, store, gateway, personalSession, personalRun), { unavailable: "space_missing" })
   assert.equal(recorded["moyai.knowledge.outcome"], "space_missing")
   assert.match(knowledgeUnavailablePrompt, /Never say a fact was saved/)
+  // The memory files load separately, so the notice must not talk the agent out of reading them.
+  assert.doesNotMatch(knowledgeUnavailablePrompt, /recall|unavailable/i)
 })
 
 it("binds the four MCP tools to the current bot, principal and active turn", async t => {
