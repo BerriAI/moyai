@@ -2923,6 +2923,7 @@ test("web turns require explicit, shared channels even with a Slack-like session
   assert.equal(turn.replyServer, undefined)
   assert.match(turn.prompt, /private Moyai chat/)
   assert.match(turn.prompt, /Post only if the task calls for sending to an authorized Slack destination/)
+  assert.match(turn.prompt, /search_messages has no default channel here, so pass it a channel ID from that list/)
   const listed = await app.inject({
     method: "POST", url: "/api/internal/slack",
     headers: { authorization: "Bearer " + turn.slackToken, accept: "application/json, text/event-stream" },
