@@ -491,4 +491,8 @@ test("Teams app package: each later download is a higher version Teams accepts",
   assert.deepEqual(versions, ["1.20261230.0", "1.20261230.9", "1.20261230.32701", "1.20261230.86399", "1.20270101.0"])
   // The version pattern in the manifest v1.25 schema.
   for (const version of versions) assert.match(version, /^([0-9]|[1-9]+[0-9]*)\.([0-9]|[1-9]+[0-9]*)\.([0-9]|[1-9]+[0-9]*)$/)
+  // The version only follows the clock: the same second gives the same version, and an earlier time a lower one.
+  const at = (time: string) => JSON.parse(strFromU8(unzipSync(teamsAppPackage(botAppId, publicUrl, new Date(time)))["manifest.json"])).version as string
+  assert.equal(at("2026-12-30T09:05:01.100Z"), at("2026-12-30T09:05:01.900Z"))
+  assert.equal(at("2026-12-30T09:05:00Z"), "1.20261230.32700")
 })
