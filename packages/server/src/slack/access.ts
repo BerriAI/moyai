@@ -11,7 +11,7 @@ import { steeringPending } from "../runtime/steering.js"
 import { activeCredentialGrant, automationCreator, delegatedAutomationCreator, turnGrantExpiry } from "../credentials/grants.js"
 import { SecretBox, WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
-import type { SlackAuthorship } from "./avatar.js"
+import { withSlackAuthorship, type SlackAuthorship } from "./avatar.js"
 import { slackClient } from "./client.js"
 import { checkMembership, localTeammate } from "./thread.js"
 import type { SlackWorkspace } from "./workspace.js"
@@ -75,6 +75,10 @@ const roomDenied = (room: SlackRoomDenial) =>
   new SlackAccessDenied("channel_access_denied", "Slack access is no longer available for this turn.", room)
 
 type Room = NonNullable<ConversationsInfoResponse["channel"]>
+// Marks a list_channels cursor that continues through the bot app's own pages.
+const botCursor = "bot:"
+// Slack's answer that this app cannot see the channel. Anything else is a real failure.
+const unseen = (error: unknown) => error instanceof WebAPIPlatformError && error.data.error === "channel_not_found"
 
 // The workspace app is not a member (public channel) or cannot see the room at
 // all (private channel), so a bot's own app may still reach it by membership.
@@ -445,45 +449,78 @@ export class SlackToolAccess {
       await this.validate()
       return { channels: source.id && source.name && matches(source.name) ? [{ id: source.id, name: source.name }] : [] }
     }
-    const allowed = this.grant.botApp ? await this.botAppChannels() : undefined
-    const page = await bot.users.conversations({
-      types: "public_channel,private_channel", exclude_archived: true, cursor,
-    })
-    const channels = []
-    for (const { id, name } of page.channels ?? []) {
-      if (!id || !name || !/^[CG][A-Z0-9]+$/.test(id) || !matches(name) || (allowed && !allowed.has(id))) continue
-      try {
-        if (source?.id !== id) await this.memberRoom(bot, id, Boolean(source))
-      } catch (error) {
-        if (error instanceof WorkspaceError && error.statusCode === 403) continue
-        throw error
-      }
-      channels.push({ id, name })
-    }
-    // Channels only the bot's own app is in never appear in the workspace
-    // app's pages, so the first page adds them after the same member checks.
-    if (this.grant.botId && !cursor) {
-      const app = await this.botApp().catch(() => undefined)
-      const listed = new Set(channels.map(room => room.id))
-      if (app) for (const id of await this.botAppChannels()) {
-        if (listed.has(id) || !/^[CG][A-Z0-9]+$/.test(id)) continue
-        const seen = await bot.conversations.info({ channel: id }).then(({ channel: room }) => room?.is_member === true, () => false)
-        if (seen) continue
+    const channels: Array<{ id: string; name: string }> = []
+    // The workspace app's pages come first. The bot's own pages follow them
+    // under a prefixed cursor, so each call checks at most one page of each.
+    const own = cursor?.startsWith(botCursor) ? cursor.slice(botCursor.length) : undefined
+    let nextCursor: string | undefined
+    if (own === undefined) {
+      const allowed = this.grant.botApp ? await this.botAppChannels() : undefined
+      const page = await bot.users.conversations({
+        types: "public_channel,private_channel", exclude_archived: true, cursor,
+      })
+      for (const { id, name } of page.channels ?? []) {
+        if (!id || !name || !/^[CG][A-Z0-9]+$/.test(id) || !matches(name) || (allowed && !allowed.has(id))) continue
         try {
-          const room = await memberRoom(app.client, id, this.requesterIds, source ? this.binding.workspaceId : undefined)
-          if (room.name && matches(room.name)) channels.push({ id, name: room.name })
+          if (source?.id !== id) await this.memberRoom(bot, id, Boolean(source))
         } catch (error) {
           if (error instanceof WorkspaceError && error.statusCode === 403) continue
           throw error
         }
+        channels.push({ id, name })
       }
+      nextCursor = page.response_metadata?.next_cursor || undefined
+    }
+    if (!nextCursor && this.grant.botId) {
+      const page = await this.botOnlyChannels(bot, source, matches, own || undefined)
+      channels.push(...page.channels)
+      nextCursor = page.nextCursor && botCursor + page.nextCursor
     }
     if (source && channels.some(room => room.id !== source.id)) {
       const current = await this.sourceRoom(bot)
       if (!current || !localRoom(current, this.binding.workspaceId)) throw denied()
     }
     await this.validate()
-    return { channels, nextCursor: page.response_metadata?.next_cursor || undefined }
+    return { channels, nextCursor }
+  }
+
+  // Channels only the bot's own app is in never appear in the workspace app's
+  // pages. One page of the bot app's channels gets the same member checks,
+  // skipping names that do not match before any lookup.
+  private async botOnlyChannels(bot: WebClient, source: Room | undefined, matches: (name: string) => boolean, cursor?: string) {
+    const channels: Array<{ id: string; name: string }> = []
+    const app = await this.botApp().catch(error => {
+      if (error instanceof SlackAccessDenied) return undefined
+      throw error
+    })
+    if (!app) return { channels }
+    const page = await app.client.users.conversations({
+      types: "public_channel,private_channel", exclude_archived: true, cursor,
+    }).catch(error => {
+      // Older installs cannot list their channels.
+      if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") return undefined
+      throw error
+    })
+    for (const { id, name } of page?.channels ?? []) {
+      if (!id || !name || !/^[CG][A-Z0-9]+$/.test(id) || !matches(name)) continue
+      try {
+        // The workspace app's own pages already list the channels it is in.
+        // Only a clear answer that it is not a member leaves the channel here.
+        const shared = await bot.conversations.info({ channel: id }).then(({ channel: room }) => room?.is_member !== false, error => {
+          if (unseen(error)) return false
+          throw error
+        })
+        if (shared) continue
+        if (source?.id !== id) await memberRoom(app.client, id, this.requesterIds, source ? this.binding.workspaceId : undefined)
+      } catch (error) {
+        // A channel Slack no longer shows the bot's app, or the requester cannot
+        // use, is left out. Any other Slack failure fails the list, never hides channels.
+        if (unseen(error) || (error instanceof WorkspaceError && error.statusCode === 403)) continue
+        throw error
+      }
+      channels.push({ id, name })
+    }
+    return { channels, nextCursor: page?.response_metadata?.next_cursor || undefined }
   }
 
   async channel(channel: string) {
@@ -672,20 +709,30 @@ export class SlackToolAccess {
     if (this.wake) throw originOnly()
     if (!this.fromSlack || !this.nativeReply || this.steered) throw denied()
     const { bot } = await this.clients()
+    // A bot session posts the new thread through the bot's own app, like every
+    // other post, and the thread's session keeps that identity: its replies and
+    // steering route through the bot's app, never the workspace app.
+    const publisher = await this.publisher(channel)
+    const botId = publisher.managed ? this.grant.botId : undefined
     // The intent outlives a crash between the Slack post and the inbox ticket:
     // recovery settles a confirmed receipt of this exact payload into a session.
     // The kind keeps the digest distinct from send_message's, so only a
     // start_thread delivery can ever settle into a session.
-    const payload = { kind: "start_thread", channel, text }
+    const payload = { kind: "start_thread", channel, text, ...(botId ? { botId } : {}) }
     const digest = digestOf(payload)
     const intent = await this.workspace.saveAgentThreadIntent(this.binding, this.deliveryKey(requestId), payload)
     let receipt: Receipt
     try {
       receipt = await this.once(requestId, payload, async () => {
-        const sent = await bot.chat.postMessage({ channel, text, unfurl_links: false, unfurl_media: false })
+        const sent = await withSlackAuthorship(publisher.author, author => publisher.client.chat.postMessage({
+          ...author, channel, text, unfurl_links: false, unfurl_media: false,
+        }))
         if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
         return { channel, ts: sent.ts }
-      }, () => this.checkPost(bot, channel, requestTs))
+      }, async () => {
+        await this.checkPost(bot, channel, requestTs)
+        await publisher.check()
+      })
     } catch (error) {
       // A definitively rejected post leaves nothing to recover: no receipt for
       // this payload committed. An ambiguous failure keeps the intent so
@@ -696,7 +743,7 @@ export class SlackToolAccess {
     // A committed post keeps its intent through any later failure: recovery
     // finishes the session start instead of stranding the posted thread.
     if (!receipt.ts) throw new WorkspaceError("Slack did not confirm delivery.")
-    await this.workspace.startAgentThread(this.binding, receipt.channel, receipt.ts, text)
+    await this.workspace.startAgentThread(this.binding, receipt.channel, receipt.ts, text, botId)
     await this.workspace.clearAgentThreadIntent(intent, digest)
     return { channel: receipt.channel, ts: receipt.ts }
   }

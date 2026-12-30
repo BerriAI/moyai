@@ -387,7 +387,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   const syncBots = () => {
     syncAgents()
-    void gateway.botKnowledge?.sync().catch(() => app.log.warn("Bot knowledge registration failed. Will retry."))
+    // The app logger is off, so app.log would drop this.
+    void gateway.botKnowledge?.sync().catch(() => console.warn("Bot knowledge registration failed. Will retry."))
   }
   if (gateway.botKnowledge) {
     let timer: NodeJS.Timeout
