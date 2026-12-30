@@ -1155,7 +1155,8 @@ describe("shared automations", () => {
     }
     const { edit, now, id, bot, ben } = await lending(t)
     await bot("other-bot", "ana", { mcpAccess: [], githubIdentity: "app" })
-    assert.equal((await edit(ben, id, { botId: "other-bot" })).status, 403, "nor another of Ana's bots")
+    const refused = await edit(ben, id, { botId: "other-bot" })
+    assert.deepEqual([refused.status, refused.body.error], [403, "To run this with your own access, choose Moyai or one of your bots under Run with."], "nor another of Ana's bots")
     assert.equal((await now()).botId, "ana-bot")
   })
 
@@ -1188,12 +1189,18 @@ describe("shared automations", () => {
       assert.equal((await call(ana, "PATCH", `/${id}`, patch)).status, 200)
       assert.equal((await now()).editedBy, "ben", JSON.stringify(patch))
     }
+    assert.equal((await edit(ana, id, { enabled: true })).status, 200)
+    assert.equal((await now()).editedBy, "ben", "naming the version isn't reading the work")
     // Moving it to Moyai would hand Ben's text everything Ana has.
     assert.equal((await call(ana, "PATCH", `/${id}`, { botId: null })).status, 400)
     assert.equal((await now()).botId, "ana-bot")
     assert.equal((await edit(ana, id, { prompt: "Checked" })).status, 200)
     assert.equal((await now()).editedBy, null)
     assert.equal((await call(ana, "PATCH", `/${id}`, { botId: null })).status, 200)
+    const moved = await lending(t)
+    await moved.edit(moved.ben, moved.id, { prompt: "Ben's work" })
+    assert.equal((await moved.edit(moved.ana, moved.id, { botId: null })).status, 200)
+    assert.partialDeepStrictEqual(await moved.now(), { ownerId: "ana", botId: null, editedBy: null })
   })
 
   it("tells people what a bot's automation can reach, and only its owner about a bot that isn't lent", async t => {

@@ -308,7 +308,7 @@ function ShareDialog({ item, mine, reach, owner, onClose, onSaved }: {
       <Button disabled={save.isPending || unready} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save"}</Button></>}>
     <ShareAudience value={audience} disabled={save.isPending} onChange={setAudience} meLabel={mine && !sharerStays ? undefined : "Not shared"}
       help={sharerStays ? { ...audienceHelp, me: "The person who shared it can still see and change it while they’re in a team or organization it was shared with. Save to make it only yours" } : mine ? audienceHelp : { ...audienceHelp, me: "Only you and the person it runs as can see or change it" }} />
-    {audience.kind !== "me" && (item.botId ? <BotReachNote reach={reach ?? { lends: false }} owner={owner} /> : <p className="management-muted share-explainer">{`Runs use ${mine ? "your" : "the same person’s"} access until someone else changes the prompt or setup. After that, they use that person’s access.`}</p>)}
+    {audience.kind !== "me" && (item.botId ? <BotReachNote reach={reach} owner={owner} /> : <p className="management-muted share-explainer">{`Runs use ${mine ? "your" : "the same person’s"} access until someone else changes the prompt or setup. After that, they use that person’s access.`}</p>)}
     {save.error && <ErrorNotice>{errorMessage(save.error)}</ErrorNotice>}
   </ManagementDialog>
 }

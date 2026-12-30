@@ -78,7 +78,7 @@ export class BotPolicy {
     const chain = await BotPolicy.originOf(store, session)
     if (!chain) return
     const { origin, ownWork } = chain
-    const lentOut = !!origin.automationId && await BotPolicy.startedByOthers(store, origin)
+    const lentOut = await BotPolicy.beganWithOthersWork(store, session)
     // Another member's chat runs the text the workspace saved for a public bot.
     return new BotPolicy(owned ? bot : sharedBot(bot), BotPolicy.classify(origin, owned), ownWork, lentOut)
   }
@@ -102,6 +102,11 @@ export class BotPolicy {
    */
   get canDelegateAcrossBots() {
     return this.kind === "private-chat" || this.kind === "owner-thread" || (this.kind === "automation" && !this.lentOut)
+  }
+
+  /** Whether this session may see another of the owner's bots, and the automations and outcomes that belong to it. */
+  seesBot(botId: string | null) {
+    return !this.lentOut || botId === this.bot.id
   }
 
   /** The bot's MCP tool selection; `undefined` means every connected tool, which nobody lends. */
@@ -216,13 +221,26 @@ export class BotPolicy {
     return this.canDelegateOwnerAccess(principal) ? "owner-task" : "task"
   }
 
-  // A run with no readable start counts as someone else's. An older server starts
-  // one without saying whose work it is, so the automation answers for it.
-  private static async startedByOthers(store: Store, origin: Session) {
-    const opening = origin.taskKey ? await store.findRunByOperationKey(origin.id, origin.taskKey) : null
-    const start = opening && await store.turnStart(origin.id, opening.id)
-    if (!start) return true
-    return start.othersWork ?? !!(await store.getAutomation(origin.automationId!))?.editedBy
+  /**
+   * `lentOut`, for a caller that must know even while the bot is archived. A
+   * task records it as well as the automation's run, which can be deleted first.
+   */
+  static async beganWithOthersWork(store: Store, session: Session): Promise<boolean> {
+    if (!session.botId || !session.taskKey) return false
+    const start = await BotPolicy.openingStart(store, session)
+    if (start?.othersWork) return true
+    if (session.automationId) {
+      // A run with no readable start counts as someone else's. An older server starts
+      // one without saying whose work it is, so the automation answers for it.
+      return !start || (start.othersWork ?? !!(await store.getAutomation(session.automationId))?.editedBy)
+    }
+    const parent = session.parentSessionId ? await store.getSession(session.parentSessionId) : null
+    return !!parent && BotPolicy.beganWithOthersWork(store, parent)
+  }
+
+  private static async openingStart(store: Store, session: Session) {
+    const opening = session.taskKey ? await store.findRunByOperationKey(session.id, session.taskKey) : null
+    return opening ? store.turnStart(session.id, opening.id) : undefined
   }
 
   // Walk a task chain up to the session that started it. Stop at any parent

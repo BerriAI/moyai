@@ -369,7 +369,8 @@ export class AutomationService {
     }
     if (handover) {
       if (merged.botId && (await this.store.getBot(merged.botId))?.ownerId !== userId) {
-        throw serviceError(403, NOT_LENT)
+        throw serviceError(403, merged.botId === current.botId && !takeOver ? NOT_LENT
+          : "To run this with your own access, choose Moyai or one of your bots under Run with.")
       }
       // Everything else in it comes along too, such as a condition script someone just added.
       if (expectedUpdatedAt === undefined) {
@@ -428,7 +429,7 @@ export class AutomationService {
     }
     const owner = await findDirectoryUser(this.store, auto.ownerId)
     if (owner ? owner.disabled : usesDirectory(this.config)) {
-      throw serviceError(409, "The person this runs as no longer has an active account. Choose Run with my access to run it as yourself.")
+      throw serviceError(409, `The person this runs as no longer has an active account. ${auto.botId ? "Choose Moyai or one of your bots under Run with" : "Choose Run with my access"} to run it as yourself.`)
     }
     // The session and any error are the owner's, as in shownTo.
     const sessionId = await start().catch(() => { throw serviceError(409, "This automation could not start. The person it runs as can see why.") })

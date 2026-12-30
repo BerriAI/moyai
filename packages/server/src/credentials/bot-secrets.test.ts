@@ -164,10 +164,10 @@ test("a run whose work someone else wrote holds the bot's secrets, and its owner
     const reply = await run(on)
     assert.equal(await runPrincipal(store, reply), othersWork ? null : "owner")
     await store.upsertBot({ ...bot, enabled: false })
-    assert.equal(await runPrincipal(store, reply), null, "nor while its bot can't be read")
+    assert.equal(await runPrincipal(store, reply), othersWork ? null : "owner", "the same while its bot is archived")
     await store.upsertBot(bot)
     assert.deepEqual(await held(on, reply), othersWork ? {} : { MINE: ownerSecret })
-    assert.deepEqual(await broker.submittedSecrets(reply), othersWork ? [botSecret] : [ownerSecret, botSecret])
+    assert.deepEqual(await broker.submittedSecrets(reply), [ownerSecret, botSecret], "a turn that began with them stays covered")
     await store.upsertBot({ ...bot, githubIdentity: "owner" })
     assert.equal(await githubPrincipal(store, turn), othersWork ? null : "owner", "nor their GitHub, had they switched the bot to it since")
   }

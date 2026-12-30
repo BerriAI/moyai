@@ -304,7 +304,8 @@ export function registerOrchestration(
     // The web API reads the owner's saved memory and past sessions, which an unpersonalized chat leaves out.
     const canCallApi = !!turn && !restricted && !caller.unpersonalized
     // Work someone else wrote for a bot's automation sees that bot, not the owner's other bots, automations and outcomes.
-    const lentOut = !!caller.botId && (await BotPolicy.load(store, caller))?.lentOut === true
+    const callerPolicy = caller.botId ? await BotPolicy.load(store, caller) : undefined
+    const seesBot = (botId: string | null) => callerPolicy?.seesBot(botId) ?? true
     // A child session works with the same permissions as the turn that spawned
     // it. A calling turn that holds the owner's gateway MCP grant — the
     // owner's live turn anywhere in the tree, an owner-authorized interactive
@@ -444,7 +445,7 @@ export function registerOrchestration(
         const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller), caller.teamId)
         return {
           // What others share ends with the account, even for a run that goes on.
-          automations: result.automations.filter((auto) => (active || auto.ownerId === caller.userId) && (!lentOut || auto.botId === caller.botId)).map((auto) => ({
+          automations: result.automations.filter((auto) => (active || auto.ownerId === caller.userId) && seesBot(auto.botId)).map((auto) => ({
             // A turn that can edit automations may read what it edits.
             ...(restricted && !ownerAutomationWake && !(ownBotChat && auto.botId === caller.botId) ? {
               id: auto.id, name: auto.name, enabled: auto.enabled, triggerType: auto.triggerType,
@@ -1214,7 +1215,7 @@ export function registerOrchestration(
       inputSchema: {},
     }, async () => {
       const bots = (await store.listBots())
-        .filter((bot) => bot.enabled && bot.ownerId === caller.userId && canReachBot(caller, bot) && (!lentOut || bot.id === caller.botId))
+        .filter((bot) => bot.enabled && bot.ownerId === caller.userId && canReachBot(caller, bot) && seesBot(bot.id))
         .map((bot) => ({
           id: bot.id,
           name: bot.name,
@@ -1400,7 +1401,7 @@ export function registerOrchestration(
         try {
           const target = id ? await store.getOutcome(id) : await service.forSession(caller)
           if (!target) return reject(id ? "orchestration.target_not_found" : "orchestration.no_session_outcome")
-          if (id && (target.ownerId !== caller.userId || (lentOut && target.botId !== caller.botId) || (await hiddenBots(store, caller)).has(target.botId))) {
+          if (id && (target.ownerId !== caller.userId || !seesBot(target.botId) || (await hiddenBots(store, caller)).has(target.botId))) {
             return reject("orchestration.target_access_denied")
           }
           outcome = target
@@ -1417,7 +1418,7 @@ export function registerOrchestration(
         inputSchema: {},
       }, async () => outcomeTool(async () => {
         const hidden = await hiddenBots(store, caller)
-        return { outcomes: (await service.list(caller.userId)).filter(outcome => !hidden.has(outcome.botId) && (!lentOut || outcome.botId === caller.botId)) }
+        return { outcomes: (await service.list(caller.userId)).filter(outcome => !hidden.has(outcome.botId) && seesBot(outcome.botId)) }
       }))
 
       registerTool("outcome_state", {

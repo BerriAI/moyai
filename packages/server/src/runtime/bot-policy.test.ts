@@ -36,7 +36,7 @@ async function setup() {
     if (facts) await store.appendEvent(on.id, `run-${taskKey}`, "user_message", { text: "work", ...facts })
     return on
   }
-  return { store, bot, automation, base, session, start }
+  return { store, sessions, bot, automation, base, session, start }
 }
 
 describe("BotPolicy", () => {
@@ -142,9 +142,27 @@ describe("BotPolicy", () => {
     assert.deepEqual(await crosses(), inside)
     await store.deleteAutomation(automation.id)
     assert.deepEqual(await crosses(), inside)
+    // Its own record keeps a task inside even once the run that started it is deleted.
+    await store.createRun(RunSchema.parse({ ...(await store.findRunByOperationKey(task.id, "auto")), id: "run-child", sessionId: child.id, operationKey: "child" }))
+    await store.appendEvent(child.id, "run-child", "user_message", { text: "work", othersWork: true })
+    await store.deleteSession(task.id)
+    assert.equal((await BotPolicy.load(store, child))?.lentOut, true)
+    const again = await start("again", { othersWork: true })
+    assert.deepEqual(await Promise.all([again, mine].map(async on => (await BotPolicy.load(store, on))?.seesBot("another-bot"))), [false, true])
     await store.upsertBot({ ...bot, mcpAccess: "all" })
-    assert.deepEqual((await BotPolicy.load(store, task))?.mcpSelection, [], "a bot widened meanwhile lends it nothing more")
+    assert.deepEqual((await BotPolicy.load(store, again))?.mcpSelection, [], "a bot widened meanwhile lends it nothing more")
     assert.equal((await BotPolicy.load(store, mine))?.mcpSelection, "all")
+  })
+
+  it("won't carry someone else's work into a session without the bot", async () => {
+    const { store, sessions, start } = await setup()
+    const move = async (on: Session) => {
+      await store.updateRun(`run-${on.taskKey}`, { status: "completed", finishedAt: new Date().toISOString() })
+      return sessions.switchHarness({ sessionId: (await store.updateSession(on.id, { status: "idle" }))!.id, userId: owner, harnessId: "codex" })
+    }
+    await assert.rejects(move(await start("theirs", { othersWork: true })), { statusCode: 409, message: /Someone else wrote the work/ })
+    const mine = await start("own")
+    assert.equal((await move(mine)).linkedFromSessionId, mine.id)
   })
 
   it("treats an automation's run as someone else's when its start can't say", async () => {

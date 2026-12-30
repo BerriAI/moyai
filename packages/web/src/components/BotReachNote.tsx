@@ -3,7 +3,11 @@ import type { BotReach } from "@moyai/shared"
 const toolsShown = 8
 
 /** What people who can edit an automation can use through its bot. `owner` names the bot's owner when that is someone else. */
-export function BotReachNote({ reach, owner }: { reach: BotReach; owner?: string }) {
+export function BotReachNote({ reach, owner }: { reach?: BotReach; owner?: string }) {
+  // An older server, or a bot that is gone.
+  if (!reach || (!reach.lends && !owner && !reach.tools)) {
+    return <p className="management-muted share-explainer">Runs keep using the bot and its owner’s access, so other people can’t change the prompt or trigger unless they switch it to Moyai or their own bot.</p>
+  }
   if (!reach.lends) {
     return owner ? <p className="management-muted share-explainer">Other people can’t change the prompt or trigger unless they switch it to Moyai or their own bot, because {owner} hasn’t set this bot up for that.</p>
       : <p className="management-muted share-explainer">Other people can run, pause and reschedule it, but can’t change the prompt or trigger, because this bot {reach.tools === "all" ? reach.github === "app" ? "can use all your connectors" : "can use all your connectors and your GitHub account" : "uses your GitHub account"}. To let them, open the bot’s settings

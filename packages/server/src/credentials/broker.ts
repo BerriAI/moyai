@@ -9,7 +9,7 @@ import { SecretBox } from "../workspace/messages.js"
 import { GatewayCredentials } from "./gateway.js"
 import type { GitProviderRegistry } from "../git-providers/registry.js"
 import { GitHubCredentials } from "./github.js"
-import { inheritedTaskScope, runPrincipal, secretsBot } from "./grants.js"
+import { humanRunPrincipal, inheritedTaskScope, runPrincipal, secretsBot } from "./grants.js"
 import { OnePasswordSecrets } from "./onepassword.js"
 import { botSecretsKey, SecretLists } from "./personal-secrets.js"
 import { SlackCredentials, type WorkspaceTools } from "./slack.js"
@@ -39,10 +39,11 @@ export class CredentialBroker {
   /**
    * Values to redact from a turn picked up after a restart. The turn may have
    * started before the bot, automation or account stopped qualifying, so a
-   * bot's secrets are covered for every turn its owner is behind.
+   * bot's secrets are covered for every turn its owner is behind, and a
+   * person's for every turn they wrote.
    */
   async submittedSecrets(run: Run) {
-    const [userId, session] = await Promise.all([runPrincipal(this.store, run), this.store.getSession(run.sessionId)])
+    const [userId, session] = await Promise.all([humanRunPrincipal(run) ?? runPrincipal(this.store, run), this.store.getSession(run.sessionId)])
     const bot = session?.botId ? await this.store.getBot(session.botId) : null
     return [
       ...(userId ? Object.values(await this.personalSecrets.read(userId)) : []),

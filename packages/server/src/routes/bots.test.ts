@@ -429,13 +429,15 @@ describe("bot customization and delegation", () => {
     await store.upsertAutomation({ ...automation, editedBy: "ben" })
     for (const wider of [{ mcpAccess: "all" }, { githubIdentity: "owner" }]) {
       const refused = await patch(wider)
-      assert.equal(refused.statusCode, 409)
+      assert.equal(refused.statusCode, 400)
       assert.match(refused.json().error, /Someone else last changed “Weekly”/)
     }
     assert.partialDeepStrictEqual(await store.getBot(bot.id), { mcpAccess: [], githubIdentity: "app" })
     assert.equal((await patch({ mcpAccess: [{ serverId: "notion", tools: ["notion-search"] }], name: "Renamed" })).statusCode, 200)
     await store.upsertAutomation({ ...automation, editedBy: null })
     assert.equal((await patch({ mcpAccess: "all", githubIdentity: "owner" })).statusCode, 200)
+    await store.upsertAutomation({ ...automation, editedBy: "ben" })
+    assert.equal((await patch({ name: "Wide already" })).statusCode, 200)
   })
 
   it("keeps an empty manual MCP selection separate from all connected tools", async t => {

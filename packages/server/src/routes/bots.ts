@@ -315,7 +315,7 @@ export function registerBotRoutes(
       // Someone else's text already runs with this bot, for what it could reach when they were allowed to write it.
       if (BotPolicy.lends(existing) && !BotPolicy.lends({ ...existing, ...patch })) {
         const lent = (await tx.listAutomations()).find(auto => auto.botId === id && auto.editedBy)
-        if (lent) throw taskError(409, `Someone else last changed “${lent.name}”, which runs with this bot. Open it under Automations, check it and save it. Then you can give this bot all your connectors or your GitHub account.`)
+        if (lent) throw taskError(400, `Someone else last changed “${lent.name}”, which runs with this bot. Open it under Automations, check it and save it. Then you can give this bot all your connectors or your GitHub account.`)
       }
       let chatGuests = visibility === "private" && !incognito ? existing.chatGuests ?? [] : []
       if (chatAccess) {

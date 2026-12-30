@@ -1305,7 +1305,7 @@ export class SessionOrchestrator {
         interactive, background, loginRevision: interactive || delegateMcp ? account?.revision : undefined,
         initiator,
         ownerSchedule: automation?.triggerType === "cron",
-        othersWork: automation ? !!automation.editedBy : undefined,
+        othersWork: automation ? !!automation.editedBy : await BotPolicy.beganWithOthersWork(store, session) || undefined,
         mentions: input.mentions,
         ...(input.parentSessionId && { taskOrigin: {
           ...(delegateMcp && { delegateMcp: true }),
@@ -2467,7 +2467,7 @@ export class SessionOrchestrator {
     const progressDeadline = this.turnProgressDeadline(run, reply)
     const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
-    // The automation's owner-authored condition gates only the admitted task
+    // The automation's condition gates only the admitted task
     // turn: a later wake or follow-up must not re-run it.
     let conditionScript: string | undefined
     if (automation && session.automationId && session.taskKey === run.operationKey) {
@@ -2479,7 +2479,9 @@ export class SessionOrchestrator {
       // person's script, which must not run in the workspace of the previous one.
       if (current.ownerId !== run.initiatorUserId) throw new Error("This automation now runs as someone else, so this run was stopped.")
       // Nor may someone else's script run in the workspace of the owner's own work.
-      if (current.editedBy && !(await this.store.turnStart(sessionId, run.id))?.othersWork) throw new Error("Someone else changed this automation while the run waited, so it was stopped.")
+      if (current.conditionScript && current.editedBy && (await this.store.turnStart(sessionId, run.id))?.othersWork === false) {
+        throw new Error("Someone else changed this automation while the run waited, so it was stopped.")
+      }
       conditionScript = current.conditionScript ?? undefined
     }
     let admissionScope = admission.scope
@@ -4342,6 +4344,10 @@ export class SessionOrchestrator {
     await this.sandboxRegistry.refreshIfStale()
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
+    // The linked session has no bot, so it would carry this work and workspace into the owner's full access.
+    if (await BotPolicy.beganWithOthersWork(this.store, source)) {
+      throw taskError(409, "Someone else wrote the work in this session, so it can’t continue with another agent. Start a new chat instead.")
+    }
     if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
       throw new SessionBusy()
     }

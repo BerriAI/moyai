@@ -504,8 +504,9 @@ for (const [name, reach, expected] of [
   ["how to lend a bot on everything", { lends: false, tools: "all", github: "owner" }, /can use all your connectors and your GitHub account.*choose Manual under Tools and pick its connectors, then set GitHub for automations to Moyai GitHub App/],
   ["how to lend a bot on all connectors", { lends: false, tools: "all", github: "app" }, /can use all your connectors\. To let them.*pick its connectors\./],
   ["how to lend a bot on the owner's GitHub", { lends: false, tools: [], github: "owner" }, /uses your GitHub account\. To let them, open the bot’s settings\s+and set GitHub/],
+  ["no more than it knows", undefined, /Runs keep using the bot and its owner’s access, so other people can’t change the prompt or trigger/],
 ] as const) test(`the share dialog says ${name}`, { timeout: 20000 }, async t => {
-  const view = await mount(t, { automations: [make({ botId: "bot-1" })], route: { automationId: "inbox" }, botReach: { "bot-1": reach } })
+  const view = await mount(t, { automations: [make({ botId: "bot-1" })], route: { automationId: "inbox" }, botReach: reach && { "bot-1": reach } })
   await openMenu("More actions")
   await chooseItem("Share")
   assert.doesNotMatch(view.page(), /everything the bot can reach|To let them/, "nothing is shared yet")
