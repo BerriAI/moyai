@@ -62,6 +62,9 @@ export async function canUseBot(store: Store, bot: Bot, userId: string, teamId: 
     return !!account && bot.chatGuests.some(guest => guest.userId === account.id && guest.email === verifiedEmail(account))
   }
   if (bot.visibility !== "team" || !teamId) return false
+  // A session keeps the team it was started in, so the person must still be on that team in the directory.
+  const person = await viewer()
+  if (person && person.teamId !== teamId) return false
   const owner = await findDirectoryUser(store, bot.ownerId)
   return owner?.disabled === false && owner.teamId === teamId
 }
