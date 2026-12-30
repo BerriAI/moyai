@@ -439,8 +439,10 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     const comment = (args: Record<string, unknown>, error?: RegExp) => callMcpTool(app, run.id, mcpToken, "github_comment_on_discussion",
       { repository: "Example/repo-1", discussionNumber: 7, body: "Fixed", ...args }, error)
 
+    const replyPagesRead = () => requests.filter(request => (request.body as GraphqlBody | undefined)?.query?.includes("node(id:")).length
     assert.equal((await comment({})).id, 900)
     await comment({ replyTo: 60 })
+    assert.equal(replyPagesRead(), 0)
     await comment({ replyTo: 1249 })
     assert.deepEqual(posted(), [
       { discussionId: "D_7", body: "Fixed" },

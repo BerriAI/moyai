@@ -556,11 +556,22 @@ type Discussion = {
 const discussionReplyFields = "id databaseId url body createdAt author{login}"
 const discussionReplies = `pageInfo{ hasNextPage endCursor } nodes{ ${discussionReplyFields} }`
 
-/** One page of a discussion's comments, each with all of its replies. */
-async function readDiscussion(github: GitHubAccess, userId: string, repository: string, discussionNumber: number, after?: string) {
-  const read = <T>(query: string, variables: Record<string, unknown>) => discussionGraphql("Discussions: read",
+function readDiscussions<T>(github: GitHubAccess, userId: string, repository: string, query: string, variables: Record<string, unknown>) {
+  return discussionGraphql("Discussions: read",
     github.graphql<T>(userId, query, variables, repository, undefined, "Discussions: read"))
-  const data = await read<{ repository?: { discussion?: Discussion | null } }>(
+}
+
+function foundDiscussion<T>(data: { repository?: { discussion?: T | null } }): T {
+  const discussion = data.repository?.discussion
+  if (!discussion) {
+    throw new GitHubToolGuidanceError("GitHub could not find this discussion. Check the repository and discussion number.", 404, "not_found")
+  }
+  return discussion
+}
+
+/** One page of a discussion's comments, each with up to its first 100 replies. */
+async function readDiscussion(github: GitHubAccess, userId: string, repository: string, discussionNumber: number, after?: string) {
+  return foundDiscussion(await readDiscussions<{ repository?: { discussion?: Discussion | null } }>(github, userId, repository,
     `query($owner:String!,$name:String!,$number:Int!,$after:String){
       repository(owner:$owner,name:$name){
         discussion(number:$number){
@@ -571,25 +582,22 @@ async function readDiscussion(github: GitHubAccess, userId: string, repository: 
           }
         }
       }
-    }`, { ...splitRepo(repository), number: discussionNumber, after })
-  const discussion = data.repository?.discussion
-  if (!discussion) {
-    throw new GitHubToolGuidanceError("GitHub could not find this discussion. Check the repository and discussion number.", 404, "not_found")
+    }`, { ...splitRepo(repository), number: discussionNumber, after }))
+}
+
+/** The pages of replies after the ones that came with the comment. */
+async function* laterReplies(github: GitHubAccess, userId: string, repository: string, comment: DiscussionComment) {
+  let { hasNextPage, endCursor } = comment.replies.pageInfo
+  while (hasNextPage && endCursor) {
+    const data = await readDiscussions<{ node?: { replies?: Page<DiscussionReply> } | null }>(github, userId, repository,
+      `query($id:ID!,$after:String){ node(id:$id){ ... on DiscussionComment { replies(first:100,after:$after){ ${discussionReplies} } } } }`,
+      { id: comment.id, after: endCursor })
+    const replies = data.node?.replies
+    if (!replies) throw new GitHubAccessError("GitHub returned an incomplete discussion reply page.")
+    yield replies.nodes
+    if (replies.pageInfo.endCursor === endCursor) return
+    ;({ hasNextPage, endCursor } = replies.pageInfo)
   }
-  for (const comment of discussion.comments.nodes) {
-    let { hasNextPage, endCursor } = comment.replies.pageInfo
-    while (hasNextPage && endCursor) {
-      const more = await read<{ node?: { replies?: Page<DiscussionReply> } | null }>(
-        `query($id:ID!,$after:String){ node(id:$id){ ... on DiscussionComment { replies(first:100,after:$after){ ${discussionReplies} } } } }`,
-        { id: comment.id, after: endCursor })
-      const replies = more.node?.replies
-      if (!replies) throw new GitHubAccessError("GitHub returned an incomplete discussion reply page.")
-      comment.replies.nodes.push(...replies.nodes)
-      if (replies.pageInfo.endCursor === endCursor) break
-      ;({ hasNextPage, endCursor } = replies.pageInfo)
-    }
-  }
-  return discussion
 }
 
 // The mutation only takes global node IDs, so find both under the granted repository before writing.
@@ -597,16 +605,30 @@ async function readDiscussion(github: GitHubAccess, userId: string, repository: 
 async function discussionTarget(
   github: GitHubAccess, userId: string, repository: string, discussionNumber: number, replyTo?: number,
 ): Promise<{ discussionId: string; replyToId?: string }> {
+  if (replyTo === undefined) {
+    const { id } = foundDiscussion(await readDiscussions<{ repository?: { discussion?: { id: string } | null } }>(github, userId, repository,
+      `query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ discussion(number:$number){ id } } }`,
+      { ...splitRepo(repository), number: discussionNumber }))
+    return { discussionId: id }
+  }
+  const matches = (entry: DiscussionReply) => entry.databaseId === replyTo
+  const longThreads: DiscussionComment[] = []
+  let discussionId: string
   let after: string | undefined
   for (;;) {
-    const { id: discussionId, comments } = await readDiscussion(github, userId, repository, discussionNumber, after)
-    if (replyTo === undefined) return { discussionId }
-    const parent = comments.nodes.find(comment => comment.databaseId === replyTo ||
-      comment.replies.nodes.some(reply => reply.databaseId === replyTo))
+    const { id, comments } = await readDiscussion(github, userId, repository, discussionNumber, after)
+    discussionId = id
+    const parent = comments.nodes.find(comment => matches(comment) || comment.replies.nodes.some(matches))
     if (parent) return { discussionId, replyToId: parent.id }
+    longThreads.push(...comments.nodes.filter(comment => comment.replies.pageInfo.hasNextPage))
     const { hasNextPage, endCursor } = comments.pageInfo
     if (!hasNextPage || !endCursor || endCursor === after) break
     after = endCursor
+  }
+  for (const comment of longThreads) {
+    for await (const replies of laterReplies(github, userId, repository, comment)) {
+      if (replies.some(matches)) return { discussionId, replyToId: comment.id }
+    }
   }
   throw new GitHubToolGuidanceError("This discussion has no comment with that ID. Read the comment IDs with view_discussion.", 404, "not_found")
 }
@@ -1516,6 +1538,9 @@ export async function registerGitHubTools(
     },
   }, async ({ repository, discussionNumber, commentsAfter }) => {
     const d = await readDiscussion(github, userId, repository, discussionNumber, commentsAfter)
+    for (const comment of d.comments.nodes) {
+      for await (const replies of laterReplies(github, userId, repository, comment)) comment.replies.nodes.push(...replies)
+    }
     const entry = (c: DiscussionReply) => ({ id: c.databaseId, author: c.author?.login, body: c.body, createdAt: c.createdAt, htmlUrl: c.url })
     return {
       number: d.number,
