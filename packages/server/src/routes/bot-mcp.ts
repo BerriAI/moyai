@@ -16,13 +16,14 @@ function decoded(value: string) {
 function selectedServers(url: string) {
   const [raw] = decoded(url).trim().replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, "").split(/[?#]/, 1)
   // Dot segments are resolved the way the receiving server would, so `/mcp/x/../moyai` is read as `/mcp/moyai`.
-  const path = URL.canParse(raw, "http://path.invalid/") ? decoded(new URL(raw, "http://path.invalid/").pathname) : raw
+  // The host is fixed first, so a doubled leading slash cannot turn the first segment into a host.
+  const path = decoded(new URL(`http://path.invalid/${raw}`).pathname)
   // `litellm_proxy` stands for the gateway itself, so it is the front of a path, not a server.
   const segments = path.split("/").map(segment => segment.trim()).filter(Boolean).filter((segment, at) => !(at === 0 && segment === "litellm_proxy"))
   const mcp = segments.findIndex(segment => segment.toLowerCase() === "mcp")
   if (mcp < 0) return []
   const named = [segments[mcp + 1], mcp === segments.length - 1 ? segments[mcp - 1] : undefined]
-  return named.flatMap(name => name?.split(",").map(item => item.trim().toLowerCase()) ?? [])
+  return named.flatMap(name => name?.split(",").map(item => item.trim().toLowerCase()).filter(Boolean) ?? [])
 }
 
 function declarations(body: unknown): Record<string, unknown>[] {
@@ -63,7 +64,7 @@ export function declaresEveryServer(body: unknown, gatewayBaseUrl?: string) {
       .some(([name, value]) => name.toLowerCase() === "x-mcp-servers" && words(value).some(Boolean))) return false
     // Only a declaration that reaches the gateway can run Moyai's server; any other URL is an external server.
     if (!targetsGateway(url, gatewayBaseUrl)) return false
-    return selectedServers(url).length === 0 && !/\/mcp\/[^/?#\s]/i.test(url)
+    return selectedServers(url).length === 0
   })
 }
 

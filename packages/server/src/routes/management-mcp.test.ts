@@ -661,10 +661,12 @@ describe("management MCP and Moyai's own agents", () => {
     // The gateway's header picks servers too, and a host is the same host with a trailing dot or another scheme.
     assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: "litellm_proxy/mcp", headers: { "X-MCP-Servers": "github" } }] }), false)
     assert.equal(namesManagementServer({ tools: [{ type: "mcp", server_url: "litellm_proxy/mcp", headers: { "X-MCP-Servers": "github,moyai" } }] }), true)
-    for (const url of ["https://gateway.example.test./mcp", "http://gateway.example.test:4000/mcp", "https://gateway.example.test/a/../mcp", "https://gateway.example.test/./mcp"]) {
+    for (const url of ["https://gateway.example.test./mcp", "http://gateway.example.test:4000/mcp", "https://gateway.example.test/a/../mcp", "https://gateway.example.test/./mcp",
+      "https://gateway.example.test//mcp", "https://gateway.example.test/mcp/x/..", "https://gateway.example.test/mcp/,", "litellm_proxy/mcp/github/../"]) {
       assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: url }] }, "https://gateway.example.test/v1"), true, url)
     }
-    for (const url of ["https://gateway.example.test/mcp/x/../moyai", "litellm_proxy/mcp/x/../moyai", "litellm_proxy/mcp/github/%2e%2e/moyai"]) {
+    for (const url of ["https://gateway.example.test/mcp/x/../moyai", "litellm_proxy/mcp/x/../moyai", "litellm_proxy/mcp/github/%2e%2e/moyai",
+      "https://gateway.example.test//mcp/moyai", "https://gateway.example.test/%2Fmcp/moyai", "https://gateway.example.test/\\mcp\\moyai", "https://gateway.example.test///mcp//moyai"]) {
       assert.equal(namesManagementServer({ tools: [{ type: "mcp", server_url: url }] }), true, url)
     }
     assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: "https://gateway.example.test/mcp" }] },
