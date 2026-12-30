@@ -1881,6 +1881,14 @@ describe("delegated LiteLLM sign-in", () => {
       method: "POST", url: "/api/internal/gateway/v1/messages", payload: {},
       headers: { authorization: `Bearer ${credential}` },
     })
+    // Claude Code can send its credential as x-api-key next to a placeholder bearer token.
+    for (const [headers, status] of [
+      [{ authorization: "Bearer placeholder", "x-api-key": access.gatewayApiKey }, 200],
+      [{ authorization: `Bearer ${access.gatewayApiKey}`, "x-api-key": "placeholder" }, 200],
+      [{ authorization: "Bearer placeholder", "x-api-key": "placeholder" }, 401],
+    ] as const) {
+      assert.equal((await app.inject({ method: "POST", url: "/api/internal/gateway/v1/messages", payload: {}, headers })).statusCode, status)
+    }
     assert.equal((await relay()).statusCode, 200)
     // The Temporal turn activity allows 24 hours; the credential minted at admission must last as long.
     now += 90 * 60_000
