@@ -349,7 +349,7 @@ export const api = {
     method: "PUT", body: JSON.stringify({ secret }),
   }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
-  harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean }>("/api/harnesses"),
+  harnesses: () => req<{ harnesses: HarnessEntry[]; defaultHarnesses?: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean }>("/api/harnesses"),
   models: () => req<{ models: ModelItem[] }>("/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
 

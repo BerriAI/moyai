@@ -76,11 +76,12 @@ function UsageSettings({ usageUrl, canManageGateway }: { usageUrl?: string; canM
 
 type SettingsNavItem = [SettingsSection, string, LucideIcon]
 
-export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange }: {
+export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaultHarnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
   harnesses: HarnessEntry[]
+  defaultHarnesses: HarnessEntry[]
   defaults?: SessionDefaults
   defaultLoading: boolean
   defaultError: boolean
@@ -239,7 +240,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
         )}
         {active === "harnesses" && <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
           defaults={<>
-            {canDo("defaults.manage") && <SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />}
+            {canDo("defaults.manage") && <SessionDefaultsSettings harnesses={defaultHarnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />}
             {admin && <OrganizationInstructions />}
           </>} />}
         {active === "session-execution" && admin && <SessionExecutionSettings />}
