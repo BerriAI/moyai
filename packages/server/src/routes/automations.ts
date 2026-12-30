@@ -73,7 +73,6 @@ export class AutomationScheduler {
     // Allocate before async admission so late failures cannot win by
     // finishing last. The sequence is shared by all server replicas.
     const attempt = await this.store.nextAutomationAttempt()
-    if (scheduled && await this.waitingOnOwner(auto, attempt)) return null
     const bot = auto.botId ? await this.store.getBot(auto.botId) : null
     const recordFailure = async (status: "failed" | "auth_required", message: string) => {
       await this.store.withTaskLock(auto.botId ?? null, auto.id, async store => {
@@ -115,6 +114,7 @@ export class AutomationScheduler {
       throw taskError(400, message)
     }
     if (scheduled && bot?.schedulePaused) return null
+    if (scheduled && await this.waitingOnOwner(auto, attempt)) return null
     try {
       return await withSpan(
         "moyai.automation.trigger",
@@ -154,7 +154,9 @@ export class AutomationScheduler {
   private waitingOnOwner(auto: Automation, attempt: number) {
     return this.store.withTaskLock(auto.botId ?? null, auto.id, async store => {
       const current = await store.getAutomation(auto.id)
-      if (!current?.lastRunSessionId || !current.lastRunAt) return false
+      // A delivery from before a pause or edit records nothing; startTask rejects it.
+      if (!current?.enabled || current.triggerType !== "cron" || current.updatedAt !== auto.updatedAt) return false
+      if (!current.lastRunSessionId || !current.lastRunAt) return false
       if (current.lastRunStatus !== "succeeded" && current.lastRunStatus !== "waiting_on_owner") return false
       if (Date.now() - Date.parse(current.lastRunAt) >= OWNER_WAIT_MS) return false
       const ask = (await store.getSession(current.lastRunSessionId))?.needsYou

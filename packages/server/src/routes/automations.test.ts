@@ -617,6 +617,36 @@ describe("automation management", () => {
     assert.equal(context.calls.length, 3)
   })
 
+  it("records a wait on the owner only for a current schedule that could otherwise run", async t => {
+    const context = setup()
+    t.after(context.close)
+    await context.store.createSession(SessionSchema.parse({
+      id: "asked", title: "Run", userId: "user-dev", status: "paused", harnessId: "codex", blueprintId: "portable-default",
+      automationId: "auto-test", needsYou: "Reconnect Linear", modelId: "selected-model", createdAt: timestamp, updatedAt: timestamp, lastActiveAt: timestamp,
+    }))
+    const last = { lastRunSessionId: "asked", lastRunStatus: "succeeded" as const, lastRunAt: new Date().toISOString() }
+    const status = async () => (await context.store.getAutomation("auto-test"))?.lastRunStatus
+
+    // The automation was paused or edited after this delivery was queued.
+    const queued = automation(last)
+    for (const change of [{ enabled: false }, { updatedAt: "2026-01-02T00:00:00.000Z" }]) {
+      await context.store.upsertAutomation(automation({ ...last, ...change }))
+      await context.scheduler.trigger(queued, undefined, "stale", true)
+      assert.equal(await status(), "succeeded")
+    }
+
+    const bot = BotSchema.parse({ id: "helper", name: "Helper", ownerId: queued.ownerId, schedulePaused: true, createdAt: timestamp, updatedAt: timestamp })
+    const assigned = automation({ ...last, botId: bot.id })
+    await context.store.upsertAutomation(assigned)
+    await context.store.upsertBot(bot)
+    assert.equal(await context.scheduler.trigger(assigned, undefined, "paused", true), null)
+    assert.equal(await status(), "succeeded")
+
+    await context.store.upsertBot({ ...bot, schedulePaused: false, enabled: false })
+    assert.equal(await context.scheduler.trigger(assigned, undefined, "unavailable", true), null)
+    assert.equal(await status(), "failed")
+  })
+
   it("does not report a concurrency skip as a start failure", async () => {
     const store = new MemoryStore()
     const auto = automation()
