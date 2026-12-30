@@ -75,6 +75,7 @@ type Account = Pick<DirectoryUser, "id" | "createdAt" | "sessionEpoch" | "teamId
 const accountKey = (row: Account) => sha256(JSON.stringify([row.id, row.createdAt, row.sessionEpoch, row.teamId]))
 /** The sign-in behind an approval cannot be read right now. The approval is refused, not ended. */
 const UNAVAILABLE = Symbol("unavailable")
+type SignInState = "ok" | "ended" | "unavailable"
 const invalidGrant = () => new McpOAuthError("invalid_grant", "This sign-in expired or was already used. Connect again.")
 // Tells a client to register again, for example after the session secret changed.
 const invalidClient = () => new McpOAuthError("invalid_client", "This app isn’t registered with Moyai. Register it again.")
@@ -109,6 +110,8 @@ export class McpOAuth {
     private readonly now = Date.now,
     /** The stored single sign-on session behind an identity, when the deployment keeps one. */
     private readonly signIn?: (userId: string) => Promise<{ active: boolean; reason?: string; signedInAt?: number } | undefined>,
+    /** Renews the stored single sign-on session when it is due, which is where the identity provider's rejection is recorded. */
+    private readonly renew?: (userId: string) => Promise<unknown>,
   ) {
     this.origin = applicationOrigin(config)
     this.resource = this.origin + MCP_PATH
@@ -154,7 +157,7 @@ export class McpOAuth {
     const ref: Reference = { owner, id: randomUUID(), generation: 0, expiresAt: now + CODE_MS }
     await this.save(ref, {
       user: { id, email, name, role, teamId, subject, emailVerified }, account: account && accountKey(account),
-      ...(await this.signIn?.(id).catch(() => undefined)?.then(status => status ? { signIn: status.signedInAt ?? 0 } : {})),
+      ...(await this.signedInAt(id)),
       clientId: client.id, clientName: client.name,
       code: { redirectUri: request.redirect_uri, challenge: request.code_challenge },
       generation: 0, rotatedAt: now, createdAt: now, expiresAt: ref.expiresAt,
@@ -178,7 +181,7 @@ export class McpOAuth {
     if (!ref || ref.expiresAt <= this.now()) return null
     const grant = await this.load(ref)
     if (!grant || grant.code || grant.expiresAt <= this.now()) return null
-    const user = await this.currentUser(grant)
+    const user = await this.currentUser(grant, this.store, await this.signInState(grant))
     if (user === UNAVAILABLE) return null
     // The account changed under the approval. End it, so undoing the change later cannot bring it back.
     if (!user) await this.update(ref, () => null)
@@ -201,7 +204,7 @@ export class McpOAuth {
     for (const found of await this.grants(await this.owner(user))) {
       if (found.grant.code || found.grant.expiresAt <= this.now()) continue
       // One that stopped working, for example after a team move, is ended, not left waiting unseen.
-      const current = await this.currentUser(found.grant)
+      const current = await this.currentUser(found.grant, this.store, await this.signInState(found.grant))
       if (current === UNAVAILABLE) continue
       if (current) live.push(found)
       else await this.update({ owner: await this.owner(user), id: found.id }, () => null)
@@ -232,6 +235,9 @@ export class McpOAuth {
     if (!ref) throw invalidGrant()
     const now = this.now()
     let issued = false
+    const loaded = await this.load(ref)
+    // Checked before the transaction starts, so its lookups never wait on a connection the transaction holds.
+    const sso = loaded ? await this.signInState(loaded) : "ok"
     await this.update(ref, async (grant, store) => {
       if (!grant) return null
       // A second exchange while the code is still fresh means it leaked, so the tokens from the first one stop
@@ -239,7 +245,7 @@ export class McpOAuth {
       if (!grant.code) return ref.expiresAt > now ? null : grant
       if (ref.expiresAt <= now) return null
       if (grant.clientId !== client.id || grant.code.redirectUri !== input.redirect_uri
-        || grant.code.challenge !== sha256(input.code_verifier) || !(await this.currentUser(grant, store))) return grant
+        || grant.code.challenge !== sha256(input.code_verifier) || !(await this.currentUser(grant, store, sso))) return grant
       issued = true
       const { code: _code, ...rest } = grant
       return { ...rest, generation: 1, rotatedAt: now, expiresAt: Math.min(now + IDLE_MS, rest.createdAt + LIFETIME_MS) }
@@ -274,10 +280,12 @@ export class McpOAuth {
     const now = this.now()
     let generation = 0
     let until = 0
+    const loaded = await this.load(ref)
+    const sso = loaded ? await this.signInState(loaded) : "ok"
     await this.update(ref, async (grant, store) => {
       if (!grant || grant.expiresAt <= now) return null
       if (grant.clientId !== client.id) return grant
-      const current = await this.currentUser(grant, store)
+      const current = await this.currentUser(grant, store, sso)
       if (current === UNAVAILABLE) return grant
       if (!current) return null
       if (ref.generation === grant.generation) {
@@ -337,18 +345,35 @@ export class McpOAuth {
     return { id, createdAt, sessionEpoch, teamId, role }
   }
 
-  private async currentUser(grant: Grant, store = this.store): Promise<AuthUser | null | typeof UNAVAILABLE> {
-    if (grant.signIn !== undefined) {
-      // Rejected by the identity provider: the browser stopped working too, so the approval ends. A sign-in that
-      // is gone, or that cannot be read, refuses the approval for now. That can be a settings change in
-      // progress, so it is not ended. One that only lapsed or was interrupted renews itself.
-      const status = await this.signIn?.(grant.user.id).catch(() => undefined)
-      // A different browser sign-in since approval, rejected or not, may be a sign-in that was rejected and
-      // renewed. The client asks for approval again.
-      if (status?.signedInAt !== undefined && status.signedInAt !== grant.signIn) return null
-      if (status && !status.active && status.reason === "rejected") return null
-      if (!status || !status.active && status.reason !== "expired" && status.reason !== "interrupted") return UNAVAILABLE
-    }
+  /** The browser sign-in behind an approval, renewed first when it is due. Runs outside any transaction. */
+  private async signInState(grant: Grant): Promise<SignInState> {
+    if (grant.signIn === undefined) return "ok"
+    await this.renew?.(grant.user.id).catch(() => undefined)
+    const status = await this.signIn?.(grant.user.id).catch(() => undefined)
+    // A different browser sign-in since approval, rejected or not, may be a sign-in that was rejected and
+    // renewed. The client asks for approval again.
+    if (status?.signedInAt !== undefined && status.signedInAt !== grant.signIn) return "ended"
+    // Rejected by the identity provider: the browser stopped working too, so the approval ends.
+    if (status && !status.active && status.reason === "rejected") return "ended"
+    // A sign-in that is gone, or that cannot be read, refuses the approval for now. That can be a settings change in
+    // progress, so it is not ended. One that only lapsed or was interrupted renews itself.
+    if (!status || !status.active && status.reason !== "expired" && status.reason !== "interrupted") return "unavailable"
+    return "ok"
+  }
+
+  /** The browser sign-in an approval is bound to, or none when the account has no single sign-on session. */
+  private async signedInAt(userId: string): Promise<{ signIn: number } | undefined> {
+    // A failed lookup refuses the approval: saving it unbound would skip the sign-in checks for good.
+    const status = await this.signIn?.(userId).catch(() => {
+      throw new McpOAuthError("temporarily_unavailable", "Your sign-in could not be checked. Try again.")
+    })
+    if (!status) return undefined
+    return { signIn: status.signedInAt ?? 0 }
+  }
+
+  private async currentUser(grant: Grant, store = this.store, sso: SignInState = "ok"): Promise<AuthUser | null | typeof UNAVAILABLE> {
+    if (sso === "ended") return null
+    if (sso === "unavailable") return UNAVAILABLE
     const row = await this.account(grant.user, store)
     if (row === undefined) return grant.user
     if (!row || accountKey(row) !== grant.account) return null

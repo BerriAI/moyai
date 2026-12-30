@@ -51,11 +51,20 @@ export function namesManagementServer(body: unknown) {
 }
 
 /** An inline declaration that does not pick servers, so it covers every server the gateway offers, Moyai's included. */
-export function declaresEveryServer(body: unknown) {
+export function declaresEveryServer(body: unknown, gatewayBaseUrl?: string) {
   return declarations(body).some(entry => {
     const url = ["server_url", "url"].map(key => Reflect.get(entry, key)).find((value): value is string => typeof value === "string")
-    return !url || (selectedServers(url).length === 0 && !/\/mcp\/[^/?#\s]/i.test(url))
+    if (url === undefined) return !["mcp_server_name", "server_label", "name"].some(key => words(Reflect.get(entry, key)).length)
+    // Only a declaration that reaches the gateway can run Moyai's server; any other URL is an external server.
+    if (!targetsGateway(url, gatewayBaseUrl)) return false
+    return selectedServers(url).length === 0 && !/\/mcp\/[^/?#\s]/i.test(url)
   })
+}
+
+function targetsGateway(url: string, gatewayBaseUrl?: string) {
+  if (/^litellm_proxy(?=[/?#]|$)/i.test(url.trim())) return true
+  if (!gatewayBaseUrl || !URL.canParse(url) || !URL.canParse(gatewayBaseUrl)) return false
+  return new URL(url).origin === new URL(gatewayBaseUrl).origin
 }
 
 type Selection = Exclude<BotMcpAccess, "all">

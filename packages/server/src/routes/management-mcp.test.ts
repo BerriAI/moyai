@@ -361,6 +361,28 @@ describe("management MCP sign-in", () => {
     assert.equal(await oauth.authenticate(tokens.access_token), null)
   })
 
+  it("refuses an approval whose sign-in cannot be read, and renews the sign-in before checking it", async () => {
+    let readable = false
+    const renewed: string[] = []
+    const login = { senderLogin: {
+      account: async (userId: string) => { renewed.push(userId); return undefined },
+      grantStatus: async () => { if (!readable) throw new Error("database unavailable"); return { active: true, signedInAt: 5 } },
+    } }
+    const oauth = createMcpOAuth(loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_PUBLIC_URL: publicUrl }), new MemoryStore(),
+      async () => [gatewayCallback], login)
+    const user = { id: "oidc-uma", email: "", name: "", role: "member" as const, teamId: null }
+    const { client_id } = await oauth.register({ redirect_uris: [gatewayCallback] })
+    const verifier = "v".repeat(43)
+    const consent = { response_type: "code" as const, client_id, redirect_uri: gatewayCallback, code_challenge: s256(verifier), code_challenge_method: "S256" as const }
+    await assert.rejects(oauth.decide(user, consent, true), { code: "temporarily_unavailable" })
+    readable = true
+    const code = new URL(await oauth.decide(user, consent, true)).searchParams.get("code")!
+    const tokens = await oauth.token({ grant_type: "authorization_code", client_id, redirect_uri: gatewayCallback, code_verifier: verifier, code })
+    renewed.length = 0
+    assert.equal((await oauth.authenticate(tokens.access_token))?.id, "oidc-uma")
+    assert.deepEqual(renewed, ["oidc-uma"])
+  })
+
   it("hands the deployment's stored sign-in to the approvals it creates", async () => {
     let status: { active: boolean; reason?: string } | undefined = { active: true }
     const looked: string[] = []
@@ -584,6 +606,15 @@ describe("management MCP and Moyai's own agents", () => {
       assert.equal(declaresEveryServer(declared), true, JSON.stringify(declared))
     }
     assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_label: "g", server_url: "litellm_proxy/mcp/github" }] }), false)
+    // Only a declaration that reaches the gateway can run Moyai's server. External servers are not refused.
+    for (const declared of [{ tools: [{ type: "mcp", server_label: "github", server_url: "https://api.githubcopilot.com/mcp/" }] },
+      { tools: [{ type: "mcp_toolset", mcp_server_name: "github" }] }]) {
+      assert.equal(declaresEveryServer(declared, "https://gateway.example.test"), false, JSON.stringify(declared))
+    }
+    assert.equal(declaresEveryServer({ tools: [{ type: "mcp_toolset" }] }), true)
+    assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: "https://gateway.example.test/mcp" }] },
+      "https://gateway.example.test"), true)
+    assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: "https://gateway.example.test/mcp" }] }), false)
   })
 })
 

@@ -32,9 +32,14 @@ class RouteRefused extends Error {}
 /** The OAuth server for `/api/mcp`. A deployment with a stored sign-in session lets approvals end with it. */
 export function createMcpOAuth(
   config: AppConfig, store: Store, callbacks: () => Promise<string[]>,
-  login?: { senderLogin: { grantStatus?: (userId: string) => Promise<{ active: boolean; reason?: string; signedInAt?: number } | undefined> } },
+  login?: { senderLogin: {
+    account?: (userId: string, revision?: string, scope?: "sender") => Promise<unknown>
+    grantStatus?: (userId: string) => Promise<{ active: boolean; reason?: string; signedInAt?: number } | undefined>
+  } },
 ) {
-  return new McpOAuth(config, store, callbacks, undefined, login?.senderLogin.grantStatus)
+  const sender = login?.senderLogin
+  return new McpOAuth(config, store, callbacks, undefined, sender?.grantStatus,
+    sender?.account && (userId => sender.account!(userId, undefined, "sender")))
 }
 
 export function registerManagementMcp(app: FastifyInstance, config: AppConfig, store: Store, oauth: McpOAuth) {
