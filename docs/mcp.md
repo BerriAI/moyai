@@ -16,7 +16,7 @@ Moyai serves an MCP endpoint at `<MOYAI_PUBLIC_URL>/api/mcp` (Streamable HTTP). 
 
 Rules the tools keep:
 
-- **Permissions.** Writes replay through the same web routes the app uses, so roles, harness policy and rate limits apply. A disabled account, a changed password, a move to another team or a removed approval ends access on the next call. A role change applies on the next call.
+- **Permissions.** Writes replay through the same web routes the app uses, so roles, harness policy and rate limits apply. A disabled account, a changed password or a removed approval ends access on the next call. A move to another team ends access while the person is on that team. Moving them back before the approval is used again brings it back, so a move is not a reliable way to disconnect someone: remove the approval instead. A role change applies on the next call.
 - **Approvals.** A tool approval stays with the person. `get_session` lists `pendingApprovals` and the session URL, and nothing in this server can decide one.
 - **Incognito.** Incognito sessions and bots are invisible here, as they are to any agent acting for a person.
 - **Other people.** A session that belongs to someone else reads as `not_found_or_inaccessible`, exactly like one that does not exist.
