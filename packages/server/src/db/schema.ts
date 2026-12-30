@@ -76,6 +76,7 @@ export const runsTable = pgTable(
     finishedAt: timestamp("finished_at", { withTimezone: true }),
     ttfrObservations: jsonb("ttfr_observations").$type<string[]>().notNull().default([]),
     githubPermissionDenials: jsonb("github_permission_denials").$type<Record<string, string>>().notNull().default({}),
+    slackChannelDenials: jsonb("slack_channel_denials").$type<Record<string, string>>().notNull().default({}),
     moyaiApiDenials: jsonb("moyai_api_denials").notNull().default({}),
   },
   (t) => [uniqueIndex("runs_session_op_idx").on(t.sessionId, t.operationKey)],
@@ -475,6 +476,7 @@ UPDATE sessions SET incognito = TRUE, pinned = pinned OR id LIKE 'sess-dot-%' WH
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS ttfr_observations JSONB NOT NULL DEFAULT '[]'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS github_permission_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS slack_channel_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS moyai_api_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS executing_at TIMESTAMPTZ`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.

@@ -13,6 +13,7 @@ import { SecretBox, WorkspaceAccessRevoked, WorkspaceError } from "../workspace/
 import { workspaceReply } from "../workspace/reply.js"
 import { withSlackAuthorship, type SlackAuthorship } from "./avatar.js"
 import { slackClient } from "./client.js"
+import { channelMembershipReason, channelMembershipRequired } from "./result.js"
 import { checkMembership, localTeammate } from "./thread.js"
 import type { SlackWorkspace } from "./workspace.js"
 
@@ -523,9 +524,30 @@ export class SlackToolAccess {
     return { channels, nextCursor: page?.response_metadata?.next_cursor || undefined }
   }
 
+  private readonly sourceRoomErrors = new WeakSet<object>()
+
+  async readChannel<T>(channel: string | undefined, action: () => Promise<T>) {
+    if (!channel || !/^[CG][A-Z0-9]+$/.test(channel)) return action()
+    const cached = (await this.store.slackChannelDenials(this.runId))[channel]
+    if (cached === "not_in_channel" || cached === "bot_not_in_channel") {
+      return channelMembershipRequired(channel, cached, true)
+    }
+    try {
+      return await action()
+    } catch (error) {
+      const reason = channelMembershipReason(error)
+      if (!reason || (error instanceof Error && this.sourceRoomErrors.has(error))) throw error
+      await this.store.recordSlackChannelDenial(this.runId, channel, reason)
+      return channelMembershipRequired(channel, reason, false)
+    }
+  }
+
   async channel(channel: string) {
     const { bot } = await this.clients()
-    const source = await this.sourceRoom(bot, channel)
+    const source = await this.sourceRoom(bot, channel).catch(error => {
+      if (error instanceof Error) this.sourceRoomErrors.add(error)
+      throw error
+    })
     if (source && !localRoom(source, this.binding.workspaceId)) throw roomDenied("shared_origin")
     const { reader } = await this.memberRoomFor(bot, channel, Boolean(source))
     await this.botAppRoom(channel)

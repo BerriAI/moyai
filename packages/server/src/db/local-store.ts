@@ -61,6 +61,8 @@ const operations = {
   getRun: "read",
   githubPermissionDenials: "read",
   recordGitHubPermissionDenial: "write",
+  slackChannelDenials: "read",
+  recordSlackChannelDenial: "write",
   getMoyaiApiDenial: "read",
   recordMoyaiApiDenial: "write",
   clearMoyaiApiDenials: "write",
