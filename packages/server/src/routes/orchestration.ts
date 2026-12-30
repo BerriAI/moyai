@@ -5,7 +5,7 @@ import { buffer } from "node:stream/consumers"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, type Outcome, OutcomeMetricSchema, OutcomePointSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
-  type MoyaiApiDenialClass, type MoyaiApiNotFoundClass, type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
+  type MoyaiApiDenialClass, type MoyaiApiNotFoundClass, type OrchestrationToolErrorClass, type Run, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -24,7 +24,7 @@ import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
 import { CountMetricInput, SetOutcomeInput, type OutcomeService } from "../runtime/outcomes.js"
 import { isChatSurfaceId } from "../agentchat/types.js"
-import { SessionWakeError } from "../runtime/session-wakes.js"
+import { ownerTools, SessionWakeError } from "../runtime/session-wakes.js"
 import { injectAsUser, usesDirectory, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser, isActiveDirectoryUser } from "../auth/accounts.js"
 import { getActiveRecordingSpan } from "../telemetry.js"
@@ -41,6 +41,13 @@ const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "task_r
 // Bounded so one read_attached_file result can't crowd out the caller's context.
 // A multiple of 3, so base64 chunks concatenate without padding in between.
 export const ATTACHED_FILE_CHUNK_BYTES = 63 * 1024
+
+const CHILD_WITHOUT_OWNER_ACCESS = "This child runs with the bot's own access, not the owner's GitHub account or connectors. "
+  + "It may be unable to push, open or merge pull requests, or call the owner's tools, so do not make those the child's last step. "
+  + "Ask it to commit locally and attach a git format-patch with attach_file, then apply that here with read_attached_file and publish from a turn that can."
+
+/** Read from the started run, not the caller: a retried call can return a run an earlier turn started with other access. */
+const botChildAccess = (run: Run) => run.initiatorUserId ? {} : { ownerAccess: false, note: CHILD_WITHOUT_OWNER_ACCESS }
 
 const ORCHESTRATION_INSTRUCTIONS = [
   "You have access to Moyai platform-level tools filtered by this session's allowed features.",
@@ -453,7 +460,7 @@ export function registerOrchestration(
         description: "Create a standalone scheduled (five-field cronExpression + IANA timezone), webhook, Slack or GitHub event automation that spawns a fresh session on each run.",
         inputSchema: {
           name: z.string().trim().min(1).max(160).describe("Short descriptive name for the automation."),
-          prompt: z.string().trim().min(1).describe("Self-contained instructions to run on each trigger."),
+          prompt: z.string().trim().min(1).describe("Self-contained instructions to run on each trigger. Each run starts in an empty sandbox and can message only sessions it creates itself: it cannot see this session's files or unpushed commits, or steer this session or its children. Name pushed branches, PR or issue numbers, not session IDs or local commits, and say where a run records progress for the next one."),
           conditionScript: z.string().trim().min(1).max(8192).nullable().optional().describe("Optional bash script run in the sandbox before the agent starts. Exit 0 runs the agent; any other exit skips the run without an LLM call."),
           triggerType: z.enum(["cron", "webhook"]).optional().describe("Trigger type: 'cron' (default) or 'webhook'."),
           cronExpression: z.string().trim().min(1).optional().describe("Five-field cron expression, e.g. '0 9 * * 1-5' for weekdays at 9am."),
@@ -612,7 +619,8 @@ export function registerOrchestration(
     }
 
     registerTool("schedule_task", {
-      description: "Resume this session once or periodically. Choose one of delaySeconds, at or cron. For requested heartbeats use cron. Finish your turn after scheduling.",
+      description: "Resume this session once or periodically. Choose one of delaySeconds, at or cron. For requested heartbeats use cron. "
+        + "A timer scheduled in the owner's own conversation, from a turn that has the owner's access, keeps that access on every tick; the result carries a notice when it will not. Finish your turn after scheduling.",
       inputSchema: {
         prompt: wakePrompt,
         delaySeconds: z.number().int().positive().optional().describe("Seconds from now for a one-time check."),
@@ -762,6 +770,8 @@ export function registerOrchestration(
           return textResult({
             session: summarizeSession(started.session), run: { id: started.run.id, status: started.run.status },
             ...(started.deduplicated && { deduplicated: true }),
+            // Say so now: a brief that ends in a push strands the child's work in its sandbox.
+            ...botChildAccess(started.run),
           })
         }
         child = await orchestrator.createSession({
@@ -1014,9 +1024,15 @@ export function registerOrchestration(
           return textResult({ error: "Could not start a turn on the target session." }, "orchestration.operation_failed")
         }
         return textResult({
+          // A worker prepared without a prompt gets its access here, when its first turn starts.
+          ...(target.parentSessionId === caller.id && !!target.taskKey && botChildAccess(started.run)),
           delivery: "started",
           sessionId: target.id,
           run: { id: started.run.id, status: started.run.status },
+          ...(!target.botId && !started.run.initiatorUserId && {
+            notice: `This turn started without the owner's access, so it has no ${ownerTools(target)}${target.unpersonalized ? "" : ", and no connectors"}. `
+              + "Access passes only from the owner's own turn, to the owner's own chats and sessions created under this one. If the task needs those tools, ask the owner to message that session directly, or its parent session to send the request.",
+          }),
         })
       } catch (error) {
         return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")
@@ -1025,7 +1041,7 @@ export function registerOrchestration(
 
     registerTool("read_session", {
       title: "Read session transcript",
-      description: "Read conversation messages from a session in your scope, newest page by default. " + terminalSessionLookupInstruction,
+      description: "Read conversation messages from a session in your scope, newest page by default. A user message with automatic: true is a scheduled wake or delegated result the platform queued, not something the person typed then; in Slack sessions its text repeats their earlier request. " + terminalSessionLookupInstruction,
       inputSchema: {
         sessionId: z.string().trim().min(1).describe("Target session id."),
         limit: z.number().int().min(1).max(MAX_MESSAGE_LIMIT).optional().describe("Messages to return (default 20)."),
@@ -1042,7 +1058,7 @@ export function registerOrchestration(
       )
       const slice = events.slice(-limit)
       let remaining = MAX_TOTAL_CHARS
-      const messages: Array<{ seq: number; role: string; text: string; createdAt: string }> = []
+      const messages: Array<{ seq: number; role: string; text: string; createdAt: string; automatic?: true }> = []
       for (const event of slice.reverse()) {
         const text = messageText(event)
         if (!text) continue
@@ -1053,6 +1069,7 @@ export function registerOrchestration(
           role: event.kind === "user_message" ? "user" : event.kind === "task_result" ? "task_result" : "assistant",
           text,
           createdAt: event.createdAt,
+          ...(event.kind === "user_message" && event.payload.automatic === true && { automatic: true as const }),
         })
       }
       messages.reverse()

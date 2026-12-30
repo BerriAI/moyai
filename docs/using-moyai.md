@@ -33,7 +33,7 @@ OpenSandbox sets `MOYAI_PUBLIC_URL` on new runners automatically. For a static r
 
 ## Session lookup
 
-In an interactive chat, ACP harnesses that advertise HTTP MCP get a `sessions` MCP server with two read-only tools: `search_sessions` (title and conversation text search) and `read_session` (paged transcript reads). Both are scoped to the session owner: the harness can see exactly the sessions its user can already see, nothing more. Access is granted per turn with a run-scoped token that expires when the turn finishes, and bot turns never receive it. Ask the harness things like “find my session about the Helm migration and summarize what we decided.”
+In an interactive chat, ACP harnesses that advertise HTTP MCP get a `sessions` MCP server with two read-only tools: `search_sessions` (title and conversation text search, with an optional `activeSince` window and `offset` paging) and `read_session` (paged transcript reads). Both are scoped to the session owner: the harness can see exactly the sessions its user can already see, nothing more. Access is granted per turn with a run-scoped token that expires when the turn finishes, and bot turns never receive it. Ask the harness things like “find my session about the Helm migration and summarize what we decided.”
 
 ## Incognito chats and bots
 
@@ -64,7 +64,7 @@ A bot is a teammate with one job. **Bots** opens the last one you talked to, wit
 
 ## Automations
 
-- Select a bot under **Automations** to deliver results to the automation owner’s chat. The bot’s concurrent task limit covers manual, delegated and automated tasks. Set it to zero for chat only. Automations also enforce their own concurrency limit. An occurrence at capacity is skipped.
+- Select a bot under **Automations** to deliver results to the automation owner’s chat. The bot’s concurrent task limit covers manual, delegated and automated tasks. Set it to zero for chat only. Automations also enforce their own concurrency limit. An occurrence at capacity is skipped. When a scheduled run ends by asking you for something, later occurrences are skipped until you reply in that run, with one new run every 6 hours in case things changed elsewhere. Running it by hand always starts a run.
 - **Share** in an automation's three-dot menu opens it to **Certain teams** or one of your organizations. They can see its prompt, and edit, pause, resume and run it. The person it runs as can also change who it is shared with, or remove it. So can the person who shared it, while they are still in that team or organization. It stays with those teams or that organization when people move. See [who is in a team or organization](users-and-teams.md#sharing-with-teams-and-organizations).
 - A shared automation runs with one person's access, shown as **Runs use**. If someone else changes what a run does, such as the prompt, trigger or model, later runs use that person's access. Changing the name or schedule, or pausing, does not. See [Automation credentials](automation-credentials.md#shared-automations).
 - An automation without a bot can pick its own **harness** and **model**. The harness starts as the workspace default. Leave the model on **Workspace default** to follow the admin’s setting, read when each run starts. A bot brings its own harness and model, so these are not offered while one is selected.

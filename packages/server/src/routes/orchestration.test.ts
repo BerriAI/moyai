@@ -461,6 +461,10 @@ describe("control plane orchestration MCP", () => {
     const transcript = parseJson((await call("run-parent", undefined, "read_session", { sessionId: childId })).result)
     assert.equal(transcript.messages.length, 3)
     assert.equal(transcript.messages[2].text, "Finished task A")
+    await store.appendEvent(childId, null, "user_message", { text: "Do task A", automatic: true })
+    const woken = parseJson((await call("run-parent", undefined, "read_session", { sessionId: childId })).result)
+    assert.equal(woken.messages[1].automatic, undefined)
+    assert.equal(woken.messages[3].automatic, true)
 
     // Self-targeting rejected
     const selfMsg = await call("run-parent", undefined, "send_message", { sessionId: parent.id, prompt: "hello" })
@@ -762,6 +766,62 @@ describe("control plane orchestration MCP", () => {
     assert.deepEqual(steeredTexts, ["Actually prioritize edge cases first"])
 
     releaseChildTurn?.()
+  })
+
+  it("tells both sides when a message to a session outside the caller's subtree starts a turn without the owner's access", async (t) => {
+    const turns: RunnerTurnRequest[] = []
+    const runner = Fastify({ logger: false })
+    runner.get("/health", async () => ({ status: "ok" }))
+    runner.get("/activity", async () => ({ sessionId: null, writerEpoch: 0, activeTurns: 0, backgroundProcesses: 0 }))
+    runner.post("/reset", async () => ({ ok: true }))
+    runner.post("/turns", async (request, reply) => {
+      turns.push(request.body as RunnerTurnRequest)
+      return reply.type("application/x-ndjson").send(`${JSON.stringify({ type: "complete", text: "done" })}\n`)
+    })
+    const url = await runner.listen({ host: "127.0.0.1", port: 0 })
+    const { app, store, orchestrator, config, close } = await fixture("dev", [url])
+    t.after(async () => {
+      await close()
+      await runner.close()
+    })
+    const call = toolCaller(app, config, store)
+    const caller = await orchestrator.createSession({ userId: "alex", title: "Slack thread" })
+    await activeRun(store, caller.id, "run-caller")
+    const send = async (sessionId: string) => {
+      const count = turns.length
+      const sent = parseJson((await call("run-caller", undefined, "send_message", { sessionId, prompt: "Open the PR" })).result)
+      assert.equal(sent.delivery, "started")
+      for (let i = 0; i < 250 && turns.length === count; i++) await new Promise(r => setTimeout(r, 20))
+      assert.equal(turns.length, count + 1)
+      for (let i = 0; i < 250 && !(await store.getRun(sent.run.id))?.finishedAt; i++) await new Promise(r => setTimeout(r, 20))
+      return { sent, turn: turns[count]!, run: (await store.getRun(sent.run.id))! }
+    }
+
+    // Another tree's worker, like a coordinator's child messaged from a Slack thread.
+    const coordinator = await orchestrator.createSession({ userId: "alex", title: "Coordinator" })
+    const worker = await orchestrator.createSession({ userId: "alex", parentSessionId: coordinator.id })
+    const outside = await send(worker.id)
+    // The boundary itself stays: the turn holds no owner principal or tools.
+    assert.equal(outside.run.initiatorUserId, null)
+    for (const grant of ["orchestration", "delegation", "sessionLookup", "slackToken", "gatewayMcpToken"] as const) {
+      assert.equal(outside.turn[grant], undefined)
+    }
+    assert.match(outside.turn.prompt, /without the owner's access/)
+    assert.match(outside.sent.notice, /without the owner's access/)
+
+    // A reply cannot restore what an unpersonalized chat leaves out on every turn, so neither side promises it.
+    const plain = await orchestrator.createSession({ userId: "alex", parentSessionId: coordinator.id, unpersonalized: true })
+    const unpersonalized = await send(plain.id)
+    assert.match(unpersonalized.turn.prompt, /It has no pull request or scheduling tools\. They are withheld/)
+    assert.match(unpersonalized.sent.notice, /no pull request or scheduling tools\. Access/)
+
+    // The caller's own child inherits its grant, so nothing is announced.
+    const child = await orchestrator.createSession({ userId: "alex", parentSessionId: caller.id })
+    const inside = await send(child.id)
+    assert.equal(inside.run.initiatorUserId, "alex")
+    assert.ok(inside.turn.orchestration)
+    assert.doesNotMatch(inside.turn.prompt, /without the owner's access/)
+    assert.equal(inside.sent.notice, undefined)
   })
 
   it("reports each turn the parent starts in a plain child back to the parent", async (t) => {
@@ -1549,6 +1609,8 @@ describe("bot child sessions", () => {
     const created = await invoke("create_session", { prompt: "Collect Linear issues", operationKey: "worker" })
     assert.ok(!created.result?.isError)
     const sessionId = parseJson(created.result).session.id
+    // A worker that acts for the owner needs no warning about publishing.
+    assert.equal(parseJson(created.result).ownerAccess, undefined)
     await wait(() => turns.length === 2)
     assert.equal(turns[1].sessionId, sessionId)
     // The owner's thread turn gets tools; the worker gets only the task MCP grant under the owner.
@@ -1565,18 +1627,21 @@ describe("bot child sessions", () => {
     ]
     // Workers cannot pass the owner's principal further down.
     const nested = await toolCaller(app, config, store)(turns[1].runId, undefined, "create_session", { prompt: "Nested" })
-    if (!nested.result?.isError) {
-      await wait(() => turns.length === 3)
-      assert.equal((await store.getRun(turns[2].runId))?.initiatorUserId, null)
-      assert.equal(access.mock.calls[2]?.arguments[6], undefined)
-      runs.push({ id: turns[2].runId, parentSessionId: sessionId })
-    }
+    assert.ok(!nested.result?.isError)
+    // The parent learns at creation that this child cannot publish for the owner.
+    assert.equal(parseJson(nested.result).ownerAccess, false)
+    assert.match(parseJson(nested.result).note, /format-patch.*read_attached_file/)
+    await wait(() => turns.length === 3)
+    assert.equal((await store.getRun(turns[2].runId))?.initiatorUserId, null)
+    assert.equal(access.mock.calls[2]?.arguments[6], undefined)
+    runs.push({ id: turns[2].runId, parentSessionId: sessionId })
     // A worker the thread prepares first and starts later gets the same grant.
     const prepared = parseJson((await invoke("create_session", { title: "Showdown", operationKey: "later" })).result)
     assert.equal(prepared.run, null)
     const count = turns.length
     const sent = await invoke("send_message", { sessionId: prepared.session.id, prompt: "Compare models", operationKey: "first" })
     assert.equal(parseJson(sent.result).delivery, "started")
+    assert.equal(parseJson(sent.result).ownerAccess, undefined)
     await wait(() => turns.length === count + 1)
     const preparedTurn = turns[count]
     assert.equal(preparedTurn.sessionId, prepared.session.id)
@@ -1590,7 +1655,7 @@ describe("bot child sessions", () => {
     t.after(close)
     const userId = "user-dev"
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: {
-      name: "Thread", systemPrompt: "Answer in the thread.", harnessId: "codex", maxChildSessions: 3,
+      name: "Thread", systemPrompt: "Answer in the thread.", harnessId: "codex", maxChildSessions: 5,
     } })).json().bot
     const thread = await orchestrator.createSession({ userId, botId: bot.id })
     const pending = new Map<string, () => void>()
@@ -1611,6 +1676,10 @@ describe("bot child sessions", () => {
     const { run } = await orchestrator.startTurn({ userId, sessionId: thread.id, interactive: true, prompt: "Ship it",
       initiator: { source: "slack", userId } })
     await wait(() => pending.has(run.id))
+    const invoke = (name: string, args: Record<string, unknown>) => toolCaller(app, config, store)(run.id, undefined, name, args)
+    const own = { prompt: "Draft the notes", operationKey: "own" }
+    const owned = parseJson((await invoke("create_session", own)).result)
+    assert.equal(owned.ownerAccess, undefined)
     // A teammate steered the owner's live Slack turn. The run keeps the
     // owner as initiator, so only the per-request participant check catches it.
     await store.updateGatewayGrant(`slack:turn:${run.id}:participant:1`, async () => "test-marker")
@@ -1623,7 +1692,23 @@ describe("bot child sessions", () => {
     const childRun = await store.getRun(runId)
     assert.equal(childRun?.initiatorSource, "system")
     assert.equal(childRun?.initiatorUserId ?? null, null)
-    await drainBotTurns(store, pending, [{ id: run.id }, { id: runId, parentSessionId: thread.id }], wait)
+    // Children started now are reported as lacking the owner's access, whether they start at once or are prepared first.
+    const restricted = parseJson((await invoke("create_session", { prompt: "Push the fix", operationKey: "restricted" })).result)
+    const prepared = parseJson((await invoke("create_session", { title: "Later", operationKey: "later" })).result)
+    const sent = parseJson((await invoke("send_message", { sessionId: prepared.session.id, prompt: "Push it", operationKey: "first" })).result)
+    for (const started of [restricted, sent]) {
+      assert.equal(started.ownerAccess, false)
+      assert.match(started.note, /format-patch/)
+      assert.equal((await store.getRun(started.run.id))?.initiatorUserId ?? null, null)
+    }
+    // A retry describes the run it returns, which started with the owner's access before the steer.
+    const retried = parseJson((await invoke("create_session", own)).result)
+    assert.equal(retried.deduplicated, true)
+    assert.equal(retried.run.id, owned.run.id)
+    assert.equal(retried.ownerAccess, undefined)
+    const children = [runId, owned.run.id, restricted.run.id, sent.run.id].map(id => ({ id, parentSessionId: thread.id }))
+    await wait(() => children.every(child => pending.has(child.id)))
+    await drainBotTurns(store, pending, [{ id: run.id }, ...children], wait)
   })
 
   it("lets workers started from the owner's scheduled wake in their bot thread keep the owner's access", async t => {
