@@ -7,7 +7,7 @@ import { api } from "../v2-api"
 import { BotPrivacy } from "./BotChoice"
 import { botSlackKey, useBotSlack } from "./BotSlack"
 import { errorMessage } from "./ManagementUI"
-import { organizationName, sameAudience, ShareAudience, useSharingGroups, type Audience } from "./ShareAudience"
+import { organizationName, sameAudience, ShareAudience, teamNames, useSharingGroups, type Audience } from "./ShareAudience"
 
 type Visibility = NonNullable<Bot["visibility"]>
 type Sharing = Pick<Bot, "visibility" | "sharedTeamIds" | "sharedOrganizationId">
@@ -168,6 +168,12 @@ export function BotAccessSettings({ bot, busy, update, refresh }: {
 
   const who = saved.kind === "teams" ? "These teams" : saved.kind === "organization" ? `Anyone in ${organizationName(saved.id, groups)}` : saved.kind === "everyone" ? "Everyone" : undefined
 
+  // An empty team list has nothing to save, so say who still has access rather than look unshared.
+  const unsaved = draft?.kind === "teams" && !draft.teamIds.length && saved.kind !== "me"
+    ? saved.kind === "teams" ? teamNames(saved.teamIds, groups) : saved.kind === "organization" ? organizationName(saved.id, groups)
+      : { people: "the people you added", "my-team": "your team", everyone: "everyone" }[saved.kind]
+    : undefined
+
   const confirm = (label: string, onConfirm: () => void) => <div className="management-actions">
     <Button size="sm" disabled={busy} onClick={onConfirm}>{label}</Button>
     <Button size="sm" variant="ghost" disabled={busy} onClick={() => { setPending(undefined); setDraft(undefined) }}>Cancel</Button>
@@ -187,6 +193,8 @@ export function BotAccessSettings({ bot, busy, update, refresh }: {
         <button type="button" disabled={busy} onClick={() => void saveSlack({ members: [] })}>Remove</button></p>}
       {slack?.audience === "owner" && access.kind !== "me" && <p className="bot-access-note"><span>In Slack, only you can use it right now.</span>
         <button type="button" disabled={busy} onClick={() => void saveSlack({ audience: "shared" })}>Use this setting in Slack</button></p>}
+      {unsaved && <p className="bot-access-note" role="status"><span>No team is chosen, so nothing has changed. It is still shared with {unsaved}.</span>
+        <button type="button" disabled={busy} onClick={() => { setDraft(undefined); commit({ kind: "me" }) }}>Stop sharing</button></p>}
       {!draft && who && <label className="management-check">
         <input type="checkbox" disabled={busy} checked={editable}
           onChange={event => event.target.checked ? setPending("edit") : setPending({ to: saved, edit: false })} />{who} can edit it too</label>}
