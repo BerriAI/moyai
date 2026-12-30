@@ -1,4 +1,3 @@
-import { isDotSession } from "@moyai/shared"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
@@ -6,6 +5,7 @@ import { z } from "zod"
 import type { Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
+import { reachableSessions } from "../runtime/incognito.js"
 import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
@@ -64,19 +64,20 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
       },
     }, async ({ query, limit = 20, activeSince, offset = 0 }) => {
       try {
-        const all = await store.listSessions(principal)
+        const reachable = await reachableSessions(store, caller, principal)
+        const ids = new Set(reachable.map(session => session.id))
+        // Ask for enough matches that hidden sessions never take a result slot.
+        const hidden = (await store.listSessions(principal)).length - reachable.length
         const since = activeSince ? Date.parse(activeSince) : undefined
         // Every page is cut from one activity-ordered list, so pages neither repeat
         // nor skip a session. The store orders plain listings by last write, which a
         // checkpoint also bumps; rank by the activity time shown to the caller.
-        // Ask for the Dots as extra rows, then drop them, so they never take a result slot.
-        const matches = query
-          ? await store.searchSessions(principal, query, offset + limit + 1 + all.filter(isDotSession).length, activeSince)
-          : all
+        const eligible = query
+          ? (await store.searchSessions(principal, query, offset + limit + 1 + hidden, activeSince)).filter(({ session }) => ids.has(session.id))
+          : reachable
               .filter(session => since === undefined || Date.parse(session.lastActiveAt) >= since)
               .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt) || b.id.localeCompare(a.id))
               .map(session => ({ session, match: null }))
-        const eligible = matches.filter(({ session }) => !isDotSession(session))
         const sessions = eligible.slice(offset, offset + limit).map(({ session, match }) => ({
           ...listedSession(session, caller.id),
           ...(match && query ? { match: snippet(match, query) } : {}),
@@ -96,8 +97,8 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
       },
     }, async ({ sessionId, limit = 40, beforeSeq }) => {
       try {
-        const target = await store.getSession(sessionId)
-        if (!target || isDotSession(target) || target.userId !== principal) {
+        const target = (await reachableSessions(store, caller, principal)).find(session => session.id === sessionId)
+        if (!target) {
           return terminalSessionLookup()
         }
         // One extra row and character tell us if there is another page or a truncated message.

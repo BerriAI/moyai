@@ -1,36 +1,18 @@
 import React from "react"
-import type { Bot, OutcomeDetail, OutcomeMetric, OutcomePanel, OutcomePost, OutcomeSummary } from "@moyai/shared"
-import { ArrowLeft, CornerDownRight, Loader2, Pause, Play, Plus, Target, Trash2, Zap } from "lucide-react"
+import type { OutcomeDetail, OutcomeMetric, OutcomePanel, OutcomePost, OutcomeSummary } from "@moyai/shared"
+import { ArrowLeft, CornerDownRight, Loader2, Pause, Play, Target, Trash2, Zap } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import { automationScheduleLabel } from "./automationState"
+import { EmptyState, ErrorNotice, ManagementDialog, errorMessage } from "./ManagementUI"
 import { Markdown } from "./Markdown"
+import { formatMetric, isPercent, shortDate } from "./outcomeNumbers"
 import "./outcomes.css"
 
 type Tab = "overview" | "dashboards" | "feed" | "sessions"
 const SERIES = ["var(--outcome-s1)", "var(--outcome-s2)", "var(--outcome-s3)", "var(--outcome-s4)"]
-const CADENCES = [
-  ["Every day at 9:00", "0 9 * * *"],
-  ["Weekdays at 9:00", "0 9 * * 1-5"],
-  ["Every 3 days at 9:00", "0 9 */3 * *"],
-  ["Every Monday at 9:00", "0 9 * * 1"],
-  ["Every 4 hours", "0 */4 * * *"],
-] as const
 export const KIND_LABEL: Record<OutcomePost["kind"], string> = { update: "Update", finding: "Finding", blocked: "Blocked", win: "Win", lesson: "Lesson" }
 const STATE_LABEL = { active: "Working", paused: "Paused", done: "Done" } as const
-
-function isPercent(unit: string) { return unit.includes("%") || unit.toLowerCase().includes("percent") }
-
-export function formatMetric(value: number | null | undefined, unit = ""): string {
-  if (value == null || !Number.isFinite(value)) return "—"
-  if (isPercent(unit)) return `${value > 0 ? "+" : ""}${value.toFixed(1)}%`
-  const abs = Math.abs(value)
-  const suffix = unit && !/^(count|downloads?|#)$/i.test(unit) ? ` ${unit}` : ""
-  if (abs >= 1e9) return `${(value / 1e9).toFixed(2)}B${suffix}`
-  if (abs >= 1e6) return `${(value / 1e6).toFixed(1)}M${suffix}`
-  if (abs >= 1e4) return `${(value / 1e3).toFixed(1)}k${suffix}`
-  return `${Number.isInteger(value) ? value.toLocaleString() : value.toFixed(2)}${suffix}`
-}
 
 // Axis labels sit on round steps, so drop the ".0" and abbreviate thousands too.
 function axisLabel(value: number, unit: string) {
@@ -40,15 +22,6 @@ function axisLabel(value: number, unit: string) {
 
 function dateTime(value: string) {
   return new Date(value).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
-}
-
-export function shortDate(date: string) {
-  const value = new Date(date.length === 10 ? `${date}T00:00:00Z` : date)
-  return Number.isNaN(value.getTime()) ? date : value.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: date.length === 10 ? "UTC" : undefined })
-}
-
-function cadenceLabel(cron: string) {
-  return CADENCES.find(([, value]) => value === cron)?.[0] ?? `Custom · ${cron}`
 }
 
 // Change vs the previous point: percentage points for % metrics, percent otherwise.
@@ -255,7 +228,7 @@ function Post({ post, metrics, onOpenSession }: { post: OutcomePost; metrics: Ma
 function Feed({ posts, metrics, onOpenSession, clamp = false }: {
   posts: OutcomePost[]; metrics: Map<string, OutcomeMetric>; onOpenSession: (id: string) => void; clamp?: boolean
 }) {
-  if (!posts.length) return <p className="management-muted">Nothing posted yet. The bot posts after its first check-in.</p>
+  if (!posts.length) return <p className="management-muted">No updates. New progress is in the bot’s chat.</p>
   let last = ""
   return <div className={`outcome-feed${clamp ? " outcome-clamp" : ""}`}>
     {posts.map(post => {
@@ -284,7 +257,7 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
     return () => window.clearInterval(timer)
   }, [load])
 
-  if (error && !detail) return <><button className="outcome-back" onClick={onBack}><ArrowLeft size={14} />All Bots</button><ErrorNotice>{error}</ErrorNotice></>
+  if (error && !detail) return <><button className="outcome-back" onClick={onBack}><ArrowLeft size={14} />Back to bots</button><ErrorNotice>{error}</ErrorNotice></>
   if (!detail) return <p className="management-muted" role="status">Loading outcome…</p>
   const { outcome, data, feed, sessions } = detail
   const metrics = new Map(data.metrics.map(m => [m.id, m]))
@@ -297,23 +270,23 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
 
   return <>
     <div>
-      <button className="outcome-back" onClick={onBack}><ArrowLeft size={14} />All Bots</button>
+      <button className="outcome-back" onClick={onBack}><ArrowLeft size={14} />Back to bots</button>
       <div className="outcome-head">
         <div>
           <h1>{outcome.statement}</h1>
           <p>
-            Owned by {detail.botName ?? "a deleted bot"} · {cadenceLabel(outcome.cronExpression)} ({outcome.timezone})
+            Owned by {detail.botName ?? "a deleted bot"} {outcome.cronExpression && <> · {automationScheduleLabel({ triggerType: "cron", webhookProvider: null, cronExpression: outcome.cronExpression })} ({outcome.timezone})</>}
             {detail.nextRunAt && <> · next check-in {dateTime(detail.nextRunAt)}</>}
           </p>
         </div>
         <span className="outcome-state" data-state={outcome.state}>{STATE_LABEL[outcome.state]}</span>
-        <Button variant="outline" size="sm" disabled={Boolean(busy) || outcome.state !== "active"}
+        {outcome.automationId && <Button variant="outline" size="sm" disabled={Boolean(busy) || outcome.state !== "active"}
           onClick={() => void act("run", async () => {
             const started = await api.runOutcome(outcome.id)
             if (started.sessionId) onOpenSession(started.sessionId)
           })}>
           {busy === "run" ? <Loader2 className="spinning" size={14} /> : <Zap size={14} />}Check in now
-        </Button>
+        </Button>}
         <Button variant="outline" size="sm" disabled={Boolean(busy) || outcome.state === "done"}
           onClick={() => void act("state", () => api.updateOutcome(outcome.id, { state: outcome.state === "active" ? "paused" : "active" }))}>
           {outcome.state === "active" ? <><Pause size={14} />Pause</> : <><Play size={14} />Resume</>}
@@ -335,7 +308,7 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
           {busy === "delete" ? "Deleting…" : "Delete outcome"}
         </Button>
       </>}>
-      <p>{detail.botName ?? "The bot"} stops checking in, and its metrics, dashboards and feed are removed. Sessions it started are kept.</p>
+      <p>Its numbers, dashboards and updates are removed. The bot and its sessions stay.</p>
     </ManagementDialog>
     <div className="outcome-tabs" role="tablist">
       {(["overview", "dashboards", "feed", "sessions"] as const).map(name => <button key={name} role="tab" aria-selected={tab === name} onClick={() => setTab(name)}>
@@ -361,10 +334,10 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
             <Chart metrics={[primary]} kind="line" width={700} height={200} />
             <p className="outcome-how">How it's measured, in the bot's words: {primary.howComputed}</p>
           </div>}
-          {!primary && <p className="outcome-how">The bot defines its own metrics on its first check-in.{sessions.length ? "" : " Use “Check in now” to start it."}</p>}
+          {!primary && <p className="outcome-how">No number yet. Ask the bot what it should track.</p>}
         </section>
         {data.dashboards.length > 0 && <section className="outcome-card">
-          <h2>Dashboards it maintains</h2>
+          <h2>Dashboards</h2>
           <div className="outcome-dashlist">
             {data.dashboards.map(d => <button key={d.id} onClick={() => { setDashboard(d.id); setTab("dashboards") }}>
               <strong>{d.title}</strong><small>{plural(d.panels.length, "panel")} · revision {d.revision} · updated {shortDate(d.updatedAt)}</small>
@@ -382,13 +355,12 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
     {tab === "dashboards" && (current ? <>
       <div className="outcome-chips">
         {data.dashboards.map(d => <button key={d.id} aria-pressed={d.id === current.id} onClick={() => setDashboard(d.id)}>{d.title}</button>)}
-        <span className="management-muted" style={{ marginLeft: "auto" }}>Built and kept up to date by the bot</span>
-      </div>
+              </div>
       {current.description && <p className="management-muted">{current.description} · revision {current.revision}, updated {shortDate(current.updatedAt)}</p>}
       <div className="outcome-panels">
         {layoutPanels(current.panels).map(({ panel, span }, i) => <Panel key={i} panel={panel} span={span} metrics={metrics} />)}
       </div>
-    </> : <EmptyState icon={Target} title="No dashboards yet" description="The bot builds its own dashboards as it learns what to track." />)}
+    </> : <EmptyState icon={Target} title="No dashboards" description="The outcome beside the bot’s chat shows its number." />)}
 
     {tab === "feed" && <section className="outcome-card">
       <div className="outcome-chips" style={{ marginBottom: 6 }}>
@@ -397,7 +369,6 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
         </button>)}
       </div>
       <Feed posts={feed.filter(p => kind === "all" || p.kind === kind)} metrics={metrics} onOpenSession={onOpenSession} />
-      <p className="outcome-how">Other sessions and bots can read this feed with the read_feed tool.</p>
     </section>}
 
     {tab === "sessions" && (sessions.length ? <section className="outcome-card">
@@ -413,63 +384,7 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
   </>
 }
 
-export function NewOutcome({ open, botId: initialBotId = "", onOpenChange, onCreated }: {
-  open: boolean; botId?: string; onOpenChange: (open: boolean) => void; onCreated: (id: string) => void
-}) {
-  const [bots, setBots] = React.useState<Bot[]>()
-  const [statement, setStatement] = React.useState("")
-  const [botId, setBotId] = React.useState(initialBotId)
-  const [cron, setCron] = React.useState<string>(CADENCES[0][1])
-  const [error, setError] = React.useState("")
-  const [saving, setSaving] = React.useState(false)
-  React.useEffect(() => {
-    if (!open) return
-    if (initialBotId) setBotId(initialBotId)
-    api.listBots("mine").then(({ bots }) => {
-      const usable = bots.filter(bot => bot.enabled)
-      setBots(usable)
-      setBotId(current => current || usable[0]?.id || "")
-    }).catch(err => setError(errorMessage(err)))
-  }, [open])
-  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault()
-    setSaving(true)
-    try {
-      const { outcome } = await api.createOutcome({ statement, botId, cronExpression: cron, timezone })
-      setStatement("")
-      onCreated(outcome.id)
-    } catch (err) { setError(errorMessage(err)) } finally { setSaving(false) }
-  }
-  return <ManagementDialog open={open} onOpenChange={value => { if (!saving) onOpenChange(value) }}
-    title="New outcome" description="Say what you want, the way you'd tell a teammate. The bot decides how to measure it and keeps working on it."
-    footer={<>
-      <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={saving}>Cancel</Button>
-      <Button type="submit" form="outcome-form" disabled={saving || !statement.trim() || !botId}>
-        {saving && <Loader2 className="spinning" size={14} />}Start
-      </Button>
-    </>}>
-    <form id="outcome-form" className="outcome-form" onSubmit={submit}>
-      {error && <ErrorNotice>{error}</ErrorNotice>}
-      <Field label="Outcome"><textarea required maxLength={2000} placeholder="Increase OSS downloads by 10% month over month"
-        value={statement} onChange={event => setStatement(event.target.value)} /></Field>
-      <div className="outcome-form-row">
-        <Field label="Bot" hint={bots && !bots.length ? "Create a bot first in All Bots." : "Runs with this bot's model, instructions and tools."}>
-          <select className="management-input" required value={botId} onChange={event => setBotId(event.target.value)} disabled={!bots?.length}>
-            {bots?.map(bot => <option key={bot.id} value={bot.id}>{bot.name}</option>)}
-          </select>
-        </Field>
-        <Field label="Check in" hint={`Times are ${timezone}.`}>
-          <select className="management-input" value={cron} onChange={event => setCron(event.target.value)}>
-            {CADENCES.map(([label, value]) => <option key={value} value={value}>{label}</option>)}
-          </select>
-        </Field>
-      </div>
-    </form>
-  </ManagementDialog>
-}
-
-// Outcomes live on the bots page: each one is a result a bot owns and reports on.
+// A bot's outcome lives beside its chat. This page keeps the dashboards and updates bots wrote before that.
 export function OutcomeDetailPanel({ id, onBack, onOpenSession }: { id: string; onBack: () => void; onOpenSession: (id: string) => void }) {
   return <div className="management-panel outcomes-panel"><div className="panel-content">
     <OutcomeView id={id} onBack={onBack} onOpenSession={onOpenSession} />
@@ -485,26 +400,4 @@ export function useOutcomes(accountId: string | undefined) {
   }, [accountId])
   React.useEffect(() => { void load() }, [load])
   return { outcomes, error, reload: load }
-}
-
-// A bot's outcomes, shown under its row on the bots page.
-export function BotOutcomeRows({ outcomes, onSelect, showBot = false }: {
-  outcomes: OutcomeSummary[]; onSelect: (id: string) => void; showBot?: boolean
-}) {
-  if (!outcomes.length) return null
-  return <ul className="bot-outcomes outcomes-panel" aria-label="Outcomes">
-    {outcomes.map(outcome => <li key={outcome.id}><button className="bot-outcome" onClick={() => onSelect(outcome.id)}>
-      <Target size={14} aria-hidden />
-      <span className="bot-outcome-copy">
-        <strong>{outcome.statement}</strong>
-        <small>{showBot ? `${outcome.botName ?? "Deleted bot"} · ` : ""}{cadenceLabel(outcome.cronExpression)} · {outcome.lastPostAt ? `last post ${shortDate(outcome.lastPostAt)}` : "no posts yet"}</small>
-      </span>
-      <span className="outcome-metric">{outcome.primary
-        ? <><b>{formatMetric(outcome.primary.latest?.value, outcome.primary.unit)}</b>
-          {outcome.primary.target != null && <small> / {formatMetric(outcome.primary.target, outcome.primary.unit)}</small>}
-          <small className="bot-outcome-metric-name">{outcome.primary.name}</small></>
-        : <small>No metric yet</small>}</span>
-      <span className="outcome-state" data-state={outcome.state}>{STATE_LABEL[outcome.state]}</span>
-    </button></li>)}
-  </ul>
 }

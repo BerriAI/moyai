@@ -136,6 +136,8 @@ export function registerProxyApiAuthentication(
     if (request.method === "POST" && path === "/api/internal/orchestration/:runId") return
     if (path === "/api/internal/delegation/:runId") return
     if (request.method === "POST" && path === "/api/internal/github/credential") return
+    // The gh CLI relay authenticates the turn's sealed run grant; its handler rejects a missing or unknown one.
+    if (path === "/api/internal/github/api/*") return
     if (request.method === "GET" && path === "/api/internal/git/:owner/:repo/info/refs") return
     if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-upload-pack") return
     if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-receive-pack") return
@@ -158,6 +160,13 @@ export function registerProxyApiAuthentication(
 
 /** Organization credentials require an identity-aware proxy, never the dev login. */
 export function validateDeploymentAuth(config: AppConfig): void {
+  if (config.localWorkspace) {
+    const loopback = new Set(["127.0.0.1", "localhost", "::1", "[::1]"])
+    if (!loopback.has(config.host) || !loopback.has(new URL(applicationOrigin(config)).hostname)
+      || !["dev", "litellm"].includes(config.authMode)) {
+      throw new Error("MOYAI_LOCAL_WORKSPACE requires a loopback host and public URL with dev or litellm authentication.")
+    }
+  }
   const githubConfigured = [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey]
     .every((value) => Boolean(value?.trim()))
   if (githubConfigured && config.authMode !== "proxy") {

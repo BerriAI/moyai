@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { assertSnapshot } from "./snapshot.js"
 import { Readable } from "node:stream"
 import type pg from "pg"
 import { sql } from "drizzle-orm"
@@ -166,6 +167,16 @@ export class PostgresMedia implements MediaStore {
 type MemoryFile = { media: MediaRecord; requestKey: string; bytes?: Buffer; published: boolean }
 
 export class MemoryMedia implements MediaStore {
+  snapshot() {
+    return { sessions: new Map([...this.sessions].map(([id, files]) => [id,
+      new Map([...files].filter(([, file]) => file.bytes))])) }
+  }
+
+  restore(snapshot: unknown) {
+    assertSnapshot(this.snapshot(), snapshot)
+    this.sessions = snapshot.sessions
+  }
+
   private sessions = new Map<string, Map<string, MemoryFile>>()
 
   // Reserve the request before streaming, so overlapping uploads share the session's map and the same request

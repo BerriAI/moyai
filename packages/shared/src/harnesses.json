@@ -26,7 +26,8 @@
       "permissionMode": "yolo",
       "env": {
         "MCP_TOOL_TIMEOUT": "900000",
-        "CLAUDE_CODE_EFFORT_LEVEL": "medium"
+        "CLAUDE_CODE_EFFORT_LEVEL": "medium",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
       }
     }
   },

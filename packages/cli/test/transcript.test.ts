@@ -83,18 +83,22 @@ test("measures and wraps colored and wide text", () => {
   assert.equal(truncate("abcdef", 4), "abc…")
 })
 
-test("draws the startup panel to fit the terminal", () => {
+test("fits the welcome and brand to the space above the composer", () => {
   const recent = [{ id: "sess-1", title: "fix the retry test", status: "idle", lastActiveAt: "2026-01-01T10:00:00Z" }] as Session[]
   const info = { version: "0.1.0", name: "Ada Lovelace", email: "ada@example.com", host: "moyai.example.com", recent, now: Date.parse("2026-01-01T12:00:00Z") }
-  const wide = welcome(plain, { ...info, columns: 100 }).slice(0, -1)
-  assert.match(wide[0], /^╭─── Moyai v0\.1\.0 ─+╮$/)
-  assert.deepEqual([...new Set(wide.map(width))], [96])
-  assert.ok(wide.some(row => row.includes("Welcome back Ada!")))
+  for (const [columns, rows] of [[119, 36], [79, 20], [39, 12], [19, 4], [7, 2]]) {
+    for (const theme of [plain, createTheme(true)]) {
+      const rendered = welcome(theme, { ...info, columns, rows })
+      assert.ok(rendered.length <= rows)
+      assert.ok(rendered.every(row => width(row) <= columns))
+      assert.ok(rendered.some(row => stripAnsi(row).includes("Moyai")))
+    }
+  }
+  const wide = welcome(plain, { ...info, columns: 119, rows: 36 })
+  assert.ok(wide.some(row => row.includes("Welcome back, Ada.")))
   assert.ok(wide.some(row => row.includes("2h ago  fix the retry test")))
-  assert.deepEqual([...new Set(welcome(createTheme(true), { ...info, columns: 100 }).slice(0, -1).map(width))], [96])
-  const narrow = welcome(plain, { ...info, columns: 40 }).slice(0, -1)
-  assert.deepEqual([...new Set(narrow.map(width))], [39])
-  assert.ok(!narrow.some(row => row.includes("Recent sessions")))
+  assert.ok(wide.some(row => row.includes("█")))
+  assert.ok(welcome(plain, { ...info, columns: 79, rows: 20 }).some(row => row.includes("█")))
 })
 
 test("shows the session title under the input, sharing the row with the model", t => {

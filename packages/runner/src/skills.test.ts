@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { readFile, stat } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { it } from "node:test"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { zipSync, strToU8 } from "fflate"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
@@ -10,6 +12,7 @@ import { DEFAULT_HARNESSES, RunnerTurnRequestSchema } from "@moyai/shared"
 import { turnMcpServers } from "./acp-bridge.js"
 import { agentDirectoryMode, agentFileMode } from "./agent-isolation.js"
 import { registerSkills } from "./skills.js"
+import { registerRunnerHttpTelemetry } from "./telemetry.js"
 
 const ref = { name: "handoff", id: "one", version: "1", updatedAt: null }
 const archive = Buffer.from(zipSync({ "SKILL.md": strToU8("Use notes.txt"), "notes.txt": strToU8("Test notes") }))
@@ -105,6 +108,8 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   assert.equal(missing.isError, true)
   assert.doesNotMatch(JSON.stringify(missing), /upstream detail|example-skills/)
   assert.match((missing.content as { text: string }[])[0].text, /^Moyai tool error: skills\.not_found\n[^]*search_skills/)
+  // A 404 also covers a private skill, so the agent is told sharing is the way out, not another load.
+  assert.match((missing.content as { text: string }[])[0].text, /private and not shared with this account[^]*owner has to share it/)
   const classified = async (name: string, pattern: RegExp) => {
     const failure = await client.callTool({ name: "load_skill", arguments: { name } })
     assert.equal(failure.isError, true)
@@ -159,7 +164,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   const warnings: string[] = []
   const failed = await skills.begin(selected, new AbortController().signal, message => warnings.push(message))
   assert.deepEqual(warnings, ["Couldn’t load /handoff. Select it again or send without it."])
-  assert.match(failed!.prompt, /skill \/handoff failed to load.*\n\nUser request:\nPrepare a handoff/s)
+  assert.match(failed!.prompt, /skill \/handoff failed to load.*Say so to the user in text before your next tool call\.\n\nUser request:\nPrepare a handoff/s)
   assert.doesNotMatch(failed!.prompt + warnings.join(" "), /upstream detail|example-skills/)
   assert.ok(failed?.skillServer)
   await skills.end()
@@ -184,10 +189,13 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   let statuses: number[] = []
   let disconnect = false
   let discoveryUnavailable = false
+  let denied: { detail?: string } | undefined
+  let rejected: { status: number; detail?: string; retryAfter?: string } | undefined
   app.post("/api/internal/gateway/v1/management", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer test-management")
     const body = request.body as { group: string }
     if (body.group === "discover") {
+      if (denied) return reply.code(403).send(denied)
       if (discoveryUnavailable) {
         discoveryUnavailable = false
         return reply.code(503).send({ error: "Unavailable" })
@@ -203,6 +211,10 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
     }
     const status = statuses.shift()
     if (status) return reply.code(status).send({ error: "Unavailable" })
+    if (rejected) {
+      if (rejected.retryAfter) reply.header("retry-after", rejected.retryAfter)
+      return reply.code(rejected.status).send({ error: "Gateway rejected the action.", detail: rejected.detail })
+    }
     if (allowed.includes("scan_submission")) return reply.code(503).send({ detail: "Security scanning is not configured" })
     if (allowed.some(action => /^download(?:$|_)/.test(action))) return reply.type("application/zip").send(archive)
     return reply.send({ status: "pending_review" })
@@ -233,6 +245,48 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.match(JSON.stringify(await mcpSchema()), /"approve"/)
   const create = { action: "create", server: { server_name: "docs", url: "https://example.org/mcp" } }
   const manage = (operation = create) => client.callTool({ name: "manage_mcp", arguments: { operation } })
+  await t.test("reports a discovery denial at call time without advertising either management tool", async () => {
+    try {
+      for (const [body, expected] of [
+        [{ detail: "This account cannot manage gateway MCP servers" },
+          "HTTP 403: This account cannot manage gateway MCP servers\nCheck your gateway permissions. Do not repeat this call unchanged."],
+        [{}, "Gateway returned HTTP 403. Check your gateway permissions. Do not repeat this call unchanged."],
+      ] as const) {
+        assert.ok(await mcpSchema())
+        denied = body
+        const result = await manage()
+        assert.equal(result.isError, true)
+        assert.deepEqual(result.content, [{ type: "text", text: "Moyai tool error: skills.management_access_denied\n" + expected +
+          "\nUse already-connected MCP tools, or ask a gateway admin for management access." }])
+        const names = (await client.listTools()).tools.map(tool => tool.name)
+        assert.deepEqual(names, ["search_skills", "load_skill"])
+        denied = undefined
+      }
+      assert.equal(calls.length, 0)
+    } finally {
+      denied = undefined
+    }
+  })
+  await t.test("suggests supported alternatives after management permissions are revoked", async () => {
+    try {
+      assert.ok(await mcpSchema())
+      assert.ok(await schema())
+      allowed = mcp = []
+      for (const [result, explanation] of [
+        [await manage(), /lacks gateway MCP management permissions.*already-connected MCP tools/s],
+        [await client.callTool({ name: "manage_skills", arguments: { operation: { action: "upload" } } }),
+          /lacks Skills Hub management permissions.*search_skills.*load_skill/s],
+      ] as const) {
+        assert.equal(result.isError, true)
+        assert.match(JSON.stringify(result.content), /Moyai tool error: mcp\.tool_unavailable/)
+        assert.match(JSON.stringify(result.content), explanation)
+      }
+      assert.equal(calls.length, 0)
+    } finally {
+      allowed = ["upload", "get"]
+      mcp = ["create", "approve"]
+    }
+  })
   assert.ok((await manage({ ...create, server: { server_name: "blender", url: "https://github.com/blender/blender" } })).isError)
   assert.equal(calls.length, 0)
   assert.equal((await manage()).isError, false)
@@ -252,10 +306,42 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.doesNotMatch(JSON.stringify(await schema()), /"upload"/)
   assert.ok((await invoke()).isError)
   assert.deepEqual(calls, [{ group: "skills", operation }])
+  await t.test("types each rejected management call and says not to repeat it unchanged", async () => {
+    allowed = ["upload"]
+    try {
+      for (const [response, errorClass, guidance] of [
+        [{ status: 429, detail: "Skills Hub allows 10 uploads or imports per minute per user", retryAfter: "60" },
+          "rate_limited", /Retry after 60 seconds, not sooner\..*one at a time/],
+        [{ status: 429, retryAfter: new Date(Date.now() + 90_000).toUTCString() }, "rate_limited", /Retry after (?:8\d|9\d) seconds/],
+        [{ status: 429 }, "rate_limited", /Wait before retrying\./],
+        [{ status: 400 }, "invalid_request", /Do not repeat this call unchanged/],
+        [{ status: 422, detail: "Unable to download the repository at the requested ref" }, "invalid_request", /Do not repeat this call unchanged/],
+        [{ status: 409, detail: "A skill named notes already exists" }, "conflict", /Do not repeat this call unchanged.*update/],
+        [{ status: 401 }, "access_denied", /Sign in with SSO again/],
+        [{ status: 403, detail: "Not allowed" }, "access_denied", /Do not repeat this call unchanged/],
+        [{ status: 404, detail: "Skill not found" }, "not_found", /Do not repeat this call unchanged/],
+        [{ status: 500 }, "failed", /Check the current gateway state before retrying/],
+      ] as const) {
+        rejected = response
+        const before: number = calls.length
+        const result = await client.callTool({ name: "manage_skills", arguments: { operation } })
+        const text = (result.content as { text: string }[])[0].text
+        assert.equal(result.isError, true)
+        assert.ok(text.startsWith("Moyai tool error: skills.management_" + errorClass + "\n"), text)
+        assert.match(text, new RegExp("HTTP " + response.status + "\\b"))
+        if ("detail" in response) assert.ok(text.includes(response.detail), text)
+        assert.match(text.replaceAll("\n", " "), guidance)
+        assert.equal(calls.length, before + 1)
+      }
+    } finally {
+      rejected = undefined
+    }
+  })
   allowed = ["scan_submission"]
   const scan = await client.callTool({ name: "manage_skills", arguments: { operation: { action: "scan_submission", submission_id: "pending" } } })
   assert.equal(scan.isError, true)
-  assert.deepEqual(scan.content, [{ type: "text", text: "HTTP 503: Security scanning is not configured" }])
+  assert.deepEqual(scan.content, [{ type: "text", text: "Moyai tool error: skills.management_network_error\n" +
+    "HTTP 503: Security scanning is not configured\nCheck the current gateway state before retrying." }])
   await t.test("retries transient Skills reads once and preserves status without retrying writes", async () => {
     allowed = ["list", "get", "upload"]
     const call = (operation: object) => client.callTool({ name: "manage_skills", arguments: { operation } })
@@ -314,4 +400,68 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.equal(await schema(), undefined)
   await skills.end()
   await assert.rejects(stat(path), { code: "ENOENT" })
+})
+
+it("records sanitized relay status and transport error attributes on the active span", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => {
+    await provider.shutdown()
+    trace.disable()
+  })
+
+  const app = Fastify()
+  let mode: "502" | "reset" = "502"
+  app.post("/api/internal/gateway/v1/skills", async (_request, reply) => {
+    if (mode === "502") return reply.code(502).send("sensitive upstream detail")
+    reply.hijack()
+    reply.raw.destroy()
+    return reply
+  })
+  const root = await app.listen({ port: 0, host: "localhost" })
+  t.after(() => app.close())
+
+  const runner = Fastify()
+  registerRunnerHttpTelemetry(runner)
+  const previous = process.env.MOYAI_INTERNAL_URL
+  process.env.MOYAI_INTERNAL_URL = root + "/"
+  const skills = registerSkills(runner)
+  if (previous === undefined) delete process.env.MOYAI_INTERNAL_URL
+  else process.env.MOYAI_INTERNAL_URL = previous
+  t.after(async () => { await skills.end(); await runner.close() })
+  await runner.listen({ port: 0, host: "localhost" })
+
+  const request = RunnerTurnRequestSchema.parse({
+    sessionId: "diag", runId: "r1", writerEpoch: 1, prompt: "Check skills",
+    harness: DEFAULT_HARNESSES[0], modelId: "test", gatewayApiKey: "example-model",
+    gatewayBaseUrl: root + "/api/internal/gateway/v1",
+    attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "diag", "x-moyai-run-id": "r1", "x-moyai-harness-id": "claude-code" },
+    skills: { token: "example-skills", selected: [] },
+  })
+  const started = await skills.begin(request, new AbortController().signal)
+  const local = started!.skillServer!
+  const client = new Client({ name: "test", version: "1" })
+  t.after(() => client.close())
+  await client.connect(new StreamableHTTPClientTransport(new URL(local.url), {
+    requestInit: { headers: { authorization: "Bearer " + local.token } },
+  }))
+
+  exporter.reset()
+  await client.callTool({ name: "search_skills", arguments: { query: "ydrive" } })
+  const statusSpan = exporter.getFinishedSpans().find(s => s.name === "POST /skills/mcp")
+  assert.equal(statusSpan?.attributes["moyai.skills.relay_status"], 502)
+
+  exporter.reset()
+  const browseResult = await client.callTool({ name: "search_skills", arguments: { query: "" } })
+  assert.notEqual(browseResult.isError, true)
+  const browseSpan = exporter.getFinishedSpans().find(s => s.name === "POST /skills/mcp")
+  assert.equal(browseSpan?.attributes["moyai.skills.relay_status"], 502)
+
+  mode = "reset"
+  exporter.reset()
+  await client.callTool({ name: "search_skills", arguments: { query: "ydrive" } })
+  const resetSpan = exporter.getFinishedSpans().find(s => s.name === "POST /skills/mcp")
+  assert.equal(resetSpan?.attributes["moyai.skills.transport_error"], "TypeError")
+  assert.ok(typeof resetSpan?.attributes["moyai.skills.transport_code"] === "string")
 })

@@ -36,6 +36,16 @@ export function sharedMediaType(head: Uint8Array): SharedMediaType | undefined {
   if (text.startsWith("\x1a\x45\xdf\xa3") && webmDocType.test(text)) return "video/webm"
 }
 
+/** Types the file panel plays or draws from a workspace path. Images have their own route. */
+export const WORKSPACE_MEDIA_TYPES = ["application/pdf", "video/mp4", "video/webm"] as const
+export type WorkspaceMediaType = (typeof WORKSPACE_MEDIA_TYPES)[number]
+
+export function workspaceMediaType(head: Uint8Array): WorkspaceMediaType | undefined {
+  if (String.fromCharCode(...head.subarray(0, 5)) === "%PDF-") return "application/pdf"
+  const type = sharedMediaType(head)
+  return type === "video/mp4" || type === "video/webm" ? type : undefined
+}
+
 export function sharedMediaInfo(type: SharedMediaType) {
   const { kind, extension } = types[type]
   return { kind, extension, maxBytes: kind === "video" ? MAX_SHARED_VIDEO_BYTES : MAX_SHARED_IMAGE_BYTES }

@@ -15,6 +15,7 @@ import { LiteLLMGateway } from "./litellm.js"
 import { GatewayLogin, SignInRequired } from "./login.js"
 import { GatewaySettings } from "./settings.js"
 import { AccountLogin } from "../auth/account-login.js"
+import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import { Accounts, directoryId } from "../auth/accounts.js"
 import type { Store } from "../db/store.js"
 
@@ -205,6 +206,45 @@ describe("delegated LiteLLM sign-in", () => {
     const second = await signIn()
     const me = (await server.app.inject({ url: "/api/me", cookies: second })).json().user
     assert.deepEqual([me.role, me.teamId], ["admin", "finance"])
+  })
+
+  it("automatically makes the local workspace's first gateway sign-in its admin", async t => {
+    const origin = "http://127.0.0.1:8787"
+    const local = { ...config, host: "127.0.0.1", publicUrl: origin, localWorkspace: true,
+      gatewayLoginRegistration: JSON.stringify({ issuer, gateway: issuer, callback: `${origin}/auth/litellm/callback`,
+        authorize: `${issuer}/authorize`, client_id: "test-client" }) }
+    const server = await createServer({ config: local })
+    t.after(() => server.close())
+    let person = "one"
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ...token, user_id: person }))
+    const signIn = async () => {
+      const start = await server.app.inject({ method: "POST", url: "/api/auth/litellm/start", headers: { origin } })
+      assert.equal(start.statusCode, 200)
+      const authorization = new URL(start.json().url)
+      const raw = start.headers["set-cookie"]
+      const flow = (Array.isArray(raw) ? raw : [raw]).find(value => value?.startsWith("moyai_gateway_login="))!
+      const callback = await server.app.inject({ url: `/auth/litellm/callback?code=code&state=${authorization.searchParams.get("state")}`,
+        cookies: { moyai_gateway_login: flow.split(";")[0]!.slice("moyai_gateway_login=".length) } })
+      assert.equal(callback.headers.location, "/")
+      const cookies = callback.headers["set-cookie"]
+      const session = (Array.isArray(cookies) ? cookies : [cookies]).find(value => value?.startsWith("moyai_session="))!
+      assert.ok(session)
+      return { moyai_session: session.split(";")[0]!.slice("moyai_session=".length) }
+    }
+    const options = (await server.app.inject({ url: "/api/auth/config" })).json()
+    assert.equal(options.localWorkspace, true)
+    assert.equal(options.setupRequired, false)
+    assert.equal((await server.app.inject({ url: "/api/me" })).statusCode, 401)
+    const first = await signIn()
+    assert.equal(await server.store.hasActiveAdmin(), true, "the callback initializes the owner before returning to the app")
+    const me = (await server.app.inject({ url: "/api/me", cookies: first })).json().user
+    assert.equal(me.role, "admin")
+    assert.equal(me.teamId, "engineering")
+    assert.equal((await server.app.inject({ url: "/api/auth/config" })).json().setupRequired, false)
+    person = "two"
+    const second = await signIn()
+    assert.equal((await server.app.inject({ url: "/api/me", cookies: second })).json().user.role, "member")
+    assert.equal((await server.store.listUsers()).filter(user => user.role === "admin").length, 1)
   })
 
   it("resolves password accounts for background work alongside LiteLLM sign-ins", async () => {
@@ -537,6 +577,43 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal(turn.computerKey, undefined)
       assert.equal(turn.skills, undefined)
     }
+  })
+
+  it("leaves an unpersonalized chat without its owner's memory, preferences and connections", async t => {
+    const { app, store, orchestrator, userId, task } = await taskMcpFixture(t)
+    await writeResponsePreference(store, userId, "Answer in haiku")
+    await writeOrganizationInstructions(store, "Cite sources")
+    const slack = t.mock.method(orchestrator.credentials.slack, "forTurn", async () => ({ slackToken: "slack" }))
+    const vault = t.mock.method(orchestrator.credentials.onePassword, "forTurn", async () => "vault")
+    const turn = async (unpersonalized: boolean) => {
+      const session = await orchestrator.createSession({ userId, incognito: true, unpersonalized })
+      await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: true, initiator: { source: "web", userId } })
+      return task(session.id, true)
+    }
+    const usual = await turn(false)
+    assert.match(usual.prompt, /Answer in haiku/)
+    assert.ok(usual.gatewayMcpToken && usual.skills && usual.sessionLookup && usual.slackToken && usual.onePasswordGrant)
+    const calls = [slack.mock.callCount(), vault.mock.callCount()]
+
+    const clean = await turn(true)
+    assert.doesNotMatch(clean.prompt, /Answer in haiku/)
+    assert.match(clean.prompt, /Cite sources/)
+    assert.match(clean.prompt, /started this chat as unpersonalized/)
+    for (const key of ["gatewayMcpToken", "skills", "sessionLookup", "slackToken", "onePasswordGrant", "knowledge"] as const) {
+      assert.equal(clean[key], undefined, key)
+    }
+    assert.deepEqual([slack.mock.callCount(), vault.mock.callCount()], calls)
+    // Connectors declared inline in a model request are off too, for the harness and for scripts.
+    const infer = (key: string | undefined, path: string, tools?: object[]) => app.inject({
+      method: "POST", url: `/api/internal/gateway${path}`, headers: { authorization: `Bearer ${key}` }, payload: { model: "test", input: "hi", tools },
+    })
+    const inline = [{ type: "mcp", server_url: "litellm_proxy" }]
+    assert.equal((await infer(usual.gatewayApiKey, "/v1/responses", inline)).statusCode, 200)
+    assert.match((await infer(clean.gatewayApiKey, "/v1/responses", inline)).body, /Connectors are off/)
+    assert.match((await infer(clean.gatewayScriptToken, "/scripts/v1/responses", inline)).body, /Connectors are off/)
+    assert.equal((await infer(clean.gatewayApiKey, "/v1/responses")).statusCode, 200)
+    // It can still work: models, the computer and child sessions stay.
+    assert.ok(clean.gatewayApiKey && clean.computerKey && clean.orchestration)
   })
 
   async function taskMcpFixture(t: TestContext) {

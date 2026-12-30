@@ -12,7 +12,8 @@
     "build": "node build.mjs",
     "start": "npm run build && node dist/main.cjs",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --import tsx --test test/*.test.ts"
+    "test": "node --import tsx --test test/*.test.ts",
+    "test:e2e": "npm run build && node --import tsx --test e2e/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",

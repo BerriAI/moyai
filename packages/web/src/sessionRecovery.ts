@@ -2,20 +2,23 @@ import type { AuthOptions } from "@moyai/shared"
 import { desktop } from "./desktop"
 
 /**
- * With single sign-on ready, visitors go straight to the identity provider. The desktop app signs in through
+ * With single sign-on ready, visitors go straight to the identity provider. Local workspaces also open
+ * their configured gateway's sign-in directly. The desktop app signs in through
  * the system browser instead, so it waits for a click. `?local` keeps the password form
  * reachable for admins, and a sign-in notice (cancelled, failed, signed out) stops a redirect loop.
  */
 export function straightToSso(options: AuthOptions, search: string, inDesktopApp = Boolean(desktop)): boolean {
   if (inDesktopApp) return false
   const params = new URLSearchParams(search)
-  return options.mode === "accounts" && options.ssoSignIn && !params.has("local") && !params.has("signin")
+  const direct = options.mode === "accounts" || (options.mode === "litellm" && options.localWorkspace === true)
+  return direct && options.ssoSignIn && !params.has("local") && !params.has("signin")
 }
 
 export interface SessionRecoveryDeps {
   options: AuthOptions | undefined
   search: string
   startOidcLogin: () => Promise<{ url: string }>
+  startGatewayLogin: () => Promise<{ url: string }>
   savePendingRoute: () => void
   replace: (url: string) => void
   showLogin: () => void
@@ -33,7 +36,7 @@ export async function recoverEndedSession(deps: SessionRecoveryDeps): Promise<bo
   }
   try {
     deps.savePendingRoute()
-    const { url } = await deps.startOidcLogin()
+    const { url } = await (deps.options.mode === "litellm" ? deps.startGatewayLogin() : deps.startOidcLogin())
     deps.replace(url)
     return true
   } catch {

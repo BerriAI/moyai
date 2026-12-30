@@ -3,6 +3,7 @@ export * from "./connectors.js"
 export * from "./sandbox-plugins.js"
 export * from "./feedback.js"
 export * from "./sessions.js"
+export * from "./test-password.js"
 export * from "./session-title.js"
 export * from "./profiles.js"
 export * from "./session-preference.js"
@@ -30,10 +31,4 @@ export * from "./runtime-settings.js"
 export * from "./app-settings.js"
 export * from "./media.js"
 export * from "./desktop.js"
-
-
-// Server-issued namespace. A rename must never change the access policy.
-export const dotSessionPrefix = "sess-dot-"
-export function isDotSession(session: { id: string }) {
-  return session.id.startsWith(dotSessionPrefix)
-}
+export * from "./pages.js"

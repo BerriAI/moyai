@@ -1,14 +1,15 @@
 import type { FastifyInstance } from "fastify"
 import { ComputerActionSchema, ComputerStreamSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { StaleWriterError } from "../activity.js"
+import { sendFile } from "../file-response.js"
 import { registerTurnMcp } from "../turn-mcp.js"
 import { Computer } from "./computer.js"
-import { computerMcp } from "./mcp.js"
+import { computerMcp, type TestPasswords } from "./mcp.js"
 
 // The human connection uses a separate capability bound to this session and
 // writer epoch. The adapter receives only the short-lived MCP capability.
-export function registerComputer(app: FastifyInstance) {
-  let computer = new Computer()
+export function registerComputer(app: FastifyInstance, workspaceDir = "/workspace") {
+  let computer = new Computer(workspaceDir)
   let ownerKey: string | undefined
   let epoch: number | undefined
   let turn: AbortSignal | undefined
@@ -31,26 +32,7 @@ export function registerComputer(app: FastifyInstance) {
       async handler(request, reply) {
         const file = await computer.readMedia(request.params.id)
         if (!file) return reply.code(404).send()
-        // Browsers seek to the MP4 index before playback. Serve a single byte
-        // range from the already verified file descriptor, never a reopened path.
-        const { handle, size, type } = file
-        reply.type(type).header("accept-ranges", "bytes")
-        if (request.method === "HEAD") {
-          await handle.close()
-          return reply.header("content-length", size).send()
-        }
-        const range = /^bytes=(\d*)-(\d*)$/i.exec(request.headers.range ?? "")
-        if (range && (range[1] || range[2]) && !request.headers["if-range"]) {
-          const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]))
-          const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1
-          if (start > end) {
-            await handle.close()
-            return reply.code(416).header("content-range", `bytes */${size}`).send()
-          }
-          reply.code(206).header("content-range", `bytes ${start}-${end}/${size}`)
-          return reply.header("content-length", end - start + 1).send(handle.createReadStream({ start, end }))
-        }
-        return reply.header("content-length", size).send(handle.createReadStream({ end: Math.max(0, size - 1) }))
+        return sendFile(request, reply, file)
       },
     })
     routes.get("/computer/stream", { websocket: true }, (socket, request) => {
@@ -58,7 +40,7 @@ export function registerComputer(app: FastifyInstance) {
       if (!params.success || epoch !== params.data.epoch) return socket.close(1008)
       const { clientId, mode } = params.data
       socket.on("error", () => socket.terminate())
-      void computer.connect(socket, clientId, mode === "control").catch(() => socket.close(1008))
+      void computer.connect(socket, clientId, mode).catch(() => socket.close(1008))
     })
   })
   app.addHook("onClose", async () => computer.close())
@@ -74,9 +56,9 @@ export function registerComputer(app: FastifyInstance) {
       mcp.end()
       turn = undefined
       await computer.close()
-      computer = new Computer()
+      computer = new Computer(workspaceDir)
     },
-    begin(req: RunnerTurnRequest, signal: AbortSignal) {
+    begin(req: RunnerTurnRequest, signal: AbortSignal, passwords?: TestPasswords) {
       if (!req.computerKey) return
       if (ownerKey && ownerKey !== req.computerKey) throw new StaleWriterError("Desktop binding changed")
       ownerKey = req.computerKey
@@ -84,7 +66,7 @@ export function registerComputer(app: FastifyInstance) {
       const endpoint = mcp.begin(signal, (active, reply) => {
         const connection = new AbortController()
         reply.raw.once("close", () => connection.abort())
-        return computerMcp(computer, AbortSignal.any([active, connection.signal]))
+        return computerMcp(computer, AbortSignal.any([active, connection.signal]), passwords)
       })
       if (endpoint) turn = signal
       return endpoint

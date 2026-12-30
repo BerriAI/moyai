@@ -1,4 +1,5 @@
-import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, isArtifactTool, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
+import { getSystemErrorMap } from "node:util"
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, isArtifactTool, knowledgeToolErrorClasses, knowledgeToolNames, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
   slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
 import { artifactClasses, artifactResultErrorClass, type ArtifactErrorClass } from "./artifact-tool-errors.js"
 
@@ -22,6 +23,16 @@ const imageClasses = new Set<string>([
 const slackFileClasses = new Set<string>(slackFileErrorClasses)
 const githubChecksClasses = new Set<string>(githubChecksErrorClasses)
 
+// Publication failures split validation (the caller can fix the request),
+// auth (the grant was refused) and delivery (Moyai chat did not store it).
+const publicationErrorClasses = [
+  "publication.invalid_path", "publication.unreadable", "publication.too_large", "publication.unsupported_type",
+  "publication.invalid_metadata", "publication.file_changed", "publication.unavailable", "publication.auth_failed",
+  "publication.rejected", "publication.delivery_unconfirmed", "publication.transfer_failed",
+] as const
+export type PublicationErrorClass = typeof publicationErrorClasses[number]
+const publicationClasses = new Set<string>(publicationErrorClasses)
+
 const waitErrorClasses = ["wait.invalid_watch_input", "wait.watch_capacity", "wait.watch_file_rejected", "wait.watch_cancelled"] as const
 export type WaitErrorClass = typeof waitErrorClasses[number]
 const waitClasses = new Set<string>(waitErrorClasses)
@@ -34,10 +45,10 @@ export type SkillsErrorClass = typeof skillsErrorClasses[number]
 const skillsClasses = new Set<string>(skillsErrorClasses)
 
 // A no_match is the agent naming a vault, item or field that does not resolve.
-// A cancelled lookup is the turn ending first. The other two are the platform
-// failing to serve an authorized lookup.
+// A cancelled lookup is the turn ending first.
 const onePasswordErrorClasses = [
   "onepassword.no_match", "onepassword.unavailable", "onepassword.lookup_failed", "onepassword.cancelled",
+  "onepassword.access_denied", "onepassword.invalid_request", "onepassword.upstream_error",
 ] as const
 export type OnePasswordErrorClass = typeof onePasswordErrorClasses[number]
 const onePasswordClasses = new Set<string>(onePasswordErrorClasses)
@@ -50,22 +61,54 @@ const slackAvatarErrorClasses = [
 const browserErrorClasses = [
   "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
   "computer.browser_navigation_failed", "computer.browser_network_error",
-  "computer.browser_locator_ambiguous", "computer.browser_element_detached",
+  "computer.browser_locator_timeout", "computer.browser_locator_not_found", "computer.browser_locator_ambiguous", "computer.browser_element_detached",
   "computer.browser_element_not_actionable", "computer.browser_frame_unavailable", "computer.browser_target_closed",
   "computer.browser_snapshot_timeout", "computer.browser_snapshot_failed",
 ] as const
 export type BrowserErrorClass = typeof browserErrorClasses[number]
+const browserOperations = [
+  "input.validate", "desktop.acquire", "display.page", "page.bringToFront", "context.newPage",
+  "page.goto", "page.close", "page.goBack", "mouse.wheel", "keyboard.press", "locator.click",
+  "locator.getAttribute", "locator.fill", "locator.selectOption", "locator.evaluateAll",
+  "page.title", "page.ariaSnapshot",
+] as const
+export type BrowserOperation = typeof browserOperations[number]
+const browserOperationSet = new Set<string>(browserOperations)
+const browserFailurePattern = /^Browser failure: ([A-Za-z.]+) \(([^\r\n]{1,72})\)$/
+const browserFailureCauses = new Set([
+  "AbortError", "BrowserActionError", "BrowserDeadlineError", "Error", "NetworkError",
+  "PasswordCheckTimeoutError", "TargetClosedError", "TimeoutError", "TypeError", "UnknownError",
+  "ERR_INVALID_URL", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+  ...Array.from(getSystemErrorMap().values(), ([code]) => code),
+])
+
+export function isBrowserFailureCause(cause: string) {
+  return browserFailureCauses.has(cause) || /^(?:HTTP [45]\d{2}|net::ERR_[A-Z0-9_]{1,64})$/.test(cause)
+}
+
+export function readBrowserFailure(text: string, errorClass: string) {
+  // ACP adapters can strip structured MCP fields and fence the text result.
+  const start = text.startsWith("```\n") ? 4 : 0
+  if (!text.startsWith(prefix + errorClass + "\n", start)) return
+  const [, , diagnostic] = text.slice(start, start + 1024).split(/\r?\n/, 4)
+  const match = diagnostic && browserFailurePattern.exec(diagnostic)
+  if (match && browserOperationSet.has(match[1]) && isBrowserFailureCause(match[2])) {
+    return { operation: match[1], cause: match[2] }
+  }
+}
+
 const computerErrorClasses = [
   "computer.desktop_busy", "computer.desktop_acquire_failed", "computer.desktop_action_failed",
   "computer.capture_failed", "computer.capture_network_error", "computer.cancelled", "computer.browser_timeout",
   "computer.browser_action_failed", "computer.handoff_failed",
   "computer.desktop_observation_required", "computer.handoff_pending", "computer.desktop_closed",
+  "computer.desktop_app_unavailable", "computer.desktop_state_required", "computer.desktop_invalid_arguments",
 ] as const
 export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
 
 type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
-  typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass | OnePasswordErrorClass
+  typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass | OnePasswordErrorClass | PublicationErrorClass
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
 const browserClasses = new Set<string>([...browserErrorClasses, ...computerErrorClasses])
@@ -88,6 +131,8 @@ const toolClasses = new Map([
     [["mcp__skills__" + name, skillsClasses], ["skills: " + name, skillsClasses], ["skills · " + name, skillsClasses]] as const),
   ...["list_onepassword", "use_onepassword_field"].flatMap(name =>
     [["mcp__onepassword__" + name, onePasswordClasses], ["onepassword: " + name, onePasswordClasses], ["onepassword · " + name, onePasswordClasses]] as const),
+  ...["attach_file", "send_file", "publish_preview"].flatMap(name =>
+    [["mcp__publications__" + name, publicationClasses], ["publications: " + name, publicationClasses], ["publications · " + name, publicationClasses]] as const),
 ])
 for (const [action, reasons] of Object.entries(githubActionFailures)) {
   const classes = new Set(reasons.map(reason => `github.${action}_${reason}`))
@@ -101,12 +146,26 @@ for (const name of Object.values(slackToolNames)) {
   toolClasses.set("slack: " + name, slackClasses)
 }
 
+const knowledgeClasses = new Set<string>(knowledgeToolErrorClasses)
+for (const name of knowledgeToolNames) {
+  toolClasses.set("mcp__knowledge__" + name, knowledgeClasses)
+  toolClasses.set("knowledge: " + name, knowledgeClasses)
+  toolClasses.set("knowledge · " + name, knowledgeClasses)
+}
+
 const orchestrationClasses = new Set<string>(orchestrationToolErrorClasses)
 for (const feature of Object.values(PLATFORM_TOOLS_CATALOG.features)) {
   for (const { name } of feature.tools) {
     toolClasses.set("mcp__orchestration__" + name, orchestrationClasses)
     toolClasses.set("orchestration: " + name, orchestrationClasses)
   }
+}
+
+// The user or the end of the turn stopped these calls. The tool did not fail.
+const cancelledClasses = new Set<string>(["computer.cancelled", "onepassword.cancelled", "image.cancelled", "wait.watch_cancelled"])
+
+export function isCancelledToolClass(errorClass: string | undefined) {
+  return !!errorClass && cancelledClasses.has(errorClass)
 }
 
 const maxClassLength = 128
@@ -142,6 +201,11 @@ export function readToolErrorClass(name: string, text: string | undefined) {
 const invalidArgumentsMarker = /\bInvalid arguments for tool [\w.-]{1,128}: /
 const invalidArgumentIssue = /^(.{1,200}) at ([A-Za-z_]\w*(?:\.\w+|\[\d+\])*)$/
 const maxInvalidArgumentIssues = 3
+const piValidationMarker = /^(?:Error: )?Validation failed for tool "[\w.-]{1,128}":\r?\n/
+const piInvalidJsonMarker = /^(?:Error: )?Invalid arguments for tool "[\w.-]{1,128}": /
+const piIssueType = /^(?:must be (\w+)$|expected (\w+), got \w+$)/
+const piSchemaTypes = new Set(["array", "bigint", "boolean", "bytes", "integer", "null", "number", "object", "string", "undefined"])
+const piIssueBound = /^(?:must be|expected) ([<>]=? -?\d{1,16}(?:\.\d{1,16})?(?:e[+-]?\d{1,3})?)$/i
 
 // A name under another name can be a key the caller chose in a map, not a
 // schema field. Only the top-level field, array indexes and a letters-only
@@ -157,12 +221,52 @@ function schemaFieldPath(path: string) {
   return kept
 }
 
+function piIssueReason(message: string) {
+  if (message === "missing") return "required"
+  if (/^(?:expected one of |must be equal to one of the allowed values$)/.test(message)) return "invalid enum"
+  if (/^(?:expected (?:to match|format)|must match (?:pattern|format)) /.test(message)) return "invalid format"
+  const type = piIssueType.exec(message)
+  const expected = type?.[1] ?? type?.[2]
+  if (expected && piSchemaTypes.has(expected)) return "expected " + expected
+  const bound = piIssueBound.exec(message)
+  return bound ? "expected " + bound[1] : "invalid"
+}
+
+export function readPiInvalidArguments(text: string): { detail?: string } | undefined {
+  const json = piInvalidJsonMarker.exec(text)
+  if (json) {
+    const message = text.slice(json[0].length).split(/\r?\n/, 1)[0]
+    return { detail: message === "Tool arguments must be a JSON object" ? "arguments: expected object" : "arguments: invalid JSON" }
+  }
+  const marker = piValidationMarker.exec(text)
+  if (!marker) return
+  const fields: string[] = []
+  for (const line of text.slice(marker[0].length).split(/\r?\n/, maxInvalidArgumentIssues)) {
+    if (!line.startsWith("  - ")) break
+    if (/: (?:unknown field|invalid property name|must NOT have additional properties)$/.test(line)) {
+      fields.push("arguments: unexpected field")
+      continue
+    }
+    const issue = /^  - ([A-Za-z_]\w*(?:\.\w+)*): (.+)$/.exec(line)
+    if (!issue || issue[1].length > 64) break
+    const [, path, message] = issue
+    const field = path === "root" ? "" : path.replace(/\.(\d+)(?=\.|$)/g, "[$1]")
+    const required = /^must have required property '([A-Za-z_]\w{0,63})'$/.exec(message)
+    if (required) {
+      fields.push(schemaFieldPath(field ? field + "." + required[1] : required[1]) + ": required")
+    } else {
+      fields.push((field ? schemaFieldPath(field) : "arguments") + ": " + piIssueReason(message))
+    }
+  }
+  return fields.length ? { detail: fields.join("; ") } : {}
+}
+
 /**
- * Field paths and expected types from an MCP input-schema rejection, for the
- * tool span. Only schema field paths and type names are kept: free-form issue
- * text can repeat what the caller sent, so it is reduced to "invalid".
+ * Safe field paths and constraints from an input-schema rejection.
  */
 export function invalidArgumentFields(text: string) {
+  const pi = readPiInvalidArguments(text)
+  if (pi) return pi.detail
   const marker = invalidArgumentsMarker.exec(text)
   if (!marker) return
   const fields: string[] = []
@@ -170,13 +274,22 @@ export function invalidArgumentFields(text: string) {
     const issue = invalidArgumentIssue.exec(line.trimEnd())
     if (!issue || issue[2].length > 64) break
     const types = /^Expected (\w{1,32}), received (\w{1,32})$/.exec(issue[1])
+    const bound = /^Number must be (less|greater) than (or equal to )?(-?\d{1,16})$/.exec(issue[1])
     fields.push(schemaFieldPath(issue[2]) + ": " + (issue[1] === "Required" ? "required"
-      : types ? `expected ${types[1]}, received ${types[2]}` : "invalid"))
+      : types ? `expected ${types[1]}, received ${types[2]}`
+      : bound ? `expected ${bound[1] === "less" ? "<" : ">"}${bound[2] ? "=" : ""}${bound[3]}` : "invalid"))
   }
   return fields.length ? fields.join("; ") : undefined
 }
 
-export function readBuiltinToolErrorClass(name: "Read" | "WebSearch", text: string) {
+export function readBuiltinToolErrorClass(name: "Read" | "WebSearch" | "TaskStop", text: string) {
+  if (name === "TaskStop") {
+    // The harness refuses to stop a background task that already ended or that
+    // it no longer tracks. Nothing was left running, but the call did fail.
+    if (/\b(?:is not running|not (?:currently )?running|already (?:completed|stopped|finished|exited|killed))\b/i.test(text)) return "task_stop.not_running"
+    if (/\bno (?:task|shell|agent) found\b/i.test(text)) return "task_stop.not_found"
+    return
+  }
   if (name === "Read") {
     if (/\b(?:ENOENT|no such file or directory|file (?:does not exist|not found))\b/i.test(text)) return "read.not_found"
     if (/\b(?:EISDIR|is a directory)\b/i.test(text)) return "read.is_directory"

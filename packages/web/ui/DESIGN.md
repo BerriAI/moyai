@@ -12,7 +12,7 @@ A dense, quiet workspace for watching agents work. Near-black (dark) or white (l
 2. **Hairlines, not fills.** A pane may sit one step off the canvas at most. Dark borders are alpha white so they work on every surface.
 3. **One accent, and it means something.** Blue marks running work, focus, links, the active nav item, the primary Git action and the send button. Never decoration.
 4. **State lives on the right.** Sandbox, branch, PR, changes and child sessions go in the details card, not in the top bar or the transcript.
-5. **Small and tight, but never cramped.** Rows are 32px, toolbars 44px, the top bar 52px. Touch targets grow to 44px at phone width.
+5. **Small and tight, but never cramped.** Rows are 32px, toolbars 44px, the top bar 52px. Touch targets grow to 44px at phone width, where type and spacing follow the [phone rules](../DESIGN.md#phone) instead.
 6. **Shadows only on things that float.** Popovers, dialogs and the details card in light mode. Panes, rows and buttons get none.
 
 ## Color tokens
