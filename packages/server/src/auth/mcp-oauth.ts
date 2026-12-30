@@ -1,7 +1,7 @@
-import { createHash, randomUUID } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { MCP_CLIENT_ID_CHARS, McpAuthorizationRequest, type McpConnection, type McpConsent } from "@moyai/shared"
 import { z } from "zod"
-import type { AppConfig } from "../config.js"
+import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { DirectoryUser, Store } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
 import { directoryId, findDirectoryUser } from "./accounts.js"
@@ -54,6 +54,17 @@ const Exchange = z.object({
 })
 const Refresh = z.object({ refresh_token: z.string().max(4096), client_id: z.string().max(MCP_CLIENT_ID_CHARS) })
 
+const processSecret = randomBytes(32).toString("base64url")
+
+/**
+ * Tokens are never sealed with the built-in development secret, which is public. Without a private session
+ * secret a proxy deployment uses its proxy secret, and anything else a secret that lasts until restart.
+ */
+function sealingSecret(config: AppConfig): string {
+  if (config.sessionSecret !== DEFAULT_SESSION_SECRET && config.sessionSecret.length >= 32) return config.sessionSecret
+  return config.authMode === "proxy" && config.authProxySecret ? config.authProxySecret : processSecret
+}
+
 const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url")
 /** The parts of a directory row an approval depends on. Nothing about how the person signs in. */
 type Account = Pick<DirectoryUser, "id" | "createdAt" | "sessionEpoch" | "teamId" | "role">
@@ -93,7 +104,7 @@ export class McpOAuth {
   ) {
     this.origin = applicationOrigin(config)
     this.resource = this.origin + MCP_PATH
-    this.box = new SecretBox(config.sessionSecret, "moyai-mcp-oauth-v1")
+    this.box = new SecretBox(sealingSecret(config), "moyai-mcp-oauth-v1")
   }
 
   /** Clients are public and carry their own sealed registration, so anonymous requests store nothing. */
@@ -352,7 +363,8 @@ export class McpOAuth {
 
   private async removeExpired(owner: string) {
     for (const { id, grant } of await this.grants(owner)) {
-      if (grant.expiresAt <= this.now()) await this.update({ owner, id }, () => null)
+      // Decide on the approval as it is now: a code exchanged since the listing made it live.
+      if (grant.expiresAt <= this.now()) await this.update({ owner, id }, current => current && current.expiresAt > this.now() ? current : null)
     }
   }
 }

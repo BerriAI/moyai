@@ -285,6 +285,22 @@ describe("management MCP sign-in", () => {
     assert.equal(await oauth.authenticate(second.access_token), null)
   })
 
+  it("never seals tokens with the built-in development secret", async () => {
+    const tokenFor = async (env: Record<string, string>) => {
+      const oauth = new McpOAuth(loadConfig({ MOYAI_PUBLIC_URL: publicUrl, ...env }), new MemoryStore(), async () => [gatewayCallback])
+      return oauth
+    }
+    const proxy = { MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: secret }
+    const [unset, sameProxy, otherProxy, dev] = await Promise.all([tokenFor(proxy), tokenFor(proxy),
+      tokenFor({ ...proxy, MOYAI_AUTH_PROXY_SECRET: `${secret}-other` }), tokenFor({ MOYAI_AUTH_MODE: "dev" })])
+    const { client_id } = await unset.register({ redirect_uris: [gatewayCallback] })
+    const request = { response_type: "code" as const, client_id, redirect_uri: gatewayCallback, code_challenge: s256("x"), code_challenge_method: "S256" as const }
+    // Replicas of one proxy deployment agree; anyone holding only the public default does not.
+    assert.equal((await sameProxy.review(request)).redirectUri, gatewayCallback)
+    await assert.rejects(otherProxy.review(request), { code: "invalid_request" })
+    await assert.rejects(dev.review(request), { code: "invalid_request" })
+  })
+
   it("keeps exactly one approval when two sign-ins for one client finish together", async t => {
     const { app } = await fixture(t)
     const { client_id } = await signIn(app, "ana")
