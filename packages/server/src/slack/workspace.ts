@@ -1683,6 +1683,7 @@ export class SlackWorkspace extends AgentChatSurface {
         source: {
           kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: app.botUserId,
           ...(threadTs && { threadTs }), ...(isChannelReply && { intent: "reply" }),
+          ...(request.agentAuthored && { agentAuthored: "true" }),
         },
         linkId: admission?.linkId, profileLinkRefresh, admitted: admission?.admitted, signal: this.abort.signal, onDecision,
         sender: { id: userId }, message, conversation: { id: conversationId }, resolveConversation, onRouting,

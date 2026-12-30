@@ -2903,7 +2903,7 @@ test("recovery settles a posted thread whose session start was interrupted", asy
 })
 
 test("start_thread from a bot's Slack thread posts through the bot's own app", async t => {
-  const { app, store, workspace, sessions, turns, controls, call } = await fixture(t)
+  const { app, store, workspace, sessions, turns, controls, call, rpc } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
   const bot = await store.upsertBot(BotSchema.parse({
@@ -2938,6 +2938,14 @@ test("start_thread from a bot's Slack thread posts through the bot's own app", a
   for (let i = 0; i < 500 && turns.length < 2; i++) await delay(10)
   assert.equal(turns.length, 2)
   assert.match(turns[1].prompt, /Alert RCA/)
+  // The bot-written opener is no person's request: it grants the new session
+  // no destination authority and cannot chain another thread.
+  const next = async (id: number, name: string) =>
+    (await rpc(id, name, { channel: "C5", text: "Chain" }, turns[1].slackToken)).json().result as { isError?: boolean; content: { text: string }[] }
+  const blocked = await next(1, "send_message")
+  assert.ok(blocked.isError)
+  assert.match(blocked.content[0].text, /agent-authored/)
+  assert.ok((await next(2, "start_thread")).isError)
   const { installation } = (await workspace.current())!
   const session = await workspace.messages.conversationSession(installation, "U2", actor.userId, `${bot.id}/C5/${receipt.ts}`)
   assert.ok(session)

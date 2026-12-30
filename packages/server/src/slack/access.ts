@@ -77,6 +77,8 @@ const roomDenied = (room: SlackRoomDenial) =>
 type Room = NonNullable<ConversationsInfoResponse["channel"]>
 // Marks a list_channels cursor that continues through the bot app's own pages.
 const botCursor = "bot:"
+// Slack's answer that this app cannot see the channel. Anything else is a real failure.
+const unseen = (error: unknown) => error instanceof WebAPIPlatformError && error.data.error === "channel_not_found"
 
 // The workspace app is not a member (public channel) or cannot see the room at
 // all (private channel), so a bot's own app may still reach it by membership.
@@ -505,14 +507,15 @@ export class SlackToolAccess {
         // The workspace app's own pages already list the channels it is in.
         // Only a clear answer that it is not a member leaves the channel here.
         const shared = await bot.conversations.info({ channel: id }).then(({ channel: room }) => room?.is_member !== false, error => {
-          if (error instanceof WebAPIPlatformError && error.data.error === "channel_not_found") return false
+          if (unseen(error)) return false
           throw error
         })
         if (shared) continue
         if (source?.id !== id) await memberRoom(app.client, id, this.requesterIds, source ? this.binding.workspaceId : undefined)
       } catch (error) {
-        // One channel Slack will not show, or the requester cannot use, never fails the list.
-        if (error instanceof WebAPIPlatformError || (error instanceof WorkspaceError && error.statusCode === 403)) continue
+        // A channel Slack no longer shows the bot's app, or the requester cannot
+        // use, is left out. Any other Slack failure fails the list, never hides channels.
+        if (unseen(error) || (error instanceof WorkspaceError && error.statusCode === 403)) continue
         throw error
       }
       channels.push({ id, name })
