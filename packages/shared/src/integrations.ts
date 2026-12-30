@@ -283,6 +283,8 @@ export interface TeamsStatus {
   deployment: boolean
   /** The Azure Bot's messaging endpoint. */
   endpoint: string
+  /** Opens Moyai in Teams, where people without the app can add it. Unset while no bot is connected. */
+  openUrl?: string
   /** "Add to Microsoft Teams" can set the bot up from a Microsoft sign-in. False when this server can't offer it. */
   oneClick?: boolean
 }
