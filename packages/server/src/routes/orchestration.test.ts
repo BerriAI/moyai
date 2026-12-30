@@ -1,4 +1,5 @@
 import { groupsKey } from "../auth/saved-groups.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import { wakePrefix } from "../runtime/tasks.js"
 import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import assert from "node:assert/strict"
@@ -2769,6 +2770,9 @@ describe("platform tools catalog and conversational automations", () => {
     assert.equal(delegated?.isError, true)
     assert.match(delegated.content.at(-1)!.text, /cannot delegate to another bot/)
     assert.equal((await store.listSessions("alex")).some(item => item.botId === "other"), false)
+    // Archiving the bot leaves the run going, with no more in sight than before.
+    await store.upsertBot({ ...(await store.getBot("lent"))!, enabled: false })
+    assert.deepEqual(await seen("run-lent"), { bots: [], automations: ["auto-lent"], outcomes: ["outcome-lent"], other: true })
   })
 
   it("lists and calls an external agent with the live turn grant, without creating a local child", async t => {
@@ -2992,6 +2996,47 @@ describe("platform tools catalog and conversational automations", () => {
     assert.ok(delegated.runId)
     assert.equal(gatewayHits, 0)
     assert.equal((await store.getSession(delegated.sessionId))?.parentSessionId, session.id)
+  })
+
+  it("lets a run whose work someone else wrote hand a task to its own bot through an A2A gateway", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+    t.after(close)
+    mockCallerGateway(t, orchestrator)
+    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { enabled: true } })
+    const [lent, other] = await Promise.all(["Lent", "Other"].map(async name => (await app.inject({ method: "POST", url: "/api/bots",
+      payload: { name, systemPrompt: "Work.", harnessId: "codex", maxChildSessions: 2 } })).json().bot))
+    const now = new Date().toISOString()
+    await store.createUser({ id: "user-dev", email: "dev@example.test", name: "Dev", role: "member", teamId: "team-default",
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null })
+    const automation = AutomationSchema.parse({ id: "auto-lent-a2a", name: "Lent work", ownerId: "user-dev", editedBy: "ben", botId: lent.id,
+      triggerType: "cron", cronExpression: "0 9 * * *", prompt: "work", createdAt: now, updatedAt: now })
+    await store.upsertAutomation(automation)
+    const turns: RunnerTurnRequest[] = []
+    const pending = new Map<string, () => void>()
+    t.after(() => { for (const finish of pending.values()) finish() })
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      const target = String(url)
+      if (target.startsWith("https://litellm.example.test/a2a/")) {
+        const forwarded = await app.inject({ method: "POST", url: `/a2a/bots/${target.split("/moyai-")[1]}`, payload: JSON.parse(String(init.body)) })
+        return new Response(forwarded.body, { status: forwarded.statusCode, headers: { "content-type": "application/json" } })
+      }
+      if (!target.endsWith("/turns")) return Response.json({ ok: true })
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      turns.push(turn)
+      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
+    })
+    const started = (await orchestrator.startTask({ userId: "user-dev", teamId: "team-default", bot: lent, automation, prompt: "work" }))!
+    for (let i = 0; i < 250 && !pending.has(started.run.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
+    const call = (botId: string) => toolCaller(app, config, store)(started.run.id, turns[0].orchestration?.token, "delegate_to_bot", { botId, prompt: "Help" })
+    const own = (await call(lent.id)).result
+    assert.ok(!own?.isError, JSON.stringify(own))
+    const task = parseJson(own)
+    assert.equal(task.via, "a2a-gateway")
+    const child = (await store.getSession(task.sessionId))!
+    assert.equal(child.botId, lent.id)
+    assert.equal(await BotPolicy.beganWithOthersWork(store, child), true)
+    assert.equal((await call(other.id)).result?.isError, true)
   })
 
   it("keeps an incognito bot's self-delegation in-process when an A2A gateway is configured", async t => {

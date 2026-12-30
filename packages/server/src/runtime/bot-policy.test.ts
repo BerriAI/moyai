@@ -148,7 +148,10 @@ describe("BotPolicy", () => {
     await store.deleteSession(task.id)
     assert.equal((await BotPolicy.load(store, child))?.lentOut, true)
     const again = await start("again", { othersWork: true })
-    assert.deepEqual(await Promise.all([again, mine].map(async on => (await BotPolicy.load(store, on))?.seesBot("another-bot"))), [false, true])
+    assert.deepEqual(await Promise.all([again, mine].map(async on => {
+      const policy = await BotPolicy.load(store, on)
+      return [bot.id, "another-bot", undefined].map(id => policy?.canUseGatewayFor(id))
+    })), [[true, false, false], [true, true, true]])
     await store.upsertBot({ ...bot, mcpAccess: "all" })
     assert.deepEqual((await BotPolicy.load(store, again))?.mcpSelection, [], "a bot widened meanwhile lends it nothing more")
     assert.equal((await BotPolicy.load(store, mine))?.mcpSelection, "all")

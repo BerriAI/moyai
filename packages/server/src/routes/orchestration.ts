@@ -304,8 +304,9 @@ export function registerOrchestration(
     // The web API reads the owner's saved memory and past sessions, which an unpersonalized chat leaves out.
     const canCallApi = !!turn && !restricted && !caller.unpersonalized
     // Work someone else wrote for a bot's automation sees that bot, not the owner's other bots, automations and outcomes.
-    const callerPolicy = caller.botId ? await BotPolicy.load(store, caller) : undefined
-    const seesBot = (botId: string | null) => callerPolicy?.seesBot(botId) ?? true
+    // Archiving the bot leaves the run going, so this doesn't depend on the bot being enabled.
+    const othersWork = await BotPolicy.beganWithOthersWork(store, caller)
+    const seesBot = (botId: string | null) => !othersWork || botId === caller.botId
     // A child session works with the same permissions as the turn that spawned
     // it. A calling turn that holds the owner's gateway MCP grant — the
     // owner's live turn anywhere in the tree, an owner-authorized interactive
@@ -1200,11 +1201,11 @@ export function registerOrchestration(
       }
     })
 
-    const callerGateway = async () => {
+    const callerGateway = async (targetBotId?: string) => {
       if (!grant.revision || shared || caller.incognito || caller.unpersonalized || !await activeCredentialGrant(store, grant)) return
       if (caller.botId) {
         const policy = await BotPolicy.load(store, caller)
-        if (!policy?.canDelegateAcrossBots || !policy.isOwnedBy(principal) || policy.bot.incognito) return
+        if (!policy?.canUseGatewayFor(targetBotId) || !policy.isOwnedBy(principal) || policy.bot.incognito) return
       } else if (restricted) return
       return orchestrator.credentials.gateway.delegationRequest(principal, grant.revision)
     }
@@ -1294,7 +1295,7 @@ export function registerOrchestration(
           return textResult({ error: `The delegation was not started. ${reason}` }, "orchestration.operation_failed")
         }
         if (gateway) {
-          const request = await callerGateway()
+          const request = await callerGateway(bot.id)
           if (!request) {
             return textResult({ error: "The delegation was not started. This turn has no personal gateway access." }, "orchestration.operation_failed")
           }

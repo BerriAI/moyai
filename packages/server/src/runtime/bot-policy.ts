@@ -104,9 +104,9 @@ export class BotPolicy {
     return this.kind === "private-chat" || this.kind === "owner-thread" || (this.kind === "automation" && !this.lentOut)
   }
 
-  /** Whether this session may see another of the owner's bots, and the automations and outcomes that belong to it. */
-  seesBot(botId: string | null) {
-    return !this.lentOut || botId === this.bot.id
+  /** Reaching agents through the owner's gateway sign-in. Work someone else wrote may only hand a task to its own bot that way. */
+  canUseGatewayFor(botId?: string) {
+    return this.canDelegateAcrossBots || (this.kind === "automation" && botId === this.bot.id)
   }
 
   /** The bot's MCP tool selection; `undefined` means every connected tool, which nobody lends. */
