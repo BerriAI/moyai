@@ -137,6 +137,7 @@
   display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
   background: var(--ui-secondary); color: var(--ui-muted); font-size: 12px; font-weight: 500;
 }
+.execution-facts { font-size: 12px; }
 .execution-badge-override {
   background: color-mix(in srgb, var(--ui-accent) 14%, transparent);
   color: var(--ui-accent);
