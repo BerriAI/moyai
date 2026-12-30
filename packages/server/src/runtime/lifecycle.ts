@@ -82,7 +82,7 @@ import { proxyTeamId } from "../auth/auth.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
 import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
-import { SessionWakes, sessionKeepsAccess, wakeKeepsAccess, type SessionWake } from "./session-wakes.js"
+import { SessionWakes, ownerTools, sessionKeepsAccess, wakeKeepsAccess, type SessionWake } from "./session-wakes.js"
 import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
 import { configuredProviders } from "../git-providers/index.js"
 import { GitRouter } from "../git-providers/router.js"
@@ -2571,8 +2571,8 @@ export class SessionOrchestrator {
     // Withholding is deliberate, but a missing tool looks like an outage to the
     // agent. An admitted bot task never expects these tools, so it isn't told.
     const accessHint = run.initiatorSource === "system" && session.taskKey !== run.operationKey
-      ? "This turn started automatically, without the owner's access. Moyai's pull request, Slack, scheduling and session tools"
-        + (gatewayMcpToken ? "" : ", and LiteLLM connectors,") + " are withheld on purpose. This is not an outage, so don't search for them or retry. "
+      ? `This turn started automatically, without the owner's access. It has no ${ownerTools(session)}`
+        + (gatewayMcpToken || session.unpersonalized ? "" : ", and no LiteLLM connectors") + ". They are withheld on purpose. This is not an outage, so don't search for them or retry. "
         + "Do what you can without them. If the task needs one, report that even on a quiet check: say once what you could not do, and that a message from the owner in this session restores access."
       : undefined
     const handoffHint = delegationPayload && handoffOnly

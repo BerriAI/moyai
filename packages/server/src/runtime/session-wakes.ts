@@ -88,7 +88,11 @@ export async function wakeKeepsAccess(store: Store, session: Session, wake: Sess
   return !wake.watch && !wake.connectorId && wake.authorized === true && await sessionKeepsAccess(store, session)
 }
 
-const restrictedWakeNotice = "This wake will run without the owner's access: no pull request, Slack, scheduling or session tools, so it cannot schedule another check. "
+/** Moyai tools a turn with the owner's access has here. An unpersonalized chat leaves out the rest on every turn. */
+export const ownerTools = (session: Pick<Session, "unpersonalized">) =>
+  session.unpersonalized ? "pull request or scheduling tools" : "pull request, Slack, scheduling or session tools"
+
+const restrictedWakeNotice = (session: Session) => `This wake will run without the owner's access: no ${ownerTools(session)}, so it cannot schedule another check. `
   + "Only timers scheduled in the owner's own conversation, from a turn that has the owner's access, keep it; GitHub watches never do. "
   + "If the task needs those tools, tell the owner now and ask them to reply here."
 
@@ -227,7 +231,7 @@ export class SessionWakes {
   private save(session: Session, run: Run, prompt: string, trigger: Pick<SessionWake, "cron" | "timezone" | "watch" | "dueAt" | "delaySeconds">) {
     return this.edit(session, run, async (tx, rows, slack, authorized) => {
       const saved = async (wake: SessionWake) => ({
-        ...summary(wake), ...(!await wakeKeepsAccess(tx, session, wake) && { notice: restrictedWakeNotice }),
+        ...summary(wake), ...(!await wakeKeepsAccess(tx, session, wake) && { notice: restrictedWakeNotice(session) }),
       })
       const existing = rows.find(w => !!w.slack === !!slack && w.prompt === prompt && w.cron === trigger.cron && w.timezone === trigger.timezone &&
         (trigger.watch ? w.watch?.repository === trigger.watch.repository && w.watch.prNumber === trigger.watch.prNumber &&

@@ -24,7 +24,7 @@ import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
 import { CountMetricInput, SetOutcomeInput, type OutcomeService } from "../runtime/outcomes.js"
 import { isChatSurfaceId } from "../agentchat/types.js"
-import { SessionWakeError } from "../runtime/session-wakes.js"
+import { ownerTools, SessionWakeError } from "../runtime/session-wakes.js"
 import { injectAsUser, usesDirectory, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { getActiveRecordingSpan } from "../telemetry.js"
@@ -1015,8 +1015,8 @@ export function registerOrchestration(
           sessionId: target.id,
           run: { id: started.run.id, status: started.run.status },
           ...(!target.botId && !started.run.initiatorUserId && {
-            notice: "This turn started without the owner's access, so it has no pull request, Slack, scheduling, session or connector tools. "
-              + "Access passes only from the owner's own turn to sessions created under this one. If the task needs those tools, ask the owner to message that session directly, or its parent session to send the request.",
+            notice: `This turn started without the owner's access, so it has no ${ownerTools(target)}${target.unpersonalized ? "" : ", and no connectors"}. `
+              + "Access passes only from the owner's own turn, to the owner's own chats and sessions created under this one. If the task needs those tools, ask the owner to message that session directly, or its parent session to send the request.",
           }),
         })
       } catch (error) {

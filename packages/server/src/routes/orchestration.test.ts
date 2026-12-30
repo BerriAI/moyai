@@ -791,6 +791,12 @@ describe("control plane orchestration MCP", () => {
     assert.match(outside.turn.prompt, /without the owner's access/)
     assert.match(outside.sent.notice, /without the owner's access/)
 
+    // A reply cannot restore what an unpersonalized chat leaves out on every turn, so neither side promises it.
+    const plain = await orchestrator.createSession({ userId: "alex", parentSessionId: coordinator.id, unpersonalized: true })
+    const unpersonalized = await send(plain.id)
+    assert.match(unpersonalized.turn.prompt, /It has no pull request or scheduling tools\. They are withheld/)
+    assert.match(unpersonalized.sent.notice, /no pull request or scheduling tools\. Access/)
+
     // The caller's own child inherits its grant, so nothing is announced.
     const child = await orchestrator.createSession({ userId: "alex", parentSessionId: caller.id })
     const inside = await send(child.id)
