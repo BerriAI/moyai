@@ -14,7 +14,7 @@ it("never runs a new person's condition script in the workspace of a run the pre
   const dir = await mkdtemp(join(tmpdir(), "moyai-handover-"))
   const { privateKey, publicKey } = runnerBindKeys()
   t.after(() => rm(dir, { recursive: true, force: true }))
-  const attempt = async (name: string, change: { ownerId?: string; editedBy?: string } = {}) => {
+  const attempt = async (name: string, change: { ownerId?: string; editedBy?: string } = {}, unrecorded = false) => {
     const runner = createRunnerApp({ workspaceDir: join(dir, name), bindPublicKey: publicKey })
     const url = await runner.listen({ host: "127.0.0.1", port: 0 })
     const { app, store, orchestrator, scheduler } = await createServer({ config: loadConfig({
@@ -32,6 +32,9 @@ it("never runs a new person's condition script in the workspace of a run the pre
       const internals = orchestrator as unknown as { getHarness(id: string): unknown }
       const getHarness = internals.getHarness.bind(orchestrator)
       internals.getHarness = id => { void store.upsertAutomation(edited); return getHarness(id) }
+      const turnStart = store.turnStart.bind(store)
+      // As an older server starts one, without saying whose work it is.
+      if (unrecorded) store.turnStart = async (...args) => ({ ...(await turnStart(...args))!, othersWork: undefined })
       const sessionId = await scheduler.trigger(auto)
       assert.ok(sessionId)
       const finished = async () => (await store.listRuns(sessionId)).find(run => run.finishedAt)
@@ -51,7 +54,9 @@ it("never runs a new person's condition script in the workspace of a run the pre
   assert.deepEqual([stopped.ran, stopped.status], [false, "failed"])
   assert.match(stopped.error ?? "", /now runs as someone else/)
   // Someone else changed the work of a bot Ana lends. It still runs as her, but this run was for her own work.
-  const edited = await attempt("edited", { editedBy: "ben" })
-  assert.deepEqual([edited.ran, edited.status], [false, "failed"])
-  assert.match(edited.error ?? "", /Someone else changed this automation while the run waited/)
+  for (const [name, unrecorded] of [["edited", false], ["unrecorded", true]] as const) {
+    const edited = await attempt(name, { editedBy: "ben" }, unrecorded)
+    assert.deepEqual([edited.ran, edited.status], [false, "failed"], name)
+    assert.match(edited.error ?? "", /Someone else changed this automation while the run waited/)
+  }
 })
