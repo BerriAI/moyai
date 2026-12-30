@@ -66,6 +66,7 @@ const githubAppPermissionNames = new Map([
   ["pull_requests", "Pull requests"],
   ["contents", "Contents"],
   ["issues", "Issues"],
+  ["discussions", "Discussions"],
   ["deployments", "Deployments"],
   ["administration", "Administration"],
   ["metadata", "Metadata"],
@@ -228,7 +229,7 @@ function installationScope(installation: Installation): InstallationScope {
   return { permissions }
 }
 
-type GraphqlWrite = "pull_requests" | "auto-merge"
+type GraphqlWrite = "pull_requests" | "auto-merge" | "discussions"
 type RepositoryAccess = GraphqlWrite | "git-read" | "pr-read" | "api-read" | "open-pr" | "comment" |
   "contents" | "issues" | "actions"
 type RepositoryCredential = { token: string; scope?: AppPermissionScope; installationId?: number; permissions?: Record<string, string> }
@@ -237,7 +238,7 @@ function repositoryPermissions(installation: Installation, access: RepositoryAcc
   const granted = installation.permissions
   const requested: Record<string, string> = {}
   if (access === "api-read") {
-    for (const key of ["contents", "pull_requests", "issues", "checks", "actions", "statuses", "deployments", "administration", "metadata"]) {
+    for (const key of ["contents", "pull_requests", "issues", "discussions", "checks", "actions", "statuses", "deployments", "administration", "metadata"]) {
       if (permission(granted[key]) !== "none") requested[key] = "read"
     }
     if (!Object.keys(requested).length) throw githubAppPermissionError()

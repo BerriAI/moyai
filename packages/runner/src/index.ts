@@ -1099,7 +1099,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const prepare = prepareInputs(wsRoot, controller.signal, readInput)
     const input = new TurnSteering({
       runId: parsed.runId, sessionId: parsed.sessionId, writerEpoch: parsed.writerEpoch, steeringKey: parsed.steeringKey,
-    }, prepare)
+    }, prepare, waits.steered)
     steering = input
     turn = stream
     reply.hijack()

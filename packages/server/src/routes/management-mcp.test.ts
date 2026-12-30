@@ -684,7 +684,7 @@ describe("management MCP sign-in", () => {
       "list_models", "list_automations", "create_automation", "update_automation",
     ])
     const found = await client.callTool({ name: "search_sessions", arguments: {} }) as { content: { text: string }[] }
-    assert.deepEqual(JSON.parse(found.content[0].text), { sessions: [] })
+    assert.deepEqual(JSON.parse(found.content[0].text), { sessions: [], hasMore: false })
   })
 })
 
@@ -735,6 +735,9 @@ describe("management MCP tools", () => {
     assert.deepEqual([retried.data.session.id, retried.data.turn.id], [created.data.session.id, created.data.turn.id], "a retry starts nothing new")
     const other = await tool(app, access_token, "create_session", { ...start, operationKey: "start-2" })
     assert.notEqual(other.data.session.id, created.data.session.id)
+    const pages = [await tool(app, access_token, "search_sessions", { limit: 1 }), await tool(app, access_token, "search_sessions", { limit: 1, offset: 1 })]
+    assert.deepEqual([pages.map(page => page.data.hasMore), new Set(pages.map(page => page.data.sessions[0].id))],
+      [[true, false], new Set([created.data.session.id, other.data.session.id])])
     const reused = await tool(app, access_token, "create_session", { ...start, prompt: "Something else" })
     assert.deepEqual([reused.isError, reused.data], [true, "This operation key was already used with a different prompt."])
     // A chat with files binds its key too. A client that picks the same one must not be handed that chat, least of all an incognito one.

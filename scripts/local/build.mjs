@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process"
-import { existsSync, statSync } from "node:fs"
+import { existsSync, renameSync, statSync } from "node:fs"
 import { join } from "node:path"
 
 /**
@@ -19,13 +19,16 @@ export async function build(root, terminal) {
   // TypeScript rewrites its build record whenever it emits, so a newer record means a stale bundle.
   if (!existsSync(server) || statSync(server).mtimeMs < statSync(join(output("server"), "tsconfig.tsbuildinfo")).mtimeMs) {
     const { build: pack } = await import("esbuild")
+    // Another launch may be importing the bundle now, so it only ever sees a complete file.
+    const partial = `${server}.${process.pid}.tmp`
     await pack({
-      entryPoints: [join(output("server"), "index.js")], outfile: server,
+      entryPoints: [join(output("server"), "index.js")], outfile: partial,
       bundle: true, platform: "node", format: "esm", target: "node22", logLevel: "error",
       // Left to Node: native add-ons, WebAssembly and code that reads its own files.
       external: ["sharp", "@temporalio/*", "@1password/sdk", "pg-native"],
       banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" },
     })
+    renameSync(partial, server)
   }
   // The terminal app is its own package and is not part of the workspace build.
   const cli = join(output("cli"), "main.cjs")

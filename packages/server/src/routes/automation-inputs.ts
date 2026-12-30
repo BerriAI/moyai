@@ -3,7 +3,7 @@ import { z } from "zod"
 /** Shared by the in-session orchestration tools and the external management tools. */
 export const createAutomationInput = {
   name: z.string().trim().min(1).max(160).describe("Short descriptive name for the automation."),
-  prompt: z.string().trim().min(1).describe("Self-contained instructions to run on each trigger."),
+  prompt: z.string().trim().min(1).describe("Self-contained instructions to run on each trigger. Each run starts in an empty sandbox and can message only sessions it creates itself: it cannot see this session's files or unpushed commits, or steer this session or its children. Name pushed branches, PR or issue numbers, not session IDs or local commits, and say where a run records progress for the next one."),
   conditionScript: z.string().trim().min(1).max(8192).nullable().optional().describe("Optional bash script run in the sandbox before the agent starts. Exit 0 runs the agent; any other exit skips the run without an LLM call."),
   triggerType: z.enum(["cron", "webhook"]).optional().describe("Trigger type: 'cron' (default) or 'webhook'."),
   cronExpression: z.string().trim().min(1).optional().describe("Five-field cron expression, e.g. '0 9 * * 1-5' for weekdays at 9am."),
