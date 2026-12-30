@@ -43,8 +43,9 @@ if subprocess.run([sys._base_executable, "-c", "import pip"], capture_output=Tru
     problems.append(f"{sys._base_executable} has pip installed")
 if Path("/app/packages/server/node_modules/@temporalio/core-bridge/sdk-core").exists():
     problems.append("Temporal core-bridge ships its Rust sources")
-if Path("/usr/local/lib/node_modules/npm").exists():
-    problems.append("npm is installed, not downloaded by its launcher")
+for npm in ("/usr/local/lib/node_modules/npm", "/usr/local/bin/npm", "/usr/local/bin/npx"):
+    if os.path.lexists(npm):
+        problems.append(f"{npm} is in the image, which ships no npm")
 # The runtime stage copies its whole filesystem from another stage, which has to keep owners and modes.
 for path, mode, owner in (("/tmp", 0o1777, 0), ("/usr/bin/passwd", 0o4755, 0), ("/home/node", 0o755, 1000)):
     found = os.stat(path)

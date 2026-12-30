@@ -70,7 +70,7 @@ lifecycle:
 
 `allowSudo: false` is enforced twice, so it holds on bring-your-own images: `allowPrivilegeEscalation` is forced to `false` on the pod (`no_new_privs`, so setuid `sudo` cannot elevate), and the Moyai runner strips any passwordless `sudo` grant baked into the image at startup, refusing to start if `sudo` can still elevate afterward.
 
-The Moyai image does not contain npm. The `npm` and `npx` commands download a pinned npm release the first time someone runs them in a sandbox, so a `restricted` sandbox needs `registry.npmjs.org` in its `egressAllowlist`, or a registry mirror in `npm_config_registry`. An `airgapped` sandbox cannot use `npm`, including `npm test` and `npm run`. Use `node --run <script>` there, or install npm in a custom image.
+The Moyai image does not contain npm, so `npm` and `npx` are not available in a sandbox, including `npm test` and `npm run`. Use `node --run <script>` instead, or install npm in a custom image like the one in Option B.
 
 For a private image, set `image.imagePullSecret` to the name of a Kubernetes image pull secret that already exists in the sandbox namespace. Moyai forwards the name to the OpenSandbox provisioner as the `moyai.imagePullSecret` extension; the credential itself never passes through Moyai.
 

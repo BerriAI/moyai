@@ -107,12 +107,12 @@ RUN mkdir -p /etc/opencode && printf '%s\n' \
   '{"action":"provider.use","resource":"*","effect":"deny"},' \
   '{"action":"provider.use","resource":"moyai","effect":"allow"}]}' \
   > /etc/opencode/opencode.json
-# Agents get npm through a launcher that downloads it. See packages/runner/npm-launcher.sh.
+# Every published npm bundles tar 7, which has critical vulnerabilities that only tar 8 fixes, and
+# Moyai does not use npm at runtime. Remove it until a release bundles tar 8:
+# https://github.com/npm/cli/issues/10404
 RUN tools="$(npm root -g)" && \
     find "$tools" -name package-lock.json -delete && \
-    rm -rf "$tools/npm" /usr/local/bin/npm /usr/local/bin/npx && \
-    ln -s npm /usr/local/bin/npx
-COPY --chmod=0755 packages/runner/npm-launcher.sh /usr/local/bin/npm
+    rm -rf "$tools/npm" /usr/local/bin/npm /usr/local/bin/npx
 
 # Image scanners read every layer, so a file deleted above is still reported from the
 # base image's layer. Start again from the resulting files alone.
