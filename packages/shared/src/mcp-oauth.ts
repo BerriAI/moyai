@@ -17,6 +17,12 @@ export const McpAuthorizationRequest = z.object({
 })
 export type McpAuthorizationRequest = z.infer<typeof McpAuthorizationRequest>
 
+/** OAuth callbacks an admin allows for MCP clients, besides loopback addresses and the AI gateway's own. */
+export const McpCallbackSettings = z.object({
+  callbacks: z.array(z.string().trim().url().startsWith("https://", "Callbacks must be HTTPS URLs.").max(400)).max(20),
+}).strict()
+export type McpCallbackSettings = z.infer<typeof McpCallbackSettings>
+
 export interface McpConsent { clientName: string; redirectUri: string }
 export interface McpConnection {
   id: string

@@ -19,6 +19,7 @@ import type {
   ComputerState,
   DesktopSignInRequest,
   McpAuthorizationRequest,
+  McpCallbackSettings,
   McpConnection,
   McpConsent,
   CatalogConnector,
@@ -297,6 +298,9 @@ export const api = {
   telemetrySettings: () => req<TelemetrySettingsView>("/api/admin/settings/telemetry"),
   saveTelemetrySettings: (enabled: boolean) =>
     req<TelemetrySettingsView>("/api/admin/settings/telemetry", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  mcpCallbacks: () => req<McpCallbackSettings>("/api/admin/settings/mcp-callbacks"),
+  saveMcpCallbacks: (body: McpCallbackSettings) =>
+    req<McpCallbackSettings>("/api/admin/settings/mcp-callbacks", { method: "PUT", body: JSON.stringify(body) }),
   postHogSettings: () => req<PostHogSettingsView>("/api/admin/settings/posthog"),
   savePostHogSettings: (body: { enabled: boolean; host: string; projectKey?: string | null }) =>
     req<PostHogSettingsView>("/api/admin/settings/posthog", { method: "PUT", body: JSON.stringify(body) }),

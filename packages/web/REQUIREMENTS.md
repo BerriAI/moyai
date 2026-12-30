@@ -58,4 +58,5 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - `/connect/mcp` shows the app's name and the address it returns to, and nothing is granted until the person chooses Allow access. Cancel returns to the app with a refusal.
 - The request survives a sign-in redirect in the same tab for ten minutes, then the page opens Moyai as usual.
 - The page refuses to work inside a frame, and an incomplete link says so instead of opening Moyai.
+- Admins list the HTTPS callbacks of hosted MCP apps under Settings → Security & privacy, one per line. Apps on a person’s own computer and the AI gateway need no entry.
 - Settings → Connections lists Connected apps only when there is one or when loading them failed. Disconnect asks for confirmation and names the app. A paused approval says so in place of its date, and can still be disconnected.

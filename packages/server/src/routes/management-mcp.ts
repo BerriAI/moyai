@@ -1,5 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { MCP_CONSENT_PATH, McpAuthorizationRequest, type Automation, type Run, type Session } from "@moyai/shared"
+import { MCP_CONSENT_PATH, McpAuthorizationRequest, McpCallbackSettings, type Automation, type Run, type Session } from "@moyai/shared"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
@@ -43,6 +43,14 @@ export function createMcpOAuth(
   const renew = async (user: { id: string; subject?: string }) => user.subject && sender?.accountForSubject
     ? sender.accountForSubject(user.subject) : sender?.account?.(user.id, undefined, "sender")
   return new McpOAuth(config, store, callbacks, undefined, sender?.grantStatus, sender && renew)
+}
+
+const CALLBACKS_SETTING = "mcp_callbacks"
+
+/** The callbacks an admin saved. Anything unreadable counts as none. */
+export async function mcpCallbacks(store: Pick<Store, "getSetting">): Promise<string[]> {
+  const saved = McpCallbackSettings.safeParse((await store.getSetting(CALLBACKS_SETTING))?.value)
+  return saved.success ? saved.data.callbacks : []
 }
 
 /** Lets a person's own MCP client, such as Claude Code, start and manage their Moyai work. */
@@ -285,6 +293,19 @@ export function registerManagementMcp(app: FastifyInstance, config: AppConfig, s
       return reply.code(error.statusCode).send({ error: error.message })
     }
   })
+  const callbacksPath = "/api/admin/settings/mcp-callbacks"
+  const admin = async (request: FastifyRequest, reply: FastifyReply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.code(403).send({ error: "Only admins can manage MCP client callbacks." })
+  }
+  app.get(callbacksPath, { preHandler: admin }, async () => ({ callbacks: await mcpCallbacks(store) }))
+  app.put(callbacksPath, { preHandler: admin }, async request => {
+    const callbacks = [...new Set(McpCallbackSettings.parse(request.body).callbacks)]
+    await store.putSetting(CALLBACKS_SETTING, { callbacks })
+    return { callbacks }
+  })
+
   app.get(`${MCP_PATH}/connections`, async (request, reply) => {
     const user = person(request)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })

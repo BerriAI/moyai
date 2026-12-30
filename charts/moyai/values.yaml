@@ -29,10 +29,6 @@ a2a:
   # Optional base URL advertised in agent cards. Empty uses publicUrl.
   advertisedBaseUrl: ""
 
-mcp:
-  # HTTPS OAuth callbacks MCP clients may use besides loopback addresses and the AI gateway's own. No commas or spaces in a URL.
-  redirectUris: []
-
 global:
   # Registry host or mirror prefix (host/path) for built-in and unqualified images.
   imageRegistry: ""

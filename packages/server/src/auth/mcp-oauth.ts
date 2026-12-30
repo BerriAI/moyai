@@ -332,7 +332,7 @@ export class McpOAuth {
   private async assertCallback(uri: string) {
     if (loopback(uri) || (await this.callbacks()).includes(uri)) return
     throw new McpOAuthError("invalid_redirect_uri",
-      "Moyai only accepts callbacks on this computer or on its AI gateway. An admin can allow others with MOYAI_MCP_REDIRECT_URIS.")
+      "Moyai only accepts callbacks on this computer or on its AI gateway. An admin can allow others under Settings → Security & privacy.")
   }
 
   /** One person's approvals live together, whichever of their sign-in methods approved them. */

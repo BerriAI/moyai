@@ -43,7 +43,7 @@ The gateway holds each user's Moyai approval and forwards it, so people sign in 
    ```
 
    Keep the alias `moyai` and the `extra_headers` entry: the gateway prefixes tools as `moyai-create_session`, and Moyai refuses `moyai-` tools from its own agents. Leaving the three URLs out also works when the gateway can reach Moyai's discovery documents. Explicit URLs avoid that dependency.
-3. The gateway registers itself with Moyai on first use and sends `<gateway>/callback`. Moyai accepts that callback for the AI gateway URL configured in **Settings → AI Gateway** (or `LITELLM_API_BASE`). The gateway sends its own public URL, so when Moyai reaches the gateway at a different address, such as an in-cluster service name, add `https://<gateway public host>/callback` to `MOYAI_MCP_REDIRECT_URIS` or Helm `mcp.redirectUris`. Entries must be HTTPS.
+3. The gateway registers itself with Moyai on first use and sends `<gateway>/callback`. Moyai accepts that callback for the AI gateway URL configured in **Settings → AI Gateway** (or `LITELLM_API_BASE`). The gateway sends its own public URL, so when Moyai reaches the gateway at a different address, such as an in-cluster service name, an admin adds `https://<gateway public host>/callback` under **Settings → Security & privacy → MCP client callbacks**. Entries must be HTTPS.
 4. Each person opens the gateway's **My Connections**, connects **moyai**, and approves on Moyai's consent page. The gateway refreshes their token and forwards it as `Authorization: Bearer`.
 
 ### Claude Code
@@ -68,7 +68,7 @@ claude mcp add --transport http moyai https://moyai.example.com/api/mcp
 claude mcp login moyai
 ```
 
-Moyai advertises `/.well-known/oauth-protected-resource/api/mcp` and `/.well-known/oauth-authorization-server`. Clients register themselves (RFC 7591) as public clients with up to five callbacks of at most 400 characters, and use S256 PKCE. Loopback callbacks (`http://localhost:<port>/…`) are accepted for any port. Claude Desktop's hosted callback (for example `https://claude.ai/api/mcp/auth_callback`) needs an entry in `MOYAI_MCP_REDIRECT_URIS`.
+Moyai advertises `/.well-known/oauth-protected-resource/api/mcp` and `/.well-known/oauth-authorization-server`. Clients register themselves (RFC 7591) as public clients with up to five callbacks of at most 400 characters, and use S256 PKCE. Loopback callbacks (`http://localhost:<port>/…`) are accepted for any port. Claude Desktop's hosted callback (for example `https://claude.ai/api/mcp/auth_callback`) needs an entry under **Settings → Security & privacy → MCP client callbacks**, which an admin adds.
 
 ## Sign-in, tokens and revoking
 

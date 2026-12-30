@@ -110,7 +110,17 @@ describe("management MCP sign-in", () => {
   })
 
   it("registers loopback, gateway and configured callbacks only", async t => {
-    const { app } = await fixture(t, { MOYAI_MCP_REDIRECT_URIS: "https://claude.example.test/cb" })
+    const { app, store } = await fixture(t)
+    // An admin lists a hosted app's callback in settings. Members cannot, and only HTTPS is accepted.
+    const allow = (name: string, callbacks: string[]) => app.inject({ method: "PUT", url: "/api/admin/settings/mcp-callbacks", headers: as(name), payload: { callbacks } })
+    const hosted = "https://claude.example.test/cb"
+    assert.equal((await register(app, hosted)).statusCode, 400)
+    assert.equal((await allow("ana", [hosted])).statusCode, 403)
+    await store.updateUser(await userId(app, "ana"), { role: "admin" })
+    assert.equal((await allow("ana", ["http://claude.example.test/cb"])).statusCode, 400)
+    assert.deepEqual((await allow("ana", [hosted, hosted])).json(), { callbacks: [hosted] })
+    assert.deepEqual((await app.inject({ url: "/api/admin/settings/mcp-callbacks", headers: as("ana") })).json(), { callbacks: [hosted] })
+    assert.equal((await app.inject({ url: "/api/admin/settings/mcp-callbacks" })).statusCode, 401)
     for (const uri of [gatewayCallback, "http://localhost:4312/callback", "http://127.0.0.1:9/cb", "https://claude.example.test/cb"]) {
       assert.equal((await register(app, uri)).statusCode, 201, uri)
     }
