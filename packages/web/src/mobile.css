@@ -202,6 +202,10 @@
     .settings-mobile-header .management-select > svg { right: 8px; }
     :is(.customizations-layout, .settings-layout) .panel-content > .management-heading:first-child h1 { padding: 0; }
     .customizations-layout .panel-content > .management-heading:first-child h1:not(:only-child) { display: none; }
+    /* A lone icon action stays beside the description instead of taking a row of its own. */
+    .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) { flex-wrap: nowrap; align-items: flex-start; }
+    .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) p { margin-top: 0; padding-block: 11px; }
+    .customizations-layout .panel-content > .management-heading:first-child:has(p) > .management-heading-actions > [data-size="icon"]:only-child { width: 44px; height: 44px; }
     .settings-content { gap: 28px; }
     :is(.settings-location + .management-heading, .settings-location + * > .management-heading:first-child) h1 { position: absolute; clip-path: inset(50%); }
     :is(.settings-location + .management-heading, .settings-location + * > .management-heading:first-child):not(:has(p, .management-heading-actions)) { display: contents; }
