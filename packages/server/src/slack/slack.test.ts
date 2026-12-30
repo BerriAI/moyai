@@ -4421,6 +4421,37 @@ test("a refused merge reaction logs Slack's reason, except when it is already th
   assert.match(String(warn.mock.calls[0].arguments[0]), /missing_scope/)
 })
 
+test("a merged bot session PR gets its check mark from the bot's own app", async t => {
+  const { store, receiver, workspace, starts, confirm } = await pendingLink(t)
+  const settings = (await receiver.current())!
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-1257", ownerId: user.id, name: "Docs Bot", harnessId: "codex", createdAt: now, updatedAt: now,
+  }))
+  const key = `slack:managed:${settings.installation}:${bot.id}`
+  const box = new SecretBox(config.sessionSecret)
+  await store.updateGatewayGrant(key, async () => box.seal(key, {
+    botUserId: "U42", appId: "A42", botToken: "test-managed", name: bot.name,
+  }))
+  const mention = slackEvent("ship it", "channel", "U2", { ts: "1700.102", threadTs: "1700.101" })
+  await receiver.handleEvent({
+    ...mention, api_app_id: "A42", event: { ...mention.event, text: "<@U42> ship it" },
+  }, settings, bot.id)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(await confirm(), true)
+  assert.equal(starts.length, 1)
+  assert.equal((await store.getSession(starts[0].sessionId))?.botId, bot.id)
+  const reactions: Array<{ token?: string; args: unknown }> = []
+  t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: unknown) {
+    if (method === "reactions.add") reactions.push({ token: this.token, args })
+    return { ok: true }
+  })
+  await workspace.reactToMerge(starts[0].sessionId)
+  assert.deepEqual(reactions, [{
+    token: "test-managed", args: { channel: "C1", timestamp: "1700.101", name: "white_check_mark" },
+  }])
+})
+
 test("a tagged sleep silently pauses just this thread until the next mention", async t => {
   const { starts, send, reply, reactions } = await sharedThread(t)
   assert.equal(await send(reply("1700.101", "sleep", "U2")), undefined)

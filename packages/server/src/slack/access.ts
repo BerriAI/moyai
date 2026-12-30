@@ -499,6 +499,19 @@ export class SlackToolAccess {
   /** Resolve names to user IDs so agents can @mention people. Local, active accounts only. */
   async findUsers(query: string, cursor?: string) {
     const { bot } = await this.clients()
+    if (!this.grant.botApp) return this.scanDirectory(bot, query, cursor)
+    // A bot-app turn reads the directory as the bot's own app. An app installed
+    // before users:read falls back to the workspace app for the same read.
+    const { client } = await this.botApp()
+    try {
+      return await this.scanDirectory(client, query, cursor)
+    } catch (error) {
+      if (!(error instanceof WebAPIPlatformError) || error.data.error !== "missing_scope") throw error
+      return this.scanDirectory(bot, query, cursor)
+    }
+  }
+
+  private async scanDirectory(bot: WebClient, query: string, cursor?: string) {
     const needle = query.toLowerCase()
     const members = []
     let next = cursor
