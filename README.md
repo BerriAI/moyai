@@ -25,13 +25,18 @@ export ANTHROPIC_API_KEY=...   # and/or OPENAI_API_KEY
 npm run moyai
 ```
 
-Without a checkout, the same thing is one command. It needs only Node.js 22 or later:
+Without a checkout, install a [release](https://github.com/BerriAI/moyai/releases) with one command and run `moyai` from any folder. It needs Node.js 22 or later, npm, curl and tar:
 
 ```bash
-npx @berriai/moyai
+curl -fsSL https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install-local.sh | bash -s -- v2026.1230.353
+moyai
 ```
 
-The first run asks two questions, picked with the arrow keys, and saves the answers in `~/.moyai/settings.json`: whether models come from the keys above or from an AI gateway you already run, and whether to use Moyai in the browser or in the terminal. Run `npm run moyai -- --setup` (or `npx @berriai/moyai --setup`) to change them, or edit the file:
+Leave out the tag to install the latest release. The script downloads that release, builds it, which takes a few minutes, and installs it with npm. If you cannot write to npm's global folder it installs under `~/.local` and tells you to add `~/.local/bin` to your `PATH`. Set `MOYAI_INSTALL_PREFIX` to choose the folder. Run it again with another tag to upgrade. To remove it, run the `npm uninstall` command the script prints, which names the folder it installed to.
+
+The npm package is not published yet. Once it is, `npx @berriai/moyai` does the same without an install.
+
+The first run asks two questions, picked with the arrow keys, and saves the answers in `~/.moyai/settings.json`: whether models come from the keys above or from an AI gateway you already run, and whether to use Moyai in the browser or in the terminal. Run `npm run moyai -- --setup` (or `moyai --setup` when installed) to change them, or edit the file:
 
 ```json
 {

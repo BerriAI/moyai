@@ -2,7 +2,7 @@ import timers from "node:timers/promises"
 import { aborted } from "node:util"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { trace } from "@opentelemetry/api"
-import { GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
+import { GIT_PUSH_MISSING_OBJECTS_GUIDANCE, GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
 import { z } from "zod"
 import { GitHubAccessError, GitHubApiError, GitHubAppPermissionDenial, GitHubToolGuidanceError, githubAppPermissionError, formatAcceptedPermissions, githubHttpFailureStatus, githubRejectedFields, githubUpstreamErrors, isGitHubAppPermissionResponse, type GitHubAccess } from "../github.js"
 import type { Store } from "../db/store.js"
@@ -89,6 +89,7 @@ const recoveryHints = new Map([
   ["rebase_conflict", "The remote branch has newer commits and automatic rebase hit conflicts. Fetch the remote branch, rebase onto it, resolve the conflicts, and try again."],
   ["rebase_failed", "The remote branch has newer commits and automatic rebase failed. Fetch the remote branch, rebase onto it, and try again."],
   ["request_body_limit", "Fetch the latest base branch if your checkout is stale. If your commits contain large files, remove them from the commits being pushed or share a patch instead."],
+  ["missing_objects", GIT_PUSH_MISSING_OBJECTS_GUIDANCE],
   ["app_permission_missing", "GitHub denied access. Check your repository write access and the GitHub App permissions."],
   ["repo_outside_org", "This repository is outside the configured GitHub organization."],
   ["repo_archived", "This repository is archived, so GitHub rejects writes to it."],

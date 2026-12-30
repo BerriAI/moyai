@@ -734,7 +734,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           ? mismatch === "repository" ? "checkout_origin" : `checkout_${mismatch}`
           : undefined
         return reply.status(error.statusCode).send({
-          error: error.message, reason: error.statusCode === 409 || error.statusCode === 413 ? error.reason : undefined, checkoutMismatch,
+          error: error.message, reason: [409, 413, 422].includes(error.statusCode) ? error.reason : undefined, checkoutMismatch,
         })
       }
       trace.getActiveSpan()?.setAttribute("moyai.git.push.error_class", "runner_internal")

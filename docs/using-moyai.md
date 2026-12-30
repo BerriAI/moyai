@@ -2,7 +2,7 @@
 
 Everyday features for people working in Moyai sessions: watching the sandbox desktop, skills and connectors, session search, bot chats and automations, and calling other models from scripts.
 
-Start local Moyai in your terminal with `npm run moyai`. The CLI stays open while `/ui` opens the web app in your browser. Both use the same workspace and chats.
+Start local Moyai in your terminal with `npm run moyai` from a checkout, or with `moyai` after [installing a release](../README.md#run-locally). The CLI stays open while `/ui` opens the web app in your browser. Both use the same workspace and chats.
 
 Chats, history, preferences, and valid gateway sign-ins survive restarts in `~/.moyai` (or your `MOYAI_HOME`). A turn interrupted by shutdown stays interrupted; send a message to continue it.
 

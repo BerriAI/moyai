@@ -889,9 +889,9 @@ test("Session execution settings support per-section save/reset and unified blue
       id: "portable-default",
       name: "Portable Kubernetes (Default)",
       description: "Warm Pod pool",
-      defaults: { cpu: "1", cpuRequest: "500m", memory: "4Gi", memoryRequest: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
-      overrides: { cpu: bpCpuOverride, cpuRequest: null, memory: bpMemory, memoryRequest: bpMemoryRequest, idleTimeoutSeconds: null, prepareCommands: null },
-      effective: { cpu: bpCpu, cpuRequest: "500m", memory: bpMemory ?? "4Gi", memoryRequest: bpMemoryRequest ?? (bpMemory === "2Gi" ? bpMemory : "4Gi"), idleTimeoutSeconds: 900, prepareCommands: [] },
+      defaults: { cpu: "1", cpuRequest: "500m", memory: "4Gi", memoryRequest: "4Gi", ephemeralStorageRequest: null, ephemeralStorageLimit: null, idleTimeoutSeconds: 900, prepareCommands: [] },
+      overrides: { cpu: bpCpuOverride, cpuRequest: null, memory: bpMemory, memoryRequest: bpMemoryRequest, ephemeralStorageRequest: null, ephemeralStorageLimit: null, idleTimeoutSeconds: null, prepareCommands: null },
+      effective: { cpu: bpCpu, cpuRequest: "500m", memory: bpMemory ?? "4Gi", memoryRequest: bpMemoryRequest ?? (bpMemory === "2Gi" ? bpMemory : "4Gi"), ephemeralStorageRequest: null, ephemeralStorageLimit: null, idleTimeoutSeconds: 900, prepareCommands: [] },
     }],
     updatedAt: warmPoolMinOverride !== null || bpCpuOverride !== null ? "2026-12-22T00:00:00.000Z" : null,
   })
