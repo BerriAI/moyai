@@ -14,7 +14,8 @@ const here = dirname(fileURLToPath(import.meta.url))
 // Installed from npm, the server, runner, web app and terminal app are prebuilt beside this file. A checkout builds them on first run.
 const packaged = existsSync(join(here, "server.mjs"))
 const root = resolve(here, packaged ? ".." : "../..")
-const command = packaged ? "npx @berriai/moyai" : "npm run moyai --"
+// An installed package is on PATH as `moyai`. Through npx it is not, so name the command that works again.
+const command = !packaged ? "npm run moyai --" : process.env.npm_command === "exec" ? "npx @berriai/moyai" : "moyai"
 // Moyai's version is its release: the package's version from npm, or in a checkout the release tag it is at or past,
 // such as 2026.1229.310-4-gabc1234. A checkout without tags is just "dev".
 const release = packaged
