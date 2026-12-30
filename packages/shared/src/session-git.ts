@@ -23,7 +23,7 @@ export const githubToolActions = [
   "request_reviewers", "add_assignees", "remove_assignees", "comment_on_pr", "edit_comment",
   "delete_comment", "submit_pr_review", "pr_checks", "commit_checks", "ci_job_logs",
   "workflow_runs", "list_issues", "view_issue", "create_issue", "update_issue",
-  "comment_on_issue", "list_labels", "create_label", "list_releases", "create_release",
+  "comment_on_issue", "list_discussions", "view_discussion", "comment_on_discussion", "list_labels", "create_label", "list_releases", "create_release",
 ] as const
 export type GitHubToolAction = typeof githubToolActions[number]
 
