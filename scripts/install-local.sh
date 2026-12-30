@@ -5,10 +5,26 @@
 #
 # It downloads that release's source, builds the same package `npx @berriai/moyai` would fetch, and installs it
 # with npm. Without a tag it installs the latest release. Needs Node.js 22 or later, npm, curl and tar.
+#
+# An installed Moyai runs this itself to stay current. With `--stage <folder>` it builds the package and leaves it
+# in that folder for the next launch to install, so nothing that is running changes.
 set -euo pipefail
 
 REPO="${MOYAI_REPO:-BerriAI/moyai}"
-TAG="${1:-}"
+TAG=""
+STAGE=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --stage)
+      STAGE="${2:-}"
+      shift 2 || true
+      ;;
+    *)
+      TAG="$1"
+      shift
+      ;;
+  esac
+done
 
 fail() {
   echo "$*" >&2
@@ -43,7 +59,7 @@ prefix="${MOYAI_INSTALL_PREFIX:-$(npm prefix -g)}"
 if [[ -z "${MOYAI_INSTALL_PREFIX:-}" ]] && ! writable "$prefix"; then
   prefix="$HOME/.local"
 fi
-writable "$prefix" || fail "Cannot write to $prefix. Set MOYAI_INSTALL_PREFIX to a folder you own."
+[[ -n "$STAGE" ]] || writable "$prefix" || fail "Cannot write to $prefix. Set MOYAI_INSTALL_PREFIX to a folder you own."
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -65,6 +81,15 @@ echo "Building it. This takes a few minutes."
   tail -n 40 "$work/build.log" >&2
   fail "The build failed."
 }
+
+if [[ -n "$STAGE" ]]; then
+  mkdir -p "$STAGE"
+  # Moved in under another name first, so a launch never installs half a package.
+  mv "$work"/dist/npm/berriai-moyai-*.tgz "$STAGE/partial"
+  mv "$STAGE/partial" "$STAGE/berriai-moyai-$version.tgz"
+  echo "Built Moyai $version. The next launch installs it."
+  exit 0
+fi
 
 npm install --global --prefix "$prefix" --no-audit --no-fund --loglevel=error "$work"/dist/npm/berriai-moyai-*.tgz
 

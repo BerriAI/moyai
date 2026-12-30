@@ -9,6 +9,7 @@ import { LocalSandboxes } from "./sandboxes.mjs"
 import { loadSettings, sessionSecret } from "./settings.mjs"
 import { setupComputer } from "./computer-setup.mjs"
 import { detectLocalHarnesses, LOCAL_HARNESSES } from "./harnesses.mjs"
+import { applyStaged, checkLater, installPrefix, relaunch, upgrade } from "./upgrade.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
 // Installed from npm, the server, runner, web app and terminal app are prebuilt beside this file. A checkout builds them on first run.
@@ -31,6 +32,14 @@ const home = process.env.MOYAI_HOME || join(homedir(), ".moyai")
 mkdirSync(home, { recursive: true })
 // It holds keys, session files and commands Moyai runs, so on a shared computer nobody else may read or change it.
 chmodSync(home, 0o700)
+// A release installed with the install script keeps itself current: see upgrade.mjs.
+const prefix = packaged ? installPrefix(here) : undefined
+if (args.includes("--upgrade")) process.exit(await upgrade({ home, prefix, release, here, background: args.includes("--background") }))
+if (prefix && process.env.MOYAI_AUTO_UPGRADE !== "false" && process.stdin.isTTY && process.stdout.isTTY) {
+  const launcher = fileURLToPath(import.meta.url)
+  if (applyStaged({ home, prefix, release })) await relaunch(launcher, args)
+  checkLater({ home, launcher })
+}
 const settings = await loadSettings(home, args.includes("--setup"), command)
 const connections = settings.harnesses
 if (connections && (!Object.keys(connections).length || Object.entries(connections).some(([id, value]) =>

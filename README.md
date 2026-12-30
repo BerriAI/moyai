@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install-
 moyai
 ```
 
-Leave out the tag to install the latest release. The script downloads that release, builds it, which takes a few minutes, and installs it with npm. If you cannot write to npm's global folder it installs under `~/.local` and tells you to add `~/.local/bin` to your `PATH`. Set `MOYAI_INSTALL_PREFIX` to choose the folder. Run it again with another tag to upgrade. To remove it, run the `npm uninstall` command the script prints, which names the folder it installed to.
+Leave out the tag to install the latest release. The script downloads that release, builds it, which takes a few minutes, and installs it with npm. If you cannot write to npm's global folder it installs under `~/.local` and tells you to add `~/.local/bin` to your `PATH`. Set `MOYAI_INSTALL_PREFIX` to choose the folder. An installed Moyai keeps itself current. Once a day a launch looks for a newer release and builds it in the background, and the next launch switches to it. `moyai --upgrade` does that right away, and `MOYAI_AUTO_UPGRADE=false` turns the daily check off. To remove it, run the `npm uninstall` command the script prints, which names the folder it installed to.
 
 The npm package is not published yet. Once it is, `npx @berriai/moyai` does the same without an install.
 

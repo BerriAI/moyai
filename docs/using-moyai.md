@@ -4,6 +4,8 @@ Everyday features for people working in Moyai sessions: watching the sandbox des
 
 Start local Moyai in your terminal with `npm run moyai` from a checkout, or with `moyai` after [installing a release](../README.md#run-locally). The CLI stays open while `/ui` opens the web app in your browser. Both use the same workspace and chats.
 
+An installed release upgrades itself: once a day it builds the newest release in the background and the next launch switches to it. Run `moyai --upgrade` to upgrade now, or set `MOYAI_AUTO_UPGRADE=false` to stay on the release you installed. The build log is `~/.moyai/upgrade/upgrade.log`.
+
 Chats, history, preferences, and valid gateway sign-ins survive restarts in `~/.moyai` (or your `MOYAI_HOME`). A turn interrupted by shutdown stays interrupted; send a message to continue it.
 
 Local Moyai remembers your agents, their connections, and your default agent. First-run setup offers **Claude Code**, **Codex**, **Antigravity**, and **GitHub Copilot**. Choose any combination, then choose how each agent connects:
