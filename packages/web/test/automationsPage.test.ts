@@ -458,3 +458,15 @@ test("local automation models follow the selected harness source", { timeout: 20
   assert.deepEqual([view.requests.at(-1)?.body?.harnessId, view.requests.at(-1)?.body?.modelId], ["codex", "openai/gpt-6.2-sol"])
   await view.settled()
 })
+
+test("the person it runs as can end the say of someone who shared and then unshared it", { timeout: 20000 }, async t => {
+  const view = await mount(t, { automations: [make({ sharedBy: "ana" })], route: { automationId: "inbox" } })
+  await openMenu("More actions")
+  await chooseItem("Share")
+  assert.match(view.page(), /The person who shared it can still see and change it/)
+  assert.equal(saveButton().disabled, false)
+  await act(async () => saveButton().click())
+  await view.until(() => view.requests.length === 1)
+  assert.deepEqual(view.requests[0].body, { visibility: "private" })
+  await view.settled()
+})

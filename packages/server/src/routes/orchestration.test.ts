@@ -1915,6 +1915,21 @@ describe("platform tools catalog and conversational automations", () => {
     assert.equal(parseJson(refused).retryable, false)
     await store.upsertAutomation(saved)
 
+    // An old chat keeps the team it was started in. After a move it must not reach that team's automations.
+    await store.withSession(bobSession.id, async tx => tx.updateSession(bobSession.id, { teamId: "alpha" }))
+    const now = new Date().toISOString()
+    await store.createUser({ id: "bob", email: "bob@example.test", name: "Bob", role: "member", teamId: "alpha", passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null })
+    await store.upsertAutomation({ ...saved, visibility: "team", teamIds: ["alpha"], sharedBy: saved.ownerId })
+    await store.putSetting(groupsKey("bob"), null)
+    const seen = async () => parseJson((await call("run-bob", undefined, "list_automations")).result).automations.length
+    assert.equal(await seen(), 1)
+    await store.updateUser("bob", { teamId: "beta" })
+    assert.equal(await seen(), 0)
+    for (const tool of ["update_automation", "run_automation"]) {
+      assert.match((await call("run-bob", undefined, tool, { id: saved.id })).result!.content[0]!.text!, /not_found_or_inaccessible/)
+    }
+    await store.upsertAutomation(saved)
+
     const listedAlice = parseJson((await call("run-alice", undefined, "list_automations")).result)
     assert.equal(listedAlice.automations.length, 1)
     assert.equal(listedAlice.automations[0].id, created.automation.id)

@@ -312,7 +312,9 @@ export class AutomationService {
       merged.visibility = visibility
       merged.teamIds = visibility === "team" ? [...new Set(teamIds ?? [])] : []
       merged.organizationId = visibility === "organization" ? organizationId ?? null : null
-      merged.sharedBy = visibility === "private" ? current.sharedBy : current.sharedBy ?? userId
+      // Private by the person it runs as means theirs alone. The person who shared it
+      // keeps their say when they are the one who stops sharing.
+      merged.sharedBy = visibility !== "private" ? current.sharedBy ?? userId : current.ownerId === userId ? null : current.sharedBy
       if (visibility !== "private") await this.assertShareable(merged, current, userId, teamId)
     }
     // Runs hold ownerId's secrets, GitHub and Slack. Whoever decides what a run

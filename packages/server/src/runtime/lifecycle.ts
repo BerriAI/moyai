@@ -2453,6 +2453,9 @@ export class SessionOrchestrator {
       // Deleted while its task waited for a sandbox: its condition is gone, so
       // the run must not start ungated.
       if (!current) throw new Error("Automation is unavailable")
+      // It changed hands while this run waited. The condition may now be the new
+      // person's script, which must not run in the workspace of the previous one.
+      if (current.ownerId !== run.initiatorUserId) throw new Error("This automation now runs as someone else, so this run was stopped.")
       conditionScript = current.conditionScript ?? undefined
     }
     let admissionScope = admission.scope

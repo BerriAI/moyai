@@ -766,6 +766,36 @@ describe("shared automations", () => {
     assert.equal((await share(ana, { visibility: "team", teamIds: ["support", "design"] })).status, 400)
   })
 
+  it("follows a person's current team, not the one an old session or sign-in was started in", async t => {
+    const { store, call, create, listed, ana, ben } = await shared(t)
+    const { id } = await create()
+    await call(ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
+    assert.deepEqual(await listed(ben), [id])
+    await store.updateUser("ben", { teamId: "beta" })
+    // `ben` still carries alpha, like a chat from before the move.
+    assert.equal(ben.teamId, "alpha")
+    assert.deepEqual(await listed(ben), [])
+    for (const [method, suffix, body] of [["PATCH", "", { enabled: false }], ["POST", "/run", {}], ["DELETE", "", undefined]] as const) {
+      assert.equal((await call(ben, method, `/${id}${suffix}`, body)).status, 404)
+    }
+  })
+
+  it("becomes only the acting person's when they make it private, and not before", async t => {
+    const { store, call, create, listed, ana, ben, cam } = await shared(t)
+    const { id } = await create()
+    await call(ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
+    await call(ben, "PATCH", `/${id}`, { prompt: "Ben's work" })
+    // Ana stops sharing: she keeps her say, and Ben can end it with the same choice.
+    assert.equal((await call(ana, "PATCH", `/${id}`, { visibility: "private" })).status, 200)
+    assert.deepEqual([await listed(ana), await listed(ben), await listed(cam)], [[id], [id], []])
+    assert.equal((await call(ben, "PATCH", `/${id}`, { visibility: "private" })).status, 200)
+    assert.equal((await store.getAutomation(id))?.sharedBy, null)
+    assert.deepEqual([await listed(ana), await listed(ben)], [[], [id]])
+    for (const [method, suffix, body] of [["PATCH", "", { visibility: "team", teamIds: ["alpha"] }], ["POST", "/run", {}], ["DELETE", "", undefined]] as const) {
+      assert.equal((await call(ana, method, `/${id}${suffix}`, body)).status, 404)
+    }
+  })
+
   it("keeps the owner's run errors from the people it is shared with", async t => {
     const { store, call, create, ana, ben } = await shared(t)
     const { id } = await create()

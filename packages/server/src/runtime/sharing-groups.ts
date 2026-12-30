@@ -35,8 +35,8 @@ async function saved(store: Store, key: string) {
   return Saved.safeParse((await store.getSetting(key))?.value).data
 }
 
-async function membership(store: Store, userId: string): Promise<Membership | undefined> {
-  const key = groupsKey((await findDirectoryUser(store, userId))?.id ?? userId)
+async function membership(store: Store, userId: string, directoryId?: string): Promise<Membership | undefined> {
+  const key = groupsKey(directoryId ?? userId)
   let last = await saved(store, key)
   const refresh = refreshes.get(store)
   if (refresh && !(last && Date.now() - last.checkedAt < FRESH_MS) && !((refresh.retryAt.get(key) ?? 0) > Date.now())) {
@@ -67,8 +67,19 @@ function idsOf(found: Membership | undefined, teamId: string | null): GroupIds {
   }
 }
 
+/**
+ * The teamId a caller passes can come from a session, which keeps the team it was
+ * started in. Someone who moved teams must not get back in through an old chat, so
+ * the directory's current team wins. The caller's counts only without a directory row.
+ */
+async function currentGroups(store: Store, userId: string, teamId: string | null) {
+  const person = await findDirectoryUser(store, userId)
+  return { found: await membership(store, userId, person?.id), teamId: person ? person.teamId : teamId }
+}
+
 export async function groupIdsOf(store: Store, userId: string, teamId: string | null): Promise<GroupIds> {
-  return idsOf(await membership(store, userId), teamId)
+  const current = await currentGroups(store, userId, teamId)
+  return idsOf(current.found, current.teamId)
 }
 
 /** Whether a share reaches someone in these groups. An organization share names no teams. */
@@ -89,9 +100,9 @@ export async function shareRefusal(store: Store, user: { id: string; teamId: str
 }
 
 /** The same groups with the names people know them by. */
-export async function sharingGroups(store: Store, userId: string, teamId: string | null): Promise<SharingGroups> {
+export async function sharingGroups(store: Store, userId: string, signInTeamId: string | null): Promise<SharingGroups> {
   // Reading the membership can learn names, so read those after it.
-  const found = await membership(store, userId)
+  const { found, teamId } = await currentGroups(store, userId, signInTeamId)
   const [aliases, stored] = await Promise.all([readTeamAliases(store), store.getSetting(ORGANIZATION_NAMES_KEY)])
   const names = Names.safeParse(stored?.value).data ?? {}
   const teamNames = new Map(found?.teams.map(team => [team.id, team.name]))
