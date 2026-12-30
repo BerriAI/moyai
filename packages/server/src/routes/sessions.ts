@@ -431,7 +431,8 @@ export function registerSessionRoutes(
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
       // Reuse the existing conversation binding if a sender retries a lost response.
-      conversation: input.operationKey === undefined ? undefined : { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` },
+      // An agent or MCP client retries with the same key too. The web app sends one with every chat, and never retries without files.
+      conversation: uploads || (actingUser(request) && input.operationKey && !backlog && input.prompt?.trim()) ? { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` } : undefined,
       userId: user.id,
       teamId: user.teamId,
       isAdmin: user.role === "admin",
@@ -468,6 +469,9 @@ export function registerSessionRoutes(
           throw error
         })
       : null
+    if (started?.deduplicated && started.run.prompt !== input.prompt) {
+      return reply.code(409).send({ error: "This operation key was already used with a different prompt." })
+    }
     return reply.status(201).send({ session: { ...session, sandboxEndpoint: null }, run: started?.run ?? null, event: started?.event ?? null })
   })
 

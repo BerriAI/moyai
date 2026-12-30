@@ -66,8 +66,9 @@ export function directoryId(identity: AuthUser): string {
   return identity.subject ?? identity.id
 }
 
-/** Where one person's MCP client approvals are stored, by directory row ID. */
-export const mcpApprovals = (id: string) => `mcp-oauth:${createHash("sha256").update(id).digest("base64url")}:`
+/** MCP client approvals are stored under this prefix, then the person who gave them, then the approval's own ID. */
+export const MCP_APPROVALS = "mcp-oauth:"
+export const mcpOwner = (id: string) => createHash("sha256").update(id).digest("base64url")
 
 export async function isActiveDirectoryUser(store: Store, id: string): Promise<boolean> {
   const user = await findDirectoryUser(store, id)
@@ -324,7 +325,7 @@ export class Accounts {
     for (const grantId of new Set([user.id, personalKey(user.id), ...user.grantIds])) {
       await this.store.updateGatewayGrant(grantId, async () => null)
     }
-    for (const { key } of await this.store.listGatewayGrants(mcpApprovals(user.id))) {
+    for (const { key } of await this.store.listGatewayGrants(`${MCP_APPROVALS}${mcpOwner(user.id)}:`)) {
       await this.store.updateGatewayGrant(key, async () => null)
     }
   }

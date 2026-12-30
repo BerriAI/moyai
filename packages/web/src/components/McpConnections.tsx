@@ -33,7 +33,7 @@ export function McpConnections() {
         <span className="connection-copy">
           <strong>{clientName}</strong>
           <span className="management-status">{confirming === id ? "It will need your approval to connect again."
-            : paused ? "Paused. It can’t act as you with your current team or sign-in."
+            : paused ? "Paused while you’re on another team or your sign-in can’t be checked."
               : `Connected ${new Date(createdAt).toLocaleDateString()}`}</span>
         </span>
         {confirming === id ? <>

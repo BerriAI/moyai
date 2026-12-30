@@ -88,7 +88,7 @@ export function registerManagementMcp(app: FastifyInstance, config: AppConfig, s
         prompt: z.string().trim().min(1).max(200_000).describe("The complete task. The agent cannot see this conversation or local files, so name repositories, branches and expected results."),
         title: z.string().trim().min(1).max(200).optional(),
         harnessId, modelId,
-        operationKey: z.string().trim().min(1).max(200).optional().describe("Reuse the same key when retrying so only one session is started."),
+        operationKey: z.string().trim().min(1).max(200).optional().describe("Reuse the same key when retrying the same prompt so only one session is started. Use a new key for new work."),
       },
     }, input => attempt(async () => {
       const { session, run } = await call<{ session: Session; run: Run | null }>(user, "POST", "/api/sessions", input)

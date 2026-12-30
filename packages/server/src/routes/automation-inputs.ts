@@ -1,14 +1,12 @@
 import { z } from "zod"
 
-const cronExpression = z.string().trim().regex(/^\S+(\s+\S+){4}$/, "Use five fields, for example 0 9 * * 1-5.")
-
 /** Shared by the in-session orchestration tools and the external management tools. */
 export const createAutomationInput = {
   name: z.string().trim().min(1).max(160).describe("Short descriptive name for the automation."),
   prompt: z.string().trim().min(1).describe("Self-contained instructions to run on each trigger."),
   conditionScript: z.string().trim().min(1).max(8192).nullable().optional().describe("Optional bash script run in the sandbox before the agent starts. Exit 0 runs the agent; any other exit skips the run without an LLM call."),
   triggerType: z.enum(["cron", "webhook"]).optional().describe("Trigger type: 'cron' (default) or 'webhook'."),
-  cronExpression: cronExpression.optional().describe("Five-field cron expression, e.g. '0 9 * * 1-5' for weekdays at 9am."),
+  cronExpression: z.string().trim().min(1).optional().describe("Five-field cron expression, e.g. '0 9 * * 1-5' for weekdays at 9am."),
   timezone: z.string().trim().min(1).optional().describe("IANA timezone for cron, e.g. 'America/Los_Angeles' or 'UTC' (default 'UTC')."),
   webhookProvider: z.enum(["slack", "webhook", "github"]).optional().describe("Required when triggerType is 'webhook'. 'github' runs on Moyai GitHub App events for triggerFilter.repository."),
   triggerFilter: z.object({
@@ -30,7 +28,7 @@ export const updateAutomationInput = {
   prompt: z.string().trim().min(1).optional(),
   conditionScript: z.string().trim().min(1).max(8192).nullable().optional().describe("Bash script run in the sandbox before the agent starts; exit 0 runs the agent, any other exit skips the run. Null removes it."),
   triggerType: z.enum(["cron", "webhook"]).optional(),
-  cronExpression: cronExpression.nullable().optional(),
+  cronExpression: z.string().trim().min(1).nullable().optional(),
   timezone: z.string().trim().min(1).optional(),
   webhookProvider: z.enum(["slack", "webhook", "github"]).nullable().optional(),
   triggerFilter: z.object({

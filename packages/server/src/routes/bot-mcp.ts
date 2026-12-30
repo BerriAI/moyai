@@ -8,8 +8,13 @@ export const isManagementTool = (name: unknown) => typeof name === "string" && n
 
 const MANAGEMENT_SERVER = "moyai"
 
+/** Decodes what it can, as lenient servers do: one invalid escape must not leave the rest of the text encoded. */
 function decoded(value: string) {
-  try { return decodeURIComponent(value) } catch { return value }
+  return value.replace(/(?:%[0-9a-f]{2})+/gi, run => {
+    try { return decodeURIComponent(run) } catch {
+      return run.replace(/%([0-7][0-9a-f])/gi, (_, byte: string) => String.fromCharCode(parseInt(byte, 16)))
+    }
+  })
 }
 
 /** A URL the way a client reads it: tabs and newlines dropped, control characters and spaces trimmed. */
@@ -21,7 +26,7 @@ function absolute(url: string): URL | null {
 }
 
 /** The gateway server names a URL selects: `.../mcp/a,b/...` or `litellm_proxy/mcp/a`, and `.../<name>/mcp`. */
-function selectedServers(url: string) {
+function selectedServers(url: string, root: string[] = []) {
   // The query is cut before decoding, and a decoded `?` or `#` is put back, so neither can hide what follows it.
   const raw = absolute(url)?.pathname ?? cleaned(url).replace(/\\/g, "/").split(/[?#]/, 1)[0]
   const literal = decoded(raw).replace(/\\/g, "/").replace(/[?#]/g, encodeURIComponent)
@@ -30,6 +35,9 @@ function selectedServers(url: string) {
   const path = decoded(new URL(`http://path.invalid/${literal}`).pathname)
   // `litellm_proxy` stands for the gateway itself, so it is the front of a path, not a server.
   const segments = path.split("/").map(segment => segment.trim()).filter(Boolean).filter((segment, at) => !(at === 0 && segment.toLowerCase() === "litellm_proxy"))
+  // The gateway's own base path, such as `/litellm/v1`, is not a server either.
+  const shared = root.findIndex((part, at) => part !== segments[at])
+  segments.splice(0, shared < 0 ? root.length : shared)
   const named = segments.flatMap((segment, at) => segment.toLowerCase() !== "mcp" ? []
     : [segments[at + 1], at === segments.length - 1 ? segments[at - 1] : undefined])
   return named.flatMap(name => name?.split(",").map(item => item.trim().toLowerCase()).filter(Boolean) ?? [])
@@ -72,7 +80,8 @@ export function declaresEveryServer(body: unknown, gatewayBaseUrl?: string) {
     if (headers && typeof headers === "object" && Object.entries(headers)
       .some(([name, value]) => name.toLowerCase() === "x-mcp-servers" && words(value).some(Boolean))) return false
     // Only a declaration that reaches the gateway can run Moyai's server; any other URL is an external server.
-    return urls.some(url => targetsGateway(url, gatewayBaseUrl) && selectedServers(url).length === 0)
+    const root = (gatewayBaseUrl && absolute(gatewayBaseUrl)?.pathname.split("/").filter(Boolean)) || []
+    return urls.some(url => targetsGateway(url, gatewayBaseUrl) && selectedServers(url, root).length === 0)
   })
 }
 

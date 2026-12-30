@@ -293,7 +293,7 @@ describe("management MCP sign-in", () => {
     assert.equal(await oauth.authenticate(second.access_token), null)
   })
 
-  it("says when an approval is paused, keeps a lost refresh through the pause, and clears rows nobody can use", async () => {
+  it("says when an approval is paused, and clears rows nobody can use", async () => {
     let now = Date.now()
     const config = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: "s".repeat(40), MOYAI_PUBLIC_URL: publicUrl })
     const store = new MemoryStore()
@@ -315,28 +315,11 @@ describe("management MCP sign-in", () => {
 
     const first = await connect(ann)
     assert.deepEqual(await paused(), [false])
-    // The response to this refresh is lost, and the person is on another team before the client retries.
-    await refresh(first.refresh_token)
     await store.updateUser(ann.id, { teamId: "team-b" })
     assert.deepEqual(await paused(), [true])
-    await assert.rejects(refresh(first.refresh_token), { code: "invalid_grant" })
-    now += 60 * 60_000
     await store.updateUser(ann.id, { teamId: "team-a" })
-    const second = await refresh(first.refresh_token)
-    assert.equal((await oauth.authenticate(second.access_token))?.id, ann.id)
-    // That allowance is used once: the replaced token is stale again a minute later, and ends the approval.
-    now += 61_000
-    await assert.rejects(refresh(first.refresh_token), { code: "invalid_grant" })
-    assert.deepEqual(await paused(), [])
-    // A token that was already stale before the pause gets no allowance from it.
-    const third = await connect(ann)
-    await refresh(third.refresh_token)
-    now += 61_000
-    await store.updateUser(ann.id, { teamId: "team-b" })
-    await assert.rejects(refresh(third.refresh_token), { code: "invalid_grant" })
-    await store.updateUser(ann.id, { teamId: "team-a" })
-    await assert.rejects(refresh(third.refresh_token), { code: "invalid_grant" })
-    assert.deepEqual(await paused(), [])
+    assert.deepEqual(await paused(), [false])
+    assert.ok((await refresh(first.refresh_token)).access_token)
 
     const rows = async () => (await store.listGatewayGrants("mcp-oauth:")).length
     await connect(ann)
@@ -345,6 +328,22 @@ describe("management MCP sign-in", () => {
     now += 61_000
     await connect(ann)
     assert.equal(await rows(), 1, "an unused code is cleared by the next approval, whoever gives it")
+    // Someone else's code is exchanged between the cleanup's listing and its deletion: their approval is live, so it stays.
+    const late = new URL(await ask(bob)).searchParams.get("code")!
+    const list = store.listGatewayGrants.bind(store)
+    let live: { access_token: string } | undefined
+    now += 61_000
+    store.listGatewayGrants = async (prefix, suffix) => {
+      const listed = await list(prefix, suffix)
+      store.listGatewayGrants = list
+      now -= 61_000
+      live = await oauth.token({ grant_type: "authorization_code", client_id, redirect_uri: gatewayCallback, code_verifier: verifier, code: late })
+      now += 61_000
+      return listed
+    }
+    await connect(ann)
+    assert.equal((await oauth.authenticate(live!.access_token))?.id, bob.id)
+    await oauth.revoke(live!.access_token)
     await accounts.deleteUser(ann.id)
     assert.equal(await rows(), 0, "deleting an account deletes its approvals")
   })
@@ -723,12 +722,17 @@ describe("management MCP and Moyai's own agents", () => {
       "https://gateway.example.test../mcp", "ht\ttps://gateway.example.test/mcp", "LITELLM_PROXY/mcp", "litellm_proxy\\mcp"]) {
       assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: url }] }, "https://gateway.example.test/v1"), true, url)
     }
+    // The gateway's own base path is not a server name.
+    const prefixed = "https://gateway.example.test/litellm/v1"
+    assert.deepEqual(["/litellm/mcp", "/litellm/v1/mcp", "/mcp", "/litellm/mcp/github", "/litellm/github/mcp"].map(path =>
+      declaresEveryServer({ tools: [{ type: "mcp", server_url: `https://gateway.example.test${path}` }] }, prefixed)), [true, true, true, false, false])
     // Every URL field is read, so a harmless one cannot hide another that reaches the gateway.
     assert.equal(declaresEveryServer({ mcp_servers: [{ type: "url", name: "x", server_url: "https://api.githubcopilot.com/mcp/",
       url: "https://gateway.example.test/mcp" }] }, "https://gateway.example.test/v1"), true)
     for (const url of ["https://gateway.example.test/mcp/x/../moyai", "https:gateway.example.test/mcp/moyai", "LITELLM_PROXY/MCP/Moyai", "litellm_proxy/mcp/x/../moyai", "litellm_proxy/mcp/github/%2e%2e/moyai",
       "https://gateway.example.test//mcp/moyai", "https://gateway.example.test/%2Fmcp/moyai", "https://gateway.example.test/\\mcp\\moyai", "https://gateway.example.test///mcp//moyai",
       "https://gateway.example.test/mcp/other%23/../moyai", "https://gateway.example.test/mcp/other%3F/../moyai", "https://gateway.example.test\\mcp\\moyai",
+      "https://gateway.example.test/mcp/%6doyai,%ZZ", "litellm_proxy/mcp/%6doyai/%FF", "https://gateway.example.test/mcp/%6doyai%FF/../moyai",
       "https://gateway.example.test/mcp/x/mcp/moyai", "https://gateway.example.test/mcp/%2523/../moyai"]) {
       assert.equal(namesManagementServer({ tools: [{ type: "mcp", server_url: url }] }), true, url)
     }
@@ -750,6 +754,12 @@ describe("management MCP tools", () => {
     assert.deepEqual([retried.data.session.id, retried.data.turn.id], [created.data.session.id, created.data.turn.id], "a retry starts nothing new")
     const other = await tool(app, access_token, "create_session", { ...start, operationKey: "start-2" })
     assert.notEqual(other.data.session.id, created.data.session.id)
+    const reused = await tool(app, access_token, "create_session", { ...start, prompt: "Something else" })
+    assert.deepEqual([reused.isError, reused.data], [true, "This operation key was already used with a different prompt."])
+    // The web app sends a key with every chat, so there a key alone never joins two chats.
+    const web = () => app.inject({ method: "POST", url: "/api/sessions", headers: as("ana"), payload: { prompt: "Fix the flaky test", operationKey: "start-1" } })
+    const chats = [await web(), await web()].map(response => response.json().session.id)
+    assert.equal(new Set([...chats, created.data.session.id]).size, 3)
     const refused = await tool(app, access_token, "create_session", { prompt: "x", harnessId: "no-such-harness" })
     assert.deepEqual([refused.isError, refused.data], [true, "Unknown harness 'no-such-harness'"])
     assert.equal(created.isError, false, JSON.stringify(created.data))
@@ -845,9 +855,7 @@ describe("management MCP tools", () => {
     assert.deepEqual(new Set(listed.map(({ name }: { name: string }) => name)), new Set(["Triage", "Hook"]))
     assert.ok(listed.find(({ id }: { id: string }) => id === automation.id).nextRunAt)
     assert.equal((await tool(app, ana.access_token, "update_automation", { id: automation.id, enabled: false })).data.automation.enabled, false)
-    for (const cronExpression of ["never", "* * * * * *", "@hourly", "0 9 * *"]) {
-      assert.equal((await tool(app, ana.access_token, "create_automation", { name: "Bad", prompt: "x", cronExpression })).isError, true, cronExpression)
-    }
+    assert.equal((await tool(app, ana.access_token, "create_automation", { name: "Bad", prompt: "x", cronExpression: "never" })).isError, true)
 
     assert.deepEqual((await tool(app, ben.access_token, "list_automations")).data.automations, [])
     assert.equal((await tool(app, ben.access_token, "update_automation", { id: automation.id, enabled: true })).isError, true)

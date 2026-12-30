@@ -23,6 +23,6 @@ export interface McpConnection {
   clientName: string
   createdAt: string
   lastRefreshedAt: string
-  /** Refused for now, for example while the person is on another team. It works again by itself. */
+  /** Refused for now: the person is on another team, or their sign-in cannot be checked. Not ended. */
   paused: boolean
 }
