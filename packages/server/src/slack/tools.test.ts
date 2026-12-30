@@ -61,6 +61,8 @@ async function fixture(
     // The app each write went out through, and the channels a managed bot is missing from.
     writers: [] as Array<{ method: string; token?: string }>,
     botAbsent: new Set<string>(), botMissingScope: false, botRateLimited: false,
+    // Channels the workspace app is missing from, and the app each history read used.
+    workspaceAbsent: new Set<string>(), readers: [] as Array<string | undefined>,
     managedApproval: false,
     platformError: undefined as { method: string; code: string } | undefined,
     beforeExport: undefined as (() => Promise<void>) | undefined,
@@ -167,8 +169,12 @@ async function fixture(
     if (managed && controls.botMissingScope && method.startsWith("files.")) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
     if (managed && method === "conversations.info" && controls.botRateLimited) throw new WebAPIRateLimitedError(15)
     if (managed && method === "conversations.info" && controls.botAbsent.has(String(args.channel))) {
-      return { ok: true, channel: { id: args.channel, is_member: false } }
+      return { ok: true, channel: { id: args.channel, is_channel: true, is_member: false } }
     }
+    // Slack hides private channels from an app outside them, and managed apps never request users:read.
+    if (!managed && method === "conversations.info" && controls.workspaceAbsent.has(String(args.channel))
+      && controls.channels.get(String(args.channel))?.is_private) throw new WebAPIPlatformError({ ok: false, error: "channel_not_found" })
+    if (managed && method === "users.info") throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
     switch (method) {
       case "oauth.v2.access": return { ok: true, team: { id: "T1" }, authed_user: {
         id: "U2", access_token: "example-manager", scope: "app_configurations:write,managed_apps:install,app_configurations:read",
@@ -217,7 +223,9 @@ async function fixture(
         await controls.lookup()
         return { ok: true, user: { id: args.user, team_id: "T1", profile: controls.profile, ...controls.user } }
       case "conversations.info": return { ok: true, channel: {
-        id: args.channel, name: args.channel === "C1" ? "dev" : undefined, is_member: args.channel !== "C3", is_mpim: args.channel === "G1", is_channel: true,
+        id: args.channel, name: args.channel === "C1" ? "dev" : undefined,
+        is_member: args.channel !== "C3" && (managed || !controls.workspaceAbsent.has(String(args.channel))),
+        is_mpim: args.channel === "G1", is_channel: true,
         context_team_id: "T1", is_archived: false, is_private: args.channel === "C4", is_shared: false, is_ext_shared: false,
         ...controls.channels.get(String(args.channel)),
       } }
@@ -228,6 +236,8 @@ async function fixture(
           ? { ok: true, members: controls.member && args.channel !== "C2" ? ["U2"] : [] }
           : { ok: true, members: controls.teammate ? ["U1", "U3"] : ["U1"], response_metadata: { next_cursor: "next" } }
       case "conversations.history":
+        controls.readers.push(this.token as string | undefined)
+        if (!managed && controls.workspaceAbsent.has(String(args.channel))) throw new WebAPIPlatformError({ ok: false, error: "not_in_channel" })
         controls.reads.push(String(args.channel))
         controls.historyArgs.push(args)
         controls.afterHistory?.()
@@ -236,6 +246,8 @@ async function fixture(
         }
         return { ok: true, messages: [{ ts: "1700.202", user: "U3", text: "Search evidence" }] }
       case "conversations.replies":
+        controls.readers.push(this.token as string | undefined)
+        if (!managed && controls.workspaceAbsent.has(String(args.channel))) throw new WebAPIPlatformError({ ok: false, error: "not_in_channel" })
         if (controls.unlinkOnRead) await dm("unlink")
         if (controls.leaveOnRead) controls.member = false
         if (controls.replies.length) return { ok: true, messages: controls.replies }
@@ -4215,6 +4227,71 @@ test("ordinary sessions still post as Moyai", async t => {
   assert.equal((await call(1, "send_message", { channel: "C1", text: "Shipped" })).isError, undefined)
   assert.equal(sends[0].username, undefined)
   assert.ok(controls.writers.every(({ token }) => token === "example-bot"))
+})
+
+test("a managed bot's thread stays readable when the workspace app is not in its channel", async t => {
+  const { app, store, workspace, sessions, turns, controls, rpc } = await fixture(t, undefined, "channel", undefined, true)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-0789", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
+  }))
+  await store.createUser({
+    id: owner.id, email: "owner@example.com", name: "Owner", role: "member", teamId: owner.teamId,
+    passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null,
+  })
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth)
+  await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  // The bot's app received the mention in a channel the workspace app was never invited to.
+  controls.workspaceAbsent.add("C1")
+  await workspace.handleEvent({ type: "event_callback", team_id: "T1", api_app_id: "A42", event: {
+    type: "app_mention", channel_type: "channel", user: "U2", channel: "C1", ts: "1700.123", text: "<@U42> Summarize this thread",
+  } }, (await workspace.current())!, bot.id)
+  for (let i = 0; i < 100 && !turns.length; i++) await delay(5)
+  const { slackToken } = turns[0]
+  assert.ok(slackToken)
+  const call = async (id: number, name: string, args: object) =>
+    (await rpc(id, name, args, slackToken)).json().result as { isError?: boolean; content: { text: string }[] }
+  const thread = await call(1, "read_thread", {})
+  assert.equal(thread.isError, undefined, thread.content[0].text)
+  assert.match(thread.content[0].text, /Thread context/)
+  const history = await call(2, "read_channel_history", {})
+  assert.equal(history.isError, undefined, history.content[0].text)
+  const found = await call(3, "search_messages", { query: "evidence" })
+  assert.equal(found.isError, undefined, found.content[0].text)
+  assert.match(found.content[0].text, /Search evidence/)
+  // Every history read went out through the bot's own app.
+  assert.ok(controls.readers.length >= 3)
+  assert.ok(controls.readers.every(token => token === "example-managed"))
+
+  // Profile lookups stay on the workspace app, which has the scope for them.
+  controls.profile = { image_512: "https://avatars.slack-edge.com/example.png" }
+  t.mock.method(globalThis, "fetch", async () => new Response(Buffer.from("89504e470d0a1a0a", "hex")))
+  const avatar = await app.inject({
+    method: "POST", url: "/api/internal/slack/avatar", headers: { authorization: "Bearer " + slackToken }, payload: { user: "U3" },
+  })
+  assert.equal(avatar.statusCode, 200, avatar.body)
+
+  controls.channels.set("C1", { is_private: true })
+  assert.equal((await call(4, "read_thread", {})).isError, undefined)
+
+  // The bot's app does not widen access: the requester must still be a member.
+  controls.member = false
+  assert.match((await call(5, "read_thread", {})).content[0].text, /slack\.requester_not_in_channel/)
+  controls.member = true
+  // Nor does it reach any channel but the originating one.
+  controls.workspaceAbsent.add("C5")
+  assert.match((await call(6, "search_messages", { query: "evidence", channel: "C5" })).content[0].text, /slack\.not_in_channel/)
+  controls.botAbsent.add("C1")
+  assert.match((await call(7, "read_thread", {})).content[0].text, /Ask its owner to add it/)
+
+  // With the workspace app present, reads stay on it whatever the bot's app can do.
+  controls.workspaceAbsent.clear()
+  controls.readers.length = 0
+  assert.equal((await call(8, "read_thread", {})).isError, undefined)
+  assert.deepEqual([...new Set(controls.readers)], ["example-bot"])
 })
 
 test("one approval installs the bot, then upgrades, renames and channel joins reuse it", async t => {

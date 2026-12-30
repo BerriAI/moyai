@@ -71,6 +71,12 @@ const updateInstructions = "The exception to skipping progress updates is send_u
 export const withoutBroadcasts = (text: string) =>
   text.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
 const originOnly = () => new SlackAccessDenied("destination_mismatch", "Reply in the originating Slack conversation.")
+const botAbsent = () =>
+  new SlackAccessDenied("bot_not_in_channel", "This bot isn’t in that Slack channel. Ask its owner to add it, then try again.")
+// Slack hides a private channel from an app that is not in it.
+const appAbsent = (error: unknown) => error instanceof SlackAccessDenied
+  ? error.room === "not_in_channel"
+  : error instanceof WebAPIPlatformError && ["not_in_channel", "channel_not_found"].includes(error.data.error)
 const roomDenied = (room: SlackRoomDenial) =>
   new SlackAccessDenied("channel_access_denied", "Slack access is no longer available for this turn.", room)
 
@@ -317,6 +323,26 @@ export class SlackToolAccess {
   // A single HTTP request can validate its grant several times across Slack I/O.
   private readonly checked = new Set<string>()
 
+  // Room checks and reads use the workspace app. A managed bot can be mentioned
+  // in a channel only its own app has joined, so there, and only for the
+  // originating conversation, fall back to the bot's app with the same checks.
+  // The workspace app stays first: older bot installs lack the read scopes.
+  private async roomVia(bot: WebClient, channel: string, publicOnly = false) {
+    try {
+      return { client: bot, room: await this.memberRoom(bot, channel, publicOnly) }
+    } catch (error) {
+      const { botId } = this.grant
+      if (!botId || channel !== this.origin?.channel || !appAbsent(error)) throw error
+      const app = await this.workspace.managed.get(this.binding.installation, botId)
+      if (!app?.botToken) throw error
+      const client = slackClient(app.botToken)
+      const room = await this.memberRoom(client, channel, publicOnly).catch(failure => {
+        throw appAbsent(failure) ? botAbsent() : failure
+      })
+      return { client, room }
+    }
+  }
+
   // Slack says this bot's app lacks a file scope our flags thought it had.
   // Record that and try an automatic repair with the owner's authorization.
   async repairFilePublisher(failedToken?: string) {
@@ -364,7 +390,7 @@ export class SlackToolAccess {
         if (error.data.error === "channel_not_found") return false
         throw error
       })
-      if (!joined) throw new SlackAccessDenied("bot_not_in_channel", "This bot isn’t in that Slack channel. Ask its owner to add it, then try again.")
+      if (!joined) throw botAbsent()
     } }
   }
 
@@ -412,7 +438,7 @@ export class SlackToolAccess {
     if (!this.fromSlack) return
     if (!this.origin) throw denied()
     const { channel } = this.origin
-    if (channel !== target && !channel.startsWith("D")) return this.memberRoom(bot, channel)
+    if (channel !== target && !channel.startsWith("D")) return (await this.roomVia(bot, channel)).room
   }
 
   async listChannels(cursor?: string, query?: string) {
@@ -450,10 +476,10 @@ export class SlackToolAccess {
     const { bot } = await this.clients()
     const source = await this.sourceRoom(bot, channel)
     if (source && !localRoom(source, this.binding.workspaceId)) throw roomDenied("shared_origin")
-    await this.memberRoom(bot, channel, Boolean(source))
+    const { client } = await this.roomVia(bot, channel, Boolean(source))
     await this.botAppRoom(channel)
     await this.validate()
-    return bot
+    return client
   }
 
   /** Resolve names to user IDs so agents can @mention people. Local, active accounts only. */
@@ -564,7 +590,7 @@ export class SlackToolAccess {
     if (/^[UW]/.test(channel)) {
       if (channel === this.binding.botUserId || !await localTeammate(bot, this.binding.workspaceId, channel)) throw denied()
     } else {
-      room = await this.memberRoom(bot, channel)
+      room = (await this.roomVia(bot, channel)).room
       if (!localRoom(room, this.binding.workspaceId)) throw denied()
     }
     await this.validate()

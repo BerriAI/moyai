@@ -169,7 +169,9 @@ async function avatar(access: SlackToolAccess, input: unknown, reply: FastifyRep
   // Linked web chats can look up a profile without a channel. Keep the
   // membership check for turns that do have a Slack conversation.
   const authorize = () => access.origin ? access.resolve({}, "read") : access.clients()
-  const { bot } = await authorize()
+  await authorize()
+  // Profiles come from the workspace app: a managed bot's app lacks users:read.
+  const { bot } = await access.clients()
   const result = await bot.users.info({ user: request.data.user }).catch(error => {
     if (error instanceof WebAPIPlatformError && error.data.error === "user_not_found") {
       throw new WorkspaceError("Unknown Slack user.", 404)
