@@ -144,6 +144,8 @@ interface TurnInput {
   taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean; agentStarted?: boolean; automationId?: string }
   /** Started by a schedule its owner set, never by a webhook or event (githubPrincipal). */
   ownerSchedule?: boolean
+  /** Someone other than its owner wrote the automation's work (BotPolicy.lentOut). */
+  othersWork?: boolean
   /** A turn a parent session started in its plain child reports its result back to that parent. */
   reportToParent?: { parentRunId: string | null; ownerTurn?: boolean }
   followup?: boolean
@@ -1303,6 +1305,7 @@ export class SessionOrchestrator {
         interactive, background, loginRevision: interactive || delegateMcp ? account?.revision : undefined,
         initiator,
         ownerSchedule: automation?.triggerType === "cron",
+        othersWork: !!automation?.editedBy,
         mentions: input.mentions,
         ...(input.parentSessionId && { taskOrigin: {
           ...(delegateMcp && { delegateMcp: true }),
@@ -1434,6 +1437,7 @@ export class SessionOrchestrator {
         ...(params.followup && interactive && { interactive: true }),
         ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
         ...(params.ownerSchedule && { ownerSchedule: true }),
+        ...(params.othersWork && { othersWork: true }),
         ...(params.reportToParent && { reportToParent: params.reportToParent }),
         ...(params.mentions && { mentions: params.mentions }),
         ...(uploads && { uploads }),
@@ -2474,6 +2478,8 @@ export class SessionOrchestrator {
       // It changed hands while this run waited. The condition may now be the new
       // person's script, which must not run in the workspace of the previous one.
       if (current.ownerId !== run.initiatorUserId) throw new Error("This automation now runs as someone else, so this run was stopped.")
+      // Nor may someone else's script run in the workspace of the owner's own work.
+      if (current.editedBy && !(await this.store.turnStart(sessionId, run.id))?.othersWork) throw new Error("Someone else changed this automation while the run waited, so it was stopped.")
       conditionScript = current.conditionScript ?? undefined
     }
     let admissionScope = admission.scope
@@ -2595,6 +2601,8 @@ export class SessionOrchestrator {
       ? `This turn started automatically, without the owner's access. It has no ${ownerTools(session)}`
         + (gatewayMcpToken || session.unpersonalized ? "" : ", and no LiteLLM connectors") + ". They are withheld on purpose. This is not an outage, so don't search for them or retry. "
         + "Do what you can without them. If the task needs one, report that even on a quiet check: say once what you could not do, and that a message from the owner in this session restores access."
+      : policy?.lentOut && !automation && run.initiatorUserId === session.userId
+      ? "Someone else last changed the automation behind this session, so messages here run without the owner's own access: no personal secrets, GitHub account or tools. That is on purpose, not an outage, so don't retry. Suggest a new chat for work that needs them."
       : undefined
     const handoffHint = delegationPayload && handoffOnly
       ? "This turn is handoff-only for GitHub pull requests and cannot push or open a PR directly. To request approval from the original requester, call open_pull_request with asOriginalRequester: true and an explicit baseBranch."

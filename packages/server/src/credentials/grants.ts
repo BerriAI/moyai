@@ -81,10 +81,14 @@ export async function automationCreator(store: Store, run: Run, session: Session
  * Whose credentials a run may use. An automation's task turn acts as its
  * creator, with the same GitHub, Slack, skills and secrets as the creator's
  * own turn. A bot's automation stays on the bot's policy and gets none here.
+ * Nor does a person writing in a session that began with someone else's work:
+ * that work still fills its history and workspace.
  */
 export async function runPrincipal(store: Store, run: Run) {
-  if (run.initiatorSource !== "automation") return humanRunPrincipal(run)
+  const person = humanRunPrincipal(run)
+  if (run.initiatorSource !== "automation" && !person) return null
   const session = await store.getSession(run.sessionId)
+  if (run.initiatorSource !== "automation") return session?.botId && (await BotPolicy.load(store, session))?.lentOut ? null : person
   return session && !session.botId && await automationCreator(store, run, session) ? run.initiatorUserId ?? null : null
 }
 
@@ -102,7 +106,7 @@ export async function githubPrincipal(store: Store, run: Run) {
   const session = await store.getSession(run.sessionId)
   if (!session?.botId || !await automationCreator(store, run, session)) return null
   const [bot, start] = await Promise.all([store.getBot(session.botId), store.turnStart(session.id, run.id)])
-  return bot?.enabled && bot.ownerId === run.initiatorUserId && bot.githubIdentity !== "app" && start?.ownerSchedule === true
+  return bot?.enabled && bot.ownerId === run.initiatorUserId && bot.githubIdentity !== "app" && start?.ownerSchedule === true && !start.othersWork
     ? run.initiatorUserId : null
 }
 

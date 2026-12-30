@@ -238,6 +238,7 @@ it("reads the owner's team memory in a bot's automation only while the work is t
   }))
   const access = await knowledgeAccess(config, store, gateway, session, run)
   assert.ok(access)
+  const { seq } = await store.appendEvent(session.id, run.id, "user_message", { text: "work" })
   const search = async () => {
     asked.length = 0
     const { result } = (await app.inject({
@@ -247,8 +248,14 @@ it("reads the owner's team memory in a bot's automation only while the work is t
     return [result.isError === true, asked.length]
   }
   assert.deepEqual(await search(), [false, 1])
-  await store.upsertAutomation({ ...automation, editedBy: "teammate" })
-  assert.deepEqual(await search(), [true, 0], "a live run is cut off as soon as someone else changes the work")
+  const start = t.mock.method(store, "turnStart", async () => ({ seq, mentions: undefined, othersWork: true }))
+  assert.deepEqual(await search(), [true, 0])
+  // Nor do the files written for a message its owner types into that run.
+  await knowledgeFiles(store, gateway, session, "owner")
+  assert.equal(asked.length, 0)
+  start.mock.restore()
+  await knowledgeFiles(store, gateway, session, "owner")
+  assert.ok(asked.length > 0)
 })
 
 it("binds the four MCP tools to the current bot, principal and active turn", async t => {

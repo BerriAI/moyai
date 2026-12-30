@@ -5,6 +5,7 @@ import { AutomationSchema, BotSchema, RunSchema, SessionSchema, type Run, type S
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { CredentialBroker } from "./broker.js"
+import { githubPrincipal, runPrincipal } from "./grants.js"
 
 const botSecret = "made-up-bot-value"
 const ownerSecret = "made-up-owner-value"
@@ -151,6 +152,22 @@ test("a run whose automation, bot or owner stopped being valid holds nothing", a
   assert.equal((await held(chat, timer)).API_KEY, undefined, "even once nobody is left in the directory")
   await store.deleteAutomation(automation.id)
   await check({}, "the automation is gone")
+})
+
+test("a run whose work someone else wrote holds the bot's secrets, and its owner's reply there holds none of their own", async () => {
+  const { store, broker, bot, automation, session, run, held } = await fixture()
+  for (const othersWork of [true, false]) {
+    const key = `task-${othersWork}`
+    const on = await session({ automationId: automation.id, taskKey: key })
+    const turn = await run(on, { operationKey: key, initiatorSource: "automation" }, { background: true, ownerSchedule: true, ...(othersWork && { othersWork }) })
+    assert.deepEqual(await held(on, turn), { API_KEY: botSecret })
+    const reply = await run(on)
+    assert.equal(await runPrincipal(store, reply), othersWork ? null : "owner")
+    assert.deepEqual(await held(on, reply), othersWork ? {} : { MINE: ownerSecret })
+    assert.deepEqual(await broker.submittedSecrets(reply), othersWork ? [botSecret] : [ownerSecret, botSecret])
+    await store.upsertBot({ ...bot, githubIdentity: "owner" })
+    assert.equal(await githubPrincipal(store, turn), othersWork ? null : "owner", "nor their GitHub, had they switched the bot to it since")
+  }
 })
 
 test("a deployment without accounts still gives the owner's chat its bot's secrets", async () => {

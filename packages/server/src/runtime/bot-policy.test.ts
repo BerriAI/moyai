@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { describe, it } from "node:test"
-import { AutomationSchema, BotSchema, type Session } from "@moyai/shared"
+import { AutomationSchema, BotSchema, RunSchema, type Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -119,19 +119,32 @@ describe("BotPolicy", () => {
   })
 
   it("keeps work someone else wrote for a bot's automation inside that bot", async () => {
-    const { store, automation, session } = await setup()
-    const task = await session({ taskKey: "auto", automationId: automation.id })
+    const { store, bot, automation, session } = await setup()
+    const start = async (taskKey: string, othersWork: boolean) => {
+      const on = await session({ taskKey, automationId: automation.id })
+      const at = new Date().toISOString()
+      await store.createRun(RunSchema.parse({ id: `run-${taskKey}`, sessionId: on.id, operationKey: taskKey, status: "running", prompt: "work", harnessId: "h", modelId: "m", writerEpoch: 1, initiatorUserId: owner, initiatorSource: "automation", startedAt: at }))
+      await store.appendEvent(on.id, `run-${taskKey}`, "user_message", { text: "work", ...(othersWork && { othersWork }) })
+      return on
+    }
+    const task = await start("auto", true)
+    const mine = await start("mine", false)
     const child = await session({ taskKey: "child", parentSessionId: task.id })
     const chat = await session({ isBotChat: true })
-    const crosses = async () => Promise.all([task, child, chat].map(async on => {
+    const crosses = async () => Promise.all([task, child, mine, chat].map(async on => {
       const policy = await BotPolicy.load(store, on)
       return [policy?.lentOut, policy?.canDelegateAcrossBots]
     }))
-    assert.deepEqual(await crosses(), [[false, true], [false, true], [false, true]])
+    const inside = [[true, false], [true, false], [false, true], [false, true]]
+    assert.deepEqual(await crosses(), inside)
+    // The owner taking the automation back, someone changing it or deleting it says nothing about a run already going.
     await store.upsertAutomation({ ...automation, editedBy: teammate })
-    assert.deepEqual(await crosses(), [[true, false], [true, false], [false, true]])
+    assert.deepEqual(await crosses(), inside)
     await store.deleteAutomation(automation.id)
-    assert.deepEqual(await crosses(), [[true, false], [true, false], [false, true]], "a sharer can delete it mid-run")
+    assert.deepEqual(await crosses(), inside)
+    await store.upsertBot({ ...bot, mcpAccess: "all" })
+    assert.deepEqual((await BotPolicy.load(store, task))?.mcpSelection, [], "a bot widened meanwhile lends it nothing more")
+    assert.equal((await BotPolicy.load(store, mine))?.mcpSelection, "all")
   })
 
   it("lends only a bot whose connectors and GitHub identity its owner picked", () => {

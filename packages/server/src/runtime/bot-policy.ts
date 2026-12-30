@@ -45,9 +45,10 @@ export class BotPolicy {
     /** Every session behind this one belongs to this bot, so none of the owner's other bots wrote its work. */
     private readonly ownWork = true,
     /**
-     * The work was written by someone the bot's automation is shared with, not
-     * by the owner. It reaches only what the bot itself holds: its secrets,
-     * selected connectors, GitHub App, Slack app and memory.
+     * This session began with work written by someone the bot's automation is
+     * shared with, not by the owner. It reaches only what the bot itself holds:
+     * its secrets, selected connectors, GitHub App, Slack app and memory. That
+     * was recorded when the run started, so it lasts as long as the workspace.
      */
     readonly lentOut = false,
   ) {}
@@ -77,9 +78,8 @@ export class BotPolicy {
     const chain = await BotPolicy.originOf(store, session)
     if (!chain) return
     const { origin, ownWork } = chain
-    // Whoever shares an automation can also delete it while it runs, so a missing one counts as lent.
-    const automation = origin.automationId ? await store.getAutomation(origin.automationId) : undefined
-    const lentOut = automation === null || !!automation?.editedBy
+    const opening = origin.automationId && origin.taskKey ? await store.findRunByOperationKey(origin.id, origin.taskKey) : null
+    const lentOut = !!opening && (await store.turnStart(origin.id, opening.id))?.othersWork === true
     // Another member's chat runs the text the workspace saved for a public bot.
     return new BotPolicy(owned ? bot : sharedBot(bot), BotPolicy.classify(origin, owned), ownWork, lentOut)
   }
@@ -105,9 +105,9 @@ export class BotPolicy {
     return this.kind === "private-chat" || this.kind === "owner-thread" || (this.kind === "automation" && !this.lentOut)
   }
 
-  /** The bot's MCP tool selection; `undefined` means every connected tool. */
+  /** The bot's MCP tool selection; `undefined` means every connected tool, which nobody lends. */
   get mcpSelection() {
-    return this.bot.mcpAccess
+    return this.lentOut && !Array.isArray(this.bot.mcpAccess) ? [] : this.bot.mcpAccess
   }
 
   isOwnedBy(principal: string | null | undefined) {

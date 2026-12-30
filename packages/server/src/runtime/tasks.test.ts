@@ -61,9 +61,11 @@ describe("admitTask cross-bot delegation", () => {
       }), "admitted")
     }
     // Once someone else wrote the automation's work, it stays with its own bot.
-    await store.upsertAutomation({ ...automation, editedBy: teammate })
-    const lent = await session({ taskKey: "auto-lent", automationId: automation.id })
-    const input = { userId: owner, parentSessionId: lent.id, parentRunId: (await run(lent.id)).id, prompt: "go" }
+    const lent = await session({ automationId: automation.id })
+    const live = await run(lent.id)
+    await store.updateSession(lent.id, { taskKey: live.operationKey })
+    await store.appendEvent(lent.id, live.id, "user_message", { text: "work", othersWork: true })
+    const input = { userId: owner, parentSessionId: lent.id, parentRunId: live.id, prompt: "go" }
     await assert.rejects(() => admitTask(store, { ...input, bot: specialist }), { statusCode: 409 })
     assert.equal(await admitTask(store, { ...input, bot: author }), "admitted")
   })

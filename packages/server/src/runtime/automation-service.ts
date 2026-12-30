@@ -351,11 +351,14 @@ export class AutomationService {
       if (visibility !== "private") await this.assertShareable(merged, current, userId, teamId)
     }
     const others = current.ownerId !== userId
-    const changed = !isDeepStrictEqual(runContent(current), runContent(merged))
     // A bot its owner set up to be lent holds only what they chose, so others may
     // change the work and leave it running as before.
-    const bot = others && changed && !takeOver && merged.botId === current.botId && current.botId ? await this.store.getBot(current.botId) : null
-    const lent = bot?.ownerId === current.ownerId && BotPolicy.lends(bot)
+    const bot = others && !takeOver && merged.botId === current.botId && current.botId ? await this.store.getBot(current.botId) : null
+    const lends = bot?.ownerId === current.ownerId && BotPolicy.lends(bot)
+    // The bot brings its own, and these would apply again if its owner stopped using it.
+    if (lends) Object.assign(merged, { harnessId: current.harnessId, modelId: current.modelId, blueprintId: current.blueprintId })
+    const changed = !isDeepStrictEqual(runContent(current), runContent(merged))
+    const lent = lends && changed
     // Otherwise runs hold ownerId's secrets, GitHub and Slack. Whoever decides what a run
     // does must be the person it runs as, or an edit could borrow that access.
     const handover = others && !lent && (takeOver === true || changed)
@@ -378,8 +381,6 @@ export class AutomationService {
       if (expectedUpdatedAt === undefined) {
         throw serviceError(400, "Read the automation’s current version, then send its updatedAt as expectedUpdatedAt.")
       }
-      // The bot brings its own, and these would apply again if its owner stopped using it.
-      Object.assign(merged, { harnessId: current.harnessId, modelId: current.modelId, blueprintId: current.blueprintId })
       merged.editedBy = userId
     } else if (!others && current.editedBy) {
       const moved = merged.botId !== current.botId

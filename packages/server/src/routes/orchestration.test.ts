@@ -2752,17 +2752,19 @@ describe("platform tools catalog and conversational automations", () => {
     const base = await orchestrator.createSession({ userId: "alex", title: "Run", botId: "lent" })
     const session = await store.createSession({ ...base, id: "sess-lent-run", automationId: automation.id, taskKey: "op-run-lent" })
     await activeRun(store, session.id, "run-lent", "automation")
-    await store.appendEvent(session.id, "run-lent", "user_message", { text: "work", background: true })
+    await store.appendEvent(session.id, "run-lent", "user_message", { text: "work", background: true, othersWork: true })
+    const own = await store.createSession({ ...base, id: "sess-own-run", automationId: automation.id, taskKey: "op-run-own" })
+    await activeRun(store, own.id, "run-own", "automation")
+    await store.appendEvent(own.id, "run-own", "user_message", { text: "work", background: true })
     const call = toolCaller(app, config, store)
-    const seen = async () => ({
-      bots: parseJson((await call("run-lent", undefined, "list_bots")).result).bots.map((bot: { id: string }) => bot.id).sort(),
-      automations: parseJson((await call("run-lent", undefined, "list_automations")).result).automations.map((auto: { id: string }) => auto.id).sort(),
-      outcomes: parseJson((await call("run-lent", undefined, "list_outcomes")).result).outcomes.map((outcome: { id: string }) => outcome.id).sort(),
-      other: (await call("run-lent", undefined, "outcome_state", { outcomeId: "outcome-other" })).result?.isError === true,
+    const seen = async (id: string) => ({
+      bots: parseJson((await call(id, undefined, "list_bots")).result).bots.map((bot: { id: string }) => bot.id).sort(),
+      automations: parseJson((await call(id, undefined, "list_automations")).result).automations.map((auto: { id: string }) => auto.id).sort(),
+      outcomes: parseJson((await call(id, undefined, "list_outcomes")).result).outcomes.map((outcome: { id: string }) => outcome.id).sort(),
+      other: (await call(id, undefined, "outcome_state", { outcomeId: "outcome-other" })).result?.isError === true,
     })
-    assert.deepEqual(await seen(), { bots: ["lent", "other"], automations: ["auto-lent", "auto-private"], outcomes: ["outcome-lent", "outcome-other"], other: false })
-    await store.upsertAutomation({ ...automation, editedBy: "ben" })
-    assert.deepEqual(await seen(), { bots: ["lent"], automations: ["auto-lent"], outcomes: ["outcome-lent"], other: true })
+    assert.deepEqual(await seen("run-own"), { bots: ["lent", "other"], automations: ["auto-lent", "auto-private"], outcomes: ["outcome-lent", "outcome-other"], other: false })
+    assert.deepEqual(await seen("run-lent"), { bots: ["lent"], automations: ["auto-lent"], outcomes: ["outcome-lent"], other: true })
     const delegated = (await call("run-lent", undefined, "delegate_to_bot", { botId: "other", prompt: "Use what you have" })).result
     assert.equal(delegated?.isError, true)
     assert.match(delegated.content.at(-1)!.text, /cannot delegate to another bot/)

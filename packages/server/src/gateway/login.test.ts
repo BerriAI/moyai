@@ -798,6 +798,12 @@ describe("delegated LiteLLM sign-in", () => {
     const hooked = await app.inject({ method: "POST", url: `/hooks/automations/${botHook.id}`, headers: { authorization: `Bearer ${botHook.webhookToken}` }, payload: {} })
     const { automation: botManual } = await post("/api/automations", { botId: bot.id, name: "Bot run now", prompt: "Read", cronExpression: "0 9 * * *" })
     const manual = await post(`/api/automations/${botManual.id}/run`, {})
+    // The run itself remembers when someone else wrote its work.
+    const { automation: edited } = await post("/api/automations", { botId: bot.id, name: "Edited", prompt: "Read", cronExpression: "0 9 * * *" })
+    await store.upsertAutomation({ ...(await store.getAutomation(edited.id))!, editedBy: "teammate" })
+    const lent = await task((await post(`/api/automations/${edited.id}/run`, {})).sessionId)
+    assert.deepEqual(lent.personalSecrets, { API_KEY: "made-up-bot-value" })
+    assert.deepEqual([(await store.turnStart(lent.sessionId, lent.runId))?.othersWork === true, (await store.turnStart(manual.sessionId, (await task(manual.sessionId)).runId))?.othersWork === true], [true, false])
     for (const sessionId of [(await store.getAutomation(botCron.id))?.lastRunSessionId, hooked.json().triggeredSessions[0], manual.sessionId]) {
       assert.ok(sessionId)
       assert.deepEqual((await task(sessionId)).personalSecrets, { API_KEY: "made-up-bot-value" })

@@ -31,6 +31,9 @@ for (const backend of ["memory", "postgres"]) {
       id: randomUUID(), sessionId: id, operationKey, status, prompt: "work", harnessId: "h", modelId: "m", writerEpoch: 1, startedAt: now,
     }))
     assert.deepEqual(await store.automationRunStatuses(automationId), { [id]: "failed" })
+    const [opening] = await store.listRuns(id)
+    await store.appendEvent(id, opening.id, "user_message", { text: "work", othersWork: true })
+    assert.equal((await store.turnStart(id, opening.id))?.othersWork, true, "and who wrote its work")
     assert.deepEqual(await store.automationRunStatuses(randomUUID()), {})
   })
 

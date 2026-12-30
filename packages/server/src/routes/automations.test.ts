@@ -1097,6 +1097,8 @@ describe("shared automations", () => {
   it("keeps a lent bot's automation running as before when a teammate changes its work", async t => {
     const { store, started, call, edit, now, id, lentBot, ana, ben, cam } = await lending(t)
     const before = await now()
+    assert.equal((await edit(ben, id, { harnessId: "codex", modelId: "other", blueprintId: "other", prompt: "Ana's work " })).status, 200)
+    assert.partialDeepStrictEqual(await now(), { harnessId: before.harnessId, modelId: before.modelId, prompt: "Ana's work", editedBy: null }, "the bot brings its own, so nothing changed")
     const changes = [
       { prompt: "Ben's work" }, { conditionScript: "test -f go" },
       { triggerType: "webhook", webhookProvider: "github", cronExpression: null, triggerFilter: { repository: "acme/app", eventType: "push" } },
