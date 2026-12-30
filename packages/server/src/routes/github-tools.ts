@@ -531,6 +531,48 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
   })
 }
 
+type DiscussionComment = { id: string; databaseId: number | null }
+type DiscussionPage<T> = { id: string; comments: { nodes: T[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } } }
+
+function discussionNotFound(message: string) {
+  return new GitHubToolGuidanceError(message, 404, "not_found")
+}
+
+// The mutation only takes global node IDs, so find both under the granted repository before writing.
+// GitHub nests replies one level deep, so answering a reply posts to the comment above it.
+async function discussionTarget(
+  github: GitHubAccess, userId: string, repository: string, discussionNumber: number, replyTo?: number,
+): Promise<{ discussionId: string; replyToId?: string }> {
+  const seen = new Set<string>()
+  let after: string | undefined
+  for (;;) {
+    const data = await github.graphql<{
+      repository?: { discussion?: DiscussionPage<DiscussionComment & { replies: { nodes: DiscussionComment[] } }> | null }
+    }>(userId, `query($owner:String!,$name:String!,$number:Int!,$after:String,$reply:Boolean!){
+      repository(owner:$owner,name:$name){
+        discussion(number:$number){
+          id
+          comments(first:100,after:$after) @include(if:$reply){
+            pageInfo{ hasNextPage endCursor }
+            nodes{ id databaseId replies(first:100){ nodes{ id databaseId } } }
+          }
+        }
+      }
+    }`, { ...splitRepo(repository), number: discussionNumber, after, reply: replyTo !== undefined }, repository, undefined, "Discussions: read")
+    const discussion = data.repository?.discussion
+    if (!discussion) throw discussionNotFound("GitHub could not find this discussion. Check the repository and discussion number.")
+    if (replyTo === undefined) return { discussionId: discussion.id }
+    const parent = discussion.comments.nodes.find(comment => comment.databaseId === replyTo ||
+      comment.replies.nodes.some(reply => reply.databaseId === replyTo))
+    if (parent) return { discussionId: discussion.id, replyToId: parent.id }
+    const { hasNextPage, endCursor } = discussion.comments.pageInfo
+    if (!hasNextPage || !endCursor || seen.has(endCursor)) break
+    seen.add(endCursor)
+    after = endCursor
+  }
+  throw discussionNotFound("This discussion has no comment with that ID. Read the comment IDs with view_discussion.")
+}
+
 const actionsWriteUnavailable = "Rerunning and dispatching workflows is not available for this repository: " +
   "the Moyai GitHub App has no Actions: write permission there. Do not retry. List the runs instead, " +
   "or tell the user which run to rerun in GitHub."
@@ -1383,6 +1425,122 @@ export async function registerGitHubTools(
     })
     const c = await readApiJson<{ id: number; html_url: string }>(res, "Issues: write")
     return { id: c.id, htmlUrl: c.html_url }
+  })
+
+  // --- Discussions (search and writes exist only in GitHub's GraphQL API) ---
+
+  register("list_discussions", {
+    description: "List or search discussions in a repository, most recently updated first.",
+    inputSchema: {
+      repository: GitHubRepoName,
+      query: z.string().trim().min(1).max(200).optional().describe("Words to find in discussion titles, bodies and comments"),
+      perPage: z.number().int().min(1).max(100).optional().default(30),
+      after: z.string().min(1).optional().describe("endCursor from the previous page"),
+    },
+  }, async ({ repository, query, perPage, after }) => {
+    const data = await github.graphql<{ search: {
+      pageInfo: { hasNextPage: boolean; endCursor: string | null }
+      nodes: Array<{
+        number: number; title: string; url: string; closed: boolean; isAnswered: boolean | null; updatedAt: string
+        author: { login: string } | null; category: { name: string }
+        comments: { totalCount: number }; repository: { nameWithOwner: string }
+      }>
+    } }>(userId, `query($search:String!,$first:Int!,$after:String){
+      search(type:DISCUSSION,query:$search,first:$first,after:$after){
+        pageInfo{ hasNextPage endCursor }
+        nodes{ ... on Discussion {
+          number title url closed isAnswered updatedAt author{login} category{name}
+          comments{totalCount} repository{nameWithOwner}
+        } }
+      }
+    }`, { search: `repo:${repository} sort:updated-desc ${query ?? ""}`.trim(), first: perPage, after }, repository, undefined, "Discussions: read")
+    return {
+      // The caller's words can carry their own repo: qualifier, so keep only the granted repository.
+      discussions: data.search.nodes
+        .filter(d => d.repository.nameWithOwner.toLowerCase() === repository.toLowerCase())
+        .map(({ author, category, comments, repository: _repository, ...d }) =>
+          ({ ...d, author: author?.login, category: category.name, commentCount: comments.totalCount })),
+      pageInfo: data.search.pageInfo,
+    }
+  })
+
+  register("view_discussion", {
+    description: "View a GitHub discussion with its comments and replies. When commentsPageInfo.hasNextPage is true, pass its endCursor as commentsAfter for the next page.",
+    inputSchema: {
+      repository: GitHubRepoName,
+      discussionNumber: z.number().int().positive(),
+      commentsAfter: z.string().min(1).optional(),
+    },
+  }, async ({ repository, discussionNumber, commentsAfter }) => {
+    type Entry = { databaseId: number | null; url: string; body: string; createdAt: string; author: { login: string } | null }
+    const data = await github.graphql<{ repository?: { discussion?: DiscussionPage<Entry & {
+      isAnswer: boolean; replies: { totalCount: number; nodes: Entry[] }
+    }> & {
+      number: number; title: string; body: string; url: string; closed: boolean; locked: boolean
+      author: { login: string } | null; category: { name: string }
+    } | null } }>(userId, `query($owner:String!,$name:String!,$number:Int!,$after:String){
+      repository(owner:$owner,name:$name){
+        discussion(number:$number){
+          id number title body url closed locked author{login} category{name}
+          comments(first:50,after:$after){
+            pageInfo{ hasNextPage endCursor }
+            nodes{
+              databaseId url body createdAt isAnswer author{login}
+              replies(first:50){ totalCount nodes{ databaseId url body createdAt author{login} } }
+            }
+          }
+        }
+      }
+    }`, { ...splitRepo(repository), number: discussionNumber, after: commentsAfter }, repository, undefined, "Discussions: read")
+    const discussion = data.repository?.discussion
+    if (!discussion) throw discussionNotFound("GitHub could not find this discussion. Check the repository and discussion number.")
+    const entry = (c: Entry) => ({ id: c.databaseId, author: c.author?.login, body: c.body, createdAt: c.createdAt, htmlUrl: c.url })
+    return {
+      number: discussion.number,
+      title: discussion.title,
+      body: discussion.body,
+      author: discussion.author?.login,
+      category: discussion.category.name,
+      closed: discussion.closed,
+      locked: discussion.locked,
+      htmlUrl: discussion.url,
+      comments: discussion.comments.nodes.map(c => ({
+        ...entry(c), isAnswer: c.isAnswer, replyCount: c.replies.totalCount, replies: c.replies.nodes.map(entry),
+      })),
+      commentsPageInfo: discussion.comments.pageInfo,
+    }
+  })
+
+  register("comment_on_discussion", {
+    description: "Add a comment to a GitHub discussion, or reply in an existing comment's thread (replyTo).",
+    inputSchema: {
+      repository: GitHubRepoName,
+      discussionNumber: z.number().int().positive(),
+      body: z.string().min(1),
+      replyTo: z.number().int().positive().optional().describe("Comment ID to reply to, as in a #discussioncomment-<id> link"),
+    },
+  }, async ({ repository, discussionNumber, body, replyTo }) => {
+    const target = await discussionTarget(github, userId, repository, discussionNumber, replyTo)
+    try {
+      const data = await github.graphql<{ addDiscussionComment?: { comment?: { databaseId: number | null; url: string } | null } }>(
+        userId,
+        `mutation($discussionId:ID!,$replyToId:ID,$body:String!){
+          addDiscussionComment(input:{discussionId:$discussionId,replyToId:$replyToId,body:$body}){ comment{ databaseId url } }
+        }`,
+        { ...target, body },
+        repository,
+        "discussions",
+      )
+      const comment = data.addDiscussionComment?.comment
+      if (!comment) throw new GitHubAccessError("GitHub did not confirm the comment was posted.")
+      return { id: comment.databaseId, htmlUrl: comment.url }
+    } catch (error) {
+      // GraphQL reports a missing App permission as an error on a 200 response, without naming it.
+      if (error instanceof GitHubApiError && /^resource not accessible by integration\.?$/i.test(error.message.trim())) {
+        throw githubAppPermissionError("Discussions: write", error.upstream)
+      }
+      throw error
+    }
   })
 
   register("list_labels", {
