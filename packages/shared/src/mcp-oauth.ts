@@ -27,6 +27,7 @@ export interface McpConsent { clientName: string; redirectUri: string }
 export interface McpConnection {
   id: string
   clientName: string
+  registration?: { clientId: string; redirectUris: string[]; redirectUriUsed: string }
   createdAt: string
   /** Refused for now: the person is on another team, or their sign-in cannot be checked. Not ended. */
   paused: boolean

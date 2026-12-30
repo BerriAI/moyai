@@ -231,6 +231,20 @@ describe("management MCP sign-in", () => {
     assert.equal(await left("moyai_mcp_access_made-up-3"), first - 2)
   })
 
+  it("lists the issued client ID, registered callbacks and selected callback after exchange", async t => {
+    const { app } = await fixture(t)
+    const redirectUris = ["http://127.0.0.1:4567/return", gatewayCallback]
+    const registration = await register(app, gatewayCallback, { redirect_uris: redirectUris })
+    const clientId = registration.json().client_id
+    const { form } = await approve(app, "ana", clientId)
+    const list = async (name: string) => (await app.inject({ url: `${MCP_PATH}/connections`, headers: as(name) })).json().connections
+    assert.deepEqual(await list("ana"), [])
+    assert.equal((await token(app, form)).statusCode, 200)
+    const [connection] = await list("ana")
+    assert.deepEqual(connection.registration, { clientId, redirectUris, redirectUriUsed: gatewayCallback })
+    assert.deepEqual(await list("ben"), [])
+  })
+
   it("follows account changes: disabling, revoking and disconnecting stop access at once", async t => {
     const { app, store } = await fixture(t)
     const first = await signIn(app, "ana")
@@ -813,7 +827,7 @@ describe("management MCP tools", () => {
     const stopped = await check()
     assert.deepEqual([stopped.latestTurn.id, stopped.latestTurn.error, stopped.output], [waiting.id, "Stopped.", null])
     const transcript = (await tool(app, access_token, "read_session", { sessionId: id })).data
-    assert.deepEqual(transcript.messages.map((message: { text: string }) => message.text), ["Fix the flaky test", "Pinned the clock.", "x".repeat(7999) + "😀".repeat(50), "Pinned the clock."]
+    assert.deepEqual(transcript.messages.map((message: { text: string }) => message.text), ["Fix the flaky test", failed.latestTurn.error, "Pinned the clock.", "x".repeat(7999) + "😀".repeat(50), "Pinned the clock."]
       .map(text => text.length > 2000 ? `${text.slice(0, 1987)}… [truncated]` : text))
   })
 

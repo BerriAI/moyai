@@ -29,6 +29,7 @@ interface Grant {
   team?: string | null
   clientId: string
   clientName: string
+  registration?: McpConnection["registration"]
   /** The browser sign-in this was approved from (its start time). Ends when that sign-in is rejected, or replaced by another. */
   signIn?: number
   /** Present until the client exchanges its authorization code. */
@@ -212,7 +213,7 @@ export class McpOAuth {
     }
     return live.sort((a, b) => b.grant.createdAt - a.grant.createdAt)
       .map(({ id, grant, paused }) => ({
-        id, clientName: grant.clientName, createdAt: new Date(grant.createdAt).toISOString(), paused,
+        id, clientName: grant.clientName, registration: grant.registration, createdAt: new Date(grant.createdAt).toISOString(), paused,
       }))
   }
 
@@ -250,7 +251,10 @@ export class McpOAuth {
       if (!current || current === UNAVAILABLE) return grant
       issued = true
       const { code: _code, ...rest } = grant
-      return { ...rest, generation: 1, rotatedAt: now, expiresAt: Math.min(now + IDLE_MS, rest.createdAt + LIFETIME_MS) }
+      return {
+        ...rest, registration: { clientId: input.client_id, redirectUris: client.redirectUris, redirectUriUsed: input.redirect_uri },
+        generation: 1, rotatedAt: now, expiresAt: Math.min(now + IDLE_MS, rest.createdAt + LIFETIME_MS),
+      }
     })
     if (!issued) throw invalidGrant()
     const until = (await this.load(ref))?.expiresAt ?? 0

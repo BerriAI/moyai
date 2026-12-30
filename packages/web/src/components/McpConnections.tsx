@@ -28,14 +28,23 @@ export function McpConnections() {
     <p className="management-muted">These apps can start and manage Moyai work as you.</p>
     {(error || loadError) && <ErrorNotice>{error || loadError}</ErrorNotice>}
     <div className="connection-list">
-      {data?.connections.map(({ id, clientName, createdAt, paused }) => <div key={id} className="connection-row">
+      {data?.connections.map(({ id, clientName, createdAt, paused, registration }) => <div key={id} className="connection-row">
         <Plug size={21} aria-hidden="true" />
-        <span className="connection-copy">
+        <div className="connection-copy">
           <strong>{clientName}</strong>
           <span className="management-status">{confirming === id ? "It will need your approval to connect again."
             : paused ? "Paused while you’re on another team or your sign-in can’t be checked."
               : `Connected ${new Date(createdAt).toLocaleDateString()}`}</span>
-        </span>
+          <details className="mcp-connection-details">
+            <summary>Connection details</summary>
+            {registration ? <dl>
+              <dt>OAuth client ID</dt><dd><code>{registration.clientId}</code></dd>
+              <dt>Registered callback URLs</dt>
+              {registration.redirectUris.map((uri, index) => <dd key={index}><code>{uri}</code></dd>)}
+              <dt>Callback used for this approval</dt><dd><code>{registration.redirectUriUsed}</code></dd>
+            </dl> : <p>Registration details will be available when you connect again.</p>}
+          </details>
+        </div>
         {confirming === id ? <>
           <Button variant="ghost" size="sm" disabled={busy !== undefined} onClick={() => setConfirming(undefined)}>Cancel</Button>
           <Button variant="destructive" size="sm" disabled={busy !== undefined} aria-label={`Confirm disconnecting ${clientName}`}
