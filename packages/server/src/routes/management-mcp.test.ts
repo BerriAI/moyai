@@ -202,6 +202,7 @@ describe("management MCP sign-in", () => {
     // Made-up tokens share the caller's address budget, and each approval has its own.
     const left = async (bearer: string) => Number((await rpc(app, bearer, "tools/list")).headers["x-ratelimit-remaining"])
     const first = await left("moyai_mcp_access_made-up-1")
+    assert.ok(Number.isInteger(first) && first > 2, String(first))
     assert.equal(await left("moyai_mcp_access_made-up-2"), first - 1)
     // Calls with a real approval are counted apart from that address budget.
     await rpc(app, access_token, "tools/list")
@@ -727,6 +728,16 @@ describe("management MCP tools", () => {
       payload: { prompt: "Secret", operationKey: "same", incognito: true, uploadIds: [file.json().id] } })
     assert.equal(hidden.statusCode, 201, hidden.body)
     assert.notEqual((await tool(app, access_token, "create_session", { prompt: "Secret", operationKey: "same" })).data.session.id, hidden.json().session.id)
+    // Only the tool's own keys bind: the same key sent on the person's behalf by anything else starts a new chat each time,
+    // and nobody else can send one of the tool's keys.
+    const owner = (await store.getSession(created.data.session.id))!
+    const acting = (operationKey: string, prompt = "Secret") => injectAsUser({ id: owner.userId, email: "ana@example.test", name: "ana", role: "member", teamId: owner.teamId },
+      headers => app.inject({ method: "POST", url: "/api/sessions", headers, payload: { prompt, operationKey } }))
+    const unbound = [await acting("same"), await acting("same")].map(response => response.json().session.id)
+    assert.equal(new Set([...unbound, hidden.json().session.id]).size, 3)
+    assert.equal((await acting("mcp-create:start-1", start.prompt)).json().session.id, created.data.session.id)
+    const reserved = await app.inject({ method: "POST", url: "/api/sessions", headers: as("ana"), payload: { prompt: "Fix the flaky test", operationKey: "mcp-create:start-1" } })
+    assert.deepEqual([reserved.statusCode, reserved.json().error], [400, "Reserved operation key."])
     // The web app sends a key with every chat, so there a key alone never joins two chats.
     const web = () => app.inject({ method: "POST", url: "/api/sessions", headers: as("ana"), payload: { prompt: "Fix the flaky test", operationKey: "start-1" } })
     const chats = [await web(), await web()].map(response => response.json().session.id)

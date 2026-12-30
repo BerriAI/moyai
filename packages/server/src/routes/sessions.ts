@@ -418,7 +418,9 @@ export function registerSessionRoutes(
       }
       folderId ??= folders.find(folder => folder.isDefault)?.id
     }
-    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
+    const fromMcp = input.operationKey?.startsWith(mcpCreatePrefix)
+    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)
+      || (fromMcp && (!actingUser(request) || uploads))) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
     if (input.unpersonalized && !input.incognito) return reply.code(400).send({ error: "Only an incognito chat can be unpersonalized." })
     // A bot brings its own memory, and a personalized parent would open the past sessions this setting leaves out.
@@ -431,8 +433,9 @@ export function registerSessionRoutes(
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
       // Reuse the existing conversation binding if a sender retries a lost response.
-      conversation: uploads || (actingUser(request) && input.operationKey?.startsWith(mcpCreatePrefix))
-        ? { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` } : undefined,
+      conversation: uploads ? { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` }
+        // A person's MCP client retries by key too. Its keys are kept apart from the web app's, so it is never handed a web chat.
+        : fromMcp ? { key: `mcp:${JSON.stringify([user.id, user.teamId, input.operationKey])}` } : undefined,
       userId: user.id,
       teamId: user.teamId,
       isAdmin: user.role === "admin",
