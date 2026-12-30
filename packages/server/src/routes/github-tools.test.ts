@@ -1640,7 +1640,11 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     // Only reads outside the grant reach GitHub directly, and never with a credential.
     const anonymous = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       assert.equal(new Headers(init.headers).get("authorization"), null)
-      assert.ok(init.method === "GET" && init.body === undefined && init.redirect === "error")
+      assert.ok(init.method === "GET" && init.body === undefined && init.redirect === "manual")
+      const redirect = (location: string) => new Response(null, { status: 301, headers: { location } })
+      if (url === "https://api.github.com/repos/public/renamed") return redirect("/repositories/7")
+      if (url === "https://api.github.com/repos/public/elsewhere") return redirect("https://example.com/repositories/7")
+      if (url === "https://api.github.com/repositories/7") return json({ full_name: "public/repo" })
       return url === "https://api.github.com/repos/public/repo/pulls?state=open" ? json([{ number: 1 }]) : json({ message: "Not Found" }, 404)
     })
     try {
@@ -1691,7 +1695,10 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       for (const path of ["/repos/Example/secret-repo", "/user", "/orgs/Example/repos"]) {
         assert.equal((await relayRequest(path)).statusCode, 404, path)
       }
-      assert.equal(anonymous.mock.callCount(), 4)
+      // A renamed repository is followed to its new API path, but never off the API host.
+      assert.equal((await relayRequest("/repos/public/renamed")).json().full_name, "public/repo")
+      assert.equal((await relayRequest("/repos/public/elsewhere")).statusCode, 301)
+      assert.equal(anonymous.mock.callCount(), 7)
       assert.equal(requests.length, beforeDenied)
 
       // Finished run revokes the relay token
@@ -1704,7 +1711,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       assert.equal(expired.statusCode, 403)
       // An ended turn loses anonymous reads too, so the relay is never an open proxy.
       assert.equal((await relayRequest("/repos/public/repo/pulls?state=open")).statusCode, 403)
-      assert.equal(anonymous.mock.callCount(), 4)
+      assert.equal(anonymous.mock.callCount(), 7)
     } finally {
       await app.close()
     }

@@ -116,10 +116,21 @@ export class GitHubCredentials {
           if (["accept", "if-none-match", "if-modified-since", "x-github-api-version"].includes(key.toLowerCase())) headers[key.toLowerCase()] = value
         }
         // The checked path starts with one slash; keeping it in the literal pins the host.
-        const response = await fetch(`https://api.github.com/${normalized.slice(1)}`, { method: init.method, headers, redirect: "error", signal: init.signal })
-        if (await activeCredentialGrant(this.store, grant)) return response
-        await response.body?.cancel()
-        return
+        let url = `https://api.github.com/${normalized.slice(1)}`
+        for (let hop = 0; ; hop++) {
+          const response = await fetch(url, { method: init.method, headers, redirect: "manual", signal: init.signal })
+          // GitHub redirects a renamed or transferred repository to its new API path. Never leave the API host.
+          const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null
+          const next = location ? URL.parse(location, url) : null
+          if (next?.origin === "https://api.github.com" && hop < 3) {
+            await response.body?.cancel()
+            url = next.href
+            continue
+          }
+          if (await activeCredentialGrant(this.store, grant)) return response
+          await response.body?.cancel()
+          return
+        }
       }
       repository = match[1]!
       body = init.body ? new Uint8Array(init.body) : undefined
