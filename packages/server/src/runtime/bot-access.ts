@@ -79,7 +79,9 @@ export async function canUseBot(store: Store, bot: Bot, userId: string, teamId: 
     const share = { teamIds: bot.sharedTeamIds, organizationId: bot.sharedOrganizationId }
     // A saved timer or queued turn can outlast either account.
     const [owner, person] = [await findDirectoryUser(store, bot.ownerId), await viewer()]
-    if (owner?.disabled !== false || person?.disabled !== false) return false
+    if (owner?.disabled || person?.disabled) return false
+    // Without sign-in the directory is empty. Anywhere else, someone missing from it was removed.
+    if ((!owner || !person) && (await store.listUsers()).length) return false
     return sharedWithGroups(share, await groups())
   }
   if (bot.visibility !== "team" || !teamId) return false

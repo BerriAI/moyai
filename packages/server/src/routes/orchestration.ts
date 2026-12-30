@@ -435,9 +435,10 @@ export function registerOrchestration(
         description: "List the standalone automations the session owner owns or that are shared with them, with schedule, timezone, next run, and last run status.",
         inputSchema: {},
       }, async () => scheduled(async () => {
-        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller), active ? caller.teamId : null)
+        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller), caller.teamId)
         return {
-          automations: result.automations.map((auto) => ({
+          // What others share ends with the account, even for a run that goes on.
+          automations: result.automations.filter((auto) => active || auto.ownerId === caller.userId).map((auto) => ({
             // A turn that can edit automations may read what it edits.
             ...(restricted && !ownerAutomationWake && !(ownBotChat && auto.botId === caller.botId) ? {
               id: auto.id, name: auto.name, enabled: auto.enabled, triggerType: auto.triggerType,

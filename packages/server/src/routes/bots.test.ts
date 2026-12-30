@@ -333,6 +333,17 @@ describe("bot customization and delegation", () => {
     assert.deepEqual([closed.sharedTeamIds, closed.sharedOrganizationId], [[], null])
   })
 
+  it("shares a bot with a team where nobody has a directory account", async t => {
+    const { app, config, close } = await fixture()
+    t.after(close)
+    const call = (id: string, teamId: string, method: "GET" | "POST", url: string, payload?: object) => app.inject({
+      method, url, payload, headers: { authorization: `Bearer ${signSessionToken({ id, email: `${id}@example.org`, name: id, role: "member", teamId }, config.sessionSecret)}` },
+    })
+    const { bot } = (await call("owner", "alpha", "POST", "/api/bots", { name: "Scout", visibility: "groups", sharedTeamIds: ["alpha"] })).json()
+    assert.equal((await call("teammate", "alpha", "GET", `/api/bots/${bot.id}`)).statusCode, 200)
+    assert.equal((await call("outsider", "beta", "GET", `/api/bots/${bot.id}`)).statusCode, 404)
+  })
+
   it("keeps an empty manual MCP selection separate from all connected tools", async t => {
     const { app, store, close } = await fixture()
     t.after(close)

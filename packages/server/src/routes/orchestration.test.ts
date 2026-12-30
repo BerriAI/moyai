@@ -273,16 +273,18 @@ describe("control plane orchestration MCP", () => {
     const auto = AutomationSchema.parse({ id: "auto-shared", name: "Shared", ownerId: "ana", visibility: "team", teamIds: ["alpha"], triggerType: "cron", cronExpression: "0 9 * * *",
       prompt: "work", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() })
     await store.upsertAutomation(auto)
+    await store.upsertAutomation({ ...auto, id: "auto-unshared", visibility: "private", teamIds: [], sharedBy: "alex" })
+    await store.upsertAutomation({ ...auto, id: "auto-own", ownerId: "alex", visibility: "private", teamIds: [] })
     await store.updateSession(scheduled.id, { teamId: "alpha" })
     await store.updateUser("alex", { teamId: "alpha", disabled: false })
-    const listed = async () => parseJson((await call("run-scheduled", undefined, "list_automations")).result).automations.length
+    const listed = async () => parseJson((await call("run-scheduled", undefined, "list_automations")).result).automations.map((item: { id: string }) => item.id).sort()
     await store.appendEvent(scheduled.id, "run-scheduled", "user_message", { text: "go", background: true })
-    assert.equal(await listed(), 1)
+    assert.deepEqual(await listed(), ["auto-own", "auto-shared", "auto-unshared"])
     await store.updateUser("alex", { disabled: true })
-    assert.equal(await listed(), 0)
+    assert.deepEqual(await listed(), ["auto-own"])
     const account = (await store.getUser("alex"))!
     await store.deleteUser("alex")
-    assert.equal(await listed(), 0)
+    assert.deepEqual(await listed(), ["auto-own"])
     await store.createUser(account)
     await store.updateUser("alex", { disabled: false })
 
