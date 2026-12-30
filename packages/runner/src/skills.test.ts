@@ -46,7 +46,15 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
     }
     if (body.action === "search" && (body as { query?: string }).query === "malformed") return { skills: null }
     if ((request.body as { action: string }).action === "search") {
-      return { skills: [{ ...ref, description: "Shift notes", portable: true }, { name: "legacy", portable: false }], nextOffset: 5 }
+      return {
+        skills: [
+          { ...ref, description: "Shift notes", portable: true },
+          { name: "legacy", portable: false },
+          ...(body as { query?: string }).query === "mine"
+            ? [{ ...ref, name: "deploy", description: "My steps", portable: true, override: "deploy--0123456789ab" }] : [],
+        ],
+        nextOffset: 5,
+      }
     }
     return reply.type("application/zip").send(archive)
   })
@@ -93,6 +101,12 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   const search = await client.callTool({ name: "search_skills", arguments: { query: "handoff", offset: 2 } })
   assert.deepEqual(calls, [{ action: "search", query: "handoff", offset: 2 }])
   assert.deepEqual(search.content, [{ type: "text", text: JSON.stringify({ skills: [{ name: "handoff", description: "Shift notes" }], nextOffset: 5 }) }])
+  // A personal override is listed under the shared name and never by the name the hub stores it under.
+  const mine = await client.callTool({ name: "search_skills", arguments: { query: "mine" } })
+  assert.deepEqual(JSON.parse((mine.content as { text: string }[])[0].text).skills, [
+    { name: "handoff", description: "Shift notes" }, { name: "deploy", description: "My steps", personalOverride: true },
+  ])
+  calls.pop()
   const load = () => client.callTool({ name: "load_skill", arguments: { name: "handoff" } })
   offline = true
   const error = await load()

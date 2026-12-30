@@ -179,6 +179,11 @@ export interface DelegatedGatewayLogin extends SessionLogin {
   request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: UpstreamRequestHook): Promise<Response>
   /** Whether the gateway itself keeps this login off its key, team and user management routes. */
   routeLimited?(userId: string, revision?: string): Promise<boolean>
+  /**
+   * Tells whether a gateway user id is this signed-in account. Undefined when requests are not
+   * sent with the person's own gateway sign-in, so authorship on the gateway says nothing about them.
+   */
+  gatewayUserMatcher?(user: AuthUser): Promise<((gatewayUserId: string) => boolean) | undefined>
 }
 
 export class RenewalUnavailable extends Error {
@@ -389,7 +394,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       // The gateway's user records are admin-managed; their emails are assigned, not self-chosen.
       emailVerified: Boolean(token.user_email),
       teamId, role: token.user_role === "proxy_admin" ? "admin" : "member",
-      subject: `litellm-${digest(JSON.stringify([this.issuer, token.user_id]))}`,
+      subject: this.subject(token.user_id),
     }
     const bound = token.token_type === "DPoP"
     if (!bound && !loopback(new URL(this.callback))) throw new SignInRequired()
@@ -547,6 +552,16 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   // login it issues to a loopback callback is the user's full personal key.
   async routeLimited(userId: string, revision?: string) {
     return (await this.grant(userId, revision)).bound
+  }
+
+  private subject(gatewayUserId: string) {
+    return `litellm-${digest(JSON.stringify([this.issuer, gatewayUserId]))}`
+  }
+
+  async gatewayUserMatcher(user: AuthUser) {
+    const { subject } = user
+    if (!subject?.startsWith("litellm-")) return undefined
+    return (gatewayUserId: string) => this.subject(gatewayUserId) === subject
   }
 
   private async revoke(grant: Grant) {

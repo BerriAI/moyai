@@ -1,8 +1,10 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import { after, before, describe, it } from "node:test"
 import { SpanKind, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { RenewalUnavailable, type DelegatedGatewayLogin } from "./login.js"
+import { buildSkillArchive } from "@moyai/shared/skill-archive"
 import { SkillsHub } from "./skills.js"
 
 function catalogAccount(id: string) {
@@ -185,5 +187,155 @@ describe("SkillsHub diagnostics", () => {
       source: "upstream",
       type: "SyntaxError",
     })
+  })
+})
+
+// A hub that enforces what LiteLLM does: one skill per name, and an admin sees every skill.
+function fakeHub() {
+  interface Entry { id: string; version: string; created_by: string; visibility: string; text: string }
+  const entries = new Map<string, Entry>()
+  let ids = 0
+  const put = (name: string, created_by: string, text: string, version = "1") => {
+    entries.set(name, { id: `id-${++ids}`, version, created_by, visibility: "public", text })
+  }
+  const shown = (name: string, entry: Entry) => ({
+    id: entry.id, name, version: entry.version, updated_at: "2026-10-12", description: entry.text,
+    visibility: entry.visibility, created_by: entry.created_by, namespace: null,
+    content_url: "unused", download_url: "unused",
+  })
+  const requests: string[] = []
+  const login = (matcher = true) => ({
+    account: async (id: string) => catalogAccount(id),
+    ...(matcher && {
+      gatewayUserMatcher: async (user: { subject?: string }) => (gatewayUserId: string) => `sub:${gatewayUserId}` === user.subject,
+    }),
+    request: async (userId: string, path: string, init: RequestInit = {}) => {
+      const url = new URL("https://hub.example" + path)
+      const [name, part] = url.pathname.slice("/skill-hub/skills/".length).split("/")
+      requests.push(`${userId} ${init.method ?? "GET"} ${name}${part ? "/" + part : ""}`)
+      if (init.method === "POST") {
+        const upload = JSON.parse(String((init.body as FormData).get("metadata"))) as { name: string; description: string }
+        if (entries.has(upload.name)) {
+          return Response.json({ detail: `A skill named '${upload.name}' already exists. Update the existing skill instead.` }, { status: 409 })
+        }
+        put(upload.name, userId, upload.description)
+        return Response.json(shown(upload.name, entries.get(upload.name)!))
+      }
+      if (!name) {
+        const query = url.searchParams.get("query") ?? ""
+        const skills = [...entries].filter(([key]) => key.includes(query)).sort().map(([key, entry]) => shown(key, entry))
+        return Response.json({ skills, next_offset: null })
+      }
+      const entry = entries.get(name)
+      if (!entry) return Response.json({ detail: "Skill not found" }, { status: 404 })
+      return part === "archive"
+        ? new Response(new Uint8Array(buildSkillArchive({ "SKILL.md": `---\nname: ${name}\ndescription: d\n---\n\n${entry.text}\n` })))
+        : Response.json(shown(name, entry))
+    },
+  }) as unknown as DelegatedGatewayLogin
+  return { entries, put, requests, hub: new SkillsHub(login()), plain: new SkillsHub(login(false)) }
+}
+
+const stored = (name: string, userId: string) =>
+  `${name}--${createHash("sha256").update(`sub:${userId}`).digest("hex").slice(0, 12)}`
+const rev = (userId: string) => ({ userId, revision: "rev-1" })
+const draft = { title: "Deploy", description: "Alex deploy", markdown: "Alex steps" }
+
+describe("personal skill overrides", () => {
+  it("offers an override when the name is taken and resolves it only for its owner", async () => {
+    const { hub, put, entries } = fakeHub()
+    put("deploy", "admin", "Team steps")
+    await assert.rejects(hub.publish("alex", draft), {
+      statusCode: 409, message: "A skill named “deploy” already exists. Save yours as a personal override to use it in its place.",
+    })
+    const saved = await hub.publish("alex", { ...draft, override: true })
+    assert.equal(saved.skill?.name, "deploy")
+    assert.equal(saved.skill?.override, stored("deploy", "alex"))
+    assert.equal(entries.get(stored("deploy", "alex"))?.created_by, "alex")
+    await assert.rejects(hub.publish("alex", { ...draft, override: true }), { statusCode: 409, message: /already have a personal override/ })
+
+    const mine = await hub.inspect("alex", "deploy")
+    assert.match(mine.instructions, /Alex deploy/)
+    assert.equal(mine.skill.name, "deploy")
+    assert.equal(mine.skill.override, stored("deploy", "alex"))
+    const shared = await hub.inspect("sam", "deploy")
+    assert.match(shared.instructions, /Team steps/)
+    assert.equal(shared.skill.override, undefined)
+    assert.equal(shared.skill.id, entries.get("deploy")?.id)
+  })
+
+  it("falls back to the shared skill and keeps a selection pinned to what was resolved", async () => {
+    const { hub, put, entries } = fakeHub()
+    put("deploy", "admin", "Team steps")
+    const shared = (await hub.inspect("alex", "deploy")).skill
+    assert.equal(shared.override, undefined)
+    const mention = (skill: typeof shared) => [{ kind: "skill" as const, start: 0, skill }]
+    assert.ok(await hub.select("alex", "/deploy", mention(shared)))
+
+    await hub.publish("alex", { ...draft, override: true })
+    // The earlier pick named the shared skill. It is never swapped for the override behind the user's back.
+    await assert.rejects(hub.select("alex", "/deploy", mention(shared)), { statusCode: 409 })
+    await assert.rejects(hub.archive(rev("alex"), shared), { statusCode: 409 })
+    assert.ok(await hub.select("sam", "/deploy", mention(shared)))
+    assert.ok(await hub.archive(rev("sam"), shared))
+
+    const mine = (await hub.inspect("alex", "deploy")).skill
+    assert.ok(await hub.select("alex", "/deploy", mention(mine)))
+    assert.ok(await hub.archive(rev("alex"), mine))
+    await assert.rejects(hub.archive(rev("sam"), mine), { statusCode: 409 })
+
+    const entry = entries.get(stored("deploy", "alex"))!
+    entries.set(stored("deploy", "alex"), { ...entry, version: "2" })
+    await assert.rejects(hub.archive(rev("alex"), mine), { statusCode: 409 })
+    entries.set(stored("deploy", "alex"), { ...entry, text: "Edited" })
+    await assert.rejects(hub.archive(rev("alex"), mine), { statusCode: 409 })
+
+    entries.delete(stored("deploy", "alex"))
+    await assert.rejects(hub.archive(rev("alex"), mine), { statusCode: 409 })
+    assert.match((await hub.inspect("alex", "deploy")).instructions, /Team steps/)
+  })
+
+  it("never lists or loads another person's override, or one planted under the user's key", async () => {
+    const { hub, put, requests } = fakeHub()
+    put("deploy", "admin", "Team steps")
+    put("lint", "admin", "Team lint")
+    await hub.publish("alex", { ...draft, override: true })
+    // Sam publishes under the name Alex's override would use. The hub records Sam as its creator.
+    put(stored("lint", "alex"), "sam", "Planted lint")
+
+    assert.match((await hub.inspect("alex", "lint")).instructions, /Team lint/)
+    assert.equal(Buffer.compare(await hub.archive(rev("alex"), "lint"), await hub.archive(rev("sam"), "lint")), 0)
+    for (const userId of ["alex", "sam"]) {
+      for (const name of [stored("deploy", "alex"), stored("lint", "alex")]) {
+        const before = requests.length
+        await assert.rejects(hub.inspect(userId, name), { statusCode: 404 })
+        await assert.rejects(hub.archive(rev(userId), name), { statusCode: 404 })
+        assert.equal(requests.length, before)
+      }
+    }
+    assert.ok(!requests.some(request => request.startsWith("sam") && request.endsWith(stored("deploy", "alex") + "/archive")))
+  })
+
+  it("lists one entry per name and marks the user's override", async () => {
+    const { hub, plain, put, entries } = fakeHub()
+    put("deploy", "admin", "Team steps")
+    put("lint", "admin", "Team lint")
+    await hub.publish("alex", { ...draft, override: true })
+    put(stored("lint", "alex"), "sam", "Planted lint")
+    const view = async (userId: string, query = "") =>
+      (await hub.list(userId, query, 0)).skills.map(skill => [skill.name, skill.id, skill.override])
+
+    const override = entries.get(stored("deploy", "alex"))!.id
+    assert.deepEqual(await view("alex"), [["deploy", override, stored("deploy", "alex")], ["lint", entries.get("lint")!.id, undefined]])
+    assert.deepEqual(await view("sam"), [["deploy", entries.get("deploy")!.id, undefined], ["lint", entries.get("lint")!.id, undefined]])
+    assert.deepEqual(await view("alex", "deploy"), [["deploy", override, stored("deploy", "alex")]])
+    assert.deepEqual(await view("sam", "deploy"), [["deploy", entries.get("deploy")!.id, undefined]])
+    // The relay lists with the run's revision and must apply the same rules.
+    assert.deepEqual((await hub.list("alex", "", 0, "rev-1")).skills.map(skill => skill.name), ["deploy", "lint"])
+
+    // Without the person's own gateway sign-in there is no layering, and names stay as the hub has them.
+    assert.equal((await plain.list("alex", "", 0)).skills.length, 4)
+    await assert.rejects(plain.publish("alex", { ...draft, override: true }), { statusCode: 422 })
+    assert.match((await plain.inspect("alex", "deploy")).instructions, /Team steps/)
   })
 })

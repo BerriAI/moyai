@@ -69,6 +69,7 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
                 {skill.name}
                 {skill.visibility === "private" && <LockKeyhole size={13} aria-label="Private" />}
               </button>
+              {skill.override && <small className="management-muted" title={`Stored as ${skill.override}. Only you get this version.`}>Your override</small>}
               <p>{skill.portable ? skill.description : "No downloadable SKILL.md"}</p>
             </div>
             {actions?.includes("download") && <Button variant="ghost" size="sm" aria-label={`Manage ${skill.name}`}

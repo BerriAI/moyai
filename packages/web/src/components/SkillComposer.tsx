@@ -2,7 +2,7 @@ import React from "react"
 import { ExternalLink } from "lucide-react"
 import { skillNameFromTitle } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api } from "../v2-api"
+import { api, ApiError } from "../v2-api"
 import { ErrorNotice, ManagementDialog, errorMessage } from "./ManagementUI"
 
 interface SkillComposerProps {
@@ -31,8 +31,9 @@ export function SkillComposer({ hubUrl, onSaved, onCancel }: SkillComposerProps)
   const [menu, setMenu] = React.useState<{ block: Element; index: number } | null>(null)
   const [saving, setSaving] = React.useState(false)
   const [error, setError] = React.useState("")
+  const [taken, setTaken] = React.useState(false)
 
-  const save = async () => {
+  const save = async (override = false) => {
     const title = titleRef.current?.textContent?.trim() ?? ""
     if (!title || !skillNameFromTitle(title)) {
       setError("Give the skill a title first.")
@@ -41,15 +42,18 @@ export function SkillComposer({ hubUrl, onSaved, onCancel }: SkillComposerProps)
     }
     setSaving(true)
     setError("")
+    setTaken(false)
     try {
       const result = await api.createSkill({
         title,
         description: descriptionRef.current?.textContent?.trim() ?? "",
         markdown: bodyRef.current ? toMarkdown(bodyRef.current) : "",
+        ...(override && { override }),
       })
       onSaved(result.skill?.name ?? skillNameFromTitle(title), result.pending)
     } catch (err) {
       setError(errorMessage(err))
+      setTaken(!override && err instanceof ApiError && err.status === 409)
       setSaving(false)
     }
   }
@@ -131,7 +135,9 @@ export function SkillComposer({ hubUrl, onSaved, onCancel }: SkillComposerProps)
           </button>)}
         </div>}
       </div>
-      {error && <ErrorNotice>{error}</ErrorNotice>}
+      {error && <ErrorNotice>{error}
+        {taken && <Button variant="ghost" disabled={saving} onClick={() => void save(true)}>Save as my override</Button>}
+      </ErrorNotice>}
     </section>
   </ManagementDialog>
 }

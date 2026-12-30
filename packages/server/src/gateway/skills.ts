@@ -68,12 +68,29 @@ const metadata = z.object({
   // Only managed Agent Skills expose both. Never follow a registry-supplied URL.
   portable: Boolean(item.content_url && item.download_url),
 }))
+// The hub keeps one skill per name, so a personal override of `name` is stored as
+// `name--<key>`. The key only finds the entry. The hub's record of who created it
+// decides whose it is, so a skill someone else publishes under that name is ignored.
+const OVERRIDE = /^(.+)--([a-f0-9]{12})$/
+const authorship = z.object({ created_by: z.string().min(1) })
+interface Caller extends LoginRef {
+  layer?: { key: string; owns: (gatewayUserId: string) => boolean }
+}
+
+function overriddenName(caller: Caller, name: string, item: unknown) {
+  const match = OVERRIDE.exec(name)
+  if (!match || match[2] !== caller.layer?.key) return undefined
+  const author = authorship.safeParse(item)
+  return author.success && caller.layer.owns(author.data.created_by) ? match[1] : undefined
+}
+
 const page = z.object({ skills: z.array(z.unknown()), next_offset: z.number().int().nonnegative().nullable() })
 
 class HubError extends Error {
   constructor(readonly statusCode: number, message: string) { super(message) }
 }
 const changed = () => new HubError(409, "This skill changed. Refresh Skills and select it again.")
+const gone = () => new HubError(404, "This skill is no longer available.")
 
 function sameVersion(a: SkillRef, b: SkillRef) {
   return a.id === b.id && a.version === b.version && a.updatedAt === b.updatedAt
@@ -101,6 +118,8 @@ export class SkillsHub {
     path: string,
     read: (response: Response, span: Span) => Promise<T>,
     action: SkillAction,
+    // What a 404 means when the caller expects that the skill may not exist.
+    absent?: () => T,
   ): Promise<T> {
     if (!this.login) throw new HubError(403, "Sign in with a linked LiteLLM account to use skills.")
     const login = this.login
@@ -125,7 +144,11 @@ export class SkillsHub {
           await response.body?.cancel()
           // A Hub-specific denial must not sign the user out of the entire app.
           if (response.status === 401 || response.status === 403) throw new HubError(403, "Your LiteLLM account doesn’t have access to these skills.")
-          if (response.status === 404) throw new HubError(404, path.startsWith("/") ? "This skill is no longer available." : "Skills Hub is unavailable on this gateway.")
+          if (response.status === 404) {
+            if (absent) return absent()
+            if (path.startsWith("/")) throw gone()
+            throw new HubError(404, "Skills Hub is unavailable on this gateway.")
+          }
           if (response.status === 429) throw new HubError(429, "Skills Hub is busy. Try again in a moment.")
           recordGatewayFailure(span, action, "upstream", undefined, response.status)
         } catch (error) {
@@ -146,40 +169,80 @@ export class SkillsHub {
     )
   }
 
-  private async auth(userId: string): Promise<LoginRef> {
+  private async caller(userId: string, revision?: string): Promise<Caller> {
     if (!this.login) throw new HubError(403, "Sign in with a linked LiteLLM account to use skills.")
-    const { revision } = await this.login.account(userId)
-    return { userId, revision }
+    const account = await this.login.account(userId, revision)
+    const { subject } = account.user
+    const owns = subject ? await this.login.gatewayUserMatcher?.(account.user) : undefined
+    return {
+      userId, revision: revision ?? account.revision,
+      ...(subject && owns && { layer: { key: createHash("sha256").update(subject).digest("hex").slice(0, 12), owns } }),
+    }
   }
 
-  async list(userId: string, query: string, offset: number, revision?: string): Promise<SkillPage> {
-    const params = new URLSearchParams({ query, offset: String(offset) })
-    return this.get(revision ? { userId, revision } : await this.auth(userId), `?${params}`, async response => {
+  private async page(caller: Caller, params: Record<string, string>): Promise<SkillPage> {
+    return this.get(caller, `?${new URLSearchParams(params)}`, async response => {
       const { skills, next_offset } = page.parse(await response.json())
       // A legacy plugin with a non-portable name shouldn't hide valid skills.
-      const entries = skills.flatMap(item => {
+      const entries = skills.flatMap((item): Skill[] => {
         const parsed = metadata.safeParse(item)
-        return parsed.success ? [parsed.data] : []
+        if (!parsed.success) return []
+        const skill = parsed.data
+        if (!caller.layer || !OVERRIDE.test(skill.name)) return [skill]
+        // Another person's override is never listed, whatever the hub lets this account see.
+        const name = overriddenName(caller, skill.name, item)
+        return name ? [{ ...skill, name, override: skill.name }] : []
       })
       return { skills: entries, nextOffset: next_offset }
     }, "search")
   }
 
-  private async lookup(auth: LoginRef, name: string) {
-    return this.get(auth, `/${SkillName.parse(name)}`, async (response, span) => {
-      const skill = metadata.parse(await response.json())
+  async list(userId: string, query: string, offset: number, revision?: string): Promise<SkillPage> {
+    const caller = await this.caller(userId, revision)
+    const { layer } = caller
+    // The hub matches a query against names, so this finds every override this person saved.
+    const [found, mine] = await Promise.all([
+      this.page(caller, { query, offset: String(offset) }),
+      layer ? this.page(caller, { query: `--${layer.key}`, offset: "0", limit: "100" }) : undefined,
+    ])
+    if (!mine) return found
+    // One entry per name: the override stands in for the shared skill wherever it is listed.
+    const overridden = new Set(mine.skills.flatMap(skill => skill.override ? [skill.name] : []))
+    return { skills: found.skills.filter(skill => skill.override || !overridden.has(skill.name)), nextOffset: found.nextOffset }
+  }
+
+  // With `override`, the entry counts only when it is this person's own, and a missing one is not an error.
+  private async entry(auth: Caller, name: string, override: boolean) {
+    return this.get<Skill | undefined>(auth, `/${SkillName.parse(name)}`, async (response, span) => {
+      const item: unknown = await response.json()
+      const skill = metadata.parse(item)
       if (skill.name !== name) throw changed()
+      const base = override ? overriddenName(auth, name, item) : undefined
+      if (override && !base) return undefined
       if (!skill.portable) {
         span.setAttributes({ "error.type": "SkillNotPortable", "moyai.gateway.error_status": 422 })
         throw new HubError(422, "This skill has no downloadable SKILL.md in LiteLLM.")
       }
-      return skill
-    }, "lookup")
+      return base ? { ...skill, name: base, override: name } : skill
+    }, "lookup", override ? () => undefined : undefined)
   }
 
-  private async verify(auth: LoginRef, ref: SkillRef) {
-    const current = await this.lookup(auth, ref.name)
-    if (!sameVersion(current, ref)) throw changed()
+  private async lookup(auth: Caller, name: string) {
+    const skill = await this.entry(auth, name, false)
+    if (!skill) throw gone()
+    return skill
+  }
+
+  // The person's own override of a skill, when they have saved one.
+  private async override(caller: Caller, name: string) {
+    if (!caller.layer) return undefined
+    // Overrides answer to the shared name only, so nobody can load one by its stored name.
+    if (OVERRIDE.test(name)) throw gone()
+    return this.entry(caller, `${name}--${caller.layer.key}`, true)
+  }
+
+  private async resolve(caller: Caller, name: string) {
+    return await this.override(caller, name) ?? await this.lookup(caller, name)
   }
 
   async select(userId: string, text: string, mentions: Mention[] = []) {
@@ -192,16 +255,28 @@ export class SkillsHub {
     if (!mentions.length) return
     const skills = selectedSkills(mentions)
     if (!skills.length) return this.login ? { mentions } : undefined
-    const auth = await this.auth(userId)
-    for (const skill of skills) await this.verify(auth, skill)
-    return { mentions, loginRevision: auth.revision }
+    const caller = await this.caller(userId)
+    for (const skill of skills) {
+      if (!sameVersion(await this.resolve(caller, skill.name), skill)) throw changed()
+    }
+    return { mentions, loginRevision: caller.revision }
   }
 
   async archive(auth: LoginRef, selection: string | SkillRef) {
-    const ref = typeof selection === "string" ? await this.lookup(auth, selection) : selection
-    const zip = await this.get(auth, `/${SkillName.parse(ref.name)}/archive`, readSkillZip, "archive")
+    const caller = await this.caller(auth.userId, auth.revision)
+    const name = typeof selection === "string" ? selection : selection.name
+    const mine = await this.override(caller, name)
+    const ref = typeof selection === "string" ? mine ?? await this.lookup(caller, name) : selection
+    // A selection made before the override existed must be picked again, not silently swapped.
+    if (mine && !sameVersion(mine, ref)) throw changed()
+    return this.download(caller, mine?.override ?? name, ref)
+  }
+
+  private async download(caller: Caller, stored: string, ref: SkillRef) {
+    const zip = await this.get(caller, `/${SkillName.parse(stored)}/archive`, readSkillZip, "archive")
     // A grant may have been revoked or a new version published while queued.
-    await this.verify(auth, ref)
+    const current = await this.entry(caller, stored, stored !== ref.name)
+    if (!current || !sameVersion(current, ref)) throw changed()
     if (ref.digest && digest(zip) !== ref.digest) throw changed()
     return zip
   }
@@ -209,8 +284,10 @@ export class SkillsHub {
   async publish(userId: string, draft: SkillDraft): Promise<SkillPublication> {
     if (!this.login) throw new HubError(403, "Sign in with a linked LiteLLM account to use skills.")
     const login = this.login
-    const auth = await this.auth(userId)
-    const name = SkillName.parse(skillNameFromTitle(draft.title))
+    const auth = await this.caller(userId)
+    const base = SkillName.parse(skillNameFromTitle(draft.title))
+    if (draft.override && !auth.layer) throw new HubError(422, "Personal overrides need your own LiteLLM sign-in.")
+    const name = draft.override && auth.layer ? `${base}--${auth.layer.key}` : base
     const description = (draft.description || draft.title).replace(/\s+/g, " ").trim()
     const instructions = `---\nname: ${name}\ndescription: ${description}\n---\n\n${draft.markdown.trim()}\n`
     const body = new FormData()
@@ -261,6 +338,15 @@ export class SkillsHub {
           }
           span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${response.status}` })
           const detail = payload && typeof payload === "object" && "detail" in payload ? (payload as { detail: unknown }).detail : null
+          // The hub refuses a second skill under one name. Offer the person their own layer instead.
+          if (response.status === 409 && auth.layer && typeof detail === "string" && detail.includes("already exists")) {
+            return {
+              ok: false, status: 409,
+              message: draft.override
+                ? `You already have a personal override of “${base}”, stored as “${name}”. Update that skill instead.`
+                : `A skill named “${base}” already exists. Save yours as a personal override to use it in its place.`,
+            }
+          }
           return {
             ok: false,
             status: response.status >= 500 ? 502 : 422,
@@ -271,7 +357,9 @@ export class SkillsHub {
         // Admins publish straight to the registry; other accounts get a pending submission.
         return {
           ok: true,
-          publication: skill.success ? { skill: skill.data, pending: false } : { skill: null, pending: true },
+          publication: skill.success
+            ? { skill: name === base ? skill.data : { ...skill.data, name: base, override: name }, pending: false }
+            : { skill: null, pending: true },
         }
       },
       { kind: SpanKind.CLIENT },
@@ -281,9 +369,9 @@ export class SkillsHub {
   }
 
   async inspect(userId: string, name: string): Promise<SkillDetail> {
-    const auth = await this.auth(userId)
-    const skill = await this.lookup(auth, name)
-    const zip = await this.archive(auth, skill)
+    const caller = await this.caller(userId)
+    const skill = await this.resolve(caller, name)
+    const zip = await this.download(caller, skill.override ?? name, skill)
     try {
       const preview = await readSkillArchive(zip)
       return { skill: { ...skill, digest: digest(zip) }, ...preview }

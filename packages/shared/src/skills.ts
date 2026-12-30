@@ -34,6 +34,8 @@ export interface Skill extends SkillRef {
   description: string
   visibility: "private" | "public"
   portable: boolean
+  /** Set when this entry is the user's personal override: the hub name that stores it. */
+  override?: string
 }
 
 export interface SkillPage {
@@ -53,6 +55,8 @@ export const SkillDraftSchema = z.object({
   title: z.string().trim().min(1).max(120).refine(title => skillNameFromTitle(title), "Give the skill a name."),
   description: z.string().trim().max(500).default(""),
   markdown: z.string().max(200_000).default(""),
+  /** Save as the user's personal override of the skill that already has this name. */
+  override: z.boolean().optional(),
 })
 export type SkillDraft = z.infer<typeof SkillDraftSchema>
 

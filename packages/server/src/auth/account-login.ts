@@ -143,6 +143,12 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return Boolean(login && await login.hasActiveGrant(userId, expectedRevision, providerScope))
   }
 
+  async gatewayUserMatcher(user: AuthUser) {
+    // A configured gateway credential is shared or a pasted key, so the hub cannot tell its users apart.
+    if (await this.gateway?.current()) return undefined
+    return (await this.provider.current())?.gatewayUserMatcher?.(user)
+  }
+
   async resolveRunRevision(userId: string, runRevision: string) {
     const login = await this.login()
     if (!login.resolveRunRevision) throw new SignInRequired()
