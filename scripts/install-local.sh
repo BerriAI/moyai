@@ -8,7 +8,7 @@
 set -euo pipefail
 
 REPO="${MOYAI_REPO:-BerriAI/moyai}"
-TAG="${1:-${MOYAI_VERSION:-}}"
+TAG="${1:-}"
 
 fail() {
   echo "$*" >&2
@@ -30,12 +30,20 @@ fi
 [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.-]*$ ]] || fail "Not a release tag: $TAG. See https://github.com/$REPO/releases."
 version="${TAG#v}"
 
+# npm writes the package and the command into these two folders. Test the nearest one that exists.
+writable() {
+  local dir
+  for dir in "$1/lib/node_modules/@berriai/moyai" "$1/bin"; do
+    while [[ ! -e "$dir" ]]; do dir=$(dirname "$dir"); done
+    [[ -d "$dir" && -w "$dir" ]] || return 1
+  done
+}
 # Where npm puts commands is already on PATH. When you cannot write there, install under ~/.local instead of asking for sudo.
 prefix="${MOYAI_INSTALL_PREFIX:-$(npm prefix -g)}"
-if [[ -z "${MOYAI_INSTALL_PREFIX:-}" && ! -w "$prefix" ]]; then
+if [[ -z "${MOYAI_INSTALL_PREFIX:-}" ]] && ! writable "$prefix"; then
   prefix="$HOME/.local"
 fi
-mkdir -p "$prefix"
+writable "$prefix" || fail "Cannot write to $prefix. Set MOYAI_INSTALL_PREFIX to a folder you own."
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -62,6 +70,7 @@ npm install --global --prefix "$prefix" --no-audit --no-fund --loglevel=error "$
 
 bin="$prefix/bin"
 echo "Installed Moyai $("$bin/moyai" --version) in $bin"
+echo "To remove it: npm uninstall --global --prefix \"$prefix\" @berriai/moyai"
 case ":$PATH:" in
   *":$bin:"*) echo "Run: moyai" ;;
   *) echo "Add $bin to your PATH, then run: moyai" ;;
