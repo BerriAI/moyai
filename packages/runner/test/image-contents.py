@@ -11,8 +11,8 @@ LOCKFILES = {
     "bun.lock", "bun.lockb", "poetry.lock", "Pipfile.lock", "Cargo.lock", "go.sum", "flake.lock",
 }
 # A dependency scanner reports every package these trees name, installed or not.
-SCANNED = ("/opt/hermes-src", "/opt/hermes", "/opt/hermes-python", "/app")
-NPM_FLOORS = {"sharp": (0, 35, 5), "cross-spawn": (7, 1, 1)}
+SCANNED = ("/opt/hermes-src", "/opt/hermes", "/opt/hermes-python", "/app", "/usr/local/lib/node_modules")
+NPM_FLOORS = {"sharp": (0, 35, 5), "cross-spawn": (7, 1, 1), "tar": (8, 0, 2)}
 PYTHON_FLOORS = {"urllib3": (2, 8, 1)}
 
 
@@ -43,6 +43,13 @@ if subprocess.run([sys._base_executable, "-c", "import pip"], capture_output=Tru
     problems.append(f"{sys._base_executable} has pip installed")
 if Path("/app/packages/server/node_modules/@temporalio/core-bridge/sdk-core").exists():
     problems.append("Temporal core-bridge ships its Rust sources")
+if Path("/usr/local/lib/node_modules/npm").exists():
+    problems.append("npm is installed, not downloaded by its launcher")
+# The runtime stage copies its whole filesystem from another stage, which has to keep owners and modes.
+for path, mode, owner in (("/tmp", 0o1777, 0), ("/usr/bin/passwd", 0o4755, 0), ("/home/node", 0o755, 1000)):
+    found = os.stat(path)
+    if (found.st_mode & 0o7777, found.st_uid) != (mode, owner):
+        problems.append(f"{path} has mode {found.st_mode & 0o7777:o} and owner {found.st_uid}")
 
 assert not problems, "\n".join(problems)
 print("Image carries no unused lockfiles, no Hermes pip and no package below its patched version")

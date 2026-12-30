@@ -96,7 +96,6 @@ RUN --mount=type=cache,target=/root/.npm \
     find "$tools/open-computer-use/dist/linux" -mindepth 1 -maxdepth 1 -type d ! -name "$TARGETARCH" -exec rm -rf -- {} + && \
     rm -rf /var/lib/apt/lists/*
 RUN codex debug models --bundled > /opt/codex-bundled-models.json
-ENV MOYAI_CODEX_BUILTIN_CATALOG=/opt/codex-bundled-models.json
 # OpenCode may only use the Moyai gateway. The runner injects a config that
 # defines one gateway provider (moyai) with exactly the selected model; this
 # system-level policy keeps every other provider - including OpenCode's own
@@ -108,8 +107,20 @@ RUN mkdir -p /etc/opencode && printf '%s\n' \
   '{"action":"provider.use","resource":"*","effect":"deny"},' \
   '{"action":"provider.use","resource":"moyai","effect":"allow"}]}' \
   > /etc/opencode/opencode.json
+# Agents get npm through a launcher that downloads it. See packages/runner/npm-launcher.sh.
+RUN tools="$(npm root -g)" && \
+    find "$tools" -name package-lock.json -delete && \
+    rm -rf "$tools/npm" /usr/local/bin/npm /usr/local/bin/npx && \
+    ln -s npm /usr/local/bin/npx
+COPY --chmod=0755 packages/runner/npm-launcher.sh /usr/local/bin/npm
 
-FROM sandbox-tools AS moyai-base
+# Image scanners read every layer, so a file deleted above is still reported from the
+# base image's layer. Start again from the resulting files alone.
+FROM scratch AS moyai-base
+COPY --from=sandbox-tools / /
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    MOYAI_CODEX_BUILTIN_CATALOG=/opt/codex-bundled-models.json
+ENTRYPOINT ["docker-entrypoint.sh"]
 COPY --from=hermes /opt/hermes-python /opt/hermes-python
 COPY --from=hermes /opt/hermes /opt/hermes
 COPY --from=hermes /opt/hermes-src /opt/hermes-src
