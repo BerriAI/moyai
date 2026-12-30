@@ -193,6 +193,7 @@ export const AutomationRunStatusSchema = z.enum([
   "auth_required",
   "skipped_concurrency",
   "condition_not_met",
+  "waiting_on_owner",
 ])
 export type AutomationRunStatus = z.infer<typeof AutomationRunStatusSchema>
 
