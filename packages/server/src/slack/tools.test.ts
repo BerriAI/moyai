@@ -62,6 +62,7 @@ async function fixture(
     writers: [] as Array<{ method: string; token?: string }>,
     botAbsent: new Set<string>(), botMissingScope: false, botRateLimited: false,
     workspaceAbsent: new Set<string>(), readers: [] as Array<string | undefined>,
+    replyReaders: [] as Array<string | undefined>,
     managedApproval: false,
     platformError: undefined as { method: string; code: string } | undefined,
     beforeExport: undefined as (() => Promise<void>) | undefined,
@@ -245,6 +246,7 @@ async function fixture(
         }
         return { ok: true, messages: [{ ts: "1700.202", user: "U3", text: "Search evidence" }] }
       case "conversations.replies":
+        controls.replyReaders.push(this.token)
         if (controls.unlinkOnRead) await dm("unlink")
         if (controls.leaveOnRead) controls.member = false
         if (controls.replies.length) return { ok: true, messages: controls.replies }
@@ -4696,6 +4698,64 @@ test("inviting a bot's own Slack app to a channel grants reads there without the
   controls.botAbsent.add("C7")
   const gone = await call(3, "search_messages", { query: "evidence", channel: "C7" })
   assert.equal(gone.isError, true)
+})
+
+test("the web chat reads a bot session's thread and attachments through the bot's own app", async t => {
+  const attachment = { id: "F1", name: "plot.png", url_private: "https://files.slack.com/files-pri/example/plot.png" }
+  const { app, store, sessions, workspace, turns, controls } = await fixture(t, attachment)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-0456", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
+  }))
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth)
+  await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  // Only the bot's own app is a member of the channel, not the workspace app.
+  controls.workspaceAbsent.add("C1")
+  await workspace.handleEvent({ type: "event_callback", team_id: "T1", api_app_id: "A42", event: {
+    type: "app_mention", channel_type: "channel", user: "U2", channel: "C1", ts: "1700.123", text: "<@U42> Summarize this thread",
+  } }, (await workspace.current())!, bot.id)
+  for (let i = 0; i < 100 && !turns.length; i++) await delay(5)
+  assert.equal(turns.length, 1)
+  const sessionId = turns[0].sessionId
+  assert.equal((await store.getSession(sessionId))!.botId, bot.id)
+
+  const page = await workspace.sessionThread(owner, sessionId)
+  assert.equal(page.channel, "C1")
+  assert.equal(page.threadTs, "1700.123")
+  assert.equal(page.channelName, "dev")
+  assert.equal(page.botUserId, "U42")
+  assert.equal(page.webMessages, undefined)
+  assert.deepEqual(page.messages.map(message => message.text), ["Thread context"])
+  assert.deepEqual(page.turns, { "1700.123": turns[0].runId })
+  // Every thread read went out through the bot's own app.
+  assert.deepEqual([...new Set(controls.replyReaders)], ["example-managed"])
+  // Another account cannot read the bot's thread.
+  await assert.rejects(workspace.sessionThread({ id: "other", teamId: actor.teamId }, sessionId), { statusCode: 404 })
+
+  // Attachments in the bot's thread resolve and download through its app too.
+  t.mock.method(globalThis, "fetch", async () => new Response("plot"))
+  const open = (id = actor.userId) => app.inject({
+    url: `/api/integrations/slack/threads/${sessionId}/files/1700.123/F1`,
+    headers: { authorization: "Bearer " + signSessionToken(
+      { id, teamId: actor.teamId, role: "member", name: "Example", email: "owner@example.com" }, config.sessionSecret) },
+  })
+  assert.equal((await open("other")).statusCode, 404)
+  const response = await open()
+  assert.equal(response.statusCode, 200)
+  assert.equal(response.rawPayload.toString(), "plot")
+  const fileReads = controls.writers.filter(write => write.method === "files.info")
+  assert.ok(fileReads.length > 0)
+  assert.ok(fileReads.every(write => write.token === "example-managed"))
+
+  // The credential handoff notice reaches the thread through the bot's app as well.
+  const session = (await store.getSession(sessionId))!
+  const run = (await store.getRun(turns[0].runId))!
+  await workspace.notifyCredentialHandoff(session, run, "Approve the credential handoff in Moyai.")
+  assert.equal(controls.ephemeralAuthors.at(-1)?.username, bot.name)
+  assert.match(controls.ephemeralReplies.at(-1)!.text, /credential handoff/)
 })
 
 test("a bot automation turn without an authorized Slack app gets no Slack tools", async t => {
