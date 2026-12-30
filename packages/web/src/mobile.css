@@ -29,6 +29,8 @@
     .mobile-sidebar .bot-sidebar { display: flex; flex-direction: column; gap: 4px; }
     .mobile-sidebar :is(.bot-sidebar-list h3, .bot-sidebar-sessions > h3) { font-size: 13px; }
     .mobile-sidebar :is(.bot-sidebar-list, .session-list) { overflow: visible; margin: 0; }
+    /* Renaming a bot: 16px keeps iOS from zooming in, and the field is as tall as the row's other targets. */
+    .bot-rename { height: 44px; font-size: 16px; }
     .mobile-sidebar .sidebar-search-row { background: var(--ui-secondary); border-radius: 10px; }
     .mobile-sidebar .sidebar-search { min-height: 44px; padding: 0 12px; background: none; }
     .mobile-sidebar .session-filter-label { font-size: 13px; }
