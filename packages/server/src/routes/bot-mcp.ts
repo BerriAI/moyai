@@ -12,17 +12,24 @@ function decoded(value: string) {
   try { return decodeURIComponent(value) } catch { return value }
 }
 
+/** A URL the way a client reads it: tabs and newlines dropped, control characters and spaces trimmed. */
+const cleaned = (url: string) => url.replace(/[\t\n\r]/g, "").replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "")
+/** Parsed when it has a scheme and a host, in any spelling a client accepts, such as `https:host/path`. */
+function absolute(url: string): URL | null {
+  const text = cleaned(url)
+  return /^[a-z][a-z0-9+.-]*:/i.test(text) && URL.canParse(text) && new URL(text).hostname ? new URL(text) : null
+}
+
 /** The gateway server names a URL selects: `.../mcp/a,b/...` or `litellm_proxy/mcp/a`, and `.../<name>/mcp`. */
 function selectedServers(url: string) {
   // The query is cut before decoding, and a decoded `?` or `#` is put back, so neither can hide what follows it.
-  // Clients read a backslash as a slash.
-  const [raw] = url.trim().replace(/\\/g, "/").replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "").split(/[?#]/, 1)
+  const raw = absolute(url)?.pathname ?? cleaned(url).replace(/\\/g, "/").split(/[?#]/, 1)[0]
   const literal = decoded(raw).replace(/\\/g, "/").replace(/[?#]/g, encodeURIComponent)
   // Dot segments are resolved the way the receiving server would, so `/mcp/x/../moyai` is read as `/mcp/moyai`.
   // The host is fixed first, so a doubled leading slash cannot turn the first segment into a host.
   const path = decoded(new URL(`http://path.invalid/${literal}`).pathname)
   // `litellm_proxy` stands for the gateway itself, so it is the front of a path, not a server.
-  const segments = path.split("/").map(segment => segment.trim()).filter(Boolean).filter((segment, at) => !(at === 0 && segment === "litellm_proxy"))
+  const segments = path.split("/").map(segment => segment.trim()).filter(Boolean).filter((segment, at) => !(at === 0 && segment.toLowerCase() === "litellm_proxy"))
   const named = segments.flatMap((segment, at) => segment.toLowerCase() !== "mcp" ? []
     : [segments[at + 1], at === segments.length - 1 ? segments[at - 1] : undefined])
   return named.flatMap(name => name?.split(",").map(item => item.trim().toLowerCase()).filter(Boolean) ?? [])
@@ -58,23 +65,22 @@ export function namesManagementServer(body: unknown) {
 /** An inline declaration that does not pick servers, so it covers every server the gateway offers, Moyai's included. */
 export function declaresEveryServer(body: unknown, gatewayBaseUrl?: string) {
   return declarations(body).some(entry => {
-    const url = ["server_url", "url"].map(key => Reflect.get(entry, key)).find((value): value is string => typeof value === "string")
-    if (url === undefined) return !["mcp_server_name", "server_label", "name"].some(key => words(Reflect.get(entry, key)).length)
+    const urls = ["server_url", "url"].map(key => Reflect.get(entry, key)).filter((value): value is string => typeof value === "string")
+    if (!urls.length) return !["mcp_server_name", "server_label", "name"].some(key => words(Reflect.get(entry, key)).length)
     const headers = Reflect.get(entry, "headers")
     // The gateway serves only the servers this header lists, so the declaration no longer covers all of them.
     if (headers && typeof headers === "object" && Object.entries(headers)
       .some(([name, value]) => name.toLowerCase() === "x-mcp-servers" && words(value).some(Boolean))) return false
     // Only a declaration that reaches the gateway can run Moyai's server; any other URL is an external server.
-    if (!targetsGateway(url, gatewayBaseUrl)) return false
-    return selectedServers(url).length === 0
+    return urls.some(url => targetsGateway(url, gatewayBaseUrl) && selectedServers(url).length === 0)
   })
 }
 
 function targetsGateway(url: string, gatewayBaseUrl?: string) {
-  if (/^litellm_proxy(?=[/?#]|$)/i.test(url.trim())) return true
-  if (!gatewayBaseUrl || !URL.canParse(url) || !URL.canParse(gatewayBaseUrl)) return false
-  const host = (value: string) => new URL(value).hostname.toLowerCase().replace(/\.$/, "")
-  return host(url) === host(gatewayBaseUrl)
+  if (/^litellm_proxy(?=[/\\?#]|$)/i.test(cleaned(url))) return true
+  const [target, gateway] = [absolute(url), gatewayBaseUrl ? absolute(gatewayBaseUrl) : null]
+  const host = (value: URL) => value.hostname.toLowerCase().replace(/\.+$/, "")
+  return !!target && !!gateway && host(target) === host(gateway)
 }
 
 type Selection = Exclude<BotMcpAccess, "all">

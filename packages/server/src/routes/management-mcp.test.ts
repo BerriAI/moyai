@@ -662,10 +662,15 @@ describe("management MCP and Moyai's own agents", () => {
     assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: "litellm_proxy/mcp", headers: { "X-MCP-Servers": "github" } }] }), false)
     assert.equal(namesManagementServer({ tools: [{ type: "mcp", server_url: "litellm_proxy/mcp", headers: { "X-MCP-Servers": "github,moyai" } }] }), true)
     for (const url of ["https://gateway.example.test./mcp", "http://gateway.example.test:4000/mcp", "https://gateway.example.test/a/../mcp", "https://gateway.example.test/./mcp",
-      "https://gateway.example.test//mcp", "https://gateway.example.test/mcp/x/..", "https://gateway.example.test/mcp/,", "litellm_proxy/mcp/github/../"]) {
+      "https://gateway.example.test//mcp", "https://gateway.example.test/mcp/x/..", "https://gateway.example.test/mcp/,", "litellm_proxy/mcp/github/../",
+      "https:gateway.example.test/mcp", "https:/gateway.example.test/mcp", "https:///gateway.example.test/mcp", "\u0001https://gateway.example.test/mcp",
+      "https://gateway.example.test../mcp", "ht\ttps://gateway.example.test/mcp", "LITELLM_PROXY/mcp", "litellm_proxy\\mcp"]) {
       assert.equal(declaresEveryServer({ tools: [{ type: "mcp", server_url: url }] }, "https://gateway.example.test/v1"), true, url)
     }
-    for (const url of ["https://gateway.example.test/mcp/x/../moyai", "litellm_proxy/mcp/x/../moyai", "litellm_proxy/mcp/github/%2e%2e/moyai",
+    // Every URL field is read, so a harmless one cannot hide another that reaches the gateway.
+    assert.equal(declaresEveryServer({ mcp_servers: [{ type: "url", name: "x", server_url: "https://api.githubcopilot.com/mcp/",
+      url: "https://gateway.example.test/mcp" }] }, "https://gateway.example.test/v1"), true)
+    for (const url of ["https://gateway.example.test/mcp/x/../moyai", "https:gateway.example.test/mcp/moyai", "LITELLM_PROXY/MCP/Moyai", "litellm_proxy/mcp/x/../moyai", "litellm_proxy/mcp/github/%2e%2e/moyai",
       "https://gateway.example.test//mcp/moyai", "https://gateway.example.test/%2Fmcp/moyai", "https://gateway.example.test/\\mcp\\moyai", "https://gateway.example.test///mcp//moyai",
       "https://gateway.example.test/mcp/other%23/../moyai", "https://gateway.example.test/mcp/other%3F/../moyai", "https://gateway.example.test\\mcp\\moyai",
       "https://gateway.example.test/mcp/x/mcp/moyai", "https://gateway.example.test/mcp/%2523/../moyai"]) {
