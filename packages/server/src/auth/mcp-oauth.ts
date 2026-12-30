@@ -154,7 +154,7 @@ export class McpOAuth {
     const account = await this.account(user)
     if (account === null) throw new McpOAuthError("access_denied", "Your Moyai account is unavailable.")
     const owner = mcpOwner(account?.id ?? directoryId(user))
-    await this.removeExpired()
+    await this.removeExpired(owner)
     const now = this.now()
     const ref: Reference = { owner, id: randomUUID(), generation: 0, expiresAt: now + CODE_MS }
     await this.save(ref, {
@@ -420,14 +420,10 @@ export class McpOAuth {
     })
   }
 
-  /** Clears everyone's lapsed approvals and unused codes, so those of people who never return do not pile up. */
-  private async removeExpired() {
-    for (const { key, encrypted } of await this.store.listGatewayGrants(MCP_APPROVALS)) {
-      const grant = this.box.open<Grant>(key, encrypted)
-      if (!grant || grant.expiresAt > this.now()) continue
-      const [owner, id] = key.slice(MCP_APPROVALS.length).split(":")
+  private async removeExpired(owner: string) {
+    for (const { id, grant } of await this.grants(owner)) {
       // Decide on the approval as it is now: a code exchanged since the listing made it live.
-      await this.update({ owner, id }, current => current && current.expiresAt > this.now() ? current : null)
+      if (grant.expiresAt <= this.now()) await this.update({ owner, id }, current => current && current.expiresAt > this.now() ? current : null)
     }
   }
 }

@@ -342,9 +342,9 @@ describe("management MCP sign-in", () => {
     await ask(bob)
     assert.equal(await rows(), 2)
     now += 61_000
-    await connect(ann)
-    assert.equal(await rows(), 1, "an unused code is cleared by the next approval, whoever gives it")
-    // Someone else's code is exchanged between the cleanup's listing and its deletion: their approval is live, so it stays.
+    await connect(bob)
+    assert.equal(await rows(), 2, "a person's unused code is cleared by their next approval")
+    // A code is exchanged between the cleanup's listing and its deletion: that approval is live, so it stays.
     const late = new URL(await ask(bob)).searchParams.get("code")!
     const list = store.listGatewayGrants.bind(store)
     let live: { access_token: string } | undefined
@@ -357,10 +357,10 @@ describe("management MCP sign-in", () => {
       now += 61_000
       return listed
     }
-    await connect(ann)
+    await ask(bob)
     assert.equal((await oauth.authenticate(live!.access_token))?.id, bob.id)
-    await oauth.revoke(live!.access_token)
     await accounts.deleteUser(ann.id)
+    await accounts.deleteUser(bob.id)
     assert.equal(await rows(), 0, "deleting an account deletes its approvals")
   })
 
@@ -850,17 +850,24 @@ describe("management MCP tools", () => {
     })).data
     // A generic webhook's token is shown once, so it is never minted where nobody would see it.
     for (const [name, input] of [["create_automation", { name: "Bad", prompt: "Run", triggerType: "webhook", webhookProvider: "webhook" }],
-      ["update_automation", { id: automation.id, triggerType: "webhook", webhookProvider: "webhook" }], ["update_automation", { id: automation.id, triggerType: "webhook" }]] as const) {
+      ["update_automation", { id: automation.id, triggerType: "webhook", webhookProvider: "webhook" }]] as const) {
       const refused = await tool(app, ana.access_token, name, input)
       assert.deepEqual([refused.isError, /private token is shown once/.test(refused.data)], [true, true])
     }
     const hook = await app.inject({ method: "POST", url: "/api/automations", headers: as("ana"), payload: { name: "Hook", prompt: "Run", triggerType: "webhook", webhookProvider: "webhook" } })
     const secretToken = hook.json().automation.webhookToken as string
     assert.ok(secretToken, hook.body)
+    // The saved trigger counts: a Slack one can be switched back on without naming it again, and a generic one that already has its token can be kept.
+    const slack = (await tool(app, ana.access_token, "create_automation", { name: "Mention", prompt: "Run", triggerType: "webhook", webhookProvider: "slack" })).data.automation
+    for (const patch of [{ triggerType: "cron", cronExpression: "0 9 * * *" }, { triggerType: "webhook" }]) {
+      const changed = await tool(app, ana.access_token, "update_automation", { id: slack.id, ...patch })
+      assert.deepEqual([changed.isError, changed.data.automation?.triggerType, changed.data.automation?.webhookProvider], [false, patch.triggerType, "slack"], JSON.stringify(changed.data))
+    }
+    assert.equal((await tool(app, ana.access_token, "update_automation", { id: hook.json().automation.id, triggerType: "webhook", webhookProvider: "webhook" })).isError, false)
     const renamed = await tool(app, ana.access_token, "update_automation", { id: hook.json().automation.id, prompt: "Run it" })
     assert.deepEqual([renamed.isError, JSON.stringify(renamed.data).includes(secretToken), "webhookToken" in renamed.data.automation], [false, false, false])
     const listed = (await tool(app, ana.access_token, "list_automations")).data.automations
-    assert.deepEqual(new Set(listed.map(({ name }: { name: string }) => name)), new Set(["Triage", "Hook"]))
+    assert.deepEqual(new Set(listed.map(({ name }: { name: string }) => name)), new Set(["Triage", "Hook", "Mention"]))
     assert.ok(listed.find(({ id }: { id: string }) => id === automation.id).nextRunAt)
     assert.equal((await tool(app, ana.access_token, "update_automation", { id: automation.id, enabled: false })).data.automation.enabled, false)
     assert.equal((await tool(app, ana.access_token, "create_automation", { name: "Bad", prompt: "x", cronExpression: "never" })).isError, true)

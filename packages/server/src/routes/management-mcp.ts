@@ -163,20 +163,22 @@ export function registerManagementMcp(app: FastifyInstance, config: AppConfig, s
       }
     }))
 
+    const savedAutomations = () => call<{ automations: Automation[]; nextRuns: Record<string, string | null> }>(user, "GET", "/api/automations")
     const automation = ({ webhookToken: _secret, ...saved }: Automation) => saved
     server.registerTool("list_automations", {
       title: "List automations",
       description: "List this user's automations with their schedule, instructions, next run and last run.",
       inputSchema: {}, annotations: readOnly,
     }, () => attempt(async () => {
-      const { automations, nextRuns } = await call<{ automations: Automation[]; nextRuns: Record<string, string | null> }>(user, "GET", "/api/automations")
+      const { automations, nextRuns } = await savedAutomations()
       return { automations: automations.map(saved => ({ ...automation(saved), nextRunAt: nextRuns[saved.id] ?? null })) }
     }))
 
     // A generic webhook's token is shown once, to whoever sets the trigger. Here that would be the agent, or nobody.
     const automationNote = "Generic webhook triggers are set up in Moyai, which shows the person their private token once."
-    const refuseWebhook = (input: { triggerType?: string; webhookProvider?: string | null }) => {
-      if (input.webhookProvider === "webhook" || (input.triggerType === "webhook" && !input.webhookProvider)) {
+    const refuseWebhook = (next: Partial<Automation>, saved?: Automation) => {
+      const generic = (item?: Partial<Automation>) => item?.triggerType === "webhook" && item.webhookProvider === "webhook"
+      if (generic({ ...saved, ...next }) && !generic(saved)) {
         throw new RouteRefused("Set up a generic webhook trigger in Moyai under Automations, where its private token is shown once. Schedules, Slack and GitHub triggers work here.")
       }
     }
@@ -194,7 +196,7 @@ export function registerManagementMcp(app: FastifyInstance, config: AppConfig, s
       description: `Change an automation's name, instructions, schedule, model or harness, or pause and resume it with enabled. ${automationNote}`,
       inputSchema: updateAutomationInput,
     }, ({ id, ...patch }) => attempt(async () => {
-      refuseWebhook(patch)
+      if (patch.triggerType || patch.webhookProvider) refuseWebhook(patch, (await savedAutomations()).automations.find(saved => saved.id === id))
       return { automation: automation((await call<{ automation: Automation }>(user, "PATCH", `/api/automations/${encodeURIComponent(id)}`, patch)).automation) }
     }))
     return server
