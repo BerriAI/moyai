@@ -42,6 +42,8 @@ export class BotPolicy {
   private constructor(
     readonly bot: Bot,
     readonly kind: BotSessionKind,
+    /** Every session behind this one belongs to this bot, so none of the owner's other bots wrote its work. */
+    private readonly ownWork = true,
   ) {}
 
   // A public session request can supply botId and parentSessionId. Only a
@@ -56,10 +58,11 @@ export class BotPolicy {
     const owned = bot.ownerId === session.userId
     // Only the owner can open a non-chat session for a bot, in Slack or on the web.
     if (isRoot) return owned ? new BotPolicy(bot, "owner-thread") : undefined
-    const origin = await BotPolicy.originOf(store, session)
-    if (!origin) return
+    const chain = await BotPolicy.originOf(store, session)
+    if (!chain) return
+    const { origin, ownWork } = chain
     // Another member's chat runs the text the workspace saved for a public bot.
-    return new BotPolicy(owned ? bot : sharedBot(bot), BotPolicy.classify(origin, owned))
+    return new BotPolicy(owned ? bot : sharedBot(bot), BotPolicy.classify(origin, owned), ownWork)
   }
 
   /** The bot's own private chat with its owner. */
@@ -133,6 +136,18 @@ export class BotPolicy {
     return this.kind === "automation" && this.isOwnedBy(principal)
   }
 
+  /**
+   * The bot's own secrets: its owner's own chats with it, and its automation's
+   * admitted task turn. The caller must have verified that turn
+   * (automationCreator). A shared chat, a task from outside those chats, such as
+   * one another of the owner's bots handed over, and a later turn in an
+   * automation's session never hold them.
+   */
+  canHoldSecrets(principal: string | null | undefined, admittedAutomation = false) {
+    if (admittedAutomation) return this.kind === "automation" && this.isOwnedBy(principal)
+    return this.ownWork && this.isOwnerActing(principal)
+  }
+
   /** Image generation stays limited to the private chat. */
   get canGenerateImages() {
     return this.isPrivateChat
@@ -187,6 +202,7 @@ export class BotPolicy {
   // that belongs to another user or team, or to a bot this user does not own.
   private static async originOf(store: Store, session: Session) {
     let current = session
+    let ownWork = true
     const seen = new Set<string>()
     while (!current.isBotChat && current.taskKey && current.parentSessionId && !current.automationId) {
       if (seen.has(current.id)) return
@@ -197,9 +213,10 @@ export class BotPolicy {
         const author = await store.getBot(parent.botId)
         if (!author?.enabled || author.ownerId !== session.userId) break
       }
+      ownWork &&= parent.botId === session.botId
       current = parent
     }
-    return current
+    return { origin: current, ownWork }
   }
 
   private static classify(origin: Session, owned: boolean): BotSessionKind {

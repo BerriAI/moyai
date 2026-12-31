@@ -19,7 +19,7 @@ export function NewBot({ example, toolsEnabled, onClose, onCreated }: {
     { name: example?.name ?? "", avatarIcon: example?.avatarIcon ?? "moyai", avatarColor: "original" })
   const [access, setAccess] = React.useState<Audience>({ kind: "me" })
   const [people, setPeople] = React.useState<WorkspacePerson[]>([])
-  const [mcpAccess, setMcpAccess] = React.useState<NonNullable<Bot["mcpAccess"]>>("all")
+  const [mcpAccess, setMcpAccess] = React.useState<NonNullable<Bot["mcpAccess"]>>([])
   const [incognito, setIncognito] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")

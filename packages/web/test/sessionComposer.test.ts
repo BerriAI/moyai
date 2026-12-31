@@ -2477,7 +2477,7 @@ test("a failed MCP lookup preserves selected tools until the owner clears Manual
   assert.doesNotMatch(dialog.textContent, /Unavailable/)
   assert.match(dialog.textContent, /2 tools selected/)
   await clickButton(dialog, "Clear all")
-  assert.match(dialog.textContent, /No MCP tools selected/)
+  assert.match(dialog.textContent, /No connectors selected yet/)
 })
 
 const sharingGroups = { teams: [{ id: "alpha", name: "Alpha" }, { id: "beta", name: "Beta" }], organizations: [{ id: "org-1", name: "Acme" }] }
@@ -2908,6 +2908,48 @@ test("bot settings save in place, show what the bot saved in chat, and compare w
   assert.doesNotMatch(dialog().textContent!, /Latest saved version/)
 })
 
+test("only a bot's owner sees its secrets, and saved values are never shown", async t => {
+  const { bot, chat } = botChat()
+  const names = new Set(["API_KEY"])
+  const changes: unknown[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path === "/api/bots/scout/secrets") {
+      if (init?.method !== "PUT") return Response.json({ names: [...names] })
+      const change = JSON.parse(String(init.body))
+      changes.push(change)
+      if (change.value === null) names.delete(change.name)
+      else names.add(change.name)
+      return Response.json({ ok: true })
+    }
+    return Response.json({ outcomes: [], repositories: [], available: true, linked: true, name: null })
+  })
+  const { window, container, render } = await sessionView(t)
+  await render(false, chat(bot.ownerId))
+  await clickButton(container, "Settings")
+  const dialog = () => window.document.querySelector('[role="dialog"]')!
+  await clickButton(dialog(), "Secrets")
+  assert.match(dialog().textContent!, /API_KEY/)
+  assert.match(dialog().textContent!, /Other people’s chats with it don’t/)
+  const form = dialog().querySelector("form")!
+  const [name, value] = form.querySelectorAll("input")
+  name!.value = "SECOND"
+  value!.value = "made-up-value"
+  assert.equal(value!.type, "password")
+  await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  assert.match(dialog().textContent!, /SECOND/)
+  assert.equal(value!.value, "")
+  assert.doesNotMatch(dialog().innerHTML, /made-up-value/)
+  await act(async () => dialog().querySelector<HTMLButtonElement>('[aria-label="Remove API_KEY"]')!.click())
+  assert.deepEqual(changes, [{ name: "SECOND", value: "made-up-value" }, { name: "API_KEY", value: null }])
+  assert.doesNotMatch(dialog().textContent!, /API_KEY/)
+
+  await clickButton(dialog(), "Done")
+  await render(false, chat("teammate"))
+  await clickButton(container, "Settings")
+  assert.equal([...dialog().querySelectorAll("button")].some(button => button.textContent === "Secrets"), false)
+})
+
 test("one access setting covers Moyai and Slack, and says who loses access first", async t => {
   const { bot: original, chat } = botChat()
   let bot = { ...original, chatGuests: [{ userId: "sam", email: "sam@example.test" }] } as typeof original
@@ -3020,6 +3062,7 @@ test("Bots opens the last bot, and with none yet a ready-made one starts with it
       bots = [{ ...bot, id: "made", ...created[0] }]
       return Response.json({ bot: bots[0] })
     }
+    if (path === "/api/integrations/mcps") return Response.json({ mcps: [] })
     const chat = /^\/api\/bots\/(\w+)\/chat$/.exec(path)
     if (chat) return Response.json({ session: { id: `chat-${chat[1]}` } })
     return Response.json({ bots })
@@ -3043,7 +3086,7 @@ test("Bots opens the last bot, and with none yet a ready-made one starts with it
   assert.equal(form.querySelector("input")!.value, "Support Bot")
   assert.doesNotMatch(form.textContent!, /Description|Instructions|template/i)
   await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
-  assert.deepEqual(created.map(({ name, visibility, incognito, description }) => [name, visibility, incognito, description]), [["Support Bot", "private", false, undefined]])
+  assert.deepEqual(created.map(({ name, visibility, incognito, description, mcpAccess }) => [name, visibility, incognito, description, mcpAccess]), [["Support Bot", "private", false, undefined, []]])
   assert.equal(opened.length, 1)
   assert.match(JSON.stringify(opened[0]), /chat-made.*Answer support questions in Slack/)
 })
@@ -3065,6 +3108,7 @@ test("a new bot shared with specific people adds each one, and trying again does
       else if (chatAccess) saved = { ...saved, chatGuests: [{ userId: "ana", email: chatAccess.addEmail }] }
       return Response.json({ bot: saved })
     }
+    if (path === "/api/integrations/mcps") return Response.json({ mcps: [] })
     if (path.startsWith("/api/people")) return Response.json({ people: [{ name: "Ana Ruiz", email: "ana@example.test" }] })
     if (path.endsWith("/chat")) return Response.json({ session: { id: "chat" } })
     return Response.json({ bots: [] })

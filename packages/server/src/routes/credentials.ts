@@ -10,6 +10,7 @@ import { GitHubAccessError } from "../github.js"
 import { WorkspaceError } from "../workspace/messages.js"
 
 const SecretName = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/)
+export const SecretChange = z.object({ name: SecretName, value: z.string().min(1).max(8192).refine(value => !value.includes("\0")).nullable() }).strict()
 // Git hosts serve a repository with or without the .git suffix, so accept both.
 const GitRepository = z.string().max(520).regex(/^(?:[a-z\d-]+\/[\w.-]+|[a-z\d-]+(?:\.[a-z\d-]+)+(?::\d{1,5})?(?:\/[\w.-]+){2,21})$/i)
   .transform(path => path.replace(/\.git$/i, ""))
@@ -87,8 +88,7 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
   app.put(path, { bodyLimit: 32_768 }, async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send()
-    const parsed = z.object({ name: SecretName, value: z.string().min(1).max(8192).refine(value => !value.includes("\0")).nullable() })
-      .strict().safeParse(request.body)
+    const parsed = SecretChange.safeParse(request.body)
     if (!parsed.success) return reply.code(400).send({ error: "Invalid secret name or value." })
     await broker.personalSecrets.change(user.id, parsed.data.name, parsed.data.value)
     return { ok: true }

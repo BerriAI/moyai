@@ -400,16 +400,23 @@ function relayPurpose(path: string) {
   return path === "/mcp" || path === adminMcpPath ? "run-mcp" : "run"
 }
 
+// A turn with secrets calls this relay without the runner's own relay in between. Claude Code
+// then sends its run credential as x-api-key, next to a placeholder bearer token.
+function openRunAccess(request: FastifyRequest, login: DelegatedGatewayLogin, path: string) {
+  const { authorization, "x-api-key": key } = request.headers
+  for (const token of [authorization?.startsWith("Bearer ") && authorization.slice(7), key]) {
+    const access = typeof token === "string" && login.open<RunAccess>(relayPurpose(path), token)
+    if (access) return access
+  }
+}
+
 export function extractGatewayRelayTraceparent(
   request: FastifyRequest,
   login: DelegatedGatewayLogin,
 ): string | undefined {
   const path = request.url.split("?")[0]
   if (!path.startsWith("/api/internal/gateway/")) return undefined
-  const authorization = request.headers.authorization
-  const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
-  if (typeof token !== "string") return undefined
-  const access = login.open<RunAccess>(relayPurpose(path.slice("/api/internal/gateway".length)), token)
+  const access = openRunAccess(request, login, path.slice("/api/internal/gateway".length))
   if (!access || access.expires <= Date.now()) return undefined
   return access.traceparent || undefined
 }
@@ -560,9 +567,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         if (gemini && !/^[\w./-]+:streamGenerateContent$/.test((request.params as { modelOperation: string }).modelOperation)) {
           return reply.code(404).send({ error: "Unknown Gemini operation." })
         }
-        const authorization = request.headers.authorization
-        const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
-        const access = typeof token === "string" && login.open<RunAccess>(relayPurpose(route), token)
+        const access = openRunAccess(request, login, route)
         if (!access) return reply.code(401).send({ error: "Invalid run credential" })
         const activityExpiry = typeof access.runId === "string" && store instanceof PostgresStore
           ? await store.getTurnRelayExpiry(access.runId) : 0

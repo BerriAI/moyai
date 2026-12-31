@@ -87,16 +87,22 @@ describe("BotPolicy", () => {
       testServices: policy.allowsTestServices,
       crossBot: policy.canDelegateAcrossBots,
       wake: policy.keepsOwnerAccessOnScheduledWake,
+      secrets: policy.canHoldSecrets(principal),
+      taskSecrets: policy.canHoldSecrets(principal, true),
     })
-    const none = { tools: false, models: false, mcp: false, taskMcp: false, delegate: false, mode: "task" }
+    const none = { secrets: false, taskSecrets: false, tools: false, models: false, mcp: false, taskMcp: false, delegate: false, mode: "task" }
     assert.deepEqual(grants(chat, owner), {
-      tools: true, models: true, mcp: true, taskMcp: true, delegate: false, mode: "task", images: true, manage: true, lookup: true, slack: true, slackAsBot: false, testServices: true, crossBot: true, wake: true,
+      tools: true, models: true, mcp: true, taskMcp: true, delegate: false, mode: "task", images: true, manage: true, lookup: true, slack: true, slackAsBot: false, testServices: true, crossBot: true, wake: true, secrets: true, taskSecrets: false,
     })
     assert.deepEqual(grants(thread, owner), {
-      tools: true, models: true, mcp: true, taskMcp: true, delegate: true, mode: "owner-task", images: false, manage: false, lookup: false, slack: true, slackAsBot: false, testServices: false, crossBot: true, wake: true,
+      tools: true, models: true, mcp: true, taskMcp: true, delegate: true, mode: "owner-task", images: false, manage: false, lookup: false, slack: true, slackAsBot: false, testServices: false, crossBot: true, wake: true, secrets: true, taskSecrets: false,
     })
-    assert.deepEqual(grants(automation, owner), { ...none, taskMcp: true, images: false, manage: false, lookup: false, slack: false, slackAsBot: true, testServices: true, crossBot: true, wake: false })
+    assert.deepEqual(grants(automation, owner), { ...none, taskMcp: true, taskSecrets: true, images: false, manage: false, lookup: false, slack: false, slackAsBot: true, testServices: true, crossBot: true, wake: false })
     assert.deepEqual(grants(shared, teammate), { ...none, images: false, manage: false, lookup: false, slack: false, slackAsBot: false, testServices: false, crossBot: false, wake: false })
+    // The owner's task from outside the bot's own chats keeps its secrets out, however it was admitted.
+    const outside = await session({ botId: null })
+    const delegated = await load(await session({ taskKey: "outside", parentSessionId: outside.id }))
+    assert.equal(delegated.canHoldSecrets(owner, true), false)
     // A different or missing principal never gets the owner's grants.
     for (const policy of [chat, thread, automation]) {
       for (const principal of [teammate, null]) {

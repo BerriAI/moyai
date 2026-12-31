@@ -80,7 +80,7 @@ describe("bot customization and delegation", () => {
     assert.equal(created.statusCode, 201)
     const { bot } = created.json()
     assert.equal(bot.visibility, "private")
-    assert.equal(bot.mcpAccess, "all")
+    assert.deepEqual(bot.mcpAccess, [])
     const botPath = `/api/bots/${bot.id}`
     assert.equal((await call(owner, "GET", "/api/bots")).json().canShareWithTeam, false)
     assert.equal((await call(owner, "PATCH", botPath, { visibility: "team" })).statusCode, 400)
@@ -342,6 +342,82 @@ describe("bot customization and delegation", () => {
     const { bot } = (await call("owner", "alpha", "POST", "/api/bots", { name: "Scout", visibility: "groups", sharedTeamIds: ["alpha"] })).json()
     assert.equal((await call("teammate", "alpha", "GET", `/api/bots/${bot.id}`)).statusCode, 200)
     assert.equal((await call("outsider", "beta", "GET", `/api/bots/${bot.id}`)).statusCode, 404)
+  })
+
+  for (const mode of ["memory", "postgres"]) it(`lets only a bot's owner manage its secrets, and deletes them with it, in ${mode}`, {
+    skip: mode === "postgres" && !process.env.MOYAI_TEST_DATABASE_URL,
+  }, async t => {
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: "test-only-".repeat(4),
+    })
+    const store = mode === "postgres" ? new PostgresStore(process.env.MOYAI_TEST_DATABASE_URL!) : new MemoryStore()
+    const { app, close } = await createServer({ config, store, sandboxes: new WarmEndpointPoolProvider([]) })
+    t.after(close)
+    const user = (id: string, role: "member" | "admin" = "member"): AuthUser => ({ id: `${id}-${mode}`, email: `${id}@example.test`, name: id, teamId: null, role })
+    const [owner, editor, admin] = [user("owner"), user("editor"), user("admin", "admin")]
+    const call = (as: AuthUser, method: "GET" | "POST" | "PUT" | "DELETE", url: string, payload?: object) =>
+      app.inject({ method, url, headers: { authorization: `Bearer ${signSessionToken(as, config.sessionSecret)}` }, payload })
+    const { bot } = (await call(owner, "POST", "/api/bots", { name: "Reporter", visibility: "public" })).json()
+    const path = `/api/bots/${bot.id}/secrets`
+    const names = async () => (await call(owner, "GET", path)).json()
+
+    const saved = await call(owner, "PUT", path, { name: "API_KEY", value: "made-up-value" })
+    assert.deepEqual([saved.statusCode, saved.json()], [200, { ok: true }])
+    await call(owner, "PUT", path, { name: "SECOND", value: "made-up-second" })
+    const listed = await call(owner, "GET", path)
+    assert.deepEqual(listed.json(), { names: ["API_KEY", "SECOND"] })
+    assert.equal(listed.headers["cache-control"], "no-store")
+    assert.deepEqual((await call(owner, "GET", "/api/settings/secrets")).json(), { names: [] }, "separate from personal secrets")
+    const stored = await store.getGatewayGrant(`bot-secrets:${bot.id}`)
+    assert.ok(stored && !stored.includes("made-up-value"), "encrypted at rest")
+
+    // An editor can change the bot's text, and an admin can use it. Neither reaches its secrets.
+    for (const person of [editor, admin]) {
+      assert.equal((await call(person, "GET", `/api/bots/${bot.id}`)).statusCode, 200)
+      assert.equal((await call(person, "GET", path)).statusCode, 404)
+      for (const value of ["replaced", null]) assert.equal((await call(person, "PUT", path, { name: "API_KEY", value })).statusCode, 404)
+      assert.doesNotMatch((await call(person, "GET", `/api/bots/${bot.id}`)).body, /API_KEY/)
+    }
+    assert.equal((await app.inject({ method: "GET", url: "/api/bots/missing/secrets" })).statusCode, 404)
+    for (const body of [{ name: "lower", value: "x" }, { name: "EMPTY", value: "" }, { name: "LONG", value: "x".repeat(8193) }, { name: "NUL", value: "a\0b" }, { name: "EXTRA", value: "x", botId: "other" }]) {
+      assert.equal((await call(owner, "PUT", path, body)).statusCode, 400)
+    }
+    assert.deepEqual(await names(), { names: ["API_KEY", "SECOND"] })
+    await call(owner, "PUT", path, { name: "SECOND", value: null })
+    assert.deepEqual(await names(), { names: ["API_KEY"] })
+
+    assert.equal((await call(owner, "DELETE", `/api/bots/${bot.id}`)).statusCode, 200)
+    assert.equal(await store.getGatewayGrant(`bot-secrets:${bot.id}`), null)
+    assert.equal((await call(owner, "PUT", path, { name: "LATE", value: "x" })).statusCode, 404)
+
+    // A save that passed the ownership check before the bot was deleted.
+    const { bot: racing } = (await call(owner, "POST", "/api/bots", { name: "Racing" })).json()
+    const lock = store.withTaskLock.bind(store)
+    const race = t.mock.method(store, "withTaskLock", async (botId: string | null, automationId: string | null, save: Parameters<typeof lock>[2]) => {
+      race.mock.restore()
+      assert.equal((await call(owner, "DELETE", `/api/bots/${racing.id}`)).statusCode, 200)
+      return lock(botId, automationId, save)
+    })
+    assert.equal((await call(owner, "PUT", `/api/bots/${racing.id}/secrets`, { name: "LATE", value: "x" })).statusCode, 404)
+    for (const id of [bot.id, racing.id]) assert.equal(await store.getGatewayGrant(`bot-secrets:${id}`), null)
+  })
+
+  it("starts new bots without connectors on the Moyai GitHub App and leaves existing bots alone", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    const create = async (payload: object) => (await app.inject({ method: "POST", url: "/api/bots", payload })).json().bot
+    const fresh = await create({ name: "Fresh" })
+    assert.deepEqual([fresh.mcpAccess, fresh.githubIdentity], [[], "app"])
+    const chosen = await create({ name: "Chosen", mcpAccess: "all", githubIdentity: "owner" })
+    assert.deepEqual([chosen.mcpAccess, chosen.githubIdentity], ["all", "owner"])
+    // Saved before either setting existed, and saved with the older defaults.
+    const { mcpAccess: _tools, githubIdentity: _identity, ...unset } = chosen
+    await store.upsertBot({ ...unset, id: "bot-unset" })
+    for (const id of ["bot-unset", chosen.id]) {
+      const renamed = (await app.inject({ method: "PATCH", url: `/api/bots/${id}`, payload: { name: "Renamed" } })).json().bot
+      assert.equal(renamed.mcpAccess, "all")
+      assert.notEqual(renamed.githubIdentity, "app")
+    }
   })
 
   it("keeps an empty manual MCP selection separate from all connected tools", async t => {
