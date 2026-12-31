@@ -487,6 +487,16 @@ describe("control plane orchestration MCP", () => {
     const woken = parseJson((await call("run-parent", undefined, "read_session", { sessionId: childId })).result)
     assert.equal(woken.messages[1].automatic, undefined)
     assert.equal(woken.messages[3].automatic, true)
+    // A failed turn shows as an error row, so a parent can tell a dead child turn from a quiet one.
+    await store.appendEvent(childId, null, "user_message", { text: "Do task B" })
+    await store.appendEvent(childId, null, "error", { message: "Credit balance is too low", status: "failed" })
+    const failedTurn = parseJson((await call("run-parent", undefined, "read_session", { sessionId: childId, limit: 1 })).result)
+    assert.deepEqual(failedTurn.messages.map((m: { role: string; text: string }) => [m.role, m.text]), [["error", "Credit balance is too low"]])
+    // An error with no text is not a row, so it must not use up the page and hide the messages before it.
+    await store.appendEvent(childId, null, "error", { status: "failed" })
+    const pastEmptyError = parseJson((await call("run-parent", undefined, "read_session", { sessionId: childId, limit: 1 })).result)
+    assert.deepEqual(pastEmptyError.messages.map((m: { role: string; text: string }) => [m.role, m.text]), [["error", "Credit balance is too low"]])
+    assert.equal(pastEmptyError.hasMore, true)
 
     // Self-targeting rejected
     const selfMsg = await call("run-parent", undefined, "send_message", { sessionId: parent.id, prompt: "hello" })

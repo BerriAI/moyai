@@ -2125,14 +2125,22 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const server = await createServer({ config })
     t.after(() => server.close())
     if (blueprintResources) {
-      const blueprints: Record<string, { cpu?: string; cpuRequest?: string; memory?: string; memoryRequest?: string }> = {}
+      const blueprints: Record<string, {
+        cpu?: string; cpuRequest?: string; memory?: string; memoryRequest?: string
+        ephemeralStorageRequest?: string; ephemeralStorageLimit?: string
+      }> = {}
       for (const [id, spec] of Object.entries(blueprintResources)) {
-        const res = spec as { cpu?: string | number; cpuRequest?: string | number; memory?: string; memoryRequest?: string }
+        const res = spec as {
+          cpu?: string | number; cpuRequest?: string | number; memory?: string; memoryRequest?: string
+          ephemeralStorageRequest?: string; ephemeralStorageLimit?: string
+        }
         blueprints[id] = {
           ...(res.cpu !== undefined ? { cpu: String(res.cpu) } : {}),
           ...(res.cpuRequest !== undefined ? { cpuRequest: String(res.cpuRequest) } : {}),
           ...(res.memory !== undefined ? { memory: res.memory } : {}),
           ...(res.memoryRequest !== undefined ? { memoryRequest: res.memoryRequest } : {}),
+          ...(res.ephemeralStorageRequest !== undefined ? { ephemeralStorageRequest: res.ephemeralStorageRequest } : {}),
+          ...(res.ephemeralStorageLimit !== undefined ? { ephemeralStorageLimit: res.ephemeralStorageLimit } : {}),
         }
       }
       const saved = await server.app.inject({
@@ -2182,6 +2190,44 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const payload = await sandboxCreatePayload(t, { "fast-sandbox-kvm": { memoryRequest: "2Gi" } }, "fast-sandbox-kvm")
     assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
     assert.deepEqual(payload.resourceRequests, { cpu: "2", memory: "2Gi" })
+  })
+
+  it("sends no ephemeral-storage key unless one is configured", async t => {
+    const payload = await sandboxCreatePayload(t)
+    assert.equal("ephemeral-storage" in (payload.resourceLimits as object), false)
+    assert.equal("ephemeral-storage" in (payload.resourceRequests as object), false)
+  })
+
+  it("sends an ephemeral-storage request without adding a limit", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { ephemeralStorageRequest: "20Gi" } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi", "ephemeral-storage": "20Gi" })
+  })
+
+  it("sends a full request map when ephemeral storage is the only explicit request", async t => {
+    const payload = await sandboxCreatePayload(t, { "fast-sandbox-kvm": { ephemeralStorageRequest: "20Gi" } }, "fast-sandbox-kvm")
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "2", memory: "4Gi", "ephemeral-storage": "20Gi" })
+  })
+
+  it("sends an ephemeral-storage limit and requests it in full by default", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { ephemeralStorageLimit: "40Gi" } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "4Gi", "ephemeral-storage": "40Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi", "ephemeral-storage": "40Gi" })
+  })
+
+  it("sends distinct ephemeral-storage request and limit", async t => {
+    const payload = await sandboxCreatePayload(t, {
+      "portable-default": { ephemeralStorageRequest: "20Gi", ephemeralStorageLimit: "40Gi" },
+    })
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "4Gi", "ephemeral-storage": "40Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi", "ephemeral-storage": "20Gi" })
+  })
+
+  it("leaves the request map to the limits when only an ephemeral-storage limit is set", async t => {
+    const payload = await sandboxCreatePayload(t, { "fast-sandbox-kvm": { ephemeralStorageLimit: "40Gi" } }, "fast-sandbox-kvm")
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi", "ephemeral-storage": "40Gi" })
+    assert.equal("resourceRequests" in payload, false)
   })
 
   it("defaults to Temporal and requires Postgres for session recovery", async () => {

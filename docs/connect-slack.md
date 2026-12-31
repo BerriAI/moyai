@@ -73,6 +73,8 @@ Moyai uses the workspace app's user OAuth grant for these app configuration oper
 - `channels:join` — Join public channels the owner allows.
 - `files:read` — Confirm that a file this bot shared reached its conversation.
 - `files:write` — Share files as this bot.
+- `users:read` — Check its own audience and answer `find_user` as this bot.
+- `reactions:write` — Mark a merged pull request on the message that started its session.
 
 ### Workspace bot events
 

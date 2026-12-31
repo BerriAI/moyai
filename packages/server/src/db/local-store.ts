@@ -41,6 +41,7 @@ const operations = {
   searchSessions: "read",
   hideBotSessions: "write",
   conversationPage: "read",
+  runReply: "read",
   updateSession: "write",
   acknowledgeAsk: "write",
   deleteSession: "write",

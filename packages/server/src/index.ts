@@ -59,6 +59,7 @@ import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerSandboxRoutes } from "./routes/sandboxes.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
+import { createMcpOAuth, registerManagementMcp, mcpCallbacks } from "./routes/management-mcp.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { registerIncognitoGuard } from "./runtime/incognito.js"
@@ -388,7 +389,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   const syncBots = () => {
     syncAgents()
-    void gateway.botKnowledge?.sync().catch(() => app.log.warn("Bot knowledge registration failed. Will retry."))
+    // The app logger is off, so app.log would drop this.
+    void gateway.botKnowledge?.sync().catch(() => console.warn("Bot knowledge registration failed. Will retry."))
   }
   if (gateway.botKnowledge) {
     let timer: NodeJS.Timeout
@@ -410,6 +412,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     a2aGateway)
   registerOutcomeRoutes(app, config, store, outcomeService)
   registerSessionLookup(app, config, store)
+  registerManagementMcp(app, config, store, createMcpOAuth(config, store, async () => {
+    const gateway = (await botSettings.botConnection())?.url ?? config.litellmApiBase
+    return [...await mcpCallbacks(store), `${stripTrailingSlashes(gateway).replace(/\/v1$/, "")}/callback`]
+  }, gatewayLogin))
   registerAutomationRoutes(app, config, store, scheduler, automationService)
   registerPlatformToolCatalogRoutes(app, config, orchestrator.git)
   registerA2ARoutes(app, config, store, orchestrator, authenticate)

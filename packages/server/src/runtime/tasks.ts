@@ -45,6 +45,8 @@ export async function firstTaskMessageKey(store: Store, run: Run) {
 }
 
 export const wakePrefix = "session-wake:"
+/** Keys of sessions started by a person's MCP client, kept apart from the web app's. */
+export const mcpCreatePrefix = "mcp-create:"
 export const taskFollowupPrefix = "delegation-result:"
 /** Automatic turns that can keep the owner's access: a timer the owner set, or the result of a child their turn started. */
 export const ownerFollowupKey = (operationKey: string) => operationKey.startsWith(wakePrefix) || operationKey.startsWith(taskFollowupPrefix)

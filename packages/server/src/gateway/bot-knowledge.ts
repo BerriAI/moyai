@@ -26,8 +26,10 @@ function registryKey(connection: Connection) {
 export class BotKnowledge {
   constructor(private store: Store, private settings: GatewaySettings, private login: Pick<DelegatedGatewayLogin, "seal" | "open">) {}
 
+  // Registering agents is administration. A sign-in or personal-key connection stores no service
+  // token, so provisioning uses the deployment credential, only at the gateway it was issued for.
   private async connection() {
-    const connection = await this.settings.botConnection()
+    const connection = await this.settings.agentRegistrationConnection()
     if (connection?.token && !isDirectProvider(connection.url)) return connection
   }
 
