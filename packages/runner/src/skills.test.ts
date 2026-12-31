@@ -121,7 +121,7 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
     return (failure.content as { text: string }[])[0].text
   }
   await classified("stale", /^Moyai tool error: skills\.not_found\n[^]*search_skills/)
-  const unportable = await classified("unportable", /^Moyai tool error: skills\.archive_invalid\n[^]*SKILL\.md/)
+  const unportable = await classified("unportable", /^Moyai tool error: skills\.archive_invalid\n[^]*has no loadable SKILL\.md archive in LiteLLM/)
   await t.test("tells the model not to retry a missing archive", () => {
     assert.match(unportable, /Skill "\/unportable"[^]*Do not retry load_skill or manage_skills download[^]*publisher/)
   })

@@ -66,7 +66,7 @@ function hubFailure(status: number, action: "load" | "search", name?: string) {
       return new SkillsError("skills.not_found", "This skill changed since it was selected. Use search_skills and load the current version.")
     }
     if (status === 422) {
-      return new SkillsError("skills.archive_invalid", `${label} has no downloadable SKILL.md archive in LiteLLM and cannot be loaded. Do not retry load_skill or manage_skills download for it; report this to the skill’s publisher.`)
+      return new SkillsError("skills.archive_invalid", `${label} has no loadable SKILL.md archive in LiteLLM and cannot be loaded. Do not retry load_skill or manage_skills download for it; report this to the skill’s publisher.`)
     }
   }
   if (status === 429) return new SkillsError("skills.rate_limited", "Skills Hub is busy. Try again in a moment.")
