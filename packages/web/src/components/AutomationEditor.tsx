@@ -36,13 +36,15 @@ function modelForChangedHarness(models: ModelItem[], harnessId: string, wanted: 
 }
 
 /** Creates or edits one automation, run by Moyai or one of `bots`. Mount it to open it. */
-export function AutomationEditor({ bots, harnesses, models, defaults, editing, onClose, onSaved }: {
+export function AutomationEditor({ bots, harnesses, models, defaults, editing, actingName, onClose, onSaved }: {
   bots?: Bot[]
   harnesses: HarnessEntry[]
   models: ModelItem[]
   /** The workspace defaults, once loaded. */
   defaults?: SessionDefaults
   editing?: Automation
+  /** Whose access runs use now, when that is someone else. */
+  actingName?: string
   onClose: () => void
   onSaved: (automation: Automation, credential?: WebhookCredential) => void
 }) {
@@ -50,7 +52,8 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
   const [name, setName] = React.useState(editing?.name ?? "")
   const [prompt, setPrompt] = React.useState(editing?.prompt ?? "")
   const [condition, setCondition] = React.useState(editing?.conditionScript ?? "")
-  const [trigger, setTrigger] = React.useState<Trigger>(editing?.triggerType !== "webhook" ? "schedule" : editing.webhookProvider ?? "webhook")
+  const savedTrigger: Trigger = editing?.triggerType !== "webhook" ? "schedule" : editing.webhookProvider ?? "webhook"
+  const [trigger, setTrigger] = React.useState(savedTrigger)
   const [botId, setBotId] = React.useState(editing?.botId ?? "")
   // Which model fits a harness depends on both lists, so new picks wait for them. They may be loading, failed or
   // empty. Going back to the workspace default needs neither, so a saved model can always be cleared.
@@ -76,7 +79,7 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
   const formId = React.useId()
   const saveMutation = useMutation({
     mutationFn: (body: Partial<Automation>) =>
-      editing ? api.updateAutomation(editing.id, body) : api.createAutomation(body),
+      editing ? api.updateAutomation(editing.id, { ...body, expectedUpdatedAt: editing.updatedAt }) : api.createAutomation(body),
     // The server discloses a new webhook token once. Hand it over before it is gone.
     onSuccess: ({ automation, webhookUrl }) => onSaved({ ...automation, webhookToken: null },
       automation.webhookToken && webhookUrl ? { name: automation.name, url: webhookUrl, token: automation.webhookToken } : undefined),
@@ -116,15 +119,20 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
     }
     if (trigger === "github" && !botId) { setFormError("GitHub events need a bot. Choose one under Run with."); return }
     setFormError("")
+    // The form does not show everything a trigger can hold. Sending back one nobody
+    // touched would drop the rest and count as changing what a run does.
+    const sameTrigger = editing && trigger === savedTrigger && (trigger !== "github"
+      || repository.trim() === (editing.triggerFilter?.repository ?? "") && events.trim() === (editing.triggerFilter?.eventType ?? ""))
     saveMutation.mutate({
       name: name.trim(), prompt: prompt.trim(), conditionScript: condition.trim() || null, botId: botId || null,
-      triggerType: trigger === "schedule" ? "cron" : "webhook",
       cronExpression: trigger === "schedule" ? scheduleExpression : null,
       timezone: trigger === "schedule" ? scheduleTimezone : undefined,
-      webhookProvider: trigger === "schedule" ? null : trigger,
-      // Only GitHub triggers edit their filter here. Leaving it out keeps a webhook's
-      // API-set filter on ordinary edits; the server clears it when the kind changes.
-      ...(trigger === "github" ? { triggerFilter: { repository: repository.trim(), ...(events.trim() ? { eventType: events.trim() } : {}) } } : {}),
+      ...(sameTrigger ? {} : {
+        triggerType: trigger === "schedule" ? "cron" : "webhook",
+        webhookProvider: trigger === "schedule" ? null : trigger,
+        // Only GitHub triggers edit their filter here. The server clears another kind's.
+        ...(trigger === "github" ? { triggerFilter: { repository: repository.trim(), ...(events.trim() ? { eventType: events.trim() } : {}) } } : {}),
+      }),
       // A bot brings its own harness and model, so leave the saved ones alone while one is chosen.
       ...(botId ? {} : listsReady ? { ...(harnessChoice ? { harnessId: harnessChoice } : {}), modelId: modelId || null }
         : modelChoice ? { modelId: modelId || null } : {}),
@@ -141,6 +149,9 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
       </Button>
     </>}>
     <form id={formId} className="management-form" onSubmit={save}>
+      {actingName && <p className="management-muted">{editing?.botId
+        ? `This runs with ${actingName}’s bot. You can change its name and schedule. To change anything else, choose Moyai or your own bot under Run with, and later runs use your access.`
+        : `Runs use ${actingName}’s access. If you change anything except the name or schedule times, later runs use yours instead, and a run in progress loses its access.`}</p>}
       {!editing && !name && !prompt && trigger === "schedule" && <div className="automation-starters">
         <Button variant="outline" type="button" onClick={() => {
           setName(accountBrief.name); setPrompt(accountBrief.prompt); setFrequency(accountBrief.frequency)
@@ -190,7 +201,7 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, o
         <SearchSelect label="Run with" value={botId} onChange={setBotId} options={[
           { value: "", label: "Moyai" },
           ...(bots ?? []).filter(item => item.enabled || item.id === botId).map(item => ({ value: item.id, label: item.name })),
-          ...(botId && !bots?.some(item => item.id === botId) ? [{ value: botId, label: "Unavailable bot" }] : []),
+          ...(botId && !bots?.some(item => item.id === botId) ? [{ value: botId, label: actingName ? `${actingName}’s bot` : "Unavailable bot" }] : []),
         ]} />
       </Field>
       {botId ? <small>Runs use this bot’s harness, model and tools.</small> : <>

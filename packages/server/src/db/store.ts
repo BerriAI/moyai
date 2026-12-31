@@ -2070,6 +2070,8 @@ export class PostgresStore implements Store {
           avatarColor: b.avatarColor,
           visibility: b.visibility ?? "private",
           chatGuests: b.chatGuests ?? [],
+          sharedTeamIds: b.sharedTeamIds ?? [],
+          sharedOrganizationId: b.sharedOrganizationId ?? null,
           workspaceEdit: b.workspaceEdit ?? null,
           incognito: b.incognito ?? false,
           mcpAccess: b.mcpAccess ?? "all",
@@ -2176,7 +2178,17 @@ export class PostgresStore implements Store {
       const values = { ...settings, updatedAt: new Date(a.updatedAt) }
       // A stale edit must not undo a concurrent pause or recreate a deleted schedule.
       const [saved] = expectedRevision
-        ? await tx.update(automationsTable).set(values).where(and(
+        // Only a checked edit may move whose access runs use.
+        ? await tx.update(automationsTable).set({
+          ...values, ownerId,
+          // The last result belongs to the person it ran as. Without its session link,
+          // a run of theirs that is still going cannot report here either.
+          lastRunAt: sql`CASE WHEN owner_id = ${ownerId} THEN last_run_at END`,
+          lastRunSessionId: sql`CASE WHEN owner_id = ${ownerId} THEN last_run_session_id END`,
+          lastRunStatus: sql`CASE WHEN owner_id = ${ownerId} THEN last_run_status END`,
+          lastRunError: sql`CASE WHEN owner_id = ${ownerId} THEN last_run_error END`,
+          lastStartError: sql`CASE WHEN owner_id = ${ownerId} THEN last_start_error END`,
+        }).where(and(
           eq(automationsTable.id, id),
           sql`date_trunc('milliseconds', updated_at) = ${expectedRevision}::timestamptz`,
         )).returning()
@@ -3465,13 +3477,14 @@ export class MemoryStore implements Store {
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     const current = this.automations.get(a.id)
     if (expectedRevision && current?.updatedAt !== expectedRevision) return null
+    const last = current?.ownerId === a.ownerId ? current : undefined
     const saved = current ? {
       ...a,
-      lastRunAt: current.lastRunAt,
-      lastRunSessionId: current.lastRunSessionId,
-      lastRunStatus: current.lastRunStatus,
-      lastRunError: current.lastRunError,
-      lastStartError: current.lastStartError,
+      lastRunAt: last?.lastRunAt ?? null,
+      lastRunSessionId: last?.lastRunSessionId ?? null,
+      lastRunStatus: last?.lastRunStatus ?? null,
+      lastRunError: last?.lastRunError ?? null,
+      lastStartError: last?.lastStartError ?? null,
     } : { ...a }
     this.automations.set(a.id, saved)
     return { ...saved }

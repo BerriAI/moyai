@@ -22,7 +22,6 @@ const settingsIcons = { General: Settings, Knowledge: BookOpenText, Tools: Wrenc
 export function useBotChatView(session: Session | null, running: boolean, toolsEnabled: boolean) {
   const botId = session?.isBotChat ? session.botId ?? undefined : undefined
   const [bot, setBot] = React.useState<Bot>()
-  const [canShareWithTeam, setCanShareWithTeam] = React.useState(false)
   const [botError, setBotError] = React.useState("")
   const [view, setView] = React.useState<BotView | null>(null)
   const request = React.useRef(0)
@@ -37,7 +36,6 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
       if (!found) throw new Error("Bot not found.")
       setBot(found)
       loaded.current = botId
-      setCanShareWithTeam(result.canShareWithTeam === true)
       setBotError("")
     } catch (cause) {
       if (request.current === id) setBotError(errorMessage(cause))
@@ -61,7 +59,7 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
   React.useEffect(() => { if (botId) rememberBot(botId) }, [botId])
   const mine = outcomes?.filter(item => item.botId === botId) ?? []
   const outcome = currentOutcome(mine) ?? mine[0]
-  return { bot, setBot, owner, canShareWithTeam, toolsEnabled, view, select: setView, loadBot, botError,
+  return { bot, setBot, owner, toolsEnabled, view, select: setView, loadBot, botError,
     outcome, earlier: mine.filter(item => item !== outcome) }
 }
 
@@ -200,7 +198,7 @@ function BotSettings({ model, session, isAdmin, onOpenGatewaySettings }: {
             <Field label="One-line summary"><input maxLength={240} disabled={busy || !!theirs} value={general.description} onChange={event => edit({ description: event.target.value })} /></Field>
           </> : <p className="management-muted">{bot.description || "You can chat with this bot. Only its owner can change it."}</p>}
           {owner && <>
-            <BotAccessSettings bot={bot} canShareWithTeam={model.canShareWithTeam} busy={busy} update={update} refresh={() => void loadBot()} />
+            <BotAccessSettings bot={bot} busy={busy} update={update} refresh={() => void loadBot()} />
             <BotGitHubIdentity bot={bot} busy={busy} update={update} />
             {bot.enabled ? <div><Button variant="outline" size="sm" disabled={busy} onClick={() => setArchiving(true)}>Archive bot</Button></div>
               : <div className="management-actions"><span className="management-muted">This bot is archived.</span>

@@ -40,15 +40,15 @@ function useBotChat(onOpenSession: OpenSession) {
 }
 
 function useBots() {
-  const [data, setData] = React.useState<{ bots: Bot[]; canShareWithTeam: boolean }>()
+  const [data, setData] = React.useState<{ bots: Bot[] }>()
   const [error, setError] = React.useState("")
   const revision = React.useRef(0)
   const load = React.useCallback(async () => {
     const request = ++revision.current
     try {
-      const { bots, canShareWithTeam } = await api.listBots()
+      const { bots } = await api.listBots()
       if (request !== revision.current) return
-      setData({ bots, canShareWithTeam: canShareWithTeam === true })
+      setData({ bots })
       setError("")
     } catch (cause) { if (request === revision.current) setError(errorMessage(cause)) }
   }, [])
@@ -90,7 +90,7 @@ export function BotsHome({ accountId, sessions, toolsEnabled, onOpenSession }: {
   accountId: string | undefined; sessions: Session[]; toolsEnabled?: boolean
   onOpenSession: (id: string, options?: { draft?: string; replace?: boolean }) => void
 }) {
-  const { bots, canShareWithTeam, error, load } = useBots()
+  const { bots, error, load } = useBots()
   const [creating, setCreating] = React.useState<{ example?: BotExample }>()
   const redirect = useBotChat(id => onOpenSession(id, { replace: true }))
   const created = useBotChat((id, draft) => onOpenSession(id, { draft }))
@@ -122,7 +122,7 @@ export function BotsHome({ accountId, sessions, toolsEnabled, onOpenSession }: {
       <ArchivedBots bots={bots.filter(bot => !bot.enabled)} sessions={sessions} onOpenSession={id => onOpenSession(id)} />
     </div>
   </div>
-    {creating && <NewBot example={creating.example} toolsEnabled={toolsEnabled} canShareWithTeam={canShareWithTeam}
+    {creating && <NewBot example={creating.example} toolsEnabled={toolsEnabled}
       onClose={() => setCreating(undefined)} onCreated={bot => { tried.current = bot.id; return created.open(bot, creating.example?.message) }} />}
   </section>
 }
@@ -178,7 +178,7 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
   /** The selected bot's sessions. */
   children: React.ReactNode
 }) {
-  const { bots, canShareWithTeam, error, load } = useBots()
+  const { bots, error, load } = useBots()
   const [actionError, setActionError] = React.useState("")
   const [creating, setCreating] = React.useState(false)
   const [search, setSearch] = React.useState<string>()
@@ -189,7 +189,7 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
   const shared = found.filter(bot => accountId && bot.ownerId !== accountId)
   const row = (bot: Bot) => {
     return <BotRow key={bot.id} bot={bot} accountId={accountId} state={botState(bot.id, sessions)}
-      current={inChat && botId === bot.id} disabled={Boolean(chat.opening)} canShareWithTeam={canShareWithTeam === true} onOpen={() => void chat.open(bot)}
+      current={inChat && botId === bot.id} disabled={Boolean(chat.opening)} onOpen={() => void chat.open(bot)}
       onRefresh={load} onError={setActionError} />
   }
   return <>
@@ -213,6 +213,6 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
       <h3>Sessions from {bots?.find(bot => bot.id === botId)?.name ?? "this bot"}</h3>
       {children}
     </div>
-    {creating && <NewBot toolsEnabled={toolsEnabled} canShareWithTeam={canShareWithTeam} onClose={() => setCreating(false)} onCreated={bot => chat.open(bot)} />}
+    {creating && <NewBot toolsEnabled={toolsEnabled} onClose={() => setCreating(false)} onCreated={bot => chat.open(bot)} />}
   </>
 }

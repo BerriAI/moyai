@@ -1,10 +1,16 @@
 import { randomBytes, randomUUID } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
+import { z } from "zod"
 import { Cron } from "croner"
-import { AutomationSchema, DEFAULT_HARNESSES, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
+import { AutomationSchema, AutomationVisibility, DEFAULT_HARNESSES, SharedOrganizationId, SharedTeamIds, type Automation, type LiveSessionWake, type RunStatus, type Session } from "@moyai/shared"
+import { findDirectoryUser } from "../auth/accounts.js"
+import { usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { groupIdsOf, sharedWithGroups, shareRefusal, type GroupIds } from "./sharing-groups.js"
+import { titleLine } from "./tasks.js"
 
 const EditableAutomationSchema = AutomationSchema.pick({
   name: true,
@@ -21,7 +27,26 @@ const EditableAutomationSchema = AutomationSchema.pick({
   blueprintId: true,
   maxConcurrency: true,
   enabled: true,
-}).partial()
+}).partial().extend({
+  visibility: AutomationVisibility.optional(),
+  // Sent with visibility: the teams for "team", the organization for "organization".
+  teamIds: SharedTeamIds.optional(),
+  organizationId: SharedOrganizationId.optional(),
+  // Run it with the saving person's access without changing what it does.
+  takeOver: z.literal(true).optional(),
+  // The version the person was editing, so two people cannot silently undo each other.
+  expectedUpdatedAt: z.string().optional(),
+})
+
+// Everything that decides what a run reads, executes or reaches. The name,
+// schedule, concurrency and pause switch only decide when the same work happens.
+function runContent(auto: Automation) {
+  const { prompt, conditionScript, botId, triggerType, webhookProvider, triggerFilter, harnessId, modelId, blueprintId } = auto
+  return {
+    prompt: prompt.trim(), conditionScript: conditionScript?.trim() || null,
+    botId, triggerType, webhookProvider, triggerFilter, harnessId, modelId, blueprintId,
+  }
+}
 
 export type CreateAutomationInput = {
   name: string
@@ -58,6 +83,11 @@ function normalizedCondition(value: unknown): unknown {
 // harness has since gone can still be edited or paused.
 function assertKnownHarness(id: unknown) {
   if (id != null && !DEFAULT_HARNESSES.some(harness => harness.id === id)) throw serviceError(400, "Choose an available harness.")
+}
+
+// An error can quote what the run was reading with its owner's access.
+function shownTo(auto: Automation, userId: string): Automation {
+  return auto.ownerId === userId ? auto : { ...auto, lastRunSessionId: null, lastRunError: null, lastStartError: null }
 }
 
 export function isValidTimezone(timezone: string): boolean {
@@ -121,6 +151,25 @@ export class AutomationService {
     })
   }
 
+  /** What this person may do with an automation: manage it, edit and run it, or nothing. */
+  private async access(auto: Automation, userId: string, groups: () => Promise<GroupIds>): Promise<"manage" | "edit" | null> {
+    if (auto.ownerId === userId) return "manage"
+    const manages = auto.sharedBy === userId
+    if (auto.visibility === "private" && !manages) return null
+    // Someone who left those teams or that organization leaves the automation behind with them.
+    if (!sharedWithGroups(auto, await groups())) return null
+    // Nobody but its owner may learn of an incognito bot, whatever was shared before.
+    if (auto.botId && (await this.store.getBot(auto.botId))?.incognito) return null
+    return manages ? "manage" : "edit"
+  }
+
+  private async reachable(id: string, userId: string, teamId: string | null) {
+    const auto = await this.store.getAutomation(id)
+    const access = auto && await this.access(auto, userId, () => groupIdsOf(this.store, userId, teamId))
+    if (!auto || !access) throw serviceError(404, "Automation not found")
+    return { auto, access }
+  }
+
   nextRun(auto: Automation): string | null {
     return this.scheduler.nextRun(auto.id, auto)
   }
@@ -130,19 +179,24 @@ export class AutomationService {
     return `${this.config.publicUrl.replace(/\/+$/, "")}/hooks/automations/${auto.id}`
   }
 
-  async listForUser(ownerId: string, sessions: Pick<Session, "id" | "title">[], hidden = new Set<string>()): Promise<{
+  async listForUser(userId: string, sessions: Pick<Session, "id" | "title">[], hidden = new Set<string>(), teamId: string | null = null): Promise<{
     automations: Automation[]
+    /** Names for the people on shared automations, by user ID. */
+    people: Record<string, string>
     schedulerTimezone: string
     nextRuns: Record<string, string | null>
     sessionWakes: LiveSessionWake[]
   }> {
     const [all, wakes] = await Promise.all([
       this.store.listAutomations(),
-      this.store.sessionWakes({ userId: ownerId }),
+      this.store.sessionWakes({ userId }),
     ])
+    let found: Promise<GroupIds> | undefined
+    const groups = () => found ??= groupIdsOf(this.store, userId, teamId)
+    const access = await Promise.all(all.map((auto) => this.access(auto, userId, groups)))
     const automations = all
-      .filter((auto) => auto.ownerId === ownerId && !(auto.botId && hidden.has(auto.botId)))
-      .map((auto) => ({ ...auto, webhookToken: null }))
+      .filter((auto, index) => access[index] && !(auto.botId && hidden.has(auto.botId)))
+      .map((auto) => ({ ...shownTo(auto, userId), webhookToken: null }))
     const titles = new Map(sessions.map((s) => [s.id, s.title]))
     const sessionWakes: LiveSessionWake[] = wakes
       .filter((w) => titles.has(w.sessionId))
@@ -157,8 +211,14 @@ export class AutomationService {
         watch: w.watch,
         destination: w.slack ? "slack" : "session",
       }))
+    const others = new Set(automations.flatMap((auto) => auto.visibility === "private" && auto.ownerId === userId ? [] : [auto.ownerId, auto.sharedBy ?? auto.ownerId]))
+    const people = Object.fromEntries((await Promise.all([...others].map(async (id) => {
+      const person = await findDirectoryUser(this.store, id)
+      return person ? [[id, person.name || person.email]] : []
+    }))).flat())
     return {
       automations,
+      people,
       schedulerTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       nextRuns: Object.fromEntries(automations.map((auto) => [auto.id, this.scheduler.nextRun(auto.id, auto)])),
       sessionWakes,
@@ -200,7 +260,7 @@ export class AutomationService {
     if (!parsed.success) {
       throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
     }
-    const auto = parsed.data
+    const auto = { ...parsed.data, name: titleLine(parsed.data.name) }
     const error = validateAutomationSchedule(auto)
     if (error) throw serviceError(400, error)
     await this.save(auto)
@@ -208,16 +268,37 @@ export class AutomationService {
     return auto
   }
 
-  async update(ownerId: string, id: string, body: Record<string, unknown>): Promise<Automation> {
-    const current = await this.store.getAutomation(id)
-    if (!current || current.ownerId !== ownerId) throw serviceError(404, "Automation not found")
+  private async assertShareable(auto: Automation, previous: Automation, userId: string, teamId: string | null) {
+    const refused = await shareRefusal(this.store, { id: userId, teamId }, auto, previous.visibility === "private" ? undefined : previous)
+    if (refused) throw serviceError(400, refused)
+    if (auto.botId && (await this.store.getBot(auto.botId))?.incognito) {
+      throw serviceError(400, "Only you can use an incognito bot, so its automations can’t be shared.")
+    }
+    // The outcome rewrites this automation's instructions, which must stay its owner's.
+    if ((await this.store.listOutcomes(auto.ownerId)).some((outcome) => outcome.automationId === auto.id)) {
+      throw serviceError(400, "This automation belongs to a bot’s outcome and can’t be shared.")
+    }
+  }
+
+  async update(userId: string, id: string, body: Record<string, unknown>, teamId: string | null = null): Promise<Automation> {
+    const { auto: current, access } = await this.reachable(id, userId, teamId)
     const parsed = EditableAutomationSchema.safeParse(body)
     if (!parsed.success) {
       throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
     }
+    const { visibility, teamIds, organizationId, takeOver, expectedUpdatedAt, ...patch } = parsed.data
+    if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== current.updatedAt) {
+      throw serviceError(409, "This automation changed while you were editing. Close this and open it again to see the latest version.")
+    }
+    if (visibility === undefined && (teamIds !== undefined || organizationId !== undefined)) {
+      throw serviceError(400, "Send visibility with the teams or organization to share with.")
+    }
+    if (visibility !== undefined && access !== "manage") {
+      throw serviceError(403, "Only the person who shared this automation, or the one it runs as, can change who it’s shared with.")
+    }
     if (parsed.data.harnessId !== current.harnessId) assertKnownHarness(parsed.data.harnessId)
     const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
-    const pauseOnly = parsed.data.enabled === false && Object.keys(parsed.data).length === 1
+    const pauseOnly = patch.enabled === false && Object.keys(patch).length === 1 && visibility === undefined && !takeOver
     // A GitHub filter, or a filter sent with a new trigger kind, replaces the old one
     // outright so a cleared event list or another trigger's filter cannot linger.
     const provider = parsed.data.webhookProvider === undefined ? current.webhookProvider : parsed.data.webhookProvider
@@ -228,16 +309,48 @@ export class AutomationService {
         ? parsed.data.triggerFilter
         : { ...(current.triggerFilter ?? {}), ...parsed.data.triggerFilter }
     const merged: Automation = {
-      ...current, ...parsed.data, triggerFilter, updatedAt: revision,
+      ...current, ...patch, triggerFilter, updatedAt: revision,
       conditionScript: parsed.data.conditionScript === undefined
         ? current.conditionScript : parsed.data.conditionScript?.trim() ? parsed.data.conditionScript : null,
+    }
+    if (patch.name !== undefined) merged.name = titleLine(patch.name)
+    if (visibility !== undefined) {
+      merged.visibility = visibility
+      // Private by the person it runs as means theirs alone. The person who shared it keeps
+      // their say when they are the one who stops sharing, while they are in the groups it had.
+      if (visibility !== "private" || current.ownerId === userId) {
+        merged.teamIds = visibility === "team" ? [...new Set(teamIds ?? [])] : []
+        merged.organizationId = visibility === "organization" ? organizationId ?? null : null
+        // Whoever last chose the audience answers for it, so an earlier sharer cannot regain control.
+        merged.sharedBy = visibility === "private" ? null : userId
+      }
+      if (visibility !== "private") await this.assertShareable(merged, current, userId, teamId)
+    }
+    // Runs hold ownerId's secrets, GitHub and Slack. Whoever decides what a run
+    // does must be the person it runs as, or an edit could borrow that access.
+    const handover = current.ownerId !== userId && (takeOver === true || !isDeepStrictEqual(runContent(current), runContent(merged)))
+    if (!handover && current.ownerId !== userId) {
+      // Only whitespace differs, and bash reads some of it as part of a command.
+      merged.prompt = current.prompt
+      merged.conditionScript = current.conditionScript
+    }
+    if (handover) {
+      if (merged.botId && (await this.store.getBot(merged.botId))?.ownerId !== userId) {
+        throw serviceError(403, "This automation runs with someone else’s bot, so only the bot’s owner can change what it does. To run it with your own access, choose Moyai or one of your bots under Run with.")
+      }
+      // Everything else in it comes along too, such as a condition script someone just added.
+      if (expectedUpdatedAt === undefined) {
+        throw serviceError(400, "This change makes later runs use your access. Read the automation’s current version, then send its updatedAt as expectedUpdatedAt.")
+      }
+      merged.ownerId = userId
     }
     const needsToken = merged.triggerType === "webhook" && merged.webhookProvider === "webhook"
     const wasWebhook = current.triggerType === "webhook" && current.webhookProvider === "webhook"
     const auto: Automation = pauseOnly ? merged : {
       ...merged,
       webhookToken: needsToken
-        ? (wasWebhook ? current.webhookToken : randomBytes(24).toString("hex"))
+        // Holders of the old token could send tasks to the new person's access.
+        ? (wasWebhook && !handover ? current.webhookToken : randomBytes(24).toString("hex"))
         : null,
     }
     const error = pauseOnly ? null : validateAutomationSchedule(auto)
@@ -246,27 +359,35 @@ export class AutomationService {
     if (!saved) throw serviceError(409, "Automation changed. Refresh and try again.")
     this.scheduler.schedule(saved)
     // Disclose a newly issued credential once, never on ordinary edits.
-    return needsToken && !wasWebhook ? saved : { ...saved, webhookToken: null }
+    return needsToken && (!wasWebhook || handover) ? saved : { ...shownTo(saved, userId), webhookToken: null }
   }
 
   /** How each run went, limited to the sessions this request may list. */
-  async runStatuses(ownerId: string, id: string, sessions: Pick<Session, "id">[]): Promise<Record<string, RunStatus>> {
-    const auto = await this.store.getAutomation(id)
-    if (!auto || auto.ownerId !== ownerId) throw serviceError(404, "Automation not found")
+  async runStatuses(userId: string, id: string, sessions: Pick<Session, "id">[], teamId: string | null = null): Promise<Record<string, RunStatus>> {
+    await this.reachable(id, userId, teamId)
     const visible = new Set(sessions.map(session => session.id))
     return Object.fromEntries(Object.entries(await this.store.automationRunStatuses(id)).filter(([sessionId]) => visible.has(sessionId)))
   }
 
-  async runNow(ownerId: string, id: string, teamId?: string | null): Promise<{ ok: boolean; sessionId: string | null }> {
-    const auto = await this.store.getAutomation(id)
-    if (!auto || auto.ownerId !== ownerId) throw serviceError(404, "Automation not found")
-    const sessionId = await this.scheduler.trigger(auto, undefined, undefined, false, false, teamId)
-    return { ok: Boolean(sessionId), sessionId }
+  async runNow(userId: string, id: string, teamId?: string | null): Promise<{ ok: boolean; sessionId: string | null }> {
+    const { auto } = await this.reachable(id, userId, teamId ?? null)
+    const start = () => this.scheduler.trigger(auto, undefined, undefined, false, false, teamId)
+    if (auto.ownerId === userId) {
+      const sessionId = await start()
+      return { ok: Boolean(sessionId), sessionId }
+    }
+    const owner = await findDirectoryUser(this.store, auto.ownerId)
+    if (owner ? owner.disabled : usesDirectory(this.config)) {
+      throw serviceError(409, "The person this runs as no longer has an active account. Choose Run with my access to run it as yourself.")
+    }
+    // The session and any error are the owner's, as in shownTo.
+    const sessionId = await start().catch(() => { throw serviceError(409, "This automation could not start. The person it runs as can see why.") })
+    return { ok: Boolean(sessionId), sessionId: null }
   }
 
-  async remove(ownerId: string, id: string): Promise<boolean> {
-    const current = await this.store.getAutomation(id)
-    if (!current || current.ownerId !== ownerId) throw serviceError(404, "Automation not found")
+  async remove(userId: string, id: string, teamId: string | null = null): Promise<boolean> {
+    const { access } = await this.reachable(id, userId, teamId)
+    if (access !== "manage") throw serviceError(403, "Only the person who shared this automation, or the one it runs as, can remove it.")
     const ok = await this.store.deleteAutomation(id)
     if (!this.config.temporalEnabled) await this.scheduler.syncAll()
     return ok

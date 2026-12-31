@@ -26,7 +26,7 @@ import { CountMetricInput, SetOutcomeInput, type OutcomeService } from "../runti
 import { isChatSurfaceId } from "../agentchat/types.js"
 import { ownerTools, SessionWakeError } from "../runtime/session-wakes.js"
 import { injectAsUser, usesDirectory, type AuthUser } from "../auth/auth.js"
-import { findDirectoryUser } from "../auth/accounts.js"
+import { findDirectoryUser, isActiveDirectoryUser } from "../auth/accounts.js"
 import { getActiveRecordingSpan } from "../telemetry.js"
 import { createAutomationInput, updateAutomationInput } from "./automation-inputs.js"
 import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
@@ -286,6 +286,9 @@ export function registerOrchestration(
     const { run, session: caller } = live
     const principal = run.initiatorUserId
     if (!caller || !principal || caller.userId !== principal) return reply.code(403).send()
+    // A turn can outlive its person's account. Scheduled runs go on without the owner's credentials.
+    const active = !usesDirectory(config) || await isActiveDirectoryUser(store, principal)
+    if (!active && run.initiatorSource !== "automation") return reply.code(403).send()
 
     // A background turn can delegate, but cannot borrow another session's
     // interactive permissions through steering, peer ACP or a nested child.
@@ -397,6 +400,7 @@ export function registerOrchestration(
             const message = "Fix the rejected input before calling this tool again. Do not retry the unchanged call."
             return textResult({ error: detail, retryable: false, message }, "orchestration.invalid_input", detail)
           }
+          if (status === 403) return textResult({ error: detail, retryable: false }, "orchestration.scope_denied", detail)
           if (status === 404) return textResult({ error: detail, retryable: false }, "orchestration.not_found_or_inaccessible", detail)
           if (status === 409) return textResult({ error: detail }, "orchestration.operation_conflict", detail)
           return textResult({ error: detail }, "orchestration.operation_failed")
@@ -434,12 +438,13 @@ export function registerOrchestration(
     if (automations && turn) {
       registerTool("list_automations", {
         title: "List automations",
-        description: "List the session owner's standalone automations with schedule, timezone, next run, and last run status.",
+        description: "List the standalone automations the session owner owns or that are shared with them, with schedule, timezone, next run, and last run status.",
         inputSchema: {},
       }, async () => scheduled(async () => {
-        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller))
+        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller), caller.teamId)
         return {
-          automations: result.automations.map((auto) => ({
+          // What others share ends with the account, even for a run that goes on.
+          automations: result.automations.filter((auto) => active || auto.ownerId === caller.userId).map((auto) => ({
             // A turn that can edit automations may read what it edits.
             ...(restricted && !ownerAutomationWake && !(ownBotChat && auto.botId === caller.botId) ? {
               id: auto.id, name: auto.name, enabled: auto.enabled, triggerType: auto.triggerType,
@@ -478,29 +483,29 @@ export function registerOrchestration(
 
       registerTool("update_automation", {
         title: "Update automation",
-        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it.",
+        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it. On an automation shared by someone else (another ownerId), changing anything beyond its name, schedule, concurrency or pause makes later runs use this user's access instead, so confirm that with them first, read the prompt and condition script you would take on, and send expectedUpdatedAt.",
         inputSchema: updateAutomationInput,
       }, async ({ id, ...patch }) => scheduled(async () => {
         await assertAutomation(id)
         await assertBotReach(patch.botId)
-        const automation = await automations.update(caller.userId, id, patch)
+        const automation = await automations.update(caller.userId, id, patch, caller.teamId)
         return { automation, webhookUrl: automation.webhookToken ? automations.webhookUrl(automation) : null }
       }, true))
 
       registerTool("delete_automation", {
         title: "Delete automation",
-        description: "Delete a standalone automation owned by this user.",
+        description: "Delete a standalone automation this user owns or shared.",
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to delete."),
         },
       }, async ({ id }) => scheduled(async () => {
         await assertAutomation(id)
-        return { deleted: await automations.remove(caller.userId, id), id }
+        return { deleted: await automations.remove(caller.userId, id, caller.teamId), id }
       }))
 
       registerTool("run_automation", {
         title: "Run automation now",
-        description: "Trigger a standalone automation immediately and return the started session ID so you can verify it works.",
+        description: "Trigger a standalone automation immediately and return the started session ID so you can verify it works. The session ID is null for one that runs as someone else.",
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to run now."),
         },

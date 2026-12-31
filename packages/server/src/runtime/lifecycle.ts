@@ -87,7 +87,7 @@ import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
 import { configuredProviders } from "../git-providers/index.js"
 import { GitRouter } from "../git-providers/router.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
-import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, runReportsToParent, sameChildSettings, taskError, ownerFollowupKey, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, runReportsToParent, sameChildSettings, taskError, ownerFollowupKey, taskFollowupPrefix, taskKey, titleLine, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
 import { knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt, knowledgeUnavailablePrompt } from "../routes/knowledge.js"
 import { readKnowledgeSkips, responsePreferencePrompt } from "../response-preferences.js"
@@ -1272,7 +1272,7 @@ export class SessionOrchestrator {
       const sessionDraft = previous ?? {
         ...this.newSession(await this.resolveNewSession({
           userId, teamId, parentSessionId, botId: bot?.id, automationId: automation?.id,
-          title: automation ? `[Auto] ${automation.name}` : `${bot?.name}: ${summary}`,
+          title: automation ? `[Auto] ${titleLine(automation.name)}` : `${bot?.name}: ${summary}`,
           // Standalone work follows the bot's setting now, not the chat its result goes to.
           ...(!input.parentSessionId && bot && { incognito: bot.incognito ?? false }),
           harnessId: bot?.harnessId ?? automation?.harnessId,
@@ -2480,6 +2480,9 @@ export class SessionOrchestrator {
       // Deleted while its task waited for a sandbox: its condition is gone, so
       // the run must not start ungated.
       if (!current) throw new Error("Automation is unavailable")
+      // It changed hands while this run waited. The condition may now be the new
+      // person's script, which must not run in the workspace of the previous one.
+      if (current.ownerId !== run.initiatorUserId) throw new Error("This automation now runs as someone else, so this run was stopped.")
       conditionScript = current.conditionScript ?? undefined
     }
     let admissionScope = admission.scope
@@ -4575,7 +4578,7 @@ export class SessionOrchestrator {
         case "task_started":
         case "task_result":
           if (kind === "task_started" && finishedTasks.has(payload.taskId)) break
-          entries.push(`### Background task: ${String(payload.title ?? "")}\n\n${text || String(payload.status ?? "Started")}\n`)
+          entries.push(`### Background task: ${titleLine(String(payload.title ?? ""))}\n\n${text || String(payload.status ?? "Started")}\n`)
           break
         case "status":
         case "error":

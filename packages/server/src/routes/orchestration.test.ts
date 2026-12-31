@@ -1,3 +1,4 @@
+import { groupsKey } from "../auth/saved-groups.js"
 import { wakePrefix } from "../runtime/tasks.js"
 import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import assert from "node:assert/strict"
@@ -56,6 +57,11 @@ async function activeRun(store: Store, sessionId: string, id: string, initiatorS
     startedAt: new Date().toISOString(),
     finishedAt: null,
   })
+}
+
+function person(store: Store, id: string) {
+  return store.ensureUser({ id, email: `${id}@example.test`, name: id, role: "member", teamId: null, passwordHash: null,
+    disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null })
 }
 
 type ToolResult = { isError?: boolean; content: Array<{ type: string; text: string }> }
@@ -201,6 +207,7 @@ describe("control plane orchestration MCP", () => {
         assert.equal((await app.inject({ method: "POST", url: "/api/auth/setup", headers })).statusCode, 200)
         assert.equal((await app.inject({ method: "PUT", url: webhookSettings, headers, payload: { secret } })).statusCode, 200)
       }
+      await person(store, "alex")
       const session = await orchestrator.createSession({ userId: "alex" })
       const runId = "run-tool-list"
       await activeRun(store, session.id, runId)
@@ -252,7 +259,34 @@ describe("control plane orchestration MCP", () => {
     assert.equal((await app.inject({ method: "GET", url: "/api/sessions" })).statusCode, 401)
     assert.equal((await call("run-auth", "wrong", "list_sessions")).statusCode, 401)
     assert.equal((await call("run-missing", undefined, "list_sessions")).statusCode, 403)
+    // The run outlives the account, and stops acting for it.
+    assert.equal((await call("run-auth", undefined, "list_sessions")).statusCode, 403)
+    await person(store, "alex")
     assert.equal((await call("run-auth", undefined, "list_sessions")).statusCode, 200)
+    await store.updateUser("alex", { disabled: true })
+    assert.equal((await call("run-auth", undefined, "list_automations")).statusCode, 403)
+    // A scheduled run goes on without its person's credentials.
+    const scheduled = await orchestrator.createSession({ userId: "alex" })
+    await activeRun(store, scheduled.id, "run-scheduled", "automation")
+    assert.equal((await call("run-scheduled", undefined, "list_sessions")).statusCode, 200)
+    // It no longer sees what others shared with them, whether they were disabled or removed.
+    const auto = AutomationSchema.parse({ id: "auto-shared", name: "Shared", ownerId: "ana", visibility: "team", teamIds: ["alpha"], triggerType: "cron", cronExpression: "0 9 * * *",
+      prompt: "work", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() })
+    await store.upsertAutomation(auto)
+    await store.upsertAutomation({ ...auto, id: "auto-unshared", visibility: "private", sharedBy: "alex" })
+    await store.upsertAutomation({ ...auto, id: "auto-own", ownerId: "alex", visibility: "private", teamIds: [] })
+    await store.updateSession(scheduled.id, { teamId: "alpha" })
+    await store.updateUser("alex", { teamId: "alpha", disabled: false })
+    const listed = async () => parseJson((await call("run-scheduled", undefined, "list_automations")).result).automations.map((item: { id: string }) => item.id).sort()
+    await store.appendEvent(scheduled.id, "run-scheduled", "user_message", { text: "go", background: true })
+    assert.deepEqual(await listed(), ["auto-own", "auto-shared", "auto-unshared"])
+    await store.updateUser("alex", { disabled: true })
+    assert.deepEqual(await listed(), ["auto-own"])
+    const account = (await store.getUser("alex"))!
+    await store.deleteUser("alex")
+    assert.deepEqual(await listed(), ["auto-own"])
+    await store.createUser(account)
+    await store.updateUser("alex", { disabled: false })
 
     // moyai_api acts as the owner's directory account, with that account's role.
     const now = new Date().toISOString()
@@ -277,6 +311,7 @@ describe("control plane orchestration MCP", () => {
     const save = (secret: string | null) => app.inject({ method: "PUT", url: settings, headers: admin, payload: { secret } })
     const secret = randomBytes(32).toString("hex")
     const session = await orchestrator.createSession({ userId: "alex" })
+    await person(store, "alex")
     const runId = "run-dynamic-watch"
     await activeRun(store, session.id, runId)
     const run = (await store.getRun(runId))!
@@ -1997,6 +2032,32 @@ describe("platform tools catalog and conversational automations", () => {
     const missing = (await call("run-bob", undefined, "update_automation", { id: created.automation.id, enabled: false })).result
     assert.equal(missing?.isError, true)
     assert.equal(missing!.content[0]!.text, "Moyai tool error: orchestration.not_found_or_inaccessible\nAutomation not found")
+
+    // Bob's agent can pause what Alice shared, but only she can remove it.
+    const saved = (await store.getAutomation(created.automation.id))!
+    await store.upsertAutomation({ ...saved, visibility: "organization", organizationId: "acme", sharedBy: saved.ownerId })
+    const bob = (await store.getSession((await store.getRun("run-bob"))!.sessionId))!.userId
+    await store.putSetting(groupsKey(bob), { teams: [], organizationIds: ["acme"], checkedAt: Date.now() })
+    assert.equal(parseJson((await call("run-bob", undefined, "update_automation", { id: saved.id, enabled: false })).result).automation.ownerId, saved.ownerId)
+    const refused = (await call("run-bob", undefined, "delete_automation", { id: saved.id })).result
+    assert.match(refused!.content[0]!.text!, /^Moyai tool error: orchestration.scope_denied/)
+    assert.equal(parseJson(refused).retryable, false)
+    await store.upsertAutomation(saved)
+
+    // An old chat keeps the team it was started in. After a move it must not reach that team's automations.
+    await store.withSession(bobSession.id, async tx => tx.updateSession(bobSession.id, { teamId: "alpha" }))
+    const now = new Date().toISOString()
+    await store.createUser({ id: "bob", email: "bob@example.test", name: "Bob", role: "member", teamId: "alpha", passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null })
+    await store.upsertAutomation({ ...saved, visibility: "team", teamIds: ["alpha"], sharedBy: saved.ownerId })
+    await store.putSetting(groupsKey("bob"), null)
+    const seen = async () => parseJson((await call("run-bob", undefined, "list_automations")).result).automations.length
+    assert.equal(await seen(), 1)
+    await store.updateUser("bob", { teamId: "beta" })
+    assert.equal(await seen(), 0)
+    for (const tool of ["update_automation", "run_automation"]) {
+      assert.match((await call("run-bob", undefined, tool, { id: saved.id })).result!.content[0]!.text!, /not_found_or_inaccessible/)
+    }
+    await store.upsertAutomation(saved)
 
     const listedAlice = parseJson((await call("run-alice", undefined, "list_automations")).result)
     assert.equal(listedAlice.automations.length, 1)

@@ -211,7 +211,7 @@ export function registerAutomationRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     return handleService(reply, async () => service.listForUser(user.id, await requestSessions(store, user.id, Boolean(actingUser(request))),
-      actingUser(request) ? await hiddenBots(store) : undefined))
+      actingUser(request) ? await hiddenBots(store) : undefined, user.teamId))
   })
 
   app.post("/api/automations", async (request, reply) => {
@@ -230,7 +230,7 @@ export function registerAutomationRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     return handleService(reply, async () => {
-      const automation = await service.update(user.id, id, (request.body ?? {}) as Record<string, unknown>)
+      const automation = await service.update(user.id, id, (request.body ?? {}) as Record<string, unknown>, user.teamId)
       return { automation, webhookUrl: automation.webhookToken ? service.webhookUrl(automation) : null }
     })
   })
@@ -240,7 +240,7 @@ export function registerAutomationRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     return handleService(reply, async () => ({
-      statuses: await service.runStatuses(user.id, id, await requestSessions(store, user.id, Boolean(actingUser(request)))),
+      statuses: await service.runStatuses(user.id, id, await requestSessions(store, user.id, Boolean(actingUser(request))), user.teamId),
     }))
   })
 
@@ -256,7 +256,7 @@ export function registerAutomationRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     return handleService(reply, async () => {
-      const ok = await service.remove(user.id, id)
+      const ok = await service.remove(user.id, id, user.teamId)
       return reply.status(ok ? 200 : 404).send({ ok })
     })
   })
