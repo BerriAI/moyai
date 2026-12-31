@@ -9,6 +9,8 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A row's time is the last user message time, falling back to creation time; background activity must not reorder history.
 - Child sessions nest under their listed parent; orphaned children stay top-level. Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
 - Within each section and project, two or more runs of one automation collect in a group headed by the automation's name, placed where its newest run sits. Groups start closed in Recent, Archive and projects, and open under Pinned, Needs you and Working; opening one of its sessions opens the group. Search results are not grouped.
+- On a wide screen a session row offers two buttons, pin and archive, and no three-dot button. Right-clicking the row, holding it, or pressing the menu key on it opens its other actions where the pointer is. A phone keeps the three-dot button on the open row.
+- The archive button files a quiet family from Recent into the Archive at once, children and the open session included; on an Archive row it takes the family back out. Either choice is kept in this browser and holds until the session is active again. Pinned, busy, nested, project and search rows do not offer it.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
 

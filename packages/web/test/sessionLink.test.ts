@@ -32,7 +32,7 @@ const session = SessionSchema.parse({
   createdAt: at, updatedAt: at, lastActiveAt: at,
 })
 
-/** Opens a session's menu, lists its items and chooses the first one. */
+/** Right-clicks a session's row for its menu, lists its items and chooses the first one. */
 async function chooseFirst(target: Session) {
   copied = []
   const root = createRoot(document.getElementById("root")!)
@@ -42,8 +42,8 @@ async function chooseFirst(target: Session) {
       rows: historyRows([target], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
     })))
     await act(async () => {
-      document.querySelector("[aria-label='Actions for Fix billing']")!
-        .dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+      document.querySelector(".sidebar-session-link")!
+        .dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 60 }))
     })
     const labels = items().map(item => item.textContent)
     await act(async () => items()[0].click())
@@ -56,6 +56,24 @@ test("a session's menu copies its full link and stays open to say so", async () 
   assert.deepEqual(labels.slice(0, 3), ["Copy link", "Rename session", "Move to project"])
   assert.deepEqual(copied, ["https://moyai.example.com/sessions/mine"])
   assert.equal(result, "Link copied")
+})
+
+test("a wide screen opens the menu where the row was right-clicked, with no three-dot button", async () => {
+  const root = createRoot(document.getElementById("root")!)
+  try {
+    await act(async () => root.render(createElement(SessionHistory, {
+      rows: historyRows([session], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+    })))
+    assert.equal(document.querySelector(".session-actions"), null)
+    assert.equal(document.querySelector("[role=menu]"), null)
+    const event = new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 60 })
+    await act(async () => { document.querySelector(".sidebar-session-link")!.dispatchEvent(event) })
+    // The browser's own menu is replaced, and ours is named for the session since it has no button to name it.
+    assert.equal(event.defaultPrevented, true)
+    assert.equal(document.querySelector("[role=menu]")!.getAttribute("aria-label"), "Actions for Fix billing")
+    const anchor = document.querySelector<HTMLElement>(".session-menu-anchor")!
+    assert.deepEqual([anchor.style.left, anchor.style.top], ["40px", "60px"])
+  } finally { await act(async () => root.unmount()) }
 })
 
 test("a refused clipboard is reported instead of claiming the link was copied", async () => {

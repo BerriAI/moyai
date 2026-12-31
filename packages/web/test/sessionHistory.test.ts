@@ -123,12 +123,18 @@ test("folders reveal the active session, keep unrecognized IDs visible and do no
   }
   const markup = renderToStaticMarkup(createElement(SessionHistory, props))
   assert.match(markup, /aria-expanded="true"/)
-  assert.match(markup, /folder-history.*Actions for Release/s)
+  // A session row has no three-dot button on a wide screen, so its pin button stands for the row. Projects keep theirs.
+  assert.match(markup, /folder-history.*Pin session: Release/s)
   assert.match(markup, /Actions for Personal/)
-  assert.match(markup, /Actions for Unfiled/)
+  assert.match(markup, /Pin session: Unfiled/)
+  assert.doesNotMatch(markup, /Actions for (Release|Unfiled)/)
   const search = renderToStaticMarkup(createElement(SessionHistory, { ...props, selected: null, flat: true }))
   assert.doesNotMatch(search, /folder-link/)
-  assert.match(search, /Actions for Release/)
+  assert.match(search, /Pin session: Release/)
+  // Project lists and search results never archive, so neither offers to file a row.
+  assert.doesNotMatch(markup, /Archive session: Release/)
+  assert.match(markup, /Archive session: Unfiled/)
+  assert.doesNotMatch(search, /Archive session/)
 })
 
 test("pinned sessions inside folders surface above folders instead of being hidden", () => {
@@ -483,6 +489,63 @@ test("a quiet family opens on its own when nested work turns live, and the user'
     act(() => root.unmount())
     globalThis.window = previousWindow
     globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
+})
+
+test("the archive button files a family by hand, open session and children included, until it is taken back out or active again", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const previousEvent = globalThis.Event
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  globalThis.Event = dom.window.Event // The change event must be one this window accepts.
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const root = createRoot(container)
+  const parent = { ...first, id: "filed-parent", title: "Filed fan out" }
+  const kid = { ...first, id: "filed-kid", title: "Filed kid", parentSessionId: "filed-parent" }
+  const busy = { ...first, id: "filed-busy", title: "Still running", status: "running" as const }
+  const pinned = { ...first, id: "filed-pinned", title: "Kept in view", pinned: true }
+  const render = (sessions: Session[]) => act(() => root.render(createElement(SessionHistory, {
+    rows: historyRows(sessions, new Set()), selected: "filed-parent", onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  })))
+  const group = (label: string) => [...container.querySelectorAll("details.session-day")].find(item => item.getAttribute("data-group") === label)
+  const button = (label: string) => container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)
+  try {
+    render([parent, kid, busy, pinned])
+    // Only a quiet family head in Recent offers it: not a running, pinned or nested session.
+    assert.deepEqual([...container.querySelectorAll(".sidebar-session-archive")].map(item => item.getAttribute("aria-label")),
+      ["Archive session: Filed fan out"])
+    assert.equal(group("Archive"), undefined)
+    act(() => button("Archive session: Filed fan out")!.click())
+    // The family goes at once, though it is the open one and was active two hours ago.
+    assert.match(group("Archive")!.textContent!, /Filed fan out.*1 child session/)
+    assert.equal(group("Recent"), undefined)
+    assert.equal(boardTasks([parent, kid], [], new Set(), Date.now()).every(task => task.column === "archived"), true)
+    // New activity brings it back without anyone taking it out.
+    const active = new Date(Date.now() + 60_000).toISOString()
+    render([{ ...parent, lastActiveAt: active }, { ...kid, lastActiveAt: active }, busy, pinned])
+    assert.equal(group("Archive"), undefined)
+    assert.match(group("Recent")!.textContent!, /Filed fan out/)
+    // Taking a family back out holds even though it is long past the auto-archive window.
+    const stale = new Date(Date.now() - 9 * 24 * 3600_000).toISOString()
+    render([{ ...parent, id: "filed-old", lastActiveAt: stale }, busy, pinned])
+    act(() => button("Move out of Archive: Filed fan out")!.click())
+    assert.equal(group("Archive"), undefined)
+    assert.ok(button("Archive session: Filed fan out"))
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    globalThis.Event = previousEvent
     reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     dom.window.close()
   }

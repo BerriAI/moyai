@@ -1,9 +1,10 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Slack, Star, Trash2 } from "lucide-react"
+import { Archive, ArchiveRestore, Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Slack, Star, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { UnseenSessions } from "../desktop"
 import { archiveAfterDays, archiveAfterMs, subscribeArchiveAfter } from "../archivePreference"
+import { archiveChoice, archivedSessionsVersion, setSessionsArchived, subscribeArchivedSessions } from "../archivedSessions"
 import { usePhone } from "../phone"
 import { sessionPath } from "../sessionRoute"
 import { sessionStatus } from "./SessionStatus"
@@ -265,13 +266,24 @@ type Actions = {
   onAction(action: OrganizationAction): void
 }
 
-function ActionsMenu({ name, children, open, onOpenChange }: {
+type Point = { x: number; y: number }
+
+function ActionsMenu({ name, children, open, onOpenChange, at, returnFocus }: {
   name: string; children: React.ReactNode; open?: boolean; onOpenChange?(open: boolean): void
+  /** Opens the menu at this point of the viewport, from a right-click or hold, in place of the three-dot button. */
+  at?: Point
+  /** Takes focus back when a menu opened at a point closes, since that menu has no button of its own. */
+  returnFocus?(): void
 }) {
   return <DropdownMenu.Root open={open} onOpenChange={onOpenChange}>
-    <DropdownMenu.Trigger className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></DropdownMenu.Trigger>
+    {at
+      ? <DropdownMenu.Trigger className="session-menu-anchor" style={{ left: at.x, top: at.y }} tabIndex={-1} aria-hidden />
+      : <DropdownMenu.Trigger className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></DropdownMenu.Trigger>}
     <DropdownMenu.Portal>
-      <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
+      {/* The point has no name to lend the menu, so the menu carries its own. */}
+      <DropdownMenu.Content className="menu" align={at ? "start" : "end"} sideOffset={at ? 0 : 4} collisionPadding={8}
+        {...(at && { "aria-label": `Actions for ${name}`, "aria-labelledby": undefined })}
+        onCloseAutoFocus={at && (event => { event.preventDefault(); returnFocus?.() })}>
         {children}
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
@@ -282,7 +294,7 @@ function ActionsMenu({ name, children, open, onOpenChange }: {
 const HOLD_SLOP = 10
 
 /** Press and hold, or right-click, for a row's actions. iOS sends no contextmenu event, so a timer covers touch. */
-function useHold(open: () => void) {
+function useHold(open: (at: Point) => void) {
   const timer = React.useRef<number>(undefined)
   const fired = React.useRef(false)
   const from = React.useRef<{ x: number; y: number }>(undefined)
@@ -293,7 +305,8 @@ function useHold(open: () => void) {
     fired.current = false
     stop()
     from.current = { x: touch.clientX, y: touch.clientY }
-    timer.current = window.setTimeout(() => { fired.current = true; open() }, 450)
+    const at = { x: touch.clientX, y: touch.clientY }
+    timer.current = window.setTimeout(() => { fired.current = true; open(at) }, 450)
   }
   const move = (event: React.TouchEvent) => {
     const touch = event.touches[0]
@@ -304,10 +317,14 @@ function useHold(open: () => void) {
     held() { const was = fired.current; fired.current = false; return was },
     onTouchStart: start, onTouchMove: move, onTouchEnd: stop, onTouchCancel: stop,
     onContextMenu(event: React.MouseEvent) {
+      // The menu is a portal, so a right-click inside it bubbles here through React without being on the row.
+      if (!event.currentTarget.contains(event.target as Node)) return
       event.preventDefault()
       // Android sends this during a hold; a mouse or keyboard sends it with no finger down.
       if (from.current) fired.current = true
-      open()
+      // The keyboard's menu key reports no pointer position, so the menu opens on the row itself.
+      const box = event.currentTarget.getBoundingClientRect()
+      open(event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : { x: box.left + 24, y: box.bottom })
     },
   }
 }
@@ -331,10 +348,12 @@ function pullRequestState(pullRequests: Session["pullRequests"]) {
   return pullRequests.some(pr => pr.status === "merged") ? "merged" : "closed"
 }
 
-function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTogglePin, onAcknowledge, onAction }: Actions & {
+function SessionRow({ row, child, nested = [], archived, selected, onOpen, onDelete, onTogglePin, onAcknowledge, onAction }: Actions & {
   row: Row; child?: boolean
   /** Sessions grouped under this row, which can hold it in Needs you. */
   nested?: Row[]
+  /** Whether this family sits in the Archive. Unset where a row cannot be filed by hand: a pinned, busy or nested one. */
+  archived?: boolean
 }) {
   const { session, title, preview, isSlack, sent, day, clock } = row
   const asking = [row, ...nested].map(member => member.session).filter(needsYou)
@@ -348,9 +367,16 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
   const linked = session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />
   const phone = usePhone()
   const [menuOpen, setMenuOpen] = React.useState(false)
-  const { held, ...touch } = useHold(() => setMenuOpen(true))
-  return <div className="sidebar-session" data-tone={tone}>
-    <button className="sidebar-session-link" {...(phone && touch)} onClick={() => { if (!held()) onOpen(session.id) }}
+  const [menuAt, setMenuAt] = React.useState<Point>({ x: 0, y: 0 })
+  const link = React.useRef<HTMLButtonElement>(null)
+  const { held, onContextMenu, ...touch } = useHold(at => { setMenuAt(at); setMenuOpen(true) })
+  // Filing a family moves its children with it, as the Archive does on its own.
+  const file = archived === undefined ? undefined
+    : () => setSessionsArchived([row, ...nested].map(member => member.session), !archived)
+  const fileLabel = archived ? "Move out of Archive" : "Archive session"
+  const FileIcon = archived ? ArchiveRestore : Archive
+  return <div className="sidebar-session" data-tone={tone} onContextMenu={phone ? undefined : onContextMenu}>
+    <button className="sidebar-session-link" ref={link} {...touch} {...(phone && { onContextMenu })} onClick={() => { if (!held()) onOpen(session.id) }}
       aria-current={selected === session.id ? "page" : undefined}
       title={[session.title, needsYou(session) && session.needsYou, preview, sessionStatus[session.status], day, clock].filter(Boolean).join(" · ")}>
       <span className="sidebar-session-heading">
@@ -377,9 +403,14 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
       {/* A filled pin marks the pinned state; the slashed icon read as "not pinned". The label still says Unpin. */}
       {session.pinned ? <Pin size={14} fill="currentColor" /> : <Pin size={14} />}
     </button>}
-    <ActionsMenu name={title} open={menuOpen} onOpenChange={setMenuOpen}>
+    {!phone && file && <button className="sidebar-session-archive" aria-label={`${fileLabel}: ${session.title}`} title={fileLabel} onClick={file}>
+      <FileIcon size={14} aria-hidden />
+    </button>}
+    {/* A wide screen has no three-dot button: right-click or hold the row, or press the menu key on it. A phone keeps its button on the open row. */}
+    <ActionsMenu name={title} open={menuOpen} onOpenChange={setMenuOpen} at={phone ? undefined : menuAt} returnFocus={() => link.current?.focus()}>
       {phone && asking.length > 0 && <DropdownMenu.Item onSelect={() => onAcknowledge(asking)}><Check size={15} />Acknowledge</DropdownMenu.Item>}
       {phone && <DropdownMenu.Item onSelect={() => onTogglePin(session)}><Pin size={15} />{session.pinned ? "Unpin session" : "Pin session"}</DropdownMenu.Item>}
+      {phone && file && <DropdownMenu.Item onSelect={file}><FileIcon size={15} />{fileLabel}</DropdownMenu.Item>}
       <CopyLinkAction session={session} />
       {/* Child sessions never send alerts. */}
       {!session.parentSessionId && <MuteAction kind="session" id={session.id} />}
@@ -623,11 +654,15 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
   </div>
 }
 
-/** Long-quiet work the UI tucks away everywhere: archived by status, or idle with no timer past the
+/** Work the UI tucks away everywhere: archived by status, filed by hand, or idle with no timer past the
     configured window (Settings → Auto-archive after; a quiet family leaves Recent for the closed Archive section). */
 export function autoArchived(session: Session, sent: Date, now = Date.now(), afterMs = archiveAfterMs()) {
   if (session.status === "archived") return true
-  if (session.pinned || afterMs === null) return false
+  if (session.pinned) return false
+  // A choice made by hand, either way, outranks the window until the session is active again.
+  const filed = archiveChoice(session)
+  if (filed !== undefined) return filed
+  if (afterMs === null) return false
   return rowState(session, sent, now).tone === "quiet" && now - Date.parse(session.lastActiveAt) > afterMs
 }
 
@@ -669,6 +704,7 @@ function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProp
   const now = useMinuteClock() // A family moves between groups as its state changes, on the shared clock.
   const unseen = React.useContext(UnseenSessions)
   React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays) // Regroup when the window changes.
+  React.useSyncExternalStore(subscribeArchivedSessions, archivedSessionsVersion, archivedSessionsVersion) // And when a family is filed by hand.
   // User expand/collapse choices outlive a family moving between the groups below.
   const openChoices = React.useRef(new Map<string, boolean>())
   // While a filter is active, related pull-request sessions stay unclustered so each match shows on its own.
@@ -687,8 +723,9 @@ function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProp
     else if (family.some(member => inProgress(member, now))) working.push(row)
     // A family whose work ended long ago archives itself, children and all, so Recent stays short.
     // The open session or an unread update keeps a family out of the Archive; a timer or recent activity keeps a member live.
-    else if (family.length && !family.some(member => member.session.id === rowProps.selected || unseen.has(member.session.id))
-      && family.every(member => autoArchived(member.session, member.sent, now))) archived.push(row)
+    // Filing it by hand is a decision about exactly that family, so it goes even while open.
+    else if (family.length && family.every(member => autoArchived(member.session, member.sent, now))
+      && (archiveChoice(row.session) || !family.some(member => member.session.id === rowProps.selected || unseen.has(member.session.id)))) archived.push(row)
     else rest.push(row)
   }
   // A deleted automation is no longer listed, but its runs were titled after it. Agents can retitle a run, so any run may hold the name.
@@ -702,10 +739,16 @@ function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProp
     ...(rest.length ? [["Recent", rest] as [string, Row[]]] : []),
     ...(archived.length ? [["Archive", archived] as [string, Row[]]] : []),
   ]
+  // Only a family in Recent or the Archive can be filed by hand. A session the server archived stays where it is.
+  // Search results and project lists never archive, so their rows offer nothing to file.
+  const fileable = new Map<string, boolean>(flat || unlabeled ? [] : [
+    ...rest.map(row => [row.session.id, false] as [string, boolean]),
+    ...archived.filter(row => row.session.status !== "archived").map(row => [row.session.id, true] as [string, boolean]),
+  ])
   const family = (row: Row) => {
     const nested = descendants(row.session.id)
     return <React.Fragment key={row.session.id}>
-      <SessionRow row={row} nested={nested} child={flat && Boolean(row.session.parentSessionId)} {...rowProps} />
+      <SessionRow row={row} nested={nested} child={flat && Boolean(row.session.parentSessionId)} archived={fileable.get(row.session.id)} {...rowProps} />
       {nested.length > 0 && <ChildGroup parent={row} rows={nested} openChoices={openChoices}
         kind={nested.every(item => related.has(item.session.id)) ? "related" : "child"} {...rowProps} />}
     </React.Fragment>
