@@ -685,6 +685,16 @@ it("serves repeated stateless tools/list discovery from a short cache with the c
   }
   assert.equal(upstream.filter(request => request.method === "tools/call").length, 2, "tool execution is never cached")
 
+  const management = await send({ jsonrpc: "2.0", id: 14, method: "tools/call", params: { name: "moyai-create_session", arguments: {} } })
+  assert.equal(management.statusCode, 403, management.body)
+  assert.equal(upstream.filter(request => request.method === "tools/call").length, 2, "a session never reaches Moyai's own external tools")
+  const inline = await app.inject({
+    method: "POST", url: "/api/internal/gateway/v1/responses", headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+    payload: { model: session.modelId, input: "hi", tools: [{ type: "mcp", server_label: "m", server_url: "litellm_proxy/mcp/moyai" }] },
+  })
+  assert.equal(inline.statusCode, 403, inline.body)
+  assert.match(inline.body, /own Moyai tools/)
+
   now += 60_001
   const expired = await send({ jsonrpc: "2.0", id: 12, method: "tools/list" })
   assert.equal(expired.statusCode, 200, expired.body)

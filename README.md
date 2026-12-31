@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install-
 moyai
 ```
 
-Leave out the tag to install the latest release. The script downloads that release, builds it, which takes a few minutes, and installs it with npm. If you cannot write to npm's global folder it installs under `~/.local` and tells you to add `~/.local/bin` to your `PATH`. Set `MOYAI_INSTALL_PREFIX` to choose the folder. Run it again with another tag to upgrade. To remove it, run the `npm uninstall` command the script prints, which names the folder it installed to.
+Leave out the tag to install the latest release. The script downloads that release, builds it, which takes a few minutes, and installs it with npm. If you cannot write to npm's global folder it installs under `~/.local` and tells you to add `~/.local/bin` to your `PATH`. Set `MOYAI_INSTALL_PREFIX` to choose the folder. An installed Moyai keeps itself current. Once a day a launch looks for a newer release and builds it in the background, and the next launch runs it. `moyai --upgrade` builds the latest release right away, and `MOYAI_AUTO_UPGRADE=false` stays on the release you installed. To remove it, run the `npm uninstall` command the script prints, which names the folder it installed to, and delete `~/.moyai/upgrade`.
 
 The npm package is not published yet. Once it is, `npx @berriai/moyai` does the same without an install.
 
@@ -156,7 +156,7 @@ See [VISION.md](VISION.md) for the design philosophy: let the model and harness 
 | **Connect** | [LiteLLM](docs/connect-litellm.md) · [GitHub](docs/connect-github.md) · [GitLab](docs/connect-gitlab.md) · [Slack](docs/connect-slack.md) · [Okta](docs/connect-okta.md) · [Entra ID](docs/connect-entra.md) |
 | **Sign-in & access** | [Authentication, SSO & GitHub access](docs/authentication.md) · [Users and teams](docs/users-and-teams.md) · [Custom roles](docs/custom-roles.md) · [Workload identity](docs/workload-identity.md) |
 | **Use** | [Using Moyai](docs/using-moyai.md) · [Slack & Teams bots](docs/slack-and-teams.md) · [Desktop app](docs/desktop.md) · [CLI](docs/cli.md) · [Computer](docs/computer.md) · [Voice](docs/voice.md) |
-| **Extend** | [Sandbox plugins](docs/sandbox-plugins.md) · [A2A](docs/a2a.md) · [Credential broker](docs/credential-broker.md) · [Automation credentials](docs/automation-credentials.md) |
+| **Extend** | [Sandbox plugins](docs/sandbox-plugins.md) · [A2A](docs/a2a.md) · [Use Moyai from Claude (MCP)](docs/mcp.md) · [Credential broker](docs/credential-broker.md) · [Automation credentials](docs/automation-credentials.md) |
 
 ---
 

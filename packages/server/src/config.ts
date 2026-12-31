@@ -198,6 +198,8 @@ const ConfigSchema = z.object({
   }, "MOYAI_A2A_ADVERTISED_BASE_URL must be an HTTP or HTTPS URL without credentials, query or fragment.")
     .optional(),
 
+  /** OAuth callbacks MCP clients may use, besides loopback addresses and the AI gateway's own. */
+
   // Durable object storage (S3-compatible)
   s3Bucket: z.string().optional(),
   s3Region: z.string().default("us-west-1"),

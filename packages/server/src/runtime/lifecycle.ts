@@ -89,7 +89,7 @@ import { GitRouter } from "../git-providers/router.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
 import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, runReportsToParent, sameChildSettings, taskError, ownerFollowupKey, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
-import { knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt } from "../routes/knowledge.js"
+import { knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt, knowledgeUnavailablePrompt } from "../routes/knowledge.js"
 import { readKnowledgeSkips, responsePreferencePrompt } from "../response-preferences.js"
 import { learnsFromTurn, voicePrompt } from "./voice.js"
 import { BotPolicy } from "./bot-policy.js"
@@ -622,7 +622,7 @@ export class SessionOrchestrator {
 
   getHarness(id: string): HarnessEntry {
     const h = this.harnesses.get(id)
-    if (!h) throw new Error(`Unknown harness '${id}'`)
+    if (!h) throw Object.assign(new Error(`Unknown harness '${id}'`), { statusCode: 400 })
     return h
   }
 
@@ -2402,7 +2402,7 @@ export class SessionOrchestrator {
     // turnContext completes; run them concurrently to cut wall-clock time.
     // Workspace turns carry a revocable identity. A private chat has its own
     // authenticated actor and can always continue without an optional connector.
-    const [workspace, granted, handoff, knowledge, preferences, memories] = await Promise.all([
+    const [workspace, granted, handoff, knowledgeLookup, preferences, memories] = await Promise.all([
       withPreSubmitSpan("build_request.slack_auth", () =>
         withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () =>
           session.unpersonalized ? undefined : this.credentials.slack.forTurn(session, run, actor, source))),
@@ -2429,6 +2429,7 @@ export class SessionOrchestrator {
       withPreSubmitSpan("build_request.knowledge_files", () =>
         knowledgeFiles(this.store, this.gateway, session, personalSender, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined)),
     ])
+    const knowledge = knowledgeLookup && "token" in knowledgeLookup ? knowledgeLookup : undefined
     const usable = policy ? policy.withholdUnusable(granted) : granted
     const access = session.unpersonalized ? { ...usable, gatewayMcpToken: undefined, skills: undefined } : usable
     const manual = Array.isArray(policy?.mcpSelection) ? policy.mcpSelection : undefined
@@ -2649,6 +2650,7 @@ export class SessionOrchestrator {
           : userId && (await readKnowledgeSkips(this.store, userId)).team
             ? "This person turned team knowledge off, so saves stay personal by default. Save to a team or organization-wide only when asked."
           : "Saves go to the person's team by default, or stay personal when they have none. Save personal or organization-wide only when asked.") : undefined,
+        knowledgeLookup && "unavailable" in knowledgeLookup ? knowledgeUnavailablePrompt : undefined,
         // Learn style and feedback only from messages a person typed.
         knowledge ? voicePrompt(Boolean(bot), (Boolean(bot) || !session.incognito) && learnsFromTurn(userId, session.taskKey, run.operationKey, agentStarted)) : undefined,
         // Only on owner-authored turns: follow-up and wake turns don't get the tool.
