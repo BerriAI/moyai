@@ -1,7 +1,7 @@
 import React from "react"
 import type { MessageDraft } from "./Mention"
 
-export type DraftUpload = { key: string; file: File; loaded?: number; uploadId?: string; uploadedAt?: number; error?: string }
+export type DraftUpload = { key: string; file: File; loaded?: number; uploadId?: string; error?: string }
 
 const emptyMessage: MessageDraft = { text: "", mentions: [] }
 const emptyFiles = { files: [] as DraftUpload[], fileError: "", operationKey: "" }

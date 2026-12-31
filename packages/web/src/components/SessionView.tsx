@@ -1,7 +1,7 @@
 import React from "react"
 import { useLocation } from "react-router"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
-import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, UPLOAD_UNAVAILABLE, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -388,7 +388,15 @@ export function SessionView({
       if (local && uploads.hasFiles) throw new Error("Remove attachments before sending a command.")
       const batch = uploads.hasFiles ? await uploads.prepare() : undefined
       if (uploads.hasFiles && !batch) return
-      await onSubmitPrompt(trimmed, mentions, batch)
+      try {
+        await onSubmitPrompt(trimmed, mentions, batch)
+      } catch (error) {
+        // A file uploaded when it was attached may be gone from the server by now. Upload the files again, once.
+        if (!batch || !(error instanceof Error) || error.message !== UPLOAD_UNAVAILABLE) throw error
+        const fresh = await uploads.prepare(true)
+        if (!fresh) return
+        await onSubmitPrompt(trimmed, mentions, fresh)
+      }
       sent.current = { sessionId: session?.id, text: trimmed }
       composerDraft.sent(prompt)
     } catch (error) {
