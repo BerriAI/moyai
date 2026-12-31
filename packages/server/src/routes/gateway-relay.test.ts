@@ -883,6 +883,10 @@ it("returns safe connector failure causes and retryability in tool results and r
     { body: textError('validating "arguments": validating root: validating /properties/query: validating /acme/renewal: enum: notes'),
       code: "invalid_arguments", retryable: false,
       detail: 'validating "arguments". validating root. validating /properties/query' },
+    // A nested failure keeps its deepest field and the rule.
+    { body: textError('validating "arguments": validating root: validating /properties/filter: validating /properties/filter/properties/state: enum: acme does not equal any of: [open closed]'),
+      code: "invalid_arguments", retryable: false,
+      detail: 'validating "arguments". validating root. validating /properties/filter/properties/state. enum' },
     { body: textError('validating "arguments": validating root: validating acme notes: must be an object'),
       code: "invalid_arguments", retryable: false, detail: 'validating "arguments". validating root' },
     { body: textError('validating "arguments": validating root: acme renewal notes is not an object'),
