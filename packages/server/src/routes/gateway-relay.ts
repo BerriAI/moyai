@@ -155,7 +155,7 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
     : status !== undefined ? mcpToolHttpErrorCode(status)
     : fields?.code === -32602 && matches(/\bTool [\w.-]{1,128} not found\b/i) ? "tool_unavailable"
     : fields?.code === -32602 || parseError ||
-      matches(/^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|failed validation|unexpected additional propert(?:y|ies))\b/im) ? "invalid_arguments"
+      matches(/^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|failed validation|unexpected additional propert(?:y|ies))\b|^(?:Error:\s*)?validating "arguments": validating \S/im) ? "invalid_arguments"
     : matches(/\bresponse(?: body)? exceeds (?:the )?maximum size\b/i) ? "response_too_large"
     : matches(/\b(?:requires authori[sz]ation|protected by organization SAML enforcement)\b/i) ? "upstream_auth"
     : matches(/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden|not allowed to (?:use|access|call|perform))\b/i) ? "permission_denied"
@@ -186,9 +186,17 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
 // Invalid attribute for issue property number", names what to change. It is
 // kept only when every link is safe on its own, so a quoted body never leaks,
 // and never when the line labels a credential such as "password: ...".
+// A rule about a flag, such as "max_messages requires include_messages=true",
+// is kept with the flag's literal value. A schema rejection is kept up to the
+// rule that failed ("validating /properties/body_format: enum"), so the value
+// the caller sent stays out of telemetry.
 function invalidArgumentsDetail(signal: string) {
-  const line = signal.split(/[\r\n\u2028\u2029]/, 1)[0].replace(/^failed to [a-z ]{1,60}:\s*/i, "")
-  if (mcpCredentialMarker.test(line)) return
+  const first = signal.split(/[\r\n\u2028\u2029]/, 1)[0].replace(/^failed to [a-z ]{1,60}:\s*/i, "")
+  if (mcpCredentialMarker.test(first)) return
+  const line = first
+    .replace(/^((?:validating [^:]{1,80}: ){1,4}[A-Za-z]{1,32}): .*$/, "$1")
+    .replace(/\b([A-Za-z_]\w{0,63})=(true|false)\b/g, "$1 $2")
+  if (line !== first && !line.includes(": ")) return safeMcpErrorDetail(line)
   const names = line
     .replace(/\[("[A-Za-z_]\w{0,63}"(?:(?:,\s*|\s+)"[A-Za-z_]\w{0,63}"){0,4})(?:,\s*)?\]/g,
       (_list, quoted: string) => Array.from(quoted.matchAll(/"(\w+)"/g), ([, name]) => name).join(", "))
