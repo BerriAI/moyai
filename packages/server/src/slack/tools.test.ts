@@ -4278,7 +4278,7 @@ test("a managed bot shares files and channel posts through its own app, and stop
 })
 
 test("a managed bot's thread never depends on the workspace app's sleep state or membership", async t => {
-  const { app, store, workspace, sessions, turns, controls } = await fixture(t, undefined, "channel", undefined, true)
+  const { app, store, workspace, sessions, turns, controls, sends, rpc } = await fixture(t, undefined, "channel", undefined, true)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
   const bot = await store.upsertBot(BotSchema.parse({
@@ -4315,6 +4315,11 @@ test("a managed bot's thread never depends on the workspace app's sleep state or
     },
   })
   assert.equal(upload.statusCode, 200)
+  const post = async (id: number) =>
+    (await rpc(id, "send_update", { text: "Plot shared, writing the summary" }, slackToken)).json().result as { isError?: boolean; content: { text: string }[] }
+  const first = await post(1)
+  assert.equal(first.isError, undefined, first.content[0].text)
+  assert.equal(sends.at(-1)?.username, bot.name)
   // A credential handoff notice reaches the bot's thread through the bot's own
   // app: membership is checked with its token and the ephemeral carries its name.
   const session = (await store.getSession(sessionId))!
@@ -4326,6 +4331,15 @@ test("a managed bot's thread never depends on the workspace app's sleep state or
     target: { channel: "C1", threadTs: "1700.123", senderId: "U2" }, text: "Approve pr abc in a fresh message.",
   })
   assert.equal(controls.ephemeralAuthors.at(-1)?.username, bot.name)
+  // The bypass follows the app that posts, not the bot grant: once the bot's
+  // own app is gone the same post would leave as Moyai, so the sleep holds.
+  const { installation } = (await workspace.current())!
+  await store.updateGatewayGrant(`slack:managed:${installation}:${bot.id}`, async () => null)
+  const posted = sends.length
+  const paused = await post(2)
+  assert.equal(paused.isError, true, paused.content[0].text)
+  assert.match(paused.content[0].text, /paused/)
+  assert.equal(sends.length, posted)
 })
 
 test("ordinary sessions still post as Moyai", async t => {
