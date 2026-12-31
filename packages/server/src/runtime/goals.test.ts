@@ -162,6 +162,32 @@ it("parks a blocked goal with a daily recheck and resumes on owner command", asy
   assert.equal(wake.dueAt, clock.now().toISOString())
 })
 
+it("waits longer between rechecks each time a blocked goal's own check finds the same blocker", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  await goals.create(session, run, params)
+  const day = 24 * 60 * 60_000
+  const first = await goals.update(session, run, { status: "blocked", note: "need repo admin approval" })
+  assert.match(first.reminder ?? "", /Tell the owner exactly what you need/)
+  const recheckRun = { ...run, operationKey: `session-wake:${goalWakeId(session.id)}:2026-01-02T00:00:00.000Z` }
+  for (const expected of [2, 4, 7, 7]) {
+    const [due] = await store.sessionWakes({ sessionId: session.id })
+    clock.advance(Date.parse(due.dueAt!) - clock.now().getTime())
+    const again = await goals.update(session, recheckRun, { status: "blocked", note: "need repo admin approval" })
+    assert.match(again.reminder ?? "", new RegExp(`no visible text[\\s\\S]*re-checks in ${expected} days`))
+    const [recheck] = await store.sessionWakes({ sessionId: session.id })
+    assert.equal(Date.parse(recheck.dueAt!) - clock.now().getTime(), expected * day)
+  }
+  // The owner replying in the session and the blocker being restated starts over at a day.
+  const restated = await goals.update(session, run, { status: "blocked", note: "now need a second approval" })
+  assert.match(restated.reminder ?? "", /Tell the owner exactly what you need/)
+  const [recheck] = await store.sessionWakes({ sessionId: session.id })
+  assert.equal(Date.parse(recheck.dueAt!) - clock.now().getTime(), day)
+  assert.equal((await store.sessionGoal(session.id))?.blockedRechecks, undefined)
+})
+
 it("re-arms a tick whose turn died without reporting, once the grace period passes", async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)
