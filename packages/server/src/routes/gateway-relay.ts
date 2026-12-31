@@ -195,15 +195,11 @@ const mcpSchemaRule = /^(enum|const|type|required|format|pattern|(?:min|max)(?:i
 function invalidArgumentsDetail(signal: string) {
   const first = signal.split(/[\r\n\u2028\u2029]/, 1)[0].replace(/^failed to [a-z ]{1,60}:\s*/i, "")
   if (mcpCredentialMarker.test(first)) return
-  const path = /^(?:Error:\s*)?validating "arguments": validating root: ((?:validating \/[\w\/.~$-]{1,80}: ){0,4})(.*)$/.exec(first)
-  const schema = path && !/^unexpected additional propert/.test(path[2]) ? path : undefined
-  // A nested failure repeats the path one level deeper each time. Only that chain is the validator's own, so
-  // it ends at the first pointer that does not extend the one before, and the deepest pointer names the field.
-  const pointers = schema ? Array.from(schema[1].matchAll(/validating (\S+): /g), ([, pointer]) => pointer) : []
-  const nested = pointers.findIndex((pointer, at) => at > 0 && !pointer.startsWith(pointers[at - 1] + "/"))
-  const rule = schema && nested < 0 ? mcpSchemaRule.exec(schema[2])?.[1] : undefined
-  const field = pointers[(nested < 0 ? pointers.length : nested) - 1]
-  const line = schema ? ['validating "arguments"', "validating root", ...(field ? ["validating " + field] : []), ...(rule ? [rule] : [])].join(": ")
+  // A later "validating /...: " can be text the caller sent, so only the first pointer is the validator's own.
+  // The list of unexpected property names is the one remainder the chain below reads, and only in that exact shape.
+  const path = /^(?:Error:\s*)?(validating "arguments": validating root: (?:validating \/[\w\/.~$-]{1,80}: )?)(.*)$/.exec(first)
+  const schema = path && !/^unexpected additional propert(?:y|ies) \[[^\[\]]{0,400}\]$/.test(path[2]) ? path : undefined
+  const line = schema ? (schema[1] + (mcpSchemaRule.exec(schema[2])?.[1] ?? "")).replace(/:\s*$/, "")
     : first.replace(/\b([A-Za-z_]\w{0,63})=(true|false)(?=[.,;)]?(?:\s|$))/g, "$1 $2")
   if (line !== first && !line.includes(": ")) return safeMcpErrorDetail(line)
   const names = line
