@@ -8,7 +8,7 @@ import { MemoryStore } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { scheduleExpressions, scheduleSpec } from "../runtime/schedules.js"
 import { admitTask } from "../runtime/tasks.js"
-import { AutomationScheduler, automationPrompt, registerAutomationRoutes } from "./automations.js"
+import { AutomationScheduler, OWNER_WAIT_MS, automationPrompt, registerAutomationRoutes } from "./automations.js"
 
 const timestamp = "2026-01-01T00:00:00.000Z"
 function automation(patch: Partial<Automation> = {}) {
@@ -281,6 +281,36 @@ describe("automation management", () => {
     assert.equal((await context.store.getAutomation(auto.id))?.lastRunStatus, "failed")
   })
 
+  it("stores a harness and model, keeps them on other edits, and clears the model to the workspace default", async t => {
+    const { app, store, close } = setup()
+    t.after(close)
+    const create = (payload: object) => app.inject({ method: "POST", url: "/api/automations", payload: {
+      name: "Sweep", prompt: "Review CI", cronExpression: "0 9 * * *", ...payload,
+    } })
+    const plain = await create({})
+    assert.equal(plain.json().automation.modelId, null)
+    const created = await create({ harnessId: "codex", modelId: "openai/gpt-test" })
+    assert.equal(created.statusCode, 201)
+    const { id } = created.json().automation
+    const patch = (payload: object) => app.inject({ method: "PATCH", url: `/api/automations/${id}`, payload })
+    const renamed = (await patch({ name: "Renamed" })).json().automation
+    assert.deepEqual([renamed.harnessId, renamed.modelId], ["codex", "openai/gpt-test"])
+    assert.equal((await patch({ harnessId: "claude-code", modelId: null })).statusCode, 200)
+    const saved = await store.getAutomation(id)
+    assert.deepEqual([saved?.harnessId, saved?.modelId], ["claude-code", null])
+    assert.equal((await create({ harnessId: "no-such-harness" })).statusCode, 400)
+    assert.equal((await patch({ harnessId: "no-such-harness" })).statusCode, 400)
+    assert.equal((await patch({ modelId: " " })).statusCode, 400)
+  })
+
+  it("still edits an automation whose saved harness no longer exists", async t => {
+    const { app, store, close } = setup()
+    t.after(close)
+    await store.upsertAutomation(automation({ harnessId: "retired" }))
+    const response = await app.inject({ method: "PATCH", url: "/api/automations/auto-test", payload: { name: "Renamed", harnessId: "retired" } })
+    assert.equal(response.statusCode, 200)
+  })
+
   it("stores, edits and clears a condition script, normalizing blanks to null", async () => {
     const context = setup()
     try {
@@ -551,6 +581,70 @@ describe("automation management", () => {
       assert.equal(saved?.lastRunSessionId, "live")
       assert.equal(saved?.lastStartError, "Unavailable")
     }
+  })
+
+  it("skips scheduled runs while the last run waits on its owner, then checks again after the window", async t => {
+    const context = setup()
+    t.after(context.close)
+    await context.store.createSession(SessionSchema.parse({
+      id: "asked", title: "Run", userId: "user-dev", status: "paused", harnessId: "codex", blueprintId: "portable-default",
+      automationId: "auto-test", needsYou: "Reconnect Linear", modelId: "selected-model", createdAt: timestamp, updatedAt: timestamp, lastActiveAt: timestamp,
+    }))
+    const auto = automation({ lastRunSessionId: "asked", lastRunStatus: "succeeded", lastRunAt: new Date().toISOString() })
+    await context.store.upsertAutomation(auto)
+
+    assert.equal(await context.scheduler.trigger(auto, undefined, "tick-1", true), null)
+    assert.equal(await context.scheduler.trigger(auto, undefined, "tick-2", true), null)
+    assert.equal(context.calls.length, 0)
+    const skipped = await context.store.getAutomation(auto.id)
+    assert.equal(skipped?.lastRunStatus, "waiting_on_owner")
+    assert.equal(skipped?.lastRunSessionId, "asked")
+    assert.match(skipped?.lastRunError ?? "", /waiting on you: Reconnect Linear/)
+
+    // A run the owner starts by hand is not a scheduled occurrence.
+    assert.equal(await context.scheduler.trigger(auto), "session-test")
+    assert.equal(context.calls.length, 1)
+
+    // Past the window the schedule looks again, in case things changed elsewhere.
+    await context.store.recordAutomationOutcome(auto.id, { lastRunStatus: "waiting_on_owner", lastRunAt: new Date(Date.now() - OWNER_WAIT_MS).toISOString() })
+    assert.equal(await context.scheduler.trigger(auto, undefined, "tick-3", true), "session-test")
+
+    // The owner's reply clears the ask, and the next occurrence runs.
+    await context.store.recordAutomationOutcome(auto.id, { lastRunStatus: "succeeded", lastRunSessionId: "asked", lastRunAt: new Date().toISOString() })
+    assert.equal(await context.scheduler.trigger(auto, undefined, "tick-4", true), null)
+    await context.store.updateSession("asked", { needsYou: null })
+    assert.equal(await context.scheduler.trigger(auto, undefined, "tick-5", true), "session-test")
+    assert.equal(context.calls.length, 3)
+  })
+
+  it("records a wait on the owner only for a current schedule that could otherwise run", async t => {
+    const context = setup()
+    t.after(context.close)
+    await context.store.createSession(SessionSchema.parse({
+      id: "asked", title: "Run", userId: "user-dev", status: "paused", harnessId: "codex", blueprintId: "portable-default",
+      automationId: "auto-test", needsYou: "Reconnect Linear", modelId: "selected-model", createdAt: timestamp, updatedAt: timestamp, lastActiveAt: timestamp,
+    }))
+    const last = { lastRunSessionId: "asked", lastRunStatus: "succeeded" as const, lastRunAt: new Date().toISOString() }
+    const status = async () => (await context.store.getAutomation("auto-test"))?.lastRunStatus
+
+    // The automation was paused or edited after this delivery was queued.
+    const queued = automation(last)
+    for (const change of [{ enabled: false }, { updatedAt: "2026-01-02T00:00:00.000Z" }]) {
+      await context.store.upsertAutomation(automation({ ...last, ...change }))
+      await context.scheduler.trigger(queued, undefined, "stale", true)
+      assert.equal(await status(), "succeeded")
+    }
+
+    const bot = BotSchema.parse({ id: "helper", name: "Helper", ownerId: queued.ownerId, schedulePaused: true, createdAt: timestamp, updatedAt: timestamp })
+    const assigned = automation({ ...last, botId: bot.id })
+    await context.store.upsertAutomation(assigned)
+    await context.store.upsertBot(bot)
+    assert.equal(await context.scheduler.trigger(assigned, undefined, "paused", true), null)
+    assert.equal(await status(), "succeeded")
+
+    await context.store.upsertBot({ ...bot, schedulePaused: false, enabled: false })
+    assert.equal(await context.scheduler.trigger(assigned, undefined, "unavailable", true), null)
+    assert.equal(await status(), "failed")
   })
 
   it("does not report a concurrency skip as a start failure", async () => {

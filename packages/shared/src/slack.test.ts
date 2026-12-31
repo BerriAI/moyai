@@ -29,6 +29,12 @@ test("Slack setup docs list exactly the configured scopes and subscriptions", ()
   }
 })
 
+test("managed bot apps request the directory and reaction scopes", () => {
+  const scopes: readonly string[] = slackManagedBotScopes
+  assert.ok(scopes.includes("users:read"), "find_user and audience checks run as the bot's own app")
+  assert.ok(scopes.includes("reactions:write"), "merged-PR reactions run as the bot's own app")
+})
+
 test("the Slack credential form requires both secrets for a new app", () => {
   assert.deepEqual(slackCredentialFormState({ clientSecretSet: false, signingSecretSet: false, deploymentCredentials: false }), {
     editing: false,
@@ -78,7 +84,7 @@ test("manifest review keeps app-specific features, scopes, events and configures
   assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl, botRedirectUrl])
   assert.deepEqual(updated.settings.event_subscriptions, {
     request_url: urls.eventsUrl,
-    bot_events: ["file_shared", "app_mention", "message.im", "message.channels", "message.groups"],
+    bot_events: ["file_shared", "app_mention", "message.im", "message.channels", "message.groups", "agent_session_stopped"],
   })
   assert.equal(updated.settings.socket_mode_enabled, false)
   assert.equal(updated.features.app_home.messages_tab_read_only_enabled, false)

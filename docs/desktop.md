@@ -2,9 +2,37 @@
 
 The Moyai desktop app opens your existing deployment in its own macOS window. It loads the web UI from the server, so web changes reach the app when you deploy. It adds notifications, a badge, keyboard shortcuts and `moyai://sessions/<id>` links.
 
+## Install it on your Mac
+
+You need Git and Node.js 22 or later.
+
+```sh
+git clone https://github.com/BerriAI/moyai.git
+cd moyai
+npm run desktop:install
+```
+
+This builds the app on your Mac, puts it in `/Applications` and opens it. Enter your Moyai address when the app asks. After that, open Moyai like any other app.
+
+If you cannot write to `/Applications`, install to your own folder:
+
+```sh
+mkdir -p ~/Applications
+MOYAI_INSTALL_DIR=~/Applications npm run desktop:install
+```
+
+To update, quit Moyai with Cmd+Q, then run this in the same `moyai` folder:
+
+```sh
+git pull
+npm run desktop:install
+```
+
+To uninstall, quit Moyai and move it from the Applications folder to the Trash.
+
 ## Run it from source
 
-On a Mac with Node.js 22 or later, from the repository root:
+To try the app without installing it, on a Mac with Node.js 22 or later, from the repository root:
 
 ```sh
 npm run desktop
@@ -22,6 +50,10 @@ The server must include this feature for browser sign-in, notifications and shor
 | Cmd+1 to Cmd+9 | Open that session in the sidebar |
 
 Closing the window keeps the app running so it can notify you. Quit with Cmd+Q.
+
+## Choose your notifications
+
+In the app, open **Settings > Notifications** to turn off every notification, or only those from automations or bots. Turn off **While Moyai is focused** to get notifications only when you are in another app. To mute one session, bot or automation, choose **Mute notifications** in its menu. A crossed-out bell marks what you muted. Muting also hides approval requests, but unread dots still appear. These choices are saved in the app on that computer, and the browser version of Moyai does not show them.
 
 ## How sign-in works
 

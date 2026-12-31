@@ -30,7 +30,7 @@ import type { HarnessEntry, ManualBoardStage, ReasoningEffort, Session, SessionF
 import { archiveAfterDays, subscribeArchiveAfter } from "../archivePreference"
 import { Button } from "@/components/ui/button"
 import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
-import { draftSessionOptions, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
+import { draftSessionOptions, modelLabel, modelsForHarness, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
 import { IncognitoIcon } from "./Incognito"
 import { EffortSelect } from "./EffortSelect"
@@ -57,6 +57,7 @@ import {
   type BoardSummary,
   type KanbanTask,
 } from "./kanbanState"
+import { MuteAction, MutedBell } from "./Notifications"
 import "./kanban.css"
 
 const DRAG_MIME = "text/x-moyai-session-id"
@@ -172,6 +173,7 @@ function KanbanCard({
           <FolderInput size={15} />Move to project
         </DropdownMenu.Item>
         <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
+        {!isChild && <MuteAction kind="session" id={session.id} />}
         <DropdownMenu.Item data-danger onSelect={() => onDelete(session)}>
           <Trash2 size={15} />Delete session
         </DropdownMenu.Item>
@@ -219,7 +221,7 @@ function KanbanCard({
 
       <div className="kanban-card-content">
         <button className="kanban-card-title" onClick={event => { if (!selectionClick(event)) onOpen(session.id) }} title={title}>
-          <span>{title}</span><UnseenDot id={session.id} />
+          <span>{title}</span><MutedBell kind="session" id={session.id} /><UnseenDot id={session.id} />
         </button>
         {note && <p className="kanban-card-reason">{note}</p>}
         {!!session.pullRequests?.length && <div className="kanban-prs">{session.pullRequests.map(pr => {
@@ -450,7 +452,7 @@ function NewTaskDialog({
               onChange={event => selectModel(event.target.value)}
             >
               {!selectedModel && <option value="" disabled>Select a model…</option>}
-              {models.map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
+              {modelsForHarness(models, harnessId).map(item => <option key={item.id} value={item.id}>{modelLabel(item.id)}</option>)}
             </select>
           </Field>
         )}

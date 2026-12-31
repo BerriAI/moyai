@@ -193,6 +193,7 @@ export const AutomationRunStatusSchema = z.enum([
   "auth_required",
   "skipped_concurrency",
   "condition_not_met",
+  "waiting_on_owner",
 ])
 export type AutomationRunStatus = z.infer<typeof AutomationRunStatusSchema>
 
@@ -237,7 +238,10 @@ export const AutomationSchema = z.object({
   // Runs in the session sandbox before the harness starts. Exit 0 continues
   // the run; any other exit skips it without an LLM call.
   conditionScript: z.string().max(8192).nullable().default(null),
+  // The harness and model apply to runs without a bot. A bot brings its own.
   harnessId: z.string().default("claude-code"),
+  /** Null follows the workspace default model, read when each run starts. */
+  modelId: z.string().trim().min(1).max(512).nullable().default(null),
   blueprintId: z.string().default("portable-default"),
   maxConcurrency: z.number().int().min(1).default(1),
   enabled: z.boolean().default(true),
@@ -280,6 +284,8 @@ export interface TeamsStatus {
   deployment: boolean
   /** The Azure Bot's messaging endpoint. */
   endpoint: string
+  /** Opens Moyai in Teams, where people without the app can add it. Unset while no bot is connected. */
+  openUrl?: string
   /** "Add to Microsoft Teams" can set the bot up from a Microsoft sign-in. False when this server can't offer it. */
   oneClick?: boolean
 }
@@ -302,3 +308,12 @@ export type TeamsSetupView = { id: string } & (
   | { state: "done"; status: TeamsStatus; teamsUrl: string | null }
   | { state: "failed"; error: string }
 )
+
+/** Public catalog fields only. Never expose the gateway's upstream configuration. */
+export interface GatewayAgent {
+  botId?: string
+  id: string
+  name: string
+  description: string
+  skills: string[]
+}

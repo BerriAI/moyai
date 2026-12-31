@@ -93,7 +93,7 @@ export function lastRun(auto: Automation, sessions: readonly RunSession[]): { st
       case "running": return sessions.find(item => item.id === auto.lastRunSessionId)?.status === "waiting_approval" ? "approval" : "running"
       case "failed": return "failed"
       case "auth_required": return "sign_in"
-      case "condition_not_met": case "skipped_concurrency": return "skipped"
+      case "condition_not_met": case "skipped_concurrency": case "waiting_on_owner": return "skipped"
       default: return "finished"
     }
   }

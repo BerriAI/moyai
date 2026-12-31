@@ -827,6 +827,25 @@ describe("gateway MCP metadata cache", () => {
     assert.equal(await gateway.connectedMcpScope("user-3", "rev-1", "docs"), "docs")
   })
 
+  it("keeps connectors whose access token expired, which the gateway renews on use", async () => {
+    const oauth = { auth_type: "oauth2", oauth2_flow: "authorization_code" }
+    const login = {
+      connectorRequest: async (_userId: string, path: string) => {
+        if (path === "/v1/mcp/server") return Response.json(["pylon", "notion", "linear"]
+          .map(id => ({ server_id: id, alias: id, ...oauth })))
+        if (path === "/v1/mcp/user-credentials") return Response.json([
+          { server_id: "pylon", has_credential: true, expires_at: new Date(Date.now() - 1_000).toISOString() },
+          { server_id: "notion", has_credential: true, expires_at: new Date(Date.now() + 3_600_000).toISOString() },
+        ])
+        if (path === "/v1/mcp/user-env-vars/status") return Response.json([])
+        return new Response("not found", { status: 404 })
+      },
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "pylon,notion,linear"), "pylon,notion",
+      "only the connector with no stored sign-in is left out")
+  })
+
   it("refreshes listed MCP tools after a connector change without a login revision change", async () => {
     let connected = false
     const discovered: string[] = []

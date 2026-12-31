@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
-import { ATTACHMENT_PROMPT, ApprovalSchema, AutomationSchema, BotSchema, HarnessEntrySchema, SessionSchema, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, ApprovalSchema, AutomationSchema, BotSchema, HarnessEntrySchema, SessionSchema, TEST_PASSWORD_TOOL, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
 import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
@@ -129,6 +129,10 @@ async function sessionView(t: TestContext, initialPath = "/") {
     const { default: MicrosoftTeams } = await server.ssrLoadModule("/components/MicrosoftTeams.tsx") as typeof import("../src/components/MicrosoftTeams")
     await act(() => root.render(React.createElement(MicrosoftTeams, { key })))
   }
+  const renderTeamsAccount = async () => {
+    const { ChatSurfaceAccess } = await server.ssrLoadModule("/components/ChatSurfaceAccount.tsx") as typeof import("../src/components/ChatSurfaceAccount")
+    await act(() => root.render(React.createElement(ChatSurfaceAccess, { surface: "teams", name: "Microsoft Teams" })))
+  }
   const renderSandboxes = () => act(() => root.render(React.createElement(SessionExecutionSettings)))
   const renderCustomizations = async (hasAccount: boolean, children: React.ReactNode = null) => {
     const { Customizations } = await server.ssrLoadModule("/components/Customizations.tsx") as typeof import("../src/components/Customizations")
@@ -138,12 +142,13 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const renderSidebar = async (props: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
     & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "mobileOpen" | "mobileGroup" | "sessions" | "folders">>) => {
     const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
-    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
+    const { AccountQueries } = await server.ssrLoadModule("/queries.tsx") as typeof import("../src/queries")
+    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(AccountQueries, null, React.createElement(Sidebar, {
       collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
       folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop, onOpenBotSession: noop,
       onDeleteSession: async () => {}, onTogglePinSession: async () => {}, onAcknowledgeSessions: async () => {},
       onMoveSessionToFolder: async () => {}, ...props,
-    }))))
+    })))))
   }
   const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "account" | "section" | "peopleTab" | "onSelectSection">) => {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
@@ -163,7 +168,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { show, window, container, form, render, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline }
+  return { show, window, container, form, render, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -174,6 +179,7 @@ test("Customizations explains why Knowledge is unavailable without an account an
   assert.match(container.textContent ?? "", /Knowledge requires an account/)
   assert.equal(container.querySelector('a[href="/customizations/mcp"]')?.textContent, "MCPs")
 
+  assert.equal(container.querySelector('a[href="/customizations/agents"]')?.textContent, "Agents")
   await renderCustomizations(true, React.createElement("h1", null, "Your saved knowledge"))
   assert.equal(container.querySelector("h1")?.textContent, "Your saved knowledge")
   assert.doesNotMatch(container.textContent ?? "", /Knowledge requires an account/)
@@ -780,6 +786,8 @@ test("A failed gateway refresh retains the account’s catalog and never enables
   assert.equal(extraApprovals(), null)
   await render({ ...next, gatewayRevision: "allowed" })
   assert.ok(extraApprovals())
+  await render({ ...next, gatewayRevision: "allowed", approval: { ...props.approval, toolName: TEST_PASSWORD_TOOL } })
+  assert.equal(extraApprovals(), null, "a fake password is approved on its own, never by switching the session to YOLO")
 })
 
 test("Sandbox settings refresh and close a stale editor rather than retrying the save", async t => {
@@ -881,9 +889,9 @@ test("Session execution settings support per-section save/reset and unified blue
       id: "portable-default",
       name: "Portable Kubernetes (Default)",
       description: "Warm Pod pool",
-      defaults: { cpu: "1", cpuRequest: "500m", memory: "4Gi", memoryRequest: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
-      overrides: { cpu: bpCpuOverride, cpuRequest: null, memory: bpMemory, memoryRequest: bpMemoryRequest, idleTimeoutSeconds: null, prepareCommands: null },
-      effective: { cpu: bpCpu, cpuRequest: "500m", memory: bpMemory ?? "4Gi", memoryRequest: bpMemoryRequest ?? (bpMemory === "2Gi" ? bpMemory : "4Gi"), idleTimeoutSeconds: 900, prepareCommands: [] },
+      defaults: { cpu: "1", cpuRequest: "500m", memory: "4Gi", memoryRequest: "4Gi", ephemeralStorageRequest: null, ephemeralStorageLimit: null, idleTimeoutSeconds: 900, prepareCommands: [] },
+      overrides: { cpu: bpCpuOverride, cpuRequest: null, memory: bpMemory, memoryRequest: bpMemoryRequest, ephemeralStorageRequest: null, ephemeralStorageLimit: null, idleTimeoutSeconds: null, prepareCommands: null },
+      effective: { cpu: bpCpu, cpuRequest: "500m", memory: bpMemory ?? "4Gi", memoryRequest: bpMemoryRequest ?? (bpMemory === "2Gi" ? bpMemory : "4Gi"), ephemeralStorageRequest: null, ephemeralStorageLimit: null, idleTimeoutSeconds: 900, prepareCommands: [] },
     }],
     updatedAt: warmPoolMinOverride !== null || bpCpuOverride !== null ? "2026-12-22T00:00:00.000Z" : null,
   })
@@ -1950,7 +1958,8 @@ function clickButton(container: ParentNode, text: string) {
 test("Teams settings guide manual connection, then offer install, edit and disconnect", async t => {
   const endpoint = "https://moyai.example.test/hooks/teams/messages"
   const base = { endpoint, deployment: false, oneClick: false }
-  let status: { revision: string | null; clientId?: string; tenantId?: string } = { revision: null }
+  let status: { revision: string | null; clientId?: string; tenantId?: string; openUrl?: string } = { revision: null }
+  const openUrl = "https://teams.microsoft.com/l/chat/0/0?tenantId=tenant&users=28%3Abot"
   const clientId = "264fd1c5-f80a-487b-9328-6b48db2d5550"
   const tenantId = "23c50c94-ab2a-4f50-afc4-f5ad09262444"
   const clientSecret = randomBytes(24).toString("hex")
@@ -1959,7 +1968,7 @@ test("Teams settings guide manual connection, then offer install, edit and disco
     assert.equal(path, "/api/admin/integrations/teams")
     if (init?.method === "PUT") {
       assert.deepEqual(JSON.parse(String(init.body)), { revision: null, clientId, tenantId, clientSecret })
-      status = { revision: "saved", clientId, tenantId }
+      status = { revision: "saved", clientId, tenantId, openUrl }
     } else if (init?.method === "DELETE") {
       assert.deepEqual(JSON.parse(String(init.body)), { revision: "saved" })
       status = { revision: null }
@@ -1986,6 +1995,7 @@ test("Teams settings guide manual connection, then offer install, edit and disco
   assert.match(container.textContent, new RegExp(clientId))
   await clickButton(container, "Install in Teams")
   assert.equal(dialog().querySelector("a[download]")?.getAttribute("href"), "/api/admin/integrations/teams/package")
+  assert.equal([...dialog().querySelectorAll("a")].find(link => link.textContent === "Open in Teams")?.href, openUrl)
   await act(async () => dialog().querySelector<HTMLButtonElement>('[aria-label="Close dialog"]')!.click())
   await clickButton(container, "Edit credentials")
   assert.equal(dialog().querySelector<HTMLInputElement>('[name="clientId"]')?.value, clientId)
@@ -1995,6 +2005,23 @@ test("Teams settings guide manual connection, then offer install, edit and disco
   assert.match(dialog().textContent, /If your deployment provides a Teams bot, Moyai will use it instead/)
   await submitCredentials()
   assert.match(container.textContent, /Not connected/)
+})
+
+test("Members open Moyai in Teams from their account settings, before and after linking", async t => {
+  const openUrl = "https://teams.microsoft.com/l/chat/0/0?tenantId=tenant&users=28%3Abot"
+  t.mock.method(globalThis, "fetch", async (path: string) =>
+    Response.json(path === "/api/integrations/teams" ? { available: true, linked: false, openUrl } : { linked: true }))
+  const { window, container, renderTeamsAccount } = await sessionView(t)
+  await renderTeamsAccount()
+  const link = () => [...container.querySelectorAll("a")].find(link => link.textContent === "Open in Microsoft Teams")
+  assert.equal(link()?.href, openUrl)
+  assert.equal(link()?.target, "_blank")
+  await clickButton(container, "Link Microsoft Teams")
+  await act(async () => {
+    document.querySelector('[role="dialog"] form')!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }))
+  })
+  assert.match(container.textContent, /Account linked/)
+  assert.equal(link()?.href, openUrl)
 })
 
 test("Teams settings offer Microsoft sign-in and an existing bot when available, and explain the HTTPS prerequisite", async t => {
@@ -3165,4 +3192,39 @@ test("saving another setting never lets an old draft undo what the bot just wrot
   await clickButton(dialog, "Save")
   assert.deepEqual(saved, [], "the draft still holds the old job")
   assert.match(dialog.textContent!, /Latest saved version.*New job/)
+})
+
+test("local model choices follow the harness in personal defaults and presets", async t => {
+  const { container, renderPersonalDefault, renderProfiles } = await sessionView(t)
+  const saved: unknown[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path.includes("/models/efforts")) return Response.json({ efforts: [] })
+    const choice = init?.body ? JSON.parse(String(init.body)).choice : undefined
+    if (choice) saved.push(choice)
+    return Response.json({ sessionPreference: choice })
+  })
+  const models = [
+    { id: "native-default", provider: "local", harnessIds: ["claude-code"] },
+    { id: "openai/gpt-5.4", provider: "openai", harnessIds: ["codex"] },
+  ]
+  const harnesses = [computerHarness("claude-code"), computerHarness("codex")]
+  await renderPersonalDefault({ account: signedIn, defaultLoading: false, onAccountChange: () => {}, models, harnesses,
+    defaults: { harnessId: "claude-code", modelId: "native-default" } })
+  assert.deepEqual(pickerValues(container), ["claude-code", "Agent’s configured model"])
+  await clickButton(container, "Agent’s configured model")
+  assert.deepEqual([...document.querySelectorAll('[role="option"]')].map(option => option.textContent), ["Agent’s configured model"])
+  await act(async () => document.querySelector<HTMLButtonElement>('[role="option"]')!.click())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  await clickButton(container, "claude-code")
+  await clickButton(document.body, "codex")
+  assert.deepEqual(saved.at(-1), { kind: "pair", harnessId: "codex", modelId: "openai/gpt-5.4" })
+
+  await renderProfiles({ profiles: { local: { harnessId: "claude-code", modelId: "native-default" } }, models, harnesses })
+  await clickButton(container, "Edit")
+  await clickButton(document.body, "claude-code")
+  await clickButton(document.body, "codex")
+  assert.ok(document.querySelector('[aria-label="Model, openai/gpt-5.4"]'))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  await clickButton(document.body, "openai/gpt-5.4")
+  assert.deepEqual([...document.querySelectorAll('[role="option"]')].map(option => option.textContent), ["openai/gpt-5.4"])
 })

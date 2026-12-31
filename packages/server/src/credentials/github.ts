@@ -4,7 +4,7 @@ import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import type { GitHubAccess, GitHubWriteMode, RepositoryWorkspaceContext } from "../github.js"
+import { safeGitHubApiPath, type GitHubAccess, type GitHubWriteMode, type RepositoryWorkspaceContext } from "../github.js"
 import type { SecretBox } from "../workspace/messages.js"
 import { GitHubProvider } from "../git-providers/github.js"
 import { GitProviderRegistry, type RepoRoute } from "../git-providers/registry.js"
@@ -92,7 +92,7 @@ export class GitHubCredentials {
     const grant = this.gitBox.open<CredentialGrant & { repositories: string[] }>("github-api", token)
     if (!grant?.userId || !grant.repositories?.length || !await activeCredentialGrant(this.store, grant)) return
     if (usesDirectory(this.config) && !await isActiveDirectoryUser(this.store, grant.userId)) return
-    // Accept the two GitHub Enterprise prefixes emitted by gh. Only forward a
+    // Accept the two GitHub Enterprise prefixes emitted by gh. Credentials go only to a granted
     // repository REST path or a validated, single-repository GraphQL read.
     let normalized = apiPath.replace(/^\/api\/v3\//, "/")
     let repository: string
@@ -108,7 +108,30 @@ export class GitHubCredentials {
       const pathname = normalized.split("?")[0]!
       const match = /^\/repos\/([\w-]+\/[\w.-]+)(?:\/|$)/.exec(pathname)
       const parsed = match && parseRepository(match[1]!)
-      if (!parsed || !grant.repositories.includes(parsed.key)) return
+      if (!parsed || !grant.repositories.includes(parsed.key)) {
+        // Outside the grant, a live run can read what GitHub serves to anyone, with no credential.
+        if ((init.method !== "GET" && init.method !== "HEAD") || !safeGitHubApiPath(normalized)) return
+        const headers: Record<string, string> = { accept: "application/vnd.github+json", "user-agent": "moyai" }
+        for (const [key, value] of Object.entries(init.headers ?? {})) {
+          if (["accept", "if-none-match", "if-modified-since", "x-github-api-version"].includes(key.toLowerCase())) headers[key.toLowerCase()] = value
+        }
+        // The checked path starts with one slash; keeping it in the literal pins the host.
+        let url = `https://api.github.com/${normalized.slice(1)}`
+        for (let hop = 0; ; hop++) {
+          const response = await fetch(url, { method: init.method, headers, redirect: "manual", signal: init.signal })
+          // GitHub redirects a renamed or transferred repository to its new API path. Never leave the API host.
+          const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null
+          const next = location ? URL.parse(location, url) : null
+          if (next?.origin === "https://api.github.com" && hop < 3) {
+            await response.body?.cancel()
+            url = next.href
+            continue
+          }
+          if (await activeCredentialGrant(this.store, grant)) return response
+          await response.body?.cancel()
+          return
+        }
+      }
       repository = match[1]!
       body = init.body ? new Uint8Array(init.body) : undefined
     }

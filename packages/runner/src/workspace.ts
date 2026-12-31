@@ -25,6 +25,12 @@ export class CheckpointArchiveDeadlineExceeded extends Error {
   }
 }
 
+export class CheckpointTooLarge extends Error {
+  constructor(bytes: number, maxBytes: number) {
+    super(`The workspace archive is ${bytes} bytes, over the ${maxBytes} byte limit for this checkpoint`)
+  }
+}
+
 type ArchiveStage = "native_state" | "find" | "git_ls_files" | "git_diff" | "tracked_discovery" | "tar"
 
 class CheckpointDiagnostics {
@@ -75,7 +81,8 @@ const nativeHomePaths: Record<string, string[]> = {
 
 /**
  * Patterns excluded from durable workspace bundles so short-lived credentials
- * and secrets are never persisted to object storage.
+ * and secrets are never persisted to object storage. Files tracked by Git are kept
+ * so that a restored checkout stays clean.
  */
 export const SECRET_EXCLUDE_PATTERNS = [
   ".env",
@@ -107,11 +114,15 @@ export const CACHE_EXCLUDE_PATTERNS = [
 
 const ambiguousNames = ["*credentials*", "*secret*"]
 // The server rewrites the sender's saved memories every turn; checkpoints must not keep them.
-const hardExcludes = [...SECRET_EXCLUDE_PATTERNS, ...CACHE_EXCLUDE_PATTERNS, ".codex/.tmp", ".moyai/memories", workspacePreparationState, `${workspacePreparationState}.*`]
-const hardExcludeMatchers = hardExcludes.map(pattern => new RegExp(
+const runtimeExcludes = [".codex/.tmp", ".moyai/memories", workspacePreparationState, `${workspacePreparationState}.*`]
+const hardExcludes = [...SECRET_EXCLUDE_PATTERNS, ...CACHE_EXCLUDE_PATTERNS, ...runtimeExcludes]
+const pathMatchers = (patterns: string[]) => patterns.map(pattern => new RegExp(
   "(?:^|/)" + pattern.split("*").map(text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*") + "(?:/|$)",
 ))
-const gitPaths = [":(glob)**/.env.example", ...ambiguousNames.flatMap(name => [`:(glob)**/${name}`, `:(glob)**/${name}/**`])]
+const hardExcludeMatchers = pathMatchers(hardExcludes)
+const runtimeExcludeMatchers = pathMatchers(runtimeExcludes)
+// Every name the archive excludes, so that tracked files can be listed for it explicitly.
+const gitPaths = [...hardExcludes, ".env.*", ...ambiguousNames].flatMap(name => [`:(glob)**/${name}`, `:(glob)**/${name}/**`])
 const pathOutput = { maxBuffer: 16 * 1024 * 1024, encoding: "buffer" } as const
 
 function* nullPaths(output: Buffer) {
@@ -238,6 +249,7 @@ async function trackedWorkspacePaths(workspaceDir: string, signal?: AbortSignal,
   for (const repository of repositories) {
     signal?.throwIfAborted()
     const cwd = join(root, repository)
+    if (hardExcludeMatchers.some(pattern => pattern.test(relative(root, cwd)))) continue
     let files: string[]
     try {
       files = await indexedPaths(Buffer.from(cwd, "latin1"), signal, diagnostics)
@@ -250,13 +262,16 @@ async function trackedWorkspacePaths(workspaceDir: string, signal?: AbortSignal,
       signal?.throwIfAborted()
       const parts = file.split("/")
       if (parts.some(part => !part || part === "." || part === ".." || part === ".git")) continue
-      if (parts.some((part, i) => part.startsWith(".env.") && (part !== ".env.example" || i !== parts.length - 1))) continue
       const path = join(cwd, file)
       const target = relative(root, path)
-      if (hardExcludeMatchers.some(pattern => pattern.test(target))) continue
+      if (target === nativeStateEntry || runtimeExcludeMatchers.some(pattern => pattern.test(target))) continue
       const bytes = Buffer.from(path, "latin1")
       try {
-        if ((await lstat(bytes)).isFile() && bytes.equals(await realpath(bytes, { encoding: "buffer" }))) {
+        const info = await lstat(bytes)
+        if (!info.isFile() && !info.isSymbolicLink()) continue
+        // tar stores a symlink itself, so only its parent directory must not be reached through one.
+        const resolved = info.isSymbolicLink() ? Buffer.from(dirname(path), "latin1") : bytes
+        if (resolved.equals(await realpath(resolved, { encoding: "buffer" }))) {
           tracked.add(`./${target}`)
         }
       } catch (error) {
@@ -569,8 +584,6 @@ export async function createWorkspaceBundle<T>(
       agentIsolation ? "-" : outPath,
       ...(hasNativeState ? ["-C", directory, nativeStateEntry] : []),
       ...(notice ? ["-C", directory, omissionsEntry] : []),
-      ...excludeArgs,
-      "--exclude=./" + nativeStateEntry,
       "--ignore-failed-read",
       "-C",
       workspaceDir,
@@ -578,8 +591,10 @@ export async function createWorkspaceBundle<T>(
         ...(replaceNotice ? ["--exclude", `./${omissionsEntry}`, "--exclude", omissionsEntry] : []),
         ...omit.flatMap(output => ["--exclude", `./${outputPath(output)}`, "--exclude", outputPath(output)]),
         "--no-anchored"] : []),
-      // GNU tar applies exclusions to subsequent inputs; hard exclusions apply to both.
+      // GNU tar applies exclusions to subsequent inputs, so the tracked files listed first are all kept.
       "--no-recursion", "--null", "-T", agentIsolation ? "-" : manifest, "--recursion",
+      ...excludeArgs,
+      "--exclude=./" + nativeStateEntry,
       ...[".env.*", ...ambiguousNames].flatMap(pattern => ["--exclude", pattern]),
       ...new Set(targets),
     ]

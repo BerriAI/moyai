@@ -18,8 +18,15 @@ import type {
   ComputerAction,
   ComputerState,
   DesktopSignInRequest,
+  McpAuthorizationRequest,
+  McpCallbackSettings,
+  McpConnection,
+  McpConsent,
   CatalogConnector,
+  GatewayAgent,
   GatewayMcpServer,
+  A2AGatewayOptionsInput,
+  A2AGatewayOptionsView,
   GatewayOptionsInput,
   GatewayOptionsView,
   GatewaySettingsInput,
@@ -28,6 +35,8 @@ import type {
   GitHubStatus,
   HarnessEntry,
   KnowledgeResult,
+  KnowledgeSkip,
+  KnowledgeSkips,
   LiveSessionWake,
   ManualBoardStage,
   ReasoningEffort,
@@ -101,6 +110,7 @@ export interface GitProviderAdminInput {
 }
 
 export interface ModelItem {
+  harnessIds?: string[]
   id: string
   provider: string
   /** True for LiteLLM auto routers, which pick the underlying model per request. */
@@ -215,6 +225,12 @@ export const api = {
     req<{ user: MoyaiUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
   desktopSignIn: (request: DesktopSignInRequest) =>
     req<{ url: string }>("/api/auth/desktop", { method: "POST", body: JSON.stringify(request) }),
+  mcpConsent: (request: McpAuthorizationRequest) =>
+    req<McpConsent>("/api/mcp/oauth/consent", { method: "POST", body: JSON.stringify({ request }) }),
+  decideMcpConsent: (request: McpAuthorizationRequest, approved: boolean) =>
+    req<{ url: string }>("/api/mcp/oauth/consent", { method: "POST", body: JSON.stringify({ request, approved }) }),
+  mcpConnections: () => req<{ connections: McpConnection[] }>("/api/mcp/connections"),
+  disconnectMcp: (id: string) => req<{ ok: boolean }>(`/api/mcp/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   personalGateway: () => req<{ enabled: boolean; connected: boolean; revision: string; url: string }>("/api/settings/gateway-key"),
   changeGatewayKey: (accountId: string, revision: string, token?: string) =>
     req<{ connected: boolean; modelCount?: number }>("/api/settings/gateway-key", {
@@ -223,6 +239,8 @@ export const api = {
   team: () => req<TeamView>("/api/settings/team"),
   saveResponsePreference: (accountId: string, text: string | null) =>
     req<{ responsePreference: string | null }>("/api/me/response-preference", { method: "PUT", body: JSON.stringify({ accountId, text }) }),
+  saveKnowledgeSkip: (accountId: string, change: KnowledgeSkip) =>
+    req<{ knowledgeSkips: KnowledgeSkips }>("/api/me/knowledge-skips", { method: "PUT", body: JSON.stringify({ accountId, change }) }),
   saveSessionPreference: (accountId: string, choice: SessionPreference | null) =>
     req<{ sessionPreference: SessionPreference | null }>("/api/me/session-preference", { method: "PUT", body: JSON.stringify({ accountId, choice }) }),
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
@@ -280,6 +298,9 @@ export const api = {
   telemetrySettings: () => req<TelemetrySettingsView>("/api/admin/settings/telemetry"),
   saveTelemetrySettings: (enabled: boolean) =>
     req<TelemetrySettingsView>("/api/admin/settings/telemetry", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  mcpCallbacks: () => req<McpCallbackSettings>("/api/admin/settings/mcp-callbacks"),
+  saveMcpCallbacks: (body: McpCallbackSettings) =>
+    req<McpCallbackSettings>("/api/admin/settings/mcp-callbacks", { method: "PUT", body: JSON.stringify(body) }),
   postHogSettings: () => req<PostHogSettingsView>("/api/admin/settings/posthog"),
   savePostHogSettings: (body: { enabled: boolean; host: string; projectKey?: string | null }) =>
     req<PostHogSettingsView>("/api/admin/settings/posthog", { method: "PUT", body: JSON.stringify(body) }),
@@ -297,7 +318,11 @@ export const api = {
   saveGatewayOptions: (body: GatewayOptionsInput) =>
     req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "PUT", body: JSON.stringify(body) }),
   resetGatewayOptions: () => req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "DELETE" }),
-  startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
+  a2aGatewayOptions: () => req<A2AGatewayOptionsView>("/api/admin/settings/a2a-gateway"),
+  saveA2AGatewayOptions: (body: A2AGatewayOptionsInput) =>
+    req<A2AGatewayOptionsView>("/api/admin/settings/a2a-gateway", { method: "PUT", body: JSON.stringify(body) }),
+  resetA2AGatewayOptions: () => req<A2AGatewayOptionsView>("/api/admin/settings/a2a-gateway", { method: "DELETE" }),
+  startGatewayLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/litellm/start", { method: "POST", signal }),
   startOidcLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/oidc/start", { method: "POST", signal }),
   logout: async () => {
     signingOut = true
@@ -452,7 +477,7 @@ export const api = {
   switchHarness: (sessionId: string, harnessId: string, modelId?: string, fallbackModelId?: string) =>
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(sessionId)}/switch-harness`, {
       method: "POST",
-      body: JSON.stringify({ harnessId, modelId, fallbackModelId }),
+      body: JSON.stringify({ harnessId, modelId, fallbackModelId, inPlace: true }),
     }),
   decideApproval: (approvalId: string, approved: boolean, always = false) =>
     req<{ approval: Approval }>(`/api/approvals/${approvalId}/decide`, {
@@ -581,7 +606,7 @@ export const api = {
     }).then(slackChanged),
   /** AgentChat surfaces with the shared linking routes, such as Microsoft Teams. 404 when the surface is off. */
   chatSurfaceStatus: (surface: string) =>
-    req<{ available: boolean; linked: boolean }>(`/api/integrations/${encodeURIComponent(surface)}`),
+    req<{ available: boolean; linked: boolean; openUrl?: string }>(`/api/integrations/${encodeURIComponent(surface)}`),
   chatSurfaceSharing: (surface: string, sessionId: string) =>
     req<{ shared: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/sessions/${encodeURIComponent(sessionId)}`),
   linkChatSurface: (surface: string, code: string, allowTools: boolean) =>
@@ -598,6 +623,7 @@ export const api = {
     req<{ ok: true; resuming: boolean }>("/api/integrations/slack/profile-link", {
       method: "POST", body: JSON.stringify({ token, allowTools }),
     }).then(slackChanged),
+  listGatewayAgents: () => req<{ agents: GatewayAgent[] }>("/api/integrations/agents"),
   listGatewayMcps: (signal?: AbortSignal, botId?: string) =>
     req<{ mcps: GatewayMcpServer[]; catalog?: CatalogConnector[]; dashboardUrl?: string; connectUrl?: string }>(
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),

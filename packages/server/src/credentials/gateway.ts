@@ -4,8 +4,20 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
 import { automationCreator, humanRunPrincipal } from "./grants.js"
 
+export function adminMcpSession(run: Run, session: Session) {
+  return !session.botId && !session.unpersonalized && session.userId === run.initiatorUserId &&
+    (run.initiatorSource === "web" || run.initiatorSource === "slack" || run.initiatorSource === "teams")
+}
+
 export class GatewayCredentials {
   constructor(private readonly store: Store, private readonly gateway: LiteLLMGateway) {}
+
+  // Only the caller's personal key or signed-in identity, never the service credential.
+  delegationRequest(userId: string, revision: string) {
+    const login = this.gateway.login
+    if (!login?.connectorRequest) return undefined
+    return (path: string, init: RequestInit) => login.connectorRequest!(userId, path, init, revision)
+  }
 
   async forTurn(run: Run, session: Session, traceparent: string, tools: boolean, revision?: string,
     skills?: Parameters<LiteLLMGateway["runnerAccess"]>[5], mcp?: Parameters<LiteLLMGateway["runnerAccess"]>[6]) {
@@ -25,7 +37,7 @@ export class GatewayCredentials {
       const access = await this.gateway.runnerAccess(run.initiatorUserId ?? null, run.id, traceparent, tools, undefined, skills, "automation")
       if (access.teamId !== creator.teamId) return service
       return {
-        ...service, gatewayMcpToken: access.gatewayMcpToken, gatewayImageToken: access.gatewayImageToken,
+        ...service, gatewayRevision: access.gatewayRevision, gatewayMcpToken: access.gatewayMcpToken, gatewayImageToken: access.gatewayImageToken,
         gatewayScriptToken: access.gatewayScriptToken, skills: access.skills,
       }
     } catch (error) {

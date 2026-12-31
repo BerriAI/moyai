@@ -4,6 +4,7 @@ import type { OrchestrationToolErrorClass, Run, Session } from "@moyai/shared"
 import { GitHubAccessError } from "../github.js"
 import type { SessionPullRequest, Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
+import { BotPolicy } from "./bot-policy.js"
 import { ownerFollowupKey } from "./tasks.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
@@ -71,6 +72,29 @@ function nextTime(expression: string, timezone: string, now: Date) {
 function summary({ id, prompt, dueAt, cron, timezone, watch, slack }: SessionWake) {
   return { id, prompt, dueAt, cron, timezone, watch, destination: slack ? "slack" : "session" }
 }
+
+/** Whether this is the owner's own conversation, whose authorized timers and results keep its access. */
+export async function sessionKeepsAccess(store: Store, session: Session) {
+  return !session.taskKey && !session.automationId && !session.parentSessionId
+    && (session.botId ? (await BotPolicy.load(store, session))?.keepsOwnerAccessOnScheduledWake === true : !session.isBotChat)
+}
+
+// A timer or cron wake replays a request the owner authorized in their own
+// conversation, so it keeps that conversation's access. A GitHub watch fires
+// on untrusted external events, task sessions carry delegated authority, and
+// timers minted by restricted background turns carry no owner authority, so
+// those wakes stay restricted. Timers chained from an authorized wake keep it.
+export async function wakeKeepsAccess(store: Store, session: Session, wake: SessionWake) {
+  return !wake.watch && !wake.connectorId && wake.authorized === true && await sessionKeepsAccess(store, session)
+}
+
+/** Moyai tools a turn with the owner's access has here. An unpersonalized chat leaves out the rest on every turn. */
+export const ownerTools = (session: Pick<Session, "unpersonalized">) =>
+  session.unpersonalized ? "pull request or scheduling tools" : "pull request, Slack, scheduling or session tools"
+
+const restrictedWakeNotice = (session: Session) => `This wake will run without the owner's access: no ${ownerTools(session)}, so it cannot schedule another check. `
+  + "Only timers scheduled in the owner's own conversation, from a turn that has the owner's access, keep it; GitHub watches never do. "
+  + "If the task needs those tools, tell the owner now and ask them to reply here."
 
 /** When a quiet session will next resume by itself. Goal ticks already show as the goal's own state. */
 export function nextCheckIn(wakes: SessionWake[]): string | undefined {
@@ -206,6 +230,9 @@ export class SessionWakes {
 
   private save(session: Session, run: Run, prompt: string, trigger: Pick<SessionWake, "cron" | "timezone" | "watch" | "dueAt" | "delaySeconds">) {
     return this.edit(session, run, async (tx, rows, slack, authorized) => {
+      const saved = async (wake: SessionWake) => ({
+        ...summary(wake), ...(!await wakeKeepsAccess(tx, session, wake) && { notice: restrictedWakeNotice(session) }),
+      })
       const existing = rows.find(w => !!w.slack === !!slack && w.prompt === prompt && w.cron === trigger.cron && w.timezone === trigger.timezone &&
         (trigger.watch ? w.watch?.repository === trigger.watch.repository && w.watch.prNumber === trigger.watch.prNumber &&
           w.watch.event === trigger.watch.event && w.watch.checkName === trigger.watch.checkName &&
@@ -219,14 +246,14 @@ export class SessionWakes {
           existing.originRunId = run.id
           await tx.saveWake(existing)
         }
-        return summary(existing)
+        return saved(existing)
       }
       const wake: SessionWake = {
         id: randomUUID(), sessionId: session.id, userId: session.userId, teamId: session.teamId,
         originRunId: run.id, slack, prompt, ...trigger, ...(authorized && { authorized }),
       }
       await tx.saveWake(wake)
-      return summary(wake)
+      return saved(wake)
     })
   }
 

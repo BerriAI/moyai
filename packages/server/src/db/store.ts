@@ -1,10 +1,11 @@
 import type { SessionFolder } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
+import { assertSnapshot } from "./snapshot.js"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import type { Goal, GoalState } from "../runtime/goals.js"
@@ -134,9 +135,12 @@ type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt" | "a
 
 interface ConversationMessage {
   seq: number
-  role: "user" | "assistant"
+  /** "error" is a turn that failed; its text is the failure the owner saw in place of a reply. */
+  role: "user" | "assistant" | "error"
   text: string
   at: string
+  /** A wake or delegated result the platform queued. Its text is not something the person just typed. */
+  automatic?: true
 }
 
 export interface SessionTextMatch {
@@ -237,11 +241,14 @@ export interface Store {
   /** Pins a session in one person's sidebar. Pinning or unpinning someone else's session also joins it. */
   pinSession(id: string, userId: string, pinned: boolean): Promise<boolean>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
-  searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
+  /** Matches by title or conversation text, most recently active first, optionally only those active at or after `activeSince`. */
+  searchSessions(userId: string, query: string, limit: number, activeSince?: string): Promise<SessionTextMatch[]>
   /** Makes a bot's past sessions for this user, and the sessions those started, incognito. */
   hideBotSessions(botId: string, userId: string): Promise<void>
   /** Newest first, excluding non-conversation events. */
   conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number): Promise<ConversationMessage[]>
+  /** The last assistant message one run wrote, cut to `maxChars`, or null when it wrote none. */
+  runReply(sessionId: string, runId: string, maxChars: number): Promise<string | null>
   updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive?: boolean): Promise<Session | null>
   /** Clears what the agent asked for, unless it has since asked for something else. */
   acknowledgeAsk(id: string, ask: string): Promise<void>
@@ -1398,19 +1405,31 @@ export class PostgresStore implements Store {
 
   async conversationPage(sessionId: string, beforeSeq: number | undefined, limit: number, maxChars: number) {
     const result = await this.db.execute(sql`
-      SELECT seq, CASE WHEN kind = 'user_message' THEN 'user' ELSE 'assistant' END AS role,
-             left(payload->>'text', ${maxChars}) AS text, created_at
+      SELECT seq, CASE kind WHEN 'user_message' THEN 'user' WHEN 'error' THEN 'error' ELSE 'assistant' END AS role,
+             left(CASE WHEN kind = 'error' THEN payload->>'message' ELSE payload->>'text' END, ${maxChars}) AS text, created_at,
+             kind = 'user_message' AND payload->'automatic' = 'true'::jsonb AS automatic
       FROM session_events
       WHERE session_id = ${sessionId}
         ${beforeSeq === undefined ? sql`` : sql`AND seq < ${beforeSeq}`}
-        AND kind IN ('user_message', 'assistant_message') AND jsonb_typeof(payload->'text') = 'string'
+        AND ((kind IN ('user_message', 'assistant_message') AND jsonb_typeof(payload->'text') = 'string')
+          OR (kind = 'error' AND jsonb_typeof(payload->'message') = 'string'))
       ORDER BY seq DESC LIMIT ${limit}`)
     return result.rows.map(row => ({
       seq: Number(row.seq), role: row.role as ConversationMessage["role"], text: String(row.text), at: toIso(row.created_at as Date),
+      ...(row.automatic === true && { automatic: true as const }),
     }))
   }
 
-  async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {
+  async runReply(sessionId: string, runId: string, maxChars: number) {
+    const result = await this.db.execute(sql`
+      SELECT left(payload->>'text', ${maxChars}) AS text FROM session_events
+      WHERE session_id = ${sessionId} AND run_id = ${runId}
+        AND kind = 'assistant_message' AND jsonb_typeof(payload->'text') = 'string'
+      ORDER BY seq DESC LIMIT 1`)
+    return result.rows.length ? String(result.rows[0].text) : null
+  }
+
+  async searchSessions(userId: string, query: string, limit: number, activeSince?: string): Promise<SessionTextMatch[]> {
     const pattern = likePattern(query)
     // Drizzle drops column qualifiers in single-table projections. Keep the
     // outer sessions.id explicit so it never resolves to session_events.id.
@@ -1424,8 +1443,13 @@ export class PostgresStore implements Store {
     const rows = await this.db
       .select({ ...getTableColumns(sessionsTable), match })
       .from(sessionsTable)
-      .where(and(eq(sessionsTable.userId, userId), sql`(${sessionsTable.title} ILIKE ${pattern} OR ${match} IS NOT NULL)`))
-      .orderBy(desc(sessionsTable.updatedAt))
+      .where(and(
+        eq(sessionsTable.userId, userId),
+        activeSince ? gte(sessionsTable.lastActiveAt, new Date(activeSince)) : undefined,
+        sql`(${sessionsTable.title} ILIKE ${pattern} OR ${match} IS NOT NULL)`,
+      ))
+      // The id breaks ties so a caller paging with a larger limit sees a stable order.
+      .orderBy(desc(sessionsTable.lastActiveAt), desc(sessionsTable.id))
       .limit(limit)
     return rows.map(({ match, ...row }) => ({ session: mapSession(row), match }))
   }
@@ -1802,10 +1826,10 @@ export class PostgresStore implements Store {
       INSERT INTO session_events (id, session_id, seq, kind, payload, created_at)
       SELECT ${targetId} || ':' || seq, ${targetId}, row_number() OVER (ORDER BY seq),
         kind, CASE WHEN kind IN ('assistant_message', 'assistant_delta') THEN payload || jsonb_build_object(
-          'harnessId', COALESCE(payload->>'harnessId', ${source.harnessId}::text),
+          'harnessId', COALESCE(payload->>'harnessId', author.harness_id, ${source.harnessId}::text),
           'harnessName', COALESCE(payload->>'harnessName', CASE
-            WHEN COALESCE(payload->>'harnessId', ${source.harnessId}::text) = ${source.harnessId}
-            THEN ${harnessName}::text ELSE payload->>'harnessId' END)
+            WHEN COALESCE(payload->>'harnessId', author.harness_id, ${source.harnessId}::text) = ${source.harnessId}
+            THEN ${harnessName}::text ELSE COALESCE(payload->>'harnessId', author.harness_id) END)
         ) || CASE WHEN kind = 'assistant_delta' AND run_id IS NOT NULL AND EXISTS (
           SELECT 1 FROM session_events completed
           WHERE completed.session_id = original.session_id AND completed.run_id = original.run_id
@@ -1814,6 +1838,8 @@ export class PostgresStore implements Store {
         || CASE WHEN run_id IS NOT NULL THEN jsonb_build_object('sourceRunId', run_id) ELSE '{}'::jsonb END,
         created_at
       FROM session_events original
+      LEFT JOIN (SELECT id AS author_run, harness_id FROM runs WHERE session_id = ${source.id}) author
+        ON author.author_run = original.run_id
       WHERE session_id = ${source.id} AND seq <= ${source.latestEventSeq}
         AND kind IN (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)})
     `)
@@ -2553,6 +2579,52 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  /** Data only: local persistence never saves promises, listeners or in-flight ownership claims. */
+  snapshot() {
+    return {
+      folders: this.folders,
+      grants: this.grants,
+      attempt: this.attempt,
+      lastAttempts: this.lastAttempts,
+      sessions: this.sessions,
+      runs: this.runs,
+      runTimings: this.runTimings,
+      runGitHubDenials: this.runGitHubDenials,
+      runApiDenials: this.runApiDenials,
+      sidebarMessages: this.sidebarMessages,
+      memberPins: this.memberPins,
+      events: this.events,
+      images: this.images,
+      localHandoffs: this.localHandoffs,
+      approvals: this.approvals,
+      bots: this.bots,
+      outcomes: this.outcomes,
+      outcomeData: this.outcomeData,
+      outcomeCounts: this.outcomeCounts,
+      outcomePosts: this.outcomePosts,
+      automations: this.automations,
+      connections: this.connections,
+      sandboxPlugins: this.sandboxPlugins,
+      webhooks: this.webhooks,
+      wakes: this.wakes,
+      goals: this.goals,
+      pullRequests: this.pullRequests,
+      users: this.users,
+      settings: this.settings,
+      consumedPreviewTickets: this.consumedPreviewTickets,
+      attachments: this.attachments.snapshot(), media: this.media.snapshot(),
+    }
+  }
+
+  restore(snapshot: unknown) {
+    assertSnapshot(this.snapshot(), snapshot)
+    const { attachments, media, ...data } = snapshot
+    this.attachments.restore(attachments)
+    this.media.restore(media)
+    Object.assign(this, data)
+  }
+
+
   async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
     return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
   }
@@ -2889,16 +2961,31 @@ export class MemoryStore implements Store {
     for (let i = events.length - 1; i >= 0 && page.length < limit; i--) {
       const { seq, kind, payload, createdAt } = events[i]
       if (beforeSeq !== undefined && seq >= beforeSeq) continue
-      if ((kind !== "user_message" && kind !== "assistant_message") || typeof payload.text !== "string") continue
-      page.push({ seq, role: kind === "user_message" ? "user" : "assistant", text: payload.text.slice(0, maxChars), at: createdAt })
+      // A failed turn ends in an error event instead of a reply, so it is part of the conversation.
+      const text = kind === "error" ? payload.message : kind === "user_message" || kind === "assistant_message" ? payload.text : undefined
+      if (typeof text !== "string") continue
+      page.push({
+        seq, role: kind === "user_message" ? "user" : kind === "error" ? "error" : "assistant", text: text.slice(0, maxChars), at: createdAt,
+        ...(kind === "user_message" && payload.automatic === true && { automatic: true as const }),
+      })
     }
     return page
   }
 
-  async searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]> {
+  async runReply(sessionId: string, runId: string, maxChars: number) {
+    const text = this.events.get(sessionId)?.findLast(event => event.runId === runId && event.kind === "assistant_message"
+      && typeof event.payload.text === "string")?.payload.text
+    return typeof text === "string" ? text.slice(0, maxChars) : null
+  }
+
+  async searchSessions(userId: string, query: string, limit: number, activeSince?: string): Promise<SessionTextMatch[]> {
     const needle = query.toLowerCase()
     const results: SessionTextMatch[] = []
-    for (const session of await this.listSessions(userId)) {
+    const since = activeSince ? Date.parse(activeSince) : undefined
+    const sessions = (await this.listSessions(userId))
+      .filter(session => since === undefined || Date.parse(session.lastActiveAt) >= since)
+      .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt) || b.id.localeCompare(a.id))
+    for (const session of sessions) {
       if (results.length >= limit) break
       const match = (this.events.get(session.id) ?? []).findLast(e =>
         (sessionSearchKinds as readonly string[]).includes(e.kind) &&
@@ -3157,7 +3244,8 @@ export class MemoryStore implements Store {
         if (bytes) await this.saveImage(targetId, payload.name, Buffer.from(bytes))
       }
       if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
-        const harnessId = String(payload.harnessId ?? source.harnessId)
+        const author = event.runId ? this.runs.get(event.runId) : undefined
+        const harnessId = String(payload.harnessId ?? (author?.sessionId === source.id ? author.harnessId : source.harnessId))
         payload = { ...payload, harnessId, harnessName: payload.harnessName ?? (harnessId === source.harnessId ? harnessName : harnessId) }
       }
       if (event.kind === "assistant_delta" && event.runId && completed.has(event.runId)) {

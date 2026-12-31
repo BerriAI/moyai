@@ -208,6 +208,45 @@ describe("delegated LiteLLM sign-in", () => {
     assert.deepEqual([me.role, me.teamId], ["admin", "finance"])
   })
 
+  it("automatically makes the local workspace's first gateway sign-in its admin", async t => {
+    const origin = "http://127.0.0.1:8787"
+    const local = { ...config, host: "127.0.0.1", publicUrl: origin, localWorkspace: true,
+      gatewayLoginRegistration: JSON.stringify({ issuer, gateway: issuer, callback: `${origin}/auth/litellm/callback`,
+        authorize: `${issuer}/authorize`, client_id: "test-client" }) }
+    const server = await createServer({ config: local })
+    t.after(() => server.close())
+    let person = "one"
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ...token, user_id: person }))
+    const signIn = async () => {
+      const start = await server.app.inject({ method: "POST", url: "/api/auth/litellm/start", headers: { origin } })
+      assert.equal(start.statusCode, 200)
+      const authorization = new URL(start.json().url)
+      const raw = start.headers["set-cookie"]
+      const flow = (Array.isArray(raw) ? raw : [raw]).find(value => value?.startsWith("moyai_gateway_login="))!
+      const callback = await server.app.inject({ url: `/auth/litellm/callback?code=code&state=${authorization.searchParams.get("state")}`,
+        cookies: { moyai_gateway_login: flow.split(";")[0]!.slice("moyai_gateway_login=".length) } })
+      assert.equal(callback.headers.location, "/")
+      const cookies = callback.headers["set-cookie"]
+      const session = (Array.isArray(cookies) ? cookies : [cookies]).find(value => value?.startsWith("moyai_session="))!
+      assert.ok(session)
+      return { moyai_session: session.split(";")[0]!.slice("moyai_session=".length) }
+    }
+    const options = (await server.app.inject({ url: "/api/auth/config" })).json()
+    assert.equal(options.localWorkspace, true)
+    assert.equal(options.setupRequired, false)
+    assert.equal((await server.app.inject({ url: "/api/me" })).statusCode, 401)
+    const first = await signIn()
+    assert.equal(await server.store.hasActiveAdmin(), true, "the callback initializes the owner before returning to the app")
+    const me = (await server.app.inject({ url: "/api/me", cookies: first })).json().user
+    assert.equal(me.role, "admin")
+    assert.equal(me.teamId, "engineering")
+    assert.equal((await server.app.inject({ url: "/api/auth/config" })).json().setupRequired, false)
+    person = "two"
+    const second = await signIn()
+    assert.equal((await server.app.inject({ url: "/api/me", cookies: second })).json().user.role, "member")
+    assert.equal((await server.store.listUsers()).filter(user => user.role === "admin").length, 1)
+  })
+
   it("resolves password accounts for background work alongside LiteLLM sign-ins", async () => {
     const store = new MemoryStore()
     const sessions = delegated(new GatewayLogin(config, store), store)
@@ -569,7 +608,7 @@ describe("delegated LiteLLM sign-in", () => {
       method: "POST", url: `/api/internal/gateway${path}`, headers: { authorization: `Bearer ${key}` }, payload: { model: "test", input: "hi", tools },
     })
     const inline = [{ type: "mcp", server_url: "litellm_proxy" }]
-    assert.equal((await infer(usual.gatewayApiKey, "/v1/responses", inline)).statusCode, 200)
+    assert.match((await infer(usual.gatewayApiKey, "/v1/responses", inline)).body, /Use this session's own Moyai tools instead/)
     assert.match((await infer(clean.gatewayApiKey, "/v1/responses", inline)).body, /Connectors are off/)
     assert.match((await infer(clean.gatewayScriptToken, "/scripts/v1/responses", inline)).body, /Connectors are off/)
     assert.equal((await infer(clean.gatewayApiKey, "/v1/responses")).statusCode, 200)
@@ -921,6 +960,8 @@ describe("delegated LiteLLM sign-in", () => {
       const resumed = await next(2)
       assert.notEqual(resumed.runId, first.runId)
       assert.ok(resumed.prompt.includes("keeps the access of the conversation"))
+      assert.equal(wake.notice, undefined)
+      assert.doesNotMatch(resumed.prompt, /without the owner's access/)
       assert.ok(resumed.gatewayMcpToken)
       assert.ok(resumed.gatewayScriptToken)
       assert.ok(resumed.skills?.token)
@@ -941,7 +982,9 @@ describe("delegated LiteLLM sign-in", () => {
         }
         await orchestrator.wakes.tick(new Date(chained.dueAt))
         const link = await next(count)
+        assert.equal(chained.notice, undefined)
         assert.ok(link.prompt.includes("keeps the access of the conversation"))
+        assert.doesNotMatch(link.prompt, /without the owner's access/)
         assert.equal(link.initiatorUserId, userId)
         assert.ok(link.gatewayMcpToken)
         assert.ok(link.skills?.token)

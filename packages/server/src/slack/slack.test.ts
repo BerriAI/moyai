@@ -15,7 +15,7 @@ import { GatewayLogin, SignInRequired } from "../gateway/login.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerSessionRoutes } from "../routes/sessions.js"
 import { registerSlackRoutes } from "../routes/slack.js"
-import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
+import { platformFailure, SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
 import { writeSessionPreference } from "../session-defaults.js"
 import { ProfileStore } from "../profiles.js"
 import { PostHogFeedback } from "../posthog-feedback.js"
@@ -135,10 +135,12 @@ async function setup(
       }
       if (params.prompt === "interrupt") {
         await store.appendEvent(params.sessionId, run.id, "status", { status: "interrupted" })
-      } else if (params.prompt === "invalid-model" || params.prompt === "invalid-request") {
+      } else if (params.prompt === "invalid-model" || params.prompt === "invalid-request" || params.prompt === "reclaimed") {
         const error = params.prompt === "invalid-model"
           ? 'Internal error: API Error: 400 litellm.BadRequestError: BedrockException - {"message":"The provided model identifier is invalid."}'
-          : "Internal error: API Error: 400 invalid messages: private request detail"
+          : params.prompt === "reclaimed" ? reclaimed
+          // A harness error that starts like a platform message must not reach Slack.
+          : "The sandbox restarted. Internal error: API Error: 400 invalid messages: private request detail"
         await store.updateRun(run.id, { status: "failed", error, finishedAt: now })
         await store.appendEvent(params.sessionId, run.id, "error", { status: "failed", message: error })
       } else {
@@ -4033,7 +4035,23 @@ test("a turn without a reply tool sends one private notice and keeps its final t
   assert.match((await send(slackEvent("fallback")))!, /Open the session in Moyai/)
 })
 
-test("a rejected model gets a private Slack recovery notice without exposing the raw gateway error", async t => {
+const reclaimed = "The sandbox was reclaimed. The next turn will restore the last checkpoint if one exists."
+
+test("only a complete platform failure message is repeated outside the session", () => {
+  const oom = "Sandbox ran out of memory (4Gi limit); the process was killed."
+  const restarted = "The sandbox restarted before a checkpoint was saved. The workspace was lost."
+  const timedOut = "The turn activity timed out. Review the workspace and any external actions before retrying."
+  for (const text of [reclaimed, oom, restarted, timedOut]) assert.equal(platformFailure(text), text)
+  for (const text of [
+    `${reclaimed} private request detail`,
+    "Sandbox ran out of memory while sending private request detail; the process was killed.",
+    "The sandbox restarted: private request detail",
+    "The turn activity timed out. private request detail",
+    "",
+  ]) assert.equal(platformFailure(text), undefined)
+})
+
+test("a failed turn's private Slack notice names the turn and gives only a cause Moyai worded", async t => {
   const { send, signIn, link, workspace, store, turns, login, starts } = await setup()
   const notices: { target: SlackTarget; text: string }[] = []
   const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
@@ -4044,7 +4062,9 @@ test("a rejected model gets a private Slack recovery notice without exposing the
   await link((await send(slackEvent("link")))!.split("`")[1], false)
   await replica.handleEvent(slackEvent("invalid-model", "channel", "U2", { ts: "1700.101" }))
   await replica.handleEvent(slackEvent("invalid-request", "channel", "U2", { ts: "1700.102" }))
-  assert.deepEqual(starts.map(start => start.prompt), ["invalid-model", "invalid-request"])
+  await replica.handleEvent(slackEvent("reclaimed", "channel", "U2", { ts: "1700.103" }))
+  assert.deepEqual(starts.map(start => start.prompt), ["invalid-model", "invalid-request", "reclaimed"])
+  const started = (await store.listRuns(starts[2].sessionId))[0].startedAt.slice(11, 16)
   assert.deepEqual(notices, [
     {
       target: { channel: "C1", threadTs: "1700.101", senderId: "U2" },
@@ -4052,7 +4072,11 @@ test("a rejected model gets a private Slack recovery notice without exposing the
     },
     {
       target: { channel: "C1", threadTs: "1700.102", senderId: "U2" },
-      text: "The task failed. Open the session in Moyai for details.",
+      text: `The task that started at ${started} UTC failed. Open the session in Moyai for details.`,
+    },
+    {
+      target: { channel: "C1", threadTs: "1700.103", senderId: "U2" },
+      text: `The task that started at ${started} UTC failed. ${reclaimed}`,
     },
   ])
 })
@@ -4395,6 +4419,38 @@ test("a refused merge reaction logs Slack's reason, except when it is already th
   reason = "missing_scope"
   await workspace.reactToMerge(session.id)
   assert.match(String(warn.mock.calls[0].arguments[0]), /missing_scope/)
+})
+
+test("a merged bot session PR gets its check mark from the bot's own app", async t => {
+  const { store, receiver, workspace, starts, confirm } = await pendingLink(t)
+  const settings = (await receiver.current())!
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-1257", ownerId: user.id, name: "Docs Bot", harnessId: "codex", createdAt: now, updatedAt: now,
+  }))
+  const key = `slack:managed:${settings.installation}:${bot.id}`
+  const box = new SecretBox(config.sessionSecret)
+  await store.updateGatewayGrant(key, async () => box.seal(key, {
+    botUserId: "U42", appId: "A42", botToken: "test-managed", name: bot.name,
+  }))
+  const mention = slackEvent("ship it", "channel", "U2", { ts: "1700.102", threadTs: "1700.101" })
+  await receiver.handleEvent({
+    ...mention, api_app_id: "A42", event: { ...mention.event, text: "<@U42> ship it" },
+  }, settings, bot.id)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(await confirm(), true)
+  assert.equal(starts.length, 1)
+  assert.equal((await store.getSession(starts[0].sessionId))?.botId, bot.id)
+  const reactions: Array<{ token?: string; args: unknown }> = []
+  t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: unknown) {
+    if (method === "reactions.add") reactions.push({ token: this.token, args })
+    return { ok: true }
+  })
+  await workspace.reactToMerge(starts[0].sessionId)
+  // The bot was tagged partway down the thread, so the mention gets the mark, not the root.
+  assert.deepEqual(reactions, [{
+    token: "test-managed", args: { channel: "C1", timestamp: "1700.102", name: "white_check_mark" },
+  }])
 })
 
 test("a tagged sleep silently pauses just this thread until the next mention", async t => {
@@ -4760,6 +4816,22 @@ test("the signed Slack webhook routes a mention to the model command even if the
   assert.equal(starts.length, 1)
   assert.equal(delivered.length, 1)
   assert.match(delivered[0].text, /model `anthropic\/claude-fable-5`/)
+})
+
+test("Slack switches harnesses in the same session and keeps the thread there", async t => {
+  const { starts, send, reply, store, turns, sessions } = await sharedThread(t)
+  const id = starts[0].sessionId
+  turns.switchHarness = sessions.switchHarness.bind(sessions)
+  for (const run of await store.listRuns(id)) await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+  await store.updateSession(id, { status: "idle" })
+  const result = await send(reply("1700.101", "!harness codex", "U2"))
+  assert.match(result!, /Switched to Codex/)
+  assert.doesNotMatch(result!, /linked session/)
+  assert.equal((await store.getSession(id))?.harnessId, "codex")
+  assert.equal((await store.listSessions()).length, 1)
+  await send(reply("1700.102", "continue here", "U2", "message"))
+  assert.equal(starts.length, 2)
+  assert.equal(starts.at(-1)?.sessionId, id)
 })
 
 test("the owner can switch the agent and the thread follows the linked session", async t => {
@@ -6138,6 +6210,151 @@ test("!pin works in a DM session and asks for a session when there is none", asy
   assert.equal((await store.getSession(starts.at(-1)!.sessionId))!.pinned, true)
   assert.equal((await store.getSession(starts[0].sessionId))!.pinned, undefined)
   assert.equal(starts.length, 2)
+})
+
+// Uses the same interruptSession as the web app's Stop task, up to the request the runner receives.
+async function stoppable(t: import("node:test").TestContext, ctx: Awaited<ReturnType<typeof sharedThread>>, sessionId = ctx.starts[0].sessionId) {
+  const { store, turns, sessions } = ctx
+  turns.interruptSession = sessions.interruptSession.bind(sessions)
+  const [run] = await store.listRuns(sessionId)
+  await store.updateSession(sessionId, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example" })
+  await store.updateRun(run.id, { status: "running", finishedAt: null })
+  const stops: string[] = []
+  t.mock.method(globalThis, "fetch", async (url: string | URL) => {
+    stops.push(new URL(url).pathname)
+    await store.updateRun(run.id, { status: "interrupted", finishedAt: new Date().toISOString() })
+    return Response.json({ ok: true })
+  })
+  const restart = () => store.updateRun(run.id, { status: "running", finishedAt: null })
+  return { stops, restart, path: `/turns/${run.id}/interrupt` }
+}
+
+test("!stop interrupts the running task for its owner and for a teammate who may steer", async t => {
+  const ctx = await sharedThread(t)
+  const { send, reply, starts } = ctx
+  const { stops, restart, path } = await stoppable(t, ctx)
+  assert.equal(await send(reply("1700.110", "!stop", "U2", "message")), "Stopping the task.")
+  await restart()
+  assert.equal(await send(reply("1700.111", "/stop", "U3")), "Stopping the task.")
+  assert.deepEqual(stops, [path, path])
+  assert.match((await send(reply("1700.112", "!stop")))!, /Nothing is running here/)
+  assert.deepEqual(stops, [path, path])
+  assert.equal(starts.length, 1)
+})
+
+test("!stop is refused without steering access", async t => {
+  const ctx = await sharedThread(t)
+  const { send, reply, starts, workspace, installation, controls } = ctx
+  const { stops, path } = await stoppable(t, ctx)
+  controls.member = false
+  assert.match((await send(reply("1700.110", "!stop")))!, /can’t steer/)
+  controls.member = true
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  assert.match((await send(reply("1700.111", "!stop")))!, /can’t steer/)
+  assert.match((await send(reply("1700.112", "!stop", "U3", "message")))!, /can’t steer/)
+  assert.deepEqual(stops, [])
+  await send(reply("1700.113", "allow <@U3>", "U2"))
+  assert.equal(await send(reply("1700.114", "!stop")), "Stopping the task.")
+  assert.deepEqual(stops, [path])
+  assert.equal(starts.length, 1)
+})
+
+test("!stop says when nothing is running or the stop fails, and starts no session", async t => {
+  const ctx = await sharedThread(t)
+  const { send, reply, starts } = ctx
+  assert.match((await send(reply("1700.110", "!stop", "U2")))!, /Nothing is running here/)
+  assert.match((await send(slackEvent("!stop", "channel", "U2", { ts: "1800.100" })))!, /Nothing is running here/)
+  assert.match((await send(slackEvent("!stop", "im", "U2")))!, /Nothing is running here/)
+  assert.equal(starts.length, 1)
+  await stoppable(t, ctx)
+  const failed = "I couldn’t stop the task. Try again, or use Stop task in Moyai."
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("private runner detail") })
+  assert.equal(await send(reply("1700.111", "!stop", "U2")), failed)
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ok: false }))
+  assert.equal(await send(reply("1700.112", "!stop", "U2")), failed)
+})
+
+test("a !stop repeated because its reply was not delivered cannot stop a newer task", async t => {
+  const ctx = await sharedThread(t)
+  const { send, reply, workspace } = ctx
+  const { stops, restart, path } = await stoppable(t, ctx)
+  const stop = reply("1700.110", "!stop", "U2")
+  const post = t.mock.method(workspace as unknown as { deliverEphemeral(): Promise<void> }, "deliverEphemeral",
+    async () => { throw new Error("Slack is unavailable") })
+  await assert.rejects(workspace.handleEvent(stop), /Slack is unavailable/)
+  post.mock.restore()
+  await restart()
+  assert.match((await send(stop))!, /already handled that stop/)
+  assert.deepEqual(stops, [path])
+  assert.equal(await send(reply("1700.111", "!stop", "U2")), "Stopping the task.")
+})
+
+test("!stop works in a DM task's thread", async t => {
+  const ctx = await sharedThread(t)
+  const { send, starts } = ctx
+  const dm = slackEvent("start here", "im", "U2")
+  await send(dm)
+  const { stops, path } = await stoppable(t, ctx, starts[1].sessionId)
+  assert.equal(await send(slackEvent("!stop", "im", "U2", { threadTs: dm.event.ts })), "Stopping the task.")
+  assert.deepEqual(stops, [path])
+})
+
+test("!stop does not wait behind a follow-up that is waiting for the same task", { timeout: 5000 }, async t => {
+  const ctx = await sharedThread(t)
+  const { send, reply, store, starts, workspace } = ctx
+  const { stops, path } = await stoppable(t, ctx)
+  await store.updateSession(starts[0].sessionId, { status: "waiting_approval" })
+  const waiting = workspace.handleEvent(reply("1700.110", "then do this", "U2"))
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(starts.length, 1)
+  assert.equal(await send(reply("1700.111", "!stop", "U2")), "Stopping the task.")
+  assert.deepEqual(stops, [path])
+  await store.updateSession(starts[0].sessionId, { status: "idle" })
+  await waiting
+  assert.equal(starts.length, 2)
+})
+
+test("Slack's stop button takes the same path, once per press, and refreshes the thread status", async t => {
+  const ctx = await sharedThread(t)
+  const { send, reply, workspace, delivered, installation, root, starts } = ctx
+  const { stops, restart, path } = await stoppable(t, ctx)
+  const statuses: string[] = []
+  t.mock.method(workspace as unknown as { setStatus(...args: string[]): Promise<void> }, "setStatus",
+    async (_token: string, channel: string, threadTs: string, status: string) => { statuses.push(`${channel}:${threadTs}:${status}`) })
+  const app = Fastify()
+  registerSlackRoutes(app, config, workspace)
+  t.after(() => app.close())
+  // The payload from https://docs.slack.dev/reference/events/agent_session_stopped/
+  const press = async (ts: string, sender: string) => {
+    const before = statuses.length
+    const body = JSON.stringify({ type: "event_callback", team_id: "T1", event_id: "Ev1", event: {
+      type: "agent_session_stopped", channel: "C1", thread_ts: root, user: sender, event_ts: ts, streaming_message_ts: [] } })
+    const result = await app.inject({ method: "POST", url: "/hooks/slack/events",
+      headers: signSlackBody(appCreds.signingSecret, body), payload: body })
+    assert.equal(result.statusCode, 200)
+    for (let i = 0; i < 50 && statuses.length === before; i++) await new Promise(resolve => setTimeout(resolve, 5))
+    return delivered.at(-1)
+  }
+  const log = t.mock.method(console, "info", (_line: string) => {})
+  const pressed = await press("1700.110", "U3")
+  const events = log.mock.calls.map(call => JSON.parse(call.arguments[0])).filter(line => line.message === "Slack inbox decision")
+  assert.ok(events.length && events.every(line => line["slack.event.type"] === "agent_session_stopped"))
+  log.mock.restore()
+  assert.equal(pressed?.text, "Stopping the task.")
+  assert.deepEqual(pressed?.target, { channel: "C1", threadTs: root, senderId: "U3" })
+  assert.deepEqual(statuses, [`C1:${root}:`])
+  await restart()
+  await press("1700.110", "U3")
+  assert.deepEqual(stops, [path], "a redelivered press must not stop a newer task")
+  // Muting replies must not disable the button, and pressing it must not unmute the thread.
+  await send(reply("1700.111", "sleep", "U2"))
+  assert.equal((await press("1700.112", "U2"))?.text, "Stopping the task.")
+  assert.equal(await workspace.steering.asleep(installation, "C1", root), true)
+  await restart()
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  assert.match((await press("1700.113", "U3"))!.text, /can’t steer/)
+  assert.deepEqual(stops, [path, path])
+  assert.equal(starts.length, 1)
 })
 
 test("a slow Slack holds up neither this person's own sessions nor the finished check that follows", async t => {

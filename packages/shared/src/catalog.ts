@@ -45,6 +45,20 @@ export const HarnessEntrySchema = z.object({
 })
 export type HarnessEntry = z.infer<typeof HarnessEntrySchema>
 
+/** Local harnesses can keep their existing sign-in, provider and model configuration. */
+export const NATIVE_DEFAULT_MODEL = "native-default"
+export function supportsLocalHarnessAuth(harness: Pick<HarnessEntry, "id" | "command" | "args">): boolean {
+  const launch: Record<string, { commands: string[]; args: string[] }> = {
+    "claude-code": { commands: ["claude-code-acp", "claude-agent-acp"], args: [] },
+    codex: { commands: ["codex-acp"], args: [] },
+    antigravity: { commands: ["agy"], args: ["acp"] },
+    copilot: { commands: ["copilot"], args: ["--acp"] },
+  }
+  const expected = Object.hasOwn(launch, harness.id) ? launch[harness.id] : undefined
+  return Boolean(expected && expected.commands.includes(harness.command)
+    && JSON.stringify(expected.args) === JSON.stringify(harness.args))
+}
+
 export const PrepareCommands = z.array(z.string().max(8192).refine(command => command.trim().length > 0)).max(32)
 
 export const BlueprintSchema = z.object({
@@ -59,6 +73,10 @@ export const BlueprintSchema = z.object({
   cpuRequest: z.string().optional(),
   memoryLimit: z.string().default("4Gi"),
   memoryRequest: z.string().optional(),
+  // Node disk the scheduler reserves for the sandbox; unset reserves none.
+  ephemeralStorageRequest: z.string().optional(),
+  // Hard cap: the kubelet evicts a sandbox that writes more than this.
+  ephemeralStorageLimit: z.string().optional(),
   warmPoolMin: z.number().int().min(0).default(1),
   warmPoolMax: z.number().int().min(1).default(5),
   idleTimeoutSeconds: z.number().int().min(30).default(900),
