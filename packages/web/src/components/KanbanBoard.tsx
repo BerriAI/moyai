@@ -28,6 +28,7 @@ import {
 } from "lucide-react"
 import type { HarnessEntry, ManualBoardStage, ReasoningEffort, Session, SessionFolder } from "@moyai/shared"
 import { archiveAfterDays, subscribeArchiveAfter } from "../archivePreference"
+import { archivedSessionsVersion, subscribeArchivedSessions } from "../archivedSessions"
 import { Button } from "@/components/ui/button"
 import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
 import { draftSessionOptions, modelLabel, modelsForHarness, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
@@ -576,7 +577,8 @@ export function KanbanBoard({
   const archiveAfter = React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays)
   const clock = useMinuteClock()
   const unseen = React.useContext(UnseenSessions)
-  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack, clock, unseen), [sessions, folders, slack, archiveAfter, clock, unseen])
+  const filedByHand = React.useSyncExternalStore(subscribeArchivedSessions, archivedSessionsVersion, archivedSessionsVersion)
+  const allTasks = React.useMemo(() => boardTasks(sessions, folders, slack, clock, unseen), [sessions, folders, slack, archiveAfter, filedByHand, clock, unseen])
   const summary = React.useMemo(() => summarizeBoard(allTasks, folders), [allTasks, folders])
   const visibleTasks = React.useMemo(
     () => filterBoardTasks(allTasks, resolvedScope, search, harnessFilter, showArchived),
