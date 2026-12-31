@@ -195,8 +195,8 @@ const mcpSchemaRule = /^(enum|const|type|required|format|pattern|(?:min|max)(?:i
 function invalidArgumentsDetail(signal: string) {
   const first = signal.split(/[\r\n\u2028\u2029]/, 1)[0].replace(/^failed to [a-z ]{1,60}:\s*/i, "")
   if (mcpCredentialMarker.test(first)) return
-  // The path is matched whole first, so the rest is only ever what follows the last "validating" link.
-  const path = /^(?:Error:\s*)?((?:validating (?:"arguments"|root|\/[\w\/.~$-]{1,80}): )+)(.*)$/.exec(first)
+  // A validator names the root and at most one pointer, so a later "validating /...: " is caller text and is dropped.
+  const path = /^(?:Error:\s*)?(validating "arguments": validating root: (?:validating \/[\w\/.~$-]{1,80}: )?)(.*)$/.exec(first)
   const schema = path && !/^unexpected additional propert/.test(path[2]) ? path : undefined
   const line = schema ? (schema[1] + (mcpSchemaRule.exec(schema[2])?.[1] ?? "")).replace(/:\s*$/, "")
     : first.replace(/\b([A-Za-z_]\w{0,63})=(true|false)(?=[.,;)]?(?:\s|$))/g, "$1 $2")
