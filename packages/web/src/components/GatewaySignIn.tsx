@@ -2,7 +2,7 @@ import React from "react"
 import { useLocation, useNavigate } from "react-router"
 import { ArrowLeft, ArrowRight } from "lucide-react"
 import "./sign-in.css"
-import type { AuthOptions, KnowledgeSkips, Permission, SessionPreference, UserRole } from "@moyai/shared"
+import type { AuthOptions, FollowUpMode, KnowledgeSkips, Permission, SessionPreference, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
@@ -21,6 +21,7 @@ export interface GatewayAccount {
   /** Admin-set display name for the team; show it instead of the raw team id when present. */
   teamAlias?: string | null
   sessionPreference?: SessionPreference | null
+  followUpMode?: FollowUpMode | null
   responsePreference?: string | null
   knowledgeSkips?: KnowledgeSkips | null
   role: UserRole
@@ -103,10 +104,10 @@ export function GatewaySignIn({ children }: {
       }
       if (signedIn && !response?.ok) throw new Error()
       if (response?.ok) {
-        const { user, directoryId, teamAlias, sessionPreference, responsePreference, knowledgeSkips, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl } = await response.json()
+        const { user, directoryId, teamAlias, sessionPreference, followUpMode, responsePreference, knowledgeSkips, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl } = await response.json()
         if (!isCurrent()) return
         setAccount({
-          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, knowledgeSkips, signIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl, mode: config.mode,
+          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, followUpMode, responsePreference, knowledgeSkips, signIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl, mode: config.mode,
           gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
           canSignOut: config.mode === "accounts" || config.mode === "litellm",
         })

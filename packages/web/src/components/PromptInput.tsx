@@ -58,7 +58,8 @@ interface PromptInputProps {
   placement: "top" | "bottom"
   value: MessageDraft
   onChange: (draft: MessageDraft) => void
-  onSend: () => void
+  /** sendNow is true when Cmd or Ctrl was held with Enter. */
+  onSend: (sendNow: boolean) => void
   pendingSkill?: SkillRef
   onInserted: () => void
   label: string
@@ -196,7 +197,7 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
     }
     if (event.key !== "Enter") return false
     event.preventDefault()
-    if (!open || error || (items && !page?.loading)) onSend()
+    if (!open || error || (items && !page?.loading)) onSend(event.metaKey || event.ctrlKey)
     return true
   }, COMMAND_PRIORITY_HIGH))
 

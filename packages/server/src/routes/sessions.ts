@@ -39,8 +39,9 @@ import type { AgentChatRegistry } from "../agentchat/registry.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { WORKSPACE_MEDIA_TYPES } from "@moyai/shared"
 import { actingUser, getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
-import { findDirectoryUser } from "../auth/accounts.js"
+import { directoryId, findDirectoryUser } from "../auth/accounts.js"
 import { PostHogFeedback } from "../posthog-feedback.js"
+import { readFollowUpMode } from "../session-defaults.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
 import { GitHubAccessError } from "../github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
@@ -727,7 +728,10 @@ export function registerSessionRoutes(
     if (target?.unpersonalized && input.mentions?.length) return reply.code(400).send({ error: unpersonalizedMentions })
     const selection = await skills.select(user.id, input.content, input.mentions)
     const shared = await chats?.webMessage({ id, userId: user.id, teamId: user.teamId })
-    const steered = !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
+    // Someone who chose to queue their follow-ups keeps the running turn as it is, unless they ask
+    // to send this one now. A server that cannot queue would refuse the message instead, so there it still steers.
+    const queues = !input.steer && orchestrator.queuesFollowUps && await readFollowUpMode(store, directoryId(user)) === "queue"
+    const steered = !queues && !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
       modelId: input.modelId, reasoningEffort: input.reasoningEffort, onQueued: shared?.onQueued,
     })

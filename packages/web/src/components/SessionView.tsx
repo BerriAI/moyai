@@ -122,7 +122,8 @@ interface SessionViewProps {
   onChangeModel: (id: string) => void | Promise<void>
   selectedEffort?: ReasoningEffort | null
   onChangeEffort?: (effort: ReasoningEffort | null) => void | Promise<void>
-  onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
+  /** sendNow asks for this message to reach the running task even when the sender's follow-ups queue. */
+  onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles, sendNow?: boolean) => Promise<void>
   hasRuns: boolean
   onStartBacklog: (draft: NonNullable<Session["backlogDraft"]>) => Promise<void>
   onInterrupt: () => Promise<void>
@@ -356,7 +357,7 @@ export function SessionView({
     input.style.height = `${Math.min(input.scrollHeight, 240)}px`
   }, [prompt, session?.id])
 
-  const submit = async (e?: React.FormEvent) => {
+  const submit = async (e?: React.FormEvent, sendNow = false) => {
     e?.preventDefault()
     if (awaitingModels) return
     if (!acceptsSubmission(message, flags)) {
@@ -388,7 +389,7 @@ export function SessionView({
       if (local && uploads.hasFiles) throw new Error("Remove attachments before sending a command.")
       const batch = uploads.hasFiles ? await uploads.prepare() : undefined
       if (uploads.hasFiles && !batch) return
-      await onSubmitPrompt(trimmed, mentions, batch)
+      await onSubmitPrompt(trimmed, mentions, batch, sendNow)
       sent.current = { sessionId: session?.id, text: trimmed }
       composerDraft.sent(prompt)
     } catch (error) {
@@ -404,7 +405,7 @@ export function SessionView({
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
   const input = mentionsEnabled ? (
     <React.Suspense fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
-      <PromptInput ref={setEditor} botId={session?.botId ?? undefined} value={draft} placement={session ? "top" : "bottom"} onChange={composerDraft.setMessage} onSend={() => void submit()}
+      <PromptInput ref={setEditor} botId={session?.botId ?? undefined} value={draft} placement={session ? "top" : "bottom"} onChange={composerDraft.setMessage} onSend={sendNow => void submit(undefined, sendNow)}
         pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
     </React.Suspense>
   ) : (
@@ -414,7 +415,7 @@ export function SessionView({
         if (e.nativeEvent.isComposing) return
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault()
-          void submit()
+          void submit(undefined, e.metaKey || e.ctrlKey)
         } else if (e.key === "ArrowUp" && !prompt && lastSent && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
           // An empty composer recalls the last sent message, like a terminal.
           e.preventDefault()

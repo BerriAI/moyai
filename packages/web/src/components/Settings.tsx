@@ -13,6 +13,7 @@ import { HarnessLogo } from "./HarnessLogo"
 import { HarnessSettings } from "./HarnessSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
+import { FollowUpPreference } from "./FollowUpPreference"
 import { OrganizationInstructions, PersonalResponsePreferences, TeamInstructions } from "./ResponsePreferences"
 import { SearchSelect } from "./SearchSelect"
 import { SecretList } from "./SecretList"
@@ -77,7 +78,7 @@ function UsageSettings({ usageUrl, canManageGateway }: { usageUrl?: string; canM
 
 type SettingsNavItem = [SettingsSection, string, LucideIcon]
 
-export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange }: {
+export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, queuesFollowUps }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -93,6 +94,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   onProfilesChange: (profiles: SessionProfiles) => void
   onRetryProfiles: () => void
   onCatalogChange: () => Promise<void>
+  queuesFollowUps?: boolean
   collapsed: boolean
   section: SettingsSection
   peopleTab?: PeopleAccessTab
@@ -198,6 +200,8 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
           {account && <PersonalSessionDefaults key={account.id} account={account} onAccountChange={onAccountChange}
             harnesses={harnesses} defaults={defaults} defaultLoading={defaultLoading} defaultError={defaultError}
             models={models} modelLoadFailed={modelLoadFailed} profiles={profiles} profileError={profileError} />}
+          {account && <FollowUpPreference key={"follow-up:" + account.id} account={account} onAccountChange={onAccountChange}
+            queuesFollowUps={queuesFollowUps} />}
           <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
             onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />
         </div>}

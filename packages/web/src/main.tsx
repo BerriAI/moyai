@@ -797,7 +797,7 @@ function App({ account, onAccountChange }: {
       },
     )
 
-  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => {
+  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles, sendNow?: boolean) => {
     // !flag sends feedback instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
     if (expectations !== undefined) {
@@ -852,7 +852,7 @@ function App({ account, onAccountChange }: {
       const sessionId = activeSessionId
       await submitSessionMessage(sessionId, () =>
         shared ? api.sendMessage(sessionId, prompt)
-          : api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads, undefined, pendingEffort))
+          : api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads, undefined, pendingEffort, sendNow))
     }
   }
 
@@ -1197,7 +1197,7 @@ function App({ account, onAccountChange }: {
               defaultError={harnessCatalogFailed}
               models={models} modelsError={modelError} modelLoadFailed={modelLoadFailed}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
-              onCatalogChange={refreshHarnessCatalog}
+              onCatalogChange={refreshHarnessCatalog} queuesFollowUps={queuesFollowUps}
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({

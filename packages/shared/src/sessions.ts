@@ -257,6 +257,8 @@ export const SendMessageInputSchema = z.object({
   reasoningEffort: ReasoningEffortSchema.optional(),
   operationKey: z.string().optional(),
   uploadIds: UploadIds,
+  /** Send into the running turn this once, for a sender whose follow-ups otherwise queue. */
+  steer: z.boolean().optional(),
 })
 export type SendMessageInput = z.infer<typeof SendMessageInputSchema>
 
