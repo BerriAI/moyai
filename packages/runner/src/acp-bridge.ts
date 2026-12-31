@@ -606,12 +606,17 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     const moyaiApiStatus = moyaiApiErrorStatus(errorClass)
     if (moyaiApiStatus) return { reason: errorClass, type: errorClass, httpStatus: moyaiApiStatus }
     if (errorClass === "onepassword.no_match") return { reason: errorClass, type: errorClass, httpStatus: 404 }
-    if (errorClass.startsWith("onepassword.")) {
+    // The relay words its own HTTP failures with the status. Keeping it tells a
+    // gateway 5xx from a refusal that shares the class, such as a storage error.
+    const relayStatus = errorClass.startsWith("onepassword.") ? /^1Password [^\r\n]* \(HTTP (\d{3})\)\.$/
+      : errorClass.startsWith("artifact.") ? /^LiteLLM could not complete this MCP request \(HTTP (\d{3})\)\./
+      : undefined
+    if (relayStatus) {
       const header = TOOL_ERROR_CLASS_PREFIX + errorClass + "\n"
       for (const text of boundedSignals) {
         const start = text.startsWith("```\n") ? 4 : 0
         if (!text.startsWith(header, start)) continue
-        const match = /^1Password [^\r\n]* \(HTTP (\d{3})\)\.$/m.exec(text.slice(start + header.length).split("\n", 1)[0])
+        const match = relayStatus.exec(text.slice(start + header.length).split("\n", 1)[0])
         if (match) return { reason: errorClass, type: errorClass, httpStatus: Number(match[1]) }
       }
     }
