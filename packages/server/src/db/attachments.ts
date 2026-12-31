@@ -3,7 +3,7 @@ import { assertSnapshot } from "./snapshot.js"
 import { Readable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
 import type pg from "pg"
-import { MAX_UPLOADS, type Session, type Upload } from "@moyai/shared"
+import { MAX_UPLOADS, UPLOAD_DRAFT_LIFETIME_MS, type Session, type Upload } from "@moyai/shared"
 import { sql } from "drizzle-orm"
 import type { NodePgDatabase } from "drizzle-orm/node-postgres"
 import type { UploadBucket } from "../runtime/storage.js"
@@ -34,7 +34,7 @@ export interface AttachmentStore {
 // refused, and replaces the oldest once it has loaded. Files still loading are counted apart, so a rejected
 // or stopped file replaces nothing. Several tabs may hold drafts.
 const maxDrafts = MAX_UPLOADS * 3
-const draftLifetime = 86_400_000
+const draftLifetime = UPLOAD_DRAFT_LIFETIME_MS
 function unavailable(): never {
   throw Object.assign(new Error("An attachment expired or is unavailable. Remove it and attach it again."), { statusCode: 409 })
 }

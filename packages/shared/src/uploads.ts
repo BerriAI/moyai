@@ -2,6 +2,8 @@ import { z } from "zod"
 
 export const MAX_UPLOADS = 8
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+/** How long the server keeps a file that was uploaded and never sent. */
+export const UPLOAD_DRAFT_LIFETIME_MS = 86_400_000
 export const UPLOAD_CONTENT_TYPE = "application/vnd.moyai.upload"
 export const ATTACHMENT_PROMPT = "Please inspect the attached files."
 export const Upload = z.object({ id: z.string().min(1), name: z.string(), size: z.number().int().positive() })
