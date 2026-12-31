@@ -1,4 +1,6 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import { buildSkillArchive, readSkillArchive } from "@moyai/shared/skill-archive"
 import { after, before, describe, it } from "node:test"
 import { SpanKind, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
@@ -11,6 +13,33 @@ function catalogAccount(id: string) {
     user: { id, email: `${id}@example.com`, name: id, role: "user" as const, isAdmin: false, subject: `sub:${id}` },
   }
 }
+
+it("previews and loads a managed plugin through the signed gateway route only", async () => {
+  let zip = buildSkillArchive({ "skills/ydrive/SKILL.md": "Review", "hooks/hooks.json": "{}" })
+  const hash = createHash("sha256").update(zip).digest("hex")
+  const route = `/claude-code/plugins/ydrive/archive/${hash}.zip`
+  const item = { id: "plugin", name: "ydrive", visibility: "public", download_url: `https://ignored.invalid${route}` }
+  const login = {
+    account: catalogAccount,
+    request: async (_userId: string, path: string) => {
+      if (path.startsWith("/skill-hub/skills?")) return Response.json({ skills: [item], next_offset: null })
+      if (path === "/skill-hub/skills/ydrive") return Response.json(item)
+      assert.equal(path, route)
+      return new Response(new Uint8Array(zip))
+    },
+  } as unknown as DelegatedGatewayLogin
+  const hub = new SkillsHub(login)
+  const auth = { userId: "user", revision: "rev-1" }
+  assert.equal((await hub.list("user", "ydrive", 0)).skills[0].portable, true)
+  const preview = await hub.inspect("user", "ydrive")
+  assert.deepEqual(preview.files, ["SKILL.md"])
+  assert.equal((await readSkillArchive(await hub.archive(auth, preview.skill))).instructions, "Review")
+  await assert.rejects(hub.archive(auth, { ...preview.skill, digest: "0".repeat(64) }), { statusCode: 409 })
+  zip = buildSkillArchive({ "SKILL.md": "changed" })
+  await assert.rejects(hub.archive(auth, "ydrive"), { statusCode: 409 })
+  item.download_url = route.replace("ydrive", "other")
+  await assert.rejects(hub.archive(auth, "ydrive"), { statusCode: 422 })
+})
 
 describe("SkillsHub diagnostics", () => {
   const exporter = new InMemorySpanExporter()
