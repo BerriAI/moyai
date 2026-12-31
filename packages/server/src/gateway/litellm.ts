@@ -14,7 +14,7 @@ import type { GatewaySettings } from "./settings.js"
 import type { AppConfig } from "../config.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
-import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
+import { gatewayIdentityHeaders, isDirectProvider, type GatewaySessionOrigin } from "./identity.js"
 import type { GatewayAppOptions } from "./app-options.js"
 
 export interface ModelEntry {
@@ -205,8 +205,9 @@ export class LiteLLMGateway {
 
   get enabled() { return !this.config.localWorkspace || this.config.localGatewayEnabled }
 
-  private identityHeaders(harnessId?: string, sessionId?: string): Record<string, string> {
-    return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.options?.snapshot() ?? this.config, harnessId, sessionId)
+  private identityHeaders(harnessId?: string, sessionId?: string, origin?: GatewaySessionOrigin): Record<string, string> {
+    return !this.login && isDirectProvider(this.baseUrl) ? {}
+      : gatewayIdentityHeaders(this.options?.snapshot() ?? this.config, harnessId, sessionId, origin)
   }
 
   async endpoints() {
@@ -416,6 +417,8 @@ export class LiteLLMGateway {
     sessionId: string
     runId: string
     harnessId: string
+    automationId?: string | null
+    botId?: string | null
     traceparent?: string
     tracestate?: string
   }): AttributionHeaders {
@@ -426,7 +429,7 @@ export class LiteLLMGateway {
       "x-moyai-run-id": params.runId,
       "x-moyai-harness-id": params.harnessId,
       "x-litellm-session-id": params.sessionId,
-      ...this.identityHeaders(params.harnessId, params.sessionId),
+      ...this.identityHeaders(params.harnessId, params.sessionId, { automationId: params.automationId, botId: params.botId }),
       ...(params.traceparent ? { traceparent: params.traceparent } : {}),
       ...(params.tracestate ? { tracestate: params.tracestate } : {}),
     }
