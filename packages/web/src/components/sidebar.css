@@ -33,7 +33,8 @@
   width: 100%; gap: 10px; min-height: var(--ui-control-height); padding: 0 10px;
   text-align: left; font-weight: 450; flex-shrink: 0;
 }
-.sidebar-link:hover, .sidebar-session:hover { background: var(--ui-hover); }
+/* An open actions menu takes the pointer and the focus, so its row keeps the hover look by state. :where() leaves selection stronger. */
+.sidebar-link:hover, .sidebar-session:hover, .sidebar-session:has(:where(.session-actions[data-state="open"])) { background: var(--ui-hover); }
 .sidebar-link[aria-current], .sidebar-session:has([aria-current]) { background: var(--ui-selection); font-weight: 500; }
 html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(--ui-canvas); box-shadow: 0 0 0 1px var(--ui-border); }
 .sidebar-link[aria-current] svg { color: var(--ui-accent); }
@@ -152,8 +153,9 @@ html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
 .automation-heading small { flex: none; color: var(--ui-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-actions, .sidebar-session-pin, .sidebar-session-ack { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
-.sidebar-session:is(:hover, :focus-within) :is(.session-actions, .sidebar-session-pin, .sidebar-session-ack) { width: 30px; }
-.session-actions:hover, .new-folder:hover { background: var(--ui-selection); color: var(--ui-foreground); }
+/* The buttons stay while the menu is open, so it hangs from its button and the title does not reflow. */
+.sidebar-session:is(:hover, :focus-within, :has(:where(.session-actions[data-state="open"]))) :is(.session-actions, .sidebar-session-pin, .sidebar-session-ack) { width: 30px; }
+.session-actions:is(:hover, [data-state="open"]), .new-folder:hover { background: var(--ui-selection); color: var(--ui-foreground); }
 .sidebar-session-pin:hover, .sidebar-session-ack:hover { color: var(--ui-accent); }
 .sidebar-session-pin[aria-pressed="true"] { width: 30px; color: var(--ui-accent); }
 .new-folder { display: grid; place-items: center; flex: none; width: 32px; min-height: 32px; border-radius: var(--ui-radius); color: var(--ui-muted); }
