@@ -2478,8 +2478,9 @@ export class SessionOrchestrator {
       // It changed hands while this run waited. The condition may now be the new
       // person's script, which must not run in the workspace of the previous one.
       if (current.ownerId !== run.initiatorUserId) throw new Error("This automation now runs as someone else, so this run was stopped.")
-      // Nor may someone else's script run in the workspace of the owner's own work.
-      if (current.conditionScript && current.editedBy && (await this.store.turnStart(sessionId, run.id))?.othersWork !== true) {
+      // Nor may someone else's script run in the workspace of the owner's own work, or
+      // the script they removed stop holding it back.
+      if (current.editedBy && (await this.store.turnStart(sessionId, run.id))?.othersWork !== true) {
         throw new Error("Someone else changed this automation while the run waited, so it was stopped.")
       }
       conditionScript = current.conditionScript ?? undefined
