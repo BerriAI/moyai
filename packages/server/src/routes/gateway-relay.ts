@@ -187,15 +187,19 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
 // kept only when every link is safe on its own, so a quoted body never leaks,
 // and never when the line labels a credential such as "password: ...".
 // A rule about a flag, such as "max_messages requires include_messages=true",
-// is kept with the flag's literal value. A schema rejection is kept up to the
-// rule that failed ("validating /properties/body_format: enum"), so the value
-// the caller sent stays out of telemetry.
+// is kept with the flag's literal value, and only when true or false is the
+// whole value. A schema rejection keeps its "validating ..." path and the rule
+// that failed ("validating /properties/body_format: enum"). What follows is
+// the value the caller sent, so it stays out of telemetry.
+const mcpSchemaRule = /^(enum|const|type|required|format|pattern|(?:min|max)(?:imum|Length|Items|Properties)|exclusiveM(?:in|ax)imum|multipleOf|uniqueItems|additionalProperties|(?:one|any|all)Of|not): /
 function invalidArgumentsDetail(signal: string) {
   const first = signal.split(/[\r\n\u2028\u2029]/, 1)[0].replace(/^failed to [a-z ]{1,60}:\s*/i, "")
   if (mcpCredentialMarker.test(first)) return
-  const line = first
-    .replace(/^((?:validating [^:]{1,80}: ){1,4}[A-Za-z]{1,32}): .*$/, "$1")
-    .replace(/\b([A-Za-z_]\w{0,63})=(true|false)\b/g, "$1 $2")
+  // The path is matched whole first, so the rest is only ever what follows the last "validating" link.
+  const path = /^(?:Error:\s*)?((?:validating (?:"arguments"|root|\/[\w\/.~$-]{1,80}): )+)(.*)$/.exec(first)
+  const schema = path && !/^unexpected additional propert/.test(path[2]) ? path : undefined
+  const line = schema ? (schema[1] + (mcpSchemaRule.exec(schema[2])?.[1] ?? "")).replace(/:\s*$/, "")
+    : first.replace(/\b([A-Za-z_]\w{0,63})=(true|false)(?=[.,;)]?(?:\s|$))/g, "$1 $2")
   if (line !== first && !line.includes(": ")) return safeMcpErrorDetail(line)
   const names = line
     .replace(/\[("[A-Za-z_]\w{0,63}"(?:(?:,\s*|\s+)"[A-Za-z_]\w{0,63}"){0,4})(?:,\s*)?\]/g,
