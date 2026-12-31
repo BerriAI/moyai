@@ -238,6 +238,12 @@ export class BotPolicy {
     return !!parent && BotPolicy.beganWithOthersWork(store, parent)
   }
 
+  /** Which of the owner's bots, and the automations and outcomes that belong to them, a session may see. Someone else's work sees only its own bot. */
+  static async botsInSight(store: Store, session: Session) {
+    const othersWork = await BotPolicy.beganWithOthersWork(store, session)
+    return (botId: string | null) => !othersWork || botId === session.botId
+  }
+
   private static async openingStart(store: Store, session: Session) {
     const opening = session.taskKey ? await store.findRunByOperationKey(session.id, session.taskKey) : null
     return opening ? store.turnStart(session.id, opening.id) : undefined

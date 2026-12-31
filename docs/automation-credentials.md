@@ -87,7 +87,7 @@ A bot is lent when its owner has picked its connectors under **Settings → Tool
 ## For contributors
 
 - Ask `runPrincipal(store, run)` in `packages/server/src/credentials/grants.ts` whose credentials a run may use. Do not branch on `run.initiatorSource === "automation"` to withhold a capability, and do not add a per-tool exception for automations.
-- Ask `secretsBot(store, run)` which bot's own secrets a run holds. The rule itself is `BotPolicy.canHoldSecrets`.
+- Ask `secretsBot(store, run, directory)` which bot's own secrets a run holds. The rule itself is `BotPolicy.canHoldSecrets`.
 - `BotPolicy.lends` decides whether other people may change a bot automation's work. `BotPolicy.lentOut` marks a session that began with work someone else wrote. A tool that reads or does something with the bot owner's wider access must refuse it there.
 - `automationCreator` is the creator check. `activeCredentialGrant` calls it for every run-scoped grant, so a route that validates its grant there gets the recheck for free. A route with its own liveness check must call it on each request.
 - A new tool that is given to a person's turn needs no extra work to reach automations. If it should not reach them, write the reason here first.

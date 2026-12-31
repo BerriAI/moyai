@@ -184,7 +184,11 @@ test("a turn picked up after a restart redacts the bot's secrets even once they 
   const { store, broker, automation, session, run, task } = await fixture()
   const { turn } = await task()
   await store.deleteAutomation(automation.id)
-  assert.deepEqual(await broker.submittedSecrets(turn), [botSecret])
+  assert.deepEqual(await broker.submittedSecrets(turn), [ownerSecret, botSecret])
+  // Without a bot the run held its owner's own secrets, even if someone has taken the automation over since.
+  await store.upsertAutomation({ ...automation, botId: null, ownerId: "teammate" })
+  const own = await session({ botId: null, automationId: automation.id, taskKey: "own" })
+  assert.deepEqual(await broker.submittedSecrets(await run(own, { operationKey: "own", initiatorSource: "automation" })), [ownerSecret])
   const chat = await session({ isBotChat: true })
   assert.deepEqual(await broker.submittedSecrets(await run(chat)), [ownerSecret, botSecret])
   const theirs = await session({ isBotChat: true, userId: "teammate" })

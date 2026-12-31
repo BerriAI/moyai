@@ -40,10 +40,11 @@ export class CredentialBroker {
    * Values to redact from a turn picked up after a restart. The turn may have
    * started before the bot, automation or account stopped qualifying, so a
    * bot's secrets are covered for every turn its owner is behind, and a
-   * person's for every turn they wrote.
+   * person's for every turn they wrote or an automation started as them.
    */
   async submittedSecrets(run: Run) {
-    const [userId, session] = await Promise.all([humanRunPrincipal(run) ?? runPrincipal(this.store, run), this.store.getSession(run.sessionId)])
+    const userId = humanRunPrincipal(run) ?? (run.initiatorSource === "automation" ? run.initiatorUserId : null)
+    const session = await this.store.getSession(run.sessionId)
     const bot = session?.botId ? await this.store.getBot(session.botId) : null
     return [
       ...(userId ? Object.values(await this.personalSecrets.read(userId)) : []),

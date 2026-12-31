@@ -305,8 +305,7 @@ export function registerOrchestration(
     const canCallApi = !!turn && !restricted && !caller.unpersonalized
     // Work someone else wrote for a bot's automation sees that bot, not the owner's other bots, automations and outcomes.
     // Archiving the bot leaves the run going, so this doesn't depend on the bot being enabled.
-    const othersWork = await BotPolicy.beganWithOthersWork(store, caller)
-    const seesBot = (botId: string | null) => !othersWork || botId === caller.botId
+    const seesBot = await BotPolicy.botsInSight(store, caller)
     // A child session works with the same permissions as the turn that spawned
     // it. A calling turn that holds the owner's gateway MCP grant — the
     // owner's live turn anywhere in the tree, an owner-authorized interactive
