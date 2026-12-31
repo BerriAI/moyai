@@ -75,7 +75,8 @@ async function mount(t: TestContext, options: { automations: Automation[]; route
   const { createRoot } = await import("react-dom/client")
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const root = createRoot(document.querySelector("#root")!)
-  cleanup.push(async () => { await act(async () => root.unmount()); client.clear() })
+  // A dialog still open here sends its last event on a timer, which needs this window's globals.
+  cleanup.push(async () => { await act(async () => { root.unmount(); await new Promise(resolve => setTimeout(resolve, 0)) }); client.clear() })
   const opened: string[] = []
   let route: AutomationRoute = { tab: "automations", automationId: null, q: "", ...options.route }
   function Host() {
