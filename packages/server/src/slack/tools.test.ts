@@ -63,6 +63,7 @@ async function fixture(
     botAbsent: new Set<string>(), botMissingScope: false, botRateLimited: false,
     workspaceAbsent: new Set<string>(), readers: [] as Array<string | undefined>,
     memberReads: [] as Array<string | undefined>,
+    directoryReaders: [] as Array<string | undefined>, managedDirectoryMissingScope: false,
     botUnseen: new Set<string>(), infos: [] as string[],
     managedApproval: false,
     platformError: undefined as { method: string; code: string } | undefined,
@@ -169,8 +170,6 @@ async function fixture(
     if (method.startsWith("files.") || method === "chat.postMessage") controls.writers.push({ method, token: this.token })
     if (managed && controls.botMissingScope && method.startsWith("files.")) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
     if (managed && method === "conversations.info" && controls.botRateLimited) throw new WebAPIRateLimitedError(15)
-    // A managed bot's app has no users:read scope.
-    if (managed && method === "users.info") throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
     if (method === "conversations.info") controls.infos.push(String(args.channel))
     if (managed && method === "conversations.info" && controls.botUnseen.has(String(args.channel))) {
       throw new WebAPIPlatformError({ ok: false, error: "channel_not_found" })
@@ -216,6 +215,8 @@ async function fixture(
         { id: "C1", name: "dev" }, { id: "C2", name: "private" }, ...controls.channels.values(),
       ] }
       case "users.list":
+        controls.directoryReaders.push(this.token)
+        if (managed && controls.managedDirectoryMissingScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
         if (controls.directoryError) throw new WebAPIPlatformError({ ok: false, error: controls.directoryError })
         if (args.cursor === "crowd") return { ok: true, members: Array.from({ length: 30 }, (_, i) => (
           { id: `U10${i}`, team_id: "T1", name: `crew-${i}`, real_name: `Crew ${i}` }
@@ -230,6 +231,8 @@ async function fixture(
           { id: "U1", team_id: "T1", name: "moe", real_name: "Moe Berri", profile: { display_name: "moe" } },
         ], response_metadata: { next_cursor: "directory-2" } }
       case "users.info":
+        controls.directoryReaders.push(this.token)
+        if (managed && controls.managedDirectoryMissingScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
         await controls.lookup()
         return { ok: true, user: { id: args.user, team_id: "T1", profile: controls.profile, ...controls.user } }
       case "conversations.info": return { ok: true, channel: {
@@ -4006,7 +4009,8 @@ test("managed bot installation and signed mentions keep public threads separate 
   }
   assert.deepEqual(manifest.oauth_config.scopes.bot, [
     "app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history",
-    "channels:read", "groups:read", "channels:join", "files:read", "files:write", "chat:write.customize",
+    "channels:read", "groups:read", "channels:join", "files:read", "files:write", "users:read", "reactions:write",
+    "chat:write.customize",
   ])
   assert.deepEqual(manifest.settings.event_subscriptions.bot_events, ["app_mention", "message.im", "message.channels", "message.groups"])
   const events = new URL(manifest.settings.event_subscriptions.request_url)
@@ -4275,6 +4279,18 @@ test("a managed bot shares files and channel posts through its own app, and stop
   assert.deepEqual((controls.manifestUpdates.at(-1) as { oauth_config: { scopes: { bot: string[] } } }).oauth_config.scopes.bot
     .filter(scope => scope.startsWith("files:")), ["files:read", "files:write"])
   assert.equal((await workspace.managed.get(installation, bot.id))!.filesEnabled, true)
+
+  // A bot that already shares files but predates the directory scopes needs no
+  // repair: the upload never waits on, or fails with, that separate update.
+  const { directoryEnabled, ...predating } = (await workspace.managed.get(installation, bot.id))!
+  assert.equal(directoryEnabled, true)
+  await store.updateGatewayGrant(key, async () => box.seal(key, predating))
+  controls.managedApproval = true
+  const repaired = controls.manifestUpdates.length
+  assert.equal(await workspace.managed.repairFiles(installation, bot.id), true)
+  assert.equal((await upload({ topLevel: true })).statusCode, 200)
+  assert.equal(controls.manifestUpdates.length, repaired)
+  assert.equal((await workspace.managed.get(installation, bot.id))!.directoryEnabled, undefined)
 })
 
 test("a managed bot's thread never depends on the workspace app's sleep state or membership", async t => {
@@ -4485,6 +4501,19 @@ test("a bot's access setting decides who can use it in Slack", async t => {
   assert.equal(await admit({ visibility: "organization", enabled: false }), false)
   controls.user = { team_id: "T2" }
   assert.equal(await admit({ visibility: "organization" }), false, "guests from other workspaces stay out")
+  controls.user = {}
+  // An app with users:read checks its own audience; a refused scope falls back to the workspace app.
+  const own = (access?: object) => workspace.managed.admit(settings,
+    { appId: "A42", signingSecret: "x", name: "Docs", botToken: "example-managed", directoryEnabled: true,
+      ...(access && { access: { revision: null, audience: "shared", members: [], allowedChannels: [], ...access } }) } as never,
+    { ...bot, visibility: "organization" }, { userId: "teammate", teamId: "team" }, "U3")
+  controls.directoryReaders.length = 0
+  assert.equal(await own(), true)
+  assert.deepEqual(controls.directoryReaders, ["example-managed"])
+  controls.managedDirectoryMissingScope = true
+  controls.directoryReaders.length = 0
+  assert.equal(await own(), true, "a refused directory scope still admits through the workspace app")
+  assert.deepEqual(controls.directoryReaders, ["example-managed", "example-bot"])
 })
 
 test("managed app retries a lost manifest response and preserves revocations across live and expired claims", async t => {
@@ -4829,6 +4858,50 @@ test("inviting a bot's own Slack app to a channel grants reads there without the
   controls.botAbsent.add("C7")
   const gone = await call(3, "search_messages", { query: "evidence", channel: "C7" })
   assert.equal(gone.isError, true)
+})
+
+test("a bot-app turn reads the Slack directory as the bot's own app, falling back before users:read", async t => {
+  const { store, sessions, turns, workspace, notices, controls, call } = await fixture(t)
+  const teamId = "team-default"
+  await store.createUser({
+    id: actor.userId, email: "owner@example.test", name: "Owner", role: "member", teamId, passwordHash: null, disabled: false,
+    sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+  })
+  const { installation } = (await workspace.current())!
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now,
+  }))
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth)
+  await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  await workspace.handleEvent({
+    type: "event_callback", team_id: "T1",
+    event: { type: "message", channel_type: "im", channel: "D1", user: "U2", ts: "1700.9001", text: "link" },
+  })
+  await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId }, false, false)
+  const automation = AutomationSchema.parse({
+    id: "auto-bot-slack", name: "Nightly", ownerId: actor.userId, botId: bot.id, triggerType: "cron",
+    cronExpression: "0 9 * * *", prompt: "Summarize alerts", createdAt: now, updatedAt: now,
+  })
+  await store.upsertAutomation(automation)
+  assert.ok(await sessions.startTask({ automation, bot, userId: actor.userId, prompt: automation.prompt }))
+  for (let i = 0; i < 200 && !turns.length; i++) await delay(5)
+  assert.ok(turns[0].slackToken)
+  controls.directoryReaders.length = 0
+  const found = await call(1, "find_user", { query: "moe" })
+  assert.equal(found.isError, undefined)
+  assert.deepEqual(JSON.parse(found.content[0].text).members, [{ id: "U1", name: "moe" }])
+  assert.deepEqual(controls.directoryReaders, ["example-managed"])
+  // An app installed before users:read answers the same read through the workspace app.
+  controls.managedDirectoryMissingScope = true
+  controls.directoryReaders.length = 0
+  const fallback = await call(2, "find_user", { query: "moe" })
+  assert.equal(fallback.isError, undefined)
+  assert.deepEqual(JSON.parse(fallback.content[0].text).members, [{ id: "U1", name: "moe" }])
+  assert.deepEqual(controls.directoryReaders, ["example-managed", "example-bot"])
 })
 
 test("a bot automation turn without an authorized Slack app gets no Slack tools", async t => {
