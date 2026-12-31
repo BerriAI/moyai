@@ -424,7 +424,18 @@ export class SlackWorkspace extends AgentChatSurface {
     const settings = await this.current()
     if (!settings?.botToken) return []
     const bindings = await this.messages.conversations(settings.installation, owner)
-    return bindings.filter(binding => !binding.conversationId.startsWith("bot-")).map(binding => binding.sessionId)
+    // A bot session's thread is read through the bot's own Slack app, so it is listed only while that app is installed.
+    const installed = new Map<string, Promise<boolean>>()
+    const readable = (conversationId: string) => {
+      if (!conversationId.startsWith("bot-")) return true
+      const botId = conversationId.split("/")[0]
+      if (!installed.has(botId)) {
+        installed.set(botId, this.managed.get(settings.installation, botId).then(app => Boolean(app?.botToken && app.botUserId)))
+      }
+      return installed.get(botId)!
+    }
+    const listed = await Promise.all(bindings.map(binding => readable(binding.conversationId)))
+    return bindings.filter((_, index) => listed[index]).map(binding => binding.sessionId)
   }
 
   // The Slack thread that shares this session's web messages, while Slack is still connected and the session still holds it:
@@ -748,9 +759,10 @@ export class SlackWorkspace extends AgentChatSurface {
     const channelName = cursor || oldest ? undefined
       : client.conversations.info({ channel }).then(({ channel: room }) => room?.is_mpim ? undefined : room?.name, () => undefined)
     const page = await replyPage(client, channel, threadTs, botUserId, cursor, undefined, oldest)
-    // Managed apps lack users:read. Profile names are a workspace-wide read
-    // that needs no channel membership, so the workspace app may supply them.
-    const profileToken = managedBotId ? await this.activeBotToken(installation) : token
+    // A managed app installed before users:read cannot read profiles. Names are a
+    // workspace-wide read that needs no channel membership, so the workspace app
+    // supplies them. They are optional: a failed token refresh only omits them.
+    const profileToken = managedBotId ? await this.activeBotToken(installation).catch(() => null) : token
     const profiles = new Map<string, ReturnType<typeof lookupSlackUser>>()
     const resolve = (id: string) => {
       if (!profiles.has(id)) profiles.set(id, profileToken ? lookupSlackUser(profileToken, id) : Promise.resolve({}))

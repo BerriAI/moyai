@@ -4817,6 +4817,8 @@ test("the web chat reads a bot session's thread and attachments through the bot'
   const sessionId = turns[0].sessionId
   assert.equal((await store.getSession(sessionId))!.botId, bot.id)
 
+  // The web chat discovers the bot session's thread, so it asks for the page below.
+  assert.ok((await workspace.sessionIds(owner)).includes(sessionId))
   const page = await workspace.sessionThread(owner, sessionId)
   assert.equal(page.channel, "C1")
   assert.equal(page.threadTs, "1700.123")
@@ -4827,6 +4829,13 @@ test("the web chat reads a bot session's thread and attachments through the bot'
   assert.deepEqual(page.turns, { "1700.123": turns[0].runId })
   // Every thread read went out through the bot's own app.
   assert.deepEqual([...new Set(controls.replyReaders)], ["example-managed"])
+  // Names are optional: a workspace token that cannot refresh does not hide the thread the bot's app read.
+  const refresh = t.mock.method(workspace as unknown as { activeBotToken(): Promise<string | null> }, "activeBotToken",
+    async () => { throw new Error("refresh failed") })
+  const unnamed = await workspace.sessionThread(owner, sessionId)
+  assert.deepEqual(unnamed.messages.map(message => message.text), ["Thread context"])
+  assert.ok(refresh.mock.callCount() > 0)
+  refresh.mock.restore()
   // Another account cannot read the bot's thread.
   await assert.rejects(workspace.sessionThread({ id: "other", teamId: actor.teamId }, sessionId), { statusCode: 404 })
 
