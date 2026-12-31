@@ -622,7 +622,7 @@ export class SessionOrchestrator {
 
   getHarness(id: string): HarnessEntry {
     const h = this.harnesses.get(id)
-    if (!h) throw new Error(`Unknown harness '${id}'`)
+    if (!h) throw Object.assign(new Error(`Unknown harness '${id}'`), { statusCode: 400 })
     return h
   }
 

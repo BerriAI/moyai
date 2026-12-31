@@ -28,7 +28,7 @@ import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
 import { proxyMedia } from "./media-proxy.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
-import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { mcpCreatePrefix, runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { nextCheckIn } from "../runtime/session-wakes.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
@@ -418,7 +418,9 @@ export function registerSessionRoutes(
       }
       folderId ??= folders.find(folder => folder.isDefault)?.id
     }
-    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
+    const fromMcp = input.operationKey?.startsWith(mcpCreatePrefix)
+    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)
+      || (fromMcp && (!actingUser(request) || uploads))) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
     if (input.unpersonalized && !input.incognito) return reply.code(400).send({ error: "Only an incognito chat can be unpersonalized." })
     // A bot brings its own memory, and a personalized parent would open the past sessions this setting leaves out.
@@ -431,7 +433,9 @@ export function registerSessionRoutes(
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
       // Reuse the existing conversation binding if a sender retries a lost response.
-      conversation: uploads && { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` },
+      conversation: uploads ? { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` }
+        // A person's MCP client retries by key too. Its keys are kept apart from the web app's, so it is never handed a web chat.
+        : fromMcp ? { key: `mcp:${JSON.stringify([user.id, user.teamId, input.operationKey])}` } : undefined,
       userId: user.id,
       teamId: user.teamId,
       isAdmin: user.role === "admin",
@@ -468,6 +472,9 @@ export function registerSessionRoutes(
           throw error
         })
       : null
+    if (started?.deduplicated && started.run.prompt !== input.prompt) {
+      return reply.code(409).send({ error: "This operation key was already used with a different prompt." })
+    }
     return reply.status(201).send({ session: { ...session, sandboxEndpoint: null }, run: started?.run ?? null, event: started?.event ?? null })
   })
 
