@@ -268,12 +268,18 @@ type Actions = {
 function ActionsMenu({ name, children, open, onOpenChange }: {
   name: string; children: React.ReactNode; open?: boolean; onOpenChange?(open: boolean): void
 }) {
-  // Beside the row, so the menu covers no session. The phone drawer leaves no room beside it, so there it opens below.
-  const phone = usePhone()
+  const gap = 4, edge = 8
+  const trigger = React.useRef<HTMLButtonElement>(null)
+  // Beside the row, so the menu covers no session. Where it does not fit there, as in the phone drawer, it opens below.
+  const [below, setBelow] = React.useState(false)
+  // Runs as the menu mounts, before it is placed, so a menu that would flip back over the list never shows there.
+  const measure = (menu: HTMLDivElement | null) => {
+    if (menu && trigger.current) setBelow(trigger.current.getBoundingClientRect().right + gap + menu.offsetWidth + edge > window.innerWidth)
+  }
   return <DropdownMenu.Root open={open} onOpenChange={onOpenChange}>
-    <DropdownMenu.Trigger className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></DropdownMenu.Trigger>
+    <DropdownMenu.Trigger ref={trigger} className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></DropdownMenu.Trigger>
     <DropdownMenu.Portal>
-      <DropdownMenu.Content className="menu" side={phone ? "bottom" : "right"} align={phone ? "end" : "start"} sideOffset={4} collisionPadding={8}>
+      <DropdownMenu.Content ref={measure} className="menu" side={below ? "bottom" : "right"} align={below ? "end" : "start"} sideOffset={gap} collisionPadding={edge}>
         {children}
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
