@@ -665,9 +665,12 @@ export class SlackWorkspace extends AgentChatSurface {
     const [channel, threadTs] = binding.conversationId.slice(prefix.length).split("/")
     if (!channel || !threadTs) return null
     // A top-level DM binding stores "dm" in the thread slot. It is not a Slack timestamp.
+    // A bot's message ids carry its id first, so the timestamp is the last part.
+    const openingTs = binding.openingMessageId?.split(":").at(-1)
     return {
       installation: settings.installation, workspaceId: settings.workspaceId, channel,
       ...(threadTs !== "dm" && { threadTs }), senderId: binding.senderId,
+      ...(openingTs && { openingTs }),
     }
   }
 
@@ -1018,11 +1021,16 @@ export class SlackWorkspace extends AgentChatSurface {
   async reactToMerge(sessionId: string) {
     const session = await this.store.getSession(sessionId)
     if (!session || session.status === "archived") return
-    const thread = await this.threadFor(session)
-    if (!thread?.threadTs) return
+    const managed = session.botId ? await this.managedThreadFor(session) : null
+    const thread = managed ?? await this.threadFor(session)
     // Moyai can be tagged partway down a thread. Sessions started elsewhere and synced here use the root.
-    const timestamp = thread.openingTs ?? thread.threadTs
-    const bot = await this.botClient(thread.installation)
+    // A bot's top-level DM has no thread, so its opening message takes the mark.
+    const timestamp = thread?.openingTs ?? thread?.threadTs
+    if (!thread || !timestamp || (!managed && !thread.threadTs)) return
+    // A bot session's thread belongs to the bot's own Slack app, so it reacts itself.
+    const app = managed && session.botId ? await this.managed.delivery(thread.installation, session.botId) : undefined
+    if (managed && !app) return
+    const bot = app ? slackClient(app.token) : await this.botClient(thread.installation)
     try {
       await bot.reactions.add({ channel: thread.channel, timestamp, name: "white_check_mark" })
     } catch (error) {
