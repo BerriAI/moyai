@@ -21,6 +21,7 @@
   padding: 6px 8px 6px 14px;
 }
 .computer-toolbar [data-slot="button"][data-size^="icon"] { width: 28px; height: 28px; color: var(--ui-muted); }
+.computer-toolbar [data-slot="button"][aria-pressed="true"] { background: var(--ui-selection); color: var(--ui-foreground); }
 
 .computer-toolbar > span { margin-right: auto; font-size: 13px; font-weight: 500; }
 .desktop-stage { position: relative; flex: 1; min-width: 0; min-height: 160px; display: grid; place-items: center; overflow: hidden; background: color-mix(in srgb, var(--ui-canvas) 94%, var(--ui-foreground)); }

@@ -48,6 +48,43 @@ async function panel(t: TestContext) {
   return { streams, container, root, ComputerPanel }
 }
 
+test("the Computer panel offers personal subscriptions only when asked", async t => {
+  const { container, root, ComputerPanel } = await panel(t)
+  const computer = {
+    state: { subscriptions: true, available: true, running: true, controlled: false, recording: false, request: null as unknown, media: [] },
+    supported: true, open: true, show() {}, expanded: false, setExpanded() {}, error: "", busy: false, sync: async () => true,
+  }
+  const render = () => act(async () => {
+    const props = { computer, session: { id: "session", writerEpoch: 1 } } as unknown as Parameters<typeof ComputerPanel>[0]
+    root.render(React.createElement(ComputerPanel, props))
+  })
+  const card = () => container.querySelector("[aria-label='Personal subscriptions']")
+  const offer = () => container.querySelector<HTMLButtonElement>("button[aria-label='Use your subscription']")
+
+  await render()
+  assert.equal(card(), null, "the card must not show on every desktop")
+  assert.equal(offer()!.getAttribute("aria-pressed"), "false")
+  await act(async () => offer()!.click())
+  assert.match(card()!.textContent!, /Claude via Claude Code.*ChatGPT via Codex/)
+  assert.equal(offer()!.getAttribute("aria-pressed"), "true")
+  await act(async () => offer()!.click())
+  assert.equal(card(), null)
+
+  // A handoff request takes the place of the offer.
+  await act(async () => offer()!.click())
+  computer.state = { ...computer.state, request: { id: "request", reason: "Sign in to the app", signIn: true } }
+  await render()
+  assert.equal(card(), null)
+  assert.equal(offer()!.disabled, true)
+  assert.ok(container.querySelector("[aria-label='Handoff request']"))
+
+  // A runner that does not offer subscriptions shows no way to open the card.
+  computer.state = { ...computer.state, subscriptions: false, request: null }
+  await render()
+  assert.equal(offer(), null)
+  assert.equal(card(), null)
+})
+
 test("a hidden Computer panel never restarts a subscription session", async t => {
   const { streams, container, root, ComputerPanel } = await panel(t)
   let release = (_: boolean) => {}
@@ -75,6 +112,8 @@ test("a hidden Computer panel never restarts a subscription session", async t =>
   await render("visible")
   await connected(1)
   assert.deepEqual(modes(), ["view"])
+  assert.equal(button("Claude via Claude Code"), undefined)
+  await act(async () => container.querySelector<HTMLButtonElement>("button[aria-label='Use your subscription']")!.click())
   await act(async () => button("Claude via Claude Code")!.click())
   await connected(2)
   assert.deepEqual(modes(), ["view", "claude"])
@@ -131,6 +170,7 @@ test("the local Computer panel sets up access to this Mac without starting a rem
   assert.deepEqual(streams, [])
   assert.equal(container.querySelector(".desktop-stage"), null)
   assert.equal(container.querySelector("[aria-label='Personal subscriptions']"), null)
+  assert.equal(container.querySelector("[aria-label='Use your subscription']"), null)
   for (const label of ["Take control", "Open desktop", "Screenshot", "Record", "Claude via Claude Code", "ChatGPT via Codex"]) {
     assert.equal(button(label), undefined, label)
   }
