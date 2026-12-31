@@ -65,3 +65,5 @@
   .automation-run-title { grid-column: 1 / -1; grid-row: 1; }
 }
 .share-explainer { margin-top: 12px; font-size: 13px; }
+.automation-model-row { display: flex; gap: 8px; align-items: center; }
+.automation-model-row > :first-child { flex: 1; min-width: 0; }

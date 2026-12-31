@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { ReasoningEffortSchema } from "./model-policy.js"
 import type { ArtifactPublication, PreviewPublication } from "./publications.js"
 import type { Approval, RunStatus, Session, SessionPullRequestSummary } from "./sessions.js"
 
@@ -275,6 +276,8 @@ export const AutomationSchema = z.object({
   harnessId: z.string().default("claude-code"),
   /** Null follows the workspace default model, read when each run starts. */
   modelId: z.string().trim().min(1).max(512).nullable().default(null),
+  /** Null follows the model's default effort. */
+  reasoningEffort: ReasoningEffortSchema.nullable().default(null),
   blueprintId: z.string().default("portable-default"),
   maxConcurrency: z.number().int().min(1).default(1),
   enabled: z.boolean().default(true),

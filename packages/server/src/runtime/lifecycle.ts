@@ -1280,6 +1280,7 @@ export class SessionOrchestrator {
           harnessId: bot?.harnessId ?? automation?.harnessId,
           blueprintId: bot?.blueprintId ?? automation?.blueprintId,
           modelId: bot ? bot.modelId : automation?.modelId ?? undefined,
+          reasoningEffort: bot ? undefined : automation?.reasoningEffort ?? undefined,
           ...input.child,
         }, store)),
         taskKey: key, automationId: automation?.id ?? null,

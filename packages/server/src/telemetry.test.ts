@@ -542,6 +542,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
         conditionScript: null,
         harnessId: "direct-test",
         modelId: null,
+        reasoningEffort: null,
         blueprintId: "portable-default",
         maxConcurrency: 1,
         enabled: true,

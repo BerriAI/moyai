@@ -201,7 +201,7 @@ export function registerManagementMcp(app: FastifyInstance, config: AppConfig, s
 
     server.registerTool("update_automation", {
       title: "Update an automation",
-      description: `Change an automation's name, instructions, schedule, model or harness, or pause and resume it with enabled. ${automationNote}`,
+      description: `Change an automation's name, instructions, schedule, model, reasoning effort or harness, or pause and resume it with enabled. ${automationNote}`,
       inputSchema: updateAutomationInput,
     }, ({ id, ...patch }) => attempt(async () => {
       if (patch.triggerType || patch.webhookProvider) refuseWebhook(patch, (await savedAutomations()).automations.find(saved => saved.id === id))

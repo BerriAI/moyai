@@ -1,11 +1,12 @@
 import React from "react"
-import { modelAvailableForHarness, workspaceDefaultModel, type Automation, type Bot, type BotReach, type HarnessEntry } from "@moyai/shared"
+import { modelAvailableForHarness, workspaceDefaultModel, type Automation, type Bot, type BotReach, type HarnessEntry, type ReasoningEffort } from "@moyai/shared"
 import { useMutation } from "@tanstack/react-query"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults } from "../v2-api"
 import { modelAfterHarnessChange, modelLabel, suggestedModels } from "../modelSelection"
 import { automationScheduleLabel, DAYS } from "./automationState"
 import { BotReachNote } from "./BotReachNote"
+import { EffortSelect } from "./EffortSelect"
 import { HarnessLogo } from "./HarnessLogo"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
@@ -75,6 +76,9 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
   // each render so a passing harness never changes what was asked for.
   const refit = harnessId !== (modelChoice?.harnessId ?? editing?.harnessId ?? defaults?.harnessId)
   const modelId = refit ? modelForChangedHarness(models, harnessId, wantedModel, defaults) : wantedModel
+  // Undefined until picked. Another model starts at its own default effort.
+  const [effortChoice, setEffortChoice] = React.useState<ReasoningEffort | null>()
+  const effort = effortChoice !== undefined ? effortChoice : modelId === (editing?.modelId ?? "") ? editing?.reasoningEffort ?? null : null
   const [frequency, setFrequency] = React.useState<Frequency>(schedule.frequency)
   const [time, setTime] = React.useState(schedule.time)
   const [day, setDay] = React.useState(schedule.day)
@@ -141,8 +145,8 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
         ...(trigger === "github" ? { triggerFilter: { repository: repository.trim(), ...(events.trim() ? { eventType: events.trim() } : {}) } } : {}),
       }),
       // A bot brings its own harness and model, so leave the saved ones alone while one is chosen.
-      ...(botId ? {} : listsReady ? { ...(harnessChoice ? { harnessId: harnessChoice } : {}), modelId: modelId || null }
-        : modelChoice ? { modelId: modelId || null } : {}),
+      ...(botId ? {} : listsReady ? { ...(harnessChoice ? { harnessId: harnessChoice } : {}), modelId: modelId || null, reasoningEffort: effort }
+        : modelChoice ? { modelId: modelId || null, reasoningEffort: effort } : {}),
       enabled: editing?.enabled ?? true,
     })
   }
@@ -224,7 +228,10 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
           ]} />
         </Field>}
         {(listsReady || editing?.modelId) && <Field label="Model">
-          <SearchSelect label="Model" value={modelId} onChange={id => setModelChoice({ modelId: id, harnessId })} options={modelOptions} />
+          <div className="automation-model-row">
+            <SearchSelect label="Model" value={modelId} onChange={id => { setModelChoice({ modelId: id, harnessId }); if (id !== modelId) setEffortChoice(null) }} options={modelOptions} />
+            <EffortSelect modelId={modelId || defaultModel || ""} value={effort} onChange={setEffortChoice} />
+          </div>
         </Field>}
       </>}
       <Field label="Only run when (optional)"><textarea rows={2} maxLength={8192} spellCheck={false}
