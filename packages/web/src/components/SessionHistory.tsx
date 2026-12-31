@@ -268,10 +268,12 @@ type Actions = {
 function ActionsMenu({ name, children, open, onOpenChange }: {
   name: string; children: React.ReactNode; open?: boolean; onOpenChange?(open: boolean): void
 }) {
+  // Beside the row, so the menu covers no session. The phone drawer leaves no room beside it, so there it opens below.
+  const phone = usePhone()
   return <DropdownMenu.Root open={open} onOpenChange={onOpenChange}>
     <DropdownMenu.Trigger className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></DropdownMenu.Trigger>
     <DropdownMenu.Portal>
-      <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
+      <DropdownMenu.Content className="menu" side={phone ? "bottom" : "right"} align={phone ? "end" : "start"} sideOffset={4} collisionPadding={8}>
         {children}
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
