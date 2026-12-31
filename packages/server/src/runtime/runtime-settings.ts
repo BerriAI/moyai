@@ -15,7 +15,7 @@ import {
   type RuntimeSettingsView,
   type WarmPoolOverflow,
 } from "@moyai/shared"
-import { MemoryLimit, memoryRequestExceedsLimit, type AppConfig } from "../config.js"
+import { EphemeralStorageQuantity, MemoryLimit, ephemeralStorageRequestExceedsLimit, memoryRequestExceedsLimit, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 
 export const RUNTIME_SETTINGS_KEY = "runtime_settings"
@@ -35,6 +35,7 @@ function cpuMillicores(quantity: string): bigint | undefined {
 }
 
 const MemoryQuantity = z.string().trim().pipe(MemoryLimit)
+const StorageQuantity = z.string().trim().pipe(EphemeralStorageQuantity)
 
 const BlueprintId = z.string().refine(
   id => DEFAULT_BLUEPRINTS.some(blueprint => blueprint.id === id),
@@ -46,6 +47,8 @@ const StoredBlueprintOverrideSchema = z.object({
   cpuRequest: CpuQuantity.optional(),
   memory: MemoryQuantity.optional(),
   memoryRequest: MemoryQuantity.optional(),
+  ephemeralStorageRequest: StorageQuantity.optional(),
+  ephemeralStorageLimit: StorageQuantity.optional(),
   idleTimeoutSeconds: z.number().int().min(0).optional(),
   prepareCommands: PrepareCommands.optional(),
 }).strict()
@@ -55,6 +58,8 @@ const BlueprintOverrideInputSchema = z.object({
   cpuRequest: CpuQuantity.nullable().optional(),
   memory: MemoryQuantity.nullable().optional(),
   memoryRequest: MemoryQuantity.nullable().optional(),
+  ephemeralStorageRequest: StorageQuantity.nullable().optional(),
+  ephemeralStorageLimit: StorageQuantity.nullable().optional(),
   idleTimeoutSeconds: z.number().int().min(0).nullable().optional(),
   prepareCommands: PrepareCommands.nullable().optional(),
 }).strict()
@@ -111,6 +116,8 @@ function cleanBlueprintOverride(override: StoredBlueprintOverride): StoredBluepr
   if (override.cpuRequest !== undefined) cleaned.cpuRequest = override.cpuRequest
   if (override.memory !== undefined) cleaned.memory = override.memory
   if (override.memoryRequest !== undefined) cleaned.memoryRequest = override.memoryRequest
+  if (override.ephemeralStorageRequest !== undefined) cleaned.ephemeralStorageRequest = override.ephemeralStorageRequest
+  if (override.ephemeralStorageLimit !== undefined) cleaned.ephemeralStorageLimit = override.ephemeralStorageLimit
   if (override.idleTimeoutSeconds !== undefined) cleaned.idleTimeoutSeconds = override.idleTimeoutSeconds
   if (override.prepareCommands !== undefined) cleaned.prepareCommands = override.prepareCommands
   return Object.keys(cleaned).length ? cleaned : undefined
@@ -157,6 +164,18 @@ function resolveBlueprint(
   if (explicitMemoryRequest === undefined && memoryRequest !== undefined && memoryRequestExceedsLimit(memoryRequest, memory)) {
     memoryRequest = memory
   }
+  const ephemeralStorageLimit = override?.ephemeralStorageLimit
+    ?? envResources?.ephemeralStorageLimit
+    ?? base.ephemeralStorageLimit
+  let ephemeralStorageRequest = override?.ephemeralStorageRequest
+    ?? envResources?.ephemeralStorageRequest
+    ?? base.ephemeralStorageRequest
+  // An inherited request never outlives a lower limit; an explicit one is rejected on save.
+  if (override?.ephemeralStorageRequest === undefined && ephemeralStorageRequest !== undefined
+    && ephemeralStorageLimit !== undefined
+    && ephemeralStorageRequestExceedsLimit(ephemeralStorageRequest, ephemeralStorageLimit)) {
+    ephemeralStorageRequest = ephemeralStorageLimit
+  }
   const idleTimeoutSeconds = override?.idleTimeoutSeconds
     ?? config.blueprintIdleTimeouts?.[base.id]
     ?? base.idleTimeoutSeconds
@@ -166,6 +185,8 @@ function resolveBlueprint(
     cpuRequest,
     memoryLimit: memory,
     memoryRequest,
+    ephemeralStorageRequest,
+    ephemeralStorageLimit,
     idleTimeoutSeconds,
     // Keep admin prepareCommands out of the public Blueprint catalog returned
     // by /api/blueprints; SessionOrchestrator reads effective.blueprintPrepareCommands.
@@ -191,6 +212,8 @@ function effectiveSignature(effective: EffectiveRuntimeSettings): string {
       cpuRequest: bp.cpuRequest ?? null,
       memoryLimit: bp.memoryLimit,
       memoryRequest: bp.memoryRequest ?? null,
+      ephemeralStorageRequest: bp.ephemeralStorageRequest ?? null,
+      ephemeralStorageLimit: bp.ephemeralStorageLimit ?? null,
       idleTimeoutSeconds: bp.idleTimeoutSeconds,
     })),
   })
@@ -264,6 +287,8 @@ export class RuntimeSettings {
           cpuRequest: baseDefault.cpuRequest ?? null,
           memory: baseDefault.memoryLimit,
           memoryRequest: baseDefault.memoryRequest ?? null,
+          ephemeralStorageRequest: baseDefault.ephemeralStorageRequest ?? null,
+          ephemeralStorageLimit: baseDefault.ephemeralStorageLimit ?? null,
           idleTimeoutSeconds: baseDefault.idleTimeoutSeconds,
           prepareCommands: [...defaultPrepare],
         },
@@ -272,6 +297,8 @@ export class RuntimeSettings {
           cpuRequest: override?.cpuRequest ?? null,
           memory: override?.memory ?? null,
           memoryRequest: override?.memoryRequest ?? null,
+          ephemeralStorageRequest: override?.ephemeralStorageRequest ?? null,
+          ephemeralStorageLimit: override?.ephemeralStorageLimit ?? null,
           idleTimeoutSeconds: override?.idleTimeoutSeconds ?? null,
           prepareCommands: override?.prepareCommands ? [...override.prepareCommands] : null,
         },
@@ -280,6 +307,8 @@ export class RuntimeSettings {
           cpuRequest: resolved.cpuRequest ?? null,
           memory: resolved.memoryLimit,
           memoryRequest: resolved.memoryRequest ?? null,
+          ephemeralStorageRequest: resolved.ephemeralStorageRequest ?? null,
+          ephemeralStorageLimit: resolved.ephemeralStorageLimit ?? null,
           idleTimeoutSeconds: resolved.idleTimeoutSeconds,
           prepareCommands: [...effectivePrepare],
         },
@@ -373,6 +402,14 @@ export class RuntimeSettings {
             if (patch.memoryRequest === null) delete current.memoryRequest
             else current.memoryRequest = patch.memoryRequest
           }
+          if (patch.ephemeralStorageRequest !== undefined) {
+            if (patch.ephemeralStorageRequest === null) delete current.ephemeralStorageRequest
+            else current.ephemeralStorageRequest = patch.ephemeralStorageRequest
+          }
+          if (patch.ephemeralStorageLimit !== undefined) {
+            if (patch.ephemeralStorageLimit === null) delete current.ephemeralStorageLimit
+            else current.ephemeralStorageLimit = patch.ephemeralStorageLimit
+          }
           if (patch.idleTimeoutSeconds !== undefined) {
             if (patch.idleTimeoutSeconds === null) delete current.idleTimeoutSeconds
             else current.idleTimeoutSeconds = patch.idleTimeoutSeconds
@@ -432,6 +469,12 @@ export class RuntimeSettings {
       }
       if (override?.memoryRequest !== undefined && memoryRequestExceedsLimit(override.memoryRequest, resolved.memoryLimit)) {
         throw new RuntimeSettingsError(`Memory request for ${base.name} must not exceed its memory limit (${resolved.memoryLimit}).`)
+      }
+      if (override?.ephemeralStorageRequest !== undefined && resolved.ephemeralStorageLimit !== undefined
+        && ephemeralStorageRequestExceedsLimit(override.ephemeralStorageRequest, resolved.ephemeralStorageLimit)) {
+        throw new RuntimeSettingsError(
+          `Ephemeral storage request for ${base.name} must not exceed its ephemeral storage limit (${resolved.ephemeralStorageLimit}).`,
+        )
       }
     }
   }

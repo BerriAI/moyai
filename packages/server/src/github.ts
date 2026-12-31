@@ -345,6 +345,18 @@ export function withMoyaiPrAttribution(body: string): string {
   return (kept ? kept + "\n\n" : "") + MOYAI_PR_ATTRIBUTION
 }
 
+/**
+ * Whether fetch would send this API path as written. Validates segments before fetch can
+ * normalize them and keeps query values opaque. Encoded separators and dot segments are
+ * inspected without changing valid literal percent signs in label names and branch refs.
+ */
+export function safeGitHubApiPath(path: string) {
+  const pathname = path.split("?")[0]!
+  const decodedPath = pathname.replace(/%(?:25)*2f/gi, "/").replace(/%(?:25)*2e/gi, ".")
+  return pathname.startsWith("/") && !/[\s#\\]/.test(path) && !decodedPath.includes("//") && !/%(?:25)*5c/i.test(pathname) &&
+    !decodedPath.split("/").some(segment => segment === "." || segment === "..")
+}
+
 export class GitHubAccess {
   readonly connections: GitHubConnections
   private readonly multiPageCatalogs = new Set<string>()
@@ -703,14 +715,7 @@ export class GitHubAccess {
   ): Promise<Response> {
     const { repository, method = "GET" } = options
     const pathname = path.split("?")[0]!
-    // Validate segments before fetch can normalize the path. Keep query values opaque.
-    // Inspect encoded separators and dot segments without changing valid literal
-    // percent signs in label names and branch refs on the outbound request.
-    const decodedPath = pathname.replace(/%(?:25)*2f/gi, "/").replace(/%(?:25)*2e/gi, ".")
-    if (/[\s#\\]/.test(path) || decodedPath.includes("//") || /%(?:25)*5c/i.test(pathname) ||
-        decodedPath.split("/").some(segment => segment === "." || segment === "..")) {
-      throw new GitHubAccessError("Invalid GitHub API path.", 403)
-    }
+    if (!safeGitHubApiPath(path)) throw new GitHubAccessError("Invalid GitHub API path.", 403)
     const prefix = `/repos/${repository}`
     const graphql = path === "/graphql" && method === "POST"
     if (!graphql && pathname !== prefix && !pathname.startsWith(prefix + "/")) {

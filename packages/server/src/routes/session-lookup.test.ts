@@ -177,6 +177,15 @@ describe("session lookup MCP", () => {
     await store.appendEvent(other.id, null, "user_message", { text: "The retry loop in dispatch.ts is flaky", automatic: true, background: true })
     const woken = JSON.parse((await call("run-mine", undefined, "read_session", { sessionId: other.id })).result!.content[0].text)
     assert.deepEqual(woken.messages.map((m: { automatic?: boolean }) => m.automatic), [undefined, undefined, true])
+    // A turn that failed left an error event instead of a reply. A reader sees why, not an unanswered prompt.
+    await store.appendEvent(other.id, null, "user_message", { text: "Try again" })
+    await store.appendEvent(other.id, null, "error", { message: "Credit balance is too low", status: "failed" })
+    await store.appendEvent(other.id, null, "status", { message: "Interrupted", status: "interrupted" })
+    const failed = await call("run-mine", undefined, "read_session", { sessionId: other.id, limit: 2 })
+    assert.deepEqual(JSON.parse(failed.result!.content[0].text).messages.map((m: { role: string; text: string }) => [m.role, m.text]), [
+      ["user", "Try again"],
+      ["error", "Credit balance is too low"],
+    ])
 
     // Another user's session reads as missing, exactly like a nonexistent one.
     for (const sessionId of [foreign.id, secret.id, "sess-missing"]) {
@@ -286,6 +295,11 @@ for (const mode of ["memory", "postgres"] as const) {
     await store.appendEvent("sess-search-b", null, "assistant_message", { text: "Checked", automatic: true })
     const marks = (await store.conversationPage("sess-search-b", undefined, 4, 100)).map(message => [message.text.slice(0, 15), message.automatic])
     assert.deepEqual(marks, [["Checked", undefined], ["Scheduled check", true], ["a".repeat(15), undefined], ["Please fix the ", undefined]])
+    await store.appendEvent("sess-search-b", null, "error", { message: "Sandbox ran out of memory", status: "failed" })
+    await store.appendEvent("sess-search-b", null, "error", { status: "failed" })
+    const [failure, ...rest] = await store.conversationPage("sess-search-b", undefined, 2, 12)
+    assert.deepEqual([failure.role, failure.text], ["error", "Sandbox ran "])
+    assert.deepEqual(rest.map(message => message.role), ["assistant"])
 
     const results = await store.searchSessions("alex", "helm", 10)
     assert.deepEqual(results.map(r => r.session.id).sort(), ["sess-search-a", "sess-search-b"])

@@ -73,6 +73,10 @@ export const BlueprintSchema = z.object({
   cpuRequest: z.string().optional(),
   memoryLimit: z.string().default("4Gi"),
   memoryRequest: z.string().optional(),
+  // Node disk the scheduler reserves for the sandbox; unset reserves none.
+  ephemeralStorageRequest: z.string().optional(),
+  // Hard cap: the kubelet evicts a sandbox that writes more than this.
+  ephemeralStorageLimit: z.string().optional(),
   warmPoolMin: z.number().int().min(0).default(1),
   warmPoolMax: z.number().int().min(1).default(5),
   idleTimeoutSeconds: z.number().int().min(30).default(900),

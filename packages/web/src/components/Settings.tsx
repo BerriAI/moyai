@@ -20,6 +20,7 @@ import { SessionExecutionSettings } from "./SessionExecutionSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
 import { A2AGatewayCard } from "./A2AGatewayCard"
 import { SsoSettings } from "./SsoSettings"
+import { McpCallbackSettings } from "./McpCallbackSettings"
 import { PostHogSettings } from "./PostHogSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
@@ -248,6 +249,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
           <PanelHeader title="Security & privacy" description="Manage your organization’s cloud access and privacy settings." />
           {canDo("cloud.manage") && <WorkloadIdentitySettings />}
           {admin && directory && <TelemetrySettings />}
+          {admin && <McpCallbackSettings />}
           {admin && <PostHogSettings />}
         </>}
       </div>
