@@ -18,6 +18,10 @@ import type {
   ComputerAction,
   ComputerState,
   DesktopSignInRequest,
+  McpAuthorizationRequest,
+  McpCallbackSettings,
+  McpConnection,
+  McpConsent,
   CatalogConnector,
   GatewayAgent,
   GatewayMcpServer,
@@ -221,6 +225,12 @@ export const api = {
     req<{ user: MoyaiUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
   desktopSignIn: (request: DesktopSignInRequest) =>
     req<{ url: string }>("/api/auth/desktop", { method: "POST", body: JSON.stringify(request) }),
+  mcpConsent: (request: McpAuthorizationRequest) =>
+    req<McpConsent>("/api/mcp/oauth/consent", { method: "POST", body: JSON.stringify({ request }) }),
+  decideMcpConsent: (request: McpAuthorizationRequest, approved: boolean) =>
+    req<{ url: string }>("/api/mcp/oauth/consent", { method: "POST", body: JSON.stringify({ request, approved }) }),
+  mcpConnections: () => req<{ connections: McpConnection[] }>("/api/mcp/connections"),
+  disconnectMcp: (id: string) => req<{ ok: boolean }>(`/api/mcp/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   personalGateway: () => req<{ enabled: boolean; connected: boolean; revision: string; url: string }>("/api/settings/gateway-key"),
   changeGatewayKey: (accountId: string, revision: string, token?: string) =>
     req<{ connected: boolean; modelCount?: number }>("/api/settings/gateway-key", {
@@ -288,6 +298,9 @@ export const api = {
   telemetrySettings: () => req<TelemetrySettingsView>("/api/admin/settings/telemetry"),
   saveTelemetrySettings: (enabled: boolean) =>
     req<TelemetrySettingsView>("/api/admin/settings/telemetry", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  mcpCallbacks: () => req<McpCallbackSettings>("/api/admin/settings/mcp-callbacks"),
+  saveMcpCallbacks: (body: McpCallbackSettings) =>
+    req<McpCallbackSettings>("/api/admin/settings/mcp-callbacks", { method: "PUT", body: JSON.stringify(body) }),
   postHogSettings: () => req<PostHogSettingsView>("/api/admin/settings/posthog"),
   savePostHogSettings: (body: { enabled: boolean; host: string; projectKey?: string | null }) =>
     req<PostHogSettingsView>("/api/admin/settings/posthog", { method: "PUT", body: JSON.stringify(body) }),

@@ -11,6 +11,8 @@ import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./compon
 import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { DesktopSignIn } from "./components/DesktopSignIn"
+import { McpConsentPage } from "./components/McpConsent"
+import { readMcpRequest } from "./mcpRequest"
 import { Sidebar } from "./components/Sidebar"
 import { botSession, personalSessions } from "./components/SessionHistory"
 import { KanbanBoard } from "./components/KanbanBoard"
@@ -1214,13 +1216,16 @@ function App({ account, onAccountChange }: {
   )
 }
 
-function Root({ initialSlack, initialDesktop }: {
+function Root({ initialSlack, initialDesktop, initialMcp }: {
+  initialMcp: ReturnType<typeof readMcpRequest>
   initialSlack: ReturnType<typeof readSlackReturn>; initialDesktop: ReturnType<typeof readDesktopRequest>
 }) {
   React.useLayoutEffect(initializeAppearance, [])
   const [slack, setSlack] = React.useState(initialSlack)
   const [desktopRequest, setDesktopRequest] = React.useState(initialDesktop)
+  const [mcpRequest, setMcpRequest] = React.useState(initialMcp)
   return <GatewaySignIn>{(account, update) => {
+    if (mcpRequest) return <McpConsentPage {...mcpRequest} account={account?.email || account?.name} onDone={() => setMcpRequest(null)} />
     if (desktopRequest) return <DesktopSignIn {...desktopRequest} account={account?.email || account?.name} onDone={() => setDesktopRequest(null)} />
     if (!slack) return <AccountQueries><App account={account} onAccountChange={update} /></AccountQueries>
     const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
@@ -1256,6 +1261,7 @@ const slackReturn = readSlackReturn(slackFragment)
 if (parseSlackReturn(slackFragment)) history.replaceState(history.state, "", location.pathname + location.search)
 
 const desktopRequest = readDesktopRequest(location)
+const mcpRequest = readMcpRequest(location)
 if (location.pathname === DESKTOP_SIGN_IN_PATH) history.replaceState(history.state, "", "/")
 if (desktop) document.documentElement.dataset.desktop = desktop.platform
 
@@ -1263,7 +1269,7 @@ createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={error => chunkReloadPending || (isChunkLoadError(error) && reloadOnceOnChunkError(chunkReloadDeps))}>
     {/* Search fields live in the URL. A deferred route update would drop letters typed before it renders. */}
     <BrowserRouter useTransitions={false}>
-      <Root initialSlack={slackReturn} initialDesktop={desktopRequest} />
+      <Root initialSlack={slackReturn} initialDesktop={desktopRequest} initialMcp={mcpRequest} />
     </BrowserRouter>
   </ErrorBoundary>,
 )

@@ -2,7 +2,9 @@
 
 Everyday features for people working in Moyai sessions: watching the sandbox desktop, skills and connectors, session search, bot chats and automations, and calling other models from scripts.
 
-Start local Moyai in your terminal with `npm run moyai`. The CLI stays open while `/ui` opens the web app in your browser. Both use the same workspace and chats.
+Start local Moyai in your terminal with `npm run moyai` from a checkout, or with `moyai` after [installing a release](../README.md#run-locally). The CLI stays open while `/ui` opens the web app in your browser. Both use the same workspace and chats.
+
+An installed release upgrades itself. Once a day it builds the newest release in the background, and the next launch runs it. Each release gets its own folder under `~/.moyai/upgrade/versions`, so a Moyai that is already running is not touched. The newest two are kept, at close to 1 GB each. Run `moyai --upgrade` to build the latest release now, or set `MOYAI_AUTO_UPGRADE=false` to run the release you installed. The build log is `~/.moyai/upgrade/upgrade.log`.
 
 Chats, history, preferences, and valid gateway sign-ins survive restarts in `~/.moyai` (or your `MOYAI_HOME`). A turn interrupted by shutdown stays interrupted; send a message to continue it.
 
@@ -33,7 +35,7 @@ OpenSandbox sets `MOYAI_PUBLIC_URL` on new runners automatically. For a static r
 
 ## Session lookup
 
-In an interactive chat, ACP harnesses that advertise HTTP MCP get a `sessions` MCP server with two read-only tools: `search_sessions` (title and conversation text search, with an optional `activeSince` window and `offset` paging) and `read_session` (paged transcript reads). Both are scoped to the session owner: the harness can see exactly the sessions its user can already see, nothing more. Access is granted per turn with a run-scoped token that expires when the turn finishes, and bot turns never receive it. Ask the harness things like “find my session about the Helm migration and summarize what we decided.”
+In an interactive chat, ACP harnesses that advertise HTTP MCP get a `sessions` MCP server with two read-only tools: `search_sessions` (title and conversation text search, with an optional `activeSince` window and `offset` paging) and `read_session` (paged transcript reads). Both are scoped to the session owner: the harness can see exactly the sessions its user can already see, nothing more. Access is granted per turn with a run-scoped token that expires when the turn finishes, and bot turns never receive it. Ask the harness things like “find my session about the Helm migration and summarize what we decided.” To start and manage sessions from Claude Code or Claude Desktop on your own computer, see [Use Moyai from Claude](mcp.md).
 
 ## Incognito chats and bots
 

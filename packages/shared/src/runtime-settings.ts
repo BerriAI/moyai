@@ -29,11 +29,18 @@ export function memoryRequestExceedsLimit(request: string, limit: string): boole
   return requestBytes !== undefined && limitBytes !== undefined && requestBytes > limitBytes
 }
 
+// Ephemeral storage uses the same Kubernetes quantity syntax as memory.
+export function ephemeralStorageRequestExceedsLimit(request: string, limit: string): boolean {
+  return memoryRequestExceedsLimit(request, limit)
+}
+
 export interface BlueprintOverrideInput {
   cpu?: string | null
   cpuRequest?: string | null
   memory?: string | null
   memoryRequest?: string | null
+  ephemeralStorageRequest?: string | null
+  ephemeralStorageLimit?: string | null
   idleTimeoutSeconds?: number | null
   prepareCommands?: string[] | null
 }
@@ -55,6 +62,8 @@ export interface BlueprintSettingsSnapshot {
   cpuRequest: string | null
   memory: string
   memoryRequest: string | null
+  ephemeralStorageRequest: string | null
+  ephemeralStorageLimit: string | null
   idleTimeoutSeconds: number
   prepareCommands: string[]
 }
@@ -64,6 +73,8 @@ export interface BlueprintSettingsOverrides {
   cpuRequest: string | null
   memory: string | null
   memoryRequest: string | null
+  ephemeralStorageRequest: string | null
+  ephemeralStorageLimit: string | null
   idleTimeoutSeconds: number | null
   prepareCommands: string[] | null
 }
