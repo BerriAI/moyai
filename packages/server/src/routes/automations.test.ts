@@ -1,7 +1,7 @@
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import Fastify from "fastify"
-import { AutomationSchema, BotSchema, RunSchema, SessionSchema, type Automation } from "@moyai/shared"
+import { AutomationSchema, BotSchema, type Bot, RunSchema, SessionSchema, type Automation } from "@moyai/shared"
 import { groupsKey } from "../auth/saved-groups.js"
 import { signSessionToken, type AuthUser } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
@@ -1080,6 +1080,137 @@ describe("shared automations", () => {
     assert.equal((await call(ben, "PATCH", `/${later.id}`, { enabled: false })).status, 404)
     await store.upsertAutomation({ ...(await store.getAutomation(later.id))!, sharedBy: "ben" })
     assert.equal((await call(ben, "PATCH", `/${later.id}`, { enabled: false })).status, 404, "nor may the person who shared it")
+  })
+
+  /** An automation running a bot Ana set up to be lent, shared with her team. */
+  async function lending(t: TestContext, patch: object = {}) {
+    const all = await shared(t)
+    const bot = (id: string, ownerId: string, settings: Partial<Bot> = {}) => all.store.upsertBot(BotSchema.parse({ id, name: id, ownerId, createdAt: timestamp, updatedAt: timestamp, ...settings }))
+    const lentBot = await bot("ana-bot", "ana", { mcpAccess: [{ serverId: "notion", tools: ["notion-search"] }], githubIdentity: "app" })
+    await bot("ben-bot", "ben")
+    await all.store.updateGatewayGrant("bot-secrets:ana-bot", async () => "sealed")
+    const { id } = await all.create({ botId: "ana-bot", ...patch })
+    await all.call(all.ana, "PATCH", `/${id}`, { visibility: "team", teamIds: ["alpha"] })
+    return { ...all, id, bot, lentBot, now: async () => (await all.store.getAutomation(id))! }
+  }
+
+  it("keeps a lent bot's automation running as before when a teammate changes its work", async t => {
+    const { store, started, call, edit, now, id, lentBot, ana, ben, cam } = await lending(t)
+    const before = await now()
+    assert.equal((await edit(ben, id, { harnessId: "codex", modelId: "other", blueprintId: "other", prompt: "Ana's work " })).status, 200)
+    assert.partialDeepStrictEqual(await now(), { harnessId: before.harnessId, modelId: before.modelId, prompt: "Ana's work", editedBy: null }, "the bot brings its own, so nothing changed")
+    const changes = [
+      { prompt: "Ben's work" }, { conditionScript: "test -f go" },
+      { triggerType: "webhook", webhookProvider: "github", cronExpression: null, triggerFilter: { repository: "acme/app", eventType: "push" } },
+      { triggerFilter: { repository: "acme/app", eventType: "issues.opened" } },
+      { triggerType: "cron", webhookProvider: null, cronExpression: "0 7 * * *" },
+    ]
+    for (const patch of changes) {
+      const { status, body } = await edit(ben, id, { ...patch, harnessId: "codex", modelId: "other", blueprintId: "other" })
+      assert.equal(status, 200, JSON.stringify([patch, body]))
+      const saved = await now()
+      assert.partialDeepStrictEqual(saved, { ownerId: "ana", botId: "ana-bot", sharedBy: "ana", visibility: "team", editedBy: "ben" })
+      assert.deepEqual([saved.harnessId, saved.modelId, saved.blueprintId], [before.harnessId, before.modelId, before.blueprintId], "the bot brings its own")
+    }
+    assert.partialDeepStrictEqual(await now(), { prompt: "Ben's work", conditionScript: "test -f go", triggerType: "cron" })
+    assert.deepEqual(await store.getBot("ana-bot"), lentBot, "its connectors and GitHub are untouched")
+    assert.equal(await store.getGatewayGrant("bot-secrets:ana-bot"), "sealed")
+    assert.equal((await call(ben, "POST", `/${id}/run`)).status, 200)
+    assert.deepEqual([started.at(-1)?.ownerId, started.at(-1)?.botId, started.at(-1)?.prompt], ["ana", "ana-bot", "Ben's work"])
+
+    // Nobody writes over a version they have not seen, and strangers still see nothing.
+    assert.equal((await call(ben, "PATCH", `/${id}`, { prompt: "Blind" })).status, 400)
+    assert.equal((await call(ben, "PATCH", `/${id}`, { prompt: "Stale", expectedUpdatedAt: before.updatedAt })).status, 409)
+    assert.equal((await edit(cam, id, { prompt: "Cam's work" })).status, 404)
+    for (const patch of [{ takeOver: true }, { takeOver: true, prompt: "Taken" }]) assert.equal((await edit(ben, id, patch)).status, 403)
+    assert.equal((await now()).prompt, "Ben's work")
+    assert.equal((await call(ana, "GET")).body.people.ben, "Name of ben")
+  })
+
+  it("keeps run errors, sessions and webhook tokens from a teammate who edits a lent bot's automation", async t => {
+    const { store, call, edit, now, id, ana, ben } = await lending(t)
+    await store.recordAutomationOutcome(id, { attempt: await store.nextAutomationAttempt(), lastRunAt: timestamp, lastRunSessionId: "ana-session", lastRunStatus: "running" })
+    await store.recordAutomationOutcome(id, { attempt: await store.nextAutomationAttempt(), lastRunStatus: "failed", lastRunError: "Ana's detail" })
+    const { body } = await edit(ben, id, { prompt: "Ben's work" })
+    assert.doesNotMatch(JSON.stringify(body), /ana-session|Ana's detail/)
+    assert.equal((await now()).lastRunSessionId, "ana-session", "it is still Ana's result")
+    // A webhook needs a token nobody but Ana may see, so only she turns one on.
+    const webhook = { triggerType: "webhook", webhookProvider: "webhook", cronExpression: null }
+    assert.equal((await edit(ben, id, webhook)).status, 403)
+    assert.equal((await now()).triggerType, "cron")
+    const issued = (await edit(ana, id, webhook)).body.automation.webhookToken
+    assert.ok(issued)
+    const changed = await edit(ben, id, { prompt: "Ben's hook" })
+    assert.deepEqual([changed.status, changed.body.automation.webhookToken, changed.body.webhookUrl], [200, null, null])
+    assert.equal((await now()).webhookToken, issued, "senders keep working")
+    assert.equal((await call(ben, "GET")).body.automations[0].webhookToken, null)
+  })
+
+  it("still moves a lent bot's automation to whoever picks another bot or Moyai", async t => {
+    for (const botId of ["ben-bot", null]) {
+      const { edit, now, id, ben } = await lending(t)
+      await edit(ben, id, { prompt: "Ben's work" })
+      assert.equal((await edit(ben, id, { botId })).status, 200)
+      assert.partialDeepStrictEqual(await now(), { ownerId: "ben", botId, editedBy: null })
+    }
+    const { edit, now, id, bot, ben } = await lending(t)
+    await bot("other-bot", "ana", { mcpAccess: [], githubIdentity: "app" })
+    const refused = await edit(ben, id, { botId: "other-bot" })
+    assert.deepEqual([refused.status, refused.body.error], [403, "To run this with your own access, choose Moyai or one of your bots under Run with."], "nor another of Ana's bots")
+    assert.equal((await now()).botId, "ana-bot")
+  })
+
+  it("keeps blocking work changes on a bot nobody chose to lend", async t => {
+    for (const settings of [{ mcpAccess: "all", githubIdentity: "app" }, { mcpAccess: [], githubIdentity: "owner" }, { mcpAccess: [], githubIdentity: undefined }] as Partial<Bot>[]) {
+      const { edit, now, id, bot, ben } = await lending(t)
+      await bot("ana-bot", "ana", settings)
+      const refused = await edit(ben, id, { prompt: "Ben's work" })
+      assert.equal(refused.status, 403, JSON.stringify(settings))
+      assert.match(refused.body.error, /choosing the bot’s connectors and setting its GitHub to the Moyai GitHub App/)
+      assert.equal((await edit(ben, id, { enabled: false })).status, 200)
+      assert.partialDeepStrictEqual(await now(), { prompt: "Ana's work", ownerId: "ana", editedBy: null })
+    }
+    // Ana widens the bot between the check and the save.
+    const { store, edit, now, id, bot, ben } = await lending(t)
+    const lock = store.withTaskLock.bind(store)
+    const race = t.mock.method(store, "withTaskLock", async (botId: string | null, automationId: string | null, save: Parameters<typeof lock>[2]) => {
+      race.mock.restore()
+      await bot("ana-bot", "ana", { mcpAccess: "all", githubIdentity: "app" })
+      return lock(botId, automationId, save)
+    })
+    assert.equal((await edit(ben, id, { prompt: "Ben's work" })).status, 403)
+    assert.equal((await now()).prompt, "Ana's work")
+  })
+
+  it("makes the work its owner's again only once they save the version they saw", async t => {
+    const { call, edit, now, id, ana, ben } = await lending(t)
+    await edit(ben, id, { prompt: "Ben's work" })
+    for (const patch of [{ prompt: "Ana, not looking" }, { enabled: true }, { visibility: "private" }]) {
+      assert.equal((await call(ana, "PATCH", `/${id}`, patch)).status, 200)
+      assert.equal((await now()).editedBy, "ben", JSON.stringify(patch))
+    }
+    assert.equal((await edit(ana, id, { enabled: true })).status, 200)
+    assert.equal((await now()).editedBy, "ben", "naming the version isn't reading the work")
+    // Moving it to Moyai would hand Ben's text everything Ana has.
+    assert.equal((await call(ana, "PATCH", `/${id}`, { botId: null })).status, 400)
+    assert.equal((await now()).botId, "ana-bot")
+    assert.equal((await edit(ana, id, { prompt: "Checked" })).status, 200)
+    assert.equal((await now()).editedBy, null)
+    assert.equal((await call(ana, "PATCH", `/${id}`, { botId: null })).status, 200)
+    const moved = await lending(t)
+    await moved.edit(moved.ben, moved.id, { prompt: "Ben's work" })
+    assert.equal((await moved.edit(moved.ana, moved.id, { botId: null })).status, 200)
+    assert.partialDeepStrictEqual(await moved.now(), { ownerId: "ana", botId: null, editedBy: null })
+  })
+
+  it("tells people what a bot's automation can reach, and only its owner about a bot that isn't lent", async t => {
+    const { call, bot, ana, ben, cam } = await lending(t)
+    const reach = async (as: AuthUser) => (await call(as, "GET")).body.botReach
+    const lent = { "ana-bot": { lends: true, tools: ["notion-search"], secrets: true, github: "app" } }
+    assert.deepEqual([await reach(ana), await reach(ben), await reach(cam)], [lent, lent, {}])
+    await bot("ana-bot", "ana", { mcpAccess: "all" })
+    assert.deepEqual(await reach(ana), { "ana-bot": { lends: false, tools: "all", secrets: true, github: "owner" } })
+    assert.deepEqual(await reach(ben), { "ana-bot": { lends: false } })
   })
 
   it("leaves sharing and removal to the people behind it, and refuses a stale edit", async t => {

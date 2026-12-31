@@ -13,6 +13,7 @@ import { chatSettings, taskError } from "../runtime/tasks.js"
 import { botSecretsKey } from "../credentials/personal-secrets.js"
 import { groupIdsOf, shareRefusal, sharingGroups } from "../runtime/sharing-groups.js"
 import { applyEdit, canShareWithTeam, canUseBot, changeChatAccess, searchPeople } from "../runtime/bot-access.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import { requestSessions } from "../runtime/incognito.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { actingUser, getRequestUser, type AuthUser } from "../auth/auth.js"
@@ -310,6 +311,11 @@ export function registerBotRoutes(
       else if (patch.visibility !== undefined || patch.sharedTeamIds !== undefined || patch.sharedOrganizationId !== undefined) {
         const refused = await shareRefusal(tx, user, groupShare({ ...existing, ...patch }), groupShare(existing))
         if (refused) throw taskError(400, refused)
+      }
+      // Someone else's text already runs with this bot, for what it could reach when they were allowed to write it.
+      if (BotPolicy.lends(existing) && !BotPolicy.lends({ ...existing, ...patch })) {
+        const lent = (await tx.listAutomations()).find(auto => auto.botId === id && auto.editedBy)
+        if (lent) throw taskError(400, `Someone else last changed “${lent.name}”, which runs with this bot. Open it under Automations, check it and save it. Then you can give this bot all your connectors or your GitHub account.`)
       }
       let chatGuests = visibility === "private" && !incognito ? existing.chatGuests ?? [] : []
       if (chatAccess) {

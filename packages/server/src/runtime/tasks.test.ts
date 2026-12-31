@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { describe, it } from "node:test"
-import { BotSchema, type Run, type Session } from "@moyai/shared"
+import { AutomationSchema, BotSchema, type Run, type Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -41,10 +41,17 @@ async function setup() {
 describe("admitTask cross-bot delegation", () => {
   it("admits delegation to another owned bot from the owner's own contexts", async () => {
     const { store, author, specialist, base, session, run } = await setup()
+    const now = new Date().toISOString()
+    const automation = AutomationSchema.parse({ id: "automation-1", name: "Nightly", ownerId: owner, botId: author.id, triggerType: "cron", prompt: "work", createdAt: now, updatedAt: now })
+    await store.upsertAutomation(automation)
+    const own = await session({ automationId: automation.id })
+    const opening = await run(own.id)
+    Object.assign(own, await store.updateSession(own.id, { taskKey: opening.operationKey }))
+    await store.appendEvent(own.id, opening.id, "user_message", { text: "work", othersWork: false })
     const parents = [
       base, // owner's thread
       await session({ isBotChat: true }), // owner's private chat
-      await session({ taskKey: "auto", automationId: "automation-1" }), // automation task
+      own, // automation task
       await session({ taskKey: "t1", parentSessionId: base.id }), // worker under the owner's thread
     ]
     for (const parent of parents) {
@@ -57,6 +64,14 @@ describe("admitTask cross-bot delegation", () => {
         userId: owner, bot: author, parentSessionId: parent.id, parentRunId: live.id, prompt: "go",
       }), "admitted")
     }
+    // Once someone else wrote the automation's work, it stays with its own bot.
+    const lent = await session({ automationId: automation.id })
+    const live = await run(lent.id)
+    await store.updateSession(lent.id, { taskKey: live.operationKey })
+    await store.appendEvent(lent.id, live.id, "user_message", { text: "work", othersWork: true })
+    const input = { userId: owner, parentSessionId: lent.id, parentRunId: live.id, prompt: "go" }
+    await assert.rejects(() => admitTask(store, { ...input, bot: specialist }), { statusCode: 409 })
+    assert.equal(await admitTask(store, { ...input, bot: author }), "admitted")
   })
 
   it("refuses cross-bot delegation from shared or foreign contexts, or without a live turn", async () => {

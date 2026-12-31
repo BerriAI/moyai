@@ -309,6 +309,9 @@ export function registerOrchestration(
     const restricted = background || !!caller.botId || delegated
     // The web API reads the owner's saved memory and past sessions, which an unpersonalized chat leaves out.
     const canCallApi = !!turn && !restricted && !caller.unpersonalized
+    // Work someone else wrote for a bot's automation sees that bot, not the owner's other bots, automations and outcomes.
+    // Archiving the bot leaves the run going, so this doesn't depend on the bot being enabled.
+    const seesBot = await BotPolicy.botsInSight(store, caller)
     // A child session works with the same permissions as the turn that spawned
     // it. A calling turn that holds the owner's gateway MCP grant — the
     // owner's live turn anywhere in the tree, an owner-authorized interactive
@@ -448,7 +451,7 @@ export function registerOrchestration(
         const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller), caller.teamId)
         return {
           // What others share ends with the account, even for a run that goes on.
-          automations: result.automations.filter((auto) => active || auto.ownerId === caller.userId).map((auto) => ({
+          automations: result.automations.filter((auto) => (active || auto.ownerId === caller.userId) && seesBot(auto.botId)).map((auto) => ({
             // A turn that can edit automations may read what it edits.
             ...(restricted && !ownerAutomationWake && !(ownBotChat && auto.botId === caller.botId) ? {
               id: auto.id, name: auto.name, enabled: auto.enabled, triggerType: auto.triggerType,
@@ -487,7 +490,7 @@ export function registerOrchestration(
 
       registerTool("update_automation", {
         title: "Update automation",
-        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it. On an automation shared by someone else (another ownerId), changing anything beyond its name, schedule, concurrency or pause makes later runs use this user's access instead, so confirm that with them first, read the prompt and condition script you would take on, and send expectedUpdatedAt.",
+        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it. On an automation shared by someone else (another ownerId), changing anything beyond its name, schedule, concurrency or pause makes later runs use this user's access instead, so confirm that with them first, read the prompt and condition script you would take on, and send expectedUpdatedAt. The exception is one that runs a bot its owner lends: there the prompt, condition script, trigger and filter can change while runs keep using that bot.",
         inputSchema: updateAutomationInput,
       }, async ({ id, ...patch }) => scheduled(async () => {
         await assertAutomation(id)
@@ -1163,11 +1166,11 @@ export function registerOrchestration(
       }
     })
 
-    const callerGateway = async () => {
+    const callerGateway = async (targetBotId?: string) => {
       if (!grant.revision || shared || caller.incognito || caller.unpersonalized || !await activeCredentialGrant(store, grant)) return
       if (caller.botId) {
         const policy = await BotPolicy.load(store, caller)
-        if (!policy?.canDelegateAcrossBots || !policy.isOwnedBy(principal) || policy.bot.incognito) return
+        if (!policy?.canUseGatewayFor(targetBotId) || !policy.isOwnedBy(principal) || policy.bot.incognito) return
       } else if (restricted) return
       return orchestrator.credentials.gateway.delegationRequest(principal, grant.revision)
     }
@@ -1178,7 +1181,7 @@ export function registerOrchestration(
       inputSchema: {},
     }, async () => {
       const bots = (await store.listBots())
-        .filter((bot) => bot.enabled && bot.ownerId === caller.userId && canReachBot(caller, bot))
+        .filter((bot) => bot.enabled && bot.ownerId === caller.userId && canReachBot(caller, bot) && seesBot(bot.id))
         .map((bot) => ({
           id: bot.id,
           name: bot.name,
@@ -1257,7 +1260,7 @@ export function registerOrchestration(
           return textResult({ error: `The delegation was not started. ${reason}` }, "orchestration.operation_failed")
         }
         if (gateway) {
-          const request = await callerGateway()
+          const request = await callerGateway(bot.id)
           if (!request) {
             return textResult({ error: "The delegation was not started. This turn has no personal gateway access." }, "orchestration.operation_failed")
           }
@@ -1364,7 +1367,7 @@ export function registerOrchestration(
         try {
           const target = id ? await store.getOutcome(id) : await service.forSession(caller)
           if (!target) return reject(id ? "orchestration.target_not_found" : "orchestration.no_session_outcome")
-          if (id && (target.ownerId !== caller.userId || (await hiddenBots(store, caller)).has(target.botId))) {
+          if (id && (target.ownerId !== caller.userId || !seesBot(target.botId) || (await hiddenBots(store, caller)).has(target.botId))) {
             return reject("orchestration.target_access_denied")
           }
           outcome = target
@@ -1381,7 +1384,7 @@ export function registerOrchestration(
         inputSchema: {},
       }, async () => outcomeTool(async () => {
         const hidden = await hiddenBots(store, caller)
-        return { outcomes: (await service.list(caller.userId)).filter(outcome => !hidden.has(outcome.botId)) }
+        return { outcomes: (await service.list(caller.userId)).filter(outcome => !hidden.has(outcome.botId) && seesBot(outcome.botId)) }
       }))
 
       registerTool("outcome_state", {

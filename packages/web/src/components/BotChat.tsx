@@ -109,7 +109,7 @@ function BotSecrets({ botId }: { botId: string }) {
   const load = React.useCallback(() => api.botSecretNames(botId), [botId])
   const change = React.useCallback((name: string, value: string | null) => api.changeBotSecret(botId, name, value), [botId])
   return <div className="bot-general">
-    <p className="management-muted">Its automations and your own chats with it get these as MOYAI_SECRET_&lt;NAME&gt;. Other people’s chats with it don’t. Only you can change them, and saved values can’t be viewed.</p>
+    <p className="management-muted">Its automations and your own chats with it get these as MOYAI_SECRET_&lt;NAME&gt;. Other people’s chats with it don’t. Only you can change them, and saved values can’t be viewed here. Anyone who can edit an automation that runs this bot can make it use or show them.</p>
     <SecretList load={load} change={change} />
   </div>
 }

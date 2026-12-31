@@ -8,6 +8,8 @@
 .share-level-trigger:focus-visible { outline-offset: -2px; }
 .share-level-trigger svg { flex: none; color: var(--ui-muted); }
 .share-level p, .share-note { font-size: 13px; color: var(--ui-muted); }
+.share-reach { display: grid; gap: 6px; font-size: 13px; }
+.share-reach ul { display: grid; gap: 3px; margin: 0; padding-left: 18px; list-style: disc; overflow-wrap: anywhere; }
 .share-note { display: flex; justify-content: space-between; gap: 12px; }
 .share-note button { flex: none; color: var(--ui-accent); }
 .share-menu { width: 260px; max-width: calc(100vw - 24px); max-height: min(340px, var(--radix-dropdown-menu-content-available-height)); overflow-y: auto; }

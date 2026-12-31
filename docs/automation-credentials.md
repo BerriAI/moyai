@@ -63,8 +63,20 @@ An automation can be shared with certain teams or an organization. Sharing gives
 - Made private by the person it runs as, it is theirs alone. If the person who shared it stops sharing instead, both keep access until the sharer takes it over or leaves the teams or organization it was shared with, or the person it runs as makes it only theirs.
 - Whoever last chose who it is shared with counts as the person who shared it. If the person it runs as shares it again, an earlier sharer becomes a member like any other.
 - A run belongs to the person it ran as, so only they see its session and any error it reported. When the person changes, the automation’s last result is cleared. Others who choose **Run now** learn only whether it started, and cannot start it once that person’s account is disabled or removed.
-- An automation that runs a bot keeps the bot owner's access. Other people can rename, reschedule, pause and run it. To change what it does they must switch it to Moyai or a bot of their own.
+- An automation that runs a bot keeps the bot owner's access. Other people can rename, reschedule, pause and run it. Changing what it does depends on whether the bot is [set up to be lent](#lending-a-bot).
 - An automation that runs an incognito bot, or belongs to a bot's outcome, cannot be shared.
+
+### Lending a bot
+
+A bot is lent when its owner has picked its connectors under **Settings → Tools → Manual** and set its GitHub to the Moyai GitHub App. New bots start that way. A bot on all connectors or on its owner's GitHub account was never lent, so other people can't change the work of an automation that runs it.
+
+- People a lent bot's automation is shared with can change its prompt, condition script, trigger and filter. The person it runs as, the bot, its secrets and its connectors stay the same. Each edit must name the version it was made from (`expectedUpdatedAt`).
+- **Accepted risk:** anyone who can edit it can make it use, or print, everything the bot can reach. That is its secrets, its connector tools through the owner's sign-in, the GitHub App on repositories the owner can see, its Slack app, its instructions and its memory, including anything added later. The share dialog and the editor say so.
+- They get no more than that. A run whose work someone else wrote can't hand work to the owner's other bots, see the owner's other automations or outcomes, or use the owner's team and organization memory. If the owner replies in that run's session, the reply runs without their own secrets, GitHub or tools, because the other person's work still fills its history and workspace. For the same reason that session can't be continued with another harness.
+- The automation records who last changed it (`editedBy`), and each run records it when it starts. A run with no readable record counts as someone else's. So does each task it starts. A run of the owner's own work that is still waiting is stopped when someone else changes what the automation does.
+- The bot can't be widened to all connectors or its owner's GitHub account, and the automation can't be moved to something else unseen, until its owner opens the automation and saves the version shown.
+- Choosing another bot or Moyai still moves the automation to the access of whoever chose it.
+- Only the person it runs as can turn on a webhook with a token, because only they are shown it.
 
 ## Reducing access
 
@@ -75,7 +87,8 @@ An automation can be shared with certain teams or an organization. Sharing gives
 ## For contributors
 
 - Ask `runPrincipal(store, run)` in `packages/server/src/credentials/grants.ts` whose credentials a run may use. Do not branch on `run.initiatorSource === "automation"` to withhold a capability, and do not add a per-tool exception for automations.
-- Ask `secretsBot(store, run)` which bot's own secrets a run holds. The rule itself is `BotPolicy.canHoldSecrets`.
+- Ask `secretsBot(store, run, directory)` which bot's own secrets a run holds. The rule itself is `BotPolicy.canHoldSecrets`.
+- `BotPolicy.lends` decides whether other people may change a bot automation's work. `BotPolicy.lentOut` marks a session that began with work someone else wrote. A tool that reads or does something with the bot owner's wider access must refuse it there.
 - `automationCreator` is the creator check. `activeCredentialGrant` calls it for every run-scoped grant, so a route that validates its grant there gets the recheck for free. A route with its own liveness check must call it on each request.
 - A new tool that is given to a person's turn needs no extra work to reach automations. If it should not reach them, write the reason here first.
 - Tests: `runs an automation's task turn with its creator's credentials and nothing after it` in `gateway/login.test.ts`, and `an automation's task turn posts to Slack as its creator, only where the creator belongs` in `slack/tools.test.ts`. They cover the grants and the cases that must still be refused.

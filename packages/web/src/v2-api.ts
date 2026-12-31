@@ -8,6 +8,7 @@ import type {
   OutcomeSummary,
   Bot,
   BotChatAccessChange,
+  BotReach,
   WorkspacePerson, SharingGroups,
   BotSlackAccess,
   BotSlackDirectory,
@@ -543,6 +544,8 @@ export const api = {
     automations: Automation[]
     /** Names for the people on shared automations, by user ID. */
     people?: Record<string, string>
+    /** What runs can reach through each bot, by bot ID. */
+    botReach?: Record<string, BotReach>
     schedulerTimezone?: string
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]

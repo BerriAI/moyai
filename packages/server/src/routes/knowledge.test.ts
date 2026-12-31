@@ -5,7 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
-import { BotSchema, RunSchema, SessionSchema } from "@moyai/shared"
+import { AutomationSchema, BotSchema, RunSchema, SessionSchema } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -74,6 +74,19 @@ it("keeps user notes separate from a bot even when a caller supplies a known fac
   await assert.rejects(() => knowledge.save("test", "personal"))
   await assert.rejects(() => knowledge.search({ scope: "agent", scope_id: other.scope_id }))
   await assert.rejects(() => new Knowledge(async () => Response.json({ ...fact, ...agent })).change(fact.memory_id))
+})
+
+it("keeps work someone else wrote for a bot's automation to that bot's own memory", async () => {
+  const user = async (path: string): Promise<Response> => { throw new Error(`the owner's sign-in was used for ${path}`) }
+  const knowledge = new Knowledge(user, { id: agent.scope_id, name: bot.name, request: async () => page([agent], [{ ...fact, ...agent }]) },
+    undefined, false, undefined, true)
+  const data = await knowledge.search({ query: "Bot Loop" })
+  assert.ok("spaces" in data)
+  assert.deepEqual(data.spaces.map(s => s.scope), ["agent"])
+  for (const scope of ["team", "org", "personal"] as const) {
+    await assert.rejects(() => knowledge.search({ scope }), { statusCode: 403 })
+    await assert.rejects(() => knowledge.save("test", scope), { statusCode: 403 })
+  }
 })
 
 it("paginates unequal inherited sources as one ranked list", async () => {
@@ -286,6 +299,52 @@ it("withholds the knowledge connector from delegated bot task runs", async () =>
   const stalledAt = performance.now()
   assert.deepEqual(await knowledgeAccess(config, store, gateway, session, human, undefined, 50), { unavailable: "budget_exceeded" })
   assert.ok(performance.now() - stalledAt < 2_000)
+})
+
+it("reads the owner's team memory in a bot's automation only while the work is the owner's own", async t => {
+  const app = Fastify()
+  t.after(() => app.close())
+  const store = new MemoryStore()
+  const asked: string[] = []
+  const gateway = new LiteLLMGateway(config, {
+    account: async (id: string) => ({ user: { id, teamId: null }, revision: "one" }),
+    connectorRequest: async (_id: string, path: string) => { asked.push(path); return page([team]) },
+  } as unknown as DelegatedGatewayLogin)
+  gateway.botKnowledge = { forBot: async () => ({ id: agent.scope_id, request: async () => page([agent]) }) } as unknown as BotKnowledge
+  registerKnowledge(app, config, gateway, store)
+  const owned = await store.upsertBot({ ...bot, ownerId: "owner" })
+  const now = new Date().toISOString()
+  await store.createUser({ id: "owner", email: "owner@example.test", name: "Owner", role: "member", teamId: null, passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null })
+  const automation = AutomationSchema.parse({ id: "auto", name: "Nightly", ownerId: "owner", botId: owned.id, triggerType: "cron", prompt: "work", createdAt: now, updatedAt: now })
+  await store.upsertAutomation(automation)
+  const session = await store.createSession(SessionSchema.parse({
+    id: "session", title: "", userId: "owner", botId: owned.id, automationId: automation.id, taskKey: "task", sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  }))
+  const run = await store.createRun(RunSchema.parse({
+    id: "run", initiatorUserId: "owner", initiatorSource: "automation", sessionId: session.id, sandboxId: "box",
+    writerEpoch: 0, prompt: "", operationKey: "task", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
+  }))
+  const access = await knowledgeAccess(config, store, gateway, session, run)
+  assert.ok(access && "token" in access)
+  const { seq } = await store.appendEvent(session.id, run.id, "user_message", { text: "work" })
+  const search = async () => {
+    asked.length = 0
+    const { result } = (await app.inject({
+      method: "POST", url: new URL(access.url).pathname, headers: { authorization: "Bearer " + access.token, accept: "application/json, text/event-stream" },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search_knowledge", arguments: { scope: "team" } } },
+    })).json()
+    return [result.isError === true, asked.length]
+  }
+  assert.deepEqual(await search(), [false, 1])
+  const start = t.mock.method(store, "turnStart", async () => ({ seq, mentions: undefined, othersWork: true }))
+  assert.deepEqual(await search(), [true, 0])
+  // Nor do the files written for a message its owner types into that run.
+  await knowledgeFiles(store, gateway, session, "owner")
+  assert.equal(asked.length, 0)
+  start.mock.restore()
+  await knowledgeFiles(store, gateway, session, "owner")
+  assert.ok(asked.length > 0)
 })
 
 it("names why a turn starts without memory instead of looking unconfigured", async t => {
