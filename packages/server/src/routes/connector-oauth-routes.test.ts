@@ -271,6 +271,9 @@ describe("connector OAuth routes", () => {
     assert.equal(callback.statusCode, 200)
     assert.match(callback.body, /Linear connected/)
     assert.match(callback.body, /href="https:\/\/moyai\.example\.test\/connectors">Back to Connectors/)
+    // The page tells the Moyai tab, but a sign-in started from a plain link (Slack, a blocked window) stays open.
+    assert.match(callback.body, /new BroadcastChannel\("moyai-connector"\)\.postMessage\(\{serverId:"linear-1"\}\)/)
+    assert.doesNotMatch(callback.body, /window\.close\(\)/)
     assert.equal(state.exchanges[0]?.get("code"), "code-1")
     assert.equal(state.exchanges[0]?.get("grant_type"), "authorization_code")
     assert.ok(state.exchanges[0]?.get("code_verifier"))
@@ -283,7 +286,16 @@ describe("connector OAuth routes", () => {
     const replay = await call("GET",
       `/api/integrations/connectors/oauth/callback?code=code-1&state=${encodeURIComponent(sealedState)}`, admin)
     assert.match(replay.body, /already used/)
+    assert.doesNotMatch(replay.body, /BroadcastChannel/)
     assert.equal(state.exchanges.length, 1)
+
+    // The web app's own sign-in window is the one that closes itself.
+    const again = await call("GET", "/api/integrations/connectors/linear-1/oauth/start?popup=1", admin)
+    const popupState = authorizeUrl(again.headers.location as string).searchParams.get("state")!
+    const closing = await call("GET",
+      `/api/integrations/connectors/oauth/callback?code=code-2&state=${encodeURIComponent(popupState)}`, admin)
+    assert.equal(closing.statusCode, 200)
+    assert.match(closing.body, /postMessage\(\{serverId:"linear-1"\}\)\}catch\{\}\nwindow\.close\(\)/)
   })
 
   it("rejects anonymous starts, foreign accounts, and provider errors", async (t) => {

@@ -32,6 +32,7 @@ import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, sig
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import { invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
+import { harnessInvocation } from "./harness-launch.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -898,20 +899,6 @@ type AcpTurn = RunnerTurnRequest & {
   additionalServers?: Record<string, LocalServer>
 }
 type RestoredTurn = Pick<RunnerTurnRequest, "runId" | "sessionId" | "writerEpoch" | "modelId">
-
-function harnessInvocation(command: string): { executable: string; args: string[] } | undefined {
-  switch (command) {
-    case "claude-agent-acp": return { executable: "claude-agent-acp", args: [] }
-    case "claude-code-acp": return { executable: "claude-code-acp", args: [] }
-    case "codex-acp": return { executable: "codex-acp", args: [] }
-    case "hermes": return { executable: "hermes", args: ["acp"] }
-    case "agy": return { executable: "agy", args: ["acp"] }
-    case "opencode": return { executable: "opencode", args: ["acp"] }
-    case "pi-acp": return { executable: "pi-acp", args: [] }
-    case "copilot": return { executable: "copilot", args: ["--acp"] }
-    case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
-  }
-}
 
 function isClaudeModel(model: string) {
   return /^anthropic\/|(?:^|[/.])claude-/i.test(model)

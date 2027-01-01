@@ -4,7 +4,7 @@ import test from "node:test"
 import { TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema, type SessionEvent } from "@moyai/shared"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
-import { SessionActivity } from "../src/components/SessionActivity"
+import { EditPreview } from "../src/components/SessionActivity"
 import { TaskNotice, taskDuration } from "../src/components/TaskNotice"
 import { createSessionTimeline, lastUserPrompt, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
 import { subscribeSessionEvents, subscribeSessions, type StreamState } from "../src/v2-api"
@@ -199,7 +199,8 @@ test("renders an edit window for a change after 4 KB and does not claim clipped 
     ] } }),
   ])
   assert.ok(activity.kind === "activity")
-  const html = renderToStaticMarkup(createElement(SessionActivity, { ...activity, running: false }))
+  // The previews are drawn when the step is opened, so they are rendered here as the opened step draws them.
+  const html = activity.tools[0].details!.edits!.map(edit => renderToStaticMarkup(createElement(EditPreview, edit))).join("")
   assert.match(html, /context before/)
   assert.match(html, /data-change="-">- old value/)
   assert.match(html, /data-change="\+">\+ new value/)

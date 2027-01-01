@@ -65,7 +65,7 @@
   border: 1px solid var(--ui-border); color: var(--ui-foreground); transition: transform 120ms, background 120ms;
 }
 :is(.talk-mute, .talk-end):hover { background: var(--ui-hover); }
-:is(.talk-mute, .talk-end):active { transform: scale(.93); }
+:is(.talk-mute, .talk-end):is(:active, [data-pressed]) { transform: scale(.93); }
 .talk-mute[aria-pressed=true] { color: var(--ui-danger); border-color: color-mix(in srgb, var(--ui-danger) 35%, var(--ui-border)); }
 
 @media (max-width: 720px) {

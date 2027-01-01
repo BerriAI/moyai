@@ -422,8 +422,8 @@ function useOpen(key: string, fallback: boolean, showing?: string | null): [open
   return [open, () => setSidebarOpen(key, !open, showing)]
 }
 
-function FolderGroup({ folder, rows, matches, chosen, onToggleDefault, automationNames, ...actions }: Actions & {
-  automationNames?: ReadonlyMap<string, string>
+function FolderGroup({ folder, rows, matches, chosen, onToggleDefault, automationNames, firstRows, ...actions }: Actions & {
+  automationNames?: ReadonlyMap<string, string>; firstRows?: number
   folder: SessionFolder; rows: Row[]; onToggleDefault?(folder: SessionFolder): void
   /** Combined filter applied to the project's contents, so a Started by or Where choice narrows here too. */
   matches?(row: Row): boolean
@@ -455,7 +455,7 @@ function FolderGroup({ folder, rows, matches, chosen, onToggleDefault, automatio
       </ActionsMenu>
     </div>
     {open && <div className="folder-history">
-      {shown.length ? <DayGroups rows={rows} unlabeled scope={`folder:${folder.id}`} matches={matches} automationNames={automationNames} {...actions} />
+      {shown.length ? <DayGroups rows={rows} unlabeled scope={`folder:${folder.id}`} matches={matches} automationNames={automationNames} firstRows={firstRows} {...actions} />
         : <p>{rows.length ? "Nothing in this project matches the filter." : "Choose “Move to project” on a session to add it here."}</p>}
     </div>}
   </>
@@ -557,8 +557,10 @@ export function filterableRows(rows: Row[], folders: SessionFolder[]): Row[] {
   return [...groups.values(), recent].flatMap(section => groupFamilies(section, false, false).recent)
 }
 
-export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, inProject, openFolder, onToggleDefault, automationNames, ...actions }: Actions & {
+export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, inProject, openFolder, onToggleDefault, automationNames, firstRows, ...actions }: Actions & {
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
+  /** How many rows each list draws before the rest, where a screen shows fewer than usual. */
+  firstRows?: number
   /** Current automation names by id, which head each automation's group of runs. */
   automationNames?: ReadonlyMap<string, string>
   /** Leaves out the group heading of a flat list that already has its own. */
@@ -575,18 +577,21 @@ export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, i
   // The project facet is about where each session is filed, so it narrows per session before families nest:
   // a matching child stands alone when its parent is pinned, filed elsewhere, or filtered out. Search ignores it.
   const shown = !flat && inProject ? rows.filter(inProject) : rows
-  if (flat) return <DayGroups rows={shown} flat unlabeled={unlabeled} {...actions} />
+  if (flat) return <DayGroups rows={shown} flat unlabeled={unlabeled} firstRows={firstRows} {...actions} />
   const { pinned, groups, recent } = splitFolders(shown, folders)
   return <>
-    {pinned.length > 0 && <DayGroups rows={pinned} automationNames={automationNames} {...actions} />}
+    {pinned.length > 0 && <DayGroups rows={pinned} automationNames={automationNames} firstRows={firstRows} {...actions} />}
     {folders.map(folder => <FolderGroup key={folder.id} folder={folder} rows={groups.get(folder.id)!} matches={matches}
-      chosen={folder.id === openFolder} onToggleDefault={onToggleDefault} automationNames={automationNames} {...actions} />)}
-    <DayGroups rows={recent} matches={matches} automationNames={automationNames} {...actions} />
+      chosen={folder.id === openFolder} onToggleDefault={onToggleDefault} automationNames={automationNames} firstRows={firstRows} {...actions} />)}
+    <DayGroups rows={recent} matches={matches} automationNames={automationNames} firstRows={firstRows} {...actions} />
   </>
 }
 
 /** The rows a list draws before the rest: more than a screen shows. */
 const FIRST_ROWS = 20
+
+/** The same for the phone menu, whose rows are taller and start below the places: a phone shows about ten. */
+export const PHONE_FIRST_ROWS = 12
 
 /** Long child lists render in pages so hundreds of children don't flood the sidebar. */
 const CHILD_PAGE = 20
@@ -708,8 +713,8 @@ function Section({ label, count, flat, children }: { label: string; count: numbe
   </details>
 }
 
-function DayGroups({ rows, flat, unlabeled, scope, matches, automationNames, ...rowProps }: Actions & {
-  rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean; automationNames?: ReadonlyMap<string, string>
+function DayGroups({ rows, flat, unlabeled, scope, matches, automationNames, firstRows = FIRST_ROWS, ...rowProps }: Actions & {
+  rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean; automationNames?: ReadonlyMap<string, string>; firstRows?: number
   /** Names an unlabeled list, such as a project's, so its groups keep their own open or closed choices. */
   scope?: string
 }) {
@@ -759,7 +764,7 @@ function DayGroups({ rows, flat, unlabeled, scope, matches, automationNames, ...
   const automationOf = (row: Row) => flat || descendants(row.session.id).some(member => related.has(member.session.id) && !member.session.automationId)
     ? undefined : row.session.automationId
   // A long list draws its first screenful at once and the rest right after, so opening it is not held up by rows out of view.
-  let room = React.useDeferredValue(Infinity, FIRST_ROWS)
+  let room = React.useDeferredValue(Infinity, firstRows)
   const take = (items: Row[]) => {
     const drawn = Math.min(items.length, room)
     room -= drawn

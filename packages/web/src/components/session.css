@@ -308,7 +308,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .composer-stop:disabled { opacity: .5; }
 .composer-send:enabled:hover { opacity: .86; }
 .composer-stop:enabled:hover { background: var(--ui-hover); }
-.composer-send:enabled:active, .composer-stop:enabled:active { transform: scale(.93); }
+:is(.composer-send, .composer-stop):enabled:is(:active, [data-pressed]) { transform: scale(.93); }
 .prompt-anchor { position: absolute; inset: 0 var(--inset); pointer-events: none; }
 .prompt-menu { width: min(480px, var(--radix-popover-trigger-width)); }
 .prompt-menu p { padding: 8px 10px; color: var(--ui-muted); font-size: 13px; }
@@ -317,6 +317,9 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .prompt-menu button span { display: flex; gap: 12px; align-items: baseline; flex: 1; min-width: 0; }
 .prompt-menu strong, .prompt-menu small { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .prompt-menu strong { flex: none; max-width: 75%; color: var(--ui-foreground); }
+.prompt-connect-blocked { margin: 6px 6px 0; color: var(--ui-muted); font-size: 13px; }
+.prompt-connect-blocked a { color: var(--ui-accent); font-weight: 500; }
+.prompt-menu-connect { flex: none; font-style: normal; font-size: 12.5px; font-weight: 500; color: var(--ui-accent); }
 @container composer (max-width: 560px) {
   .composer-tools span { display: none; }
   .composer-tools button { min-width: 36px; justify-content: center; }
@@ -421,3 +424,15 @@ li[data-status=failed] .goal-mark { color: var(--ui-danger); }
   .incognito-toggle { width: 44px; }
 }
 .session-incognito { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--ui-muted); font-size: 13px; }
+/* Next steps the agent suggested. The text sends one in this session; the icon starts it as a new session. */
+.next-steps { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; color: var(--ui-muted); font-size: 12px; animation: appear 240ms ease-out; }
+.next-step { display: inline-flex; align-items: stretch; max-width: 100%; border: 1px solid var(--ui-border); border-radius: 999px; background: var(--ui-background); color: var(--ui-foreground); font-size: 13px; overflow: hidden; }
+.next-step button { padding: 5px 11px; text-align: left; }
+.next-step button + button { display: grid; place-items: center; flex: none; padding: 0 10px 0 8px; border-left: 1px solid var(--ui-border); color: var(--ui-muted); }
+.next-step button:enabled:hover { background: var(--ui-hover); color: var(--ui-accent); }
+.next-step[data-started] { gap: 6px; padding: 5px 11px; color: var(--ui-muted); }
+.next-step[data-started] em { font-style: normal; color: var(--ui-success); }
+@media (pointer: coarse), (max-width: 720px) {
+  .next-step button { min-height: 44px; }
+  .next-step button + button { min-width: 44px; }
+}
