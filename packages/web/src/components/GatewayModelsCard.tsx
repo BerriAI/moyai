@@ -2,7 +2,8 @@ import React from "react"
 import { Plus } from "lucide-react"
 import {
   gatewayModelInput, gatewayProviderInput,
-  type GatewayModelsView, type GatewayModelView, type GatewayProviderType, type GatewayProviderView,
+  type GatewayModelsView, type GatewayModelView, type GatewayProviderField, type GatewayProviderType,
+  type GatewayProviderView,
 } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -29,7 +30,7 @@ const count = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`
  */
 export function GatewayModelsCard({ onChanged }: { onChanged: () => Promise<void> }) {
   const { data, error, refresh } = useLoad<GatewayModelsView>(api.gatewayModels)
-  const [dialog, setDialog] = React.useState<{ kind: "provider" } | { kind: "models"; type: string }>()
+  const [dialog, setDialog] = React.useState<{ kind: "provider" } | { kind: "models"; type: string; credential?: string }>()
   const [status, setStatus] = React.useState("")
   const [confirm, setConfirm] = React.useState("")
   const { busy, error: failure, run } = useGatewayTask()
@@ -86,10 +87,16 @@ export function GatewayModelsCard({ onChanged }: { onChanged: () => Promise<void
                 onClick={() => { setStatus(""); setDialog({ kind: "models", type: provider.type }) }}><Plus size={15} />Add models</Button>
             </div>
             {provider.credentials.length
-              ? provider.credentials.map(key => <div key={key.name} className="gateway-key-row">
-                  <span>Key <code>{key.name}</code>{key.apiBase && ` · ${key.apiBase}`}</span>
-                  {remove("key:" + key.name, `Key ${key.name}`, () => api.removeGatewayProvider(key.name), false)}
-                </div>)
+              ? provider.credentials.map(key => {
+                  // A key that models still point at cannot go first, or those models would fail on use.
+                  const users = data.models.filter(model => model.credential === key.name).length
+                  return <div key={key.name} className="gateway-key-row">
+                    <span>Key <code>{key.name}</code>{key.apiBase && ` · ${key.apiBase}`}</span>
+                    {users
+                      ? <span>Used by {count(users, "model")}. Remove {users === 1 ? "it" : "them"} to remove this key.</span>
+                      : remove("key:" + key.name, `Key ${key.name}`, () => api.removeGatewayProvider(key.name), false)}
+                  </div>
+                })
               : <div className="gateway-key-row">Uses the key set in the gateway config.</div>}
             {modelRows(models)}
           </section>
@@ -106,21 +113,21 @@ export function GatewayModelsCard({ onChanged }: { onChanged: () => Promise<void
     </div>
     {dialog?.kind === "provider" && data && <ProviderDialog types={data.providerTypes} providers={data.providers}
       close={() => setDialog(undefined)}
-      done={(type, label) => finish(`${label} added. Pick the models to turn on.`, false, { kind: "models", type })} />}
-    {selected && data && <ModelsDialog provider={selected} existing={data.models} close={() => setDialog(undefined)}
+      done={(type, label, credential) => finish(`${label} added. Pick the models to turn on.`, false, { kind: "models", type, credential })} />}
+    {selected && data && dialog?.kind === "models" && <ModelsDialog key={selected.type + ":" + (dialog.credential ?? "")}
+      provider={selected} credential={dialog.credential} existing={data.models} close={() => setDialog(undefined)}
       done={(added, problem) => finish(problem || `${count(added, "model")} added to ${selected.label}. Ready to pick in new sessions.`, added > 0)} />}
   </div>
 }
 
 function ProviderDialog({ types, providers, done, close }: {
   types: GatewayProviderType[]; providers: GatewayProviderView[]
-  done: (type: string, label: string) => Promise<void>; close: () => void
+  done: (type: string, label: string, credential: string) => Promise<void>; close: () => void
 }) {
   const [query, setQuery] = React.useState("")
   const [type, setType] = React.useState("")
   const [name, setName] = React.useState("")
-  const [apiKey, setApiKey] = React.useState("")
-  const [apiBase, setApiBase] = React.useState("")
+  const [values, setValues] = React.useState<Record<string, string>>({})
   const { busy, error, run, clearError } = useGatewayTask()
   const chosen = types.find(entry => entry.id === type)
   const text = query.trim().toLowerCase()
@@ -130,22 +137,38 @@ function ProviderDialog({ types, providers, done, close }: {
     : FEATURED.flatMap(id => types.find(entry => entry.id === id) ?? [])
   const taken = new Set(providers.flatMap(provider => provider.credentials.map(key => key.name)))
   const defaultName = taken.has(type) ? type + "-2" : type
+  const ready = chosen?.fields.every(field => !field.required || values[field.key]?.trim()) &&
+    Object.values(values).some(value => value.trim())
   const submit = () => run(async () => {
-    const input = gatewayProviderInput.safeParse({
-      name: name.trim() || defaultName, provider: type, apiKey, ...(apiBase.trim() && { apiBase: apiBase.trim() }),
-    })
-    if (!input.success) throw new Error("Enter a key name without spaces and the provider’s API key. The API base must be an http or https URL.")
+    const filled = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.trim()]).filter(([, value]) => value))
+    const input = gatewayProviderInput.safeParse({ name: name.trim() || defaultName, provider: type, values: filled })
+    if (!input.success) throw new Error("Enter a key name without spaces and the provider’s credentials.")
     await api.addGatewayProvider(input.data)
-    await done(type, chosen?.label ?? type)
+    await done(type, chosen?.label ?? type, input.data.name)
   })
+  const field = (entry: GatewayProviderField) => {
+    const value = values[entry.key] ?? ""
+    const change = (next: string) => setValues(current => ({ ...current, [entry.key]: next }))
+    const label = entry.required ? entry.label : `${entry.label} (optional)`
+    return <Field key={entry.key} label={label}>
+      {entry.options
+        ? <Select required={entry.required} disabled={busy} value={value} onChange={event => change(event.target.value)}>
+            <option value="">Choose…</option>
+            {entry.options.map(option => <option key={option} value={option}>{option}</option>)}
+          </Select>
+        : <input required={entry.required} type={entry.secret ? "password" : "text"} maxLength={16384} spellCheck={false}
+            autoComplete={entry.secret ? "new-password" : "off"} disabled={busy} placeholder={entry.placeholder}
+            value={value} onChange={event => change(event.target.value)} />}
+    </Field>
+  }
   return <ManagementDialog open wide title={chosen ? `Add ${chosen.label}` : "Add provider"}
     icon={chosen && <ProviderLogo type={chosen.id} label={chosen.label} size={36} />}
-    description="The key is stored on your AI Gateway. Moyai doesn’t keep it or show it again."
+    description="Credentials are stored on your AI Gateway. Moyai doesn’t keep them or show them again."
     onOpenChange={open => { if (!open && !busy) close() }}
     footer={<>
-      {chosen && <Button variant="ghost" disabled={busy} onClick={() => { setType(""); clearError() }}>Back</Button>}
+      {chosen && <Button variant="ghost" disabled={busy} onClick={() => { setType(""); setValues({}); clearError() }}>Back</Button>}
       <Button variant="ghost" disabled={busy} onClick={close}>Cancel</Button>
-      {chosen && <Button type="submit" form="gateway-provider" disabled={busy || !apiKey.trim()}>{busy ? "Saving…" : "Save and pick models"}</Button>}
+      {chosen && <Button type="submit" form="gateway-provider" disabled={busy || !ready}>{busy ? "Saving…" : "Save and pick models"}</Button>}
     </>}>
     {!chosen ? <div className="gateway-form">
       <SearchField value={query} onChange={setQuery} placeholder="Search providers" />
@@ -157,25 +180,18 @@ function ProviderDialog({ types, providers, done, close }: {
       {!offered.length && <p className="management-muted">No provider matches. Check the spelling.</p>}
       {!text && <p className="management-muted">Search to see all {types.length} providers your gateway supports.</p>}
     </div> : <form id="gateway-provider" className="gateway-form" onChange={clearError} onSubmit={event => { event.preventDefault(); void submit() }}>
-      <Field label="API key">
-        <input required type="password" autoComplete="new-password" maxLength={8192} disabled={busy}
-          value={apiKey} onChange={event => setApiKey(event.target.value)} />
-      </Field>
+      {chosen.fields.map(field)}
       <Field label="Key name (optional)" hint="How this key appears in Moyai and on the gateway.">
         <input pattern="[a-zA-Z0-9][a-zA-Z0-9_.\-]*" maxLength={128} autoComplete="off" spellCheck={false} disabled={busy}
           value={name} onChange={event => setName(event.target.value)} placeholder={defaultName} />
-      </Field>
-      <Field label="API base (optional)" hint="Only for self-hosted or OpenAI-compatible endpoints.">
-        <input type="url" autoComplete="off" spellCheck={false} disabled={busy}
-          value={apiBase} onChange={event => setApiBase(event.target.value)} placeholder="https://api.example.com/v1" />
       </Field>
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </form>}
   </ManagementDialog>
 }
 
-function ModelsDialog({ provider, existing, done, close }: {
-  provider: GatewayProviderView; existing: GatewayModelView[]
+function ModelsDialog({ provider, credential: preferred, existing, done, close }: {
+  provider: GatewayProviderView; credential?: string; existing: GatewayModelView[]
   done: (added: number, problem?: string) => Promise<void>; close: () => void
 }) {
   const { type, label } = provider
@@ -183,13 +199,18 @@ function ModelsDialog({ provider, existing, done, close }: {
   const { data: catalog, error: catalogError } = useLoad(loadCatalog)
   const [query, setQuery] = React.useState("")
   const [picked, setPicked] = React.useState<string[]>([])
-  const [credential, setCredential] = React.useState(provider.credentials[0]?.name ?? "")
+  // A key that was just saved is the one its models should use, not whichever key sorts first.
+  const [credential, setCredential] = React.useState(preferred ?? provider.credentials[0]?.name ?? "")
   const { busy, error, run, clearError } = useGatewayTask()
   const added = React.useMemo(() => new Set(existing.filter(model => model.type === type).map(model => model.target)), [existing, type])
   const text = query.trim()
   const known = catalog?.models ?? []
   const matches = known.filter(id => id.toLowerCase().includes(text.toLowerCase()))
   const custom = text && !text.includes("*") && !known.includes(text) ? text : ""
+  // The gateway treats two models with one name as one model and splits traffic between them.
+  // A name another provider already uses gets this provider's prefix so it stays a separate choice.
+  const usedElsewhere = React.useMemo(() => new Set(existing.filter(model => model.type !== type).map(model => model.name)), [existing, type])
+  const publicName = (id: string) => id === "*" || usedElsewhere.has(id) ? target(type, id) : id
   const toggle = (id: string) => { clearError(); setPicked(current => current.includes(id) ? current.filter(entry => entry !== id) : [...current, id]) }
   const row = (id: string, title: React.ReactNode) => {
     const have = added.has(target(type, id))
@@ -202,9 +223,7 @@ function ModelsDialog({ provider, existing, done, close }: {
     let saved = 0
     try {
       for (const id of picked) {
-        const input = gatewayModelInput.safeParse({
-          name: id === "*" ? type + "/*" : id, provider: type, model: id, ...(credential && { credential }),
-        })
+        const input = gatewayModelInput.safeParse({ name: publicName(id), provider: type, model: id, ...(credential && { credential }) })
         if (!input.success) throw new Error(`“${id}” isn’t a valid model ID.`)
         await api.addGatewayModel(input.data)
         saved++
@@ -240,7 +259,7 @@ function ModelsDialog({ provider, existing, done, close }: {
       </div>
       {matches.length > SHOWN && <p className="management-muted">Showing {SHOWN} of {matches.length}. Search to narrow the list.</p>}
       {catalogError && <p className="management-muted">Couldn’t load the gateway’s model list. Type a model ID to add it.</p>}
-      {picked.length > 0 && <p className="management-muted">Selected: {picked.map(id => id === "*" ? `${type}/*` : id).join(", ")}</p>}
+      {picked.length > 0 && <p className="management-muted">Selected: {picked.map(publicName).join(", ")}</p>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </div>
   </ManagementDialog>

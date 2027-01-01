@@ -5,19 +5,18 @@ import { z } from "zod"
 const label = z.string().trim().min(1).max(200).regex(/^[^\p{C}]+$/u)
 /** LiteLLM provider ids such as `openai`, `azure_ai` or `vertex_ai-language-models`. */
 const providerType = z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)
-const apiBase = z.string().trim().url().max(2048).refine(value => {
-  try {
-    const url = new URL(value)
-    return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password
-  } catch { return false }
-}, "Use an http or https URL without credentials.")
+/** A credential field name the gateway defines for a provider, such as `api_key` or `aws_region_name`. */
+const fieldKey = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/)
 
-/** A saved provider credential. The key is write-only: it is sent to the gateway and never read back. */
+/**
+ * A provider key to save. `values` holds the fields the gateway asks for that provider.
+ * They are write-only: sent to the gateway and never read back.
+ */
 export const gatewayProviderInput = z.object({
   name: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/),
   provider: providerType,
-  apiKey: z.string().trim().min(1).max(8192),
-  apiBase: apiBase.optional(),
+  values: z.record(fieldKey, z.string().trim().min(1).max(16384))
+    .refine(values => Object.keys(values).length >= 1 && Object.keys(values).length <= 24, "Enter the provider’s credentials."),
 }).strict()
 export type GatewayProviderInput = z.infer<typeof gatewayProviderInput>
 
@@ -33,10 +32,29 @@ export const gatewayModelInput = z.object({
 }).strict()
 export type GatewayModelInput = z.infer<typeof gatewayModelInput>
 
+/** One credential field the gateway needs for a provider. */
+export interface GatewayProviderField {
+  key: string
+  label: string
+  required: boolean
+  /** Secret fields are typed into a password input and never shown again. */
+  secret: boolean
+  placeholder?: string
+  /** Allowed values, when the gateway limits the field to a fixed list. */
+  options?: string[]
+}
+
 export interface GatewayProviderType {
   id: string
   label: string
+  fields: GatewayProviderField[]
 }
+
+/** What most providers need. Used when the gateway does not say which fields a provider takes. */
+export const DEFAULT_GATEWAY_PROVIDER_FIELDS: readonly GatewayProviderField[] = [
+  { key: "api_key", label: "API key", required: true, secret: true },
+  { key: "api_base", label: "API base", required: false, secret: false, placeholder: "https://api.example.com/v1" },
+]
 
 /** One provider on the gateway, with the keys saved for it. */
 export interface GatewayProviderView {
@@ -74,7 +92,7 @@ export interface GatewayModelCatalogView {
 }
 
 /** Used when the gateway does not publish its provider list. Any LiteLLM provider id can be typed. */
-export const GATEWAY_PROVIDER_TYPES: ReadonlyArray<GatewayProviderType> = [
+export const GATEWAY_PROVIDER_TYPES: ReadonlyArray<GatewayProviderType> = ([
   { id: "openai", label: "OpenAI" },
   { id: "anthropic", label: "Anthropic" },
   { id: "azure", label: "Azure OpenAI" },
@@ -91,4 +109,4 @@ export const GATEWAY_PROVIDER_TYPES: ReadonlyArray<GatewayProviderType> = [
   { id: "fireworks_ai", label: "Fireworks AI" },
   { id: "ollama", label: "Ollama" },
   { id: "hosted_vllm", label: "vLLM" },
-]
+] as Array<{ id: string; label: string }>).map(entry => ({ ...entry, fields: [...DEFAULT_GATEWAY_PROVIDER_FIELDS] }))

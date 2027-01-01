@@ -1,8 +1,8 @@
 import { z } from "zod"
 import {
-  GATEWAY_PROVIDER_TYPES, safeManagementErrorDetail, type GatewayModelCatalogView, type GatewayModelInput,
-  type GatewayModelsView, type GatewayModelView, type GatewayProviderInput, type GatewayProviderType,
-  type GatewayProviderView,
+  DEFAULT_GATEWAY_PROVIDER_FIELDS, GATEWAY_PROVIDER_TYPES, safeManagementErrorDetail, type GatewayModelCatalogView,
+  type GatewayModelInput, type GatewayModelsView, type GatewayModelView, type GatewayProviderField,
+  type GatewayProviderInput, type GatewayProviderType, type GatewayProviderView,
 } from "@moyai/shared"
 import { readGatewayErrorText, sanitizeGatewayError } from "./errors.js"
 import { jsonRequest, type ManagementRequest } from "./management-request.js"
@@ -28,7 +28,24 @@ const credentialRows = z.object({
     credential_values: z.object({ api_base: z.string().nullish() }).nullish(),
   })),
 })
-const providerFields = z.array(z.object({ litellm_provider: z.string(), provider_display_name: z.string() }))
+const providerFields = z.array(z.object({
+  litellm_provider: z.string(), provider_display_name: z.string(),
+  credential_fields: z.array(z.object({
+    key: z.string(), label: z.string().nullish(), required: z.boolean().nullish(), field_type: z.string().nullish(),
+    placeholder: z.string().nullish(), options: z.array(z.string()).nullish(),
+  })).nullish(),
+}))
+
+function fieldViews(fields: NonNullable<z.infer<typeof providerFields>[number]["credential_fields"]>): GatewayProviderField[] {
+  const views = fields.flatMap(field => /^[a-z][a-z0-9_]{0,63}$/.test(field.key) ? [{
+    key: field.key, label: field.label || field.key, required: field.required === true,
+    // Anything that is not plainly a text or choice field is treated as a secret.
+    secret: field.field_type !== "text" && field.field_type !== "select",
+    ...(field.placeholder && { placeholder: field.placeholder }),
+    ...(field.options?.length && { options: field.options }),
+  }] : [])
+  return views.length ? views : [...DEFAULT_GATEWAY_PROVIDER_FIELDS]
+}
 const costMap = z.record(z.unknown())
 const costEntry = z.object({ litellm_provider: z.string(), mode: z.string().nullish() })
 
@@ -100,8 +117,23 @@ export function createProviderRequest(input: GatewayProviderInput): ManagementRe
   return jsonRequest("/credentials", "POST", {
     credential_name: input.name,
     credential_info: { custom_llm_provider: input.provider },
-    credential_values: { api_key: input.apiKey, ...(input.apiBase && { api_base: input.apiBase }) },
+    credential_values: input.values,
   })
+}
+
+/** Only fields the gateway lists for the provider are forwarded, and every required one must be there. */
+export function checkProviderValues(input: GatewayProviderInput, fields: readonly GatewayProviderField[]) {
+  const known = new Set(fields.map(field => field.key))
+  const unknown = Object.keys(input.values).find(key => !known.has(key))
+  if (unknown) throw new ModelManagementError(400, "Unknown field.", "This provider does not take one of the fields sent. Refresh and try again.")
+  const missing = fields.find(field => field.required && !input.values[field.key])
+  if (missing) throw new ModelManagementError(400, "Missing field.", `Enter the ${missing.label} for this provider.`)
+  for (const field of fields) {
+    const value = input.values[field.key]
+    if (value && field.options && !field.options.includes(value)) {
+      throw new ModelManagementError(400, "Invalid field.", `Pick one of the listed values for ${field.label}.`)
+    }
+  }
 }
 
 /** Saves the key an existing model already uses as a credential, so new models can share it. The key never leaves the gateway. */
@@ -165,7 +197,7 @@ async function listProviderTypes(send: Send, signal: AbortSignal): Promise<Gatew
     const types = providerFields.parse(await get(send, "/public/providers/fields", signal)).flatMap(entry => {
       if (seen.has(entry.litellm_provider)) return []
       seen.add(entry.litellm_provider)
-      return [{ id: entry.litellm_provider, label: entry.provider_display_name }]
+      return [{ id: entry.litellm_provider, label: entry.provider_display_name, fields: fieldViews(entry.credential_fields ?? []) }]
     })
     if (types.length) return types.sort((a, b) => a.label.localeCompare(b.label))
   } catch (error) {
@@ -195,6 +227,8 @@ export async function listModelCatalog(send: Send, provider: string, signal: Abo
 const drain = async (response: Response) => { await response.body?.cancel() }
 
 export async function createProvider(send: Send, input: GatewayProviderInput, signal: AbortSignal) {
+  const type = (await listProviderTypes(send, signal)).find(entry => entry.id === input.provider)
+  checkProviderValues(input, type?.fields ?? DEFAULT_GATEWAY_PROVIDER_FIELDS)
   try {
     await drain(await call(send, createProviderRequest(input), signal))
   } catch (error) {
@@ -207,6 +241,12 @@ export async function createProvider(send: Send, input: GatewayProviderInput, si
 }
 
 export async function deleteProvider(send: Send, name: string, signal: AbortSignal) {
+  // Models that point at a removed key stay listed and fail on first use, so they have to go first.
+  const using = (await listModels(send, signal)).filter(model => model.credential === name).length
+  if (using) {
+    throw new ModelManagementError(409, "Key in use.",
+      `${using} ${using === 1 ? "model uses" : "models use"} this key. Remove ${using === 1 ? "it" : "them"} first.`)
+  }
   await drain(await call(send, deleteProviderRequest(name), signal))
 }
 

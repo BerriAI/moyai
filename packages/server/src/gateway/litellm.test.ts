@@ -325,6 +325,46 @@ describe("gateway model metadata", () => {
 })
 
 describe("gateway model catalog cache", () => {
+  it("drops cached and in-flight lists after a model change, for one person or everyone", async () => {
+    let ids = ["old"]
+    let release: (() => void) | undefined
+    const calls: string[] = []
+    const login = {
+      account: async (id: string, revision?: string) => catalogAccount(id, revision),
+      request: async (userId: string, path: string) => {
+        if (path !== "/v1/models") return Response.json({ data: [] })
+        calls.push(userId)
+        const data = ids.map(id => ({ id }))
+        if (release === undefined && userId === "slow") await new Promise<void>(resolve => { release = resolve })
+        return Response.json({ data })
+      },
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    const list = async (user: string) => (await gateway.listModels(user)).map(model => model.id)
+    assert.deepEqual(await list("user-a"), ["old"])
+    assert.deepEqual(await list("user-b"), ["old"])
+    ids = ["old", "new"]
+    assert.deepEqual(await list("user-a"), ["old"], "served from the short cache")
+    gateway.forgetModelCatalogs("user-a")
+    assert.deepEqual(await list("user-a"), ["old", "new"])
+    assert.deepEqual(await list("user-b"), ["old"], "another person's list is left alone")
+    gateway.forgetModelCatalogs()
+    assert.deepEqual(await list("user-b"), ["old", "new"])
+
+    // A load that started before the change must not be handed to later callers or cached.
+    ids = ["stale"]
+    const early = list("slow")
+    // The mocked request is reached in a few microtasks, so yielding without timers is enough.
+    for (let turn = 0; turn < 100 && !release; turn++) await Promise.resolve()
+    assert.ok(release, "the first load is waiting on the gateway")
+    ids = ["fresh"]
+    gateway.forgetModelCatalogs()
+    assert.deepEqual(await list("slow"), ["fresh"])
+    release()
+    assert.deepEqual(await early, ["stale"])
+    assert.deepEqual(await list("slow"), ["fresh"])
+  })
+
   it("reports a failed discovery instead of default models when the caller needs the real list", async t => {
     const gateway = new LiteLLMGateway(loadConfig({ LITELLM_API_BASE: "https://gateway.example.test/v1", LITELLM_API_KEY: "sk-test" }))
     let models: Array<{ id: string }> | undefined

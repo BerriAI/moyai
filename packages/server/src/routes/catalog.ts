@@ -51,7 +51,11 @@ export function registerCatalogRoutes(
   app.get("/api/models", async (request) => {
     const fallbackDefaultModel = !gateway.login ? (await readSessionDefaults(store)).modelId ?? undefined : undefined
     const existing = config.localWorkspace ? config.localHarnessAuthIds : []
-    const models = await gateway.listModels(getRequestUser(request, config)?.id, undefined, undefined, {
+    const userId = getRequestUser(request, config)?.id
+    // After a model change the browser asks for a fresh list. Whichever replica answers drops
+    // only this person's cached lists, so the change shows without waiting for the cache to expire.
+    if (userId && (request.query as { fresh?: string } | undefined)?.fresh === "1") gateway.forgetModelCatalogs(userId)
+    const models = await gateway.listModels(userId, undefined, undefined, {
       fallbackDefaultModel: fallbackDefaultModel === NATIVE_DEFAULT_MODEL ? undefined : fallbackDefaultModel,
     })
     return {

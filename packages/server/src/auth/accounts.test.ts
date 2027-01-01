@@ -749,7 +749,7 @@ describe("accounts, roles and settings", () => {
     assert.equal((await discover()).json().models, false)
     // Providers and models change the gateway for everyone, so a member is refused before any write.
     assert.equal((await call("GET", "/api/integrations/gateway-models", member)).statusCode, 403)
-    assert.equal((await call("POST", "/api/integrations/gateway-providers", member, { name: "work", provider: "openai", apiKey: randomUUID() })).statusCode, 403)
+    assert.equal((await call("POST", "/api/integrations/gateway-providers", member, { name: "work", provider: "openai", values: { api_key: randomUUID() } })).statusCode, 403)
     assert.equal((await call("GET", "/api/integrations/gateway-model-catalog?provider=openai", member)).statusCode, 403)
     team = false
     assert.ok(!(await discover()).json().mcp.includes("request"))

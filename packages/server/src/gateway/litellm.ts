@@ -212,6 +212,7 @@ export class LiteLLMGateway {
   private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
+  private modelCatalogGeneration = 0
   private readonly pendingMcpScopes = new Map<string, Promise<string | undefined>>()
   private readonly speech = new Map<string, { until: number; models: Promise<SpeechModels> }>()
 
@@ -565,10 +566,19 @@ export class LiteLLMGateway {
     }
   }
 
-  /** Drop cached model lists after the gateway's models change, so pickers show the change at once. */
-  forgetModelCatalogs() {
-    this.modelCatalogs.clear()
-    this.metadata.clear()
+  /**
+   * Drop cached model lists after the gateway's models change, so pickers show the change at once.
+   * With a user id only that person's lists are dropped. Loads already running are not reused or cached.
+   */
+  forgetModelCatalogs(userId?: string) {
+    this.modelCatalogGeneration++
+    const owned = (key: string, index: number) => {
+      if (!userId) return true
+      try { return (JSON.parse(key) as unknown[])[index] === userId } catch { return false }
+    }
+    for (const key of [...this.modelCatalogs.keys()]) if (owned(key, 0)) this.modelCatalogs.delete(key)
+    for (const key of [...this.modelCatalogLoads.keys()]) if (owned(key, 0)) this.modelCatalogLoads.delete(key)
+    for (const key of [...this.metadata.keys()]) if (owned(key, 3)) this.metadata.delete(key)
   }
 
   private async cachedModelCatalog(key: string, load: (preventCaching: () => void) => Promise<ModelEntry[]>): Promise<ModelEntry[]> {
@@ -578,17 +588,19 @@ export class LiteLLMGateway {
     const pending = this.modelCatalogLoads.get(key)
     if (pending) return pending
     let cacheable = true
+    const generation = this.modelCatalogGeneration
     const result = load(() => { cacheable = false })
     this.modelCatalogLoads.set(key, result)
     try {
       const models = await result
-      if (cacheable) {
+      // A list read before a model change must not be cached after it.
+      if (cacheable && generation === this.modelCatalogGeneration) {
         if (this.modelCatalogs.size >= 256) this.modelCatalogs.delete(this.modelCatalogs.keys().next().value!)
         this.modelCatalogs.set(key, { until: Date.now() + 30_000, models })
       }
       return models
     } finally {
-      this.modelCatalogLoads.delete(key)
+      if (this.modelCatalogLoads.get(key) === result) this.modelCatalogLoads.delete(key)
     }
   }
 

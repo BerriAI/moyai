@@ -279,6 +279,7 @@ function App({ account, onAccountChange }: {
   const [modelError, setModelError] = React.useState("")
   const [modelLoadFailed, setModelLoadFailed] = React.useState(false)
   const [modelsLoading, setModelsLoading] = React.useState(true)
+  const modelReloads = React.useRef(0)
   const awaitingPersonalProfile = account?.sessionPreference?.kind === "profile" && !profiles && !profileError
   const personalDefaultStatus = draftPreferenceCatalogStatus(account?.sessionPreference, undefined, defaults, harnessCatalogFailed, awaitingPersonalProfile)
   const preferenceCatalogStatus = draftChoice ? undefined : personalDefaultStatus
@@ -414,6 +415,7 @@ function App({ account, onAccountChange }: {
 
   React.useEffect(() => {
     let cancelled = false
+    const reloads = modelReloads.current
     setModelError("")
     setModelLoadFailed(false)
     setModelsLoading(true)
@@ -426,7 +428,7 @@ function App({ account, onAccountChange }: {
         failed(error)
       }),
       api.models().then((r) => {
-        if (cancelled) return
+        if (cancelled || reloads !== modelReloads.current) return
         setModelsLoading(false)
         const sorted = sortModels(r.models)
         setModels(sorted)
@@ -439,7 +441,7 @@ function App({ account, onAccountChange }: {
       catalog,
       refreshSessions(() => !cancelled),
       (error) => {
-        if (cancelled) return
+        if (cancelled || reloads !== modelReloads.current) return
         setModelLoadFailed(true)
         setModelsLoading(false)
         setModels([])
@@ -1199,8 +1201,14 @@ function App({ account, onAccountChange }: {
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
               onModelsChange={async () => {
-                const sorted = sortModels((await api.models()).models)
+                // A startup load still in flight holds the list from before this change, so it is ignored.
+                modelReloads.current++
+                const reload = modelReloads.current
+                const sorted = sortModels((await api.models(true)).models)
+                if (reload !== modelReloads.current) return
                 setModels(sorted)
+                setModelsLoading(false)
+                setModelLoadFailed(false)
                 if (sorted.length) setModelError("")
               }}
               onGatewayChange={settings => {

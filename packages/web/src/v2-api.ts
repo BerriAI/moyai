@@ -372,7 +372,8 @@ export const api = {
   }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean }>("/api/harnesses"),
-  models: () => req<{ models: ModelItem[] }>("/api/models"),
+  /** `fresh` skips the server's short model list cache, for right after the gateway's models change. */
+  models: (fresh = false) => req<{ models: ModelItem[] }>(fresh ? "/api/models?fresh=1" : "/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
 
   listSkills: (query: string, offset: number, signal: AbortSignal) =>

@@ -2,8 +2,8 @@ import assert from "node:assert/strict"
 import { it } from "node:test"
 import { gatewayModelInput, gatewayProviderInput } from "@moyai/shared"
 import {
-  catalogModels, createModel, createProvider, createProviderRequest, deleteModelRequest, deleteProviderRequest,
-  listGatewayModels, listModelCatalog, ModelManagementError, modelTarget,
+  catalogModels, createModel, createProvider, createProviderRequest, deleteModelRequest, deleteProvider,
+  deleteProviderRequest, listGatewayModels, listModelCatalog, ModelManagementError, modelTarget,
 } from "./model-management.js"
 
 const signal = new AbortController().signal
@@ -22,6 +22,12 @@ const credentials = { credentials: [
 ] }
 const fields = [
   { litellm_provider: "openai", provider_display_name: "OpenAI", credential_fields: [] },
+  { litellm_provider: "azure", provider_display_name: "Azure", credential_fields: [
+    { key: "api_base", label: "API Base", required: true, field_type: "text", placeholder: "https://x.openai.azure.com" },
+    { key: "api_version", label: "API Version", required: false, field_type: "select", options: ["2024-10-21", "2025-01-01"] },
+    { key: "api_key", label: "Azure API Key", required: true, field_type: "password" },
+    { key: "Bad Key", label: "ignored", required: true, field_type: "text" },
+  ] },
   { litellm_provider: "openai", provider_display_name: "OpenAI-Compatible Endpoints" },
   { litellm_provider: "anthropic", provider_display_name: "Anthropic" },
 ]
@@ -65,8 +71,21 @@ it("lists providers already on the gateway with their models and no stored secre
     { type: "anthropic", label: "Anthropic", credentials: [], canAddModels: true },
     { type: "openai", label: "OpenAI", credentials: [{ name: "work-openai", apiBase: "https://api.example.com/v1" }], canAddModels: true },
   ])
-  assert.deepEqual(view.providerTypes, [{ id: "anthropic", label: "Anthropic" }, { id: "openai", label: "OpenAI" }])
-  assert.doesNotMatch(JSON.stringify(view), /secret|sk-|os\.environ/)
+  const basic = [
+    { key: "api_key", label: "API key", required: true, secret: true },
+    { key: "api_base", label: "API base", required: false, secret: false, placeholder: "https://api.example.com/v1" },
+  ]
+  assert.deepEqual(view.providerTypes, [
+    { id: "anthropic", label: "Anthropic", fields: basic },
+    // The gateway says which credentials a provider needs, so Azure asks for more than a key.
+    { id: "azure", label: "Azure", fields: [
+      { key: "api_base", label: "API Base", required: true, secret: false, placeholder: "https://x.openai.azure.com" },
+      { key: "api_version", label: "API Version", required: false, secret: false, options: ["2024-10-21", "2025-01-01"] },
+      { key: "api_key", label: "Azure API Key", required: true, secret: true },
+    ] },
+    { id: "openai", label: "OpenAI", fields: basic },
+  ])
+  assert.doesNotMatch(JSON.stringify(view), /sk-|os\.environ|connector-token/)
 
   const old = await listGatewayModels(gateway({ "GET /public/providers/fields": () => new Response(null, { status: 404 }) }).send, signal)
   assert.ok(old.providerTypes.some(entry => entry.id === "bedrock"), "falls back to the built-in provider list")
@@ -81,7 +100,7 @@ it("offers the gateway's chat models for one provider", async () => {
 })
 
 it("saves a provider key as a gateway credential and adds models that point at it", async () => {
-  const provider = gatewayProviderInput.parse({ name: "work-openai", provider: "openai", apiKey: " sk-live " })
+  const provider = gatewayProviderInput.parse({ name: "work-openai", provider: "openai", values: { api_key: " sk-live " } })
   assert.deepEqual(JSON.parse(String(createProviderRequest(provider).body)), {
     credential_name: "work-openai", credential_info: { custom_llm_provider: "openai" }, credential_values: { api_key: "sk-live" },
   })
@@ -115,12 +134,12 @@ it("reuses the key of a provider that is only in the gateway config, without rea
 
 it("rejects unsafe input before it reaches the gateway", async () => {
   for (const input of [
-    { name: "has space", provider: "openai", apiKey: "k" },
-    { name: "ok", provider: "OpenAI!", apiKey: "k" },
-    { name: "ok", provider: "openai", apiKey: "" },
-    { name: "ok", provider: "openai", apiKey: "k", apiBase: "https://user:pass@example.com" },
-    { name: "ok", provider: "openai", apiKey: "k", apiBase: "file:///etc/passwd" },
-    { name: "ok", provider: "openai", apiKey: "k", extra: true },
+    { name: "has space", provider: "openai", values: { api_key: "k" } },
+    { name: "ok", provider: "OpenAI!", values: { api_key: "k" } },
+    { name: "ok", provider: "openai", values: { api_key: "" } },
+    { name: "ok", provider: "openai", values: {} },
+    { name: "ok", provider: "openai", values: { "Api-Key": "k" } },
+    { name: "ok", provider: "openai", values: { api_key: "k" }, extra: true },
   ]) assert.equal(gatewayProviderInput.safeParse(input).success, false, JSON.stringify(input))
   assert.equal(gatewayModelInput.safeParse({ name: "a\nb", provider: "openai", model: "m" }).success, false)
   assert.equal(gatewayModelInput.safeParse({ name: "openai/*", provider: "openai", model: "*" }).success, true)
@@ -134,11 +153,42 @@ it("rejects unsafe input before it reaches the gateway", async () => {
 it("explains duplicates and hides raw gateway errors", async () => {
   const duplicate = gateway({ "POST /credentials": () => Response.json(
     { error: { message: "Credential 'a' already exists. Update it with PATCH /credentials/a, or delete it first.", type: "None", code: "409" } }, { status: 409 }) })
-  await assert.rejects(createProvider(duplicate.send, { name: "a", provider: "openai", apiKey: "k" }, signal), detail(409, /already exists\. Pick another name/))
+  await assert.rejects(createProvider(duplicate.send, { name: "a", provider: "openai", values: { api_key: "k" } }, signal), detail(409, /already exists\. Pick another name/))
 
   const crash = gateway({ "GET /credentials": () => Response.json({ error: { message: "Traceback: sk-abcdefghijklmnopqrstuvwxyz123456" } }, { status: 500 }) })
   await assert.rejects(listGatewayModels(crash.send, signal), detail(502))
 
   const denied = gateway({ "GET /credentials": () => Response.json({ error: { message: "Only proxy admin can do this" } }, { status: 403 }) })
   await assert.rejects(listGatewayModels(denied.send, signal), detail(403))
+})
+
+it("asks for the credentials the gateway lists for a provider and forwards nothing else", async () => {
+  const azure = { name: "team-azure", provider: "azure" }
+  const { send, calls } = gateway()
+  await createProvider(send, { ...azure, values: { api_key: "k", api_base: "https://x.openai.azure.com", api_version: "2024-10-21" } }, signal)
+  assert.deepEqual(calls.at(-1), { path: "/credentials", method: "POST", body: {
+    credential_name: "team-azure", credential_info: { custom_llm_provider: "azure" },
+    credential_values: { api_key: "k", api_base: "https://x.openai.azure.com", api_version: "2024-10-21" },
+  } })
+
+  for (const [values, pattern] of [
+    [{ api_key: "k" }, /Enter the API Base/],
+    [{ api_key: "k", api_base: "b", aws_secret_access_key: "s" }, /does not take one of the fields/],
+    [{ api_key: "k", api_base: "b", api_version: "1999" }, /Pick one of the listed values for API Version/],
+  ] as const) {
+    const refused = gateway()
+    await assert.rejects(createProvider(refused.send, { ...azure, values }, signal), detail(400, pattern))
+    assert.ok(!refused.calls.some(call => call.method === "POST"))
+  }
+  // A provider the gateway does not describe takes the usual key and base only.
+  await assert.rejects(createProvider(gateway().send, { name: "x", provider: "unlisted", values: { token: "t" } }, signal), detail(400, /does not take one of the fields/))
+})
+
+it("keeps a key that models still use", async () => {
+  const used = gateway()
+  await assert.rejects(deleteProvider(used.send, "work-openai", signal), detail(409, /1 model uses this key\. Remove it first/))
+  assert.ok(!used.calls.some(call => call.method === "DELETE"))
+  const free = gateway()
+  await deleteProvider(free.send, "spare", signal)
+  assert.deepEqual(free.calls.at(-1), { path: "/credentials/spare", method: "DELETE" })
 })
