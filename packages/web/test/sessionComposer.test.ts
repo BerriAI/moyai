@@ -396,6 +396,12 @@ test("a board column draws its first cards, then more as the reader nears the la
   assert.deepEqual(watching.map(item => item.target), [cards()[11], cards()[15]], "the card a few before the last one drawn is watched, and the last one")
   await act(async () => watching[0].notify([{ isIntersecting: false }]))
   assert.equal(cards().length, 16)
+  // The last card drawn leaves the column, and the one that takes its place is watched.
+  await renderBoard({ harnesses, onAction, sessions: listed().filter(session => session.id !== "pr-15") })
+  assert.equal(cards()[15].querySelector(".kanban-card-title")?.textContent, "Task pr-16")
+  assert.deepEqual(watching.map(item => item.target), [cards()[11], cards()[15]])
+  await renderBoard({ harnesses, onAction, sessions: listed() })
+  assert.deepEqual(watching.map(item => item.target), [cards()[11], cards()[15]])
   await act(async () => watching[0].notify([{ isIntersecting: true }]))
   assert.equal(cards().length, 48)
   assert.deepEqual(watching.map(item => item.target), [cards()[43], cards()[47]])

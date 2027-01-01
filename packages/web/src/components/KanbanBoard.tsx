@@ -305,6 +305,7 @@ function ColumnCards({ tasks, filters, renderTask }: {
   if (drawn.filters !== filters) setDrawn({ filters, cards: FIRST_CARDS })
   const count = typeof IntersectionObserver === "undefined" ? tasks.length : Math.min(drawn.cards, tasks.length)
   const watched = count < tasks.length ? tasks[Math.max(0, count - 1 - CARDS_AHEAD)].session.id : null
+  const lastDrawn = watched && tasks[count - 1].session.id
   const watch = React.useRef<HTMLElement>(null)
   const last = React.useRef<HTMLElement>(null)
   React.useEffect(() => {
@@ -316,9 +317,10 @@ function ColumnCards({ tasks, filters, renderTask }: {
     // straight to the bottom, and a list that grew or was cut back under a reader already there.
     for (const target of [watch.current, last.current]) if (target) observer.observe(target)
     return () => observer.disconnect()
-  }, [watched, count, filters])
+    // Either card can be replaced by another while the count stays the same, and the new one has to be watched.
+  }, [watched, lastDrawn, count, filters])
   return <>
-    {tasks.slice(0, count).map((task, index) => renderTask(task, task.session.id === watched ? watch : watched && index === count - 1 ? last : undefined))}
+    {tasks.slice(0, count).map(task => renderTask(task, task.session.id === watched ? watch : task.session.id === lastDrawn ? last : undefined))}
     {/* Nothing on screen says the column goes on, so a screen reader is told. */}
     {count < tasks.length && <p className="sr-only">{tasks.length - count} more below</p>}
   </>
