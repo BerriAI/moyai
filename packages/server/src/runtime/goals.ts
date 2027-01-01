@@ -368,12 +368,6 @@ export class GoalManager {
           await tx.saveGoal(base)
           return { ...summary(base), reminder: "Blocker recorded, but the owner resumed this goal after your turn started; the already-scheduled check stands." }
         }
-        if ((goal.maxTicks !== null && base.ticks + 1 > goal.maxTicks)
-          || (goal.expiresAt !== null && now.toISOString() >= goal.expiresAt)) {
-          await tx.removeWake(current.id, goalWakeId(current.id))
-          await tx.saveGoal({ ...base, state: "expired" })
-          return { ...summary({ ...base, state: "expired" }), reminder: "Budget exhausted: this goal is now expired. Do not schedule more work; report what is done and what remains." }
-        }
         // Only the goal's own recheck finding the same blocker backs off. A turn the
         // owner started, or the first report of a blocker, begins again at a day.
         // A message steered into the recheck makes it a turn that answers someone, so
@@ -382,10 +376,17 @@ export class GoalManager {
           && !(await tx.listEvents(current.id)).some(event => event.runId === run.id && event.kind === "user_message" && event.payload.steered)
         // A recheck that reports twice (a retry, a corrected note) backs off and spends a tick once.
         const repeat = recheck && goal.blockedRecheckRunId === run.id
-        const blockedRechecks = recheck ? (goal.blockedRechecks ?? 0) + (repeat ? 0 : 1) : 0
+        const spent = repeat ? 0 : 1
+        if ((goal.maxTicks !== null && base.ticks + spent > goal.maxTicks)
+          || (goal.expiresAt !== null && now.toISOString() >= goal.expiresAt)) {
+          await tx.removeWake(current.id, goalWakeId(current.id))
+          await tx.saveGoal({ ...base, state: "expired" })
+          return { ...summary({ ...base, state: "expired" }), reminder: "Budget exhausted: this goal is now expired. Do not schedule more work; report what is done and what remains." }
+        }
+        const blockedRechecks = recheck ? (goal.blockedRechecks ?? 0) + spent : 0
         const wait = blockedRecheckMs(blockedRechecks)
         const next: Goal = {
-          ...base, state: "blocked", ticks: base.ticks + (repeat ? 0 : 1),
+          ...base, state: "blocked", ticks: base.ticks + spent,
           ...(blockedRechecks > 0 && { blockedRechecks, blockedRecheckRunId: run.id }),
         }
         await tx.saveGoal(next)

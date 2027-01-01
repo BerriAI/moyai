@@ -795,3 +795,22 @@ it("expires a goal past its time budget instead of parking it, and delivers the 
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
   assert.deepEqual(changes, [session.userId], "live session lists hear about the expiry")
 })
+
+it("a repeated report from a blocked recheck that spent the last tick does not expire the goal", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  await goals.create(session, run, { ...params, maxTicks: 3 })
+  await goals.update(session, run, { status: "blocked", note: "need repo admin approval" })
+  clock.advance(24 * 60 * 60_000)
+  const recheck = { ...run, id: randomUUID(), operationKey: `session-wake:${goalWakeId(session.id)}:${clock.now().toISOString()}` }
+  await goals.update(session, recheck, { status: "blocked", note: "need repo admin approval" })
+  assert.equal((await store.sessionGoal(session.id))?.ticks, 3)
+  const retried = await goals.update(session, recheck, { status: "blocked", note: "need repo admin approval, corrected" })
+  assert.equal(retried.state, "blocked")
+  assert.equal((await store.sessionWakes({ sessionId: session.id })).length, 1)
+  // The next recheck would spend a fourth tick, so that one does expire it.
+  const next = { ...recheck, id: randomUUID() }
+  assert.equal((await goals.update(session, next, { status: "blocked", note: "need repo admin approval" })).state, "expired")
+})
