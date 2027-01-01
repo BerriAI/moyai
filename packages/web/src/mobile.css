@@ -150,10 +150,12 @@
     .session-setup > :first-child { flex: none; }
     .session-setup > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .session-heading:has(.parent-crumb, .session-channel, .bot-owner) > .session-setup, .session-heading > .crumb-separator { display: none; }
-    /* A lost connection takes the whole second line. Reconnect comes first, so a narrow piece cuts the word after it, never the button. */
+    /* A lost connection takes the whole second line, Reconnect first. The whole title piece is its target, so it is
+       44px tall and stays easy to hit even where a crowded row cuts the label short. */
     .session-heading:has(> .stream-status) > :not(h1, .stream-status) { display: none; }
-    .session-heading > .stream-status { flex: 0 1 auto; min-width: 0; overflow: hidden; }
-    .session-heading > .stream-status button { order: -1; flex: none; padding: 0 8px; line-height: 14px; }
+    .session-heading > .stream-status { flex: 0 1 auto; min-width: 0; }
+    .session-heading > .stream-status button { position: relative; order: -1; flex: none; padding: 0 8px; line-height: 14px; }
+    .session-heading > .stream-status button::after { content: ""; position: absolute; inset: -44px -100vw; }
     .header-controls { flex: none; flex-wrap: nowrap; gap: 0; height: 44px; border-radius: 22px; }
     .header-controls:empty { display: none; }
     .header-controls .session-toggles { margin: 0; }
