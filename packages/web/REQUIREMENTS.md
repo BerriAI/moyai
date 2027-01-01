@@ -64,6 +64,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - The page shows the loading screen as soon as its stylesheet arrives, before the app's script has downloaded. It is the same screen the app shows while it checks the account.
 - The sign-in settings and the account are requested while the app's script downloads. Once that script has downloaded, so that they never slow it, Home requests the session list and a session link requests its session. A link with a fragment and every other page request neither early.
 - An answer fetched this early is used once, only if it succeeded and was requested under 30 seconds ago. A refusal or failure is asked again by the app, so sign-in, SSO redirects and session expiry behave as they do for a request made late. Showing the sign-in, setup or error screen, or leaving the page, discards the rest.
+- A session link opened on a phone asks for the session list only once that session has arrived or failed, the menu is opened, the reader goes elsewhere, the screen becomes wide, or 30 seconds have passed. The menu is closed until then, and the list would otherwise share the connection with the session.
 - The first session list to arrive is shown. A refresh the session stream asks for while that list is still loading runs after it, not alongside it, or after 10 seconds if the list has not arrived.
 
 ## Opening a session

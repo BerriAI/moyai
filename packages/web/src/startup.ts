@@ -37,3 +37,22 @@ export function afterStartupList(
     else refresh()
   }
 }
+
+/** How long the session list waits for the session a link opened. A session that stalls must not hold the list for good. */
+export const OPEN_SESSION_WAIT_MS = 30_000
+
+/**
+ * A link to a session is waiting for that session, and on a phone the menu that shows the session list starts
+ * closed. The list is large and shares the connection, so it would slow the one answer the reader is waiting
+ * for. It is held until the session has arrived or failed, the list comes into view, or the wait is over.
+ */
+export function holdSessionList(
+  hold: boolean,
+  waitOver: Promise<unknown> = new Promise(resolve => setTimeout(resolve, OPEN_SESSION_WAIT_MS)),
+): { released: Promise<void>; release: () => void } {
+  let release!: () => void
+  const released = new Promise<void>(resolve => { release = resolve })
+  if (hold) void waitOver.then(release)
+  else release()
+  return { released, release }
+}

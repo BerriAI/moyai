@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import test, { type TestContext } from "node:test"
 import { BOOT_REQUEST_MAX_AGE_MS, dropBootRequests, takeBootRequest } from "../src/bootRequests"
-import { afterStartupList, runStartupFetches, STARTUP_LIST_WAIT_MS } from "../src/startup"
+import { afterStartupList, holdSessionList, OPEN_SESSION_WAIT_MS, runStartupFetches, STARTUP_LIST_WAIT_MS } from "../src/startup"
 import { api } from "../src/v2-api"
 import { keepPendingSessions, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "../src/sessionAlerts"
 
@@ -417,4 +417,41 @@ test("sign-in and consent entry points ask only for sign-in settings and the acc
     page.parsed()
     assert.deepEqual(page.asked(), ["/api/auth/config", "/api/me"], url)
   }
+})
+
+test("a phone's session link holds the session list until the session arrives, and nothing else holds it", async () => {
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const never = new Promise<never>(() => {})
+  const asked: string[] = []
+
+  // Home, a wide screen, or any page other than a session link asks for the list at once.
+  void holdSessionList(false, never).released.then(() => asked.push("home"))
+  await tick()
+  assert.deepEqual(asked, ["home"])
+
+  // A session link on a phone asks only once the session has arrived, failed, or the menu was opened.
+  const link = holdSessionList(true, never)
+  void link.released.then(() => asked.push("link"))
+  // A refresh the stream asks for meanwhile waits behind the held list instead of downloading beside the session.
+  let refreshes = 0
+  const fromStream = afterStartupList(link.released, () => { refreshes += 1 }, link.released.then(() => never))
+  fromStream()
+  await tick()
+  assert.deepEqual(asked, ["home"], "the list stays back while the session downloads")
+  assert.equal(refreshes, 0)
+  link.release()
+  link.release()
+  await tick()
+  assert.deepEqual(asked, ["home", "link"])
+  assert.equal(refreshes, 1)
+
+  // A session that stalls gives the list up when the wait is over.
+  let over!: () => void
+  void holdSessionList(true, new Promise<void>(resolve => { over = resolve })).released.then(() => asked.push("stalled"))
+  await tick()
+  assert.equal(asked.includes("stalled"), false)
+  over()
+  await tick()
+  assert.equal(asked.at(-1), "stalled")
+  assert.ok(OPEN_SESSION_WAIT_MS >= STARTUP_LIST_WAIT_MS)
 })
