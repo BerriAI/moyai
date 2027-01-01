@@ -9,6 +9,8 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A row's time is the last user message time, falling back to creation time; background activity must not reorder history.
 - Child sessions nest under their listed parent; orphaned children stay top-level. Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
 - Within each section and project, two or more runs of one automation collect in a group headed by the automation's name, placed where its newest run sits. Groups start closed in Recent, Archive and projects, and open under Pinned, Needs you and Working; opening one of its sessions opens the group. Search results are not grouped.
+- Opening or closing a section (Pinned, Needs you, Working, Recent, Archive), a project, a child or related group, or an automation group by hand is remembered per browser: it holds when the sidebar closes and reopens, when the list remounts, after a reload, and in other tabs. Only choices made by hand are saved, the most recent 300 of them; anything never toggled keeps its default.
+- Opening a session inside a closed project or group reveals it, and a project chosen by the filter reveals its section, for as long as the page stays open. One closed by hand around the open session stays closed until a different session opens inside it. Search results keep their own choice, so a closed Recent cannot hide them.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
 

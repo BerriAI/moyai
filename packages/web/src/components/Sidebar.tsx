@@ -11,6 +11,7 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
+import { setSidebarOpen } from "../sidebarOpenState"
 import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, personalSessions, SessionHistory, sessionBotId, workingFamilies, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
 import { BotSidebar } from "./BotsPanel"
@@ -407,6 +408,8 @@ export function Sidebar({
           event.preventDefault()
           const scroll = mobileScroll.current
           scroll?.focus()
+          // A link that asks for a group by name opens it, even if it was closed by hand earlier.
+          if (mobileGroup && !onlyWorking) setSidebarOpen(`group:${mobileGroup}`, true)
           const group = mobileGroup && scroll?.querySelector(onlyWorking ? ".recent-sessions" : `[data-group="${mobileGroup}"]`)
           if (scroll && group) scroll.scrollTop = group.getBoundingClientRect().top - scroll.getBoundingClientRect().top
         }}
