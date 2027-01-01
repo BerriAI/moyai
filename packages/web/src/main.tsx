@@ -62,8 +62,8 @@ import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, m
 import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
-import { afterStartupList, holdSessionList, runStartupFetches, STARTUP_LIST_WAIT_MS } from "./startup"
-import { keepPendingSessions, keepUnchanged, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
+import { afterStartupList, holdSessionList, runStartupFetches } from "./startup"
+import { followSessionList, keepPendingSessions, keepUnchanged, listRequestSettled, ownSessionIds, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, preloadChunk, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
@@ -522,13 +522,20 @@ function App({ account, onAccountChange }: {
 
   const lastAppliedSessionsGeneration = React.useRef(0)
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
+  // True while the list stream is open. It reports every change to this person's own sessions, so their
+  // events do not have to reload the list.
+  const sessionListLive = React.useRef(false)
 
   const sharedRetry = React.useRef<number | undefined>(undefined)
   React.useEffect(() => () => window.clearTimeout(sharedRetry.current), [])
 
+  // Settles when the newest whole-list request has, so a row refresh can land after it, on rows that list holds.
+  const sessionListOut = React.useRef<Promise<unknown>>(Promise.resolve())
+  // The rows the list stream speaks for: this person's own. A teammate's shared session is not among them.
+  const ownSessions = React.useRef<ReadonlySet<string>>(new Set())
   const refreshSessions = React.useCallback(
     (accept: () => boolean = () => true) =>
-      refreshRecentSessions(
+      sessionListOut.current = refreshRecentSessions(
         () => api.listSessions(),
         recentSessionsGeneration,
         accept,
@@ -537,6 +544,7 @@ function App({ account, onAccountChange }: {
           setFolders(previous => keepSame(previous, nextFolders))
           setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
+          ownSessions.current = ownSessionIds(nextSessions)
           // A session that comes back unchanged in a list that changed keeps its identity too, so its row is not built again.
           setSessions(previous => keepUnchanged(previous, keepPendingSessions(previous, nextSessions, pending)))
           window.clearTimeout(sharedRetry.current)
@@ -606,30 +614,45 @@ function App({ account, onAccountChange }: {
       retryDelayMs = Math.min(retryDelayMs * 2, 10_000)
       retryTimer = window.setTimeout(syncSessionsFromStream, delay)
     }
-    // The wait for a stalled list starts when the list is asked for, not while it is held for the session.
-    const listStalled = listAsked.then(() => new Promise(resolve => setTimeout(resolve, STARTUP_LIST_WAIT_MS)))
     const syncSessionsFromStream = afterStartupList(startupList, () => {
       if (cancelled) return
       clearRetry()
       const requiredGeneration = recentSessionsGeneration.current + 1
+      // A request that was overtaken retries only if the newer one did not bring the list up to date.
+      const retryIfBehind = async () => {
+        const list = { applied: lastAppliedSessionsGeneration, out: sessionListOut }
+        if (await sessionListBehind(requiredGeneration, list)) scheduleRetry(requiredGeneration)
+      }
       void refreshSessions(() => !cancelled).then(
-        () => {
-          if (lastAppliedSessionsGeneration.current < requiredGeneration) {
-            scheduleRetry(requiredGeneration)
-          }
-        },
+        retryIfBehind,
         (error) => {
           if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return
-          scheduleRetry(requiredGeneration)
+          return retryIfBehind()
         },
       )
-    }, listStalled)
+    })
+    const listChanged = followSessionList({
+      // A whole-list request that is still out goes first, so this one names its answer and costs a 304
+      // unless the list changed, instead of a second download beside it. The next change waits for this one.
+      refreshAll: async () => {
+        // A list still held for the session is asked for first, so this waits for that request like any other.
+        await listAsked
+        await listRequestSettled(sessionListOut)
+        syncSessionsFromStream()
+        return sessionListOut.current
+      },
+      refreshRows: (ids, wanted) => refreshSessionRows(api.listSessionRows, ids, {
+        issued: recentSessionsGeneration, applied: lastAppliedSessionsGeneration, out: sessionListOut,
+        has: id => ownSessions.current.has(id),
+      }, () => !cancelled && wanted(), rows => setSessions(previous => replaceSessionRows(previous, rows))),
+    })
     const unsubscribeSessions = typeof EventSource === "undefined"
       ? undefined
-      : subscribeSessions(syncSessionsFromStream)
+      : subscribeSessions(ids => void listChanged(ids), state => { sessionListLive.current = state === "open" })
     return () => {
       cancelled = true
       onSessionsAppliedRef.current = null
+      sessionListLive.current = false
       clearRetry()
       unsubscribeSessions?.()
     }
@@ -701,7 +724,9 @@ function App({ account, onAccountChange }: {
           if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
         })
       },
-      () => refreshSessions().catch(() => {}),
+      // The list stream reports this person's own rows. A shared session's changes wake its owner's stream,
+      // not this one, so for those, and without the stream, the whole list is loaded as before.
+      () => sessionListLive.current && ownSessions.current.has(activeSessionId) ? Promise.resolve() : refreshSessions().catch(() => {}),
     ), () => cancelled)
 
     const initial = newSession.current
