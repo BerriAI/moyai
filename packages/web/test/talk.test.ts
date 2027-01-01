@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { it } from "node:test"
 import { TALK_SEND, TALK_STOP, type SessionEvent } from "@moyai/shared"
 import { sessionTimeline } from "../src/components/sessionTimeline"
@@ -138,4 +139,28 @@ it("keeps the turns of a copied session apart", () => {
     event(3, "two", "assistant_message", { text: "Done." }),
   ])
   assert.deepEqual(finishedTurns(items).map(turn => turn.text), ["Done."])
+})
+
+it("shows the orb blue from the first frame, whatever the call is doing", () => {
+  const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8").replace(/\/\*[^]*?\*\//g, "")
+  // Nothing may hide or grey the orb while the call connects: no fade in, no dimming, no look tied to a phase that ends.
+  assert.doesNotMatch(css, /data-phase=connecting/)
+  for (const [, selector, body] of css.matchAll(/([^{}]*\.talk-(?:stage|orb)[^{}]*)\{([^{}]*)\}/g)) {
+    if (/::(?:before|after)/.test(selector)) continue
+    assert.doesNotMatch(body, /opacity|saturate|grayscale/, selector.trim())
+  }
+  for (const [, name, frames] of css.matchAll(/@keyframes ([\w-]+) \{((?:[^{}]*\{[^{}]*\})*)/g)) {
+    assert.doesNotMatch(frames, /opacity|filter/, name)
+  }
+})
+
+it("puts the orb at the middle of a phone screen on Home and in a session", () => {
+  const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8")
+  const phone = css.match(/@media \(max-width: 720px\) \{([^]*)\n\}/)?.[1] ?? ""
+  // The space above the orb is half the screen less half the orb, and it is the part that shrinks on a short screen.
+  assert.match(phone, /\.talk-stage::before \{[^}]*flex: 0 \d+ calc\(50dvh - [^;]*var\(--orb\) \/ 2/)
+  // Home is a column on a phone, where `align-self: end` would push the orb to the right edge.
+  assert.match(phone, /\.home-content > \.talk-stage \{[^}]*align-self: stretch/)
+  // In a session the call takes the page, except while an approval is waiting to be answered on screen.
+  assert.match(phone, /\.chat:not\(:has\(\.approval-request\)\) \.talk-stage\[data-size=small\] \{[^}]*position: absolute/)
 })

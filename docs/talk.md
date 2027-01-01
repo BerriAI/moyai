@@ -6,7 +6,7 @@ This is a proof of concept. It needs no setup when the gateway serves the models
 
 ## Two ways to speak
 
-- **Talk** is a live call. The toggle at the top right of Home and of a session starts it. An orb in the LiteLLM blues takes the page on Home and sits above the composer in a session, moving with whoever is speaking, with the words under it. Started on Home, the first thing said starts the session and the call carries on inside it.
+- **Talk** is a live call. The toggle at the top right of Home and of a session starts it. An orb in the LiteLLM blues takes the page on Home and sits above the composer in a session, moving with whoever is speaking, with the words under it. On a phone it is at the middle of the screen in both places, from the moment Talk is pressed. Started on Home, the first thing said starts the session and the call carries on inside it.
 - **Dictation** is speech to text. The microphone in the composer records, showing the last few seconds of sound. Stop puts the words in the composer to edit. Send sends them as they are.
 
 ## Nothing to set up
