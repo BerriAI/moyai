@@ -3696,6 +3696,42 @@ test("nobody is invited to talk where a call cannot be started, or inside a sess
   assert.equal(container.querySelector(".talk-invite"), null)
 })
 
+test("a session marks the call that takes the page, and not while an approval is on screen, waiting or just handled", async t => {
+  const { bot, chat } = botChat()
+  const session = { ...chat(bot.ownerId), botPersonalTools: true, sandboxId: "sandbox" }
+  const child = { ...session, id: "task", isBotChat: false, taskKey: "task-key", parentSessionId: session.id }
+  const approval = ApprovalSchema.parse({
+    id: "ask", sessionId: child.id, runId: "run", toolName: "Review", summary: "Confirm this step", createdAt: bot.createdAt,
+  })
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    return Response.json({ repositories: [], approvals: [] })
+  })
+  const { window, container, render } = await sessionView(t)
+  Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", { value: () => {} })
+  const talk = { on: true, phase: "listening", mic: true, muted: false, working: false, caption: "", error: undefined,
+    orb: { current: null }, start() {}, end() {}, mute() {} } as unknown as React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["talk"]
+  // The mark, and what the stylesheet used to find by looking through the whole chat: the orb, and an approval or its notice.
+  const state = () => {
+    const chat = container.querySelector(".chat")!
+    return { marked: chat.hasAttribute("data-talking"), orb: Boolean(chat.querySelector(".talk-stage")), approval: chat.querySelector(".approval-request, .bot-approval-notice")?.className.split(" ")[0] }
+  }
+  await render(false, child, [], undefined, [], { talk })
+  assert.deepEqual(state(), { marked: true, orb: true, approval: undefined })
+  await render(false, child, [], undefined, [], { talk: { ...talk!, on: false, phase: "off" } as typeof talk })
+  assert.deepEqual(state(), { marked: false, orb: false, approval: undefined })
+  await render(false, child, [], undefined, [], { talk, approvals: [approval] })
+  assert.deepEqual(state(), { marked: false, orb: true, approval: "approval-request" })
+  await render(false, session, [], undefined, [session, { ...child, title: "Child task", status: "waiting_approval" }], { talk })
+  assert.deepEqual(state(), { marked: false, orb: true, approval: "bot-approval-notice" })
+  await render(false, child, [], undefined, [], { talk, initialApprovalId: approval.id })
+  assert.match(container.textContent!, /This approval was already handled/)
+  assert.deepEqual(state(), { marked: false, orb: true, approval: "bot-approval-notice" })
+  await clickButton(container, "Dismiss")
+  assert.deepEqual(state(), { marked: true, orb: true, approval: undefined })
+})
+
 test("Home marks a call in progress itself, so hiding what is under the orb costs other pages nothing", async t => {
   const { container, render } = await sessionView(t)
   const talk = { on: true, phase: "listening", mic: true, muted: false, working: false, caption: "", error: undefined,

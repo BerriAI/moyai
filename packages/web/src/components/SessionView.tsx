@@ -644,6 +644,9 @@ export function SessionView({
   const showDetails = Boolean(detailRows && detailsOpen && !panelOpen && !artifact && botChat.view !== "settings")
   // Work the bot started runs in its own session, so say here when one is waiting for an approval.
   const awaiting = session.isBotChat && !shared ? botSessions(session.botId ?? undefined, sessions).filter(item => item.status === "waiting_approval") : []
+  // On a phone a call takes the transcript's place, unless an approval is on screen, waiting or just handled. The
+  // chat is marked here because a rule that looked for those through :has() restyled every message on each key.
+  const callTakesPage = Boolean(talk?.on) && !approvalTarget.handled && !awaiting.length && !approvals.some(approval => approval.status === "pending")
   // Which panel sits beside the chat, so one splitter can resize it.
   const split = computer.open ? (computer.expanded ? undefined : "computer")
     : openPanel ? (panelExpanded ? undefined : "files")
@@ -732,7 +735,7 @@ export function SessionView({
       <div className={`workspace${showDetails ? " details-open" : ""}${computer.expanded && computer.open ? " computer-expanded" : ""}${openPanel && panelExpanded ? " files-expanded" : ""}${filesOpen && active ? " artifact-split" : ""}`}
         data-split={split} style={sideWidth === null ? undefined : { "--side-width": `${sideWidth}%` } as React.CSSProperties}>
         {split && <SidePanelSplitter width={sideWidth} onResize={setSideWidth} />}
-        <div className="chat" {...(shared ? {} : uploads.dropZone)}>
+        <div className="chat" data-talking={callTakesPage || undefined} {...(shared ? {} : uploads.dropZone)}>
           {approvalTarget.handled && <div className="bot-approval-notice management-muted">
             <span role="status">This approval was already handled.</span>
             <Button variant="ghost" size="sm" onClick={approvalTarget.dismiss}>Dismiss</Button>

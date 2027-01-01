@@ -91,14 +91,14 @@
    its room under the 60px top bar. It stays in the flow and comes first, so a notice, an open goal or a growing
    composer takes its space from above the orb and then from the orb itself, never from the composer's buttons.
    An approval, waiting or just handled, has to be read on screen, and a shorter screen has no room for both, so
-   then the orb stays above the composer. */
+   then the orb stays above the composer. SessionView marks the chat, so no rule here looks through the whole chat. */
 @media (max-width: 720px) and (min-height: 480px) {
-  .chat:has(.talk-stage):not(:has(.approval-request, .bot-approval-notice)) > .transcript-wrap { flex: 0 0 0; min-height: 0; overflow: hidden; visibility: hidden; }
-  .chat:has(.talk-stage):not(:has(.approval-request, .bot-approval-notice)) > .composer-wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-  .chat:not(:has(.approval-request, .bot-approval-notice)) .talk-stage[data-size=small] {
+  .workspace > .chat[data-talking] > .transcript-wrap { flex: 0 0 0; min-height: 0; overflow: hidden; visibility: hidden; }
+  .workspace > .chat[data-talking] > .composer-wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .chat[data-talking] .talk-stage[data-size=small] {
     --orb: clamp(140px, 26dvh, 220px); --talk-top: 68px; --talk-gap: 10px;
     order: -1; flex: 1 1 auto; min-height: 0; overflow: hidden; gap: var(--talk-gap); padding: 0;
   }
-  .chat:not(:has(.approval-request, .bot-approval-notice)) .talk-stage[data-size=small]::before { content: ""; flex: 0 1000 calc(50dvh - var(--talk-top) - var(--orb) / 2 - var(--talk-gap)); min-height: 0; }
-  .chat:not(:has(.approval-request, .bot-approval-notice)) .talk-stage[data-size=small] > .talk-orb { flex: 0 1 var(--orb); width: auto; min-height: 0; }
+  .chat[data-talking] .talk-stage[data-size=small]::before { content: ""; flex: 0 1000 calc(50dvh - var(--talk-top) - var(--orb) / 2 - var(--talk-gap)); min-height: 0; }
+  .chat[data-talking] .talk-stage[data-size=small] > .talk-orb { flex: 0 1 var(--orb); width: auto; min-height: 0; }
 }

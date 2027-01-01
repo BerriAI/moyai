@@ -165,7 +165,8 @@ it("puts the orb at the middle of a phone screen on Home and in a session", () =
   // Home is a column on a phone, where `align-self: end` would push the orb to the right edge.
   assert.match(phone, /\.home-content > \.talk-stage \{[^}]*align-self: stretch/)
   // In a session the call takes the transcript's place, except while an approval is on screen, waiting or just handled.
+  // SessionView leaves its mark off the chat then, and every rule keys on the mark.
   const rules = [...session.matchAll(/\n\s*([^{}\n]+) \{/g)].map(match => match[1])
   assert.ok(rules.length >= 4)
-  for (const rule of rules) assert.match(rule, /:not\(:has\(\.approval-request, \.bot-approval-notice\)\)/, rule)
+  for (const rule of rules) assert.match(rule, /^(?:\.workspace > )?\.chat\[data-talking\][ >]/, rule)
 })
