@@ -7,7 +7,7 @@ import { readFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import test, { after, type TestContext } from "node:test"
 import { act, createElement } from "react"
-import { createServer, type ViteDevServer } from "vite"
+import { createServer, type ViteDevServer } from "./viteServer"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string; pretendToBeVisual: boolean }) => { window: Window & typeof globalThis }

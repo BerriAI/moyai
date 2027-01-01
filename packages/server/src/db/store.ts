@@ -9,7 +9,6 @@ import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
-import type { Goal, GoalState } from "../runtime/goals.js"
 import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import {
   SandboxPluginSchema,
@@ -248,12 +247,6 @@ export interface Store {
   saveWake(wake: SessionWake): Promise<void>
   removeWake(sessionId: string, id: string): Promise<void>
 
-  // Persistent goals, one per session, serialized with the owning session.
-  sessionGoal(sessionId: string): Promise<Goal | null>
-  saveGoal(goal: Goal): Promise<void>
-  removeGoal(sessionId: string): Promise<void>
-  listGoals(states: GoalState[]): Promise<Goal[]>
-
   // Sessions
   createSession(session: Session): Promise<Session>
   reuseBotChat(userId: string, botId: string, title: string): Promise<Session | null>
@@ -264,7 +257,8 @@ export interface Store {
   saveFolder(userId: string, name: string, id?: string): Promise<SessionFolder | null>
   deleteFolder(userId: string, id: string): Promise<boolean>
   moveSession(userId: string, id: string, folderId: string | null): Promise<boolean>
-  listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]>
+  /** `ids` narrows a sidebar list to those of the person's sessions, so a few rows are read without the rest. */
+  listSessions(userId?: string, options?: { sidebar: boolean; ids?: string[] }): Promise<Session[]>
   /**
    * Sessions `userId` has messaged or pinned but does not own, with their own pin: pinned first, then most recently updated.
    * The caller checks current access.
@@ -1241,29 +1235,6 @@ export class PostgresStore implements Store {
     await this.db.execute(sql`DELETE FROM session_wakeups WHERE id = ${id} AND session_id = ${sessionId}`)
   }
 
-  async sessionGoal(sessionId: string) {
-    const { rows } = await this.db.execute<{ payload: Goal }>(
-      sql`SELECT payload FROM session_goals WHERE session_id = ${sessionId}`)
-    return rows[0]?.payload ?? null
-  }
-
-  async saveGoal(goal: Goal) {
-    await this.db.execute(sql`INSERT INTO session_goals(session_id, state, payload)
-      VALUES (${goal.sessionId}, ${goal.state}, ${JSON.stringify(goal)}::jsonb)
-      ON CONFLICT (session_id) DO UPDATE SET state = excluded.state, payload = excluded.payload`)
-  }
-
-  async removeGoal(sessionId: string) {
-    await this.db.execute(sql`DELETE FROM session_goals WHERE session_id = ${sessionId}`)
-  }
-
-  async listGoals(states: GoalState[]) {
-    if (!states.length) return []
-    const { rows } = await this.db.execute<{ payload: Goal }>(
-      sql`SELECT payload FROM session_goals WHERE state IN (${sql.join(states.map(state => sql`${state}`), sql`, `)}) ORDER BY session_id`)
-    return rows.map(row => row.payload)
-  }
-
   async createSession(s: Session): Promise<Session> {
     if (!s.folderId) return this.insertSession(s)
     return this.db.transaction(async tx => {
@@ -1417,8 +1388,11 @@ export class PostgresStore implements Store {
     }))
   }
 
-  async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
-    if (userId && options?.sidebar) return this.sidebarSessions(eq(sessionsTable.userId, userId))
+  async listSessions(userId?: string, options?: { sidebar: boolean; ids?: string[] }): Promise<Session[]> {
+    if (userId && options?.sidebar) {
+      if (options.ids && !options.ids.length) return []
+      return this.sidebarSessions(options.ids ? and(eq(sessionsTable.userId, userId), inArray(sessionsTable.id, options.ids)) : eq(sessionsTable.userId, userId))
+    }
     const rows = userId
       ? await this.db
           .select()
@@ -2660,7 +2634,7 @@ export class MemoryStore implements Store {
   private memorySlice(slice: AnyStoreSlice): MemorySlice {
     let instance = this.slices.get(slice)
     if (!instance) {
-      instance = slice.memory()
+      instance = slice.memory(this)
       // A slice that reused a field name would replace that data on the next save.
       const taken = new Set([...Object.keys(this.ownSnapshot()), ...[...this.slices.values()].flatMap(other => Object.keys(other.snapshot()))])
       const clash = Object.keys(instance.snapshot()).find(name => taken.has(name))
@@ -2709,7 +2683,6 @@ export class MemoryStore implements Store {
       sandboxPlugins: this.sandboxPlugins,
       webhooks: this.webhooks,
       wakes: this.wakes,
-      goals: this.goals,
       pullRequests: this.pullRequests,
       users: this.users,
       settings: this.settings,
@@ -2731,7 +2704,7 @@ export class MemoryStore implements Store {
     assertSnapshot(shape, own)
     // Check every slice before replacing any live data. A slice the snapshot does not mention starts empty.
     const slices = [...this.slices].map(([slice, instance]) =>
-      [instance, savedSliceFields(instance, detached) ?? slice.memory().snapshot()] as const)
+      [instance, savedSliceFields(instance, detached) ?? slice.memory(this).snapshot()] as const)
     for (const [, fields] of slices) for (const name of Object.keys(fields)) delete detached[name]
     const { attachments, media, ...data } = own
     this.attachments.restore(attachments)
@@ -3010,21 +2983,6 @@ export class MemoryStore implements Store {
     if (this.wakes.get(id)?.sessionId === sessionId) this.wakes.delete(id)
   }
 
-  private goals = new Map<string, Goal>()
-
-  async sessionGoal(sessionId: string) {
-    const goal = this.goals.get(sessionId)
-    return goal ? structuredClone(goal) : null
-  }
-
-  async saveGoal(goal: Goal) { this.goals.set(goal.sessionId, structuredClone(goal)) }
-
-  async removeGoal(sessionId: string) { this.goals.delete(sessionId) }
-
-  async listGoals(states: GoalState[]) {
-    return [...this.goals.values()].filter(goal => states.includes(goal.state)).map(goal => structuredClone(goal))
-  }
-
   async createSession(s: Session): Promise<Session> {
     if (s.folderId && this.folders.get(s.folderId)?.userId !== s.userId) s = { ...s, folderId: null }
     if (s.isBotChat) {
@@ -3055,8 +3013,9 @@ export class MemoryStore implements Store {
   async sessionExists(id: string): Promise<boolean> {
     return this.sessions.has(id)
   }
-  async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
-    const sessions = [...this.sessions.values()]
+  async listSessions(userId?: string, options?: { sidebar: boolean; ids?: string[] }): Promise<Session[]> {
+    const named = userId && options?.sidebar ? options.ids : undefined
+    const sessions = (named ? named.flatMap(id => this.sessions.get(id) ?? []) : [...this.sessions.values()])
       .filter((s) => !userId || s.userId === userId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     return userId && options?.sidebar ? this.sidebarSessions(sessions) : sessions
@@ -3166,7 +3125,6 @@ export class MemoryStore implements Store {
     })
     for (const sessionDeleted of scoped) sessionDeleted(id)
     for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
-    this.goals.delete(id)
     this.sidebarMessages.delete(id)
     for (const pins of this.memberPins.values()) pins.delete(id)
     this.events.delete(id)

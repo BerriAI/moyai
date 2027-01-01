@@ -12,6 +12,8 @@ import { RunSchema, SessionSchema } from "@moyai/shared"
 import { LocalStore } from "./local-store.js"
 import { MemoryStore } from "./store.js"
 import { defineSessionScopedSlice, defineStoreSlice } from "./slice.js"
+import { goalStore } from "../plugins/goals/store.js"
+import type { Goal } from "../runtime/goals.js"
 import { outcomeStore } from "../plugins/outcomes/store.js"
 
 async function fixture(t: TestContext) {
@@ -182,7 +184,7 @@ defineStoreSlice<{ listNotes(): string[] }>
 defineStoreSlice<{ listNotes?(): Promise<string[]> }>
 defineStoreSlice<Notes>({ ...notesSlice,
   // @ts-expect-error a saved field must be a map, set, list or number
-  memory: () => ({ ...notesSlice.memory(), snapshot: () => ({ enabled: false }) }) })
+  memory: owner => ({ ...notesSlice.memory(owner), snapshot: () => ({ enabled: false }) }) })
 
 it("saves a slice's fields beside the store's own and keeps those of a slice nothing asked for", async () => {
   const store = new MemoryStore()
@@ -198,7 +200,7 @@ it("saves a slice's fields beside the store's own and keeps those of a slice not
   copy.restore(new MemoryStore().snapshot())
   assert.deepEqual(await copy.slice(notesSlice).listNotes(), [], "a snapshot without the slice empties it")
 
-  const clashing = defineStoreSlice<Notes>({ ...notesSlice, id: "test-clash", memory: () => ({ ...notesSlice.memory(), snapshot: () => ({ settings: new Map() }) }) })
+  const clashing = defineStoreSlice<Notes>({ ...notesSlice, id: "test-clash", memory: owner => ({ ...notesSlice.memory(owner), snapshot: () => ({ settings: new Map() }) }) })
   await store.putSetting("kept", { value: true })
   assert.throws(() => store.slice(clashing), /cannot save a field named settings/)
   const other = defineStoreSlice<Notes>({ ...notesSlice, id: "test-other" })
@@ -209,7 +211,7 @@ it("saves a slice's fields beside the store's own and keeps those of a slice not
   damaged.restore({ ...store.snapshot(), testNotes: new Map() })
   assert.throws(() => damaged.slice(notesSlice), /Invalid local store list/)
   assert.ok(damaged.snapshot().testNotes instanceof Map, "a slice that fails to load leaves its saved fields in place")
-  const failing = defineStoreSlice<Notes>({ ...notesSlice, id: "test-failing", memory: () => ({ ...notesSlice.memory(), restore: () => { throw new Error("cannot load") } }) })
+  const failing = defineStoreSlice<Notes>({ ...notesSlice, id: "test-failing", memory: owner => ({ ...notesSlice.memory(owner), restore: () => { throw new Error("cannot load") } }) })
   const unloaded = new MemoryStore()
   unloaded.restore(store.snapshot())
   assert.throws(() => unloaded.slice(failing), /cannot load/)
@@ -292,6 +294,32 @@ it("tells a session-scoped slice when a session is deleted, even one nothing has
   t.after(() => { refuseMarks = false })
   await assert.rejects(store.deleteSession("other"), /cannot drop/, "a loaded slice that fails to drop its data fails the delete")
   assert.equal(await store.sessionExists("other"), true, "and the session is left whole")
+})
+
+it("keeps goals under the field name the local store file already uses, and drops one with its session", async () => {
+  const store = new MemoryStore()
+  const before = Object.keys(store.snapshot())
+  await store.createSession(session())
+  await goalStore(store).saveGoal({ sessionId: "chat", state: "active" } as Goal)
+  assert.deepEqual(Object.keys(store.snapshot()).filter(key => !before.includes(key)), ["goals"])
+  const copy = new MemoryStore()
+  copy.restore(structuredClone(store.snapshot()))
+  await copy.deleteSession("chat")
+  assert.equal(await goalStore(copy).sessionGoal("chat"), null)
+  assert.equal((await goalStore(store).sessionGoal("chat"))?.state, "active")
+})
+
+it("gives an in-memory slice the store that owns it", async () => {
+  const titles = defineStoreSlice<{ title(sessionId: string): Promise<string | undefined> }>({
+    id: "test-owner-titles",
+    operations: { title: "read" },
+    postgres: () => { throw new Error("memory only") },
+    memory: owner => ({ snapshot: () => ({}), restore: () => {}, title: async sessionId => (await owner.getSession(sessionId))?.title }),
+  })
+  const store = new MemoryStore()
+  await store.createSession(session())
+  assert.equal(await store.slice(titles).title("chat"), "Saved chat")
+  assert.equal(await new MemoryStore().slice(titles).title("chat"), undefined)
 })
 
 it("persists a slice across restart and rolls it back with a failed transaction", async t => {

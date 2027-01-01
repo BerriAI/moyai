@@ -4,7 +4,7 @@ import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
 import React, { act } from "react"
 import { MemoryRouter, useNavigate } from "react-router"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import type { AccountUpdate, GatewayAccount } from "../src/components/GatewaySignIn"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {

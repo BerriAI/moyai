@@ -20,6 +20,11 @@ function subscribe(changed: () => void) {
 
 export function openMobileMenu(group?: string) { set({ open: true, group }) }
 
+/** Calls back each time the menu opens, for work that only matters once its list is on screen. */
+export function whenMobileMenuOpens(opened: () => void) {
+  return subscribe(() => { if (menu.open) opened() })
+}
+
 export function closeMobileMenu() { set({ ...menu, open: false }) }
 
 const closed: MobileMenu = { open: false }
