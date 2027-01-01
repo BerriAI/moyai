@@ -138,3 +138,18 @@ export function transcriptRows({ items, runTimes, scheduledRuns }: Pick<SessionT
   }
   return rows
 }
+
+/**
+ * Where drawing starts once history landed above rows already drawn, or -1 when none of them is left. The first
+ * rows drawn can be the cut end of a turn, which is another row once its start has loaded. Their place is
+ * counted back from the first row that stayed the same, so the row that took their place is drawn where they
+ * were and nothing under the reader moves.
+ */
+export function firstKeptRow<Row>(drawn: readonly Row[], rows: readonly Row[], key: (row: Row) => string): number {
+  const places = new Map(rows.map((row, index) => [key(row), index]))
+  for (const [index, row] of drawn.entries()) {
+    const place = places.get(key(row))
+    if (place !== undefined) return Math.max(0, place - index)
+  }
+  return -1
+}

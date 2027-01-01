@@ -926,3 +926,155 @@ test("a level saved at a newer revision is not put back by a snapshot requested 
   assert.equal(effort, "high")
   assert.equal(loaded, true)
 })
+
+// A server that opens a conversation on its latest `tail` events and serves the rest in pages of `page`,
+// as GET /api/sessions/:id?tail= and GET /api/sessions/:id/history?before= do.
+function paged(events: SessionEvent[], tail: number, page: number) {
+  const requests: string[] = []
+  const timelines: string[][] = []
+  const subscriptions: Subscription[] = []
+  const drawn: Array<() => void> = []
+  const signals: AbortSignal[] = []
+  const limits: number[] = []
+  const history: number[] = []
+  const revision = { issued: { current: 0 }, applied: { current: 0 } }
+  let failures = 0
+  let failure: Error = new Error("offline")
+  let gate: Promise<void> | undefined
+  const open = (cache: SessionTranscriptCache, whenDrawn = false) => openSessionTranscript<Detail>({
+    id: "A", cache, revision,
+    getSession: async (id, metadataOnly) => {
+      requests.push(metadataOnly ? "metadata" : "latest")
+      const eventsAfter = Math.max(0, events.length - tail)
+      return { session: { id }, events: metadataOnly ? [] : events.slice(eventsAfter), eventsAfter, runs: [], approvals: [] }
+    },
+    getHistory: async (_id, before, limit, signal) => {
+      requests.push(`before:${before}`)
+      limits.push(limit)
+      signals.push(signal)
+      await gate
+      if (failures-- > 0) throw failure
+      const eventsAfter = Math.max(0, before - 1 - page)
+      return { events: events.filter(event => event.seq > eventsAfter && event.seq < before), eventsAfter }
+    },
+    ...(whenDrawn && { whenDrawn: callback => { drawn.push(callback); return () => { drawn.splice(drawn.indexOf(callback), 1) } } }),
+    subscribe: (id, afterSeq, emit) => {
+      const sub: Subscription = { id, afterSeq, closed: false, emit }
+      subscriptions.push(sub)
+      return () => { sub.closed = true }
+    },
+    requestFrame: callback => { callback(); return 0 },
+    cancelFrame() {},
+    onLoaded() {},
+    onTimeline: timeline => { timelines.push(texts(timeline)) },
+    onHistory: timeline => { timelines.push(texts(timeline)); history.push(timeline.items.length) },
+    onEvent() {},
+    onError: error => { throw error },
+  })
+  return {
+    open, requests, timelines, subscriptions, drawn, signals, limits, history,
+    fail(times: number, error = failure) { failures = times; failure = error },
+    hold() { let release!: () => void; gate = new Promise(resolve => { release = resolve }); return () => { gate = undefined; release() } },
+  }
+}
+
+test("a long conversation opens on its latest events, then reads the earlier ones in pages", async () => {
+  const events = Array.from({ length: 10 }, (_, index) => message("A", index + 1))
+  const h = paged(events, 3, 4)
+  const cache = new SessionTranscriptCache()
+  const release = h.hold()
+  const view = h.open(cache)
+  await settle()
+  // The latest messages are on screen and the stream is open before any history has arrived.
+  assert.deepEqual(h.timelines, [["A-8", "A-9", "A-10"]])
+  assert.equal(h.subscriptions[0].afterSeq, 10)
+  assert.deepEqual(h.requests, ["latest", "before:8"])
+  // A live event keeps its place at the end while pages land above it.
+  h.subscriptions[0].emit(message("A", 11))
+  release()
+  await settle()
+  assert.deepEqual(h.requests, ["latest", "before:8", "before:4"])
+  assert.deepEqual(h.limits, [500, 1000], "later pages ask for more, so a very long log is indexed a few times")
+  assert.deepEqual(h.timelines.at(-1), Array.from({ length: 11 }, (_, index) => `A-${index + 1}`))
+  assert.deepEqual(h.timelines.map(shown => shown.length), [3, 4, 8, 11])
+  assert.deepEqual(h.history, [8, 11], "history is reported apart from what the reader is waiting for")
+  // The whole transcript is cached, so the next visit only refreshes metadata.
+  view.close()
+  h.open(cache).close()
+  assert.deepEqual(h.requests.slice(3), ["metadata"])
+  assert.deepEqual(cache.take("A")?.map(event => event.seq), Array.from({ length: 11 }, (_, index) => index + 1))
+})
+
+test("a conversation left before its history arrived is not cached in part", async () => {
+  const h = paged(Array.from({ length: 10 }, (_, index) => message("A", index + 1)), 3, 4)
+  const cache = new SessionTranscriptCache()
+  const release = h.hold()
+  const view = h.open(cache)
+  await settle()
+  view.close()
+  // Leaving drops the request in flight, and a page that still lands is ignored.
+  assert.equal(h.signals[0].aborted, true)
+  release()
+  await settle()
+  assert.deepEqual(h.timelines, [["A-8", "A-9", "A-10"]])
+  assert.equal(cache.take("A"), undefined)
+  h.open(cache)
+  await settle()
+  assert.deepEqual(h.requests, ["latest", "before:8", "latest", "before:8", "before:4"])
+  assert.equal(h.timelines.at(-1)?.length, 10)
+})
+
+test("each history page waits until what is loaded is drawn, and a page that fails is asked for again", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const h = paged(Array.from({ length: 10 }, (_, index) => message("A", index + 1)), 3, 4)
+  h.fail(1)
+  const view = h.open(new SessionTranscriptCache(), true)
+  await settle()
+  assert.deepEqual(h.requests, ["latest"], "nothing is read until the latest messages are on screen")
+  h.drawn.shift()!()
+  await settle()
+  assert.deepEqual(h.requests, ["latest", "before:8"])
+  assert.equal(h.timelines.length, 1)
+  // The retry is for a page whose turn had already come, so it does not wait to be told again.
+  t.mock.timers.tick(1000)
+  await settle()
+  assert.deepEqual(h.requests, ["latest", "before:8", "before:8"])
+  assert.equal(h.timelines.at(-1)?.length, 7)
+  // The next page waits for those rows, and closing gives the wait up.
+  assert.equal(h.drawn.length, 1)
+  view.close()
+  assert.equal(h.drawn.length, 0)
+})
+
+test("a refused history page is not asked for again", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const h = paged(Array.from({ length: 10 }, (_, index) => message("A", index + 1)), 3, 4)
+  const cache = new SessionTranscriptCache()
+  h.fail(1, Object.assign(new Error("Session not found"), { status: 404 }))
+  const view = h.open(cache)
+  await settle()
+  t.mock.timers.tick(60_000)
+  await settle()
+  assert.deepEqual(h.requests, ["latest", "before:8"])
+  view.close()
+  assert.equal(cache.take("A"), undefined)
+})
+
+test("what a shared thread adds from before the loaded part waits for that part", async () => {
+  const at = (seq: number) => new Date(seq * 1000).toISOString()
+  const events = Array.from({ length: 6 }, (_, index) => ({ ...message("A", index + 1), createdAt: at(index + 1) }))
+  const h = paged(events, 2, 4)
+  const release = h.hold()
+  const view = h.open(new SessionTranscriptCache())
+  // The thread holds a copy of message 2, which the projection matches once that event has loaded, and a note written after message 5.
+  view.present(loaded => [
+    ...(loaded.some(event => event.seq === 2) ? [] : [{ ...message("A", 0, "thread copy of A-2"), id: "thread-2", createdAt: at(2) }]),
+    ...loaded,
+    { ...message("A", 0, "thread note"), id: "thread-note", createdAt: at(5.5) },
+  ])
+  await settle()
+  assert.deepEqual(h.timelines.at(-1), ["A-5", "A-6", "thread note"])
+  release()
+  await settle()
+  assert.deepEqual(h.timelines.at(-1), ["A-1", "A-2", "A-3", "A-4", "A-5", "A-6", "thread note"])
+})

@@ -6,6 +6,6 @@
     "outDir": "dist",
     "tsBuildInfoFile": "dist/tsconfig.tsbuildinfo"
   },
-  "references": [{ "path": "../core" }, { "path": "../shared" }, { "path": "../runner" }],
+  "references": [{ "path": "../core" }, { "path": "../durable" }, { "path": "../shared" }, { "path": "../runner" }],
   "include": ["src/**/*.ts"]
 }
