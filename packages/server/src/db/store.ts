@@ -277,6 +277,8 @@ export interface Store {
   getRun(id: string): Promise<Run | null>
   githubPermissionDenials(runId: string): Promise<Record<string, string>>
   recordGitHubPermissionDenial(runId: string, key: string, permission: string): Promise<void>
+  slackChannelDenials(runId: string): Promise<Record<string, string>>
+  recordSlackChannelDenial(runId: string, channel: string, denial: string): Promise<void>
   getMoyaiApiDenial(runId: string, key: string): Promise<MoyaiApiDenial | undefined>
   recordMoyaiApiDenial(runId: string, key: string, denial: MoyaiApiDenial): Promise<void>
   clearMoyaiApiDenials(runId: string): Promise<void>
@@ -1578,6 +1580,17 @@ export class PostgresStore implements Store {
       .where(eq(runsTable.id, runId))
   }
 
+  async slackChannelDenials(runId: string) {
+    const [row] = await this.db.select({ denials: runsTable.slackChannelDenials }).from(runsTable).where(eq(runsTable.id, runId))
+    return row?.denials ?? {}
+  }
+
+  async recordSlackChannelDenial(runId: string, channel: string, denial: string) {
+    await this.db.update(runsTable)
+      .set({ slackChannelDenials: sql`${runsTable.slackChannelDenials} || jsonb_build_object(${channel}::text, ${denial}::text)` })
+      .where(eq(runsTable.id, runId))
+  }
+
   async getMoyaiApiDenial(runId: string, key: string) {
     const [row] = await this.db.select({ denial: sql<MoyaiApiDenial | null>`${runsTable.moyaiApiDenials} -> ${key}::text` })
       .from(runsTable).where(eq(runsTable.id, runId))
@@ -2602,6 +2615,7 @@ export class MemoryStore implements Store {
       runs: this.runs,
       runTimings: this.runTimings,
       runGitHubDenials: this.runGitHubDenials,
+      runSlackChannelDenials: this.runSlackChannelDenials,
       runApiDenials: this.runApiDenials,
       sidebarMessages: this.sidebarMessages,
       memberPins: this.memberPins,
@@ -2629,6 +2643,9 @@ export class MemoryStore implements Store {
   }
 
   restore(snapshot: unknown) {
+    if (snapshot && Object.getPrototypeOf(snapshot) === Object.prototype && !Object.hasOwn(snapshot, "runSlackChannelDenials")) {
+      snapshot = { ...snapshot, runSlackChannelDenials: new Map() }
+    }
     assertSnapshot(this.snapshot(), snapshot)
     const { attachments, media, ...data } = snapshot
     this.attachments.restore(attachments)
@@ -2809,6 +2826,7 @@ export class MemoryStore implements Store {
   private runs = new Map<string, Run>()
   private runTimings = new Map<string, Set<string>>()
   private runGitHubDenials = new Map<string, Record<string, string>>()
+  private runSlackChannelDenials = new Map<string, Record<string, string>>()
   private runApiDenials = new Map<string, Map<string, MoyaiApiDenial>>()
   private sidebarMessages = new Map<string, SidebarMessage>()
   /** Pins on other people's sessions, by user and then session. */
@@ -3093,6 +3111,12 @@ export class MemoryStore implements Store {
   }
   async recordGitHubPermissionDenial(runId: string, key: string, permission: string) {
     if (this.runs.has(runId)) this.runGitHubDenials.set(runId, { ...this.runGitHubDenials.get(runId), [key]: permission })
+  }
+  async slackChannelDenials(runId: string) {
+    return this.runSlackChannelDenials.get(runId) ?? {}
+  }
+  async recordSlackChannelDenial(runId: string, channel: string, denial: string) {
+    if (this.runs.has(runId)) this.runSlackChannelDenials.set(runId, { ...this.runSlackChannelDenials.get(runId), [channel]: denial })
   }
   async getMoyaiApiDenial(runId: string, key: string) {
     return this.runApiDenials.get(runId)?.get(key)
@@ -3766,7 +3790,8 @@ function mapSession(r: typeof sessionsTable.$inferSelect): Session {
 }
 
 function mapRun(r: typeof runsTable.$inferSelect): Run {
-  const { ttfrObservations: _ttfrObservations, githubPermissionDenials: _githubPermissionDenials, moyaiApiDenials: _moyaiApiDenials, ...run } = r
+  const { ttfrObservations: _ttfrObservations, githubPermissionDenials: _githubPermissionDenials,
+    slackChannelDenials: _slackChannelDenials, moyaiApiDenials: _moyaiApiDenials, ...run } = r
   return {
     ...run,
     status: r.status as Run["status"],

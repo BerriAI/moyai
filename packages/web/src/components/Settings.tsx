@@ -8,6 +8,7 @@ import { modelAfterHarnessChange, modelLabel, modelsForHarness } from "../modelS
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, Select, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
+import { AccountAvatar } from "./AccountAvatar"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
 import { HarnessSettings } from "./HarnessSettings"
@@ -318,7 +319,7 @@ function ProfileSettings({ account, onAccountChange }: { account?: GatewayAccoun
     <PanelHeader title="Profile" />
     <form className="profile-form" onSubmit={save}>
       <div className="profile-summary">
-        <Initials name={account?.name || ""} />
+        <AccountAvatar name={account?.name || ""} />
         <div><h2>{account?.name}</h2><p className="management-muted">{account?.email}</p></div>
       </div>
       {password && <Field label="Full name"><input value={name} onChange={event => setName(event.target.value)}
