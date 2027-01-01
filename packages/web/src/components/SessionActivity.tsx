@@ -210,7 +210,7 @@ export const SessionActivity = memo(function SessionActivity({ tools, omitted, t
       {plan && <PlanList entries={plan} />}
       {thought && <pre className="thought-body" tabIndex={0} aria-label="Reasoning">{thought}</pre>}
       {omitted > 0 && <p>{omitted} earlier tool {omitted === 1 ? "call" : "calls"} omitted.</p>}
-      {single ? <ToolBody step={single} running={running} onOpenFile={onOpenFile} /> : tools.length > 0 &&
+      {single ? toolSlot(single).hasBody(single) && <ToolBody step={single} running={running} onOpenFile={onOpenFile} /> : tools.length > 0 &&
         <ol>{tools.map(step => <li key={step.id}><ToolCard step={step} running={running} onOpenFile={onOpenFile} /></li>)}</ol>}
       {reasoningTokens && <p>{number.format(reasoningTokens)} reasoning token{reasoningTokens === 1 ? "" : "s"}</p>}
     </div>

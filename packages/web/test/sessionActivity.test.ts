@@ -100,4 +100,15 @@ test("every built-in tool card is registered, and a renderer added later draws t
   for (const tools of [[bare], [bare, read]]) {
     assert.match(renderToStaticMarkup(createElement(SessionActivity, { tools, omitted: 0, running: false })), /<p>Rolled out nothing<\/p>/)
   }
+  // And one that says a call opens to nothing is not drawn, alone beside reasoning or in a group.
+  t.after(transcriptTool.register({
+    id: "quiet", noun: ["ping", "pings"], match: step => step.name === "Ping", hasBody: () => false,
+    title: () => ({ label: "Pinged" }), component: () => createElement("p", null, "Never shown"),
+  }))
+  const ping: ToolStep = { id: "p", name: "Ping", state: "done" }
+  for (const tools of [[ping], [ping, read]]) {
+    const quiet = renderToStaticMarkup(createElement(SessionActivity, { tools, omitted: 0, running: false, thought: "Checking." }))
+    assert.match(quiet, /Pinged/)
+    assert.doesNotMatch(quiet, /Never shown/)
+  }
 })
