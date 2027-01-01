@@ -40,5 +40,5 @@ A turn names its harness by `id`, with the executable and arguments it expects. 
 
 ## Where this works today
 
-- **Code that runs turns itself.** Pass `moyai.harnesses` to the runner's `AcpBridge` (`new AcpBridge({ harnesses: moyai.harnesses })`). `packages/runner/src/registered-harness.test.ts` is a complete example, including a small ACP program. `moyai.run()` will do this step for you once it lands.
+- **Code that runs turns itself.** Pass `moyai.harnesses` to the runner's `AcpBridge` (`new AcpBridge({ harnesses: moyai.harnesses })`). `packages/runner/src/registered-harness.test.ts` is a complete example, including a small ACP program. Or call `moyai.run()`, which starts the harness itself with no server: see [Run a turn with `@moyai/core`](core.md).
 - **A Moyai server.** The server does not load registrations yet. To add a harness to a deployment, keep using the [Custom ACP harness](operations.md): put an ACP v1 executable named `moyai-custom-acp` on the runner image's `PATH` and choose Custom ACP in the UI. That path is unchanged.
