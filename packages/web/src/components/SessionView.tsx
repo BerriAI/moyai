@@ -7,8 +7,10 @@ import type { Approval, HarnessEntry, Mention, PullRequestRef, ReasoningEffort, 
 import { Button } from "@/components/ui/button"
 import { ArtifactViewer } from "./Artifacts"
 import { ComputerPanel } from "./ComputerPanel"
+import { WorkspacePanel } from "./WorkspacePanel"
 import { DetailsLink, noDetailRows, SessionDetails, sessionDetailRows, SessionToggles } from "./SessionDetails"
-import { tabFromHash, tabKey, type ArtifactTab } from "./artifactTabs"
+import { ArtifactPanel } from "./ArtifactPanel"
+import { tabFromHash, tabKey, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 import type { MessageFiles } from "../v2-api"
 import { useComposerUploads } from "./ComposerUploads"
@@ -18,9 +20,10 @@ import { SetupPicker } from "./SetupPicker"
 import { SidePanelSplitter, useSidePanelWidth } from "./SidePanelSplitter"
 import { SessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
+import { PullRequestPanel } from "./PullRequestPanel"
 import { reviewablePullRequests } from "./pullRequestState"
-import { SessionMediaButton } from "./SessionMedia"
-import { sessionSidePanel } from "./sessionSidePanels"
+import { SessionMediaButton, SessionMediaPanel } from "./SessionMedia"
+import { sessionSidePanel, type SessionSidePanelProps } from "./sessionSidePanel"
 import { SessionGoal } from "./SessionGoal"
 import { SlackSessions } from "./SlackThread"
 import { SlackAccess } from "./SlackAccount"
@@ -139,6 +142,43 @@ interface SessionViewProps {
   onGoalChange?: (goal: Session["goal"]) => void
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
 }
+
+// An open file or preview stays mounted while the panel is closed, so its frame keeps its state.
+function FilesPanel({ session, timeline, open, expanded, onExpand, files }: SessionSidePanelProps) {
+  return <>
+    {files.active && <div className="artifact-panel-slot" hidden={!open}>
+      <ArtifactPanel session={session} tabs={files.tabs} publications={files.publications} active={files.active}
+        expanded={expanded} onSelect={files.onSelectTab} onAdd={files.onAddTab} onRemove={files.onRemoveTab}
+        resumeDisabled={files.resumeDisabled} onExpand={() => onExpand(!expanded)} onClose={files.onClose}
+        onResume={files.onResume} />
+    </div>}
+    {open && !files.active && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
+      timeline={timeline} expanded={expanded} onExpand={onExpand}
+      startInFiles={files.startInFiles} onOpenFile={file => files.onSelectTab(workspaceTab(file))}
+      openTabs={files.tabs} onSelectTab={files.onSelectTab}
+      onClose={files.onClose} />}
+  </>
+}
+
+// The built-in panels, in the order they sit in the page. They register here, not in their own
+// module, because this file's import order decides the order of their stylesheets.
+sessionSidePanel.register({ id: "files", available: state => state.canShowFiles, keepMounted: true, Panel: FilesPanel })
+sessionSidePanel.register({
+  id: "pullRequest",
+  available: state => state.pullRequests.length > 0,
+  Panel: ({ session, timeline, expanded, onExpand, onClose, pullRequests, pullRequest, onSelectPullRequest }) =>
+    <PullRequestPanel key={`pull-request-${session.id}`} sessionId={session.id}
+      pullRequests={pullRequests} selected={pullRequest} onSelect={onSelectPullRequest} completedTurn={timeline.completedTurn}
+      expanded={expanded} onExpand={onExpand} onClose={onClose} />,
+})
+sessionSidePanel.register({
+  id: "media",
+  available: state => state.hasSessionItems,
+  Panel: ({ session, expanded, onExpand, onClose, media, onOpenPullRequest }) =>
+    <SessionMediaPanel key={`media-${session.id}-${session.writerEpoch}`}
+      media={media} session={session} onOpenPullRequest={onOpenPullRequest}
+      expanded={expanded} onExpand={onExpand} onClose={onClose} />,
+})
 
 export function SessionView({
   session,
