@@ -54,7 +54,7 @@ import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
 import { runStartupFetches } from "./startup"
-import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
+import { applySessionFrames, keepPendingSessions, listRedrawDelay, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage, sessionListSync } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
@@ -370,7 +370,7 @@ function App({ account, onAccountChange }: {
     if (draft) composerDrafts.open(id).setMessage({ text: draft, mentions: [] })
     setSessionsCollapsed(false)
     navigate({ tab: "sessions", sessionId: id }, { replace })
-    void refreshSessions().catch(() => {})
+    void refreshSessions(undefined, true).catch(() => {})
   }
 
   function openSettings(section: SettingsSection, peopleTab?: SettingsRoute["peopleTab"]) {
@@ -396,13 +396,27 @@ function App({ account, onAccountChange }: {
   const sharedRetry = React.useRef<number | undefined>(undefined)
   React.useEffect(() => () => window.clearTimeout(sharedRetry.current), [])
 
+  const listSync = React.useRef<ReturnType<typeof sessionListSync<Session, SessionFolder>> | null>(null)
+  // Called once the page has drawn a change from the list stream, which tells how long the list took to draw.
+  const onListDrawn = React.useRef<(() => void) | null>(null)
+  React.useEffect(() => { onListDrawn.current?.() }, [sessions, folders])
+
+  // Reads the whole list. A caller that only reacts to what the server did, or to opening a session, passes
+  // `unlessFollowed`: while the list stream is followed it already carries every change to the person's own sessions.
   const refreshSessions = React.useCallback(
-    (accept: () => boolean = () => true) =>
-      refreshRecentSessions(
-        () => api.listSessions(),
+    (accept: () => boolean = () => true, unlessFollowed = false) => {
+      if (unlessFollowed && listSync.current?.following()) return Promise.resolve()
+      const request = listSync.current?.request()
+      let stamp: string | undefined
+      return refreshRecentSessions(
+        () => api.listSessions().then(list => {
+          stamp = list.stamp
+          return list
+        }),
         recentSessionsGeneration,
         accept,
-        (nextSessions, nextFolders, pending) => {
+        (listed, listedFolders, pending) => {
+          const { sessions: nextSessions, folders: nextFolders } = request?.apply(listed, listedFolders, stamp) ?? { sessions: listed, folders: listedFolders }
           setFolders(nextFolders)
           setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
@@ -412,7 +426,8 @@ function App({ account, onAccountChange }: {
           onSessionsAppliedRef.current?.()
         },
         setRecentSessionsError,
-      ),
+      ).finally(() => request?.done())
+    },
     [],
   )
 
@@ -439,6 +454,8 @@ function App({ account, onAccountChange }: {
         if (accountId && !sorted.length) setModelError(NO_MODELS)
       }),
     ])
+    const sync = sessionListSync<Session, SessionFolder>(() => syncSessionsFromStream())
+    listSync.current = sync
     void runStartupFetches(
       catalog,
       refreshSessions(() => !cancelled),
@@ -486,11 +503,44 @@ function App({ account, onAccountChange }: {
         },
       )
     }
+    let applyTimer: number | undefined
+    const drawn = { took: 0, at: 0, drawing: false }
+    const applyListChanges = () => {
+      applyTimer = undefined
+      const frames = sync.take()
+      if (cancelled || !frames.length) return
+      let changedFolders: SessionFolder[] | undefined
+      for (const frame of frames) changedFolders = frame.folders ?? changedFolders
+      if (changedFolders) setFolders(changedFolders)
+      setSessions(previous => applySessionFrames(previous, frames))
+      const began = performance.now()
+      drawn.drawing = true
+      onListDrawn.current = () => {
+        onListDrawn.current = null
+        drawn.at = performance.now()
+        drawn.took = drawn.at - began
+        drawn.drawing = false
+        if (!cancelled && sync.waiting()) applyListChangesSoon()
+      }
+    }
+    // Changes that arrive while the list is being drawn wait until it is known how long that took.
+    const applyListChangesSoon = () => {
+      if (!drawn.drawing) applyTimer ??= window.setTimeout(applyListChanges, listRedrawDelay(drawn.took, performance.now() - drawn.at))
+    }
     const unsubscribeSessions = typeof EventSource === "undefined"
       ? undefined
-      : subscribeSessions(syncSessionsFromStream)
+      : subscribeSessions(
+        (frame) => {
+          if (!cancelled && sync.receive(frame)) applyListChangesSoon()
+        },
+        (state) => { if (state !== "open") sync.lost() },
+        () => sync.heard(),
+      )
     return () => {
       cancelled = true
+      sync.lost()
+      window.clearTimeout(applyTimer)
+      onListDrawn.current = null
       onSessionsAppliedRef.current = null
       clearRetry()
       unsubscribeSessions?.()
@@ -539,6 +589,8 @@ function App({ account, onAccountChange }: {
       async (revision, accept) => {
         await api.getSession(activeSessionId, true).then((fresh) => {
           if (cancelled) return
+          // The stream only tells about the person's own sessions. One they joined is brought up to date by a request.
+          if (fresh.session.sharedBy !== undefined && listSync.current?.following()) void refreshSessions().catch(() => {})
           applySessionRevision(revision, appliedSessionRevision, () => {
             const detail = applySessionState(fresh, revision)
             // An omitted run is finished, but a session row read before the
@@ -562,7 +614,7 @@ function App({ account, onAccountChange }: {
           if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
         })
       },
-      () => refreshSessions().catch(() => {}),
+      () => refreshSessions(undefined, true).catch(() => {}),
     ), () => cancelled)
 
     const initial = newSession.current
@@ -1081,7 +1133,7 @@ function App({ account, onAccountChange }: {
             compactionStartedAt={activeSessionId ? selectCompactionStartedAt(timeline, activeSessionId) : undefined}
             streamState={streamState}
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
-            onSelectSession={(id, approvalId) => { navigateSession(id, { approvalId }); void refreshSessions().catch(() => {}) }}
+            onSelectSession={(id, approvalId) => { navigateSession(id, { approvalId }); void refreshSessions(undefined, true).catch(() => {}) }}
             onViewBots={() => selectTab("bots")}
             onOpenMenu={openMobileSidebar}
             onOpenOutcome={outcomeId => navigate({ tab: "bots", outcomeId })}
@@ -1169,7 +1221,7 @@ function App({ account, onAccountChange }: {
             onClearFilters={() => navigate({ ...route, q: "", harnessId: null }, { replace: !route.harnessId })}
             onOpenSession={(id) => {
               navigateSession(id)
-              void refreshSessions().catch(() => {})
+              void refreshSessions(undefined, true).catch(() => {})
             }}
             onOrganized={() => refreshSessions().catch(() => {})}
             onFolderCreated={folder => {
@@ -1184,7 +1236,7 @@ function App({ account, onAccountChange }: {
           harnesses={harnesses} models={models} defaults={defaults} accountId={account?.id} ownerName={account?.name}
           onOpenSession={id => {
             navigateSession(id)
-            void refreshSessions().catch(() => {})
+            void refreshSessions(undefined, true).catch(() => {})
           }}
           onRunStarted={() => void refreshSessions().catch(() => {})} />}
         {route.tab === "artifacts" && <ArtifactLibrary route={route} navigate={navigate} />}
@@ -1216,7 +1268,7 @@ function App({ account, onAccountChange }: {
             onBack={() => navigate({ ...route, outcomeId: null })}
             onOpenSession={(id) => {
               navigateSession(id)
-              void refreshSessions().catch(() => {})
+              void refreshSessions(undefined, true).catch(() => {})
             }}
           />
         )}
@@ -1240,7 +1292,7 @@ function App({ account, onAccountChange }: {
               onCatalogChange={refreshHarnessCatalog}
               onOpenSession={(id) => {
                 navigateSession(id)
-                void refreshSessions().catch(() => {})
+                void refreshSessions(undefined, true).catch(() => {})
               }}
               onModelsChange={async () => {
                 // A load still in flight holds the list from before this change, so it is ignored.

@@ -37,6 +37,8 @@ import type { SkillsHub } from "../gateway/skills.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import type { AgentChatRegistry } from "../agentchat/registry.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
+import { joinedSessionsState, type SessionListDetails } from "../runtime/session-list.js"
+import { sessionListChanges, sessionListStamp } from "./session-list-changes.js"
 import { WORKSPACE_MEDIA_TYPES } from "@moyai/shared"
 import { actingUser, getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
@@ -153,10 +155,10 @@ export function registerSessionRoutes(
       folderId: null, boardStage: null, needsYou: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
-  async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: string[] }> {
+  async function sharedSessions(user: AuthUser, participated: Promise<Session[]>): Promise<{ sessions: Session[]; pending: string[] }> {
     if (!slack) return { sessions: [], pending: [] }
     try {
-      const { sessions: joined, pending } = await slack.participating(user, await store.participatedSessions(user.id, PARTICIPATED_LIMIT))
+      const { sessions: joined, pending } = await slack.participating(user, await participated)
       const owners = new Map<string, ReturnType<typeof sharedFields>>()
       return { pending, sessions: await Promise.all(joined.map(async session => {
         if (!owners.has(session.userId)) owners.set(session.userId, sharedFields(session))
@@ -283,12 +285,19 @@ export function registerSessionRoutes(
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const [owned, shared, folders] = await Promise.all([
-      store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
+    // Read once, for the sessions to list and for the stamp.
+    const participated = Promise.resolve().then(() => store.participatedSessions(user.id, PARTICIPATED_LIMIT))
+    const [owned, shared, folders, joined] = await Promise.all([
+      store.listSessions(user.id, { sidebar: true }), sharedSessions(user, participated), store.listFolders(user.id),
+      // The stamp only saves a second request, so a list without one is still worth sending.
+      participated.then(sessions => joinedSessionsState(store, user.id, PARTICIPATED_LIMIT, sessions)).catch(() => undefined),
     ])
-    const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
-      .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id)))))
-    return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
+    const sessions = (await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
+      .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id))))))
+      .map(session => ({ ...session, sandboxEndpoint: null }))
+    return { folders, sessions,
+      // Names the viewer's own part of the list as their stream does, so a page that just read it is not told to read it again.
+      ...(joined && { stamp: sessionListStamp(sessions.filter(session => session.userId === user.id), { folders, shared: joined.shared }) }),
       // Slack was slow about these. The client asks again shortly.
       ...(shared.pending.length && { sharedPending: shared.pending }) }
   })
@@ -336,7 +345,8 @@ export function registerSessionRoutes(
       }
     }
 
-    let pendingSessions: Session[] | null = null
+    let pendingSessions: { sessions: Session[]; details: SessionListDetails } | null = null
+    const changes = sessionListChanges()
     let flushing = false
     const flushSessions = async () => {
       if (flushing || closed) return
@@ -355,8 +365,13 @@ export function registerSessionRoutes(
             return
           }
           if (closed || reply.raw.writableEnded) return
-          // A snapshot without goals, check-ins or report-back flags is still worth sending.
-          sendSse({ sessions: await attachReports(await attachCheckIns(user, await attachGoals(next).catch(() => next))) })
+          // Goals that cannot be read must not look removed, so the viewer reads the list and this change is told again later.
+          const withGoals = await attachGoals(next.sessions).catch(() => null)
+          const frame = withGoals
+            ? changes(await attachReports(await attachCheckIns(user, withGoals)), next.details)
+            : { sessions: [], removed: [], refetch: true }
+          if (closed || reply.raw.writableEnded) return
+          if (frame) sendSse(frame)
         }
       } finally {
         flushing = false
@@ -365,9 +380,9 @@ export function registerSessionRoutes(
 
     unsubscribe = orchestrator.watchSessions(
       user.id,
-      sessions => {
+      (sessions, details) => {
         if (closed) return
-        pendingSessions = sessions
+        pendingSessions = { sessions, details }
         void flushSessions()
       },
       () => { close() },
@@ -383,7 +398,8 @@ export function registerSessionRoutes(
           close()
           return
         }
-        if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+        // A named event, so the page can tell a quiet list from a connection that died without an error.
+        if (!reply.raw.writableEnded) reply.raw.write("event: ping\ndata: 1\n\n")
         if (authState === "valid" && pendingSessions) void flushSessions()
       }).finally(() => {
         heartbeatChecking = false

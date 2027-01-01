@@ -51,3 +51,150 @@ export async function refreshSessionDetailAndList(
     refreshList(),
   ])
 }
+
+/** One message from the session list stream. `sessions` holds the person's own sessions that changed since the
+    message before and `removed` the ones that are gone. `stamp` names the list the server holds after it.
+    `refetch` means the message cannot say everything that changed: the list is read again unless the page
+    already holds the list named by `stamp`. A server from before changes were sent has no `removed`. */
+export interface SessionListFrame<T, F = never> {
+  sessions: T[]
+  removed?: string[]
+  folders?: F[]
+  stamp?: string
+  refetch?: boolean
+}
+
+/** Puts changed sessions into the list and takes removed ones out. The person's own sessions stay newest first,
+    as the server lists them, ahead of the sessions they joined. */
+export function applySessionChanges<T extends { id: string; updatedAt: string; sharedBy?: string }>(
+  previous: T[], changed: T[], removed: string[],
+) {
+  if (!changed.length && !removed.length) return previous
+  const replaced = new Set([...removed, ...changed.map(session => session.id)])
+  const kept = previous.filter(session => !replaced.has(session.id))
+  const joined = kept.findIndex(session => session.sharedBy !== undefined)
+  const own = joined < 0 ? kept : kept.slice(0, joined)
+  const incoming = [...changed].sort((a, b) => a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0)
+  const next: T[] = []
+  let at = 0
+  for (const session of own) {
+    while (at < incoming.length && incoming[at].updatedAt >= session.updatedAt) next.push(incoming[at++])
+    next.push(session)
+  }
+  next.push(...incoming.slice(at))
+  return joined < 0 ? next : [...next, ...kept.slice(joined)]
+}
+
+/** Puts the changes of several stream messages into the list, oldest first. */
+export function applySessionFrames<T extends { id: string; updatedAt: string; sharedBy?: string }, F>(previous: T[], frames: SessionListFrame<T, F>[]) {
+  return frames.reduce((sessions, frame) => applySessionChanges(sessions, frame.sessions, frame.removed ?? []), previous)
+}
+
+// An agent changes its session several times within a few milliseconds. The list is redrawn once for all of them.
+const LIST_BURST_MS = 100
+// However slow the list is to draw, it never falls further behind than this.
+const LIST_REST_LIMIT_MS = 15_000
+
+/** How long stream changes gather before the list is redrawn. A list that was slow to draw, as a very large one
+    is on a phone, rests for twice as long before it is drawn again, so touches and typing get through in between
+    and drawing the list takes at most a third of the page's time. */
+export function listRedrawDelay(lastTookMs: number, sinceLastMs: number) {
+  return Math.max(LIST_BURST_MS, Math.min(2 * lastTookMs, LIST_REST_LIMIT_MS) - sinceLastMs)
+}
+
+// The server pings every 15 seconds. Three missed pings mean the connection died without an error.
+const STREAM_QUIET_MS = 45_000
+// A request for the list that has not answered by now may never answer, so it is not waited for.
+const LIST_REQUEST_WAIT_MS = 10_000
+
+/** Decides when the page has to read the whole session list. While the stream is being followed, its messages
+    keep the person's own sessions current. `read` is called when the list must be read. */
+export function sessionListSync<T extends { id: string; updatedAt: string; sharedBy?: string }, F = never>(
+  read: () => void, now: () => number = Date.now,
+) {
+  // The list the page holds, as the server names it. Unknown once a change lands on a list that was not being followed.
+  let stamp: string | undefined
+  let open = false
+  let following = false
+  let heard = -Infinity
+  // Counts messages that asked for the list, so a request knows whether it began before or after the latest one.
+  let asked = 0
+  let wanted: string | undefined
+  let requests = 0
+  let requestedAt = -Infinity
+  // Messages that arrived while a request was in flight. Its response may predate them.
+  let arrived: SessionListFrame<T, F>[] = []
+  // Changes not yet put into the list. A session changes several times within a moment, and the list is redrawn once for all of them.
+  let pending: SessionListFrame<T, F>[] = []
+  return {
+    /** Whether the stream is keeping the list current, so reading it again would change nothing. */
+    following: () => following && now() - heard < STREAM_QUIET_MS,
+    /** A ping says the connection is alive. */
+    heard() { heard = now() },
+    /** The stream dropped. Its next connection starts by naming the list it holds. */
+    lost() {
+      open = false
+      following = false
+    },
+    /** A message arrived. Returns whether changes are waiting to be put into the list with `take`. */
+    receive(frame: SessionListFrame<T, F>) {
+      heard = now()
+      open = true
+      const changes = Array.isArray(frame.removed)
+      if (changes && requests) arrived.push(frame)
+      if (changes && !frame.refetch) {
+        stamp = following ? frame.stamp : undefined
+      } else if (changes && frame.stamp !== undefined && frame.stamp === stamp && !requests) {
+        following = true
+      } else {
+        following = false
+        asked++
+        wanted = changes ? frame.stamp : undefined
+        // A request already in flight may bring the list this message names, so it is not read twice.
+        if (!requests || now() - requestedAt > LIST_REQUEST_WAIT_MS) read()
+      }
+      if (changes && (frame.sessions.length || frame.removed?.length || frame.folders)) pending.push(frame)
+      return pending.length > 0
+    },
+    /** Whether changes are waiting to be put into the list. */
+    waiting: () => pending.length > 0,
+    /** Hands over the waiting changes, oldest first. */
+    take() {
+      const frames = pending
+      pending = []
+      return frames
+    },
+    /** Starts a request for the whole list. `apply` gives back the response brought up to date with the messages
+        that arrived since, and `done` must follow whether or not the response was used. */
+    request() {
+      const began = asked
+      const from = arrived.length
+      let finished = false
+      requests++
+      requestedAt = now()
+      return {
+        apply(sessions: T[], folders: F[], responseStamp?: string) {
+          stamp = responseStamp
+          // The response replaces the list, and the messages it may predate are put back below.
+          pending = []
+          const since = arrived.slice(from)
+          sessions = applySessionFrames(sessions, since)
+          for (const frame of since) {
+            if (frame.folders) folders = frame.folders
+            if (!frame.refetch) stamp = frame.stamp
+          }
+          // Read after the latest message that asked for it, or the very list that message named.
+          following = open && (began === asked || (wanted !== undefined && responseStamp === wanted))
+          return { sessions, folders }
+        },
+        done() {
+          if (finished) return
+          finished = true
+          if (--requests) return
+          arrived = []
+          if (open && !following && began !== asked) read()
+        },
+      }
+    },
+  }
+}

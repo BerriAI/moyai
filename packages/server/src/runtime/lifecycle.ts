@@ -84,7 +84,8 @@ import { workspaceReply } from "../workspace/reply.js"
 import type { TurnActor, WorkspaceTools } from "../workspace/tools.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, ownerTools, sessionKeepsAccess, wakeKeepsAccess, type SessionWake } from "./session-wakes.js"
-import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
+import { GoalManager } from "./goals.js"
+import { joinedSessionsState, type SessionListDetails } from "./session-list.js"
 import { configuredProviders } from "../git-providers/index.js"
 import { GitRouter } from "../git-providers/router.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
@@ -496,7 +497,7 @@ interface EventWatchState {
 interface SessionListWatcher {
   closed: boolean
   lastSentJson: string | null
-  receive: (sessions: Session[]) => void
+  receive: (sessions: Session[], details: SessionListDetails) => void
   onError: (error: unknown) => void
 }
 
@@ -670,7 +671,7 @@ export class SessionOrchestrator {
   // same user share one watcher and one DB read per notification burst.
   watchSessions(
     userId: string,
-    receive: (sessions: Session[]) => void,
+    receive: (sessions: Session[], details: SessionListDetails) => void,
     onError: (error: unknown) => void,
   ): () => void {
     const state = this.getSessionWatch(userId)
@@ -772,23 +773,21 @@ export class SessionOrchestrator {
         state.dirty = false
         const sessions = (await this.store.listSessions(state.userId, { sidebar: true })).map(s => ({ ...s, sandboxEndpoint: null }))
         if (state.closed || !state.viewers.size) return
-        // The web client refreshes the sidebar on a frame, including folder-only edits
-        // and goal-only changes (the SSE route re-attaches live goals per delivery).
-        // Sessions this person joined wake the client too. Its request checks access before listing them.
-        const joined = await this.store.participatedSessions(state.userId, PARTICIPATED_LIMIT)
-        const joinedIds = new Set(joined.map(session => session.id))
-        const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
-          .filter(goal => goal.userId === state.userId || joinedIds.has(goal.sessionId))
-          .map(goal => [goal.sessionId, goal.updatedAt])
+        // A viewer is woken for folder-only edits and goal-only changes too (the SSE route
+        // re-attaches live goals per delivery and sends what changed).
+        // Sessions this person joined wake the client too. Its request checks access before listing them,
+        // so they are not sent: `shared` names what the list says about them, and the route tells a viewer
+        // to read the list when that changes.
+        const { goals, joined, shared } = await joinedSessionsState(this.store, state.userId, PARTICIPATED_LIMIT)
         // A timer that is set, moved or cancelled changes what the list says about a quiet session.
         // The list keeps streaming if they cannot be read.
         const wakes = (await Promise.resolve().then(() => this.store.sessionWakes({ userId: state.userId })).catch(() => []))
           .map(wake => [wake.id, wake.dueAt])
-        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals,
-          joined.map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt]), wakes])
+        const folders = await this.store.listFolders(state.userId)
+        const json = JSON.stringify([sessions, folders, goals, joined, wakes])
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
-          this.deliverSessionsToWatcher(state, watcher, sessions, json)
+          this.deliverSessionsToWatcher(state, watcher, sessions, { folders, shared }, json)
         }
       }
     } catch (error) {
@@ -809,10 +808,11 @@ export class SessionOrchestrator {
     state: SessionListWatchState,
     watcher: SessionListWatcher,
     sessions: Session[],
+    details: SessionListDetails,
     json: string,
   ): void {
     try {
-      watcher.receive(sessions)
+      watcher.receive(sessions, details)
       watcher.lastSentJson = json
     } catch (error) {
       this.failSessionWatcher(state, watcher, error)

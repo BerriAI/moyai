@@ -4409,6 +4409,86 @@ describe("@moyai/server end-to-end lifecycle", () => {
     await reader.cancel()
   })
 
+  it("tells the list stream what changed and names the list a request returns", async t => {
+    const store = new MemoryStore()
+    const server = await createServer({
+      config: loadConfig({
+        MOYAI_AUTH_MODE: "dev",
+        MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_TEMPORAL_ENABLED: "false",
+      }),
+      store,
+    })
+    t.after(() => server.close())
+    const quiet = await Promise.all(["One", "Two", "Three"].map(title => server.orchestrator.createSession({ userId: "user-dev", title })))
+    // What the list adds to a session, a timer and a pull request here, is named the same way by both routes.
+    await store.saveWake({
+      id: "wake-1", sessionId: quiet[2].id, userId: "user-dev", teamId: null, originRunId: "run", slack: false,
+      prompt: "Check the review bots", dueAt: new Date(Date.now() + 600_000).toISOString(),
+    })
+    await store.upsertSessionPullRequest({ repository: "o/r", prNumber: 7, sessionId: quiet[2].id, branch: "task", headSha: "a".repeat(40), status: "open" })
+
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const controller = new AbortController()
+    t.after(() => controller.abort())
+    const response = await fetch(`${address}/api/sessions/stream`, { signal: controller.signal })
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ""
+    type Frame = { sessions: Array<{ id: string; title: string }>; removed: string[]; stamp: string; refetch?: true; folders?: unknown[] }
+    const nextFrame = async (): Promise<Frame> => {
+      while (true) {
+        const split = buffer.indexOf("\n\n")
+        if (split !== -1) {
+          const block = buffer.slice(0, split)
+          buffer = buffer.slice(split + 2)
+          const dataLine = block.split("\n").find(line => line.startsWith("data: "))
+          // A ping is a named event and no part of the list.
+          if (dataLine && !block.includes("event: ")) return JSON.parse(dataLine.slice(6))
+          continue
+        }
+        const { value, done } = await reader.read()
+        if (done) throw new Error("SSE stream ended before frame arrived")
+        buffer += decoder.decode(value, { stream: true })
+      }
+    }
+    const list = async () => (await server.app.inject({ method: "GET", url: "/api/sessions" })).json() as {
+      sessions: Array<{ id: string; checkInAt?: string; pullRequests?: unknown[] }>; stamp: string
+    }
+
+    // The first message sends no sessions. It names the list the connection starts from, which is the one a request returns.
+    const initial = await nextFrame()
+    assert.deepEqual({ ...initial, stamp: "" }, { sessions: [], removed: [], stamp: "", refetch: true })
+    const listed = await list()
+    assert.equal(listed.sessions.length, 3)
+    const timed = listed.sessions.find(session => session.id === quiet[2].id)
+    assert.ok(timed?.checkInAt)
+    assert.equal(timed.pullRequests?.length, 1)
+    assert.equal(listed.stamp, initial.stamp)
+
+    // One session of three changes: only it is sent, with the name of the list after the change.
+    assert.equal((await server.app.inject({ method: "PATCH", url: `/api/sessions/${quiet[1].id}`, payload: { title: "Renamed" } })).statusCode, 200)
+    const renamed = await nextFrame()
+    assert.deepEqual(renamed.sessions.map(session => [session.id, session.title]), [[quiet[1].id, "Renamed"]])
+    assert.deepEqual(renamed.removed, [])
+    assert.equal(renamed.refetch, undefined)
+    assert.equal(renamed.folders, undefined)
+    assert.notEqual(renamed.stamp, initial.stamp)
+    assert.equal((await list()).stamp, renamed.stamp)
+
+    await server.orchestrator.deleteSession(quiet[0].id)
+    const deleted = await nextFrame()
+    assert.deepEqual(deleted.sessions, [])
+    assert.deepEqual(deleted.removed, [quiet[0].id])
+    assert.equal((await list()).stamp, deleted.stamp)
+
+    const folder = (await server.app.inject({ method: "POST", url: "/api/session-folders", payload: { name: "Billing" } })).json().folder
+    const foldered = await nextFrame()
+    assert.deepEqual(foldered.sessions, [])
+    assert.deepEqual(foldered.folders, [folder])
+    await reader.cancel()
+  })
+
   it("rejects unauthenticated GET /api/sessions/stream with 401", async t => {
     const server = await createServer({
       config: loadConfig({
@@ -4535,7 +4615,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
     t.mock.timers.tick(15_000)
     const heartbeat = await reader.read()
     assert.equal(heartbeat.done, false)
-    assert.equal(decoder.decode(heartbeat.value, { stream: true }), ": ping\n\n")
+    // A named event and not a comment, so the page can tell a quiet list from a dead connection.
+    assert.equal(decoder.decode(heartbeat.value, { stream: true }), "event: ping\ndata: 1\n\n")
 
     authFailing = false
     await orchestrator.createSession({ userId: "user-dev", title: "Created after recovery" })

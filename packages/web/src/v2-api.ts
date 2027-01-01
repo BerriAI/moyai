@@ -93,6 +93,7 @@ import type {
   SkillPage,
   SkillPublication,
 } from "@moyai/shared"
+import type { SessionListFrame } from "./sessionAlerts"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 /** Providers other than GitHub, which share one settings card and set of routes. */
@@ -397,7 +398,7 @@ export const api = {
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
     req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
-  listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[]; sharedPending?: string[] }>("/api/sessions"),
+  listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[]; sharedPending?: string[]; stamp?: string }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
@@ -707,8 +708,9 @@ export const api = {
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed"
 
 export function subscribeSessions(
-  onSessions: (sessions: Session[]) => void,
+  onFrame: (frame: SessionListFrame<Session, SessionFolder>) => void,
   onStateChange?: (state: StreamState) => void,
+  onPing?: () => void,
 ): () => void {
   let closedByCaller = false
   let openedOnce = false
@@ -731,11 +733,12 @@ export function subscribeSessions(
     if (closedByCaller) return
     try {
       const data = JSON.parse(msg.data) as { sessions?: unknown }
-      if (Array.isArray(data?.sessions)) onSessions(data.sessions as Session[])
+      if (Array.isArray(data?.sessions)) onFrame(data as SessionListFrame<Session, SessionFolder>)
     } catch {
       // ignore malformed frames
     }
   }
+  if (onPing) es.addEventListener("ping", () => { if (!closedByCaller) onPing() })
   return () => {
     closedByCaller = true
     es.close()

@@ -13,6 +13,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A closed section shows its count and draws none of its rows. The Archive starts closed, so its rows are first drawn when it is opened.
 - Opening or closing a section (Pinned, Needs you, Working, Recent, Archive), a project, a child or related group, or an automation group by hand is remembered per browser: it holds when the sidebar closes and reopens, when the list remounts, after a reload, and in other tabs. Only choices made by hand are saved, the most recent 300 of them; anything never toggled keeps its default.
 - Opening a session inside a closed project or group reveals it, and a project chosen by the filter reveals its section, for as long as the page stays open. One closed by hand around the open session stays closed until a different session opens inside it. Search results keep their own choice, so a closed Recent cannot hide them.
+- The list stays current from a stream of changes: when a session changes, only that session is sent and put into the list, and changes that land within a moment of each other redraw it once. The whole list is read when the page opens, when the stream comes back to a list that changed while it was away, and when a session the person joined changes.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
 

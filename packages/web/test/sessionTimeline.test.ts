@@ -619,14 +619,14 @@ test("subscribeSessions streams session snapshots, ignores malformed frames, and
   ;(globalThis as unknown as { EventSource: typeof FakeEventSource }).EventSource = FakeEventSource
   try {
     const states: StreamState[] = []
-    const snapshots: Array<Array<{ id: string }>> = []
-    const unsub = subscribeSessions(sessions => snapshots.push(sessions), s => states.push(s))
+    const snapshots: Array<{ sessions: Array<{ id: string }>; removed?: string[]; stamp?: string }> = []
+    const unsub = subscribeSessions(frame => snapshots.push(frame), s => states.push(s))
     const es = FakeEventSource.last!
     assert.equal(es.url, "/api/sessions/stream")
 
     es.readyState = FakeEventSource.OPEN
     es.onopen?.()
-    es.onmessage?.({ data: JSON.stringify({ sessions: [{ id: "sess-1" }, { id: "sess-2" }] }) })
+    es.onmessage?.({ data: JSON.stringify({ sessions: [{ id: "sess-1" }, { id: "sess-2" }], removed: ["sess-0"], stamp: "s1" }) })
     es.onmessage?.({ data: "not-json" })
     es.onmessage?.({ data: JSON.stringify({ other: true }) })
     es.readyState = FakeEventSource.CONNECTING
@@ -635,12 +635,54 @@ test("subscribeSessions streams session snapshots, ignores malformed frames, and
     es.onerror?.()
 
     assert.deepEqual(states, ["connecting", "open", "reconnecting", "closed"])
-    assert.deepEqual(snapshots, [[{ id: "sess-1" }, { id: "sess-2" }]])
+    // The whole message is handed over: what changed, what is gone and the name of the list after it.
+    assert.deepEqual(snapshots, [{ sessions: [{ id: "sess-1" }, { id: "sess-2" }], removed: ["sess-0"], stamp: "s1" }])
 
     unsub()
     assert.equal(es.closed, true)
     es.onmessage?.({ data: JSON.stringify({ sessions: [{ id: "sess-3" }] }) })
     assert.equal(snapshots.length, 1)
+  } finally {
+    ;(globalThis as unknown as { EventSource: typeof originalEventSource }).EventSource = originalEventSource
+  }
+})
+
+test("subscribeSessions reports the server's pings until it is unsubscribed", () => {
+  const originalEventSource = globalThis.EventSource
+  class FakeEventSource {
+    static readonly CONNECTING = 0
+    static readonly OPEN = 1
+    static readonly CLOSED = 2
+    readyState = FakeEventSource.OPEN
+    onopen: (() => void) | null = null
+    onerror: (() => void) | null = null
+    onmessage: ((msg: { data: string }) => void) | null = null
+    readonly listeners = new Map<string, () => void>()
+    constructor(readonly url: string) {
+      FakeEventSource.last = this
+    }
+    addEventListener(name: string, listener: () => void) {
+      this.listeners.set(name, listener)
+    }
+    close() {}
+    static last: FakeEventSource | null = null
+  }
+  ;(globalThis as unknown as { EventSource: typeof FakeEventSource }).EventSource = FakeEventSource
+  try {
+    let pings = 0
+    const frames: unknown[] = []
+    const unsub = subscribeSessions(frame => frames.push(frame), undefined, () => { pings++ })
+    const es = FakeEventSource.last!
+    // A ping is its own kind of event, so it never reaches the handler of list messages.
+    assert.deepEqual([...es.listeners.keys()], ["ping"])
+    es.listeners.get("ping")!()
+    es.listeners.get("ping")!()
+    assert.equal(pings, 2)
+    assert.deepEqual(frames, [])
+
+    unsub()
+    es.listeners.get("ping")!()
+    assert.equal(pings, 2)
   } finally {
     ;(globalThis as unknown as { EventSource: typeof originalEventSource }).EventSource = originalEventSource
   }
