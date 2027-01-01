@@ -6,7 +6,7 @@ import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { commitFiles, GOOD_ENTRY, makePluginRepo, pluginManifest, removeTempDirs } from "../runtime/moyai-plugin-repo.fixture.js"
 import type { SandboxProvider } from "../runtime/opensandbox.js"
-import { PluginHost } from "../runtime/plugin-host.js"
+import { PluginRegistry } from "../runtime/plugin-registry.js"
 import type { CheckpointStorage } from "../runtime/storage.js"
 
 afterEach(removeTempDirs)
@@ -49,7 +49,7 @@ describe("plugin routes", () => {
 
   it("starts the server with a broken plugin installed and reports both plugins to admins only", async t => {
     const store = new MemoryStore()
-    const installer = new PluginHost(store, { allowSource: () => true })
+    const installer = new PluginRegistry(store, { allowSource: () => true })
     const good = makePluginRepo({
       "moyai-plugin.yaml": pluginManifest("good"),
       "index.mjs": `export default moyai => {
@@ -137,7 +137,7 @@ describe("plugin routes", () => {
     // Installed while running: recorded, but not loaded into this process.
     const after = (await server.app.inject({ url })).json().plugins
     assert.equal(after.find((plugin: { id: string }) => plugin.id === "added").load, null)
-    assert.equal(server.installedPlugins.report("added"), null)
+    assert.equal(server.pluginRegistry.report("added"), null)
 
     // Moving the pin of a loaded plugin: its old load report no longer describes what is installed.
     const moved = commitFiles(good.dir, { "README.md": "next\n" })
@@ -152,7 +152,7 @@ describe("plugin routes", () => {
       "other/moyai-plugin.yaml": pluginManifest("folders"), "other/index.mjs": GOOD_ENTRY,
     })
     const store2 = new MemoryStore()
-    await new PluginHost(store2, { allowSource: () => true }).install({ repoUrl: twoFolders.url }, "admin-1")
+    await new PluginRegistry(store2, { allowSource: () => true }).install({ repoUrl: twoFolders.url }, "admin-1")
     const second = await createServer({ config, store: store2, sandboxes, storage, allowPluginSource: () => true })
     t.after(() => second.close())
     assert.equal((await second.app.inject({ url })).json().plugins[0].load.status, "loaded")

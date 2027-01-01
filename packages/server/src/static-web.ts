@@ -19,7 +19,7 @@ const contentTypes = new Map([
 ])
 const sidecar = /\.(?:br|gz)$/
 const serverPath = /^(?:api|hooks|v1)(?:\/|$)/
-const spaDetailPath = /^\/(?:sessions|skills)\/[^/]+\/?$/
+const spaDetailPath = /^\/(?:sessions|skills|plugin)\/[^/]+\/?$/
 const fingerprintedAsset = /^assets\/[^/]+-[\w-]{8}\.(?:js|css|png|svg|woff2)$/
 const immutable = "public, max-age=31536000, immutable"
 

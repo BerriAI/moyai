@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify"
 import { InstallMoyaiPluginInputSchema, type InstalledMoyaiPlugin } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
-import type { PluginHost } from "../runtime/plugin-host.js"
+import type { PluginRegistry } from "../runtime/plugin-registry.js"
 
 function requireAdmin(user: ReturnType<typeof getRequestUser>): { ok: true; id: string } | { ok: false; status: number; error: string } {
   if (!user) return { ok: false, status: 401, error: "Not authenticated" }
@@ -19,7 +19,7 @@ function logChange(message: string, actor: string, plugin: InstalledMoyaiPlugin)
 export function registerPluginRoutes(
   app: FastifyInstance,
   config: AppConfig,
-  plugins: PluginHost,
+  plugins: PluginRegistry,
   /** The installed records as they were when this process loaded them. */
   loadedAtStart: () => readonly InstalledMoyaiPlugin[],
 ): void {

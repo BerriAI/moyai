@@ -4,23 +4,23 @@ import { afterEach, describe, it } from "node:test"
 import { MemoryStore } from "../db/store.js"
 import { GitPluginLoader } from "./git-plugin-loader.js"
 import { commitFiles, GOOD_ENTRY, makePluginRepo, pluginManifest, removeTempDirs } from "./moyai-plugin-repo.fixture.js"
-import { MOYAI_PLUGINS_SETTING_KEY, PluginHost, type PluginHostOptions } from "./plugin-host.js"
+import { MOYAI_PLUGINS_SETTING_KEY, PluginRegistry, type PluginRegistryOptions } from "./plugin-registry.js"
 
 afterEach(removeTempDirs)
 
 // A stand-in for the API the server will hand to plugins: calls are held back until commit.
 function recordingApi() {
   const calls: string[] = []
-  const apiFor: PluginHostOptions["apiFor"] = plugin => {
+  const apiFor: PluginRegistryOptions["apiFor"] = plugin => {
     const pending: string[] = []
     return { api: { say: (text: string) => pending.push(`${plugin.id}:${text}`) }, commit: () => void calls.push(...pending) }
   }
   return { calls, apiFor }
 }
 
-function newHost(store: MemoryStore, options: PluginHostOptions = {}) {
+function newRegistry(store: MemoryStore, options: PluginRegistryOptions = {}) {
   const logs: string[] = []
-  const host = new PluginHost(store, { sdkVersion: "2.0.0", allowSource: () => true, log: message => logs.push(message), ...options })
+  const host = new PluginRegistry(store, { sdkVersion: "2.0.0", allowSource: () => true, log: message => logs.push(message), ...options })
   return { host, logs }
 }
 
@@ -28,31 +28,31 @@ async function installAll(store: MemoryStore, entries: Record<string, string>): 
   const shas: Record<string, string> = {}
   for (const [id, entry] of Object.entries(entries)) {
     const repo = makePluginRepo({ "moyai-plugin.yaml": pluginManifest(id), "index.mjs": entry })
-    shas[id] = (await newHost(store).host.install({ repoUrl: repo.url }, "admin-1")).commitSha
+    shas[id] = (await newRegistry(store).host.install({ repoUrl: repo.url }, "admin-1")).commitSha
   }
   return shas
 }
 
-describe("PluginHost loadAll", () => {
+describe("PluginRegistry loadAll", () => {
   it("does not touch Git or the disk while no plugin is installed", async () => {
     const loader = new GitPluginLoader()
     loader.loadMoyaiPlugin = async () => {
       throw new Error("the loader must not run")
     }
     const store = new MemoryStore()
-    assert.deepEqual(await new PluginHost(store, { sdkVersion: "2.0.0", allowSource: () => true, loader }).loadAll(), [])
+    assert.deepEqual(await new PluginRegistry(store, { sdkVersion: "2.0.0", allowSource: () => true, loader }).loadAll(), [])
     assert.equal(await store.getSetting(MOYAI_PLUGINS_SETTING_KEY), null)
   })
 
   it("loads an installed plugin from a Git URL and calls its setup with the plugin API", async () => {
     const store = new MemoryStore()
     const shas = await installAll(store, { hello: "export default async api => { api.say('hi') }\n" })
-    const installer = newHost(store).host
+    const installer = newRegistry(store).host
     // Installing only records the plugin: its code has not run in this process.
     assert.equal(installer.report("hello"), null)
 
     const { calls, apiFor } = recordingApi()
-    const { host, logs } = newHost(store, { apiFor })
+    const { host, logs } = newRegistry(store, { apiFor })
     assert.deepEqual(await host.loadAll(), [{ id: "hello", status: "loaded", commitSha: shas.hello }])
     assert.deepEqual(host.report("hello"), { id: "hello", status: "loaded", commitSha: shas.hello })
     assert.deepEqual(calls, ["hello:hi"])
@@ -68,10 +68,10 @@ describe("PluginHost loadAll", () => {
       "package.json": '{ "type": "module" }\n',
     })
     const store = new MemoryStore()
-    await newHost(store).host.install({ repoUrl: repo.url, gitRef: "main", subpath: "plugins/one" }, "admin-1")
+    await newRegistry(store).host.install({ repoUrl: repo.url, gitRef: "main", subpath: "plugins/one" }, "admin-1")
     commitFiles(repo.dir, { "plugins/one/dist/mark.js": "export const mark = 'v2'\n" })
 
-    const { host } = newHost(store)
+    const { host } = newRegistry(store)
     assert.deepEqual(await host.loadAll(), [{ id: "pinned", status: "loaded", commitSha: repo.sha }])
     assert.deepEqual((globalThis as { __moyaiPinned?: unknown }).__moyaiPinned, ["v1", 0, true])
     await host.close()
@@ -95,12 +95,12 @@ describe("PluginHost loadAll", () => {
     const store = new MemoryStore()
     await installAll(store, broken)
     const gone = makePluginRepo({ "moyai-plugin.yaml": pluginManifest("repo-gone"), "index.mjs": GOOD_ENTRY })
-    await newHost(store).host.install({ repoUrl: gone.url }, "admin-1")
+    await newRegistry(store).host.install({ repoUrl: gone.url }, "admin-1")
     rmSync(gone.dir, { recursive: true, force: true })
     const shas = await installAll(store, { good: "export default api => { api.say('ready') }\n" })
 
     const { calls, apiFor } = recordingApi()
-    const { host, logs } = newHost(store, { apiFor, setupTimeoutMs: 100 })
+    const { host, logs } = newRegistry(store, { apiFor, setupTimeoutMs: 100 })
     const reports = await host.loadAll()
     const byId = Object.fromEntries(reports.map(report => [report.id, report]))
     const failing = [...Object.keys(broken), "repo-gone"]
@@ -135,20 +135,20 @@ describe("PluginHost loadAll", () => {
   it("skips a plugin whose SDK range no longer matches the server, and a list it cannot read", async () => {
     const store = new MemoryStore()
     await installAll(store, { "old-sdk": "export default () => { globalThis.__moyaiOldSdkRan = true }\n" })
-    const upgraded = newHost(store, { sdkVersion: "3.0.0" })
+    const upgraded = newRegistry(store, { sdkVersion: "3.0.0" })
     const [report] = await upgraded.host.loadAll()
     assert.equal(report!.status, "failed")
     assert.match(report!.error!, /needs Moyai SDK \^2\.0\.0, but this server is 3\.0\.0/)
     assert.equal((globalThis as { __moyaiOldSdkRan?: boolean }).__moyaiOldSdkRan, undefined)
     await upgraded.host.close()
 
-    const removed = newHost(store, { allowSource: () => false })
+    const removed = newRegistry(store, { allowSource: () => false })
     const [refused] = await removed.host.loadAll()
     assert.match(refused!.error!, /no longer allows plugins from file:/)
     assert.equal((globalThis as { __moyaiOldSdkRan?: boolean }).__moyaiOldSdkRan, undefined)
 
     await store.putSetting(MOYAI_PLUGINS_SETTING_KEY, { plugins: [{ id: "x" }] })
-    const unreadable = newHost(store)
+    const unreadable = newRegistry(store)
     assert.deepEqual(await unreadable.host.loadAll(), [])
     assert.match(unreadable.logs[0]!, /Could not read installed Moyai plugins, so none were loaded/)
   })
@@ -164,7 +164,7 @@ describe("PluginHost loadAll", () => {
     }
     const store = new MemoryStore()
     await installAll(store, { good: GOOD_ENTRY, bad: "throw new Error('x')\n" })
-    const { host } = newHost(store, { loader })
+    const { host } = newRegistry(store, { loader })
     await host.loadAll()
     assert.equal(kept.length, 2)
     assert.ok(kept.every(dir => existsSync(dir)))
@@ -173,7 +173,7 @@ describe("PluginHost loadAll", () => {
 
     // Closing while a load is still running waits for it, so that load's checkouts are removed too.
     kept.length = 0
-    const closing = newHost(store, { loader }).host
+    const closing = newRegistry(store, { loader }).host
     void closing.loadAll()
     await closing.close()
     assert.equal(kept.length, 2)
