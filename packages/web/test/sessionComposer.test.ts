@@ -716,6 +716,16 @@ test("a shared video fetches nothing until it is within a screen of the view, an
   await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
   assert.equal(region.scrollTop, 955)
   Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  // A scroll event from a hidden conversation, which has no height, says nothing about where the reader is.
+  await scrollTo(300)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 0 })
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 0 })
+  await scrollTo(0)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 400 })
+  region.scrollTop = 300
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 300)
   await scrollTo(900)
   region.scrollTop = 700
   Object.defineProperty(region, "clientHeight", { configurable: true, value: 0 })

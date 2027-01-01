@@ -16,7 +16,7 @@ import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
 import { hasOtherSpeakers, stoppedReplies, transcriptRows, type HeadingRow, type TranscriptRow, type WorkRow } from "./transcriptRows"
 import { BotAvatar } from "./BotAvatar"
 import { ErrorNotice } from "./ManagementUI"
-import mark from "../assets/moyai-mark-184.png?inline"
+import mark from "../assets/moyai-mark-184.png"
 import { Button } from "@/components/ui/button"
 import { linkedArtifact, tabHref, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { InlineArtifact, type ArtifactCache } from "./Artifacts"
@@ -475,6 +475,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     <div className="transcript" role="region" aria-label="Conversation" tabIndex={0} ref={viewport}
       onScroll={event => {
         const node = event.currentTarget
+        // A hidden conversation has no height, and reads as resting at the end wherever the reader left it.
+        if (!node.clientHeight) return
         mark()
         if (node.scrollHeight - node.scrollTop - node.clientHeight < 48) landed.current = node.scrollTop
         else if (node.scrollTop < landed.current - 1) landed.current = Infinity

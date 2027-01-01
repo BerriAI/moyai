@@ -50,13 +50,13 @@ test("the page links a manifest with the Moyai name, colors and icons", () => {
   }
 })
 
-// The mark is drawn 20 to 38px wide: on the loading and sign-in screens and beside every reply. A picture that small
-// ships inside the script, so it is there with the first paint instead of arriving later over its own request.
-test("the Moyai mark in the app is a small picture that ships inside the script", () => {
+// The mark is drawn 20 to 38px wide: on the loading and sign-in screens and beside every reply. It is fetched on
+// every cold load, alongside the text font, so the app takes a copy sized for that and not the 1384px original.
+test("the Moyai mark in the app is a small picture", () => {
   for (const file of ["brand.tsx", "components/Transcript.tsx"]) {
     const source = resolve(src, file)
-    const asset = /import mark from "(.+\.png)\?inline"/.exec(readFileSync(source, "utf8"))?.[1]
-    assert.ok(asset, `${file} imports the mark inline`)
+    const asset = /import mark from "(.+\.png)"/.exec(readFileSync(source, "utf8"))?.[1]
+    assert.ok(asset, `${file} imports the mark`)
     const bytes = readFileSync(resolve(source, "..", asset))
     assert.ok(bytes.length < 6000, `${asset} is ${bytes.length} bytes`)
     // Sharp at 38px on a screen with three device pixels to one.
