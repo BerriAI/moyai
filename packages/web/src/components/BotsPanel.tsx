@@ -2,6 +2,8 @@ import React from "react"
 import { ArrowUpRight, ChevronRight, LoaderCircle, Plus, Search } from "lucide-react"
 import type { Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
+import { usePhone } from "../phone"
+import { useSidebarScroll } from "../sidebarScrollState"
 import { api } from "../v2-api"
 import { BotAvatar } from "./BotAvatar"
 import { BotRow } from "./BotMenu"
@@ -184,6 +186,9 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
   const [search, setSearch] = React.useState<string>()
   const chat = useBotChat(onOpenSession)
   const term = search?.trim().toLowerCase() ?? ""
+  const phone = usePhone()
+  // On a phone the menu scrolls as a whole and keeps its own place. A search is another list.
+  const botsScroll = useSidebarScroll(phone || term ? undefined : "bots")
   const found = bots?.filter(bot => bot.enabled && `${bot.name} ${bot.description}`.toLowerCase().includes(term)) ?? []
   const mine = found.filter(bot => !accountId || bot.ownerId === accountId)
   const shared = found.filter(bot => accountId && bot.ownerId !== accountId)
@@ -203,7 +208,7 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
       <input type="search" autoFocus aria-label="Search bots" placeholder="Search bots" value={search} onChange={event => setSearch(event.target.value)}
         onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setSearch(undefined) } }} /></label>}
     {(actionError || error || chat.error) && <ErrorNotice>{actionError || error || chat.error}</ErrorNotice>}
-    <div className="bot-sidebar-list">
+    <div className="bot-sidebar-list" ref={botsScroll}>
       {mine.map(row)}
       {shared.length > 0 && <><h3>Shared with me</h3>{shared.map(row)}</>}
       {term && !found.length && <p role="status">No matching bots</p>}
