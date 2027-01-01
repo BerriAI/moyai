@@ -1,3 +1,4 @@
+import { settingsSection } from "./settingsSection"
 import type { BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
@@ -5,7 +6,9 @@ const settingsSections = [
   "security-privacy", "gateway", "harnesses", "session-execution", "notifications",
 ] as const
 
-export type SettingsSection = typeof settingsSections[number]
+export type BuiltInSettingsSection = typeof settingsSections[number]
+/** A built-in section, or one a plugin added to the `settings.section` slot. */
+export type SettingsSection = BuiltInSettingsSection | (string & {})
 const connectionProviders = ["github", "gitlab", "slack", "microsoft-teams", "onepassword"] as const
 export type ConnectionProvider = typeof connectionProviders[number]
 const peopleAccessTabs = ["users", "team-members", "teams", "roles", "sso"] as const
@@ -118,7 +121,8 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
         : segmentValue === "cloud-access" || segmentValue === "telemetry" ? "security-privacy"
         : segmentValue === "runtime" || segmentValue === "sandboxes" ? "session-execution"
         : segmentValue
-      const section = settingsSections.find(value => value === requested) ?? "profile"
+      const section = settingsSections.find(value => value === requested)
+        ?? (requested && settingsSection.get(requested)?.id) ?? "profile"
       return { tab: page, section }
     }
     case "automations": return { tab: page, automationId: decodeSegment(segment), q }

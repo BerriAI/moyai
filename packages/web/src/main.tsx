@@ -45,6 +45,8 @@ import {
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
 import { canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { usePageUsage } from "./pageUsage"
+// Listed before any plugin loads, so the built-in sections keep their places in Settings.
+import "./builtInSettingsSections"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { desktop, readDesktopRequest, UnseenSessions, useDesktopApp } from "./desktop"
