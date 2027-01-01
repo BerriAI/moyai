@@ -93,6 +93,7 @@ import type {
   SkillPage,
   SkillPublication,
 } from "@moyai/shared"
+import { takeBootRequest } from "./bootRequests"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 /** Providers other than GitHub, which share one settings card and set of routes. */
@@ -193,7 +194,9 @@ export class ApiError extends Error {
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  // A read the page already started while this script was downloading is not sent twice.
+  const early = init?.method === undefined && init?.body === undefined ? takeBootRequest(path) : undefined
+  const res = (early && await early) ?? await fetch(path, {
     cache: "no-store",
     ...init,
     headers: {
@@ -454,7 +457,7 @@ export const api = {
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
-  speech: () => req<{ talk: boolean; dictation: boolean }>("/api/speech"),
+  speech: () => req<{ talk: boolean; dictation: boolean; talkUsed?: boolean }>("/api/speech"),
   /** Turns one recording into text. */
   dictate: (recording: Blob) =>
     req<{ text: string }>("/api/dictation", { method: "POST", body: recording, headers: { "content-type": recording.type || "audio/webm" } }),
