@@ -21,7 +21,7 @@ const result = await hooks.runBefore("tool", { name: "delete_everything" })
 console.log(result.blocked, harnesses.get("my-harness")?.launch.executable) // true my-harness
 
 const gateway = new GatewayClient({ gateway: "http://localhost:4000", apiKey: process.env.LITELLM_API_KEY })
-console.log((await gateway.models()).status) // the models this key can use
+console.log((await gateway.models()).status) // HTTP status of the model list request
 ```
 
 It is not published to npm yet. Inside this repo, a workspace package depends on it with `"@moyai/core": "*"`. `run()` is not here yet ([#2126](https://github.com/BerriAI/moyai/issues/2126)), and the turn loop does not call the hooks yet ([#2129](https://github.com/BerriAI/moyai/issues/2129)).
