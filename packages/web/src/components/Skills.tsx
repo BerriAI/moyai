@@ -1,6 +1,6 @@
 import React from "react"
 import { ArrowLeft, BookOpen, File, LockKeyhole, Plus, RefreshCw } from "lucide-react"
-import { SkillRefSchema, type Skill, type SkillDetail, type SkillRef } from "@moyai/shared"
+import { SkillRefSchema, catalogAudiences, inCatalogScope, type CatalogScopeFilter, type Skill, type SkillDetail, type SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
@@ -8,6 +8,7 @@ import { SkillEditor, SkillOptions, SkillSubmissions } from "./SkillManagement"
 import { useGatewayActions } from "./gatewayActions"
 import { SkillComposer } from "./SkillComposer"
 import { useSkillCatalog } from "./useSkillCatalog"
+import { ScopeBadge, ScopeToolbar, useCatalogScopes } from "./CatalogScope"
 import "./skills.css"
 
 interface SkillsProps {
@@ -38,6 +39,12 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
   const { page, refresh } = useSkillCatalog(skillName ? undefined : query)
   const loading = !page || page.loading
   const attach = (skill: Skill) => onUse(SkillRefSchema.parse(skill))
+  const scopes = useCatalogScopes()
+  const [filter, setFilter] = React.useState<CatalogScopeFilter>({ scope: "all" })
+  const shared = scopes.data?.skills
+  const audiencesOf = (skill: Skill) => shared
+    && catalogAudiences(Object.hasOwn(shared, skill.name) ? shared[skill.name] : undefined, skill.visibility === "public")
+  const visible = page?.skills.filter(skill => { const audiences = audiencesOf(skill); return !audiences || inCatalogScope(audiences, filter) }) ?? []
 
   return <div key={skillName} className="management-panel skills-panel">
     <div className="panel-content">
@@ -56,21 +63,22 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
         {actions && importing && actions.includes("upload") && <SkillEditor actions={actions} done={done} close={() => setImporting(false)} />}
         {adding && <SkillComposer hubUrl={hubUrl} onCancel={() => setAdding(false)}
           onSaved={(name, pending) => done(pending ? `Submitted "${name}" for admin approval.` : `Saved "${name}".`)} />}
-        <div className="management-toolbar">
+        <ScopeToolbar what="skills" filter={shared ? filter : { scope: "all" }} onFilter={setFilter} ready={Boolean(shared)}
+          failed={scopes.isError} retry={() => void scopes.refetch()} hint="Type / in chat to use one.">
           <SearchField placeholder="Search skills" value={query} onChange={onQueryChange} />
-          <span className="management-muted">Type / in chat</span>
-        </div>
+        </ScopeToolbar>
         {actions && managing && <SkillOptions skill={managing} actions={actions} done={done} close={() => setManaging(undefined)} />}
         <div className="skill-library">
-          {page?.skills.map(skill => <div className="management-row skill-row" key={skill.name}>
+          {visible.map(skill => <div className="management-row skill-row" key={skill.name}>
             <BookOpen size={19} aria-hidden />
             <div className="management-row-copy">
               <button type="button" disabled={!skill.portable} onClick={() => onPreviewChange(skill.name)}>
                 {skill.name}
-                {skill.visibility === "private" && <LockKeyhole size={13} aria-label="Private" />}
+                {!shared && skill.visibility === "private" && <LockKeyhole size={13} aria-label="Private" />}
               </button>
               <p>{skill.portable ? skill.description : "No downloadable SKILL.md"}</p>
             </div>
+            {shared && <ScopeBadge audiences={audiencesOf(skill)!} />}
             {actions?.includes("download") && <Button variant="ghost" size="sm" aria-label={`Manage ${skill.name}`}
               onClick={() => setManaging(skill)}>Manage</Button>}
             {skill.portable && <Button variant="ghost" size="sm" aria-label={`Use ${skill.name} in chat`}
@@ -79,7 +87,7 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
           {loading ? <p role="status">Loading skills…</p>
             : page.error ? <ErrorNotice>{page.error} <Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>
             : page.more ? <Button variant="outline" onClick={page.more}>Load more</Button>
-            : !page.skills.length && <p role="status">{query ? "No matching skills." : "No skills available for this account."}</p>}
+            : !visible.length && <p role="status">{query ? "No matching skills." : page.skills.length ? "No skills are shared this way yet." : "No skills available for this account."}</p>}
         </div>
       </>}
     </div>

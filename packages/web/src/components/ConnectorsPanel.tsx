@@ -2,7 +2,7 @@ import React from "react"
 import { ConnectorControls, ConnectorEditor, ConnectorReviews, ConnectorSetup } from "./ConnectorManagement"
 import { useGatewayActions } from "./gatewayActions"
 import { ExternalLink, Plus, RefreshCw } from "lucide-react"
-import type { CatalogConnector, GatewayMcpServer } from "@moyai/shared"
+import { catalogAudiences, inCatalogScope, type CatalogConnector, type CatalogScopeFilter, type GatewayMcpServer } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ConnectorIcon } from "./Mention"
@@ -12,6 +12,7 @@ import "./integrations.css"
 import { CatalogDetail, CatalogSection, authLabel, useCatalogInstall } from "./ConnectorCatalog"
 import { connectorKey } from "@moyai/shared"
 import { filterInstalled } from "../connectorCatalog"
+import { ScopeBadge, ScopeToolbar, useCatalogScopes } from "./CatalogScope"
 import { canSignInHere, connectorStartPath, useConnectorSignIn } from "./useConnectorSignIn"
 
 const MCP_DOCS = "https://docs.litellm.ai/docs/mcp"
@@ -140,7 +141,12 @@ export function ConnectorsPanel({
   }, [mcps, refreshTools])
 
   const search = query.trim().toLowerCase()
+  const scopes = useCatalogScopes()
+  const [filter, setFilter] = React.useState<CatalogScopeFilter>({ scope: "all" })
+  const shared = scopes.data?.mcps
+  const audiencesOf = (server: GatewayMcpServer) => shared && catalogAudiences(Object.hasOwn(shared, server.id) ? shared[server.id] : undefined)
   const visibleServers = filterInstalled(mcps, search, endpointHost)
+    .filter(server => { const audiences = audiencesOf(server); return !audiences || inCatalogScope(audiences, filter) })
   const catalogEntry = catalogName ? catalog?.find(entry => connectorKey(entry.name) === connectorKey(catalogName)) : undefined
   return <div className="management-panel">
     <div className="panel-content">
@@ -160,10 +166,10 @@ export function ConnectorsPanel({
         client={catalog?.find(entry => entry.name === selectedServer.needsOAuthClient)?.oauthClient} done={done}
         close={() => { show(undefined); setSelectedId(null) }} />}
       {toolsError && <ErrorNotice>{toolsError}<Button variant="ghost" onClick={() => void refreshTools()}>Retry</Button></ErrorNotice>}
-      <div className="management-toolbar">
+      <ScopeToolbar what="MCP servers" filter={shared ? filter : { scope: "all" }} onFilter={setFilter} ready={Boolean(shared)}
+        failed={scopes.isError} retry={() => void scopes.refetch()} hint="Type @ in chat to use one.">
         <SearchField value={query} onChange={onQueryChange} placeholder="Search MCP servers" />
-        <span className="management-muted">Type @ in chat</span>
-      </div>
+      </ScopeToolbar>
       {catalog && <h2 className="connector-heading">Your MCP servers <span className="management-muted">{visibleServers.length}</span></h2>}
       <section aria-label="MCP servers" className="integration-grid" style={catalog ? { marginTop: 0 } : undefined}>
         {visibleServers.map(server => <div key={server.id} className="integration-card">
@@ -171,6 +177,7 @@ export function ConnectorsPanel({
             <ConnectorIcon name={server.name} logoUrl={server.logoUrl} icon={server.icon} size={22} />
             <strong>{server.name}</strong>
             {server.description && <small>{server.description}</small>}
+            {shared && <ScopeBadge audiences={audiencesOf(server)!} />}
           </button>
           {server.needsOAuthClient ? canSetUp
             ? <button className="integration-connect" data-state="needed" onClick={() => setUp(server)}>Set up</button>
@@ -182,7 +189,7 @@ export function ConnectorsPanel({
             : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
         </div>)}
         {!visibleServers.length && !toolsError && <p className="management-muted" role="status">
-          {toolsLoading ? "Loading MCP servers…" : search ? "No matching MCP servers." : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
+          {toolsLoading ? "Loading MCP servers…" : search ? "No matching MCP servers." : mcps.length && filter.scope !== "all" ? "No MCP servers are shared this way yet." : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
         </p>}
       </section>
       {catalog && <CatalogSection catalog={catalog} search={query} actions={actions} open={setCatalogName} installer={installer} done={installed} />}
