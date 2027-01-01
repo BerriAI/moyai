@@ -306,6 +306,15 @@ test("the phone sidebar keeps the pull request badge, named by its number and st
   const hidden = [...css.matchAll(/\.mobile-sidebar \.session-byline > ([^{]+)\{[^}]*display: none/g)].map(match => match[1])
   assert.ok(hidden.length, "mobile.css trims the byline to one line")
   for (const selector of hidden) assert.match(selector, /:not\([^)]*\.session-prs/, "the pull request badge stays on a phone")
+  // A lone pull request is just its icon on a phone, which the stylesheet decides from the count on the badge.
+  assert.match(badge("open"), /data-count="1"/)
+  const two = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([{ ...first, pullRequests: [1, 2].map(prNumber => ({ repository: "o/r", prNumber, branch: `b${prNumber}`, status: "open" })) }], new Set()),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  }))
+  assert.match(two, /class="session-prs"[^>]*data-count="2"/)
+  const iconOnly = [...css.matchAll(/\.mobile-sidebar \.session-prs(\[[^\]]*\])? \{[^}]*font-size: 0/g)].map(match => match[1])
+  assert.deepEqual(iconOnly, ['[data-count="1"]'], "only a lone pull request drops its count")
 })
 
 test("the list answers what needs you, what is working, and what happened, in that order", () => {
