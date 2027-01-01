@@ -252,6 +252,9 @@ export function startBacklogTask(sessionId: string, draft: NonNullable<Session["
   return api.sendMessage(sessionId, draft.content, modelId, draft.mentions, undefined, `board-start-${sessionId}`, reasoningEffort)
 }
 
+/** The events a conversation opens with. The earlier ones load after its latest messages are drawn. */
+const LATEST_EVENTS = 100
+
 export const api = {
   knowledge: (params: URLSearchParams, signal: AbortSignal) =>
     req<KnowledgeResult>("/api/knowledge?" + params, { signal }),
@@ -452,10 +455,14 @@ export const api = {
     sessionRowsServed = rows.partial === true
     return rows
   },
+  // A conversation opens on its latest events, enough to fill a few screens. `eventsAfter` is the cursor they
+  // start after: above 0 there is earlier history, which getSessionHistory reads a page at a time.
   getSession: (id: string, metadataOnly = false, signal?: AbortSignal) =>
-    req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
-      `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`, { signal },
+    req<{ session: Session; events: SessionEvent[]; eventsAfter?: number; runs: Run[]; approvals: Approval[] }>(
+      `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : `?tail=${LATEST_EVENTS}`}`, { signal },
     ),
+  getSessionHistory: (id: string, before: number, limit: number, signal?: AbortSignal) =>
+    req<{ events: SessionEvent[]; eventsAfter: number }>(`/api/sessions/${encodeURIComponent(id)}/history?before=${before}&limit=${limit}`, { signal }),
   sessionGit: async (id: string, signal?: AbortSignal) => {
     const load = async () => {
       const asked = ++checkoutReads

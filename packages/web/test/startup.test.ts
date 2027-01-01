@@ -736,7 +736,7 @@ test("the page asks for sign-in settings and the account at once, and the large 
   const link = await bootPage(`http://localhost/sessions/${id}`)
   assert.deepEqual(link.asked(), ["/api/auth/config", "/api/me"], "a long session must not compete with the app's script")
   link.downloaded(link.app.src)
-  assert.deepEqual(link.asked(), ["/api/auth/config", "/api/me", `/api/sessions/${id}`], "the list is not what a session link waits for")
+  assert.deepEqual(link.asked(), ["/api/auth/config", "/api/me", `/api/sessions/${id}?tail=100`], "the list is not what a session link waits for")
   // The app reads the session from this same path, which is how it finds the early answer.
   const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) => Response.json({}))
   await api.getSession(id)

@@ -1124,7 +1124,9 @@ test("generated sessions read as they did before activities were built in place,
     let previous = timeline.snapshot()
     const check = () => {
       const snapshot = timeline.snapshot()
-      hash.update(canonical([snapshot, reused(previous, snapshot), transcriptRows(snapshot, { shared: false }),
+      // The digests were recorded before a snapshot said which event it had read up to. That is checked on its own below.
+      const { latestSeq: _latestSeq, ...recorded } = snapshot
+      hash.update(canonical([recorded, reused(previous, snapshot), transcriptRows(snapshot, { shared: false }),
         transcriptRows(snapshot, { shared: true, activeRunId: "r1" }), stoppedReplies(snapshot), hasOtherSpeakers(snapshot.items), lastUserPrompt(snapshot)]))
       if (kept.length < 40) kept.push([snapshot.items, structuredClone(snapshot.items)])
       previous = snapshot
@@ -1137,6 +1139,7 @@ test("generated sessions read as they did before activities were built in place,
     }
     check()
     for (const [items, copy] of kept) assert.deepEqual(items, copy)
+    assert.equal(previous.latestSeq, events.length)
     omitted += previous.items.reduce((sum, item) => sum + (item.kind === "activity" ? item.omitted : 0), 0)
     return hash.digest("hex").slice(0, 12)
   })

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { it } from "node:test"
 import { TALK_SEND, TALK_STOP, type SessionEvent } from "@moyai/shared"
 import { createSessionTimeline, sessionTimeline } from "../src/components/sessionTimeline"
-import { finishedTurns, latestAnswer, talkActions, talkBatches, talkAnswer, talkNote, talkReplies, talkSaid, talkSent, talkSettled, talkUnheard, unheardTurns, type Said } from "../src/components/talkEvents"
+import { finishedTurns, latestAnswer, talkActions, talkBatches, talkAnswer, talkNote, talkReplies, talkSaid, talkSent, talkSettled, talkUnheard, turnsSince, unheardTurns, type Said } from "../src/components/talkEvents"
 import { transcriptRows } from "../src/components/transcriptRows"
 
 const call = (name: string, args: string, call_id = "call-1") =>
@@ -77,6 +77,23 @@ it("hands over every turn that ended since the last one heard, in order", () => 
   // A cursor that is no longer listed must not replay the whole session.
   assert.deepEqual(unheardTurns(turns, "gone").map(turn => turn.id), ["c"])
   assert.deepEqual(unheardTurns([], "gone"), [])
+})
+
+it("never reads out history that loads during a call", () => {
+  const event = (seq: number, kind: SessionEvent["kind"], text: string): SessionEvent => ({
+    id: `event-${seq}`, sessionId: "session", runId: `run-${Math.ceil(seq / 2)}`, seq, kind, payload: { text }, createdAt: new Date(seq * 1000).toISOString(),
+  })
+  const all = [1, 2, 3].flatMap(turn => [event(turn * 2 - 1, "user_message", "again"), event(turn * 2, "assistant_message", `Answer ${turn}.`)])
+  // The call began on the latest events, which held no finished turn, so nothing had been heard yet.
+  const since = 5
+  assert.deepEqual(unheardTurns(turnsSince(sessionTimeline(all.slice(4, 5)), since)), [])
+  // The earlier turns arrive, then the running one ends: only that one is news.
+  assert.deepEqual(unheardTurns(turnsSince(sessionTimeline(all.slice(0, 5)), since)), [])
+  assert.deepEqual(unheardTurns(turnsSince(sessionTimeline(all), since)).map(turn => turn.text), ["Answer 3."])
+  assert.deepEqual(turnsSince(sessionTimeline(all), 0), finishedTurns(sessionTimeline(all)))
+  // Two turns that end before the call can say anything are both told, in order.
+  const more = [...all, event(7, "user_message", "again"), event(8, "assistant_message", "Answer 4.")]
+  assert.deepEqual(unheardTurns(turnsSince(sessionTimeline(more), since)).map(turn => turn.text), ["Answer 3.", "Answer 4."])
 })
 
 it("counts a stopped turn as ended without reading it out", () => {

@@ -336,13 +336,27 @@ export function appendSessionEvent(events: SessionEvent[], event: SessionEvent):
   return true
 }
 
+/** How long a failed request for earlier history waits before it is tried again, at first and at most. */
+const HISTORY_RETRY_MS = 1000
+const HISTORY_RETRY_MAX_MS = 30_000
+/** Events in the first page of earlier history. Each later page doubles, up to the most the server returns, so a very long log is indexed a few times and not once per small page. */
+const HISTORY_PAGE = 500
+const HISTORY_PAGE_MAX = 2000
+
 export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
   id: string
   cache: SessionTranscriptCache
   initial?: D
   revision: { issued: { current: number }; applied: { current: number } }
-  /** A cached transcript is only ever revalidated with `metadataOnly = true`. */
-  getSession: (id: string, metadataOnly: boolean) => Promise<D>
+  /**
+   * A cached transcript is only ever revalidated with `metadataOnly = true`. A full load may hold only the
+   * latest events: `eventsAfter` is the cursor they start after, and anything above 0 leaves history to read.
+   */
+  getSession: (id: string, metadataOnly: boolean) => Promise<D & { eventsAfter?: number }>
+  /** The page of up to `limit` events that ends just before `before`, oldest first, and the cursor it starts after. */
+  getHistory?: (id: string, before: number, limit: number, signal: AbortSignal) => Promise<{ events: SessionEvent[]; eventsAfter: number }>
+  /** Calls back once everything loaded so far is on screen, and returns how to cancel that. Without it history loads at once. */
+  whenDrawn?: (callback: () => void) => () => void
   subscribe: (
     id: string,
     afterSeq: number,
@@ -366,6 +380,8 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
    */
   onMissingRuns?: () => void
   onTimeline: (timeline: SessionTimeline) => void
+  /** The timeline once a page of earlier history joined it. Nothing on screen waits for it, so it can be drawn with less urgency. Defaults to `onTimeline`. */
+  onHistory?: (timeline: SessionTimeline) => void
   /** An event the transcript accepted; stale or duplicate sequences never reach this. */
   onEvent: (evt: SessionEvent) => void
   onStreamState?: (state: StreamState) => void
@@ -376,8 +392,9 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
 
 /**
  * Loads a session transcript (from the cache plus a metadata-only request when
- * possible), then streams only events after the last one received. Closing
- * puts the transcript back in the cache for the next visit. A remembered
+ * possible), then streams only events after the last one received. A long one
+ * opens on its latest events and reads the earlier ones afterwards. Closing
+ * puts a whole transcript back in the cache for the next visit. A remembered
  * transcript can draw before its metadata arrives, and its stream opens
  * alongside that request. What the stream delivers waits for the metadata.
  */
@@ -391,10 +408,21 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
   let project: ((events: SessionEvent[]) => SessionEvent[]) | undefined
   let redraw: (() => void) | undefined
   let timeline: ReturnType<typeof createSessionTimeline> | undefined
+  // Events up to this cursor are still on the server. Only a whole transcript may be cached.
+  let missing = 0
+  let retry: ReturnType<typeof setTimeout> | undefined
+  let cancelWait: (() => void) | undefined
+  const history = new AbortController()
   // Keep the cursor and cache on the original event log. Shared history
   // can change independently, without reopening SSE or replaying callbacks.
   const draw = (events: SessionEvent[]) => {
-    const index = () => createSessionTimeline(project?.(events) ?? events)
+    const index = () => {
+      const shown = project?.(events) ?? events
+      // A projection can add messages of its own, which have no sequence. Those from before the loaded part
+      // wait for the events they belong with, or they would show twice once those arrive.
+      const from = missing > 0 && project ? events[0]?.createdAt : undefined
+      return createSessionTimeline(from ? shown.filter(event => event.seq > 0 || event.createdAt >= from) : shown)
+    }
     const drawn = timeline = index()
     redraw = () => {
       timeline = index()
@@ -434,7 +462,7 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
 
   const remembered = transcript
   const loadRevision = ++revision.issued.current
-  const load: Promise<D> = options.initial
+  const load: Promise<D & { eventsAfter?: number }> = options.initial
     ? Promise.resolve(options.initial)
     : remembered
     ? options.getSession(id, true).then(state => ({ ...state, events: remembered }))
@@ -479,6 +507,7 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
       }
     }
     transcript = detail.events
+    if (!remembered && !options.initial && options.getHistory) missing = Math.max(0, detail.eventsAfter ?? 0)
     // A transcript drawn early is this same event log, so it is neither indexed nor drawn again.
     const drawn = index = early ?? draw(detail.events)
     reopen = () => {
@@ -489,6 +518,42 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
     held = undefined
     if (waiting) for (const run of waiting) run()
     else connect(detail.events, drawn)
+    // Earlier pages arrive newest first. Each is indexed together with everything after it, so runs, tools,
+    // files and pages come out as a full load would show them. The stream keeps appending meanwhile.
+    // The reader opened the session for its latest messages, so each page waits until what is loaded has been drawn.
+    let limit = HISTORY_PAGE
+    const readHistory = (shown: boolean, wait = HISTORY_RETRY_MS) => {
+      if (missing <= 0 || closed) return
+      const read = async () => {
+        cancelWait = undefined
+        let page: Awaited<ReturnType<NonNullable<typeof options.getHistory>>>
+        try {
+          page = await options.getHistory!(id, missing + 1, limit, history.signal)
+        } catch (error) {
+          // The latest messages are already on screen, so a failed page is asked for again instead of failing the session.
+          // A refusal is final: the session is gone or no longer shared, which the stream and the next refresh report.
+          const status = (error as { status?: unknown } | null)?.status
+          const refused = typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429
+          if (!closed && !refused) retry = setTimeout(() => readHistory(true, Math.min(wait * 2, HISTORY_RETRY_MAX_MS)), wait)
+          return
+        }
+        if (closed) return
+        const earlier = page.events.filter(event => event.seq <= missing)
+        // A page that does not reach further back would be asked for forever.
+        missing = page.eventsAfter < missing ? Math.max(0, page.eventsAfter) : 0
+        limit = Math.min(limit * 2, HISTORY_PAGE_MAX)
+        if (earlier.length) {
+          detail.events.unshift(...earlier)
+          timeline = drawn()
+          ;(options.onHistory ?? options.onTimeline)(timeline.snapshot())
+        }
+        // Only a page that put something new on screen is worth waiting for.
+        readHistory(!earlier.length)
+      }
+      if (!shown && options.whenDrawn) cancelWait = options.whenDrawn(() => { void read() })
+      else void read()
+    }
+    readHistory(false)
   }).catch(error => {
     // A stream opened ahead of metadata that never came has nothing to deliver to, and a failed load is not
     // followed by an early draw.
@@ -511,8 +576,11 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
       reopen = null
       if (frame !== undefined) options.cancelFrame(frame)
       if (opening !== undefined) options.cancelFrame(opening)
+      cancelWait?.()
+      clearTimeout(retry)
+      history.abort()
       unsubscribe?.()
-      if (transcript) cache.remember(id, transcript)
+      if (transcript && !missing) cache.remember(id, transcript)
     },
   }
 }

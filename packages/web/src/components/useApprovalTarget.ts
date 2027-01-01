@@ -17,7 +17,8 @@ export function useApprovalTarget(sessionId: string | undefined, approvals: Appr
       return
     }
     let active = true
-    void api.getSession(sessionId).then(({ approvals: current }) => {
+    // Only the approvals are read, so the conversation's events stay on the server.
+    void api.getSession(sessionId, true).then(({ approvals: current }) => {
       if (!active || current.some(item => item.id === target && item.status === "pending")) return
       setHandled(true)
       setAttempted(target)

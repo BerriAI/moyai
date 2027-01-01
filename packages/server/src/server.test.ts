@@ -2031,6 +2031,36 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(state.json().session.status, "idle")
     assert.deepEqual(state.json(), { ...detail.json(), events: [], runs: [queued] })
     t.diagnostic(`Session refresh: 808 events / ${Buffer.byteLength(detail.body)} bytes before; 0 events / ${Buffer.byteLength(state.body)} bytes after`)
+
+    // A reader opens on the latest events and pages back through the rest. Together they are the whole log.
+    const seqs = (body: { events: { seq: number }[] }) => body.events.map(event => event.seq)
+    const latest = await server.app.inject({ method: "GET", url: `${url}?tail=100` })
+    assert.equal(latest.statusCode, 200)
+    const metadata = ({ events: _events, eventsAfter: _eventsAfter, ...rest }: Record<string, unknown>) => rest
+    assert.deepEqual(metadata(latest.json()), metadata(detail.json()))
+    assert.equal(latest.json().eventsAfter, 708)
+    assert.deepEqual(seqs(latest.json()), seqs(detail.json()).slice(708))
+    const read = [...latest.json().events]
+    for (let after = latest.json().eventsAfter, pages = 0; after > 0; pages++) {
+      assert.ok(pages < 2, "two pages of 500 reach the first event")
+      const page = await server.app.inject({ method: "GET", url: `${url}/history?before=${after + 1}` })
+      assert.equal(page.statusCode, 200)
+      assert.equal(page.json().eventsAfter, Math.max(0, after - 500))
+      read.unshift(...page.json().events)
+      after = page.json().eventsAfter
+    }
+    assert.deepEqual(read, detail.json().events)
+    const small = await server.app.inject({ method: "GET", url: `${url}/history?before=10&limit=3` })
+    assert.deepEqual([seqs(small.json()), small.json().eventsAfter], [[7, 8, 9], 6])
+    assert.deepEqual((await server.app.inject({ method: "GET", url: `${url}/history?before=1` })).json(), { events: [], eventsAfter: 0 })
+    // A tail longer than the conversation is all of it, and metadata stays free of events.
+    const whole = await server.app.inject({ method: "GET", url: `${url}?tail=2000` })
+    assert.deepEqual([whole.json().events.length, whole.json().eventsAfter], [808, 0])
+    assert.deepEqual((await server.app.inject({ method: "GET", url: `${url}?metadataOnly=true&tail=100` })).json(), state.json())
+    for (const bad of ["?tail=0", "?tail=2001", "?tail=1.5", "?tail=-1", "/history", "/history?before=0", "/history?before=x", "/history?before=9&limit=0", "/history?before=9&limit=2001"]) {
+      assert.equal((await server.app.inject({ method: "GET", url: url + bad })).statusCode, 400, bad)
+    }
+    t.diagnostic(`Session open: ${Buffer.byteLength(detail.body)} bytes for every event; ${Buffer.byteLength(latest.body)} bytes for the latest 100`)
   })
 
   it("rejects invalid afterSeq and Last-Event-ID cursors before opening SSE", async t => {

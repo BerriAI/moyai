@@ -227,6 +227,12 @@ export function finishedTurns(items: SessionTimeline["items"]): FinishedTurn[] {
   })
 }
 
+/** The turns that ended after event `since`. Earlier history can load during a call, and its turns ended before the call began. */
+export function turnsSince(items: SessionTimeline["items"], since: number): FinishedTurn[] {
+  const earlier = new Set(items.flatMap(item => item.kind === "message" && item.event.seq <= since ? [item.event.id] : []))
+  return finishedTurns(items).filter(turn => !earlier.has(turn.id))
+}
+
 /** The turns that ended after the one last handed to the voice. Only the newest when that one is no longer listed. */
 export function unheardTurns(turns: FinishedTurn[], heard?: string): FinishedTurn[] {
   if (heard === undefined) return turns
