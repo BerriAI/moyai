@@ -14,7 +14,7 @@
   "scripts": {
     "build": "npm run build -w @moyai/shared && sh -c 'tsc -b & p1=$!; npm run build -w @moyai/web & p2=$!; wait $p1 && wait $p2'",
     "typecheck": "tsc -b && npm run typecheck -w @moyai/web",
-    "test": "node scripts/check-size-ceilings.mjs && tsc -b packages/shared packages/runner packages/core && npm run test -w @moyai/shared && npm run test -w @moyai/runner && npm run test -w @moyai/server && npm run test -w @moyai/web",
+    "test": "node scripts/check-size-ceilings.mjs && node --test scripts/package-boundaries.test.mjs && tsc -b packages/shared packages/runner packages/core && npm run test -w @moyai/shared && npm run test -w @moyai/runner && npm run test -w @moyai/server && npm run test -w @moyai/web",
     "test:computer": "sh packages/runner/test/computer.sh",
     "dev": "npm run dev -w @moyai/server",
     "dev:web": "npm run dev -w @moyai/web",

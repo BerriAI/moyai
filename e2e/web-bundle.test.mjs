@@ -1,0 +1,95 @@
+import assert from "node:assert/strict"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { join, posix } from "node:path"
+import { test } from "node:test"
+import { gzipSync } from "node:zlib"
+import { build } from "esbuild"
+
+// The web app as `npm run build -w @moyai/web` leaves it.
+const dist = join(import.meta.dirname, "../packages/web/dist")
+
+/**
+ * The most the web app may weigh, in gzipped bytes. A phone downloads, parses and compiles the first load
+ * before the first tap works, so growth here is felt as a slow start.
+ *
+ * Each limit is the size on main when it was recorded plus about 3 percent, so everyday changes pass and a
+ * new dependency, or a lazy page pulled into the first load, does not. To change one on purpose: build, run
+ * `node --test e2e/web-bundle.test.mjs`, copy the sizes it prints into `recorded`, set each limit about
+ * 3 percent above its new total, and say in the pull request what the bytes buy. After a change that
+ * shrinks the app, lower the limits the same way so the gain is kept.
+ */
+const limits = {
+  /** The script index.html starts. */
+  script: 537_000,
+  /** The stylesheets index.html links. */
+  styles: 40_700,
+  /** Every script and stylesheet fetched before the app runs: the two above, and what they import by name or preload. */
+  firstLoad: 578_000,
+  /** Every script and stylesheet in the build, which adds the pages and panels loaded when first used. */
+  everything: 1_434_000,
+}
+/** The sizes the limits were set from (main at bf0a66a3), used to name the file that grew. */
+const recorded = {
+  "appearance.js": 375, "index.js": 521_158, "index.css": 39_474,
+  "PromptInput.js": 80_930, "Settings.js": 57_345, "Settings.css": 1_407, "rfb.js": 54_624,
+  "PdfPreview.js": 223_276, "PdfPreview.css": 714, "pdf.worker.js": 398_946,
+  "UsageAnalyticsPanel.js": 6_420, "UsageAnalyticsPanel.css": 2_077,
+  "MicrosoftTeams.js": 2_304, "WorkspaceIntegrations.js": 2_535,
+}
+
+const gzipped = path => gzipSync(readFileSync(join(dist, path)), { level: 9 }).length
+/** A file's name without the content hash the build adds, so a file can be followed from one build to the next. */
+const plain = path => posix.basename(path).replace(/-[\w-]{8}(\.\w+)$/, "$1")
+
+/** What the build weighs, and which of its files a browser requests for index.html before the app runs any code of its own. */
+async function measure() {
+  const html = readFileSync(join(dist, "index.html"), "utf8")
+  // The build writes this page, so reading its tags by pattern is enough: nothing here decides what is safe to show.
+  const tags = [...html.matchAll(/<([a-z]+)\s[^>]*>/gi)].map(([tag, name]) => ({
+    name: name.toLowerCase(), rel: /\srel="([^"]*)"/i.exec(tag)?.[1], module: /\stype="module"/i.test(tag),
+    path: /\s(?:src|href)="\/([^"]+\.(?:js|css))"/i.exec(tag)?.[1],
+  })).filter(tag => tag.path && (tag.name === "script" || (tag.name === "link" && (tag.rel === "stylesheet" || tag.rel === "modulepreload"))))
+  const first = new Set(tags.map(tag => tag.path))
+  // The browser also fetches what a script imports by name before running it. An `import()` waits until the app asks.
+  for (const path of first) {
+    if (!path.endsWith(".js")) continue
+    const { metafile } = await build({ entryPoints: [join(dist, path)], bundle: false, write: false, metafile: true, logLevel: "silent" })
+    for (const output of Object.values(metafile.outputs)) {
+      for (const found of output.imports) if (found.kind === "import-statement") first.add(posix.join(posix.dirname(path), found.path))
+    }
+  }
+  const all = new Set([...first, ...readdirSync(join(dist, "assets")).filter(name => /\.(?:js|css)$/.test(name)).map(name => `assets/${name}`)])
+  const sizes = new Map([...all].map(path => [path, gzipped(path)]))
+  const sum = paths => [...paths].reduce((total, path) => total + sizes.get(path), 0)
+  return {
+    sizes, first,
+    totals: {
+      script: sum(tags.filter(tag => tag.name === "script" && tag.module).map(tag => tag.path)),
+      styles: sum(tags.filter(tag => tag.rel === "stylesheet").map(tag => tag.path)),
+      firstLoad: sum(first),
+      everything: sum(all),
+    },
+  }
+}
+
+/** One line per file, largest growth first, so a failure names what to look at. */
+function report({ sizes, first }) {
+  const rows = [...sizes].map(([path, size]) => ({ path, size, grew: size - (recorded[plain(path)] ?? 0), known: plain(path) in recorded }))
+  return rows.sort((a, b) => b.grew - a.grew).map(({ path, size, grew, known }) =>
+    `  ${path}: ${size}, ${known ? `${grew < 0 ? "" : "+"}${grew} since recorded` : "new since recorded"}${first.has(path) ? ", in the first load" : ""}`)
+}
+
+test("the web app stays within its download budget", async t => {
+  assert.ok(existsSync(join(dist, "index.html")), "Build the web app first: npm run build -w @moyai/web")
+  const measured = await measure()
+  const { totals } = measured
+  for (const line of [`gzipped bytes: ${JSON.stringify(totals)}, limits: ${JSON.stringify(limits)}`, ...report(measured)]) t.diagnostic(line)
+  assert.ok(totals.script > 0 && totals.styles > 0, "index.html names the app's script and stylesheet")
+  for (const [name, limit] of Object.entries(limits)) {
+    assert.ok(totals[name] <= limit,
+      `The web app got heavier: ${name} is ${totals[name]} gzipped bytes, over its limit of ${limit} by ${totals[name] - limit}.\n${report(measured).join("\n")}\n`
+      + "If the growth is intended, follow the comment on `limits` in e2e/web-bundle.test.mjs.")
+    // Nothing fails here: a limit left far above the real size would let a later regression through unnoticed.
+    if (totals[name] < limit * 0.9) t.diagnostic(`${name} is ${totals[name]}, well under its limit of ${limit}: lower the limit to keep the gain.`)
+  }
+})
