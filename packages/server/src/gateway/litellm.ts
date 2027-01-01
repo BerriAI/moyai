@@ -9,12 +9,11 @@ import type { AttributionHeaders, CatalogEntry, GatewayMcpServer, ModelPolicy, R
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { SkillsHub } from "./skills.js"
-import { stripTrailingSlashes } from "./url.js"
+import { GatewayClient, gatewayIdentityHeaders, isDirectProvider, pickSpeechModels, stripTrailingSlashes, type SpeechModels } from "@moyai/core"
 import type { GatewaySettings } from "./settings.js"
 import type { AppConfig } from "../config.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
-import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
 import type { GatewayAppOptions } from "./app-options.js"
 
 export interface ModelEntry {
@@ -181,37 +180,13 @@ function policyFor(model?: ModelCapabilities, effort?: ReasoningEffort | null): 
   if (policy.maxOutputTokens || policy.reasoningEffort || policy.adaptiveThinking) return policy
 }
 
-export interface SpeechModels {
-  /** A realtime model that listens and speaks, for Talk. */
-  talk?: string
-  /** A speech-to-text model, for dictation. */
-  dictation?: string
-}
-
-// The version is in the model's own name, so a provider prefix must not decide which one is newest.
-const bare = (id: string) => id.slice(id.lastIndexOf("/") + 1)
-const newest = (ids: string[]) => [...ids].sort((a, b) =>
-  bare(b).localeCompare(bare(a), "en", { numeric: true }) || b.localeCompare(a, "en", { numeric: true }))[0]
-
-/**
- * Picks the speech models from what the gateway lists, so nobody configures them.
- * Dated snapshots, previews and the small or special-purpose variants lose to the plain name.
- */
-export function pickSpeechModels(ids: string[]): SpeechModels {
-  const named = (pattern: RegExp) => newest(ids.filter(id => pattern.test(id)))
-  return {
-    talk: named(/(?:^|\/)gpt-realtime(?:-\d+(?:\.\d+)?)?$/) ?? named(/(?:^|\/)gpt-realtime-\d{4}-\d{2}-\d{2}$/),
-    dictation: named(/(?:^|\/)gpt-4o-mini-transcribe$/) ?? named(/(?:^|\/)gpt-4o-transcribe$/)
-      ?? named(/(?:^|\/)gpt-transcribe$/) ?? named(/(?:^|\/)whisper-1$/),
-  }
-}
-
 export class LiteLLMGateway {
   botKnowledge?: import("./bot-knowledge.js").BotKnowledge
   readonly skills: SkillsHub
   private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
+  private modelCatalogGeneration = 0
   private readonly pendingMcpScopes = new Map<string, Promise<string | undefined>>()
   private readonly speech = new Map<string, { until: number; models: Promise<SpeechModels> }>()
 
@@ -230,6 +205,11 @@ export class LiteLLMGateway {
   }
 
   get enabled() { return !this.config.localWorkspace || this.config.localGatewayEnabled }
+
+  /** Calls made with the deployment's own gateway key, where nobody signs in to the gateway. */
+  private get client() {
+    return new GatewayClient({ gateway: this.baseUrl, apiKey: this.config.litellmApiKey })
+  }
 
   private identityHeaders(harnessId?: string, sessionId?: string): Record<string, string> {
     return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.options?.snapshot() ?? this.config, harnessId, sessionId)
@@ -252,7 +232,7 @@ export class LiteLLMGateway {
   private async gatewayUiRoot(): Promise<string | undefined> {
     if (this.settings) return (await this.settings.current().catch(() => null))?.url ?? undefined
     if (this.login) return this.login.gatewayUiRoot
-    return stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
+    return this.client.root
   }
 
   async adminMcpEnabled() {
@@ -340,7 +320,7 @@ export class LiteLLMGateway {
    * person's own credential only mints a one-call secret, and that secret is
    * the only thing the call route accepts. Neither reaches the browser.
    */
-  async realtimeCall(userId: string | undefined, offer: string, session: object): Promise<string> {
+  async realtimeCall(userId: string | undefined, offer: string, session: object, gone?: AbortSignal): Promise<string> {
     const unavailable = (status: number) => new AccountError(status === 401 || status === 403 || status === 404
       ? "The AI gateway refused the voice model. Check that it is deployed and that you can use it."
       : "Could not start a voice call through the AI gateway. Try again.", 502)
@@ -353,8 +333,10 @@ export class LiteLLMGateway {
     }
     const secret = z.object({ value: z.string().min(1) }).safeParse(await minted.json().catch(() => null))
     if (!secret.success) throw unavailable(502)
+    // Someone who has already hung up gets no call opened for them.
+    gone?.throwIfAborted()
     const answer = await fetch(root + "/v1/realtime/calls", {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(15000), body: offer,
+      method: "POST", redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(15000), ...(gone ? [gone] : [])]), body: offer,
       headers: { authorization: `Bearer ${secret.data.value}`, "content-type": "application/sdp" },
     })
     if (!answer.ok) {
@@ -427,7 +409,7 @@ export class LiteLLMGateway {
     if (!this.enabled) throw new AccountError("The AI gateway is turned off for this workspace.", 503)
     const connection = await this.settings?.current()
     if (this.settings && !connection) throw new AccountError("An administrator has not configured the AI gateway.", 503)
-    return connection?.url ?? stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
+    return connection?.url ?? this.client.root
   }
 
   /** A speech call made as the person, or with the deployment key where nobody signs in to the gateway. */
@@ -454,11 +436,9 @@ export class LiteLLMGateway {
       if (!userId) throw new SignInRequired()
       return this.login.request(userId, path, { headers, signal }, revision, beforeRequest)
     }
-    const base = stripTrailingSlashes(this.baseUrl.trim())
-    const url = path === "/v1/models" ? `${base}/models` : base.replace(/\/v1$/, "") + path
-    if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
     const requestSignal = beforeRequest?.() ?? signal
-    return fetch(url, { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) })
+    const init: RequestInit = { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) }
+    return path === "/v1/models" ? this.client.models(init) : this.client.request(path, init)
   }
 
   private async modelMetadata(userId?: string | null, revision?: string, waitForMetadata = true) {
@@ -565,6 +545,21 @@ export class LiteLLMGateway {
     }
   }
 
+  /**
+   * Drop cached model lists after the gateway's models change, so pickers show the change at once.
+   * With a user id only that person's lists are dropped. Loads already running are not reused or cached.
+   */
+  forgetModelCatalogs(userId?: string) {
+    this.modelCatalogGeneration++
+    const owned = (key: string, index: number) => {
+      if (!userId) return true
+      try { return (JSON.parse(key) as unknown[])[index] === userId } catch { return false }
+    }
+    for (const key of [...this.modelCatalogs.keys()]) if (owned(key, 0)) this.modelCatalogs.delete(key)
+    for (const key of [...this.modelCatalogLoads.keys()]) if (owned(key, 0)) this.modelCatalogLoads.delete(key)
+    for (const key of [...this.metadata.keys()]) if (owned(key, 3)) this.metadata.delete(key)
+  }
+
   private async cachedModelCatalog(key: string, load: (preventCaching: () => void) => Promise<ModelEntry[]>): Promise<ModelEntry[]> {
     const cached = this.modelCatalogs.get(key)
     if (cached && cached.until > Date.now()) return cached.models
@@ -572,17 +567,19 @@ export class LiteLLMGateway {
     const pending = this.modelCatalogLoads.get(key)
     if (pending) return pending
     let cacheable = true
+    const generation = this.modelCatalogGeneration
     const result = load(() => { cacheable = false })
     this.modelCatalogLoads.set(key, result)
     try {
       const models = await result
-      if (cacheable) {
+      // A list read before a model change must not be cached after it.
+      if (cacheable && generation === this.modelCatalogGeneration) {
         if (this.modelCatalogs.size >= 256) this.modelCatalogs.delete(this.modelCatalogs.keys().next().value!)
         this.modelCatalogs.set(key, { until: Date.now() + 30_000, models })
       }
       return models
     } finally {
-      this.modelCatalogLoads.delete(key)
+      if (this.modelCatalogLoads.get(key) === result) this.modelCatalogLoads.delete(key)
     }
   }
 

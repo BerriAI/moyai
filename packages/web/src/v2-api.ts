@@ -1,5 +1,6 @@
 import type {
   Approval,
+  GatewayModelCatalogView, GatewayModelInput, GatewayModelsView, GatewayProviderInput,
   RoleInputBody,
   RoleView,
   Automation,
@@ -63,6 +64,10 @@ import type {
   SessionGitChanges,
   SessionGitStatus,
   SessionWorkspaceFile,
+  UsageAnalyticsDays,
+  UsageAnalyticsFeature,
+  UsageAnalyticsResponse,
+  UsageAnalyticsScope,
   SessionWorkspaceListing,
   SessionEvent,
   SlackProfileLinkPreview,
@@ -88,6 +93,7 @@ import type {
   SkillPage,
   SkillPublication,
 } from "@moyai/shared"
+import { takeBootRequest } from "./bootRequests"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 /** Providers other than GitHub, which share one settings card and set of routes. */
@@ -188,7 +194,9 @@ export class ApiError extends Error {
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  // A read the page already started while this script was downloading is not sent twice.
+  const early = init?.method === undefined && init?.body === undefined ? takeBootRequest(path) : undefined
+  const res = (early && await early) ?? await fetch(path, {
     cache: "no-store",
     ...init,
     headers: {
@@ -371,7 +379,8 @@ export const api = {
   }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean }>("/api/harnesses"),
-  models: () => req<{ models: ModelItem[] }>("/api/models"),
+  /** `fresh` skips the server's short model list cache, for right after the gateway's models change. */
+  models: (fresh = false) => req<{ models: ModelItem[] }>(fresh ? "/api/models?fresh=1" : "/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
 
   listSkills: (query: string, offset: number, signal: AbortSignal) =>
@@ -448,7 +457,7 @@ export const api = {
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
-  speech: () => req<{ talk: boolean; dictation: boolean }>("/api/speech"),
+  speech: () => req<{ talk: boolean; dictation: boolean; talkUsed?: boolean }>("/api/speech"),
   /** Turns one recording into text. */
   dictate: (recording: Blob) =>
     req<{ text: string }>("/api/dictation", { method: "POST", body: recording, headers: { "content-type": recording.type || "audio/webm" } }),
@@ -479,8 +488,8 @@ export const api = {
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
   /** Trades a WebRTC offer for the voice model's answer. Without a session the call starts one. */
-  talk: (id: string | undefined, sdp: string) =>
-    req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }) }),
+  talk: (id: string | undefined, sdp: string, signal?: AbortSignal) =>
+    req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }), signal }),
   sendNow: async (sessionId: string, activeRunId: string, queuedRunId: string) => {
     const { ok } = await req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/send-now`, {
       method: "POST",
@@ -656,12 +665,46 @@ export const api = {
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
   saveConnectorOAuthClient: (serverId: string, client: { clientId: string; clientSecret: string }) =>
     req<{ saved: true }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/oauth-client`, { method: "PUT", body: JSON.stringify(client) }),
+  gatewayModels: () => req<GatewayModelsView>("/api/integrations/gateway-models"),
+  gatewayModelCatalog: (provider: string) =>
+    req<GatewayModelCatalogView>(`/api/integrations/gateway-model-catalog?provider=${encodeURIComponent(provider)}`),
+  addGatewayProvider: (body: GatewayProviderInput) =>
+    req<{ saved: true }>("/api/integrations/gateway-providers", { method: "POST", body: JSON.stringify(body) }),
+  removeGatewayProvider: (name: string) =>
+    req<{ deleted: true }>(`/api/integrations/gateway-providers/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  addGatewayModel: (body: GatewayModelInput) =>
+    req<{ saved: true }>("/api/integrations/gateway-models", { method: "POST", body: JSON.stringify(body) }),
+  removeGatewayModel: (id: string) =>
+    req<{ deleted: true }>(`/api/integrations/gateway-models/${encodeURIComponent(id)}`, { method: "DELETE" }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
   createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>
     req<{ connection: Connection }>("/api/connections", { method: "POST", body: JSON.stringify(body) }),
   deleteConnection: (id: string) => req<{ ok: boolean }>(`/api/connections/${id}`, { method: "DELETE" }),
+  getUsageAnalytics: (
+    params: {
+      days?: UsageAnalyticsDays
+      scope?: UsageAnalyticsScope
+      feature?: UsageAnalyticsFeature
+      teamId?: string
+      harnessId?: string
+      timeZone?: string
+      refresh?: boolean
+    } = {},
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams()
+    if (params.days) query.set("days", String(params.days))
+    if (params.scope) query.set("scope", params.scope)
+    if (params.feature) query.set("feature", params.feature)
+    if (params.teamId) query.set("teamId", params.teamId)
+    if (params.harnessId) query.set("harnessId", params.harnessId)
+    if (params.timeZone) query.set("timeZone", params.timeZone)
+    if (params.refresh) query.set("refresh", "1")
+    const suffix = query.toString() ? `?${query.toString()}` : ""
+    return req<UsageAnalyticsResponse>(`/api/analytics/usage${suffix}`, { signal })
+  },
 }
 
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed"

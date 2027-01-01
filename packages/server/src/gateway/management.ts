@@ -7,7 +7,7 @@ import { z } from "zod"
 import { mcpActions, mcpOperation, safeManagementErrorDetail, skillActions, skillOperation, type GatewayRole } from "@moyai/shared"
 import { setHttpErrorDetail } from "../telemetry.js"
 import { connectorStartPath } from "./connector-oauth.js"
-import { readGatewayErrorText } from "./errors.js"
+import { readGatewayErrorText } from "@moyai/core"
 import { duplicateConnector, mcpRequest, mcpResult } from "./mcp-management.js"
 import { skillRequest } from "./skill-management.js"
 import type { ManagementRequest } from "./management-request.js"
@@ -86,6 +86,8 @@ export async function gatewayPermissions(send: Send, mcp: Omit<McpContext, "tool
   if (access) return {
     skills: skillActions(access),
     mcp: mcp.enabled ? mcpActions(access, team, role === "proxy_admin_viewer") : [],
+    // Adding providers and models changes the gateway for everyone, so only its admins may.
+    models: access === "admin",
   }
 }
 

@@ -11,8 +11,9 @@ import { MemoryStore, type Store } from "./store.js"
 type Operation = "read" | "write" | "child" | "lifecycle" | "subscription"
 // New Store methods must choose a persistence policy at compile time.
 const operations = {
-  attachments: "child", media: "child",
+  attachments: "child", media: "child", slice: "child",
   withSession: "write",
+  afterCommit: "lifecycle",
   hasUnfinishedRun: "read",
   getGatewayGrant: "read",
   updateGatewayGrant: "write",
@@ -82,6 +83,7 @@ const operations = {
   listEvents: "read",
   lastPublication: "read",
   listPublications: "read",
+  countToolUse: "read",
   latestAnswers: "read",
   previewSessionId: "read",
   previewIdByName: "read",
@@ -92,6 +94,7 @@ const operations = {
   copyTranscript: "write",
   latestSwitch: "read",
   turnStart: "read",
+  sessionsWakingParent: "read",
   pendingTaskFollowup: "read",
   latestUserMessage: "read",
   recentTranscript: "read",
@@ -213,7 +216,7 @@ async function received<T extends Bytes>(source: T): Promise<T> {
   return { ...source, read: async () => Readable.from(pieces) }
 }
 
-interface Transaction { active: boolean; writes: boolean }
+interface Transaction { active: boolean; writes: boolean; committed: (() => void)[] }
 
 /** A single local workspace. A successful mutation is on disk before its caller continues. */
 export class LocalStore extends MemoryStore {
@@ -367,6 +370,10 @@ export class LocalStore extends MemoryStore {
     } finally { this.locked = false }
   }
 
+  protected override adoptSlice(instance: object, operations: Record<string, Operation>) {
+    this.wrap(instance, operations)
+  }
+
   private wrap(target: object, classification: Record<string, Operation>) {
     const methods = target as Record<string, unknown>
     for (const [name, kind] of Object.entries(classification)) {
@@ -375,6 +382,13 @@ export class LocalStore extends MemoryStore {
       if (typeof original !== "function") throw new Error(`Missing local store method: ${name}`)
       methods[name] = (...args: unknown[]) => this.run(kind, () => original.apply(target, args))
     }
+  }
+
+  /** Inside a transaction the callback waits until its records are on disk, and a failed one drops it. */
+  override afterCommit(callback: () => void): void {
+    const transaction = this.context.getStore()
+    if (transaction?.active) transaction.committed.push(callback)
+    else callback()
   }
 
   private run<T>(kind: "read" | "write", work: () => Promise<T>): Promise<T> {
@@ -387,8 +401,8 @@ export class LocalStore extends MemoryStore {
     const result = this.queue.then(async () => {
       if (!this.initialized) throw new Error("The local Moyai store is not initialized.")
       if (this.failure) throw this.failure
-      const transaction: Transaction = { active: true, writes: kind === "write" }
-      return this.context.run(transaction, async () => {
+      const transaction: Transaction = { active: true, writes: kind === "write", committed: [] }
+      const value = await this.context.run(transaction, async () => {
         try {
           const result = await work()
           if (transaction.writes) {
@@ -403,6 +417,8 @@ export class LocalStore extends MemoryStore {
           throw error
         } finally { transaction.active = false }
       })
+      for (const callback of transaction.committed) callback()
+      return value
     })
     this.queue = result.then(() => {}, () => {})
     return result
