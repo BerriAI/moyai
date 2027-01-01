@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   ArrowUpDown,
   BarChart3,
   ChevronDown,
@@ -27,6 +29,8 @@ import {
 } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
+import { usePhone } from "../phone"
+import { showsUsageChartLabel, usageChartIndexAt, usageChartLayout } from "../usageChart"
 import { EmptyState, ErrorNotice, PanelHeader, SearchField } from "./ManagementUI"
 import { HarnessLogo } from "./HarnessLogo"
 import "./management.css"
@@ -183,6 +187,45 @@ function exportSessionsCsv(data: UsageAnalyticsResponse) {
   URL.revokeObjectURL(url)
 }
 
+const USER_SORT_OPTIONS: Array<[UserSortKey, string]> = [
+  ["spendUsd", "Total cost"],
+  ["sessionsCount", "Sessions created"],
+  ["costPerSessionUsd", "$ per session"],
+  ["costPerPrUsd", "Cost / PR"],
+  ["costPerMergedPrUsd", "Cost / merged PR"],
+]
+
+const SESSION_SORT_OPTIONS: Array<[SessionSortKey, string]> = [
+  ["spendUsd", "Spend"],
+  ["prs", "Pull requests"],
+  ["costPerPrUsd", "Cost / PR"],
+  ["costPerMergedPrUsd", "Cost / merged"],
+  ["createdAt", "Created"],
+]
+
+/** Sorting for the phone, where rows are cards and the column headers that sort on desktop are not shown. */
+function PhoneSort<Key extends string>({ options, value, dir, onSelect, onFlip }: {
+  options: Array<[Key, string]>
+  value: Key
+  dir: "desc" | "asc"
+  onSelect: (key: Key) => void
+  onFlip: () => void
+}) {
+  const byDate = value === "createdAt"
+  const order = dir === "desc" ? (byDate ? "Newest first" : "Highest first") : (byDate ? "Oldest first" : "Lowest first")
+  return (
+    <div className="an-phone-sort">
+      <select className="an-select" aria-label="Sort by" value={value} onChange={e => onSelect(e.target.value as Key)}>
+        {options.map(([key, label]) => <option key={key} value={key}>Sort by {label.toLowerCase()}</option>)}
+      </select>
+      <button type="button" className="an-sort-dir" onClick={onFlip}>
+        {dir === "desc" ? <ArrowDown size={15} aria-hidden /> : <ArrowUp size={15} aria-hidden />}
+        {order}
+      </button>
+    </div>
+  )
+}
+
 function SizeDistributionBar({
   counts,
   expanded,
@@ -239,24 +282,40 @@ function StackedSpendChart({
   selectedFeature: UsageAnalyticsFeature | ""
 }) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null)
+  const [containerWidth, setContainerWidth] = useState<number | null>(null)
+  const wrapRef = useRef<HTMLDivElement | null>(null)
   const visibleFeatures = selectedFeature ? [selectedFeature] : USAGE_ANALYTICS_FEATURES
 
-  const width = 920
-  const height = 248
-  const padLeft = 56
-  const padRight = 60
-  const padTop = 16
-  const padBottom = 34
-  const plotW = width - padLeft - padRight
-  const plotH = height - padTop - padBottom
+  // Draw at the width on screen, so the axis text is not scaled down with the chart on a phone.
+  useEffect(() => {
+    const wrap = wrapRef.current
+    if (!wrap || typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(entries => {
+      const measured = entries[0]?.contentRect.width
+      if (measured) setContainerWidth(Math.round(measured))
+    })
+    observer.observe(wrap)
+    return () => observer.disconnect()
+  }, [])
+
+  // A day picked by tap belongs to the range it was picked in.
+  useEffect(() => setHoveredIndex(null), [daily])
+
+  const layout = usageChartLayout(containerWidth, daily.length)
+  const { width, height, padLeft, padRight, padTop, plotW, plotH, slotW, barW, labelInterval } = layout
 
   const maxDaily = Math.max(...daily.map(d => d.spendUsd), 1)
   const maxCumulative = Math.max(...daily.map(d => d.cumulativeSpendUsd), maxDaily, 1)
-  const slotW = daily.length > 0 ? plotW / daily.length : plotW
-  const barW = Math.max(4, Math.min(24, slotW * 0.68))
 
-  const labelInterval = daily.length <= 10 ? 1 : daily.length <= 31 ? 4 : 12
-  const activePoint = hoveredIndex !== null ? daily[hoveredIndex] : daily[daily.length - 1]
+  // A finger has no hover, so the day follows the pointer and stays selected after a tap.
+  const selectAt = (event: React.PointerEvent<SVGSVGElement>) => {
+    const box = event.currentTarget.getBoundingClientRect()
+    const index = usageChartIndexAt(event.clientX - box.left, box.width, layout, daily.length)
+    if (index !== null) setHoveredIndex(index)
+    else if (event.pointerType === "mouse") setHoveredIndex(null)
+  }
+  const shownIndex = hoveredIndex !== null && hoveredIndex < daily.length ? hoveredIndex : null
+  const activePoint = shownIndex !== null ? daily[shownIndex] : daily[daily.length - 1]
 
   const cumulativePath = daily.map((point, index) => {
     const x = padLeft + index * slotW + slotW / 2
@@ -267,13 +326,15 @@ function StackedSpendChart({
   const yTicks = [0, 0.25, 0.5, 0.75, 1]
 
   return (
-    <div className="an-chart-wrap">
+    <div className="an-chart-wrap" ref={wrapRef}>
       <svg
         className="an-chart-svg"
         viewBox={`0 0 ${width} ${height}`}
         role="img"
         aria-label="Daily spend by software factory area with cumulative spend line"
-        onMouseLeave={() => setHoveredIndex(null)}
+        onPointerDown={selectAt}
+        onPointerMove={selectAt}
+        onPointerLeave={event => { if (event.pointerType === "mouse") setHoveredIndex(null) }}
       >
         {yTicks.map(tick => {
           const y = padTop + plotH * (1 - tick)
@@ -292,15 +353,11 @@ function StackedSpendChart({
 
         {daily.map((point, index) => {
           const x = padLeft + index * slotW + (slotW - barW) / 2
-          const isHovered = hoveredIndex === index
+          const isHovered = shownIndex === index
           let stackedHeight = 0
 
           return (
-            <g
-              key={point.date}
-              className={`an-chart-col${isHovered ? " hovered" : ""}`}
-              onMouseEnter={() => setHoveredIndex(index)}
-            >
+            <g key={point.date} className={`an-chart-col${isHovered ? " hovered" : ""}`}>
               <rect
                 x={padLeft + index * slotW}
                 y={padTop}
@@ -323,11 +380,11 @@ function StackedSpendChart({
                     width={barW}
                     height={segH}
                     fill={FEATURE_META[feature].color}
-                    rx={1.5}
+                    rx={Math.min(1.5, barW / 2)}
                   />
                 )
               })}
-              {(index === daily.length - 1 || (index % labelInterval === 0 && daily.length - 1 - index >= Math.ceil(labelInterval / 2))) && (
+              {showsUsageChartLabel(index, daily.length, labelInterval) && (
                 <text
                   x={padLeft + index * slotW + slotW / 2}
                   y={height - 10}
@@ -344,10 +401,10 @@ function StackedSpendChart({
         {daily.length > 1 && (
           <path d={cumulativePath} fill="none" className="an-cumulative-line" />
         )}
-        {hoveredIndex !== null && daily[hoveredIndex] && (
+        {shownIndex !== null && daily[shownIndex] && (
           <circle
-            cx={padLeft + hoveredIndex * slotW + slotW / 2}
-            cy={padTop + plotH - (daily[hoveredIndex].cumulativeSpendUsd / maxCumulative) * plotH}
+            cx={padLeft + shownIndex * slotW + slotW / 2}
+            cy={padTop + plotH - (daily[shownIndex].cumulativeSpendUsd / maxCumulative) * plotH}
             r={3.5}
             className="an-cumulative-dot"
           />
@@ -399,6 +456,7 @@ export default function UsageAnalyticsPanel({
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const phone = usePhone()
 
   const activeRequestRef = useRef<AbortController | null>(null)
   const requestSeqRef = useRef(0)
@@ -766,9 +824,17 @@ export default function UsageAnalyticsPanel({
                     placeholder={tab === "users" ? "Search users or emails..." : "Search sessions, features, PRs..."}
                   />
                 )}
+                {phone && tab === "users" && (
+                  <PhoneSort options={USER_SORT_OPTIONS} value={userSortBy} dir={userSortDir}
+                    onSelect={toggleUserSort} onFlip={() => setUserSortDir(d => d === "desc" ? "asc" : "desc")} />
+                )}
+                {phone && tab === "sessions" && (
+                  <PhoneSort options={SESSION_SORT_OPTIONS} value={sessionSortBy} dir={sessionSortDir}
+                    onSelect={toggleSessionSort} onFlip={() => setSessionSortDir(d => d === "desc" ? "asc" : "desc")} />
+                )}
               </div>
 
-              {tab === "users" && expandSizeLegend && (
+              {tab === "users" && (expandSizeLegend || (phone && filteredUsers.length > 0)) && (
                 <div className="an-size-legend" role="note">
                   <span className="an-size-legend-title">Session size (Gateway spend):</span>
                   {USAGE_SESSION_SIZE_BUCKETS.map(key => (
@@ -849,16 +915,16 @@ export default function UsageAnalyticsPanel({
                               <strong>{userRow.name}</strong>
                               {userRow.teamLabel && <span className="an-sub-inline">{userRow.teamLabel}</span>}
                             </td>
-                            <td className="num strong">{formatUsd(userRow.spendUsd)}</td>
-                            <td className="num">{userRow.sessionsCount.toLocaleString("en-US")}</td>
-                            <td className="num">{formatUsd(userRow.costPerSessionUsd)}</td>
-                            <td className="num">{formatUsd(userRow.costPerPrUsd)}</td>
-                            <td className="num strong">{formatUsd(userRow.costPerMergedPrUsd)}</td>
-                            <td className="an-size-col">
-                              <SizeDistributionBar counts={userRow.sessionsBySize} expanded={expandSizeLegend} />
+                            <td className="num strong an-lead-stat" data-label="Total cost">{formatUsd(userRow.spendUsd)}</td>
+                            <td className="num" data-label="Sessions created">{userRow.sessionsCount.toLocaleString("en-US")}</td>
+                            <td className="num" data-label="$ per session">{formatUsd(userRow.costPerSessionUsd)}</td>
+                            <td className="num" data-label="Cost / PR">{formatUsd(userRow.costPerPrUsd)}</td>
+                            <td className="num strong" data-label="Cost / merged PR">{formatUsd(userRow.costPerMergedPrUsd)}</td>
+                            <td className="an-size-col" data-label="Sessions by size">
+                              <SizeDistributionBar counts={userRow.sessionsBySize} expanded={expandSizeLegend || phone} />
                             </td>
-                            <td className="an-size-col">
-                              <SizeDistributionBar counts={userRow.mergedPrSessionsBySize} expanded={expandSizeLegend} />
+                            <td className="an-size-col" data-label="Sessions with merged PRs by size">
+                              <SizeDistributionBar counts={userRow.mergedPrSessionsBySize} expanded={expandSizeLegend || phone} />
                             </td>
                           </tr>
                         ))}
@@ -930,19 +996,19 @@ export default function UsageAnalyticsPanel({
                                 </span>
                               )}
                             </td>
-                            <td>
+                            <td data-label="Area">
                               <span className="an-area-pill">
                                 <i style={{ backgroundColor: FEATURE_META[session.feature].color }} />
                                 {FEATURE_META[session.feature].label}
                               </span>
                             </td>
-                            <td>
+                            <td data-label="User">
                               <div className="an-user-cell">
                                 <span>{session.userName}</span>
                                 {session.teamLabel && <span className="an-sub">{session.teamLabel}</span>}
                               </div>
                             </td>
-                            <td>
+                            <td className="an-wide-cell" data-label="Harness / Model">
                               <div className="an-harness-cell">
                                 <span className="an-harness-badge">
                                   <HarnessLogo harnessId={session.harnessId} size={13} />
@@ -951,7 +1017,7 @@ export default function UsageAnalyticsPanel({
                                 <span className="an-sub an-mono">{session.modelId}</span>
                               </div>
                             </td>
-                            <td>
+                            <td className="an-wide-cell" data-label="Pull requests">
                               {session.prs.length === 0 ? (
                                 <span className="an-empty-cell">--</span>
                               ) : (
@@ -973,10 +1039,10 @@ export default function UsageAnalyticsPanel({
                                 </div>
                               )}
                             </td>
-                            <td className="num strong">{formatUsd(session.spendUsd)}</td>
-                            <td className="num">{formatUsd(session.costPerPrUsd)}</td>
-                            <td className="num strong">{formatUsd(session.costPerMergedPrUsd)}</td>
-                            <td className="num">{formatLocalDate(session.createdAt)}</td>
+                            <td className="num strong" data-label="Spend">{formatUsd(session.spendUsd)}</td>
+                            <td className="num" data-label="Cost / PR">{formatUsd(session.costPerPrUsd)}</td>
+                            <td className="num strong" data-label="Cost / merged">{formatUsd(session.costPerMergedPrUsd)}</td>
+                            <td className="num" data-label="Created">{formatLocalDate(session.createdAt)}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -1005,16 +1071,16 @@ export default function UsageAnalyticsPanel({
                         <tbody>
                           {data.models.map(model => (
                             <tr key={model.modelId}>
-                              <td>
+                              <td className="an-wide-cell">
                                 <div className="an-user-cell">
                                   <span className="an-mono">{model.modelId}</span>
                                   <span className="an-sub">{model.provider}</span>
                                 </div>
                               </td>
-                              <td className="num">{model.sessionsCount}</td>
-                              <td className="num">{formatCompactNumber(model.totalTokens)}</td>
-                              <td className="num strong">{formatUsd(model.spendUsd)}</td>
-                              <td className="num">{formatPercent(model.shareOfSpend)}</td>
+                              <td className="num" data-label="Sessions">{model.sessionsCount}</td>
+                              <td className="num" data-label="Tokens">{formatCompactNumber(model.totalTokens)}</td>
+                              <td className="num strong" data-label="Spend">{formatUsd(model.spendUsd)}</td>
+                              <td className="num" data-label="Share">{formatPercent(model.shareOfSpend)}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -1040,16 +1106,16 @@ export default function UsageAnalyticsPanel({
                         <tbody>
                           {data.harnesses.map(harness => (
                             <tr key={harness.harnessId}>
-                              <td>
+                              <td className="an-wide-cell">
                                 <span className="an-harness-badge">
                                   <HarnessLogo harnessId={harness.harnessId} size={13} />
                                   {harness.harnessId}
                                 </span>
                               </td>
-                              <td className="num">{harness.sessionsCount}</td>
-                              <td className="num">{harness.prsCreatedCount} ({harness.prsMergedCount} merged)</td>
-                              <td className="num strong">{formatUsd(harness.spendUsd)}</td>
-                              <td className="num">{formatUsd(harness.costPerPrUsd)}</td>
+                              <td className="num" data-label="Sessions">{harness.sessionsCount}</td>
+                              <td className="num" data-label="PRs">{harness.prsCreatedCount} ({harness.prsMergedCount} merged)</td>
+                              <td className="num strong" data-label="Spend">{formatUsd(harness.spendUsd)}</td>
+                              <td className="num" data-label="Cost / PR">{formatUsd(harness.costPerPrUsd)}</td>
                             </tr>
                           ))}
                         </tbody>
