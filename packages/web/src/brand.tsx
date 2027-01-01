@@ -1,6 +1,6 @@
 import type { ComponentProps } from "react"
 import { Tooltip } from "radix-ui"
-import mark from "./assets/moyai-mark.png"
+import mark from "./assets/moyai-mark-184.png"
 import "./brand.css"
 
 export function MoyaiBrand({ onClick, compact, ...props }: ComponentProps<"button"> & { compact?: boolean }) {
