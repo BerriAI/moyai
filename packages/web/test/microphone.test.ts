@@ -123,6 +123,17 @@ test("only one microphone is kept, so none is left open unseen", async t => {
   assert.deepEqual(page.opened.map(track => track.readyState), ["live", "ended"])
 })
 
+test("when the browser ends the kept microphone for a newer one, the newer one is kept", async t => {
+  const page = tab(t, safari)
+  const [recording, call] = [await openMicrophone(), await openMicrophone()]
+  closeMicrophone(recording)
+  page.opened[0].muted = true
+  closeMicrophone(call)
+  assert.deepEqual(page.opened.map(track => track.readyState), ["ended", "live"])
+  assert.equal(await openMicrophone(), call)
+  assert.equal(page.asked, 2)
+})
+
 test("a browser with no microphone to give refuses, as it did before", async t => {
   tab(t, safari)
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: { vendor: safari } })

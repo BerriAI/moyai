@@ -36,7 +36,12 @@ export async function openMicrophone(): Promise<MediaStream> {
 
 /** Done with the microphone. Every call and recording hands back the stream it opened, exactly once. */
 export function closeMicrophone(mic: MediaStream) {
-  if (kept || document.hidden || !forgetsConsent() || !usable(mic)) return stop(mic)
+  // A call started over a recording opens a second microphone, and the browser may end the first. The one kept is
+  // one that still works.
+  if (kept && !usable(kept)) stop(kept)
+  else if (kept) return stop(mic)
+  kept = undefined
+  if (document.hidden || !forgetsConsent() || !usable(mic)) return stop(mic)
   for (const track of mic.getAudioTracks()) track.enabled = false
   kept = mic
   document.addEventListener("visibilitychange", letGo)
