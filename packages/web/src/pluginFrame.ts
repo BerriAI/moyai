@@ -56,7 +56,10 @@ export function isPluginReady(value: unknown): value is PluginReady {
 /**
  * The Content-Security-Policy header the plugin origin sends with every plugin page. `sandbox` keeps the page
  * on an opaque origin even when it is opened in a tab, and only the app may frame it. It loads its own files
- * and nothing else, and it can send nothing to the network.
+ * and nothing else, and fetch, XHR, WebSocket, beacons and forms are refused.
+ *
+ * This is not a full seal. No header stops WebRTC: Chrome ignores the CSP `webrtc` directive, so a plugin can
+ * still open a peer connection and send out what it was given. Grant a plugin only data it may share.
  */
 export function pluginContentPolicy(appOrigin: string) {
   return `sandbox allow-scripts; default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors ${appOrigin}`
@@ -134,6 +137,8 @@ export function connectPluginFrame(frame: () => Window | null | undefined, initi
     answered = true
     const channel = new MessageChannel()
     port = channel.port1
+    // The contract has no message from the frame on this port. Read and drop whatever arrives, so it cannot pile up.
+    port.onmessage = () => {}
     // An opaque origin cannot be named as the target. This message carries only the port.
     target.postMessage({ moyai: "plugin.connect", v: pluginProtocol } satisfies PluginConnect, "*", [channel.port2])
     port.postMessage({ type: "data", data } satisfies PluginDataMessage)

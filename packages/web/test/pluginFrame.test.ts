@@ -148,6 +148,8 @@ test("the app connects only to its own sandboxed frame", async () => {
   assert.equal(sent[0].ports.length, 1)
   assert.deepEqual(await received(sent[0].ports[0]), { type: "data", data: one })
 
+  // Whatever the frame writes to its port is read and dropped; the app's side keeps working.
+  for (let i = 0; i < 50; i++) sent[0].ports[0].postMessage({ moyai: "plugin.token", flood: "x".repeat(1000) })
   connection.send(two)
   assert.deepEqual(await received(sent[0].ports[0]), { type: "data", data: two })
   assert.equal(sent.length, 1, "later data travels on the channel, never on the window")
