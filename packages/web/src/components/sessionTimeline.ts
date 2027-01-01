@@ -264,6 +264,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     if (!drafts.has(entry.tools)) drafts.add(entry.tools = [...entry.tools])
     return entry.tools
   }
+  // The newest event read so far. Earlier history loads after the latest events, and this tells the two apart.
+  let latestSeq = 0
 
   function insert(key: string, entry: Entry) {
     const prior = tail && items.get(tail)
@@ -345,6 +347,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
 
   function append(event: SessionEvent) {
     const { kind, payload, runId } = event
+    if (event.seq > latestSeq) latestSeq = event.seq
     let taskStartedAt: string | undefined
     if (kind === "user_message" && payload.automatic === true) {
       if (runId && payload.scheduled === true) scheduledRuns.add(runId)
@@ -619,7 +622,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       if (Array.isArray(entry)) entry.forEach(place)
       else place(entry)
     }
-    return { items: placed, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
+    return { items: placed, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn, latestSeq,
       compactions: new Map(compactions), runTimes: new Map(runTimes), scheduledRuns: new Set(scheduledRuns), runQueueStates: new Map(runQueueStates) }
   }
   return { append, snapshot }

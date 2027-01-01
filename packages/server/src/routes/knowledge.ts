@@ -90,6 +90,12 @@ function withinBudget<T>(read: (budget: AbortSignal) => Promise<T>, budgetMs: nu
 /** Why a turn that should have gateway memory starts without it. Safe to record: a fixed word, never gateway text. */
 export type KnowledgeUnavailable = "budget_exceeded" | "sign_in_required" | "denied" | "not_provisioned" | "space_missing" | "unreachable"
 
+/**
+ * Why a turn's knowledge connector refused a request mid-turn. The turn's grant is no longer live, its bot
+ * changed, the turn is no longer offered memory, or the lookup failed. Safe to record for the same reason.
+ */
+type KnowledgeRefusal = "grant_inactive" | "bot_changed" | "not_offered" | KnowledgeUnavailable
+
 function unavailableReason(error: unknown): KnowledgeUnavailable {
   if (error instanceof BudgetExceeded) return "budget_exceeded"
   if (error instanceof SignInRequired) return "sign_in_required"
@@ -278,10 +284,21 @@ export function registerKnowledge(app: FastifyInstance, config: AppConfig, gatew
   app.post<{ Params: { runId: string } }>("/api/internal/knowledge/:runId", async (request, reply) => {
     const grant = internalMcpGrant(config, "knowledge", request.params.runId, request.headers.authorization)
     if (!grant?.revision) return reply.code(401).send()
+    // Every refusal below reaches the caller as the same empty 403, so the span names which one it was.
+    const refuse = (reason: KnowledgeRefusal) => {
+      trace.getActiveSpan()?.setAttribute("moyai.knowledge.outcome", reason)
+      return reply.code(403).send()
+    }
     const live = await activeCredentialGrant(store, grant)
-    if (!live || grant.botId !== (live.session.botId ?? null)) return reply.code(403).send()
-    const access = await forRun(store, gateway, live.session, live.run, grant.revision).catch(() => null)
-    if (!access) return reply.code(403).send()
+    if (!live) return refuse("grant_inactive")
+    if (grant.botId !== (live.session.botId ?? null)) return refuse("bot_changed")
+    let access
+    try {
+      access = await forRun(store, gateway, live.session, live.run, grant.revision)
+    } catch (error) {
+      return refuse(unavailableReason(error))
+    }
+    if (!access) return refuse("not_offered")
     return serveMcp(tools(access.knowledge, await alwaysOn(store, live.session, live.run)), request, reply)
   })
 
