@@ -92,6 +92,9 @@ export function registerTalkRoutes(
   app.put(settingsPath, settings)
 
   async function talk(request: FastifyRequest, reply: FastifyReply, sessionId?: string) {
+    // A tap taken back closes the request. It is watched from the start, so a call is then not opened.
+    const gone = new AbortController()
+    reply.raw.once("close", () => gone.abort())
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
     const model = (await speechModels(user.id, "talk")).talk
@@ -105,7 +108,7 @@ export function registerTalkRoutes(
     reply.header("cache-control", "private, no-store")
     // Looked up while the gateway is asked, so remembering the call adds one write to starting it.
     const key = usedKey(user).catch(() => undefined)
-    const answer = await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title, config.voiceEnv))
+    const answer = await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title, config.voiceEnv), gone.signal)
     // The gateway answered, so the call has started. Only the first one is written, and a call is never lost to it
     // or held up by it: a slow database gets half a second before the answer goes out, and finishes the write after.
     const written = key.then(found => found ? store.initSetting(found, { at: new Date().toISOString() }) : undefined).catch(() => {})
