@@ -16,6 +16,20 @@ function repoKey(repoUrl: string): string {
   return repoUrl.replace(/\/+$/, "").replace(/\.git$/, "")
 }
 
+/**
+ * Git settings for fetching plugin code: a source that redirects is refused, not followed. The
+ * setting is added after any `GIT_CONFIG_*` entries the server already runs with, so those are kept.
+ */
+export function pluginGitEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const existing = Number.parseInt(env.GIT_CONFIG_COUNT ?? "", 10)
+  const index = Number.isInteger(existing) && existing > 0 ? existing : 0
+  return {
+    GIT_CONFIG_COUNT: String(index + 1),
+    [`GIT_CONFIG_KEY_${index}`]: "http.followRedirects",
+    [`GIT_CONFIG_VALUE_${index}`]: "false",
+  }
+}
+
 const InstalledPluginsSchema = z.object({ plugins: z.array(InstalledMoyaiPluginSchema) })
 
 export interface PluginHostOptions {
@@ -36,7 +50,8 @@ export class PluginHost {
 
   constructor(private readonly store: Store, options: PluginHostOptions = {}) {
     this.sdkVersion = options.sdkVersion ?? MOYAI_SDK_VERSION
-    this.loader = options.loader ?? new GitPluginLoader()
+    // An allowed source must not be able to hand the fetch on to another repository.
+    this.loader = options.loader ?? new GitPluginLoader({ env: pluginGitEnv() })
     this.allowSource = options.allowSource ?? (() => false)
   }
 
@@ -53,7 +68,12 @@ export class PluginHost {
         { statusCode: 403 },
       )
     }
+    const before = await this.list()
     const loaded = await this.loader.loadMoyaiPlugin(input)
+    // The loader can rewrite the URL it was given. The one that is stored and fetched at start is checked too.
+    if (!this.allowSource(loaded.repoUrl)) {
+      throw Object.assign(new Error("This server does not allow plugins from that repository."), { statusCode: 403 })
+    }
     this.requireSdk(loaded)
     // The loader can only fetch a pin back by a 40-character commit ID, so a pin it could never load is refused here.
     if (!/^[0-9a-f]{40}$/.test(loaded.commitSha)) {
@@ -68,6 +88,11 @@ export class PluginHost {
           new Error(`Plugin '${existing.id}' is already installed from ${existing.repoUrl}. Remove it before installing another plugin with the same ID.`),
           { statusCode: 409 },
         )
+      }
+      // The fetch ran outside the lock. If this plugin was installed, moved or removed meanwhile, that change wins.
+      const seen = before.find(plugin => plugin.id === loaded.manifest.id)?.updatedAt ?? null
+      if ((existing?.updatedAt ?? null) !== seen) {
+        throw Object.assign(new Error(`Plugin '${loaded.manifest.id}' changed while it was being installed. Try again.`), { statusCode: 409 })
       }
       const now = new Date().toISOString()
       const plugin: InstalledMoyaiPlugin = {

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict"
+import { createServer } from "node:http"
+import type { AddressInfo } from "node:net"
 import { afterEach, describe, it } from "node:test"
 import { MemoryStore } from "../db/store.js"
 import { GitPluginLoader } from "./git-plugin-loader.js"
 import { commitFiles, GOOD_ENTRY, makePluginRepo, pluginManifest, removeTempDirs } from "./moyai-plugin-repo.fixture.js"
-import { MOYAI_PLUGINS_SETTING_KEY, PluginHost } from "./plugin-host.js"
+import { MOYAI_PLUGINS_SETTING_KEY, PluginHost, pluginGitEnv } from "./plugin-host.js"
 
 afterEach(removeTempDirs)
 
@@ -94,6 +96,70 @@ describe("PluginHost install list", () => {
     await assert.rejects(onlyAcme.install({ repoUrl: "https://github.com/other/plugin" }, "admin-1"), forbidden)
     await assert.rejects(onlyAcme.install({ repoUrl: "https://github.com/acme/plugin" }, "admin-1"), /the loader must not run/)
     assert.equal(await store.getSetting(MOYAI_PLUGINS_SETTING_KEY), null)
+  })
+
+  it("does not undo a removal or an install that finished while it was fetching", async () => {
+    const repo = makePluginRepo({ "moyai-plugin.yaml": pluginManifest("racy"), "index.mjs": GOOD_ENTRY })
+    const store = new MemoryStore()
+    const host = new PluginHost(store, ANY_SOURCE)
+    await host.install({ repoUrl: repo.url }, "admin-1")
+    const conflict = (error: Error & { statusCode?: number }) => error.statusCode === 409 && /changed while it was being installed/.test(error.message)
+    const slow = (during: () => Promise<unknown>) => {
+      const loader = new GitPluginLoader()
+      const load = loader.loadMoyaiPlugin.bind(loader)
+      loader.loadMoyaiPlugin = async input => {
+        const loaded = await load(input)
+        await during()
+        return loaded
+      }
+      return new PluginHost(store, { ...ANY_SOURCE, loader })
+    }
+    await assert.rejects(slow(() => host.remove("racy")).install({ repoUrl: repo.url }, "admin-2"), conflict)
+    assert.deepEqual(await host.list(), [])
+
+    await host.install({ repoUrl: repo.url }, "admin-1")
+    await assert.rejects(slow(() => host.install({ repoUrl: repo.url }, "admin-3")).install({ repoUrl: repo.url }, "admin-2"), conflict)
+    assert.equal((await host.list())[0]!.installedBy, "admin-3")
+
+    // Two first installs of the same plugin at once: the one that finishes second is told to try again.
+    await host.remove("racy")
+    await assert.rejects(slow(() => host.install({ repoUrl: repo.url }, "admin-4")).install({ repoUrl: repo.url }, "admin-5"), conflict)
+    assert.equal((await host.list())[0]!.installedBy, "admin-4")
+  })
+
+  it("checks the repository the loader will store, and refuses redirects by default", async () => {
+    const store = new MemoryStore()
+    const rewriting = new GitPluginLoader()
+    const repo = makePluginRepo({ "moyai-plugin.yaml": pluginManifest("rewritten"), "index.mjs": GOOD_ENTRY })
+    rewriting.loadMoyaiPlugin = async () => ({ ...await new GitPluginLoader().loadMoyaiPlugin({ repoUrl: repo.url }), repoUrl: "https://elsewhere.example/acme/tool" })
+    const onlyGiven = new PluginHost(store, { sdkVersion: "2.0.0", loader: rewriting, allowSource: url => url === "https://github.com/acme/tool" })
+    await assert.rejects(onlyGiven.install({ repoUrl: "https://github.com/acme/tool" }, "admin-1"), (error: Error & { statusCode?: number }) => error.statusCode === 403)
+    assert.equal(await store.getSetting(MOYAI_PLUGINS_SETTING_KEY), null)
+
+    assert.deepEqual(pluginGitEnv({}), { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.followRedirects", GIT_CONFIG_VALUE_0: "false" })
+    assert.deepEqual(
+      pluginGitEnv({ GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "http.proxy", GIT_CONFIG_VALUE_0: "http://proxy:3128", GIT_CONFIG_KEY_1: "http.followRedirects", GIT_CONFIG_VALUE_1: "true" }),
+      { GIT_CONFIG_COUNT: "3", GIT_CONFIG_KEY_2: "http.followRedirects", GIT_CONFIG_VALUE_2: "false" },
+    )
+    for (const count of ["", "0", "-1", "many"]) assert.equal(pluginGitEnv({ GIT_CONFIG_COUNT: count }).GIT_CONFIG_COUNT, "1", count)
+
+    // The default loader is built with that setting: a host that answers with a redirect is not followed.
+    const hits: string[] = []
+    const server = createServer((request, response) => {
+      hits.push(request.url ?? "")
+      if (request.url?.startsWith("/moved/")) return void response.writeHead(404).end()
+      response.writeHead(302, { location: `/moved${request.url}` }).end()
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/acme/tool`
+      await assert.rejects(new PluginHost(store, ANY_SOURCE).install({ repoUrl: url }, "admin-1"), /Failed to fetch plugin repo/)
+      assert.deepEqual(hits.filter(hit => hit.startsWith("/moved/")), [])
+      await assert.rejects(new PluginHost(store, { ...ANY_SOURCE, loader: new GitPluginLoader() }).install({ repoUrl: url }, "admin-1"), /Failed to fetch plugin repo/)
+      assert.ok(hits.some(hit => hit.startsWith("/moved/")), "without the setting Git follows the redirect")
+    } finally {
+      server.close()
+    }
   })
 
   it("refuses a stored list it cannot read", async () => {
