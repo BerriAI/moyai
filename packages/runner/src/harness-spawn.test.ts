@@ -1,10 +1,12 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { it } from "node:test"
-import { HARNESS_SPAWN_IDS, harnessPrewarmProfile, harnessSpawnEnvironment, type HarnessSpawnContext } from "./harness-spawn.js"
+import {
+  HARNESS_SPAWN_IDS, harnessIdEnvironment, harnessPrewarmProfile, harnessSpawnEnvironment, type HarnessSpawnContext,
+} from "./harness-spawn.js"
 
 // The file itself, so a list written anywhere else cannot stand in for it.
-const catalog: { id: string; command: string; commandAliases?: string[] }[] =
+const catalog: { id: string; command: string; commandAliases?: string[]; defaults?: { env?: Record<string, string> } }[] =
   JSON.parse(readFileSync(new URL("../../shared/src/harnesses.json", import.meta.url), "utf8"))
 
 const context: HarnessSpawnContext = {
@@ -49,6 +51,24 @@ it("gives OpenCode a generated config unless the turn or the runner supplies one
     if (own === undefined) delete process.env.OPENCODE_CONFIG_CONTENT
     else process.env.OPENCODE_CONFIG_CONTENT = own
   }
+})
+
+it("gives Claude Code its MCP startup wait by the turn's harness id, on Moyai's gateway or a local sign-in only", () => {
+  const byId = (id: string, env: NodeJS.ProcessEnv, moyaiGateway: boolean, localHarnessAuth: boolean) =>
+    harnessIdEnvironment(id, env, { moyaiGateway, localHarnessAuth })
+  const wait = { BASE: "1", CLAUDE_CODE_MCP_STARTUP_WAIT_MS: "500" }
+  assert.deepEqual(byId("claude-code", { BASE: "1" }, true, false), wait)
+  assert.deepEqual(byId("claude-code", { BASE: "1" }, false, true), wait)
+  assert.deepEqual(byId("claude-code", { BASE: "1" }, false, false), { BASE: "1" })
+  // A value the turn or the runner already set is kept, an empty one included.
+  for (const set of ["2000", ""]) {
+    assert.deepEqual(byId("claude-code", { CLAUDE_CODE_MCP_STARTUP_WAIT_MS: set }, true, true), { CLAUDE_CODE_MCP_STARTUP_WAIT_MS: set })
+  }
+  for (const id of ["codex", "hermes", "custom", "claude-code-acp", "not-a-harness", "__proto__", "constructor"]) {
+    assert.deepEqual(byId(id, { BASE: "1" }, true, true), { BASE: "1" }, id)
+  }
+  // The catalog's own launch defaults never set it, so where the check sits among them does not matter.
+  for (const entry of catalog) assert.equal(entry.defaults?.env?.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, undefined, entry.id)
 })
 
 it("leaves a command that is not a harness exactly as it was given", () => {

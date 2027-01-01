@@ -35,7 +35,22 @@ type HarnessSpawn = {
   env?: (env: NodeJS.ProcessEnv, context: HarnessSpawnContext) => NodeJS.ProcessEnv
   // Called for a process started before any turn, with the environment it would be spawned with.
   prewarmProfile?: (env: NodeJS.ProcessEnv, model: string, gatewayUrl: string) => HarnessProfile | undefined
+  // Variables that follow the harness id a turn names, whatever command it launches, and that
+  // a harness keeping its own sign-in gets too.
+  idEnv?: (env: NodeJS.ProcessEnv, context: HarnessIdContext) => NodeJS.ProcessEnv
 }
+
+type HarnessIdContext = {
+  // The gateway is Moyai's own, not a provider the caller pointed the turn at.
+  moyaiGateway: boolean
+  // The harness keeps its own sign-in, provider and model.
+  localHarnessAuth: boolean
+}
+
+// Claude Code holds the first model request this long while MCP servers connect. It covers
+// Moyai's own servers; a slower gateway keeps connecting while the model works, and
+// Claude Code tells the model to search for those tools.
+export const DEFAULT_MCP_STARTUP_WAIT_MS = "500"
 
 function isClaudeModel(model: string) {
   return /^anthropic\/|(?:^|[/.])claude-/i.test(model)
@@ -211,6 +226,11 @@ function hermesRelayProfile(env: NodeJS.ProcessEnv, model: string, gatewayUrl: s
 
 // What starting each built-in harness takes beyond its command line, keyed by its id in harnesses.json.
 const SPAWN: Record<string, HarnessSpawn> = {
+  "claude-code": {
+    idEnv: (env, { moyaiGateway, localHarnessAuth }) =>
+      (localHarnessAuth || moyaiGateway) && env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined
+        ? { ...env, CLAUDE_CODE_MCP_STARTUP_WAIT_MS: DEFAULT_MCP_STARTUP_WAIT_MS } : env,
+  },
   codex: {
     env: (env, { model, moyaiGateway, relay }) => {
       if (moyaiGateway) env.CODEX_CONFIG = codexContextConfig(env.CODEX_CONFIG, model)
@@ -255,6 +275,14 @@ export const HARNESS_SPAWN_IDS = Object.keys(SPAWN)
 function spawnFor(command: string): HarnessSpawn | undefined {
   const id = harnessForCommand(command)?.id
   return id !== undefined && Object.hasOwn(SPAWN, id) ? SPAWN[id] : undefined
+}
+
+/**
+ * The environment with the variables the turn's harness id brings. A turn's id and command can
+ * disagree, and these have always followed the id, so this does not look the command up.
+ */
+export function harnessIdEnvironment(harnessId: string, env: NodeJS.ProcessEnv, context: HarnessIdContext): NodeJS.ProcessEnv {
+  return (Object.hasOwn(SPAWN, harnessId) ? SPAWN[harnessId].idEnv?.(env, context) : undefined) ?? env
 }
 
 /** The environment the harness this command launches starts with, given the one every harness gets. */

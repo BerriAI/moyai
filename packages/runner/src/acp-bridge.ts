@@ -33,7 +33,7 @@ import { invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readBu
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
 import { harnessForCommand, harnessInvocation } from "./harness-launch.js"
 import {
-  codexContextConfig, generatedPiAgentDirectory, harnessPrewarmProfile, harnessSpawnEnvironment, openCodeModelId, piModelId,
+  codexContextConfig, generatedPiAgentDirectory, harnessIdEnvironment, harnessPrewarmProfile, harnessSpawnEnvironment, openCodeModelId, piModelId,
   usesOpenCodeConfig, type HarnessProfile,
 } from "./harness-spawn.js"
 import type { InputImage } from "./attachments.js"
@@ -923,11 +923,8 @@ function spawnEnvironment(
   if (localHarnessAuth) {
     // The existing CLI's HOME, credentials, provider and selected model remain its own.
     // Moyai supplies tool integration without changing the harness's authentication.
-    return {
-      ...env, ...defaults, ...cgroupConcurrencyEnv(readCgroupCpuQuota(), env),
-      ...(harness.id === "claude-code" && env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined
-        ? { CLAUDE_CODE_MCP_STARTUP_WAIT_MS: DEFAULT_MCP_STARTUP_WAIT_MS } : {}),
-    }
+    return harnessIdEnvironment(harness.id, { ...env, ...defaults, ...cgroupConcurrencyEnv(readCgroupCpuQuota(), env) },
+      { moyaiGateway, localHarnessAuth })
   }
   const spawnEnv: NodeJS.ProcessEnv = {
     ...env,
@@ -937,16 +934,9 @@ function spawnEnvironment(
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
   }
-  if (harness.id === "claude-code" && moyaiGateway && spawnEnv.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined) {
-    spawnEnv.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = DEFAULT_MCP_STARTUP_WAIT_MS
-  }
-  return harnessSpawnEnvironment(harness.command, spawnEnv, { model, gateway, gatewayKey, moyaiGateway, relay, ask, overrides })
+  return harnessSpawnEnvironment(harness.command, harnessIdEnvironment(harness.id, spawnEnv, { moyaiGateway, localHarnessAuth }),
+    { model, gateway, gatewayKey, moyaiGateway, relay, ask, overrides })
 }
-
-// Claude Code holds the first model request this long while MCP servers connect. It covers
-// Moyai's own servers; a slower gateway keeps connecting while the model works, and
-// Claude Code tells the model to search for those tools.
-const DEFAULT_MCP_STARTUP_WAIT_MS = "500"
 
 // The early attach is a serial gateway MCP handshake that often takes longer than 3s.
 // It runs to completion while no turn is waiting, so a turn that arrives after it
