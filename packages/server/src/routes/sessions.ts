@@ -45,6 +45,7 @@ import { pullRequestApprovalId } from "../credentials/github.js"
 import { GitHubAccessError } from "../github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
+import { keepTalkTurns } from "./talk.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -459,12 +460,14 @@ export function registerSessionRoutes(
       acting: Boolean(actingUser(request)),
     })
 
-    // A chat that could not be opened as asked, by its spoken turns or its first message, is not left behind.
+    // A chat this request made that could not be opened as asked, by its spoken turns or its first message, is not
+    // left behind. One that was already there, found again by its key, is never removed.
+    const made = !session.latestEventSeq
     const discard = () => store.withSession(session.id, async (tx, current) => {
-      if (current.latestEventSeq <= talk.length) await tx.deleteSession(session.id)
+      if (made && current.latestEventSeq <= talk.length) await tx.deleteSession(session.id)
     }).catch(() => {})
     try {
-      for (const turn of talk) await store.appendEvent(session.id, null, "talk_turn", turn)
+      await keepTalkTurns(store, session.id, talk)
     } catch (error) {
       await discard()
       throw error

@@ -28,8 +28,28 @@ it("opens a session with what was said on Home, so a call that asked for no work
     payload: { turns: [{ id: "item-4", role: "user", text: "Thanks." }] } })
   assert.equal(more.statusCode, 201)
   const detail = (await server.app.inject(`/api/sessions/${session.id}`)).json()
+  const ids = async () => (await server.store.listEvents(session.id)).filter(event => event.kind === "talk_turn").map(event => event.payload.id)
   assert.deepEqual(detail.events.filter((event: { kind: string }) => event.kind === "talk_turn")
     .map((event: { payload: { id: string } }) => event.payload.id), ["item-1", "item-2", "item-3", "item-4"])
+  // The same turns sent again, as after a lost answer, are not kept twice.
+  await server.app.inject({ method: "POST", url: `/api/sessions/${session.id}/talk/turns`, payload: { turns: [talk[2], { id: "item-4", role: "user", text: "Thanks." }] } })
+  assert.deepEqual(await ids(), ["item-1", "item-2", "item-3", "item-4"])
+})
+
+it("removes only a chat it made when the spoken turns cannot be kept", async t => {
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const append = server.store.appendEvent.bind(server.store)
+  let sessions = 0
+  server.store.appendEvent = async (sessionId, runId, kind, payload, options) => {
+    if (kind === "talk_turn" && payload.id === "item-3") throw new Error("storage refused it")
+    return append(sessionId, runId, kind, payload, options)
+  }
+  const before = (await server.store.listSessions("user-dev")).length
+  const failed = await server.app.inject({ method: "POST", url: "/api/sessions", payload: { talk } })
+  assert.notEqual(failed.statusCode, 201)
+  sessions = (await server.store.listSessions("user-dev")).length
+  assert.equal(sessions, before)
 })
 
 it("keeps a bot's chat and a backlog card free of spoken turns, and refuses turns it cannot read", async t => {

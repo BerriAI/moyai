@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
-import { TalkTurnsInputSchema } from "@moyai/shared"
+import { TalkTurnsInputSchema, type TalkTurn } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
 import { allowsAdminRoute } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
@@ -16,13 +16,23 @@ const SpeechInput = z.object({ talkModel: Model, dictationModel: Model }).strict
 const RECORDING_BYTES = 12 * 1024 * 1024
 
 /**
+ * Appends what was said to a session, in order. A turn the session already has is left alone, so a request that
+ * is sent again after its answer was lost adds nothing.
+ */
+export async function keepTalkTurns(store: Pick<Store, "appendEvent" | "lastPublication">, sessionId: string, turns: TalkTurn[]) {
+  for (const turn of turns) {
+    if (!await store.lastPublication(sessionId, "talk_turn", turn.id)) await store.appendEvent(sessionId, null, "talk_turn", turn)
+  }
+}
+
+/**
  * Speech for the composer. Talk trades the browser's WebRTC offer for a realtime model's answer,
  * and audio then flows between the browser and the model. Dictation turns one recording into text.
  * Work still goes through the session's own message route, so nothing here can start or steer a turn.
  * What was said is kept in the session as `talk_turn` events, which are only ever shown.
  */
 export function registerTalkRoutes(
-  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting" | "appendEvent">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
+  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting" | "appendEvent" | "lastPublication">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
 ) {
   const limited = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }
   // An admin's choice wins. Left blank, the gateway's own model list decides, so nothing has to be set.
@@ -87,13 +97,13 @@ export function registerTalkRoutes(
 
   // What was said in a call, in the order it was said. The session keeps it with the rest of its transcript.
   app.post<{ Params: { id: string } }>("/api/sessions/:id/talk/turns",
-    { bodyLimit: 524288, config: { rateLimit: { max: 120, timeWindow: "1 minute" } } }, async (request, reply) => {
+    { bodyLimit: 1048576, config: { rateLimit: { max: 120, timeWindow: "1 minute" } } }, async (request, reply) => {
       const user = getRequestUser(request, config)
       if (!user) return reply.code(401).send({ error: "Not authenticated" })
       const session = await store.getSession(request.params.id)
       if (!session || session.userId !== user.id || session.botId) return reply.code(404).send({ error: "Session not found" })
       const { turns } = TalkTurnsInputSchema.parse(request.body)
-      for (const turn of turns) await store.appendEvent(session.id, null, "talk_turn", turn)
+      await keepTalkTurns(store, session.id, turns)
       return reply.code(201).send({ ok: true })
     })
 
