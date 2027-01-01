@@ -13,6 +13,8 @@ import type { Goal, GoalState } from "../runtime/goals.js"
 import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import {
   SandboxPluginSchema,
+  GeneratedImageName,
+  SharedMediaName,
   slackVisibleText,
   toolActivity,
   type Approval,
@@ -165,6 +167,12 @@ function eventUpdatesActivity(kind: SessionEventKind, payload: Record<string, un
 function sidebarActivity(kind: SessionEventKind, payload: Record<string, unknown>) {
   if (kind === "tool_call") return toolActivity(payload)
   if (kind === "user_message") return null
+}
+
+/** The picture or video a session last showed, which its sidebar row shows small. */
+function sidebarProof(kind: SessionEventKind, payload: Record<string, unknown>) {
+  if (kind === "generated_image" && GeneratedImageName.safeParse(payload.name).success) return `images/${payload.name}`
+  if (kind === "shared_file" && SharedMediaName.safeParse(payload.name).success) return `media/${payload.name}`
 }
 
 // Project only the authored event text. Run prompts can include private thread context.
@@ -1773,14 +1781,16 @@ export class PostgresStore implements Store {
     // The row is locked before it is read, so the label this write replaces is the one it is compared with.
     const doing = sidebarActivity(kind, payload)
     const changed = doing === undefined ? sql`` : sql`, activity = ${doing}, activity_run_id = ${doing === null ? null : runId}`
-    const notify = message ? sql`true`
+    const proof = sidebarProof(kind, payload)
+    const shown = proof ? sql`, proof = ${proof}` : sql``
+    const notify = message || proof ? sql`true`
       : doing === undefined ? sql`false` : sql`(SELECT was FROM next) IS DISTINCT FROM ${doing}::text`
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
       WITH next AS (
         UPDATE sessions s SET latest_event_seq = s.latest_event_seq + 1,
-          ${activity} updated_at = now() ${preview} ${changed}
+          ${activity} updated_at = now() ${preview} ${changed} ${shown}
         FROM (SELECT id, activity FROM sessions WHERE id = ${sessionId} FOR UPDATE) prior
         WHERE s.id = prior.id
         RETURNING s.latest_event_seq, s.user_id, prior.activity AS was
@@ -1925,6 +1935,16 @@ export class PostgresStore implements Store {
       `)
     }
     if (copied.rowCount && kinds.includes("shared_file")) await this.media.copy(this.db, source.id, targetId)
+    // The copy does not go through appendEvent, so the linked session's sidebar row gets its still here.
+    if (copied.rowCount && (kinds.includes("generated_image") || kinds.includes("shared_file"))) {
+      await this.db.execute(sql`
+        UPDATE sessions SET proof = (
+          SELECT CASE kind WHEN 'generated_image' THEN 'images/' ELSE 'media/' END || (payload->>'name') FROM session_events
+          WHERE session_id = ${targetId} AND kind IN ('generated_image', 'shared_file') AND payload->>'name' IS NOT NULL
+          ORDER BY seq DESC LIMIT 1
+        ) WHERE id = ${targetId}
+      `)
+    }
     if (copied.rowCount) await this.updateSession(targetId, { latestEventSeq: copied.rowCount })
   }
 
@@ -3345,12 +3365,14 @@ export class MemoryStore implements Store {
     const doing = sidebarActivity(kind, payload)
     const changed = doing !== undefined && doing !== (session.activity ?? null)
     if (doing !== undefined) session.activity = doing
+    const proof = sidebarProof(kind, payload)
+    if (proof) session.proof = proof
     if (message) {
       this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
       session.needsYou = null
       session.nextSteps = null
     }
-    if (message || changed) this.notifyUserSessions(session.userId)
+    if (message || changed || proof) this.notifyUserSessions(session.userId)
     return evt
   }
   async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {
@@ -3384,7 +3406,9 @@ export class MemoryStore implements Store {
         payload = { ...payload, handoffCompleted: true }
       }
       transcript.push({ ...event, id: `${targetId}:${event.seq}`, sessionId: targetId, runId: null, seq, payload })
+      target.proof = sidebarProof(event.kind, payload) ?? target.proof
     }
+    if (target.proof) this.notifyUserSessions(target.userId)
   }
 
   async latestSwitch(sessionId: string) {
