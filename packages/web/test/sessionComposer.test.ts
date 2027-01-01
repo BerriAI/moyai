@@ -672,6 +672,43 @@ test("a long conversation ends up with its whole history in order, after drawing
   assert.deepEqual(shown, events.map(event => event.payload.text))
 })
 
+test("history arriving above keeps the reader's place when the page has moved the conversation in the meantime", async t => {
+  const { window, container, render, createSessionTimeline } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "long-place", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 40 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  // Each step of earlier history is held here, so the test can act between two of them.
+  const steps: (() => void)[] = []
+  t.mock.method(React, "startTransition", (step: () => void) => { steps.push(step) })
+  // Every row is 100 tall. The conversation's box sits 200 from the top of the window until the page moves it.
+  let boxTop = 200
+  const viewport = () => container.querySelector<HTMLElement>(".transcript")!
+  t.mock.method(window.Element.prototype, "getBoundingClientRect", function (this: Element) {
+    if (this === viewport()) return { top: boxTop }
+    const rows = [...(this.parentElement?.children ?? [])]
+    return { top: boxTop + rows.indexOf(this) * 100 - viewport().scrollTop }
+  })
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot() })
+  const drawn = () => container.querySelectorAll(".transcript-body > *").length
+  const latest = drawn()
+  assert.ok(steps.length === 1 && latest < events.length, "earlier history is still to come")
+  // The reader scrolls up, away from the latest message.
+  Object.defineProperties(viewport(), { scrollHeight: { value: 5000 }, clientHeight: { value: 600 } })
+  viewport().scrollTop = 1000
+  await act(() => viewport().dispatchEvent(new window.Event("scroll")))
+  // Something above the conversation closes and it moves up by 40. Nothing in it is drawn again.
+  boxTop -= 40
+  await act(() => steps.shift()!())
+  const added = drawn() - latest
+  assert.ok(added > 0)
+  assert.equal(viewport().scrollTop, 1000 + added * 100)
+})
+
 test("a reply streaming in is drawn in parts, leaves the rows above it alone, and ends as one parsed reply", async t => {
   const { container, render, createSessionTimeline } = await sessionView(t)
   const now = new Date().toISOString()
