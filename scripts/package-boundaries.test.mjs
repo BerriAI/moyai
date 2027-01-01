@@ -84,6 +84,8 @@ const forbidden = {
   "a drive-letter path reference": ["packages/core/src/index.ts", '/// <reference path="C:/app/packages/server/src/index.ts" />\nexport {}\n'],
   "a drive-letter import": ["packages/core/src/index.ts", 'import "C:\\\\app\\\\packages\\\\server\\\\src\\\\index.js"\n'],
   "createRequire taken from a dynamic import": ["packages/durable/src/index.ts", 'export const { createRequire: make } = await import("node:module")\n'],
+  "createRequire re-exported": ["packages/durable/src/index.ts", 'export { createRequire } from "node:module"\n'],
+  "createRequire re-exported under another name": ["packages/durable/src/index.ts", 'export { createRequire as make } from "node:module"\n'],
   "a parenthesized require of app code": ["packages/durable/src/index.cjs", 'exports.sdk = (require)("@slack/web-api")\n'],
   "an optional-call require of app code": ["packages/durable/src/index.cjs", 'exports.sdk = require?.("@slack/web-api")\n'],
   "a non-null require of app code": ["packages/durable/src/index.cts", 'export const sdk = require!("@slack/web-api")\n'],

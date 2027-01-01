@@ -101,11 +101,11 @@ function otherLoads(file, text) {
   const hidden = []
   const fixed = []
   const shown = (node) => node.getText(source).replace(/\s+/g, " ").slice(0, 80)
-  // The name read by x.name or x["name"], and by { name } in an import or a destructuring.
+  // The name read by x.name or x["name"], and by { name } in an import, an export or a destructuring.
   const memberName = (node) => {
     if (ts.isPropertyAccessExpression(node)) return node.name.text
     if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) return node.argumentExpression.text
-    if (ts.isImportSpecifier(node) || ts.isBindingElement(node)) return (node.propertyName ?? node.name).text
+    if (ts.isImportSpecifier(node) || ts.isExportSpecifier(node) || ts.isBindingElement(node)) return (node.propertyName ?? node.name).text
     return undefined
   }
   const visit = (node) => {
