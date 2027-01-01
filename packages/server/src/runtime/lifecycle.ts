@@ -2652,7 +2652,7 @@ export class SessionOrchestrator {
       : undefined
     if (!preserveSessionStatus || workspaceRestartNotice) {
       await store.updateSession(sessionId, {
-        ...(!preserveSessionStatus && { status: failed ? "failed" : "idle", activity: null }),
+        ...(!preserveSessionStatus && { status: failed ? "failed" : "idle" }),
         ...(workspaceRestartNotice && { workspaceRestartNotice }),
       })
     }

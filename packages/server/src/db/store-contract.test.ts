@@ -216,6 +216,19 @@ for (const backend of backends) {
         assert.equal(await store.updateSession(randomUUID(), { title: "Nobody" }), null)
       })
 
+      it("clears the step a sidebar row names when the run that named it finishes, and not for another run", async () => {
+        const session = await newSession()
+        const older = await newRun(session.id), newer = await newRun(session.id)
+        const activity = async () => (await store.getSession(session.id))?.activity ?? null
+        await append(session.id, older.id, "tool_call", { callId: "a", name: "Bash" })
+        await append(session.id, newer.id, "tool_call", { callId: "b", name: "mcp__images__generate_image" })
+        await store.updateRun(older.id, { status: "failed", finishedAt: at(1) })
+        assert.equal(await activity(), "Generate image", "a late finish leaves the newer run's step alone")
+        await store.updateRun(newer.id, { status: "completed", finishedAt: at(2) })
+        assert.equal(await activity(), null, "a turn queued behind this one starts with no step")
+        assert.equal("activityRunId" in ((await store.getSession(session.id)) ?? {}), false)
+      })
+
       it("clears what the agent asked for only while that is still the current ask", async () => {
         const session = await newSession()
         await store.updateSession(session.id, { needsYou: "Pick a branch" })

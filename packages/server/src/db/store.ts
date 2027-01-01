@@ -1750,6 +1750,12 @@ export class PostgresStore implements Store {
       .set(values)
       .where(eq(runsTable.id, id))
       .returning()
+    // The step the sidebar row names belongs to the run that named it, so that run finishing clears it.
+    if (row && patch.finishedAt) {
+      await this.db.execute(sql`
+        UPDATE sessions SET activity = NULL, activity_run_id = NULL WHERE id = ${row.sessionId} AND activity_run_id = ${id}
+        RETURNING pg_notify(${USER_SESSIONS_CHANNEL}, user_id)`)
+    }
     return row ? mapRun(row) : null
   }
 
@@ -1775,7 +1781,7 @@ export class PostgresStore implements Store {
     // Tool calls come many a second, so the session list hears about one only when it changes what the row says.
     // The row is locked before it is read, so the label this write replaces is the one it is compared with.
     const doing = sidebarActivity(kind, payload)
-    const changed = doing === undefined ? sql`` : sql`, activity = ${doing}`
+    const changed = doing === undefined ? sql`` : sql`, activity = ${doing}, activity_run_id = ${doing === null ? null : runId}`
     const notify = message ? sql`true`
       : doing === undefined ? sql`false` : sql`(SELECT was FROM next) IS DISTINCT FROM ${doing}::text`
     // A replica must never see sequence N+1 before N has committed.
@@ -2932,6 +2938,8 @@ export class MemoryStore implements Store {
   private runSlackChannelDenials = new Map<string, Record<string, string>>()
   private runApiDenials = new Map<string, Map<string, MoyaiApiDenial>>()
   private sidebarMessages = new Map<string, SidebarMessage>()
+  /** The run whose tool named each session's sidebar activity. */
+  private activityRuns = new Map<string, string>()
   /** Pins on other people's sessions, by user and then session. */
   private memberPins = new Map<string, Map<string, boolean>>()
   private events = new Map<string, SessionEvent[]>()
@@ -3150,6 +3158,7 @@ export class MemoryStore implements Store {
     for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
     this.goals.delete(id)
     this.sidebarMessages.delete(id)
+    this.activityRuns.delete(id)
     for (const pins of this.memberPins.values()) pins.delete(id)
     this.events.delete(id)
     this.images.delete(id)
@@ -3311,7 +3320,15 @@ export class MemoryStore implements Store {
       executingAt: existing.executingAt ?? patch.executingAt ?? null,
     }
     this.runs.set(id, next)
-    if (patch.finishedAt) this.runApiDenials.delete(id)
+    if (patch.finishedAt) {
+      this.runApiDenials.delete(id)
+      const session = this.sessions.get(next.sessionId)
+      if (session && this.activityRuns.get(session.id) === id) {
+        this.activityRuns.delete(session.id)
+        session.activity = null
+        this.notifyUserSessions(session.userId)
+      }
+    }
     return { ...next }
   }
 
@@ -3351,7 +3368,11 @@ export class MemoryStore implements Store {
     const message = sidebarMessage(kind, payload, options)
     const doing = sidebarActivity(kind, payload)
     const changed = doing !== undefined && doing !== (session.activity ?? null)
-    if (doing !== undefined) session.activity = doing
+    if (doing !== undefined) {
+      session.activity = doing
+      if (doing === null || !runId) this.activityRuns.delete(sessionId)
+      else this.activityRuns.set(sessionId, runId)
+    }
     if (message) {
       this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
       session.needsYou = null
@@ -3861,7 +3882,7 @@ export function groupPullRequestSummaries(rows: (SessionPullRequestSummary & { s
   return bySession
 }
 
-function mapSession(r: typeof sessionsTable.$inferSelect): Session {
+function mapSession({ activityRunId: _activityRunId, ...r }: typeof sessionsTable.$inferSelect): Session {
   return {
     ...r,
     runtimeProfile: r.runtimeProfile as Session["runtimeProfile"],
