@@ -1,6 +1,6 @@
-import { NATIVE_DEFAULT_MODEL } from "../../shared/src/catalog"
+import { NATIVE_DEFAULT_MODEL } from "../../../packages/shared/src/catalog"
 import { setTimeout as delay } from "node:timers/promises"
-import { TEST_PASSWORD_TOOL } from "../../shared/src/test-password"
+import { TEST_PASSWORD_TOOL } from "../../../packages/shared/src/test-password"
 import { Client, openInBrowser, type Session } from "./client"
 import { Screen } from "./screen"
 import { mascot } from "./logo.mjs"

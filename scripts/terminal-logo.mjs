@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url"
 // Regenerate with: node scripts/terminal-logo.mjs
 // sharp is used only to regenerate these rows; the terminal logo has no dependencies.
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
-const out = resolve(root, "packages/cli/src")
+const out = resolve(root, "interfaces/cli/src")
 const require = createRequire(resolve(root, "package.json"))
 const sharp = require("sharp")
 const source = resolve(root, "packages/web/src/assets/moyai-mark.png")

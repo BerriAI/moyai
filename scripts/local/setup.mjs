@@ -1,7 +1,7 @@
 import { homedir } from "node:os"
 import { dirname } from "node:path"
 import { emitKeypressEvents } from "node:readline"
-import { mascot } from "../../packages/cli/src/logo.mjs"
+import { mascot } from "../../interfaces/cli/src/logo.mjs"
 import { detectLocalHarnesses, LOCAL_HARNESSES as AGENTS } from "./harnesses.mjs"
 
 // Setup runs before anything is built, using the terminal app's palette and shared brand asset.
@@ -11,7 +11,7 @@ const PALETTE = {
 }
 
 const rgb = hex => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16)).join(";")
-// Characters a terminal draws two columns wide, as in packages/cli/src/theme.ts.
+// Characters a terminal draws two columns wide, as in interfaces/cli/src/theme.ts.
 const WIDE = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1faff}\u{20000}-\u{3fffd}]/u
 const visible = text => [...text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")].reduce((total, char) => total + (/\p{Mark}|\u200d/u.test(char) ? 0 : WIDE.test(char) ? 2 : 1), 0)
 /** The most leading characters of plain text that fit in `columns`. */

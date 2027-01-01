@@ -15,7 +15,7 @@ npm run cli
 To put `moyai` on your `PATH`:
 
 ```sh
-cd packages/cli
+cd interfaces/cli
 npm ci
 npm run build
 npm link

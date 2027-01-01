@@ -379,9 +379,9 @@ test("local SSO grants and chat ownership survive a launcher restart", { timeout
   const port = await freePort()
   const origin = `http://127.0.0.1:${port}`
   const cli = process.env.MOYAI_LAUNCHER
-    ? join(dirname(realpathSync(launcher)), "cli.cjs") : "packages/cli/dist/main.cjs"
+    ? join(dirname(realpathSync(launcher)), "cli.cjs") : "interfaces/cli/dist/main.cjs"
   if (!process.env.MOYAI_LAUNCHER) {
-    const built = spawnSync(process.execPath, ["build.mjs"], { cwd: "packages/cli", encoding: "utf8" })
+    const built = spawnSync(process.execPath, ["build.mjs"], { cwd: "interfaces/cli", encoding: "utf8" })
     assert.equal(built.status, 0, built.stderr)
   }
   const cliEnv = {
