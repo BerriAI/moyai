@@ -301,8 +301,12 @@ describe("review regressions, third round", () => {
       "RUN npm exec install -g",
       "RUN pip download install",
       "RUN npm --prefix /tmp install -g some-cli",
+      // An option value that is also a command name is not the subcommand.
+      "RUN pip --cache-dir download install requests",
+      "RUN npm --prefix run install -g some-cli",
+      "RUN npm --prefix=run ci",
     ].join("\n")
-    assert.deepEqual(rules("Dockerfile", text), ["5:package-install"])
+    assert.deepEqual(rules("Dockerfile", text), ["5:package-install", "6:package-install", "7:package-install"])
   })
 
   it("scopes ARGs the way Docker does", () => {

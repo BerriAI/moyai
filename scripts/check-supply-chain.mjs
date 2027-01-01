@@ -126,6 +126,25 @@ const TOOL_COMMANDS = {
   pip: "install download uninstall freeze inspect list show check config search cache index wheel hash completion debug help",
 }
 
+// Options that take their value as the next word. That value is skipped, so one that happens
+// to be a command name (`pip --cache-dir download install`) is not read as the subcommand.
+const TOOL_VALUE_OPTIONS = {
+  npm: "--prefix -C --cache --userconfig --globalconfig --registry --loglevel --location --workspace -w",
+  pnpm: "--dir -C --filter -F --store-dir --prefix --loglevel --registry",
+  pip: "--cache-dir --python --log --proxy --retries --timeout --exists-action --trusted-host --cert --client-cert --keyring-provider --use-feature --use-deprecated",
+}
+
+function subcommandOf(tool, segment) {
+  const known = new Set(TOOL_COMMANDS[tool].split(" "))
+  const takesValue = new Set(TOOL_VALUE_OPTIONS[tool].split(" "))
+  const words = segment.split(/\s+/).slice(1)
+  for (let i = 0; i < words.length; i++) {
+    if (takesValue.has(words[i])) i++
+    else if (!words[i].startsWith("-") && known.has(words[i])) return words[i]
+  }
+  return undefined
+}
+
 function checkPackageInstalls(unit, add) {
   const global = (s) => /\s(?:-g|--global|--location[= ]global)(?=\s|$)/.test(s)
   const rules = [
@@ -135,11 +154,9 @@ function checkPackageInstalls(unit, add) {
   ]
   const flag = (line, what) => add(line, "package-install", `${what}; install tools from a committed lockfile (npm ci) instead`)
   for (const [pattern, tool, installs, bad, what] of rules) {
-    const known = new Set(TOOL_COMMANDS[tool].split(" "))
     for (const m of unit.text.matchAll(new RegExp(String.raw`(?<![\w.-])${pattern}(?![\w.-])`, "g"))) {
       const segment = segmentFrom(unit.text, m.index)
-      const subcommand = segment.split(/\s+/).slice(1).find((w) => known.has(w))
-      if (installs.includes(subcommand) && bad(segment)) flag(lineOf(unit, m.index), what)
+      if (installs.includes(subcommandOf(tool, segment)) && bad(segment)) flag(lineOf(unit, m.index), what)
     }
   }
   for (const m of unit.text.matchAll(/\byarn\s+global\s+add\b/g)) flag(lineOf(unit, m.index), "global yarn install")
