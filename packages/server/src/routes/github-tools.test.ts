@@ -1221,11 +1221,14 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
   it("distinguishes GitHub primary and secondary rate limits from denied access", async t => {
     const responses = [
       { message: "Forbidden", headers: { "x-ratelimit-remaining": "0" } },
-      { message: "Forbidden", headers: { "retry-after": "30" } },
+      { message: "Forbidden", headers: { "retry-after": "30" }, hint: "GitHub rate limit reached. Wait 30 seconds before retrying." },
+      { message: "Forbidden", headers: { "retry-after": "1" }, hint: "GitHub rate limit reached. Wait 1 second before retrying." },
+      { message: "Forbidden", headers: { "retry-after": "Fri, 01 Jan 2027 00:00:00 GMT" } },
       { message: "You have exceeded a secondary rate limit.", headers: {} },
       { message: "Abuse detection triggered.", headers: {} },
-      { message: "Resource not accessible by integration", headers: { "retry-after": "30", "x-accepted-github-permissions": "checks=read" } },
-    ]
+      { message: "Resource not accessible by integration", headers: { "retry-after": "30", "x-accepted-github-permissions": "checks=read" },
+        hint: "GitHub rate limit reached. Wait 30 seconds before retrying." },
+    ] as Array<{ message: string; headers: Record<string, string>; hint?: string }>
     let failure = responses[0]!
     const { app, run, mcpToken } = await createLiveFixture(path => {
       if (!path.includes("/check-runs")) return
@@ -1238,9 +1241,29 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     t.after(() => app.close())
     for (const response of responses) {
       failure = response
+      const hint = response.hint ?? "GitHub rate limit reached. Wait before retrying."
       await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository: "Example/repo-1", prNumber: 10 },
-        /^Moyai tool error: github\.pr_checks_http_403_rate_limited\nGitHub HTTP 403: rate_limited\. GitHub rate limit reached\. Wait before retrying\.$/)
+        new RegExp(`^Moyai tool error: github\\.pr_checks_http_403_rate_limited\\nGitHub HTTP 403: rate_limited\\. ${hint.replaceAll(".", "\\.")}$`))
     }
+  })
+
+  it("tells the agent that GitHub is blocking writes, for how long, and not to retry during the block", async t => {
+    const detail = "You have exceeded a secondary rate limit and have been temporarily blocked from content creation. Please retry your request again later."
+    let retryAfter: string | undefined = "60"
+    const { app, run, mcpToken } = await createLiveFixture((path, _body, init) => {
+      if (init?.method !== "POST" || !path.endsWith("/issues/10/comments")) return
+      const response = json({ message: detail }, 403)
+      if (retryAfter) response.headers.set("retry-after", retryAfter)
+      return response
+    })
+    t.after(() => app.close())
+    const comment = (wait: string) => callMcpTool(app, run.id, mcpToken, "github_comment_on_pr", { repository: "Example/repo-1", prNumber: 10, body: "Done" },
+      new RegExp("^Moyai tool error: github\\.comment_on_pr_http_403_rate_limited\\nGitHub HTTP 403: rate_limited\\. " +
+        "GitHub is temporarily blocking new comments, reviews, issues and pull requests from this account\\. Reads still work\\. " +
+        `${wait}: each attempt during the block extends it\\. Then combine what is left into fewer writes\\.$`))
+    await comment("Wait 60 seconds before retrying")
+    retryAfter = undefined
+    await comment("Wait at least a minute before retrying")
   })
 
   it("counts the PR lookup toward the 240-second cap without rejecting longer timeouts", async t => {
