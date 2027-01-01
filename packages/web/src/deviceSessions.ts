@@ -217,6 +217,9 @@ export class DeviceSessions {
   private readonly hints: Hints | undefined
   /** What the hint named when the page started, used until the database has opened and says for itself. */
   private readonly hinted: ReadonlySet<string>
+  /** The sign-in the hint named when the page started. A store claimed again since then is a later sign-in's. */
+  private readonly startedUnder: string | undefined
+  private superseded = false
   private readonly readDeadlineMs: number
   private readonly db: Promise<IDBDatabase | null>
   private opened = false
@@ -247,7 +250,9 @@ export class DeviceSessions {
     this.owner = factory ? owner : undefined
     this.now = options.now ?? Date.now
     this.hints = options.hints ?? defaultHints()
-    this.hinted = this.readHint()
+    const hint = this.readHint()
+    this.hinted = hint.ids
+    this.startedUnder = hint.signIn
     this.readDeadlineMs = options.readDeadlineMs ?? READ_DEADLINE_MS
     this.db = this.owner && factory ? this.claim(factory, this.owner).catch(() => null) : Promise.resolve(null)
     // A store that never opens would otherwise make every session wait out the open deadline and queue every write.
@@ -256,6 +261,7 @@ export class DeviceSessions {
       clearTimeout(giveUp)
       this.opened = true
       if (!db) this.retire(true)
+      else if (this.superseded) this.retire(false)
       else if (this.owner) this.writeHint()
     })
   }
@@ -285,12 +291,13 @@ export class DeviceSessions {
     this.cancelReconcile = this.cancelTranscriptWrite = undefined
   }
 
-  private readHint(): ReadonlySet<string> {
+  private readHint(): { ids: ReadonlySet<string>; signIn?: string } {
     try {
-      const hint = JSON.parse(this.hints?.getItem(HINT) ?? "null") as { owner?: unknown; ids?: unknown } | null
-      return new Set(this.owner && hint?.owner === this.owner && Array.isArray(hint.ids) ? hint.ids as string[] : [])
+      const hint = JSON.parse(this.hints?.getItem(HINT) ?? "null") as { owner?: unknown; signIn?: unknown; ids?: unknown } | null
+      if (!this.owner || hint?.owner !== this.owner || !Array.isArray(hint.ids)) return { ids: new Set() }
+      return { ids: new Set(hint.ids as string[]), signIn: typeof hint.signIn === "string" ? hint.signIn : undefined }
     } catch {
-      return new Set()
+      return { ids: new Set() }
     }
   }
 
@@ -298,7 +305,7 @@ export class DeviceSessions {
   private writeHint() {
     this.hintStale = false
     try {
-      this.hints?.setItem(HINT, JSON.stringify({ owner: this.owner, ids: [...this.stored] }))
+      this.hints?.setItem(HINT, JSON.stringify({ owner: this.owner, signIn: this.signIn, ids: [...this.stored] }))
     } catch {
       // Without the hint every session downloads as before.
     }
@@ -323,6 +330,11 @@ export class DeviceSessions {
         for (const store of STORES) tx.objectStore(store).clear()
         this.signIn = `${this.now().toString(36)}-${Math.random().toString(36).slice(2)}`
         state.put({ owner, signIn: this.signIn } satisfies OwnerRecord, "owner")
+        return
+      }
+      if (this.startedUnder && this.startedUnder !== record.signIn) {
+        // The account signed out and in again while this page was still opening its store.
+        this.superseded = true
         return
       }
       this.signIn = record.signIn

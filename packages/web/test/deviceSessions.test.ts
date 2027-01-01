@@ -31,6 +31,11 @@ function profile(indexedDB: IDBFactory) {
   }
 }
 const clear = (indexedDB: IDBFactory) => clearDeviceSessions(indexedDB, undefined, profile(indexedDB).hints)
+/** Whose transcripts the note beside the database names. */
+function note(indexedDB: IDBFactory) {
+  const { owner, ids } = JSON.parse(profile(indexedDB).local.get("moyai-device-sessions")!) as { owner: string; ids: string[] }
+  return { owner, ids }
+}
 
 /** Everything the database holds, read without going through the class under test. */
 async function stored(factory: IDBFactory) {
@@ -128,7 +133,7 @@ test("signing out removes everything, and a tab left open on that account cannot
   await save(sleeper, "a", events("a", 1, 4))
   assert.equal(await sleeper.readTranscript("b"), undefined)
   assert.deepEqual((await stored(indexedDB)).transcripts, ["b"])
-  assert.deepEqual(JSON.parse(profile(indexedDB).local.get("moyai-device-sessions")!), { owner: "owner", ids: ["b"] })
+  assert.deepEqual(note(indexedDB), { owner: "owner", ids: ["b"] })
   assert.deepEqual(seqs(await again.readTranscript("b")), [1, 2])
   await clear(indexedDB)
 
@@ -138,7 +143,7 @@ test("signing out removes everything, and a tab left open on that account cannot
   const theirs = new DeviceSessions("someone else", profile(indexedDB))
   await opened(theirs)
   await save(mine, "a", events("a", 1, 5))
-  assert.deepEqual(JSON.parse(profile(indexedDB).local.get("moyai-device-sessions")!), { owner: "someone else", ids: [] })
+  assert.deepEqual(note(indexedDB), { owner: "someone else", ids: [] })
 })
 
 test("a different account or team starts empty and removes what the last one stored", async () => {
@@ -477,13 +482,13 @@ test("the hint of what is stored names no session that is not, and goes when the
   await save(store, "b", events("b", 1, 2))
   await store.forgetTranscript("b")
   await store.flush()
-  assert.deepEqual(JSON.parse(local.get("moyai-device-sessions")!), { owner: "owner", ids: ["a"] })
+  assert.deepEqual(note(indexedDB), { owner: "owner", ids: ["a"] })
 
   // Another account reads nothing from it, and its own start replaces it.
   const other = new DeviceSessions("someone else", profile(indexedDB))
   assert.equal(other.hasTranscript("a"), false)
   await opened(other)
-  assert.deepEqual(JSON.parse(local.get("moyai-device-sessions")!), { owner: "someone else", ids: [] })
+  assert.deepEqual(note(indexedDB), { owner: "someone else", ids: [] })
 
   await save(other, "c", events("c", 1, 2))
   assert.equal(new DeviceSessions("someone else", profile(indexedDB)).hasTranscript("c"), true)
@@ -503,4 +508,39 @@ test("the hint of what is stored names no session that is not, and goes when the
   await save(plain, "a", events("a", 1, 2))
   assert.deepEqual(seqs(await plain.readTranscript("a")), [1, 2])
   await clearDeviceSessions(indexedDB, undefined, refused)
+})
+
+test("a page still opening its store when the account signed out and in again does not join the new sign-in", async () => {
+  const indexedDB = new IDBFactory()
+  const first = new DeviceSessions("owner", profile(indexedDB))
+  await save(first, "a", events("a", 1, 3))
+  // This page starts under the same sign-in, but its database opens late.
+  let release!: () => void
+  const slow = { open: (...args: Parameters<IDBFactory["open"]>) => {
+    const request = {} as IDBOpenDBRequest
+    release = () => {
+      const real = indexedDB.open(...args)
+      real.onsuccess = event => { Object.defineProperty(request, "result", { value: real.result }); request.onsuccess?.(event) }
+    }
+    return request
+  } } as unknown as IDBFactory
+  const late = new DeviceSessions("owner", { indexedDB: slow, hints: profile(indexedDB).hints })
+  late.saveTranscript("a", events("a", 1, 4))
+  // Meanwhile the account signs out in another tab, and signs in again.
+  await clear(indexedDB)
+  const again = new DeviceSessions("owner", profile(indexedDB))
+  await save(again, "b", events("b", 1, 2))
+  release()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await late.flush()
+  assert.deepEqual((await stored(indexedDB)).transcripts, ["b"], "what was loaded before the sign-out is not written back")
+  assert.equal(late.hasTranscript("b"), false)
+  assert.deepEqual(note(indexedDB), { owner: "owner", ids: ["b"] }, "and the new sign-in's note is left alone")
+  assert.deepEqual(seqs(await again.readTranscript("b")), [1, 2])
+
+  // A page that starts after the new sign-in joins it.
+  const next = new DeviceSessions("owner", profile(indexedDB))
+  assert.equal(next.hasTranscript("b"), true)
+  await save(next, "c", events("c", 1, 2))
+  assert.deepEqual((await stored(indexedDB)).transcripts, ["b", "c"])
 })
