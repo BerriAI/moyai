@@ -2,12 +2,10 @@
 
 ```mermaid
 flowchart TB
-  subgraph MOYAI["Moyai"]
-    direction TB
-    APPS["Web, Slack, CLI, desktop and plugins"]
-    DURABLE["@moyai/durable"]
-    CORE["@moyai/core"]
-    APPS --> DURABLE --> CORE
+  subgraph APPS["Moyai: Web, Slack, CLI, desktop and plugins"]
+    subgraph DURABLE["@moyai/durable"]
+      CORE["@moyai/core"]
+    end
   end
 ```
 
@@ -15,7 +13,7 @@ flowchart TB
 - **`@moyai/durable`** is the server side. It keeps sessions running in sandboxes and makes sure a turn is not lost.
 - **`@moyai/core`** runs one agent turn. It launches a harness and talks to the LiteLLM gateway.
 
-Each layer builds only on what is below it. The arrows mean "builds on". This is the layout Moyai is moving to. The details below say what is on `main` today.
+Each layer wraps the one inside it and builds only on what is inside it. This is the layout Moyai is moving to. The details below say what is on `main` today.
 
 ## Details
 
