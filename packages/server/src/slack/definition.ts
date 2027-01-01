@@ -5,6 +5,8 @@ import { defineChatSurface } from "../agentchat/definition.js"
 export const slackDefinition = defineChatSurface({
   id: "slack",
   displayName: "Slack",
+  senderLogin: true,
+  connectorWakes: true,
   capabilities: { ephemeral: true, threadStatus: "native", editMessages: true },
   replyStyle: ({ delivery, channel, threadTs, ts }) => [
     ...(delivery === "thread" ? [
