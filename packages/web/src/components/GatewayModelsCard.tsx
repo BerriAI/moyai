@@ -210,6 +210,15 @@ function ModelsDialog({ provider, credential: preferred, existing, done, close }
   // Every name on the gateway counts, whichever provider or target it belongs to.
   const taken = React.useMemo(() => new Set(existing.map(model => model.name)), [existing])
   const publicName = (id: string) => gatewayModelName(type, id, taken)
+  // Names for the whole selection, given out in order so two picks in one batch never share one.
+  const names = React.useMemo(() => {
+    const used = new Set(taken)
+    return new Map(picked.map(id => {
+      const name = gatewayModelName(type, id, used)
+      if (name) used.add(name)
+      return [id, name] as const
+    }))
+  }, [picked, taken, type])
   const toggle = (id: string) => { clearError(); setPicked(current => current.includes(id) ? current.filter(entry => entry !== id) : [...current, id]) }
   const row = (id: string, title: React.ReactNode) => {
     const have = added.has(target(type, id))
@@ -224,7 +233,7 @@ function ModelsDialog({ provider, credential: preferred, existing, done, close }
     let saved = 0
     try {
       for (const id of picked) {
-        const name = publicName(id)
+        const name = names.get(id)
         if (!name) throw new Error(`Another model is already named “${id}”. Remove it first.`)
         const input = gatewayModelInput.safeParse({ name, provider: type, model: id, ...(credential && { credential }) })
         if (!input.success) throw new Error(`“${id}” isn’t a valid model ID.`)
@@ -264,7 +273,7 @@ function ModelsDialog({ provider, credential: preferred, existing, done, close }
       </div>
       {matches.length > SHOWN && <p className="management-muted">Showing {SHOWN} of {matches.length}. Search to narrow the list.</p>}
       {catalogError && <p className="management-muted">Couldn’t load the gateway’s model list. Type a model ID to add it.</p>}
-      {picked.length > 0 && <p className="management-muted">Selected: {picked.map(id => publicName(id) ?? id).join(", ")}</p>}
+      {picked.length > 0 && <p className="management-muted">Selected: {picked.map(id => names.get(id) ?? id).join(", ")}</p>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </div>
   </ManagementDialog>

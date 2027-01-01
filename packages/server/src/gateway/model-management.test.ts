@@ -226,6 +226,14 @@ it("never gives a new model a name that is already on the gateway", async () => 
   assert.equal(gatewayModelName("azure", "gpt-4o", taken), "azure/gpt-4o")
   assert.equal(gatewayModelName("azure", "gpt-4o", new Set([...taken, "azure/gpt-4o"])), undefined)
   assert.equal(gatewayModelName("azure", "*", taken), "azure/*")
+  // A batch hands names out in order: once a pick takes a name, the next pick cannot reuse it.
+  const used = new Set(taken)
+  const batch = ["gpt-4o", "azure/gpt-4o", "gpt-4.1"].map(id => {
+    const name = gatewayModelName("azure", id, used)
+    if (name) used.add(name)
+    return name
+  })
+  assert.deepEqual(batch, ["azure/gpt-4o", undefined, "gpt-4.1"])
 
   const { send, calls } = gateway()
   await assert.rejects(createModel(send, { name: "zeta", provider: "openai", model: "gpt-4.1" }, signal), detail(409, /already exists\. Pick another name/))
