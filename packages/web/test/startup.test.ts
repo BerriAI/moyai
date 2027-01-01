@@ -776,18 +776,18 @@ test("sign-in and consent entry points ask only for sign-in settings and the acc
   }
 })
 
-test("a phone's session link holds the session list until the session arrives, and nothing else holds it", async () => {
+test("a phone's session link holds the session list until the session arrives, and nothing else holds it", async t => {
   const tick = () => new Promise(resolve => setImmediate(resolve))
   const never = new Promise<never>(() => {})
   const asked: string[] = []
 
   // Home, a wide screen, or any page other than a session link asks for the list at once.
-  void holdSessionList(false, never).released.then(() => asked.push("home"))
+  void holdSessionList(false).released.then(() => asked.push("home"))
   await tick()
   assert.deepEqual(asked, ["home"])
 
   // A session link on a phone asks only once the session has arrived, failed, or the menu was opened.
-  const link = holdSessionList(true, never)
+  const link = holdSessionList(true)
   void link.released.then(() => asked.push("link"))
   // A refresh the stream asks for meanwhile waits behind the held list, and then for that list's own download,
   // instead of downloading beside the session or beside the first list.
@@ -803,7 +803,7 @@ test("a phone's session link holds the session list until the session arrives, a
   assert.equal(link.release(), true, "the call that lets the list go says so")
   assert.equal(link.holding(), false)
   assert.equal(link.release(), false, "so a caller that would also ask for the list knows not to")
-  assert.equal(holdSessionList(false, never).release(), false, "a list that was never held was already asked for")
+  assert.equal(holdSessionList(false).release(), false, "a list that was never held was already asked for")
   await tick()
   assert.deepEqual(asked, ["home", "link"])
   assert.equal(refreshes, 0, "the first list is still downloading")
@@ -812,14 +812,16 @@ test("a phone's session link holds the session list until the session arrives, a
   assert.equal(refreshes, 1)
 
   // A session that stalls gives the list up when the wait is over.
-  let over!: () => void
-  void holdSessionList(true, new Promise<void>(resolve => { over = resolve })).released.then(() => asked.push("stalled"))
+  void holdSessionList(true, 20).released.then(() => asked.push("stalled"))
   await tick()
   assert.equal(asked.includes("stalled"), false)
-  over()
-  await tick()
+  await new Promise(resolve => setTimeout(resolve, 40))
   assert.equal(asked.at(-1), "stalled")
   assert.ok(OPEN_SESSION_WAIT_MS >= STARTUP_LIST_WAIT_MS)
+  // Letting a list go ends its wait, so nothing is left running behind a page that is done.
+  const start = Date.now()
+  holdSessionList(true).release()
+  t.after(() => assert.ok(Date.now() - start < 5_000))
 })
 
 test("the list stream speaks only for the person's own sessions", () => {
