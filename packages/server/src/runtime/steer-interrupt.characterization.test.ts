@@ -52,7 +52,7 @@ async function memoryFixture(t: TestContext) {
   }
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit = {}) => {
     const body = typeof init.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : undefined
-    if (url.startsWith(endpoint)) requests.push({ url, method: init.method, headers: { ...(init.headers as Record<string, string>) }, body })
+    if (new URL(url).origin === endpoint) requests.push({ url, method: init.method, headers: { ...(init.headers as Record<string, string>) }, body })
     if (url.endsWith("/activity")) return Response.json({ canRelease: true })
     if (url.endsWith("/steer")) return replies.steer()
     if (url.endsWith("/interrupt")) return replies.interrupt()
