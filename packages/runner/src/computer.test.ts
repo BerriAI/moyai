@@ -528,7 +528,8 @@ it("bounds concurrent frame password checks and never snapshots an unchecked pag
   const frame = (check: () => Promise<boolean>, isDetached = () => false) => ({
     url: () => "about:blank", isDetached, locator: () => ({ evaluateAll: check }),
   })
-  const main = frame(async () => false)
+  let mainCheck = async () => false
+  const main = frame(() => mainCheck())
   const checked = t.mock.fn(async () => false)
   let frames = [main, frame(() => { enter(); return hung }), frame(checked)]
   const title = t.mock.fn(async () => "Demo")
@@ -604,6 +605,25 @@ it("bounds concurrent frame password checks and never snapshots an unchecked pag
   frames = [main, frame(async () => { detachedWithPassword = true; return true }, () => detachedWithPassword)]
   assert.deepEqual(await call("snapshot"), signInRequired)
   assert.equal(ariaSnapshot.mock.callCount(), 2)
+
+  // A page that redirects as it loads destroys the main frame's context mid-check.
+  const redirectThen = (found: boolean) => {
+    const check = t.mock.fn(async () => {
+      if (check.mock.callCount() === 0) throw new Error("locator.evaluateAll: Execution context was destroyed, most likely because of a navigation")
+      return found
+    })
+    mainCheck = check
+    return check
+  }
+  frames = [main]
+  const redirected = redirectThen(false)
+  assert.deepEqual(await call("snapshot"), { content: [{ type: "text", text: "Tabs: 1* Demo\n- heading Demo" }] })
+  assert.equal(redirected.mock.callCount(), 2)
+  assert.equal(ariaSnapshot.mock.callCount(), 3)
+
+  redirectThen(true)
+  assert.deepEqual(await call("snapshot"), signInRequired)
+  assert.equal(ariaSnapshot.mock.callCount(), 3)
 })
 
 it("returns the page a stalled visibility probe was asked about instead of waiting on it", { timeout: 10_000 }, async () => {

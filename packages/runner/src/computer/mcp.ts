@@ -112,6 +112,11 @@ async function checkPasswordFields(page: Page, computer: Computer, passwords?: T
         }), approved)
     } catch (error) {
       if (detachedSubframe(frame)) return
+      // A page that redirects as it loads replaces the document under this check. Check the new one.
+      if (frame === page.mainFrame() && error instanceof Error && /Execution context was destroyed/.test(error.message)) {
+        checked.delete(frame)
+        return
+      }
       throw error
     }
     if (hasPassword) {
