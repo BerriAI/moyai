@@ -38,6 +38,8 @@ export const DEVICE_SESSION_LIMITS = {
 
 /** Streaming appends a few events at a time; one write a second covers them. */
 const TRANSCRIPT_WRITE_DELAY_MS = 1_000
+/** Server lists arrive in bursts while anything is running, and one check of the database covers a burst. */
+const RECONCILE_DELAY_MS = 2_000
 /** A write waits for a quiet moment on the page, but not longer than this. */
 const IDLE_TIMEOUT_MS = 2_000
 /**
@@ -238,6 +240,10 @@ export class DeviceSessions {
   private readonly unlisted = new Set<string>()
   private readonly pending = new Map<string, readonly SessionEvent[]>()
   private pendingList: { sessions: Session[]; folders: SessionFolder[]; slack: () => Iterable<string> } | undefined
+  /** What the latest server list allows, until it has been applied to the database. */
+  private listed: { ids: ReadonlySet<string>; keepsList: boolean } | undefined
+  private reconciled = false
+  private cancelReconcile: (() => void) | undefined
   private cancelTranscriptWrite: (() => void) | undefined
   private cancelListWrite: (() => void) | undefined
   private listWrittenAt = -Infinity
@@ -286,9 +292,11 @@ export class DeviceSessions {
     this.stored.clear()
     this.pending.clear()
     this.pendingList = undefined
+    this.listed = undefined
+    this.cancelReconcile?.()
     this.cancelTranscriptWrite?.()
     this.cancelListWrite?.()
-    this.cancelTranscriptWrite = this.cancelListWrite = undefined
+    this.cancelReconcile = this.cancelTranscriptWrite = this.cancelListWrite = undefined
   }
 
   private readHint(): ReadonlySet<string> {
@@ -334,7 +342,10 @@ export class DeviceSessions {
         else this.stored.add(record.id)
       }
       const list = await request(state.get("sessions")) as ListRecord | undefined
-      if (list && this.expired(list.savedAt)) state.delete("sessions")
+      if (list && this.expired(list.savedAt)) {
+        state.delete("sessions")
+        state.delete("sessionIds")
+      }
     })
     return db
   }
@@ -480,26 +491,57 @@ export class DeviceSessions {
   }
 
   /**
-   * Brings the stored transcripts in line with the server's session list: one whose session is gone from the
+   * Brings what is stored in line with the server's session list. A transcript whose session is gone from the
    * list (deleted here or elsewhere) or may no longer be kept (it became incognito) is removed, whichever tab
-   * or earlier visit stored it.
+   * or earlier visit stored it, and so is a stored list that still names such a session. `keepsList` is false
+   * where nothing reads the stored list, so none is left behind to go stale.
    */
-  keepOnly(sessions: readonly Session[]) {
+  keepOnly(sessions: readonly Session[], keepsList = false) {
     if (!this.owner) return
     const listed = new Set<string>()
-    for (const session of sessions) if (keptOnDevice(session)) listed.add(session.id)
-    const prune = () => {
-      for (const id of this.unlisted) if (listed.has(id)) this.unlisted.delete(id)
-      for (const id of [...this.stored, ...this.pending.keys()]) {
-        if (listed.has(id)) continue
-        // A session created a moment ago can be missing from a list requested before it. A later list restores it.
-        this.unlisted.add(id)
-        void this.removeTranscript(id)
-      }
+    for (const session of sessions) {
+      if (keptOnDevice(session)) listed.add(session.id)
+      // An older answer for this session may still be on its way, and must not store it again.
+      else this.skipped.add(session.id)
     }
-    // What earlier visits stored is only known once the store has opened.
-    if (this.opened) prune()
-    else void this.db.then(prune)
+    for (const id of this.unlisted) if (listed.has(id)) this.unlisted.delete(id)
+    for (const id of [...this.pending.keys()]) {
+      if (listed.has(id)) continue
+      this.pending.delete(id)
+      // A session created a moment ago can be missing from a list requested before it. A later list restores it.
+      this.unlisted.add(id)
+    }
+    this.listed = { ids: listed, keepsList }
+    // Lists arrive in bursts. The first is applied at once and the rest shortly after the last of a burst.
+    this.cancelReconcile ??= later(() => {
+      this.cancelReconcile = undefined
+      this.reconcile()
+    }, this.reconciled ? RECONCILE_DELAY_MS : 0)
+    this.reconciled = true
+  }
+
+  private reconcile() {
+    const listed = this.listed
+    this.listed = undefined
+    if (!listed) return
+    void this.run("readwrite", async tx => {
+      const state = tx.objectStore(STATE)
+      // The database is asked, not this tab's memory: another tab or an earlier visit may have stored these.
+      const gone = (await request(tx.objectStore(TRANSCRIPTS).getAllKeys()) as string[]).filter(id => !listed.ids.has(id))
+      for (const id of gone) dropTranscript(tx, id)
+      const rows = await request(state.get("sessionIds")) as string[] | undefined
+      if (!listed.keepsList || rows?.some(id => !listed.ids.has(id))) {
+        state.delete("sessions")
+        state.delete("sessionIds")
+      }
+      return gone
+    }).then(gone => {
+      for (const id of gone ?? []) {
+        this.unremember(id)
+        if (!this.skipped.has(id)) this.unlisted.add(id)
+      }
+      if (this.hintStale && this.owner) this.writeHint()
+    })
   }
 
   /** Deletes the stored transcript. A later save may store the session again. */
@@ -551,17 +593,22 @@ export class DeviceSessions {
         // A list this long is not worth serializing again on every refresh.
         this.listTooLarge = true
         state.delete("sessions")
+        state.delete("sessionIds")
       } else {
         state.put({ savedAt: this.now(), json } satisfies ListRecord, "sessions")
+        // Kept beside the list so a later server list can be checked against it without reading the list.
+        state.put([...ids], "sessionIds")
       }
     })
   }
 
   /** Writes everything pending now. The page calls this as it is hidden, since a discarded tab gets no later chance. */
   flush(): Promise<void> {
+    this.cancelReconcile?.()
     this.cancelTranscriptWrite?.()
     this.cancelListWrite?.()
-    this.cancelTranscriptWrite = this.cancelListWrite = undefined
+    this.cancelReconcile = this.cancelTranscriptWrite = this.cancelListWrite = undefined
+    this.reconcile()
     this.writeTranscripts()
     this.writeList()
     return this.queue.then(() => {})

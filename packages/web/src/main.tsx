@@ -457,8 +457,8 @@ function App({ account, onAccountChange }: {
           setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
           setSessions(previous => keepPendingSessions(previous, nextSessions, pending))
-          deviceSessionsRef.current.keepOnly(nextSessions)
-          // Only the phone menu reads the stored list.
+          // Only the phone menu reads the stored list, so at any other width none is kept.
+          deviceSessionsRef.current.keepOnly(nextSessions, phoneRef.current)
           if (phoneRef.current) deviceSessionsRef.current.saveList(nextSessions, nextFolders, () => slackSessionsRef.current)
           window.clearTimeout(sharedRetry.current)
           if (pending.length) sharedRetry.current = window.setTimeout(() => void refreshSessions(accept).catch(() => {}), 3_000)

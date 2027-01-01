@@ -418,20 +418,32 @@ test("a store that never answers does not hold a session back", async () => {
 
 test("a transcript whose session left the server's list, or may no longer be kept, is removed", async () => {
   const indexedDB = new IDBFactory()
+  // This tab opened first, so it never saw what the other one stored after.
+  const store = new DeviceSessions("owner", profile(indexedDB))
+  await store.readList()
   const other = new DeviceSessions("owner", profile(indexedDB))
   for (const id of ["stays", "deleted", "hidden"]) await save(other, id, events(id, 1, 3))
-
-  // A later visit, or another tab: it did not store these itself.
-  const store = new DeviceSessions("owner", profile(indexedDB))
-  assert.equal(store.hasTranscript("deleted"), true)
-  await store.readList()
+  assert.equal(store.hasTranscript("deleted"), false)
   const open = events("hidden", 1, 4)
   store.saveTranscript("hidden", open)
   // "deleted" was deleted on another device, and a bot going incognito made "hidden" incognito.
-  store.keepOnly([session("stays"), session("hidden", { incognito: true }), session("never-opened")])
+  store.keepOnly([session("stays"), session("hidden", { incognito: true }), session("late", { incognito: true }), session("never-opened")])
   await store.flush()
   assert.deepEqual((await stored(indexedDB)).transcripts, ["stays"])
   assert.equal(await store.hasTranscript("deleted"), false)
+  // An answer for "late" from before it turned incognito arrives only now, and is not written even for a moment.
+  const put = IDBObjectStore.prototype.put
+  const written: unknown[] = []
+  IDBObjectStore.prototype.put = function (...args: Parameters<typeof put>) {
+    written.push(args[0])
+    return put.apply(this, args)
+  }
+  try {
+    await save(store, "late", events("late", 1, 2))
+  } finally {
+    IDBObjectStore.prototype.put = put
+  }
+  assert.deepEqual(written, [])
 
   // The view of the session that turned incognito is still open and still receiving events.
   open.push(event("hidden", 5))
@@ -514,4 +526,38 @@ test("the hint of what is stored names no session that is not, and goes when the
   await save(plain, "a", events("a", 1, 2))
   assert.deepEqual(seqs(await plain.readTranscript("a")), [1, 2])
   await clearDeviceSessions(indexedDB, undefined, refused)
+})
+
+test("a stored list that names a session the server no longer lists is removed, and none is kept off the phone", async () => {
+  const indexedDB = new IDBFactory()
+  const phone = new DeviceSessions("owner", profile(indexedDB))
+  const saveList = async (store: DeviceSessions, ...ids: string[]) => {
+    store.saveList(ids.map(id => session(id, { title: `title of ${id}` })), [])
+    await store.flush()
+  }
+  await saveList(phone, "a", "b")
+
+  // Every row is still listed, so the stored list stands between its own writes.
+  const same = new DeviceSessions("owner", profile(indexedDB))
+  same.keepOnly([session("a"), session("b"), session("c")], true)
+  await same.flush()
+  assert.deepEqual((await same.readList())?.sessions.map(item => item.id), ["a", "b"])
+
+  // "b" was deleted elsewhere, or turned incognito: its title may not wait on the device for the next write.
+  for (const list of [[session("a")], [session("a"), session("b", { incognito: true })]]) {
+    await saveList(phone, "a", "b")
+    const next = new DeviceSessions("owner", profile(indexedDB))
+    next.keepOnly(list, true)
+    await next.flush()
+    assert.equal(await next.readList(), undefined)
+    assert.doesNotMatch(JSON.stringify((await stored(indexedDB)).state), /title of b/)
+  }
+
+  // At desktop width nothing reads the list, so a visit there leaves none behind to go stale.
+  await saveList(phone, "a", "b")
+  const desktop = new DeviceSessions("owner", profile(indexedDB))
+  desktop.keepOnly([session("a"), session("b")])
+  await desktop.flush()
+  assert.equal(await desktop.readList(), undefined)
+  assert.deepEqual((await stored(indexedDB)).state, ["owner"])
 })
