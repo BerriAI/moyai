@@ -349,7 +349,7 @@ function checkpointSkipReason(error: unknown): string | undefined {
 
 const transcriptKinds: readonly SessionEventKind[] = [
   "generated_image", "shared_file", "gateway_artifact",
-  "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "tool_call", "tool_result",
+  "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "talk_turn", "tool_call", "tool_result",
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
 const handoffKinds: readonly SessionEventKind[] = [
@@ -1037,7 +1037,7 @@ export class SessionOrchestrator {
     }
   }
 
-  private async emitEvent(
+  async emitEvent(
     sessionId: string,
     runId: string | null,
     kind: SessionEventKind,

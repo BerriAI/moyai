@@ -318,7 +318,7 @@ export interface Store {
     options?: PreviewOptions,
   ): Promise<SessionEvent>
   listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
-  lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string): Promise<Record<string, unknown> | undefined>
+  lastPublication(sessionId: string, kind: "artifact_published" | "preview_published" | "talk_turn", id: string): Promise<Record<string, unknown> | undefined>
   /** The newest publication of each file and preview these sessions made, newest first. */
   listPublications(sessionIds: string[]): Promise<Pick<SessionEvent, "sessionId" | "kind" | "payload">[]>
   /**
@@ -1794,7 +1794,7 @@ export class PostgresStore implements Store {
     }))
   }
 
-  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published" | "talk_turn", id: string) {
     const { rows: [event] } = await this.db.execute<{ payload: Record<string, unknown> }>(sql`
       SELECT payload FROM session_events WHERE session_id = ${sessionId} AND kind = ${kind}
         AND payload->>'id' = ${id} ORDER BY seq DESC LIMIT 1`)
@@ -2704,7 +2704,7 @@ export class MemoryStore implements Store {
   }
 
 
-  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published" | "talk_turn", id: string) {
     return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
   }
   async listPublications(sessionIds: string[]) {
