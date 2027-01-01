@@ -176,8 +176,11 @@ async function fixture(
       throw new WebAPIPlatformError({ ok: false, error: "channel_not_found" })
     }
     if (managed && method === "conversations.info" && controls.botAbsent.has(String(args.channel))) {
-      return { ok: true, channel: { id: args.channel, is_member: false } }
+      return { ok: true, channel: { id: args.channel, is_channel: true, is_member: false } }
     }
+    // Slack hides private channels from an app outside them.
+    if (!managed && method === "conversations.info" && controls.workspaceAbsent.has(String(args.channel))
+      && controls.channels.get(String(args.channel))?.is_private) throw new WebAPIPlatformError({ ok: false, error: "channel_not_found" })
     if (!managed && method === "conversations.info" && controls.workspaceAbsent.has(String(args.channel))) {
       return { ok: true, channel: {
         id: args.channel, is_member: false, is_channel: true, context_team_id: "T1",
@@ -237,7 +240,9 @@ async function fixture(
         await controls.lookup()
         return { ok: true, user: { id: args.user, team_id: "T1", profile: controls.profile, ...controls.user } }
       case "conversations.info": return { ok: true, channel: {
-        id: args.channel, name: args.channel === "C1" ? "dev" : undefined, is_member: args.channel !== "C3", is_mpim: args.channel === "G1", is_channel: true,
+        id: args.channel, name: args.channel === "C1" ? "dev" : undefined,
+        is_member: args.channel !== "C3" && (managed || !controls.workspaceAbsent.has(String(args.channel))),
+        is_mpim: args.channel === "G1", is_channel: true,
         context_team_id: "T1", is_archived: false, is_private: args.channel === "C4", is_shared: false, is_ext_shared: false,
         ...controls.channels.get(String(args.channel)),
       } }
@@ -249,6 +254,7 @@ async function fixture(
           ? { ok: true, members: controls.member && args.channel !== "C2" ? ["U2"] : [] }
           : { ok: true, members: controls.teammate ? ["U1", "U3"] : ["U1"], response_metadata: { next_cursor: "next" } }
       case "conversations.history":
+        if (!managed && controls.workspaceAbsent.has(String(args.channel))) throw new WebAPIPlatformError({ ok: false, error: "not_in_channel" })
         controls.reads.push(String(args.channel))
         controls.readers.push(this.token)
         controls.historyArgs.push(args)
@@ -258,7 +264,9 @@ async function fixture(
         }
         return { ok: true, messages: [{ ts: "1700.202", user: "U3", text: "Search evidence" }] }
       case "conversations.replies":
+        controls.readers.push(this.token as string | undefined)
         controls.replyReaders.push(this.token)
+        if (!managed && controls.workspaceAbsent.has(String(args.channel))) throw new WebAPIPlatformError({ ok: false, error: "not_in_channel" })
         if (controls.unlinkOnRead) await dm("unlink")
         if (controls.leaveOnRead) controls.member = false
         if (controls.replies.length) return { ok: true, messages: controls.replies }
@@ -4468,6 +4476,73 @@ test("ordinary sessions still post as Moyai", async t => {
   assert.ok(controls.writers.every(({ token }) => token === "example-bot"))
 })
 
+test("a managed bot's thread stays readable when the workspace app is not in its channel", async t => {
+  const { app, store, workspace, sessions, turns, controls, rpc } = await fixture(t, undefined, "channel", undefined, true)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-0789", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
+  }))
+  await store.createUser({
+    id: owner.id, email: "owner@example.com", name: "Owner", role: "member", teamId: owner.teamId,
+    passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null,
+  })
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth)
+  await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  // The bot's app received the mention in a channel the workspace app was never invited to.
+  controls.workspaceAbsent.add("C1")
+  await workspace.handleEvent({ type: "event_callback", team_id: "T1", api_app_id: "A42", event: {
+    type: "app_mention", channel_type: "channel", user: "U2", channel: "C1", ts: "1700.123", text: "<@U42> Summarize this thread",
+  } }, (await workspace.current())!, bot.id)
+  for (let i = 0; i < 100 && !turns.length; i++) await delay(5)
+  const { slackToken } = turns[0]
+  assert.ok(slackToken)
+  const call = async (id: number, name: string, args: object) =>
+    (await rpc(id, name, args, slackToken)).json().result as { isError?: boolean; content: { text: string }[] }
+  const thread = await call(1, "read_thread", {})
+  assert.equal(thread.isError, undefined, thread.content[0].text)
+  assert.match(thread.content[0].text, /Thread context/)
+  const history = await call(2, "read_channel_history", {})
+  assert.equal(history.isError, undefined, history.content[0].text)
+  const found = await call(3, "search_messages", { query: "evidence" })
+  assert.equal(found.isError, undefined, found.content[0].text)
+  assert.match(found.content[0].text, /Search evidence/)
+  // Every history read went out through the bot's own app.
+  assert.ok(controls.readers.length >= 3)
+  assert.ok(controls.readers.every(token => token === "example-managed"))
+
+  // Profile lookups stay on the workspace app, which has the scope for them.
+  controls.profile = { image_512: "https://avatars.slack-edge.com/example.png" }
+  t.mock.method(globalThis, "fetch", async () => new Response(Buffer.from("89504e470d0a1a0a", "hex")))
+  const avatar = await app.inject({
+    method: "POST", url: "/api/internal/slack/avatar", headers: { authorization: "Bearer " + slackToken }, payload: { user: "U3" },
+  })
+  assert.equal(avatar.statusCode, 200, avatar.body)
+
+  controls.channels.set("C1", { is_private: true })
+  assert.equal((await call(4, "read_thread", {})).isError, undefined)
+
+  // The bot's app does not widen access: the requester must still be a member.
+  controls.member = false
+  assert.match((await call(5, "read_thread", {})).content[0].text, /slack\.requester_not_in_channel/)
+  controls.member = true
+
+  // With the workspace app present, reads stay on it whatever the bot's app can do.
+  controls.workspaceAbsent.clear()
+  controls.readers.length = 0
+  assert.equal((await call(7, "read_thread", {})).isError, undefined)
+  assert.deepEqual([...new Set(controls.readers)], ["example-bot"])
+
+  // With neither app in the channel, the answer says what fixes it. Checked last: it ends reads there for the run.
+  controls.workspaceAbsent.add("C1")
+  controls.botAbsent.add("C1")
+  const absent = JSON.parse((await call(8, "read_thread", {})).content[0].text)
+  assert.equal(absent.reason, "bot_not_in_channel")
+  assert.match(absent.message, /Ask its owner to add it/)
+})
+
 test("one approval installs the bot, then upgrades, renames and channel joins reuse it", async t => {
   const { store, workspace, sessions, controls } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
@@ -4962,7 +5037,7 @@ test("inviting a bot's own Slack app to a channel grants reads there without the
   // Removing the bot's app from the channel ends the access.
   controls.botAbsent.add("C7")
   const gone = await call(3, "search_messages", { query: "evidence", channel: "C7" })
-  assert.equal(gone.isError, true)
+  assert.equal(JSON.parse(gone.content[0].text).reason, "bot_not_in_channel")
 })
 
 test("the web chat reads a bot session's thread and attachments through the bot's own app", async t => {

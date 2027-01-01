@@ -72,6 +72,8 @@ const updateInstructions = "The exception to skipping progress updates is send_u
 export const withoutBroadcasts = (text: string) =>
   text.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
 const originOnly = () => new SlackAccessDenied("destination_mismatch", "Reply in the originating Slack conversation.")
+const botAbsent = () =>
+  new SlackAccessDenied("bot_not_in_channel", "This bot isn’t in that Slack channel. Ask its owner to add it, then try again.")
 const roomDenied = (room: SlackRoomDenial) =>
   new SlackAccessDenied("channel_access_denied", "Slack access is no longer available for this turn.", room)
 
@@ -377,7 +379,7 @@ export class SlackToolAccess {
         if (error.data.error === "channel_not_found") return false
         throw error
       })
-      if (!joined) throw new SlackAccessDenied("bot_not_in_channel", "This bot isn’t in that Slack channel. Ask its owner to add it, then try again.")
+      if (!joined) throw botAbsent()
     } }
   }
 
@@ -396,7 +398,9 @@ export class SlackToolAccess {
       if (!this.grant.botId || !missingMembership(error)) throw error
       const app = await this.botApp().catch(() => undefined)
       if (!app) throw error
+      // Neither app is in the channel: say what fixes it.
       const room = await memberRoom(app.client, channel, this.requesterIds, publicOnly ? this.binding.workspaceId : undefined)
+        .catch(failure => { throw missingMembership(failure) ? botAbsent() : failure })
       return { room, reader: app.client }
     }
   }
