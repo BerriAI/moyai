@@ -21,8 +21,8 @@ export function Customizations({ section, hasAccount, skillsEnabled, gateway, ch
   children: ReactNode
 }) {
   const title = sections.find(([route]) => route.section === section)![1]
-  // Knowledge keeps its own setup page, which already walks an admin through the gateway.
-  const missing = gateway && !gateway.connected && section !== "knowledge"
+  // Every section is served by the gateway, so none of them loads until one is connected.
+  const missing = gateway && !gateway.connected
   return <div className="customizations-layout">
     <SidebarPane title="Customizations" className="customizations-nav" header={<h2>Customizations</h2>}>
       {sections.map(([route, label, Icon]) =>

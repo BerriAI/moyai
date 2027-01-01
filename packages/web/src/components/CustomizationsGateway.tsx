@@ -55,7 +55,7 @@ export function GatewaySource({ gateway }: { gateway: CustomizationsGateway }) {
 /** Replaces a gateway-served page while no gateway is connected. */
 export function GatewayMissing({ gateway }: { gateway: CustomizationsGateway }) {
   return gateway.connect ?? <EmptyState icon={Plug} title="No AI Gateway connected"
-    description="MCPs, skills and models come from a LiteLLM Gateway. Ask an admin to connect one." />
+    description="Knowledge, skills, MCPs and models come from a LiteLLM Gateway. Ask an admin to connect one." />
 }
 
 /** The Settings gateway form, offered in place so an admin can connect without leaving Customizations. */
@@ -69,7 +69,7 @@ export function GatewayConnect({ signedInWithSso, onSave }: {
     <header>
       <LiteLLMMark />
       <h2 id="customizations-connect-title">Connect your AI Gateway</h2>
-      <p>MCPs, skills and models in Moyai come from your LiteLLM Gateway. Connect one and they load here.</p>
+      <p>Knowledge, skills, MCPs and models in Moyai come from your LiteLLM Gateway. Connect one and they load here.</p>
     </header>
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {settings && <GatewaySettingsForm key={settings.updatedAt ?? "new"} settings={settings} signedInWithSso={signedInWithSso}

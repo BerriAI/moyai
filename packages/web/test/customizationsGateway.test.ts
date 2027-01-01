@@ -35,7 +35,7 @@ test("a connected gateway is named as the source and links to what lives in Sett
 test("without a gateway the gateway-served pages offer to connect one", async t => {
   const render = await customizations(t)
   const connect = React.createElement("form", null, "Gateway URL")
-  for (const section of ["skills", "mcp", "agents"] as const) {
+  for (const section of ["knowledge", "skills", "mcp", "agents"] as const) {
     const admin = render(section, { connected: false, modelsUrl, settingsUrl, connect })
     assert.match(admin, /<small data-connected="false">Not connected<\/small>/)
     assert.match(admin, /Gateway URL/)
@@ -47,8 +47,6 @@ test("without a gateway the gateway-served pages offer to connect one", async t 
     assert.match(member, /Ask an admin to connect one/)
     assert.ok(!member.includes("The page"), section)
   }
-  // Knowledge has its own setup page.
-  assert.ok(render("knowledge", { connected: false, modelsUrl }).includes("The page"))
 })
 
 test("a deployment that cannot say whether a gateway is connected shows no gateway status", async t => {
