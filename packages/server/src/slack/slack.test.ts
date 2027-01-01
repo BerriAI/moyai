@@ -6384,7 +6384,11 @@ test("a slow Slack holds up neither this person's own sessions nor the finished 
   controls.lookup = async () => {}
   // A participant's list also wakes when the owner's goal changes, which leaves the session row alone.
   const received: Session[][] = []
-  const stop = sessions.watchSessions(teammate.id, next => { received.push(next) }, () => {})
+  const joined: string[] = []
+  const stop = sessions.watchSessions(teammate.id, (next, details) => {
+    received.push(next)
+    joined.push(details.shared)
+  }, () => {})
   t.after(stop)
   const settle = () => new Promise(resolve => setTimeout(resolve, 30))
   await settle()
@@ -6394,6 +6398,10 @@ test("a slow Slack holds up neither this person's own sessions nor the finished 
   store["notifyUserSessions"](teammate.id)
   await settle()
   assert.equal(received.length, before + 1)
+  // None of the participant's own sessions changed, so what their stream is told about joined sessions has to,
+  // or it would have nothing to send and they would never read the list.
+  assert.deepEqual(received.at(-1), received.at(-2))
+  assert.notEqual(joined.at(-1), joined.at(-2))
 })
 
 test("a mentioned channel is named for linked viewers, and a private one only for its members", async t => {

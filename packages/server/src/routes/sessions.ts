@@ -155,8 +155,8 @@ export function registerSessionRoutes(
       folderId: null, boardStage: null, needsYou: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
-  async function sharedSessions(user: AuthUser, participated: Promise<Session[]>): Promise<{ sessions: Session[]; pending: string[] }> {
-    if (!slack) return { sessions: [], pending: [] }
+  async function sharedSessions(user: AuthUser, participated?: Promise<Session[]>): Promise<{ sessions: Session[]; pending: string[] }> {
+    if (!slack || !participated) return { sessions: [], pending: [] }
     try {
       const { sessions: joined, pending } = await slack.participating(user, await participated)
       const owners = new Map<string, ReturnType<typeof sharedFields>>()
@@ -285,19 +285,19 @@ export function registerSessionRoutes(
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    // Read once, for the sessions to list and for the stamp.
-    const participated = Promise.resolve().then(() => store.participatedSessions(user.id, PARTICIPATED_LIMIT))
+    // Read once, for the sessions to list and for the stamp. Without Slack nobody is listed a session they joined.
+    const participated = slack ? Promise.resolve().then(() => store.participatedSessions(user.id, PARTICIPATED_LIMIT)) : undefined
     const [owned, shared, folders, joined] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user, participated), store.listFolders(user.id),
       // The stamp only saves a second request, so a list without one is still worth sending.
-      participated.then(sessions => joinedSessionsState(store, user.id, PARTICIPATED_LIMIT, sessions)).catch(() => undefined),
+      participated?.then(async sessions => (await joinedSessionsState(store, user.id, PARTICIPATED_LIMIT, sessions)).shared).catch(() => undefined) ?? "",
     ])
     const sessions = (await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
       .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id))))))
       .map(session => ({ ...session, sandboxEndpoint: null }))
     // Slack was slow about the pending ones. The client asks again shortly.
     return reply.type("application/json; charset=utf-8")
-      .send(sessionListBody({ folders, sessions, ...(shared.pending.length && { sharedPending: shared.pending }) }, user.id, joined?.shared))
+      .send(sessionListBody({ folders, sessions, ...(shared.pending.length && { sharedPending: shared.pending }) }, user.id, joined))
   })
 
   app.get("/api/sessions/stream", async (request, reply) => {
@@ -365,8 +365,9 @@ export function registerSessionRoutes(
           if (closed || reply.raw.writableEnded) return
           // Goals that cannot be read must not look removed, so the viewer reads the list and this change is told again later.
           const withGoals = await attachGoals(next.sessions).catch(() => null)
+          // Without Slack a request lists no joined sessions, so a change to one is no reason to read the list.
           const frame = withGoals
-            ? changes(await attachReports(await attachCheckIns(user, withGoals)), next.details)
+            ? changes(await attachReports(await attachCheckIns(user, withGoals)), slack ? next.details : { ...next.details, shared: "" })
             : { sessions: [], removed: [], refetch: true }
           if (closed || reply.raw.writableEnded) return
           if (frame) sendSse(frame)
