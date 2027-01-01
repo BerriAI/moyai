@@ -58,6 +58,10 @@ describe("PluginHost install list", () => {
     assert.equal(second.installedAt, first.installedAt)
     assert.equal(second.installedBy, "admin-2")
     assert.equal((await host.list()).length, 1)
+    // The same repository written another way still moves the pin instead of clashing.
+    const third = await host.install({ repoUrl: `${repo.url}/` }, "admin-1")
+    assert.equal(third.commitSha, nextSha)
+    assert.equal((await host.list()).length, 1)
 
     const other = makePluginRepo({ "moyai-plugin.yaml": pluginManifest("same-id"), "index.mjs": GOOD_ENTRY })
     await assert.rejects(
@@ -65,8 +69,8 @@ describe("PluginHost install list", () => {
       (error: Error & { statusCode?: number }) => error.statusCode === 409 && /already installed from/.test(error.message),
     )
     assert.equal((await host.list())[0]!.repoUrl, repo.url)
-    assert.equal(await host.remove("missing"), false)
-    assert.equal(await host.remove("same-id"), true)
+    assert.equal(await host.remove("missing"), null)
+    assert.deepEqual(await host.remove("same-id"), third)
     assert.equal(await store.getSetting(MOYAI_PLUGINS_SETTING_KEY), null)
   })
 
