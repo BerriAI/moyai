@@ -57,7 +57,10 @@ describe("GitPluginLoader.loadMoyaiPlugin", () => {
 
     await assert.rejects(load({ "README.md": "no manifest\n" }), badRequest(/No moyai-plugin.yaml found/))
     await assert.rejects(load({ "moyai-plugin.yaml": pluginManifest("x1") }, "missing/folder"), badRequest(/No moyai-plugin.yaml found in .* \(missing\/folder\)/))
-    await assert.rejects(load({ "moyai-plugin.yaml": `${pluginManifest("extra")}permissions: all\n`, "index.mjs": GOOD_ENTRY }), /Unrecognized key/)
+    await assert.rejects(load({ "moyai-plugin.yaml": `${pluginManifest("extra")}trusted: true\n`, "index.mjs": GOOD_ENTRY }), /Unrecognized key/)
+    // `permissions` is a known field now, and it is still refused unless it is a list of known names.
+    await assert.rejects(load({ "moyai-plugin.yaml": `${pluginManifest("extra")}permissions: all\n`, "index.mjs": GOOD_ENTRY }), /permissions/)
+    await assert.rejects(load({ "moyai-plugin.yaml": `${pluginManifest("extra")}permissions: [everything]\n`, "index.mjs": GOOD_ENTRY }), /Unknown permission/)
     await assert.rejects(load({ "moyai-plugin.yaml": pluginManifest("no-entry") }), badRequest(/Plugin entry index.mjs was not found/))
     await assert.rejects(load({ "moyai-plugin.yaml": pluginManifest("up", { entry: "../index.mjs" }), "index.mjs": GOOD_ENTRY }), /inside the plugin folder/)
     await assert.rejects(load({ "moyai-plugin.yaml": pluginManifest("folder", { entry: "lib.js" }), "lib.js/index.js": GOOD_ENTRY }), badRequest(/was not found/))
