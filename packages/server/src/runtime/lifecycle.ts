@@ -2552,7 +2552,7 @@ export class SessionOrchestrator {
         ...nativeEnv,
       },
     })
-    return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
+    return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: bundle.hasPersonalSecrets }
   }
 
   // Secret-backed QA test services reach only turn requests of enabled,

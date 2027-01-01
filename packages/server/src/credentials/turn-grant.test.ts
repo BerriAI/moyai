@@ -138,3 +138,25 @@ test("a run that a restart ends drops its sealed hook secrets, locally and in Po
   assert.equal((await store.getRun("run"))?.status, "failed")
   assert.deepEqual(await remote.saved(), [])
 })
+
+test("a worker that resumes a turn with no such hook registered still holds back stream chunks and drops the sealed row", async () => {
+  const { store, broker, session, run, saved } = await fixture()
+  const first = broker()
+  first.hooks.register("vault", () => ({ secrets: { VAULT_TOKEN: vaultToken } }))
+  await first.forTurn(session, run, actor, source, [])
+
+  const next = broker()
+  assert.equal(next.hooks.external, false)
+  assert.deepEqual(await next.submittedSecrets(run), [vaultToken])
+  // The request is rebuilt and no hook grants anything this time.
+  const bundle = await next.turnBundle(session, run, "codex", { promptPrefix: "", workspaceFiles: {}, env: {}, repositories: [] } as never,
+    { gatewayApiKey: "", gatewayBaseUrl: "https://gateway.example" }, await next.forTurn(session, run, actor, source, []), undefined)
+  assert.deepEqual(bundle.credentials.personalSecrets, {})
+  assert.equal(bundle.hasPersonalSecrets, true)
+  next.turnEnded(store, run)
+  for (let i = 0; i < 100 && (await saved()).length; i++) await delay(5)
+  assert.deepEqual(await saved(), [])
+  // A turn with no secret of any kind streams as before.
+  assert.equal((await broker().turnBundle(session, run, "codex", { promptPrefix: "", workspaceFiles: {}, env: {}, repositories: [] } as never,
+    { gatewayApiKey: "", gatewayBaseUrl: "https://gateway.example" }, undefined, undefined)).hasPersonalSecrets, false)
+})
