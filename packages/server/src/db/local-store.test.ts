@@ -278,6 +278,7 @@ it("tells a session-scoped slice when a session is deleted, even one nothing has
   refuseMarks = true
   t.after(() => { refuseMarks = false })
   await assert.rejects(store.deleteSession("other"), /cannot drop/, "a loaded slice that fails to drop its data fails the delete")
+  assert.equal(await store.sessionExists("other"), true, "and the session is left whole")
 })
 
 it("keeps goals under the field name the local store file already uses, and drops one with its session", async () => {
