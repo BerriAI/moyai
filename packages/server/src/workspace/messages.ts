@@ -15,7 +15,7 @@ import { pullRequestApprovalId } from "../credentials/github.js"
 /** Resolves the Moyai account behind a linked sender, whether it signs in with a password or through LiteLLM. */
 export type SenderLogin = Pick<GatewayLogin, "account" | "hasActiveGrant">
   & Partial<Pick<GatewayLogin, "grantStatus" | "accountForSubject">>
-import { SessionBusy, type AuthoredMessage, type SessionOrchestrator } from "../runtime/lifecycle.js"
+import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 
 export class WorkspaceError extends Error {
   constructor(message: string, readonly statusCode = 400) { super(message) }
@@ -139,6 +139,13 @@ export function workspaceDirection(source: Record<string, string>, text: string)
 export function workspaceInputs(source: unknown, box: SecretBox) {
   if (!source || typeof source !== "object" || !("inputs" in source) || typeof source.inputs !== "string") return
   return box.open<InputFiles>("workspace:inputs", source.inputs) ?? undefined
+}
+
+/** What a person wrote, as the chat shows it. It can differ from the prompt the turn runs on. */
+export interface AuthoredMessage {
+  text: string
+  source: Record<string, string>
+  files?: { id: string; name?: string }[]
 }
 
 // Normalized workspace message context passed to Moyai.
