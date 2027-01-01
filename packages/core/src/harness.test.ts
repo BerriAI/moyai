@@ -37,10 +37,24 @@ it("keeps what it launches when the caller later changes the object it registere
   assert.deepEqual(registry.get("one"), { id: "one", launch: { executable: "one", args: ["acp"] }, env: { MODE: "acp" } })
 })
 
-it("ships Claude Code and hands each caller its own registry", () => {
-  const first = builtinHarnesses()
+it("registers one harness for every catalog entry, launching its command with its arguments", () => {
+  const catalog = [
+    { id: "one", command: "one-acp", args: [], defaults: { env: { ONE_MODE: "acp" } } },
+    { id: "two", command: "two", args: ["acp"], name: "Two", defaults: {} },
+  ]
+
+  assert.deepEqual(builtinHarnesses(catalog).list(), [
+    { id: "one", launch: { executable: "one-acp", args: [] }, env: { ONE_MODE: "acp" } },
+    { id: "two", launch: { executable: "two", args: ["acp"] } },
+  ])
+})
+
+it("takes more harnesses on top of the catalog and hands each caller its own registry", () => {
+  const catalog = [{ id: "one", command: "one-acp", args: [] }]
+  const first = builtinHarnesses(catalog)
   first.register({ id: "mine", launch: { executable: "mine-acp", args: [] } })
 
-  assert.deepEqual(first.get("claude-code")?.launch, { executable: "claude-code-acp", args: [] })
-  assert.equal(builtinHarnesses().get("mine"), undefined)
+  assert.deepEqual(first.list().map(harness => harness.id), ["one", "mine"])
+  assert.throws(() => first.register({ id: "one", launch: { executable: "other", args: [] } }), /already registered/)
+  assert.equal(builtinHarnesses(catalog).get("mine"), undefined)
 })

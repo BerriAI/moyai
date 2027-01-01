@@ -44,11 +44,23 @@ export class HarnessRegistry {
   }
 }
 
+/** What the registry reads from one entry of the built-in harness catalog, `harnesses.json`. */
+export type HarnessCatalogEntry = {
+  readonly id: string
+  readonly command: string
+  readonly args: readonly string[]
+  readonly defaults?: { readonly env?: Readonly<Record<string, string>> }
+}
+
 /**
- * A new registry holding the harnesses Moyai ships.
- * The rest still launch from the runner's own list until they move here.
+ * A new registry holding one harness for every entry of the built-in catalog.
+ * The catalog is the only list of built-in harnesses. The caller passes it in as data,
+ * because core imports no other package in this repo. More harnesses register on top.
  */
-export function builtinHarnesses(): HarnessRegistry {
-  return new HarnessRegistry()
-    .register({ id: "claude-code", launch: { executable: "claude-code-acp", args: [] } })
+export function builtinHarnesses(catalog: readonly HarnessCatalogEntry[]): HarnessRegistry {
+  const registry = new HarnessRegistry()
+  for (const { id, command, args, defaults } of catalog) {
+    registry.register({ id, launch: { executable: command, args }, ...(defaults?.env ? { env: defaults.env } : {}) })
+  }
+  return registry
 }
