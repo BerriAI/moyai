@@ -68,3 +68,165 @@ export async function refreshSessionDetailAndList(
     refreshList(),
   ])
 }
+
+/** A large list on a slow phone link can take most of this long. Past it the request is taken for dead. */
+export const LIST_REQUEST_WAIT_MS = 30_000
+
+/**
+ * Resolves once the newest whole-list request has settled, following a newer one that goes out meanwhile,
+ * and after `waitMs` at the latest: a request on a dead connection may never answer.
+ */
+export function listRequestSettled(out: { current: Promise<unknown> }, waitMs = LIST_REQUEST_WAIT_MS) {
+  return new Promise<void>(resolve => {
+    const timer = setTimeout(resolve, waitMs)
+    const follow = (seen: Promise<unknown>) => {
+      void seen.catch(() => {}).then(() => {
+        if (out.current !== seen) return follow(out.current)
+        clearTimeout(timer)
+        resolve()
+      })
+    }
+    follow(out.current)
+  })
+}
+
+/**
+ * Whether the list is still behind `required` once the newest whole-list request has settled. A refresh
+ * that was overtaken asks this before it retries: retrying while the newer request is still out would
+ * discard that request's answer and download the list once more. A newer request that never answers is
+ * waited for `waitMs` at most, so it cannot keep the retry from happening.
+ */
+export async function sessionListBehind(
+  required: number,
+  list: { applied: { current: number }; out: { current: Promise<unknown> } },
+  waitMs = LIST_REQUEST_WAIT_MS,
+) {
+  if (list.applied.current < required) await listRequestSettled(list.out, waitMs)
+  return list.applied.current < required
+}
+
+/** Past this many changed rows one whole-list request is cheaper than naming them. */
+const MAX_ROWS = 20
+
+/**
+ * Replaces the named rows of the list with fresh ones. Rows merge into the list the client holds, so a
+ * whole-list request that is still out lands first. Resolves false when the whole list is needed instead:
+ * the last whole-list request failed, the list does not hold a named row, an older server sent the whole
+ * list, a row is gone, or a whole-list request that started meanwhile may land later with older rows.
+ */
+export async function refreshSessionRows<T extends { id: string }>(
+  listRows: (ids: string[]) => Promise<{ sessions: T[]; partial?: boolean }>,
+  ids: string[],
+  list: {
+    /** Counts whole-list requests issued, and the one last applied. */
+    issued: { current: number }
+    applied: { current: number }
+    /** Settles when the newest whole-list request has. */
+    out: { current: Promise<unknown> }
+    has: (id: string) => boolean
+  },
+  accept: () => boolean,
+  replaceRows: (rows: Map<string, T>) => void,
+) {
+  for (let out: Promise<unknown> | undefined; out !== list.out.current;) {
+    out = list.out.current
+    await out.catch(() => {})
+  }
+  if (!accept()) return true
+  if (ids.length > MAX_ROWS || list.issued.current !== list.applied.current || !ids.every(list.has)) return false
+  const generation = list.issued.current
+  const { sessions, partial } = await listRows(ids)
+  if (!accept()) return true
+  if (!partial || generation !== list.issued.current) return false
+  const rows = new Map(sessions.map(row => [row.id, row]))
+  if (!ids.every(id => rows.has(id))) return false
+  replaceRows(rows)
+  return true
+}
+
+/**
+ * The rows the list stream speaks for: the person's own sessions. A session a teammate shared is listed too,
+ * but its changes wake its owner's stream, so the viewer's stream cannot be relied on to report them.
+ */
+export function ownSessionIds(sessions: readonly { id: string; sharedBy?: string }[]): ReadonlySet<string> {
+  return new Set(sessions.filter(session => !session.sharedBy).map(session => session.id))
+}
+
+/**
+ * The list with fresh rows in place. Returns the same list when no row differs, so a refresh that
+ * found nothing new does not draw the whole list again.
+ */
+export function replaceSessionRows<T extends { id: string }>(previous: T[], rows: ReadonlyMap<string, T>) {
+  let changed = false
+  const next = previous.map(session => {
+    const row = rows.get(session.id)
+    if (!row || sameData(row, session)) return session
+    changed = true
+    return row
+  })
+  return changed ? next : previous
+}
+
+/**
+ * Applies session list changes one request at a time. A change that arrives while a request is out folds
+ * into the next one, so a burst on a slow link costs one request instead of one each. Named rows are
+ * fetched alone when `refreshRows` can apply them; anything else loads the whole list.
+ */
+export function followSessionList(options: {
+  refreshAll: () => Promise<unknown> | undefined
+  /**
+   * Resolves false when the rows could not be applied and the whole list is needed. `wanted` turns false
+   * once the wait for these rows is over: from then on they must not be fetched or applied.
+   */
+  refreshRows: (ids: string[], wanted: () => boolean) => Promise<boolean>
+  /** How long one request may hold up the changes behind it. */
+  waitMs?: number
+}) {
+  let all = false
+  const rows = new Set<string>()
+  let waiting: Array<() => void> = []
+  let busy = false
+  // A request on a dead connection may never answer. The changes behind it go ahead without it: the rows
+  // it was for are no longer wanted, so they cannot land later over newer ones, and a late whole list
+  // applies only while no newer one has been asked for.
+  const within = <T>(start: (wanted: () => boolean) => Promise<T>, late: T) => new Promise<T>(resolve => {
+    let wanted = true
+    const settle = (value: T) => {
+      wanted = false
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => settle(late), options.waitMs ?? LIST_REQUEST_WAIT_MS)
+    start(() => wanted).then(settle, () => settle(late))
+  })
+  const drain = async () => {
+    try {
+      while (all || rows.size) {
+        const ids = all ? null : [...rows]
+        const carried = waiting
+        all = false
+        rows.clear()
+        waiting = []
+        const applied = ids !== null && await within(wanted => options.refreshRows(ids, wanted), false)
+        if (!applied) await within(() => Promise.resolve(options.refreshAll()), undefined)
+        for (const done of carried) done()
+      }
+    } finally {
+      busy = false
+    }
+  }
+  /**
+   * Resolves once the request that carries this change has been applied. It does not wait for changes
+   * that arrive later, so a caller is never held up by a list that keeps changing.
+   */
+  return (ids: readonly string[] | null): Promise<void> => {
+    if (ids) for (const id of ids) rows.add(id)
+    else all = true
+    const done = new Promise<void>(resolve => { waiting.push(resolve) })
+    if (!busy) {
+      busy = true
+      void drain()
+    }
+    return done
+  }
+}
