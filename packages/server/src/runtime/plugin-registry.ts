@@ -1,3 +1,5 @@
+import { rm } from "node:fs/promises"
+import { pathToFileURL } from "node:url"
 import { z } from "zod"
 import {
   InstalledMoyaiPluginSchema,
@@ -5,11 +7,33 @@ import {
   satisfiesVersionRange,
   type InstallMoyaiPluginInput,
   type InstalledMoyaiPlugin,
+  type MoyaiPluginLoadReport,
 } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { GitPluginLoader, type LoadedGitMoyaiPlugin } from "./git-plugin-loader.js"
 
 export const MOYAI_PLUGINS_SETTING_KEY = "moyai_plugins"
+const SETUP_TIMEOUT_MS = 10_000
+
+/**
+ * What one plugin's setup function is called with. `commit` runs only when setup finished without
+ * an error, so an API that holds registrations back until then leaves nothing behind for a plugin
+ * that fails halfway.
+ */
+export interface MoyaiPluginApiScope {
+  api: unknown
+  commit?: () => void | Promise<void>
+}
+
+// A plugin can throw anything, including a value or an Error message that cannot be turned into text.
+function errorMessage(error: unknown): string {
+  try {
+    const text: unknown = error instanceof Error ? error.message : error
+    return typeof text === "string" ? text : String(text)
+  } catch {
+    return "The plugin threw a value that cannot be shown."
+  }
+}
 
 /** One repository can be written with or without a trailing slash or `.git`. */
 function repoKey(repoUrl: string): string {
@@ -34,7 +58,7 @@ export function pluginGitEnv(env: NodeJS.ProcessEnv = process.env): Record<strin
 // while an install was fetching is always seen, including an install that was removed again.
 const InstalledPluginsSchema = z.object({ plugins: z.array(InstalledMoyaiPluginSchema), revision: z.number().int().nonnegative().default(0) })
 
-export interface PluginHostOptions {
+export interface PluginRegistryOptions {
   sdkVersion?: string
   loader?: GitPluginLoader
   /**
@@ -42,19 +66,44 @@ export interface PluginHostOptions {
    * server plugins stay off until the operator allows a source.
    */
   allowSource?: (repoUrl: string) => boolean
+  /** Builds the API for one plugin. Defaults to an empty object until the server has an API to give. */
+  apiFor?: (plugin: InstalledMoyaiPlugin) => MoyaiPluginApiScope
+  setupTimeoutMs?: number
+  log?: (message: string) => void
 }
 
-/** Keeps the list of Moyai plugins an admin installed. The list is empty until one is installed. */
-export class PluginHost {
+/**
+ * The record of Moyai plugins an admin installed from Git, and the loader for them. Nothing is
+ * fetched or imported until one is installed. A plugin that fails at any step is skipped and reported.
+ *
+ * The registry does not run plugins. It fetches each one, checks it, and calls its setup with the
+ * API that `apiFor` returns; the server points that at the plugin host (`plugins/host.ts`), which
+ * is the one place plugins register and run.
+ */
+export class PluginRegistry {
   private readonly sdkVersion: string
   private readonly loader: GitPluginLoader
   private readonly allowSource: (repoUrl: string) => boolean
+  private readonly apiFor: (plugin: InstalledMoyaiPlugin) => MoyaiPluginApiScope
+  private readonly setupTimeoutMs: number
+  private readonly log: (message: string) => void
+  private readonly reports = new Map<string, MoyaiPluginLoadReport>()
+  private readonly checkouts: string[] = []
+  private loading: Promise<unknown> | undefined
 
-  constructor(private readonly store: Store, options: PluginHostOptions = {}) {
+  constructor(private readonly store: Store, options: PluginRegistryOptions = {}) {
     this.sdkVersion = options.sdkVersion ?? MOYAI_SDK_VERSION
     // An allowed source must not be able to hand the fetch on to another repository.
     this.loader = options.loader ?? new GitPluginLoader({ env: pluginGitEnv() })
     this.allowSource = options.allowSource ?? (() => false)
+    this.apiFor = options.apiFor ?? (() => ({ api: Object.freeze({}) }))
+    this.setupTimeoutMs = options.setupTimeoutMs ?? SETUP_TIMEOUT_MS
+    this.log = options.log ?? (message => console.warn(message))
+  }
+
+  /** What happened when this process loaded the plugin, or null if it has not tried. */
+  report(id: string): MoyaiPluginLoadReport | null {
+    return this.reports.get(id) ?? null
   }
 
   async list(): Promise<InstalledMoyaiPlugin[]> {
@@ -128,6 +177,94 @@ export class PluginHost {
       await tx.putSetting(MOYAI_PLUGINS_SETTING_KEY, { plugins: remaining, revision: revision + 1 })
       return removed
     })
+  }
+
+  /** Loads every installed plugin once, at server start. Never throws. */
+  loadAll(): Promise<MoyaiPluginLoadReport[]> {
+    const loading = this.load()
+    this.loading = loading
+    return loading
+  }
+
+  private async load(): Promise<MoyaiPluginLoadReport[]> {
+    let installed: InstalledMoyaiPlugin[]
+    try {
+      installed = await this.list()
+    } catch (error) {
+      this.log(`Could not read installed Moyai plugins, so none were loaded: ${errorMessage(error)}`)
+      return []
+    }
+    const fetched = await Promise.all(installed.map(plugin =>
+      // A source the operator has since removed is not fetched again.
+      !this.allowSource(plugin.repoUrl)
+        ? { error: new Error(`This server no longer allows plugins from ${plugin.repoUrl}.`) }
+        : this.loader.loadMoyaiPlugin(
+        { repoUrl: plugin.repoUrl, gitRef: plugin.commitSha, subpath: plugin.subpath },
+        { keep: true },
+      ).then(loaded => ({ loaded }), (error: unknown) => ({ error })),
+    ))
+    const reports: MoyaiPluginLoadReport[] = []
+    // Fetching runs in parallel; setup runs one at a time, in install order.
+    for (const [index, plugin] of installed.entries()) {
+      const result = fetched[index]!
+      if ("loaded" in result && result.loaded.checkoutDir) this.checkouts.push(result.loaded.checkoutDir)
+      let report: MoyaiPluginLoadReport
+      try {
+        if ("error" in result) throw result.error
+        await this.activate(plugin, result.loaded)
+        report = { id: plugin.id, status: "loaded", commitSha: plugin.commitSha }
+      } catch (error) {
+        report = { id: plugin.id, status: "failed", commitSha: plugin.commitSha, error: errorMessage(error) }
+        this.log(`Moyai plugin '${plugin.id}' was skipped: ${report.error}`)
+      }
+      this.reports.set(plugin.id, report)
+      reports.push(report)
+    }
+    return reports
+  }
+
+  /** Removes the checkouts loadAll kept on disk. Waits for a load that is still running, so none is left behind. */
+  async close(): Promise<void> {
+    await this.loading
+    await Promise.all(this.checkouts.splice(0).map(dir => rm(dir, { recursive: true, force: true }).catch(() => {})))
+  }
+
+  private async activate(plugin: InstalledMoyaiPlugin, loaded: LoadedGitMoyaiPlugin): Promise<void> {
+    if (loaded.commitSha !== plugin.commitSha) {
+      throw new Error(`The repository returned commit ${loaded.commitSha}, not the installed commit ${plugin.commitSha}.`)
+    }
+    if (loaded.manifest.id !== plugin.id) {
+      throw new Error(`moyai-plugin.yaml has id '${loaded.manifest.id}', not '${plugin.id}'.`)
+    }
+    this.requireSdk(loaded)
+    const scope = this.apiFor(plugin)
+    // One deadline covers the import and the setup call: an entry that waits forever at module scope is skipped too.
+    let expired = false
+    const start = async (): Promise<void> => {
+      const module = await import(pathToFileURL(loaded.entryPath!).href) as { default?: unknown }
+      // An import that finishes after the deadline belongs to a plugin already reported as skipped: its setup must not run.
+      if (expired) return
+      const setup = module.default
+      if (typeof setup !== "function") {
+        throw new Error(`${loaded.manifest.entry} must default-export a setup function.`)
+      }
+      await (setup as (api: unknown) => unknown)(scope.api)
+    }
+    let timer: NodeJS.Timeout | undefined
+    try {
+      await Promise.race([
+        start(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            expired = true
+            reject(new Error(`Import and setup did not finish within ${this.setupTimeoutMs} ms.`))
+          }, this.setupTimeoutMs)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+    await scope.commit?.()
   }
 
   private async readState(store: Store): Promise<z.infer<typeof InstalledPluginsSchema>> {
