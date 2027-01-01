@@ -15,6 +15,8 @@ export const KEPT = 40
 const SLOW_MS = 200
 /** A tap explains a change on screen only when the change starts this soon after it. */
 const INPUT_FRESH_MS = 5_000
+/** A press can start a session's request this long before the tap it becomes. */
+const PRESS_MS = 1_000
 /** A sent message that has not appeared after this long is no longer waited for. */
 const SEND_WAIT_MS = 30_000
 /**
@@ -144,8 +146,9 @@ export function createTiming(clock: Clock) {
     if (span.first === undefined || span.loaded === undefined || hiddenSince(span.start)) return
     // Every refresh asks for the same address, so the request is picked by when it ran. It is looked up here, after
     // the conversation is on screen, to keep the lookup out of the time being measured. A session opened by a link
-    // may have been asked for while the app's script was still downloading, at any time since the page started.
-    const request = clock.request?.(sessionPath(span.id, span.cached), span.from === "load" ? 0 : span.requested - 5, span.loaded + 5)
+    // may have been asked for while the app's script was still downloading, at any time since the page started,
+    // and one opened by a tap as the finger came down, a moment before the tap.
+    const request = clock.request?.(sessionPath(span.id, span.cached), span.from === "load" ? 0 : span.start - PRESS_MS, span.loaded + 5)
     keep({
       kind: "session_open", at: whole(span.start), from: span.from, cached: span.cached,
       request: whole((request ? request.start : span.requested) - span.start),

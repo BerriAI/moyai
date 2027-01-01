@@ -628,3 +628,22 @@ test("in a conversation other people write in, a send is not timed and explains 
   paint(5350)
   assert.deepEqual(entries().at(-1), { kind: "send", at: 5000, ms: 350 })
 })
+
+test("a request the press started before the tap is still this opening's", () => {
+  const { timing, at, paint, entries, input, requested } = page()
+  // A refresh from long before asked for the same address.
+  requested("/api/sessions/a", 200, 260, 1024, 512)
+  // The finger comes down and the request leaves. The tap follows, and the answer is already on its way.
+  requested("/api/sessions/a", 9_880, 10_150, 2048 * 1024, 300 * 1024)
+  input("tap", 10_000)
+  at(10_030)
+  const opening = timing.sessionOpening("a", false)
+  at(10_200)
+  opening.loaded(500)
+  timing.transcriptDrawn("a", 60, true, true)
+  paint(10_600)
+  assert.deepEqual(entries(), [{
+    kind: "session_open", at: 10_000, from: "tap", cached: false,
+    request: 0, network: 270, parse: 50, kb: 2048, wireKb: 300, first: 600, full: 600, events: 500, rows: 60,
+  }])
+})
