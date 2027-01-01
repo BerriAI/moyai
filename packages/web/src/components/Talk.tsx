@@ -19,6 +19,8 @@ interface Call {
   heard?: string
   /** The request said on Home that is starting a session. The call carries over into that session only. */
   starting?: string
+  /** Those words, while the call waits to see that the session it moved into opens with them. */
+  claim?: string
   /** The model is composing a reply. It refuses a second one until this one is done. */
   replying: boolean
   /** Something arrived mid-reply that still has to be spoken. */
@@ -243,13 +245,23 @@ export function useTalk(options: TalkOptions) {
     const previous = spokenWith.current
     spokenWith.current = options.sessionId
     if (!current || previous === options.sessionId) return
-    // The session this call started opens with the very words that were said. Any other session is not this call's.
+    // From Home the call may follow into the session its own words started. That is settled below, once the
+    // session's first message can be read.
     const said = current.starting
     current.starting = undefined
-    const started = !previous && said !== undefined && options.timeline.items.some(item =>
-      item.kind === "message" && item.event.kind === "user_message" && item.text === said)
-    if (!started) end()
+    if (!previous && said !== undefined) current.claim = said
+    else end()
   }, [end, options.sessionId])
+  // The session this call started opens with the very words that were said. Its transcript can arrive after the
+  // session does, so the call waits for the first message and ends if it belongs to some other session.
+  const opening = options.timeline.items.find(item => item.kind === "message" && item.event.kind === "user_message")
+  React.useEffect(() => {
+    const current = call.current
+    if (!current || current.claim === undefined || !opening) return
+    const started = opening.kind === "message" && opening.text === current.claim
+    current.claim = undefined
+    if (!started) end()
+  }, [end, options.sessionId, opening])
   React.useEffect(() => {
     if (!options.allowed) end()
   }, [end, options.allowed])
