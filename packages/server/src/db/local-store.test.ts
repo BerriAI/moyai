@@ -249,18 +249,26 @@ const marksSlice = defineStoreSlice<Marks>({
   },
 })
 
-it("tells a session-scoped slice when a session is deleted, even one nothing has asked for yet", async () => {
+it("tells a session-scoped slice when a session is deleted, even one nothing has asked for yet", async t => {
   const store = new MemoryStore()
   for (const id of ["chat", "other"]) {
     await store.createSession({ ...session(), id })
     await store.slice(marksSlice).mark(id)
   }
   const copy = new MemoryStore()
-  copy.restore(store.snapshot())
-  await store.deleteSession("chat")
-  assert.deepEqual(await store.slice(marksSlice).marked(), ["other"])
+  copy.restore(structuredClone(store.snapshot()))
   await copy.deleteSession("chat")
   assert.deepEqual(await copy.slice(marksSlice).marked(), ["other"], "the copy had not loaded the slice when the session went")
+  assert.deepEqual((await store.slice(marksSlice).marked()).sort(), ["chat", "other"])
+  await store.deleteSession("chat")
+  assert.deepEqual(await store.slice(marksSlice).marked(), ["other"])
+
+  const damaged = new MemoryStore()
+  damaged.restore({ ...structuredClone(store.snapshot()), testMarks: [] })
+  const warn = t.mock.method(console, "warn", () => {})
+  assert.equal(await damaged.deleteSession("other"), true, "a slice that cannot load does not stop the session being deleted")
+  assert.equal(warn.mock.callCount(), 1)
+  assert.equal(await damaged.sessionExists("other"), false)
 })
 
 it("keeps goals under the field name the local store file already uses, and drops one with its session", async () => {
