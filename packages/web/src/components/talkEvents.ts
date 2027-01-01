@@ -1,4 +1,4 @@
-import { joinTextSegments, TALK_SEND, TALK_STOP, type TalkTurn } from "@moyai/shared"
+import { joinTextSegments, TALK_SEND, TALK_STOP, TALK_TURN_CHARS, type TalkTurn } from "@moyai/shared"
 import { eventTurn, type SessionTimeline } from "./sessionTimeline"
 
 /** What the voice is doing once the call is up. */
@@ -131,7 +131,7 @@ export function talkSettled(said: Said[], all = false): { turns: TalkTurn[]; res
   const waiting = said.findIndex(turn => !ready(turn))
   const settled = all ? said.filter(ready) : said.slice(0, waiting < 0 ? said.length : waiting)
   return {
-    turns: settled.flatMap(({ id, role, text }): TalkTurn[] => text.trim() ? [{ id, role, text: text.trim().slice(0, 8000) }] : []),
+    turns: settled.flatMap(({ id, role, text }): TalkTurn[] => text.trim() ? [{ id, role, text: text.trim().slice(0, TALK_TURN_CHARS) }] : []),
     rest: all ? said.filter(turn => !ready(turn)) : said.slice(settled.length),
   }
 }

@@ -45,7 +45,7 @@ interface Call {
 // How many turns one request carries: well under what a closing page is allowed to send.
 const BATCH = 50
 // How many open a new session. A call on Home that ran longer than this before asking for work keeps its newest.
-const OPENING = 200
+const OPENING = 100
 
 const speak = { type: "response.create" }
 
