@@ -2,7 +2,14 @@ import type { FastifyInstance } from "fastify"
 import { InstallMoyaiPluginInputSchema, type InstalledMoyaiPlugin } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
+import { z } from "zod"
+import type { PluginGrants } from "../runtime/plugin-grants.js"
 import type { PluginRegistry } from "../runtime/plugin-registry.js"
+
+const ApprovePermissionsInputSchema = z.object({ approved: z.array(z.string()).max(32) }).strict()
+
+const sameInstall = (a: InstalledMoyaiPlugin, b: InstalledMoyaiPlugin) =>
+  a.id === b.id && a.repoUrl === b.repoUrl && a.subpath === b.subpath && a.commitSha === b.commitSha
 
 function requireAdmin(user: ReturnType<typeof getRequestUser>): { ok: true; id: string } | { ok: false; status: number; error: string } {
   if (!user) return { ok: false, status: 401, error: "Not authenticated" }
@@ -24,6 +31,8 @@ export function registerPluginRoutes(
   loadedAtStart: () => readonly InstalledMoyaiPlugin[],
   /** Drops what the removed plugin has running in this process that can be dropped at once: its hooks. */
   onRemoved: (id: string) => void = () => {},
+  /** What an admin approved for each plugin. Given by the server; a caller without one approves nothing. */
+  grants?: PluginGrants,
 ): void {
   const removedHere = new Set<string>()
   app.get("/api/admin/plugins", async (request, reply) => {
@@ -34,12 +43,30 @@ export function registerPluginRoutes(
     // repository, folder and commit that were loaded at start, so it is shown only for that same record.
     const loaded = loadedAtStart()
     return {
-      plugins: installed.map(plugin => {
-        const running = loaded.some(was =>
-          was.id === plugin.id && was.repoUrl === plugin.repoUrl && was.subpath === plugin.subpath && was.commitSha === plugin.commitSha)
-        return { ...plugin, load: running && !removedHere.has(plugin.id) ? plugins.report(plugin.id) : null }
-      }),
+      plugins: await Promise.all(installed.map(async plugin => {
+        const running = loaded.some(was => sameInstall(was, plugin)) && !removedHere.has(plugin.id)
+        // What the manifest asks for is known only for the commit this process loaded. Nothing is approved by default.
+        const requested = running ? plugins.loadedPlugin(plugin.id)?.manifest.permissions ?? [] : null
+        return { ...plugin, load: running ? plugins.report(plugin.id) : null, permissions: { requested, approved: await grants?.approved(plugin) ?? [] } }
+      })),
     }
+  })
+
+  // An admin approves what a plugin may have, one pinned commit at a time. Only what its manifest asks for can be approved.
+  app.put<{ Params: { id: string } }>("/api/admin/plugins/:id/permissions", async (request, reply) => {
+    const auth = requireAdmin(getRequestUser(request, config))
+    if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
+    const input = ApprovePermissionsInputSchema.parse(request.body ?? {})
+    const plugin = (await plugins.list()).find(installed => installed.id === request.params.id)
+    if (!plugin || !grants) return reply.status(404).send({ error: "That plugin is not installed." })
+    const loaded = removedHere.has(plugin.id) ? null : plugins.loadedPlugin(plugin.id)
+    // The approval is for the manifest the admin can see running. A commit this process has not loaded has none yet.
+    if (!loaded || !sameInstall(loaded.plugin, plugin)) {
+      return reply.status(409).send({ error: "This server has not loaded that commit of the plugin. Restart it, check the plugin loaded, then approve." })
+    }
+    const approved = await grants.approve(plugin, loaded.manifest.permissions ?? [], input.approved, auth.id)
+    console.log(JSON.stringify({ message: "Moyai plugin permissions approved", actor: auth.id, plugin: plugin.id, commitSha: plugin.commitSha, approved }))
+    return { permissions: { requested: loaded.manifest.permissions ?? [], approved } }
   })
 
   app.post("/api/admin/plugins/install", async (request, reply) => {
