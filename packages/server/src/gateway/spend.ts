@@ -277,19 +277,20 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
   }
 
   private async cached(params: GatewaySpendParams & { refresh?: boolean }): Promise<Loaded> {
-    const allSessions = Boolean(params.allSessions) && Date.now() >= this.nameSessionsUntil
     // Callers share one all-session read whatever sessions they want, so when it fails each names its own.
-    return await this.read(params, allSessions) ?? (await this.read(params, false))!
+    return await this.read(params, Boolean(params.allSessions)) ?? (await this.read(params, false))!
   }
 
-  /** Null when the all-session read failed. Naming the sessions never returns null. */
+  /** Null when the all-session read failed or is waiting to be retried. Naming the sessions never returns null. */
   private async read(params: GatewaySpendParams & { refresh?: boolean }, allSessions: boolean): Promise<Loaded | null> {
+    // A cached all-session rollup is still served while the read that would replace it waits to be retried.
+    const waiting = allSessions && Date.now() < this.nameSessionsUntil
     const gateway = await this.gatewayIdentity(params.userId)
     // Without a known gateway, or with request tags turned off, there is nothing safe to cache; read through.
-    if (gateway === null) return this.loadSpend(params, allSessions)
+    if (gateway === null) return waiting ? null : this.loadSpend(params, allSessions)
     if (!(await this.effectiveOptions()).gatewayRequestTagsEnabled) {
       this.cache.clear()
-      return this.loadSpend(params, allSessions)
+      return waiting ? null : this.loadSpend(params, allSessions)
     }
     const cacheKey = JSON.stringify([
       gateway,
@@ -303,10 +304,10 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     const cached = this.cache.get(cacheKey)
     const age = cached ? Date.now() - cached.fetchedAt : Infinity
     if (!params.refresh && cached && age < SPEND_CACHE_STALE_MS) {
-      if (age >= SPEND_CACHE_FRESH_MS) void this.load(cacheKey, params, allSessions).catch(() => undefined)
+      if (age >= SPEND_CACHE_FRESH_MS && !waiting) void this.load(cacheKey, params, allSessions).catch(() => undefined)
       return cached.result
     }
-    return this.load(cacheKey, params, allSessions)
+    return waiting ? null : this.load(cacheKey, params, allSessions)
   }
 
   private load(cacheKey: string, params: GatewaySpendParams, allSessions: boolean) {

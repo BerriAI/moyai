@@ -921,6 +921,27 @@ describe("GatewaySpendClient all-session rollups", () => {
     }, { failUnfiltered: () => failing })
   })
 
+  it("keeps serving the cached rollup after a refresh of it fails", async t => {
+    let failing = false
+    await withGateway(async (client, requests) => {
+      const params = { ...range, sessionIds: ["sess-a", "sess-b"], allSessions: true }
+      await client.fetchSpend(params)
+
+      failing = true
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * 60_000 })
+      await client.fetchSpend(params)
+      // Let the background refresh (two more requests) fail before the next load.
+      while (requests.length < 4) await new Promise(resolve => setImmediate(resolve))
+      await new Promise(resolve => setTimeout(resolve, 50))
+      requests.length = 0
+      const result = await client.fetchSpend(params)
+
+      assert.equal(requests.length, 0, "the cached rollup is served without naming the sessions")
+      assert.equal(spendOf(result, "sess-a"), 4)
+      assert.equal(spendOf(result, null), 4)
+    }, { failUnfiltered: () => failing })
+  })
+
   it("gives overlapping loads their own sessions when the gateway cannot list every tag", async () => {
     await withGateway(async client => {
       const [both, one] = await Promise.all([
