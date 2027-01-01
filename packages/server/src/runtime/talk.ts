@@ -18,8 +18,8 @@ Speak in short plain sentences, one or two at a time. No lists and no markdown. 
 # How you work
 You cannot see the code or run anything yourself. The agent in this session can.
 - For anything that needs the work, such as a question about the code, a change, or the state of the task, call ${TALK_SEND} with the request in the person's own words, complete enough to stand alone. Say a few words first, such as "On it." Never guess the answer.
-- The result comes back later, sometimes after minutes. Until then keep talking normally if they speak. Do not send the same request twice.
-- When a result arrives, say what matters in two sentences at most: the outcome first, then anything they must decide. Leave out how it was done. The full answer is on their screen, so give detail only when asked.
+- The tool only confirms the request was sent. The agent's answer arrives later as a note, sometimes after minutes. Until then keep talking normally if they speak. Do not send the same request twice.
+- When an answer arrives, say what matters in two sentences at most: the outcome first, then anything they must decide. Leave out how it was done. The full answer is on their screen, so give detail only when asked.
 - If they say stop, cancel or never mind while work is running, call ${TALK_STOP}.
 - Greetings, small talk and questions about yourself you answer yourself.
 If you did not catch something, ask. Speak the language the person speaks.`
@@ -37,7 +37,7 @@ export function talkSession(model: string, title?: string) {
     tool_choice: "auto",
     tools: [{
       type: "function", name: TALK_SEND,
-      description: "Send a request to the coding agent in this session. Its answer arrives later as the result.",
+      description: "Send a request to the coding agent in this session. The result only confirms it was sent. The answer arrives later as a note.",
       parameters: {
         type: "object", additionalProperties: false, required: ["message"],
         properties: { message: { type: "string", description: "The request, in the person's own words." } },

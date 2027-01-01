@@ -13,8 +13,8 @@ interface Call {
   mic?: MediaStream
   meter?: AudioContext
   frame?: number
-  /** Requests the voice sent that the agent has not answered yet, oldest first. */
-  waiting: string[]
+  /** Requests the voice sent since the agent last finished a turn. */
+  pending: number
   /** The newest finished turn already handed to the voice. */
   heard?: string
   /** The request said on Home that is starting a session. The call carries over into that session only. */
@@ -85,18 +85,28 @@ export function useTalk(options: TalkOptions) {
     }
   }
 
-  // Hands over every turn that ended since the last one the voice heard, in order. Waits for the channel, so none is lost.
+  const pend = (current: Call, pending: number) => {
+    current.pending = pending
+    setState(now => now.working === pending > 0 ? now : { ...now, working: pending > 0 })
+  }
+
+  // Hands over every turn that ended since the last one the voice heard, in order. Waits for the channel, so none
+  // is lost, and for the call to be known to belong to this session, so none goes to the wrong one.
   const report = () => {
     const current = call.current
-    if (current?.events.readyState !== "open") return
-    for (const turn of unheardTurns(finishedTurns(latest.current.timeline.items), current.heard)) {
+    if (current?.events.readyState !== "open" || current.claim !== undefined) return
+    const turns = unheardTurns(finishedTurns(latest.current.timeline.items), current.heard)
+    for (const turn of turns) {
       current.heard = turn.id
-      const callId = current.waiting.shift()
-      // A stop is news only to a request that was waiting on the turn.
-      if (!turn.stopped) tell(talkAnswer(turn.text, callId))
-      else if (callId) tell(talkReplies([{ callId, output: "Stopped before it finished." }]))
+      // A stop was asked for, so the voice is told without saying it again.
+      tell(turn.stopped ? talkNote("The agent was stopped before it finished.") : talkAnswer(turn.text))
     }
-    setState(now => now.working === current.waiting.length > 0 ? now : { ...now, working: current.waiting.length > 0 })
+    if (turns.length) pend(current, 0)
+  }
+  // What a call needs to hear when it joins a session: what finished meanwhile, and an approval that is waiting.
+  const brief = () => {
+    report()
+    if (latest.current.needsApproval) tell(approval)
   }
 
   const end = React.useCallback((error = "") => {
@@ -114,7 +124,10 @@ export function useTalk(options: TalkOptions) {
 
   // The orb follows whoever is louder, the person or the voice. It moves without rendering.
   const follow = (current: Call, streams: MediaStream[]) => {
-    const meter = current.meter ??= new AudioContext()
+    const meter = current.meter
+    if (!meter) return
+    // It was made on the click that started the call. Some browsers still hold it until asked.
+    void meter.resume().catch(() => {})
     const levels = streams.map(stream => {
       const analyser = meter.createAnalyser()
       analyser.fftSize = 256
@@ -137,13 +150,7 @@ export function useTalk(options: TalkOptions) {
   const hear = (current: Call, event: unknown) => {
     const type = (event as { type?: unknown } | null)?.type
     if (type === "response.created") current.replying = true
-    if (type === "response.done") {
-      current.replying = false
-      if (current.owed) {
-        current.owed = false
-        tell([speak])
-      }
-    }
+    if (type === "response.done") current.replying = false
     for (const action of talkActions(event)) {
       if (action.type === "phase") setState(now => ({ ...now, phase: action.phase }))
       // A new reply means the call recovered, so an earlier error from the model no longer covers the words.
@@ -151,27 +158,34 @@ export function useTalk(options: TalkOptions) {
       else if (action.type === "error") setState(now => ({ ...now, error: action.message }))
       else if (action.type === "reply") tell(talkReplies([action]))
       else if (action.type === "send") {
-        current.waiting.push(action.callId)
         if (!latest.current.sessionId) current.starting = action.message
-        setState(now => ({ ...now, working: true }))
-        latest.current.onSend(action.message).catch(error => {
+        pend(current, current.pending + 1)
+        // The call is answered once the request is on its way. The agent's answer follows on its own, as every
+        // finished turn does, so no answer has to be matched to the request that asked for it.
+        latest.current.onSend(action.message).then(() => {
+          if (call.current === current) tell(talkReplies([{ callId: action.callId, output: "Sent. The agent's answer will follow." }], false))
+        }, error => {
           if (current.starting === action.message) current.starting = undefined
-          current.waiting = current.waiting.filter(id => id !== action.callId)
-          setState(now => ({ ...now, working: current.waiting.length > 0 }))
-          if (call.current === current) tell(talkReplies([{ callId: action.callId, output: `It was not sent: ${errorMessage(error)}` }]))
+          if (call.current !== current) return
+          pend(current, Math.max(0, current.pending - 1))
+          tell(talkReplies([{ callId: action.callId, output: `It was not sent: ${errorMessage(error)}` }]))
         })
       } else {
         // Say it stopped only once the server has accepted the stop.
         latest.current.onStop().then(() => {
           if (call.current !== current) return
-          const waiting = current.waiting
-          current.waiting = []
-          setState(now => ({ ...now, working: false }))
-          tell(talkReplies([...waiting.map(callId => ({ callId, output: "Stopped before it finished." })), { callId: action.callId, output: "Stopped." }]))
+          pend(current, 0)
+          tell(talkReplies([{ callId: action.callId, output: "Stopped." }]))
         }, error => {
           if (call.current === current) tell(talkReplies([{ callId: action.callId, output: `It was not stopped: ${errorMessage(error)}` }]))
         })
       }
+    }
+    // News that arrived mid-reply is spoken now, after this reply's own tool calls are answered. A reply that
+    // one of those answers just asked for covers it.
+    if (type === "response.done" && current.owed) {
+      current.owed = false
+      if (!current.replying) tell([speak])
     }
   }
 
@@ -181,7 +195,10 @@ export function useTalk(options: TalkOptions) {
     const peer = new RTCPeerConnection()
     const speaker = new Audio()
     speaker.autoplay = true
-    const current: Call = { peer, speaker, events: peer.createDataChannel("oai-events"), waiting: [], replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id }
+    // Made here, on the click, so the browser lets the orb's meter run.
+    let meter: AudioContext | undefined
+    try { meter = new AudioContext() } catch {}
+    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), pending: 0, replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id }
     call.current = current
     setState({ ...off, phase: "connecting" })
     try {
@@ -193,6 +210,9 @@ export function useTalk(options: TalkOptions) {
       peer.ontrack = ({ streams: [voice] }) => {
         if (!voice || call.current !== current) return
         speaker.srcObject = voice
+        void speaker.play().catch(() => {
+          if (call.current === current) setState(now => ({ ...now, error: "Your browser blocked the sound. End the call and start it again." }))
+        })
         try { follow(current, mic ? [voice, mic] : [voice]) } catch {}
       }
       peer.onconnectionstatechange = () => {
@@ -202,6 +222,10 @@ export function useTalk(options: TalkOptions) {
         if (call.current !== current) return
         try { hear(current, JSON.parse(String(message.data))) } catch {}
       }
+      // The model can hang up without the connection failing.
+      current.events.onclose = () => {
+        if (call.current === current) end("The call ended. Start Talk again.")
+      }
       current.events.onopen = () => {
         if (call.current !== current) return
         setState(now => ({ ...now, phase: "listening", mic: Boolean(mic) }))
@@ -209,8 +233,7 @@ export function useTalk(options: TalkOptions) {
         const last = latestAnswer(timeline.items)
         if (last) tell(talkNote(`The agent's latest answer in this session, for context. Do not read it out unless asked.\n\n${last.text.slice(0, 2000)}`))
         // Whatever happened while the call was connecting comes first. Otherwise a few words show it can hear.
-        report()
-        if (latest.current.needsApproval) tell(approval)
+        brief()
         if (!current.replying) {
           current.replying = true
           current.events.send(JSON.stringify({ ...speak, response: { instructions: "Greet the person in three or four words so they know you can hear them." } }))
@@ -229,14 +252,6 @@ export function useTalk(options: TalkOptions) {
     for (const track of call.current?.mic?.getAudioTracks() ?? []) track.enabled = !muted
     return { ...now, muted }
   })
-
-  // Every answer that finishes while the call is up is spoken, whether the request was said or typed.
-  const ended = finishedTurns(options.timeline.items).at(-1)?.id
-  React.useEffect(report, [ended])
-
-  React.useEffect(() => {
-    if (options.needsApproval) tell(approval)
-  }, [options.needsApproval])
 
   // A call belongs to one session. From Home it carries over only into the session its own first request starts.
   const spokenWith = React.useRef(options.sessionId)
@@ -260,11 +275,20 @@ export function useTalk(options: TalkOptions) {
     if (!current || current.claim === undefined || !opening) return
     const started = opening.kind === "message" && opening.text === current.claim
     current.claim = undefined
-    if (!started) end()
+    if (started) brief()
+    else end()
   }, [end, options.sessionId, opening])
   React.useEffect(() => {
     if (!options.allowed) end()
   }, [end, options.allowed])
+  // Every answer that finishes while the call is up is spoken, whether the request was said or typed. These run
+  // after the effects above, so a call that has just left its session is over before anything is said.
+  const ended = finishedTurns(options.timeline.items).at(-1)?.id
+  React.useEffect(report, [ended])
+
+  React.useEffect(() => {
+    if (options.needsApproval && call.current?.claim === undefined) tell(approval)
+  }, [options.needsApproval])
   React.useEffect(() => () => end(), [end])
 
   return { ...state, on: state.phase !== "off", orb, start: () => void start(), end: () => end(), mute }
