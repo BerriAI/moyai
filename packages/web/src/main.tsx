@@ -276,7 +276,11 @@ function App({ account, onAccountChange }: {
         const response = await fetch("/api/me", { cache: "no-store" })
         if (!response.ok) return
         const { gatewayConnected, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl } = await response.json() as Partial<GatewayAccount>
-        if (current && gatewayConnected) onAccountChange({ gatewayConnected, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl })
+        if (!current || !gatewayConnected) return
+        onAccountChange({ gatewayConnected, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl })
+        // What was loaded without a gateway is stale too: models, voices and the Knowledge page.
+        setGatewayRevision(new Date().toISOString())
+        setSpeechRevision(revision => revision + 1)
       } catch { /* Keep the current state if the check fails. */ }
     }
     void check()
@@ -1231,7 +1235,7 @@ function App({ account, onAccountChange }: {
                 connect: <GatewayConnect signedInWithSso={account.signIn === "sso"} onSave={applyGatewaySettings} />,
               }),
             }}>
-            {route.section === "knowledge" && account && <KnowledgePanel key={account.id} query={route.q}
+            {route.section === "knowledge" && account && <KnowledgePanel key={`${account.id}:${gatewayRevision}`} query={route.q}
               onQueryChange={q => navigate({ ...route, q }, { replace: true })}
               isAdmin={account.role === "admin"}
               skips={account.knowledgeSkips ?? undefined}
