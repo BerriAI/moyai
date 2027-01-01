@@ -13,6 +13,7 @@ import { humanRunPrincipal, inheritedTaskScope, runPrincipal, secretsBot } from 
 import { OnePasswordSecrets } from "./onepassword.js"
 import { botSecretsKey, SecretLists } from "./personal-secrets.js"
 import { SlackCredentials, type WorkspaceTools } from "./slack.js"
+import type { TurnHooks } from "../runtime/turn-hooks.js"
 
 const fallbackRelaySecret = randomBytes(32).toString("base64url")
 
@@ -25,12 +26,16 @@ export class CredentialBroker {
   readonly onePassword: OnePasswordSecrets
 
   constructor(private readonly config: AppConfig, private readonly store: Store, github: GitHubAccess, gateway: LiteLLMGateway,
-    workspaceTools?: WorkspaceTools, providers?: GitProviderRegistry) {
+    workspaceTools?: WorkspaceTools, providers?: GitProviderRegistry, hooks?: TurnHooks) {
     const box = new SecretBox(config.sessionSecret)
     const gitBox = new SecretBox(config.sessionSecret.length >= 32 ? config.sessionSecret : fallbackRelaySecret, "moyai-git-relay-v1")
     this.github = new GitHubCredentials(config, store, github, box, gitBox, providers)
     this.gateway = new GatewayCredentials(store, gateway)
     this.slack = new SlackCredentials(workspaceTools)
+    // The chat workspace joins a turn as a before("turn") hook. Its lookup had no deadline
+    // before it was a hook, so it keeps the longest one the runner allows.
+    hooks?.before("turn", async turn => ({ ...turn, workspace: await this.slack.forTurn(turn.session, turn.run, turn.actor, turn.source) }),
+      { name: "workspace", timeoutMs: 2_147_483_647 })
     this.personalSecrets = new SecretLists(config, store, box, userId => `user-secrets:${userId}`)
     this.botSecrets = new SecretLists(config, store, box, botSecretsKey)
     this.onePassword = new OnePasswordSecrets(config, store, box)

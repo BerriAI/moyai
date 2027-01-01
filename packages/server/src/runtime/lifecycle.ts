@@ -84,6 +84,7 @@ import type { TurnActor, WorkspaceTools } from "../workspace/tools.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, ownerTools, sessionKeepsAccess, wakeKeepsAccess, type SessionWake } from "./session-wakes.js"
 import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
+import { createTurnHooks, workspaceForTurn } from "./turn-hooks.js"
 import { configuredProviders } from "../git-providers/index.js"
 import { GitRouter } from "../git-providers/router.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
@@ -536,6 +537,7 @@ export class SessionOrchestrator {
   /** Set by a chat surface to mark merged PRs in their session's conversation. */
   onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
   readonly wakes: SessionWakes
+  readonly hooks = createTurnHooks()
   readonly credentials: CredentialBroker
   readonly goals: GoalManager
 
@@ -566,7 +568,7 @@ export class SessionOrchestrator {
       trackPullRequest: (session, input, url) => this.pullRequestEvents.trackPullRequest(session, input, url),
       busy: () => new SessionBusy(),
     })
-    this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools, this.git.registry)
+    this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools, this.git.registry, this.hooks)
     this.wakes = new SessionWakes(store, this.git, (tx, session, wake) => this.enqueueWake(tx, session, wake))
     this.goals = new GoalManager(store, { onChange: userId => this.sessionWatches.get(userId)?.wake() })
     this.pullRequestEvents = new PullRequestEvents(store, this.github, {
@@ -2313,14 +2315,12 @@ export class SessionOrchestrator {
     const personalSender = agentStarted || session.unpersonalized ? null : userId
     const steeringKey = (source && !session.botId) || allowTools ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
-    // Workspace tools, gateway access, and handoff are mutually independent after
-    // turnContext completes; run them concurrently to cut wall-clock time.
-    // Workspace turns carry a revocable identity. A private chat has its own
-    // authenticated actor and can always continue without an optional connector.
+    // Workspace tools, gateway access, and handoff are mutually independent after turnContext completes;
+    // run them concurrently to cut wall-clock time. Workspace turns carry a revocable identity. A private
+    // chat has its own authenticated actor and can always continue without an optional connector.
     const [workspace, granted, handoff, knowledgeLookup, preferences, memories] = await Promise.all([
-      withPreSubmitSpan("build_request.slack_auth", () =>
-        withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () =>
-          session.unpersonalized ? undefined : this.credentials.slack.forTurn(session, run, actor, source))),
+      withPreSubmitSpan("build_request.slack_auth", () => withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId },
+        async () => session.unpersonalized ? undefined : workspaceForTurn(this.hooks, { session, run, actor, source }))),
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
