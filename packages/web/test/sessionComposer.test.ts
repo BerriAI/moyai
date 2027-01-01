@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
@@ -632,6 +633,85 @@ test("a long conversation ends up with its whole history in order, after drawing
   assert.deepEqual(shown, events.map(event => event.payload.text))
 })
 
+test("a finished turn draws its steps only when its row is opened, and a running turn keeps its current step in view", async t => {
+  const { container, render, createSessionTimeline, Transcript } = await sessionView(t)
+  const start = Date.parse("2026-11-22T12:00:00Z")
+  const now = new Date(start).toISOString()
+  const session = SessionSchema.parse({
+    id: "tool-history", userId: "alex", title: "Tools", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const event = (seq: number, kind: SessionEvent["kind"], payload: SessionEvent["payload"], runId = "run"): SessionEvent =>
+    ({ id: `event-${seq}`, sessionId: session.id, runId, seq, createdAt: new Date(start + seq * 1000).toISOString(), kind, payload })
+  const finished = [event(1, "user_message", { text: "Fix it." }), event(2, "status", { status: "running" }),
+    event(3, "assistant_segment", { text: "Looking at the handler." }),
+    event(4, "tool_call", { callId: "a", name: "Run command", details: { command: "npm test" } }),
+    event(5, "tool_result", { callId: "a", isError: false, details: { command: "npm test", output: "41 passed" } }),
+    event(6, "assistant_message", { text: "Fixed." })]
+  const draw = (events: SessionEvent[], props: Partial<React.ComponentProps<typeof Transcript>> = {}) => renderToStaticMarkup(React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(events).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {}, ...props,
+  }))
+  // Opening the conversation builds the closed row and the answer, and none of the steps behind the row.
+  const first = draw(finished)
+  assert.match(first, /Worked for 4s/)
+  assert.match(first, /Fixed\./)
+  assert.doesNotMatch(first, /turn-steps|Looking at the handler|npm test/)
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(finished).snapshot() })
+  const work = container.querySelector<HTMLDetailsElement>("details.turn-work")!
+  assert.ok(!work.querySelector(".turn-steps"), "a closed turn has none of its steps in the page")
+  await act(async () => work.querySelector("summary")!.click())
+  assert.equal(work.open, true)
+  assert.match(work.querySelector(".turn-steps")!.textContent!, /Looking at the handler\.Ran npm test/)
+  const step = work.querySelector<HTMLDetailsElement>("details.session-activity")!
+  await act(async () => step.querySelector("summary")!.click())
+  assert.equal(step.querySelector("pre[aria-label=Output]")?.textContent, "41 passed")
+  // Closing the row keeps its steps, so the opened one is as it was left.
+  await act(async () => work.querySelector("summary")!.click())
+  assert.equal(work.open, false)
+  assert.equal(step.isConnected && step.open, true)
+  // A turn still running has no row to open: its steps are in view and the current one says what it is doing.
+  const live = draw([...finished, event(7, "user_message", { text: "Again." }, "next"), event(8, "status", { status: "running" }, "next"),
+    event(9, "tool_call", { callId: "b", name: "Run command", details: { command: "npm run build" } }, "next")], { running: true, activeRunId: "next" })
+  assert.match(live, /Working for/)
+  assert.match(live, /role="status"[^>]*>(<svg[^]*?<\/svg>)?<span class="tool-title">Running <code>npm run build/)
+})
+
+test("a long turn shows its first steps with the tap and the rest right after", async t => {
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "long-turn", userId: "alex", title: "Long turn", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  let seq = 0
+  const event = (kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent =>
+    ({ id: `event-${++seq}`, sessionId: session.id, runId: "run", seq, createdAt: now, kind, payload })
+  // A note before each call keeps every call a step of its own.
+  const steps = Array.from({ length: 60 }, (_, index) => [event("assistant_segment", { text: `Note ${index + 1}.` }),
+    event("tool_call", { callId: `call-${index}`, name: "Read" })]).flat()
+  const timeline = createSessionTimeline([event("user_message", { text: "Fix it." }), ...steps, event("assistant_message", { text: "Fixed." })]).snapshot()
+  await render(false, session, [], undefined, [], { timeline })
+  const work = container.querySelector<HTMLDetailsElement>("details.turn-work")!
+  const drawn = () => work.querySelectorAll(".turn-steps > *").length
+  // Outside act, the tap finishes before the later steps are scheduled, which is what a reader's next touch would meet.
+  const acting = (value: boolean) => Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { configurable: true, value })
+  acting(false)
+  try {
+    work.querySelector("summary")!.click()
+    // The tap's own drawing is done by the time its handlers have returned.
+    await Promise.resolve()
+    assert.equal(work.open, true)
+    assert.equal(drawn(), 40)
+    assert.match(work.querySelector(".turn-steps")!.firstElementChild!.textContent!, /Note 1\./)
+    for (let waited = 0; drawn() < 120 && waited < 100; waited++) await new Promise(resolve => setTimeout(resolve, 10))
+  } finally {
+    acting(true)
+  }
+  assert.equal(drawn(), 120)
+  assert.deepEqual([...work.querySelectorAll(".turn-steps > .assistant-message")].map(note => note.textContent), Array.from({ length: 60 }, (_, index) => `Note ${index + 1}.`))
+})
+
 test("opening a long conversation parses each finished reply once, reopening parses none, and a streaming reply parses only itself", async t => {
   const { window, createSessionTimeline, Transcript } = await sessionView(t)
   const { createRoot } = await import("react-dom/client")
@@ -666,8 +746,10 @@ test("opening a long conversation parses each finished reply once, reopening par
   assert.equal(host.querySelectorAll(".transcript .message").length, replies * 2)
   assert.equal(parses, replies, "opening the conversation again parses nothing")
   // A reply still being written is parsed as it grows, and the finished ones above it are left alone.
-  await open([...events, event(events.length, "assistant_delta", "Writing [a capture](sandbox:/workspace/new.png)")], second)
-  await open([...events, event(events.length, "assistant_delta", "Writing [a capture](sandbox:/workspace/new.png) and more")], second)
+  // It answers a prompt of its own: without one it would be a step of the turn before it, behind that turn's closed row.
+  const asked = [...events, event(events.length, "user_message", "One more.")]
+  await open([...asked, event(asked.length, "assistant_delta", "Writing [a capture](sandbox:/workspace/new.png)")], second)
+  await open([...asked, event(asked.length, "assistant_delta", "Writing [a capture](sandbox:/workspace/new.png) and more")], second)
   assert.equal(parses, replies + 2)
   await act(async () => second.unmount())
 })
@@ -3595,4 +3677,20 @@ test("nobody is invited to talk where a call cannot be started, or inside a sess
   // The session still has its own button to talk with.
   assert.ok(container.querySelector(".talk-button"))
   assert.equal(container.querySelector(".talk-invite"), null)
+})
+
+test("Home marks a call in progress itself, so hiding what is under the orb costs other pages nothing", async t => {
+  const { container, render } = await sessionView(t)
+  const talk = { on: true, phase: "listening", mic: true, muted: false, working: false, caption: "", error: undefined,
+    orb: { current: null }, start() {}, end() {}, mute() {} } as unknown as React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["talk"]
+  await render(false, null, [], undefined, [], { talk })
+  assert.ok(container.querySelector(".home-content[data-talking] > .talk-stage"))
+  const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8")
+  // The rule that hides the rest keys on that mark, however it is laid out in the file.
+  const hiding = [...css.replace(/\/\*[^]*?\*\/|\s+/g, "").matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(rule => rule[2].split(";").includes("display:none"))
+  assert.ok(hiding.some(rule => /^\.home-content\[data-talking\]>:not\(([^)]+)\)$/.test(rule[1])
+    && rule[1].match(/\(([^)]+)\)/)![1].split(",").sort().join() === ".home-prompt,.talk-stage"))
+  await render(false, null, [], undefined, [], { talk: { ...talk!, on: false, phase: "off" } as typeof talk })
+  assert.ok(container.querySelector(".home-content:not([data-talking])"))
+  assert.equal(container.querySelector(".talk-stage"), null)
 })
