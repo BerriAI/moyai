@@ -6,8 +6,10 @@ This is a proof of concept. It needs no setup when the gateway serves the models
 
 ## Two ways to speak
 
-- **Talk** is a live call. The toggle at the top right of Home and of a session starts it. An orb in the LiteLLM blues takes the page on Home and sits above the composer in a session, moving with whoever is speaking, with the words under it. Started on Home, the first thing said starts the session and the call carries on inside it.
+- **Talk** is a live call. The toggle at the top right of Home and of a session starts it. An orb in the LiteLLM blues takes the page on Home and sits above the composer in a session, moving with whoever is speaking, with the words under it. On a phone it is at the middle of the screen in both places, from the moment Talk is pressed. Started on Home, the first thing said starts the session and the call carries on inside it.
 - **Dictation** is speech to text. The microphone in the composer records, showing the last few seconds of sound. Stop puts the words in the composer to edit. Send sends them as they are.
+
+Someone who has never started a call sees one line at the top of Home that says they can talk to Moyai, with a button that starts a call. Closing it hides it for the visit. Once their first call starts, the server remembers it for that person and the line is not shown to them again, in any browser.
 
 ## Nothing to set up
 
@@ -16,6 +18,8 @@ Moyai reads the gateway's own model list as the signed-in person and picks a rea
 An admin can name either model under Settings, AI Gateway, Voice and dictation, for a gateway that calls them something else. A blank field goes back to the one Moyai finds. When a gateway has no model, the buttons still show: pressing one tells a person to ask an admin, and gives an admin a link to that setting.
 
 Bot chats and sessions shared by a teammate have dictation but no Talk. Without a microphone, Talk still connects and reads answers aloud.
+
+Safari, and every browser on an iPhone, keeps a microphone grant only for the page that is open and drops it a few minutes after the microphone is released, then asks again. So there Moyai keeps the microphone between one call or recording and the next, silenced and feeding nothing, and releases it when the page is hidden. The browser's microphone indicator stays on meanwhile. A reload, or coming back after a while away, still asks once. To never be asked, set the microphone to Allow for the site in Safari's website settings.
 
 ## How it works
 
@@ -50,7 +54,7 @@ sequenceDiagram
 
 ## The voice
 
-Moyai speaks with the `cedar` voice and a prompt that keeps it low, calm and unhurried, in two sentences at most. It never reads out code, paths or links. Both live in [`packages/server/src/runtime/talk.ts`](../packages/server/src/runtime/talk.ts).
+Moyai speaks with the `cedar` voice and a prompt that keeps it low, calm and unhurried, in two sentences at most. It never reads out code, paths or links. The voice and its style are the one [Moyai voice](spoken-voice.md), shared with narrated videos and voice notes. The rest of the prompt lives in [`packages/server/src/runtime/talk.ts`](../packages/server/src/runtime/talk.ts).
 
 ## Not in this version
 

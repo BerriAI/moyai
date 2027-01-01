@@ -1,0 +1,44 @@
+/* The first-use invitation to Talk: one slim pill at the top centre of Home. It floats, so showing or closing it moves
+   nothing else, and it keeps clear of the controls in the top right corner. */
+.talk-invite {
+  position: absolute; top: 12px; left: 50%; translate: -50%; z-index: 1;
+  display: flex; align-items: center; gap: 8px; box-sizing: border-box; height: 36px; max-width: calc(100% - 256px); padding: 0 4px 0 12px;
+  border: 1px solid var(--ui-border); border-radius: 99px; background: var(--ui-background);
+  color: var(--ui-foreground); font-size: 13px; line-height: 18px; white-space: nowrap; animation: appear 180ms ease-out;
+}
+.talk-invite > .lucide { flex: none; color: var(--ui-accent); }
+.talk-invite p { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.talk-invite p span { color: var(--ui-muted); }
+
+/* The one action is accent text, so the send button stays the only filled blue on the page. */
+.talk-invite-start { flex: none; height: 28px; padding: 0 8px; border-radius: 99px; color: var(--ui-accent); font-weight: 550; }
+.talk-invite-start:hover { background: color-mix(in srgb, var(--ui-accent) 14%, transparent); }
+.talk-invite-close { flex: none; display: grid; place-items: center; width: 28px; height: 28px; margin-left: -4px; border-radius: 50%; color: var(--ui-muted); }
+.talk-invite-close:hover { background: var(--ui-hover); color: var(--ui-foreground); }
+
+/* A narrow Home has room for the first sentence only. The second stays for screen readers. */
+@container home (max-width: 860px) {
+  .talk-invite p span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+
+@media (min-width: 721px) {
+  /* Narrower still, beside an open sidebar, the button says it alone. The sentence stays for screen readers. */
+  @container home (max-width: 580px) {
+    .talk-invite p { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+  }
+}
+
+@media (max-width: 720px) {
+  /* The top row belongs to the menu and the Talk button, so it is one row just under them, above the heading. */
+  .talk-invite { top: 52px; left: 16px; right: 16px; translate: none; max-width: none; height: 40px; padding: 0 2px 0 14px; font-size: 14px; }
+  .talk-invite p { flex: 1; }
+  .talk-invite-start { height: 36px; padding: 0 10px; }
+  .talk-invite-close { width: 36px; height: 36px; margin-left: -6px; }
+}
+
+@media (max-width: 720px) and (max-height: 760px) {
+  /* A short phone has no gap above the heading, so it moves up into the top row, between the menu and the incognito
+     control, and the button says it alone. */
+  .talk-invite { top: 6px; left: 48px; right: auto; gap: 4px; padding: 0 2px 0 12px; }
+  .talk-invite p { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+}

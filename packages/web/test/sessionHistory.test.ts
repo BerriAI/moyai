@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import test, { afterEach } from "node:test"
-import { act, createElement } from "react"
+import { act, createElement, Profiler } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema, type Session, type SessionFolder } from "@moyai/shared"
@@ -681,6 +681,49 @@ test("Home on a phone leads with two asks, links to the rest and counts running 
   assert.equal(render([first]), "", "nothing to say means no empty heading")
 })
 
+test("Home on a phone builds its rows once while the session list is the same one", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const root = createRoot(container)
+  // Only building a row reads this field, so it counts how often the rows are built.
+  let built = 0
+  const counted = (id: string): Session => Object.defineProperty({ ...first, id, status: "running" as const }, "titleEdited", {
+    enumerable: true, get() { built++; return false },
+  })
+  // A bot's own work is not the person's: Home leaves it out of the count.
+  const sessions = [counted("a"), counted("b"), { ...first, id: "bot-run", status: "running" as const, botId: "bot" }]
+  const draw = (list: Session[]) => act(() => root.render(createElement(HomeActivity, { sessions: list, onOpen() {}, onOpenMenu() {} })))
+  try {
+    draw(sessions)
+    assert.match(container.textContent ?? "", /2 working/)
+    const once = built
+    assert.ok(once >= 2)
+    // Typing in a search box on another page draws the app again with the same sessions.
+    draw(sessions)
+    draw(sessions)
+    assert.equal(built, once, "the same list reuses its rows")
+    draw([...sessions, counted("c")])
+    assert.ok(built > once, "a changed list builds them again")
+    assert.match(container.textContent ?? "", /3 working/)
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
+})
+
 test("the Archive draws its rows once opened, and a long list draws every row after its first screenful", () => {
   const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
     JSDOM: new (html: string) => { window: Window & typeof globalThis }
@@ -721,6 +764,8 @@ test("the Archive draws its rows once opened, and a long list draws every row af
     const drawnIn = (label: string) => (renderToStaticMarkup(createElement(SessionHistory, { rows: mixed, ...props }))
       .split("<details").find(part => part.includes(`data-group="${label}"`))?.match(/class="session-title"/g) ?? []).length
     assert.deepEqual([drawnIn("Working"), drawnIn("Recent")], [20, 0], "an open Working section fills the first screenful")
+    // A phone shows fewer rows, so its menu asks for a smaller first screenful.
+    assert.equal((renderToStaticMarkup(createElement(SessionHistory, { rows: mixed, firstRows: 12, ...props })).match(/class="session-title"/g) ?? []).length, 12)
     setSidebarOpen("group:Working", false)
     assert.deepEqual([drawnIn("Working"), drawnIn("Recent")], [0, 20])
     setSidebarOpen("group:Working", true)
@@ -736,6 +781,53 @@ test("the Archive draws its rows once opened, and a long list draws every row af
       archive.dispatchEvent(new dom.window.Event("toggle"))
     })
     assert.equal(archive.querySelector("button[aria-expanded]")!.getAttribute("aria-expanded"), "true")
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
+})
+
+test("a change to one session in a long list draws once and touches only that session's row", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const root = createRoot(container)
+  const sessions = Array.from({ length: 300 }, (_, index) => ({ ...first, id: `recent-${index}`, title: `Recent ${index}` }))
+  const props = { selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {} }
+  let draws = 0
+  const draw = (list: Session[]) => act(() => root.render(createElement(Profiler, { id: "list", onRender() { draws++ } },
+    createElement(SessionHistory, { rows: historyRows(list, new Set()), ...props }))))
+  const drawn = () => [...container.querySelectorAll(".sidebar-session")]
+  try {
+    draw(sessions)
+    const before = drawn()
+    assert.equal(before.length, sessions.length)
+    const changes = new dom.window.MutationObserver(() => {})
+    changes.observe(container, { subtree: true, childList: true, characterData: true, attributes: true })
+    draws = 0
+    draw(sessions.map(session => session.id === "recent-7" ? { ...session, title: "Renamed" } : session))
+    const changed = changes.takeRecords()
+    assert.equal(draws, 1, "the list is drawn once for the change, with no second pass")
+    const after = drawn()
+    const row = after.find(item => item.querySelector(".session-title")!.textContent === "Renamed")
+    assert.ok(row, "the new title is on screen")
+    assert.ok(after.every((item, index) => item === before[index]), "every row is still the element it was, so none was built anew")
+    // Today the new title is 4 changes: its text, its tooltip, and the labels of the two buttons that name it.
+    // The limit leaves room for one more control on a row, never for a second row.
+    assert.ok(changed.length <= 6, `one new title changed the page ${changed.length} times`)
+    assert.ok(changed.every(change => row.contains(change.target)), "nothing outside the row changed")
   } finally {
     act(() => root.unmount())
     globalThis.window = previousWindow

@@ -28,7 +28,7 @@ import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
 import { proxyMedia } from "./media-proxy.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
-import { mcpCreatePrefix, runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { mcpCreatePrefix, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { nextCheckIn } from "../runtime/session-wakes.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
@@ -47,6 +47,7 @@ import { pullRequestApprovalId } from "../credentials/github.js"
 import { GitHubAccessError } from "../github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
+import { keepTalkTurns } from "./talk.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -131,28 +132,20 @@ export function registerSessionRoutes(
     })
   }
   // A working child says whether its parent is waiting on it: only a turn whose result wakes the parent counts.
-  // Only children that can report are looked up: a task by its one admitted turn, a plain child by its
-  // unfinished turns. A list without this is still worth sending.
+  // Only children that can report are looked up, all of them in one query: a sidebar with many working
+  // children is rebuilt on every change. A list without this is still worth sending.
   async function attachReports(sessions: Session[]): Promise<Session[]> {
-    return Promise.all(sessions.map(async session => {
-      if (!session.parentSessionId || !["running", "allocating", "checkpointing"].includes(session.status)) return session
-      if (session.botId && !session.taskKey) return session
-      const wakes = await Promise.resolve().then(async () => {
-        const admitted = session.taskKey ? await store.findRunByOperationKey(session.id, session.taskKey) : null
-        const runs = session.taskKey ? (admitted && !admitted.finishedAt ? [admitted] : []) : await store.listRuns(session.id, { unfinishedOnly: true })
-        for (const run of runs) {
-          if (await runWakesParent(store, session, run)) return true
-        }
-        return false
-      }).catch(() => false)
-      return wakes ? { ...session, wakesParent: true } : session
-    }))
+    const working = sessions.filter(session => session.parentSessionId
+      && ["running", "allocating", "checkpointing"].includes(session.status) && !(session.botId && !session.taskKey))
+    if (!working.length) return sessions
+    const waking = new Set(await Promise.resolve().then(() => store.sessionsWakingParent(working.map(session => session.id))).catch(() => []))
+    return sessions.map(session => waking.has(session.id) ? { ...session, wakesParent: true } : session)
   }
   // Name the owner, and leave out how they organize their own sidebar.
   async function sharedFields(session: Session): Promise<Partial<Session>> {
     const owner = await findDirectoryUser(store, session.userId)
     return { sharedBy: owner?.name || owner?.email || "a teammate",
-      folderId: null, boardStage: null, needsYou: null, backlogDraft: null }
+      folderId: null, boardStage: null, needsYou: null, nextSteps: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
   async function sharedSessions(user: AuthUser, participated?: Promise<Session[]>): Promise<{ sessions: Session[]; pending: string[]; failed?: true }> {
@@ -446,6 +439,11 @@ export function registerSessionRoutes(
     const unpersonalized = input.unpersonalized || (!input.botId && parent?.unpersonalized)
     if (unpersonalized && input.mentions?.length) return reply.code(400).send({ error: unpersonalizedMentions })
     const backlog = input.boardStage === "backlog"
+    // A call on Home has no session to keep its words in until now. Only a person's own chat can be spoken with.
+    // A create that can find an earlier chat again by its key takes no turns, so they only ever open a chat made here.
+    const talk = input.botId || backlog || uploads || fromMcp ? [] : input.talk ?? []
+    // A call that asked for no work is named for the first thing the person said.
+    const spoken = talk.find(turn => turn.role === "user")?.text
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
       // Reuse the existing conversation binding if a sender retries a lost response.
@@ -455,7 +453,7 @@ export function registerSessionRoutes(
       userId: user.id,
       teamId: user.teamId,
       isAdmin: user.role === "admin",
-      title: input.title ?? (input.prompt === undefined ? undefined : readableTitle(input.prompt)),
+      title: input.title ?? (input.prompt?.trim() ? readableTitle(input.prompt) : spoken ? readableTitle(spoken) : input.prompt === undefined ? undefined : readableTitle(input.prompt)),
       titleEdited: input.title !== undefined,
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
@@ -471,6 +469,17 @@ export function registerSessionRoutes(
       acting: Boolean(actingUser(request)),
     })
 
+    // A chat that could not be opened as asked, by its spoken turns or its first message, is not left behind. With
+    // turns the chat is always one this request made. Without them this removes only a chat that is still empty.
+    const discard = () => store.withSession(session.id, async (tx, current) => {
+      if (current.latestEventSeq <= talk.length) await tx.deleteSession(session.id)
+    }).catch(() => {})
+    try {
+      await keepTalkTurns(store, orchestrator, session.id, talk)
+    } catch (error) {
+      await discard()
+      throw error
+    }
     const started = !backlog && input.prompt?.trim()
       ? await orchestrator.startTurn({
           interactive: true, uploads,
@@ -484,7 +493,7 @@ export function registerSessionRoutes(
           teamId: user.teamId,
         }).catch(async error => {
           // A refused first message leaves no empty chat behind.
-          await store.withSession(session.id, async (tx, current) => { if (!current.latestEventSeq) await tx.deleteSession(session.id) }).catch(() => {})
+          await discard()
           throw error
         })
       : null
@@ -718,7 +727,7 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     const input = OpenSessionPullRequest.parse(request.body)
-    return reply.status(201).send(await orchestrator.openPullRequest(session, input))
+    return reply.status(201).send(await orchestrator.git.pullRequests.open(session, input))
   })
 
   app.post("/api/sessions/:id/messages", async (request, reply) => {

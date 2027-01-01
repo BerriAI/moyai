@@ -1,15 +1,20 @@
 import React from "react"
 import { api } from "../v2-api"
+import { keepSame } from "../sameData"
 import "./speech.css"
+
+/** What is known of this person's speech. `talkUsed` is false only once the server has said they never started a call. */
+export interface Speech { talk?: boolean; dictation?: boolean; talkUsed?: boolean }
 
 /** Whether this person's gateway has a voice to talk with and a model to take dictation. */
 export function useSpeech(accountId?: string, revision = 0) {
-  const [speech, setSpeech] = React.useState<{ talk?: boolean; dictation?: boolean }>({})
+  const [speech, setSpeech] = React.useState<Speech>({})
   const known = React.useRef(accountId)
   React.useEffect(() => {
     let current = true
     // A failed check keeps what was known, so a call that is up never loses its controls to a network blip.
-    const load = () => api.speech().then(found => { if (current) setSpeech(found) }, () => {})
+    // Asked again on every return to the tab. The same answer must not redraw the page.
+    const load = () => api.speech().then(found => { if (current) setSpeech(known => keepSame(known, found)) }, () => {})
     if (known.current !== accountId) setSpeech({})
     known.current = accountId
     void load()

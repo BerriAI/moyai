@@ -79,7 +79,7 @@ it("reads skills error classes for load_skill and search_skills in every tool na
 })
 
 it("reads knowledge error classes for every knowledge tool in every tool name form", () => {
-  for (const tool of ["search_knowledge", "save_knowledge", "update_knowledge", "delete_knowledge"]) {
+  for (const tool of ["search_knowledge", "save_knowledge", "update_knowledge", "delete_knowledge", "set_always_on"]) {
     for (const errorClass of ["knowledge.unavailable", "knowledge.access_denied", "knowledge.invalid_arguments"]) {
       const { text } = toolErrorContent(errorClass, "safe guidance")
       assert.equal(readToolErrorClass(`mcp__knowledge__${tool}`, text), errorClass)

@@ -10,7 +10,7 @@ import { AccountError } from "../auth/accounts.js"
 import type { A2AGatewayOptions } from "../gateway/a2a-gateway.js"
 import { listGatewayAgents } from "../gateway/agents.js"
 import { SignInRequired } from "../gateway/login.js"
-import { stripTrailingSlashes } from "../gateway/url.js"
+import { stripTrailingSlashes } from "@moyai/core"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
 import { equalSecret } from "../git-providers/secret.js"
@@ -53,8 +53,12 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 // The page a connector OAuth hand-off lands on. Plain HTML with no external
 // resources: from Slack the person just closes the tab, from the web app the
-// link leads back.
-function connectorResultPage(heading: string, detail: string, ok: boolean, backUrl: string): string {
+// link leads back. With `connectedId` it also tells any open Moyai tab that
+// the sign-in finished. Only the web app's own sign-in window is closed: a
+// fresh tab with one history entry would close too and hide this page. A
+// failed attempt in that window gets `retryUrl`: the app behind it must not
+// navigate a window that may be mid sign-in, so the retry lives on this page.
+function connectorResultPage(heading: string, detail: string, ok: boolean, backUrl: string, connectedId?: string, close = false, retryUrl?: string): string {
   const esc = (value: string) => value.replace(/[&<>"']/g, c =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!)
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(heading)}</title>
@@ -65,7 +69,8 @@ main{text-align:center;max-width:26rem;padding:2rem}
 p{color:#9a9ba1;font-size:.92rem;line-height:1.5}
 a{display:inline-block;margin-top:1.1rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;font-size:.92rem;padding:.6rem 1.2rem;border-radius:.5rem}</style></head>
 <body><main><div class="badge">${ok ? "✓" : "✕"}</div><h1>${esc(heading)}</h1><p>${esc(detail)}</p>
-<a href="${esc(backUrl)}">Back to Connectors</a></main></body></html>`
+${retryUrl ? `<a href="${esc(retryUrl)}">Try again</a>` : `<a href="${esc(backUrl)}">Back to Connectors</a>`}</main>${connectedId === undefined ? "" : `<script>
+try{new BroadcastChannel("moyai-connector").postMessage({serverId:${JSON.stringify(connectedId).replace(/</g, "\\u003c")}})}catch{}${close ? "\nwindow.close()" : ""}</script>`}</body></html>`
 }
 
 function collectStringValues(value: unknown, out: string[] = []): string[] {
@@ -118,7 +123,6 @@ export function registerIntegrationRoutes(
   app: FastifyInstance,
   config: AppConfig,
   store: Store,
-  scheduler: AutomationScheduler,
   gateway: LiteLLMGateway,
   connectorFlow?: ConnectorOAuth,
   a2aGateway?: A2AGatewayOptions,
@@ -189,38 +193,58 @@ export function registerIntegrationRoutes(
       }
     })
 
-    const page = (heading: string, detail: string, ok: boolean) =>
-      connectorResultPage(heading, detail, ok, `${stripTrailingSlashes(config.publicUrl)}/connectors`)
+    // With a retry link on the page, the text points at it: Connect only brings this window forward.
+    const page = (heading: string, detail: string, ok: boolean, connectedId?: string, close = false, retryUrl?: string) =>
+      connectorResultPage(heading,
+        retryUrl ? detail.replace(/(?:You can retry|Start again|Try again) from the Connect button\.|then use the Connect button again\./, match =>
+          match.startsWith("then") ? "then try again below." : "Try again below.") : detail,
+        ok, `${stripTrailingSlashes(config.publicUrl)}/connectors`, connectedId, close, retryUrl)
+    // A lapsed or unchecked gateway sign-in would otherwise leave the sign-in window on a bare error.
+    const signInLapsed = "Your gateway sign-in could not be checked. Try again below, or sign in to Moyai again if this keeps happening."
+    // The sign-in window's own way to start over after a failure.
+    const retryInWindow = (serverId: string) => `${connectorFlow.connectUrl(serverId)}?popup=1`
     // Browser routes for a connector's per-user OAuth. The person must already
     // be signed in to Moyai; the sealed state binds the flow to their account.
     app.get("/api/integrations/connectors/:serverId/oauth/start", async (request, reply) => {
       const user = getRequestUser(request, config)
+      const { serverId } = request.params as { serverId: string }
+      const popup = (request.query as Record<string, unknown>).popup === "1"
       if (!user) {
         return reply.status(401).type("text/html").send(page(
-          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
+          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false,
+          undefined, false, popup ? retryInWindow(serverId) : undefined))
       }
-      const { serverId } = request.params as { serverId: string }
       try {
-        return await reply.redirect(await connectorFlow.begin(user.id, serverId))
+        return await reply.redirect(await connectorFlow.begin(user.id, serverId, popup))
       } catch (error) {
-        if (error instanceof SignInRequired) throw error
+        if (error instanceof SignInRequired) {
+          if (!popup) throw error
+          return reply.status(401).type("text/html").send(page(
+            "Could not start the connector sign-in", signInLapsed, false, undefined, false, retryInWindow(serverId)))
+        }
         const known = error instanceof ConnectorOAuthError || error instanceof AccountError
+        // Only a gateway failure is worth trying again; the known ones need something else to change first.
         return reply.status(known ? error.statusCode : 502).type("text/html").send(page(
           "Could not start the connector sign-in",
           known ? error.message : "The AI gateway could not begin authorization. Try again or contact your gateway admin.",
-          false))
+          false, undefined, false, popup && !known ? retryInWindow(serverId) : undefined))
       }
     })
 
     app.get(connectorFlow.callbackPath, async (request, reply) => {
       const user = getRequestUser(request, config)
-      if (!user) {
-        return reply.status(401).type("text/html").send(page(
-          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
-      }
       const query = request.query as Record<string, unknown>
+      if (!user) {
+        const lapsed = typeof query.state === "string" && query.state ? connectorFlow.describe(undefined, query.state) : null
+        return reply.status(401).type("text/html").send(page(
+          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false,
+          undefined, false, lapsed?.popup ? retryInWindow(lapsed.serverId) : undefined))
+      }
+      // Only this person's own sign-in is theirs to retry; another account's state describes nothing here.
+      const attempt = typeof query.state === "string" && query.state ? connectorFlow.describe(user.id, query.state) : null
+      const retry = attempt?.popup ? retryInWindow(attempt.serverId) : undefined
       const sendError = (status: number, detail: string) =>
-        reply.status(status).type("text/html").send(page("Connector not connected", detail, false))
+        reply.status(status).type("text/html").send(page("Connector not connected", detail, false, undefined, false, retry))
       if (typeof query.error === "string" && query.error) {
         return sendError(400, "The provider declined authorization. You can retry from the Connect button.")
       }
@@ -229,11 +253,14 @@ export function registerIntegrationRoutes(
         return sendError(400, "The sign-in response was incomplete. Start again from the Connect button.")
       }
       try {
-        const { server } = await connectorFlow.complete(user.id, query.code, query.state)
+        const { server, popup } = await connectorFlow.complete(user.id, query.code, query.state)
         return reply.type("text/html").send(page(
-          `${server.name} connected`, "You can close this tab and head back to your conversation.", true))
+          `${server.name} connected`, "You can close this tab and head back to your conversation.", true, server.id, popup))
       } catch (error) {
-        if (error instanceof SignInRequired) throw error
+        if (error instanceof SignInRequired) {
+          if (!retry) throw error
+          return sendError(401, signInLapsed)
+        }
         const known = error instanceof ConnectorOAuthError || error instanceof AccountError
         return sendError(known ? error.statusCode : 502,
           known ? error.message : "The AI gateway could not finish authorization. Try again from the Connect button.")
@@ -296,12 +323,19 @@ export function registerIntegrationRoutes(
     const ok = await store.deleteConnection(id)
     return reply.status(ok ? 200 : 404).send({ ok })
   })
+}
 
-  /**
-   * Deduplicated trigger hooks for agents:
-   * - POST /hooks/slack   (Slack URL verification + app_mention events)
-   * - POST /hooks/webhook (generic webhook trigger)
-   */
+/**
+ * Deduplicated trigger hooks for agents:
+ * - POST /hooks/slack   (Slack URL verification + app_mention events)
+ * - POST /hooks/webhook (generic webhook trigger)
+ */
+export function registerWebhookTrigger(
+  app: FastifyInstance,
+  config: AppConfig,
+  store: Store,
+  scheduler: AutomationScheduler,
+): void {
   // Keep raw-body parsing local to hooks; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
     const rawBodies = captureWebhookBodies(hooks)

@@ -32,6 +32,12 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - It clears only the ask on screen, so one the agent has since replaced stays in Needs you.
 - The next time the agent asks, the session returns to Needs you.
 
+## Board
+
+- A column draws its first 16 cards and adds more as the reader scrolls toward the last one drawn. Its count is of every card, drawn or not, and a screen reader is told how many are still to come. Search looks through every card. A browser without IntersectionObserver draws them all.
+- A card's actions menu is built the first time it is opened. Enter, Space and the down arrow open it on its first item, and closing it returns focus to its button.
+- A list update redraws only the cards whose session changed.
+
 ## Search
 
 - Search matches the session title and last user message; Enter opens the first result.
@@ -47,14 +53,43 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - The sidebar opens as a modal dialog on small screens.
 - On small screens the closed menu draws no session rows. Opening it draws the first screenful at once and the rest right after.
+- Opening or closing the menu on a small screen leaves the page behind it alone: the app around the menu does not render again and the page's elements are not restyled, however long the transcript is.
+- Nothing behind the open menu can be tapped, including alerts that float over the page. A tap outside the menu closes it.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
+- A button, link, summary, menu item or board card shows a pressed tint on the frame after a finger lands on it, without waiting for the finger to lift or for the result. Inside a list that can scroll it waits 40 ms, a touch that becomes a scroll in that time never shows it, and one that becomes a scroll later clears it at once. A quick tap keeps the tint for at least 100 ms. A mouse keeps hover.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
+
+## Loading the app
+
+- The page shows the loading screen as soon as its stylesheet arrives, before the app's script has downloaded. It is the same screen the app shows while it checks the account.
+- The sign-in settings and the account are requested while the app's script downloads. Once that script has downloaded, so that they never slow it, Home requests the session list and a session link requests its session. A link with a fragment and every other page request neither early.
+- An answer fetched this early is used once, only if it succeeded and was requested under 30 seconds ago. A refusal or failure is asked again by the app, so sign-in, SSO redirects and session expiry behave as they do for a request made late. Showing the sign-in, setup or error screen, or leaving the page, discards the rest.
+- The first session list to arrive is shown. A refresh the session stream asks for while that list is still loading runs after it, not alongside it, or after 10 seconds if the list has not arrived.
 
 ## Opening a session
 
+- The composer can be written in as soon as it is drawn. Where skills are on, the mention editor is fetched while the session loads. If it is still on its way, a plain box of the same height takes the words, and the editor takes them over when it arrives, with the caret at their end if the box was being typed in. Drawing a long history does not hold the editor back.
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
-- History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
-- A finished reply is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer replies have taken its place.
+- History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up. The place is kept when the page around the conversation moves it in the meantime.
+- A finished turn's steps, a group of tool calls and a tool call's output are each drawn when their row is first opened, and stay as they were left after that. Until then they are not in the page, so the browser's find does not reach them. A long turn shows its first steps with the tap and the rest right after.
+- A running turn keeps its steps in view, its current step says what it is doing, and an opened step follows its live output.
+- A finished reply or Slack message is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer ones have taken its place.
+- A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
+- A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.
+
+## A reply that is streaming
+
+- Only the unfinished end of a reply is parsed when more of it arrives. Blocks that are complete keep their drawn form.
+- What is on screen always equals the text so far parsed once: across open code fences, tables and lists, and once a link or footnote definition arrives. The finished reply is one parsed text.
+- Rows above the reply are not drawn again as it grows.
+- Draws are spaced by what the last one cost, a quarter of a second at most, so a long reply on a slow phone leaves about half of the main thread to touches and typing.
+
+## Redrawing
+
+- Typing does not redraw the conversation, and a streamed reply does not redraw the session list.
+- Reading the session list, the open session, profiles, speech availability or a Slack thread again and getting the same answer redraws nothing. This covers a return to the tab and a window focus.
+- A handler given to the session list, the conversation or the composer acts on the page as it is on screen when it is called, even if that part has not been redrawn since. One held by a page that is hidden acts as when that page was last shown, so a send still waiting there cannot open its session over the page the person moved to.
+- When the open session and its list row both carry a goal, the newer one shows, whichever arrived last. A goal that only the list row carries is taken when the list changes.
 
 ## Navigation
 
@@ -64,6 +99,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - SSO redirects and session-expiry bounces save the full in-app route and restore it after sign-in instead of landing on Home.
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.
+
+## Settings
+
+- Profile draws without the code for the Usage dashboard and the Administration sections (Session execution, Harnesses, the AI Gateway model list, Cloud access). Each is its own chunk, fetched when its section is first opened.
+- Once the signed-in page is idle it fetches the Settings code, and open Settings fetches those sections the account can open. A section whose code is already there draws in the same step as the tap, with no loading line.
+- Switching to a section whose code has not arrived says so inside the Settings frame: the section list and the page title stay. Settings opened straight on Usage, Session execution or Harnesses waits for that code behind the loading line already showing and draws once. A link to a section the account may not open lands on Profile without waiting for that section's code.
+- Code fetched ahead of need never reloads the page when the fetch fails. Opening that page later reloads once, as for any missing chunk.
+- Home on a phone builds its session rows when the session list changes, not each time the app draws. It stays mounted behind Settings and Customizations, where each letter typed in a search box draws the app again.
 
 ## Connecting an MCP client
 
@@ -81,8 +124,20 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Discard drops a recording at any point, including while its words are being written, but not once they are being sent. A dictated Send that the composer would refuse, or that fails, leaves the words in the composer. A recording that ends by itself, from an unplugged microphone or at its length limit, still becomes words.
 - The Talk button sits at the top right of Home and of a person's own session. Bot chats and shared sessions have none. The desktop app has no speech controls until it grants the microphone.
 - A call started on Home continues only in the session its own first request starts. Opening any other session, or leaving for another page such as Settings, ends it and releases the microphone.
+- Safari, and every browser on an iPhone, forgets that the microphone was allowed soon after it is released, and asks again. There the page keeps the microphone between a call or recording and the next, silenced and feeding nothing, so a person is asked once per visit. It is released when the page is hidden, and other browsers release it at once.
 - While a call is up the orb shows Connecting, Listening, Speaking, Working on it, Muted or Microphone is off, with the words being spoken under it. Mute and End take the microphone's place in the composer.
 - A spoken request is sent as the person's message through the usual route and shows in the transcript. "Stop" interrupts the running turn, and the voice says it stopped when the stopped turn arrives, never on its own guess.
 - Every turn that ends during a call is spoken once and in order, whether it was asked aloud or typed, including one that ends while the call is connecting. Turns from before the call are not read out.
 - A refused microphone does not end a call: answers are still read aloud. A call that fails to start or drops says why where the orb was.
 - The composer microphone records with a moving waveform. Discard drops the recording, Stop puts the words in the composer after any draft, and Send sends them unless a draft is already there.
+
+## Bots and automations
+
+- Bots opens the last bot talked to. When the session list already holds that chat it opens at once: it does not wait for the bot list, ask for the chat or read the session list again. A chat the list does not hold is still asked for.
+- A person's chat with a bot carries the bot's name. A chat opened without asking for it asks once it knows its bot was renamed, unless its title was edited by hand.
+- A bot that was archived or removed stops being where Bots opens once its old chat has shown that.
+- Choosing a bot in the left bar opens a chat the session list holds the same way.
+- The Bots page, the left bar and an open bot chat share one read of the bot list, and each shows what was last read while it reads again. A list read in the last ten seconds is not read again only because another of them came on screen. Changing a bot, a turn ending and opening a bot's settings read it at once.
+- An outcome's page shows what was last read, by itself or by the outcome beside the chat, while it reads again. A deleted outcome is not shown again from what was read before.
+- A bot chat calls its bot gone only on the word of a list it read itself. A list read before the chat opened, one already on its way then, and a read that failed do not count.
+- The Automations list writes its times in the viewer's time zone, read once for the page, and its rows share their date formatters.

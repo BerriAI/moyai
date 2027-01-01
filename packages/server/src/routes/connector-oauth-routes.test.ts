@@ -271,6 +271,9 @@ describe("connector OAuth routes", () => {
     assert.equal(callback.statusCode, 200)
     assert.match(callback.body, /Linear connected/)
     assert.match(callback.body, /href="https:\/\/moyai\.example\.test\/connectors">Back to Connectors/)
+    // The page tells the Moyai tab, but a sign-in started from a plain link (Slack, a blocked window) stays open.
+    assert.match(callback.body, /new BroadcastChannel\("moyai-connector"\)\.postMessage\(\{serverId:"linear-1"\}\)/)
+    assert.doesNotMatch(callback.body, /window\.close\(\)/)
     assert.equal(state.exchanges[0]?.get("code"), "code-1")
     assert.equal(state.exchanges[0]?.get("grant_type"), "authorization_code")
     assert.ok(state.exchanges[0]?.get("code_verifier"))
@@ -283,7 +286,16 @@ describe("connector OAuth routes", () => {
     const replay = await call("GET",
       `/api/integrations/connectors/oauth/callback?code=code-1&state=${encodeURIComponent(sealedState)}`, admin)
     assert.match(replay.body, /already used/)
+    assert.doesNotMatch(replay.body, /BroadcastChannel/)
     assert.equal(state.exchanges.length, 1)
+
+    // The web app's own sign-in window is the one that closes itself.
+    const again = await call("GET", "/api/integrations/connectors/linear-1/oauth/start?popup=1", admin)
+    const popupState = authorizeUrl(again.headers.location as string).searchParams.get("state")!
+    const closing = await call("GET",
+      `/api/integrations/connectors/oauth/callback?code=code-2&state=${encodeURIComponent(popupState)}`, admin)
+    assert.equal(closing.statusCode, 200)
+    assert.match(closing.body, /postMessage\(\{serverId:"linear-1"\}\)\}catch\{\}\nwindow\.close\(\)/)
   })
 
   it("rejects anonymous starts, foreign accounts, and provider errors", async (t) => {
@@ -306,6 +318,43 @@ describe("connector OAuth routes", () => {
       `/api/integrations/connectors/oauth/callback?error=access_denied&state=${encodeURIComponent(sealedState)}`, admin)
     assert.equal(declined.statusCode, 400)
     assert.match(declined.body, /declined/)
+    assert.match(declined.body, /Back to Connectors/)
+    assert.doesNotMatch(declined.body, /Try again/)
+    assert.equal(state.exchanges.length, 0)
+
+    // In the web app's sign-in window the error page carries the retry, since the app never navigates that window.
+    const inWindow = await call("GET", "/api/integrations/connectors/linear-1/oauth/start?popup=1", admin)
+    const windowState = authorizeUrl(inWindow.headers.location as string).searchParams.get("state")!
+    const declinedInWindow = await call("GET",
+      `/api/integrations/connectors/oauth/callback?error=access_denied&state=${encodeURIComponent(windowState)}`, admin)
+    assert.equal(declinedInWindow.statusCode, 400)
+    assert.match(declinedInWindow.body,
+      /href="https:\/\/moyai\.example\.test\/api\/integrations\/connectors\/linear-1\/oauth\/start\?popup=1">Try again/)
+    assert.doesNotMatch(declinedInWindow.body, /Back to Connectors/)
+    assert.match(declinedInWindow.body, /declined authorization\. Try again below\./)
+    assert.doesNotMatch(declinedInWindow.body, /Connect button/)
+    // Another account gets no retry for it either, whatever the error, so the connector is not named to them.
+    const declinedForeign = await call("GET",
+      `/api/integrations/connectors/oauth/callback?error=access_denied&state=${encodeURIComponent(windowState)}`, member)
+    assert.equal(declinedForeign.statusCode, 400)
+    assert.doesNotMatch(declinedForeign.body, /Try again<|linear-1/)
+    // Signed out in the sign-in window: a page with a way to start over, not a bare API error.
+    const signedOutStart = await call("GET", "/api/integrations/connectors/linear-1/oauth/start?popup=1")
+    assert.equal(signedOutStart.statusCode, 401)
+    assert.match(signedOutStart.body, /sign in, then try again below\./)
+    assert.match(signedOutStart.body, /oauth\/start\?popup=1">Try again/)
+    const signedOutCallback = await call("GET",
+      `/api/integrations/connectors/oauth/callback?code=code-1&state=${encodeURIComponent(windowState)}`)
+    assert.equal(signedOutCallback.statusCode, 401)
+    assert.match(signedOutCallback.body, /oauth\/start\?popup=1">Try again/)
+    // A plain tab keeps its page without the retry, and other API routes still answer as an API.
+    assert.match((await call("GET", "/api/integrations/connectors/linear-1/oauth/start")).body, /Sign in to Moyai first/)
+    assert.deepEqual((await call("GET", "/api/integrations/mcps")).json(), { error: "Not authenticated" })
+    // Another account's sign-in is not theirs to retry.
+    const foreignInWindow = await call("GET",
+      `/api/integrations/connectors/oauth/callback?code=code-1&state=${encodeURIComponent(windowState)}`, member)
+    assert.equal(foreignInWindow.statusCode, 403)
+    assert.doesNotMatch(foreignInWindow.body, /Try again/)
     assert.equal(state.exchanges.length, 0)
   })
 })

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
-import test from "node:test"
-import { runStartupFetches } from "../src/startup"
+import { readFile } from "node:fs/promises"
+import test, { type TestContext } from "node:test"
+import { BOOT_REQUEST_MAX_AGE_MS, dropBootRequests, takeBootRequest } from "../src/bootRequests"
+import { afterStartupList, runStartupFetches, STARTUP_LIST_WAIT_MS } from "../src/startup"
+import { api } from "../src/v2-api"
 import { applySessionChanges, applySessionFrames, keepPendingSessions, listRedrawDelay, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage, sessionListSync, type SessionListFrame } from "../src/sessionAlerts"
 
 test("sessions failure preserves models and selection", async () => {
@@ -228,6 +231,192 @@ test("a superseded list never reports its pending sessions", async () => {
   answer({ sessions: [], sharedPending: [] })
   await older
   assert.deepEqual(applied, [["slow"]])
+})
+
+const never = new Promise<void>(() => {})
+
+test("a refresh asked for while the first session list loads runs once, after it", async () => {
+  let loaded!: () => void
+  let refreshes = 0
+  const refresh = afterStartupList(new Promise<void>(resolve => { loaded = resolve }), () => { refreshes += 1 }, never)
+  refresh()
+  refresh()
+  assert.equal(refreshes, 0, "the first list must not be discarded by a second request")
+  loaded()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(refreshes, 1)
+  refresh()
+  assert.equal(refreshes, 2, "later stream frames refresh at once")
+})
+
+test("a failed first session list still lets the stream refresh it, and a quiet stream asks for nothing", async () => {
+  let refreshes = 0
+  let quiet = 0
+  const refresh = afterStartupList(Promise.reject(new Error("network error")), () => { refreshes += 1 }, never)
+  afterStartupList(Promise.resolve(), () => { quiet += 1 }, Promise.resolve())
+  refresh()
+  assert.equal(refreshes, 0)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(refreshes, 1)
+  assert.equal(quiet, 0)
+})
+
+test("a first session list that stalls stops holding refreshes once the wait is over", async () => {
+  let waitOver!: () => void
+  let loaded!: () => void
+  let refreshes = 0
+  const refresh = afterStartupList(new Promise<void>(resolve => { loaded = resolve }), () => { refreshes += 1 },
+    new Promise<void>(resolve => { waitOver = resolve }))
+  refresh()
+  assert.equal(refreshes, 0)
+  waitOver()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(refreshes, 1)
+  refresh()
+  assert.equal(refreshes, 2)
+  loaded()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(refreshes, 2, "the late list does not refresh a second time")
+  assert.ok(STARTUP_LIST_WAIT_MS >= 5_000, "a slow phone download must fit inside the wait")
+})
+
+function bootWindow(t: TestContext, requests: Record<string, { at: number; response: Promise<Response> }>) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const page = { moyaiBoot: { requests } }
+  Object.defineProperty(globalThis, "window", { configurable: true, value: page })
+  t.after(() => previous ? Object.defineProperty(globalThis, "window", previous) : Reflect.deleteProperty(globalThis, "window"))
+  return page
+}
+
+test("an answer the page fetched early is handed out once", async t => {
+  bootWindow(t, { "/api/sessions": { at: 1_000, response: Promise.resolve(Response.json({ sessions: [] })) } })
+  const first = await takeBootRequest("/api/sessions", 2_000)
+  assert.deepEqual(await first?.json(), { sessions: [] })
+  assert.equal(await takeBootRequest("/api/sessions", 2_000), undefined)
+  assert.equal(await takeBootRequest("/api/me", 2_000), undefined)
+})
+
+test("an early answer that failed, was refused or is old is asked again", async t => {
+  const page = bootWindow(t, {
+    "/api/me": { at: 1_000, response: Promise.resolve(Response.json({}, { status: 401 })) },
+    "/api/auth/config": { at: 1_000, response: Promise.reject(new TypeError("Failed to fetch")) },
+    "/api/sessions": { at: 1_000, response: Promise.resolve(Response.json({ sessions: [] })) },
+  })
+  assert.equal(await takeBootRequest("/api/me", 2_000), undefined)
+  assert.equal(await takeBootRequest("/api/auth/config", 2_000), undefined)
+  assert.equal(await takeBootRequest("/api/sessions", 1_000 + BOOT_REQUEST_MAX_AGE_MS + 1), undefined)
+  assert.deepEqual(page.moyaiBoot.requests, {})
+})
+
+test("early answers are dropped before someone else signs in", async t => {
+  const page = bootWindow(t, { "/api/sessions/sess-1": { at: 1_000, response: Promise.resolve(Response.json({})) } })
+  dropBootRequests()
+  assert.deepEqual(page.moyaiBoot.requests, {})
+  assert.equal(await takeBootRequest("/api/sessions/sess-1", 1_000), undefined)
+})
+
+/** Runs the script at the top of index.html against a fake page and reports what it asked for. */
+async function bootPage(url: string, { tag = true } = {}) {
+  const html = await readFile(new URL("../src/index.html", import.meta.url), "utf8")
+  // The page's own script is the only one without attributes. It is read by position, since nothing here filters HTML.
+  const from = html.indexOf("<script>")
+  assert.ok(from >= 0, "index.html starts the first requests itself")
+  const script = html.slice(from + "<script>".length, html.indexOf("</script>", from))
+  const asked: { path: string; cache?: string }[] = []
+  const listeners: Record<string, (() => void)[]> = { load: [], DOMContentLoaded: [] }
+  let observed: ((entries: { getEntries(): { name: string }[] }) => void) | undefined
+  let observing = false
+  const app = { src: "http://localhost/assets/index-abc.js" }
+  const page = {
+    window: {} as { moyaiBoot?: { requests: Record<string, { at: number; response: Promise<Response> }> } },
+    location: new URL(url),
+    fetch: (path: string, init?: RequestInit) => {
+      asked.push({ path, cache: init?.cache })
+      return Promise.reject(new TypeError("offline"))
+    },
+    document: {
+      querySelector: () => tag ? app : null,
+      addEventListener: (type: string, listener: () => void) => listeners[type].push(listener),
+      removeEventListener: (type: string, listener: () => void) => { listeners[type] = listeners[type].filter(item => item !== listener) },
+    },
+    PerformanceObserver: class {
+      constructor(callback: typeof observed) { observed = callback }
+      observe() { observing = true }
+      disconnect() { observing = false }
+    },
+  }
+  new Function(...Object.keys(page), script)(...Object.values(page))
+  // A rejected early request stays quiet here and is asked again by the app.
+  await new Promise(resolve => setImmediate(resolve))
+  return {
+    asked: () => asked.map(request => request.path),
+    cache: () => asked.map(request => request.cache),
+    requests: () => page.window.moyaiBoot?.requests,
+    downloaded: (name: string) => { if (observing) observed?.({ getEntries: () => [{ name }] }) },
+    parsed: () => listeners.DOMContentLoaded.forEach(listener => listener()),
+    /** The stylesheet after the script's tag has loaded, so the tag is parsed. */
+    stylesheetLoaded: () => { tag = true; listeners.load.forEach(listener => listener()) },
+    watching: () => listeners.load.length > 0,
+    observing: () => observing,
+    app,
+  }
+}
+
+test("the page asks for sign-in settings and the account at once, and the large reads once the app has downloaded", async t => {
+  const page = await bootPage("http://localhost/")
+  assert.deepEqual(page.asked(), ["/api/auth/config", "/api/me"])
+  assert.deepEqual(page.cache(), ["no-store", "no-store"])
+  page.downloaded("http://localhost/assets/index-abc.css")
+  assert.deepEqual(page.asked(), ["/api/auth/config", "/api/me"], "the list must not compete with the app's script")
+  page.downloaded(page.app.src)
+  page.downloaded(page.app.src)
+  page.parsed()
+  assert.deepEqual(page.asked(), ["/api/auth/config", "/api/me", "/api/sessions"])
+  assert.deepEqual(Object.keys(page.requests()!), ["/api/auth/config", "/api/me", "/api/sessions"])
+  assert.equal(page.observing(), false, "the page stops watching downloads once it has asked")
+
+  const id = "sess-2c30b586-ec15-4724-be1c-fb30c435ef35"
+  const link = await bootPage(`http://localhost/sessions/${id}`)
+  assert.deepEqual(link.asked(), ["/api/auth/config", "/api/me"], "a long session must not compete with the app's script")
+  link.downloaded(link.app.src)
+  assert.deepEqual(link.asked(), ["/api/auth/config", "/api/me", `/api/sessions/${id}`], "the list is not what a session link waits for")
+  // The app reads the session from this same path, which is how it finds the early answer.
+  const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) => Response.json({}))
+  await api.getSession(id)
+  assert.deepEqual(fetch.mock.calls.map(call => call.arguments[0]), [link.asked()[2]])
+})
+
+test("a script that downloaded before its tag was parsed still starts the large read before it runs", async () => {
+  const page = await bootPage("http://localhost/", { tag: false })
+  page.downloaded(page.app.src)
+  assert.deepEqual(page.asked(), ["/api/auth/config", "/api/me"])
+  page.stylesheetLoaded()
+  assert.deepEqual(page.asked(), ["/api/auth/config", "/api/me", "/api/sessions"])
+  assert.equal(page.observing(), false)
+  assert.equal(page.watching(), false, "the page stops listening for loads once it has asked")
+})
+
+test("a download the page did not see is asked for when the app's script has run, and only once", async () => {
+  const page = await bootPage("http://localhost/")
+  page.parsed()
+  assert.deepEqual(page.asked(), ["/api/auth/config", "/api/me", "/api/sessions"])
+  assert.equal(page.observing(), false)
+  page.downloaded(page.app.src)
+  page.parsed()
+  assert.deepEqual(page.asked(), ["/api/auth/config", "/api/me", "/api/sessions"])
+})
+
+test("sign-in and consent entry points ask only for sign-in settings and the account", async () => {
+  for (const url of [
+    "http://localhost/#slack_sign_in=token", "http://localhost/sessions/sess-1#slack_profile_link=token",
+    "http://localhost/connect/mcp?client_id=app", "http://localhost/desktop/sign-in?port=1", "http://localhost/settings/profile",
+    "http://localhost/sessions/a%2Fb", "http://localhost/sessions/sess-1/extra",
+  ]) {
+    const page = await bootPage(url)
+    page.downloaded(page.app.src)
+    page.parsed()
+    assert.deepEqual(page.asked(), ["/api/auth/config", "/api/me"], url)
+  }
 })
 
 type Listed = { id: string; updatedAt: string; title?: string; sharedBy?: string }

@@ -5,14 +5,12 @@ import {
 import { z } from "zod"
 import type { AuthUser } from "./auth.js"
 import type { Store } from "../db/store.js"
-import { gatewayBearerExpiry, readGatewayErrorText, sanitizeGatewayError } from "../gateway/errors.js"
+import { gatewayBearerExpiry, readGatewayErrorText, sanitizeGatewayError, gatewayRoot, signInEndpoint, stripTrailingSlashes, withUpstreamRequest, type UpstreamRequestHook } from "@moyai/core"
 import {
   SESSION_SECONDS, SignInRequired, RenewalUnavailable, carryBrowserRevisions, matchesGrant, endBrowserSession,
   type AccountScope, type DelegatedGatewayLogin, type GrantIdentity, type GrantStatus, type LoginRef, type ParkReason,
 } from "../gateway/login.js"
-import { gatewayRoot, signInEndpoint, stripTrailingSlashes } from "../gateway/url.js"
 import { SubjectIndex } from "../gateway/subject-index.js"
-import { withUpstreamRequest, type UpstreamRequestHook } from "../gateway/upstream.js"
 import { getActiveRecordingSpan } from "../telemetry.js"
 
 // A rejected refresh or an unusable bearer needs a fresh interactive login.

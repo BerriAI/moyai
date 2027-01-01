@@ -7,7 +7,7 @@ import type {
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
-import { gatewayRoot, signInEndpoint } from "../gateway/url.js"
+import { gatewayRoot, signInEndpoint } from "@moyai/core"
 
 export const GATEWAY_OPTIONS_KEY = "gateway_options"
 const CACHE_MS = 5_000

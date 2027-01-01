@@ -481,7 +481,7 @@ describe("built web delivery", () => {
     for (const url of [
       "/board?view=attention", "/bots", "/automations?filter=paused", "/skills", "/integrations?tab=triggers",
       "/connectors?q=tickets", "/settings/automation-triggers", "/connections", "/settings/connections?provider=github&view=account",
-      "/settings/harnesses", "/sessions/", "/sessions/sess.with%2Fslash.1", "/skills/v1.0-helper", "/sessions/sess.gz",
+      "/settings/harnesses", "/sessions/", "/sessions/sess.with%2Fslash.1", "/skills/v1.0-helper", "/sessions/sess.gz", "/plugin/report.v2",
     ]) {
       const response = await server.app.inject({ url })
       assert.equal(response.statusCode, 200, url)
@@ -1613,6 +1613,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
   for (const failure of ["archive deadline", "disconnect", "upload timeout", "transport timeout", "generic 500"] as const) {
     it(`uses the appropriate idle checkpoint backoff after ${failure}`, async t => {
       let attempts = 0
+      let timeOut = () => {}
       const { server, createSource } = await harnessSwitchFixture(t, async reply => {
         attempts++
         switch (failure) {
@@ -1626,6 +1627,9 @@ describe("@moyai/server end-to-end lifecycle", () => {
           case "upload timeout":
             throw new Error("Checkpoint upload failed (408): Checkpoint upload timed out.")
           case "transport timeout":
+            // The runner has the request and never answers. The deadline passes now, not on a real clock
+            // that a slow machine can run out before the request arrives.
+            timeOut()
             return new Promise<void>(() => {})
           default:
             throw new Error("Workspace archive timed out")
@@ -1638,8 +1642,9 @@ describe("@moyai/server end-to-end lifecycle", () => {
       if (failure === "transport timeout") {
         t.mock.method(AbortSignal, "timeout", (ms: number) => {
           const controller = new AbortController()
-          const time = ms === 90_000 ? 20 : ms
-          setTimeout(() => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), time).unref()
+          const abort = () => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"))
+          if (ms === 90_000) timeOut = abort
+          else setTimeout(abort, ms).unref()
           return controller.signal
         })
       }
@@ -3344,9 +3349,9 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
     const input = { path: "repo", repository: "org/repo", branch: "feature", commit: "a".repeat(40),
       baseBranch: "main", title: "Change", body: "", asOriginalRequester: true }
-    const first = await server.orchestrator.openPullRequestFromRun(run, input)
+    const first = await server.orchestrator.git.pullRequests.openFromRun(run, input)
     assert.ok("actionId" in first)
-    assert.deepEqual(await server.orchestrator.openPullRequestFromRun(run, input), first)
+    assert.deepEqual(await server.orchestrator.git.pullRequests.openFromRun(run, input), first)
     assert.equal(notices.length, 2)
     assert.equal(notices[1], notices[0])
     assert.ok(notices[1].endsWith(`approve pr ${first.actionId}`))
@@ -3377,7 +3382,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       ...run, id: "other-participant", operationKey: "other-participant", initiatorUserId: "other-user", initiatorSource: "slack",
       startedAt: new Date(Date.parse(run.startedAt) + 1).toISOString(),
     })]) {
-      await assert.rejects(server.orchestrator.openPullRequestFromRun(caller, input),
+      await assert.rejects(server.orchestrator.git.pullRequests.openFromRun(caller, input),
         { statusCode: 403, message: "The original requester could not be verified." })
     }
     assert.equal(open.mock.callCount(), 0)

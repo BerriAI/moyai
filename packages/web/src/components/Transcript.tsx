@@ -1,13 +1,14 @@
 import React from "react"
 import { ArrowDown, Check, ChevronRight, Copy, Download, FileText, Globe, LoaderCircle } from "lucide-react"
-import type { Approval, Bot, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
+import type { Approval, Bot, ComputerMedia, HarnessEntry, Session, SessionEventKind } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
 import { ImagePreview } from "./ImagePreview"
 import { Markdown } from "./Markdown"
+import { StreamingMarkdown } from "./StreamingMarkdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
-import { SessionActivity, type OpenFile } from "./SessionActivity"
+import { Disclosure, SessionActivity, type OpenFile } from "./SessionActivity"
 import { TaskNotice, taskDuration } from "./TaskNotice"
 import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
@@ -19,6 +20,7 @@ import mark from "../assets/moyai-mark.png"
 import { Button } from "@/components/ui/button"
 import { linkedArtifact, tabHref, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { InlineArtifact, type ArtifactCache } from "./Artifacts"
+import { eventSlot, registerEvent, type EventSlot, type TranscriptView } from "./transcriptEvent"
 
 function CopyResponse({ text }: { text: string }) {
   const [result, setResult] = React.useState<"copied" | "error">()
@@ -53,12 +55,17 @@ function MessageTime({ at }: { at: string }) {
 }
 
 // Avoid parsing the entire Markdown history on every streaming update.
-const ResponseText = React.memo(function ResponseText({ text, sessionId, media, finished }: {
+const ResponseText = React.memo(function ResponseText({ text, sessionId, media, finished, streaming }: {
   text: string; sessionId: string; media?: ComputerMedia[]
   /** A finished reply keeps its parsed form for the next time the conversation opens. One still streaming changes with every word. */
   finished: boolean
+  /** More text can still arrive, so the blocks already complete are not parsed again with each addition. */
+  streaming: boolean
 }) {
-  return <Markdown text={text} mentions urlTransform={captureLinks(sessionId, media)}
+  // One function for as long as it reads the same media: the parts of a streaming reply are redrawn when it changes.
+  const links = React.useMemo(() => captureLinks(sessionId, media), [sessionId, media])
+  if (streaming) return <StreamingMarkdown text={text} urlTransform={links} />
+  return <Markdown text={text} mentions urlTransform={links}
     reuse={finished ? [sessionId, ...(media ?? []).map(item => item.id)].join(" ") : undefined} />
 })
 
@@ -109,13 +116,25 @@ function WorkingFor({ startedAt }: { startedAt: string }) {
   return <span>Working for {taskDuration(startedAt, now) ?? "0s"}</span>
 }
 
-function TurnWork({ row, children }: { row: WorkRow; children: React.ReactNode }) {
+/** The steps an opened turn draws at once, about two screens of them, and how many each later step adds. */
+const TURN_STEPS = 40
+
+/** A long turn can hold hundreds of steps. The first ones show with the tap and the rest follow without holding up the next touch. */
+function TurnSteps({ items, draw }: { items: WorkRow["items"]; draw: (item: TranscriptRow, index: number, items: TranscriptRow[]) => React.ReactNode }) {
+  const [shown, setShown] = React.useState(TURN_STEPS)
+  React.useEffect(() => {
+    if (shown < items.length) React.startTransition(() => setShown(count => count + TURN_STEPS))
+  }, [shown, items.length])
+  return <div className="turn-steps">{(shown < items.length ? items.slice(0, shown) : items).map(draw)}</div>
+}
+
+function TurnWork({ row, draw }: { row: WorkRow; draw: React.ComponentProps<typeof TurnSteps>["draw"] }) {
   if (!row.items.length) return <div className="turn-work">{row.byline && <MoyaiByline />}<WorkingFor startedAt={row.startedAt!} /></div>
   const duration = row.endedAt && taskDuration(row.startedAt, row.endedAt)
-  return <details className="turn-work">
-    <summary>{row.byline && <MoyaiByline />}<span>{duration ? `Worked for ${duration}` : "Worked"}</span><ChevronRight size={14} aria-hidden /></summary>
-    <div className="turn-steps">{children}</div>
-  </details>
+  return <Disclosure className="turn-work"
+    summary={<>{row.byline && <MoyaiByline />}<span>{duration ? `Worked for ${duration}` : "Worked"}</span><ChevronRight size={14} aria-hidden /></>}>
+    {() => <TurnSteps items={row.items} draw={draw} />}
+  </Disclosure>
 }
 
 // An image or video the agent showed in chat: a relay-generated image, or a file shared with send_file.
@@ -133,6 +152,111 @@ function SharedMedia({ url, kind, filename, text, label = filename }: {
     {text && <figcaption>{text}</figcaption>}
     <a href={url} download={filename} className="copy-response"><Download size={15} />Download</a>
   </figure>
+}
+
+type MessageRow = Extract<TranscriptRow, { kind: "message" }>
+const row = <Kind extends TranscriptRow["kind"]>(kind: Kind) =>
+  (item: TranscriptRow): item is Extract<TranscriptRow, { kind: Kind }> => item.kind === kind
+const message = (...kinds: SessionEventKind[]) =>
+  (item: TranscriptRow): item is MessageRow => item.kind === "message" && (!kinds.length || kinds.includes(item.event.kind))
+
+/** Renderers that draw a row from the row and the view alone. Such a row keeps its element while neither changes. */
+const alone = new WeakSet<object>()
+
+function event<Row extends TranscriptRow>(id: string, match: EventSlot<Row>["match"], component: EventSlot<Row>["component"], keep = true) {
+  registerEvent({ id, match, component })
+  if (keep) alone.add(component)
+}
+
+// The built-in rows. Headings, bylines and a turn's work are made anew with each list of rows, and pages read
+// the rows next to them, so those four are drawn every time. The newest renderer that matches a row draws it,
+// so a renderer for any message comes before the ones for a kind of message, and a Slack message after the
+// plain one it is a kind of.
+event("heading", row("heading"), ({ row, view: { bot, session } }) => <MessageHeading row={row} name={bot?.name ?? session.title} bot={bot} />, false)
+event("byline", row("byline"), () => <MoyaiByline />, false)
+event("work", row("work"), ({ row, view }) => <TurnWork row={row} draw={view.render} />, false)
+event("activity", row("activity"), ({ row: item, view: { active, running, onOpenFile } }) => <SessionActivity
+  active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
+  reasoningTokens={item.reasoningTokens} running={running && !item.finished} onOpenFile={onOpenFile} />)
+event("image", row("image"), ({ row: item }) => <SharedMedia kind="image" filename={item.name} label="Generated image"
+  url={`/api/sessions/${encodeURIComponent(item.sessionId)}/images/${item.name}`} />)
+event("media", row("media"), ({ row: item }) => <SharedMedia kind={item.file.kind} filename={item.file.filename}
+  text={item.file.text} url={`/api/sessions/${encodeURIComponent(item.sessionId)}/media/${item.file.name}`} />)
+event("artifact", row("artifact"), ({ row: item, view: { onOpenTab } }) => <Button type="button" size="sm" variant="outline"
+  className="publication-chip" title={item.artifact.name} onClick={event => onOpenTab({ kind: "artifact", ...item.artifact }, event.currentTarget)}>
+  <FileText size={15} /><span>{item.artifact.name}</span>
+</Button>)
+event("page", row("page"), ({ row: item, index, rows, view: { artifactCache, openArtifact, onOpenArtifact } }) => {
+  // Pages next to each other share one grid, drawn by the first.
+  if (rows[index - 1]?.kind === "page") return null
+  const end = rows.findIndex((next, at) => at > index && next.kind !== "page")
+  const pages = rows.slice(index, end < 0 ? undefined : end).filter(row("page"))
+  return <div className="inline-artifacts">
+    {pages.map(page => <InlineArtifact key={page.artifactId + page.id} id={page.artifactId} version={page.id} cache={artifactCache}
+      selected={page.artifactId === openArtifact} open={() => onOpenArtifact(page.artifactId)} />)}
+  </div>
+}, false)
+event("preview", row("preview"), ({ row: item, view: { session, onOpenTab } }) => {
+  // A preview opens the live sandbox, which stays with the session owner.
+  if (session.sharedBy) return <p className="management-muted">Preview · {item.preview.name}</p>
+  const tab = { kind: "preview" as const, ...item.preview }
+  return <Button asChild size="sm" variant="outline" className="publication-chip">
+    <a href={tabHref(session.id, tab)} title={`Open preview · ${item.preview.name}`} onClick={event => {
+      if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+      event.preventDefault()
+      onOpenTab(tab, event.currentTarget)
+    }}><Globe size={15} /><span>Open preview · {item.preview.name}</span></a>
+  </Button>
+})
+event("notice", message(), ({ row: { text } }) => <p className="management-muted">{text || "Harness switched"}</p>)
+event("status", message("status"), ({ row: { text } }) => <p role="status" className="management-muted">{text || "Run interrupted"}</p>)
+event("error", message("error"), ({ row: { text } }) => <ErrorNotice>{text || "This turn failed. Try again."}</ErrorNotice>)
+event("assistant", message("assistant_message", "assistant_delta", "assistant_segment"), ({ row: item, view: { session, media, harnessNames, stopped } }) => {
+  const { event, event: { id, kind, payload }, text } = item
+  const agentId = String(payload.harnessId ?? session.harnessId)
+  const name = String(payload.harnessName ?? harnessNames.get(agentId) ?? agentId)
+  return <article className="message assistant-message" aria-label={name}>
+    {agentId !== session.harnessId && <small>{name}</small>}
+    <ResponseText sessionId={session.id} media={media} text={text} finished={kind === "assistant_message"} streaming={kind === "assistant_delta"} />
+    {kind === "assistant_message" && text && item.reasoningTokens && <span className="response-reasoning">
+      {item.reasoningTokens.toLocaleString()} reasoning token{item.reasoningTokens === 1 ? "" : "s"}
+    </span>}
+    {(kind === "assistant_message" || stopped.has(id)) && text && <div className="response-actions">
+      <CopyResponse text={text} /><MessageTime at={event.createdAt} />
+    </div>}
+  </article>
+})
+event("user", message("user_message"), ({ row: { event, event: { payload }, text }, view: { session, followUpRuns, activeRunId, onSendNow } }) => {
+  const queuedRunId = event.runId
+  const author = session.sharedBy
+  const queuePos = followUpRuns && queuedRunId ? followUpRuns.findIndex(r => r.id === queuedRunId) : -1
+  return <article className={author ? "message shared-message" : "message user-message"} aria-label={author ?? "You"} tabIndex={0}>
+    {author && <strong>{author}</strong>}
+    <MessageText text={text} mentions={payload.mentions} />
+    {Array.isArray(payload.uploads) && <UploadedFiles sessionId={session.id} seq={event.seq} files={payload.uploads} />}
+    {queuePos >= 0 && <span className="queue-badge" role="status">
+      Queued · {queuePos + 1} of {followUpRuns?.length}
+      {queuePos === 0 && activeRunId && queuedRunId && onSendNow && <button
+        className="send-now-action"
+        onClick={() => onSendNow(activeRunId, queuedRunId)}
+        aria-label="Send now"
+      >Send now</button>}
+    </span>}
+    {queuePos < 0 && <MessageTime at={event.createdAt} />}
+  </article>
+})
+event("slack", (item): item is MessageRow => message("user_message")(item) && Boolean(item.event.payload.slack),
+  ({ row: { event: { payload } }, view: { session } }) => <SlackMessage sessionId={session.id} message={payload.slack as SlackMessageView} />)
+event("task", message("task_started", "task_result"), ({ row: { event, taskStartedAt }, view: { sessions, onSelectSession } }) => {
+  const taskId = String(event.payload.taskId)
+  return <TaskNotice event={event} startedAt={taskStartedAt}
+    onOpen={sessions.some(s => s.id === taskId) ? () => onSelectSession(taskId) : undefined} />
+})
+
+function rowKey(item: TranscriptRow) {
+  if (item.kind === "message") return item.event.id
+  if (item.kind === "page") return `pages-${item.artifactId}`
+  return item.kind === "heading" || item.kind === "byline" || item.kind === "work" || item.kind === "activity" ? `${item.kind}-${item.id}` : item.id
 }
 
 /** The rows a conversation draws first, enough to fill a screen, and how many earlier ones each later step adds. */
@@ -197,6 +321,28 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const openTab = React.useRef(onOpenTab)
   React.useLayoutEffect(() => { openTab.current = onOpenTab })
   const openFile = React.useCallback<OpenFile>((file, opener) => openTab.current(workspaceTab(file), opener), [])
+  // The handlers as they are now, read when one is used, so a row drawn earlier never calls an old one.
+  const latest = React.useRef({ onSelectSession, onSendNow })
+  React.useLayoutEffect(() => { latest.current = { onSelectSession, onSendNow } })
+  const [handlers] = React.useState(() => ({
+    onOpenTab: (tab: ArtifactTab, opener: HTMLElement) => openTab.current(tab, opener),
+    onSelectSession: (id: string) => latest.current.onSelectSession(id),
+    onSendNow: (running: string, queued: string) => latest.current.onSendNow?.(running, queued),
+  }))
+  // The computer is polled while a session runs and hands over a new list each time. The same captures keep the
+  // list already in use, so a poll alone draws nothing again.
+  const captured = JSON.stringify(media)
+  const captures = React.useMemo(() => media, [captured])
+
+  // A row that reads the same as last time keeps the element it was drawn with, so React passes over it: a reply
+  // streaming in below does not draw the history above it again on every chunk. `around` is everything in the
+  // view that a row can read and that is not a handler. Any change there draws every row anew.
+  const around = [session, sessions, captures, bot, harnessNames, running, activeRunId, Boolean(onSendNow),
+    followUpRuns?.map(run => run.id).join(" "), openArtifact, new Date().toDateString()]
+  const drawn = React.useRef<{ around: unknown[]; rows: WeakMap<TranscriptRow, { node: React.ReactNode; by: unknown; live: boolean; stopped: boolean }> }>(undefined)
+  if (!drawn.current || drawn.current.around.some((value, index) => value !== around[index])) drawn.current = { around, rows: new WeakMap() }
+  // Held by this render's rows, so a turn that draws its steps later still files them with the view they were drawn from.
+  const keptRows = drawn.current.rows
 
   function jump() {
     const node = viewport.current
@@ -210,14 +356,17 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // it moved on screen is how far the view has to follow.
   const body = React.useRef<HTMLDivElement>(null)
   const place = React.useRef<{ row: Element; top: number }>(undefined)
+  // Measured from the conversation's own box. The page around it can move it without drawing it again, as a notice
+  // closing above it does, and that must not be taken for history arriving.
+  const offset = (row: Element) => row.getBoundingClientRect().top - (viewport.current?.getBoundingClientRect().top ?? 0)
   const mark = () => {
     const row = skipped ? body.current?.firstElementChild : undefined
-    place.current = row ? { row, top: row.getBoundingClientRect().top } : undefined
+    place.current = row ? { row, top: offset(row) } : undefined
   }
   React.useLayoutEffect(() => {
     const node = viewport.current
     const held = place.current
-    if (node && held?.row.isConnected && !follow.current) node.scrollTop += held.row.getBoundingClientRect().top - held.top
+    if (node && held?.row.isConnected && !follow.current) node.scrollTop += offset(held.row) - held.top
   }, [skipped])
 
   React.useLayoutEffect(() => {
@@ -238,86 +387,24 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     onOpenArtifact(id)
   }
 
+  const view: TranscriptView = {
+    session, sessions, bot, media: captures, running, active, activeRunId, followUpRuns, harnessNames, stopped, artifactCache, openArtifact,
+    render: renderRow, onOpenFile: openFile, onOpenTab: handlers.onOpenTab, onOpenArtifact, onSelectSession: handlers.onSelectSession,
+    onSendNow: onSendNow && handlers.onSendNow,
+  }
   function renderRow(item: TranscriptRow, index: number, items: TranscriptRow[]): React.ReactNode {
-    if (item.kind === "heading") return <MessageHeading key={`heading-${item.id}`} row={item} name={bot?.name ?? session.title} bot={bot} />
-    if (item.kind === "byline") return <MoyaiByline key={`byline-${item.id}`} />
-    if (item.kind === "work") return <TurnWork key={`work-${item.id}`} row={item}>{item.items.map(renderRow)}</TurnWork>
-    if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
-      active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
-      reasoningTokens={item.reasoningTokens} running={running && !item.finished} onOpenFile={openFile} />
-    if (item.kind === "image") return <SharedMedia key={item.id} kind="image" filename={item.name} label="Generated image"
-      url={`/api/sessions/${encodeURIComponent(item.sessionId)}/images/${item.name}`} />
-    if (item.kind === "media") return <SharedMedia key={item.id} kind={item.file.kind} filename={item.file.filename}
-      text={item.file.text} url={`/api/sessions/${encodeURIComponent(item.sessionId)}/media/${item.file.name}`} />
-    if (item.kind === "artifact") return <Button key={item.id} type="button" size="sm" variant="outline"
-      className="publication-chip" title={item.artifact.name} onClick={event => onOpenTab({ kind: "artifact", ...item.artifact }, event.currentTarget)}>
-      <FileText size={15} /><span>{item.artifact.name}</span>
-    </Button>
-    if (item.kind === "page") {
-      // Pages next to each other share one grid, drawn by the first.
-      if (items[index - 1]?.kind === "page") return null
-      const end = items.findIndex((next, at) => at > index && next.kind !== "page")
-      const pages = items.slice(index, end < 0 ? undefined : end).filter(next => next.kind === "page")
-      return <div key={`pages-${item.artifactId}`} className="inline-artifacts">
-        {pages.map(page => <InlineArtifact key={page.artifactId + page.id} id={page.artifactId} version={page.id} cache={artifactCache}
-          selected={page.artifactId === openArtifact} open={() => onOpenArtifact(page.artifactId)} />)}
-      </div>
-    }
-    if (item.kind === "preview") {
-      // A preview opens the live sandbox, which stays with the session owner.
-      if (session.sharedBy) return <p key={item.id} className="management-muted">Preview · {item.preview.name}</p>
-      const tab = { kind: "preview" as const, ...item.preview }
-      return <Button key={item.id} asChild size="sm" variant="outline" className="publication-chip">
-        <a href={tabHref(session.id, tab)} title={`Open preview · ${item.preview.name}`} onClick={event => {
-          if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
-          event.preventDefault()
-          onOpenTab(tab, event.currentTarget)
-        }}><Globe size={15} /><span>Open preview · {item.preview.name}</span></a>
-      </Button>
-    }
-    const { event, event: { id, kind, payload }, text } = item
-    if (kind === "task_started" || kind === "task_result") {
-      const taskId = String(payload.taskId)
-      return <TaskNotice key={id} event={event} startedAt={item.taskStartedAt}
-        onOpen={sessions.some(s => s.id === taskId) ? () => onSelectSession(taskId) : undefined} />
-    }
-    if (kind === "user_message" && payload.slack) return <SlackMessage key={id} sessionId={session.id} message={payload.slack as SlackMessageView} />
-    if (kind === "user_message") {
-      const queuedRunId = event.runId
-      const author = session.sharedBy
-      const queuePos = followUpRuns && queuedRunId ? followUpRuns.findIndex(r => r.id === queuedRunId) : -1
-      return <article key={id} className={author ? "message shared-message" : "message user-message"} aria-label={author ?? "You"} tabIndex={0}>
-        {author && <strong>{author}</strong>}
-        <MessageText text={text} mentions={payload.mentions} />
-        {Array.isArray(payload.uploads) && <UploadedFiles sessionId={session.id} seq={event.seq} files={payload.uploads} />}
-        {queuePos >= 0 && <span className="queue-badge" role="status">
-          Queued · {queuePos + 1} of {followUpRuns?.length}
-          {queuePos === 0 && activeRunId && queuedRunId && onSendNow && <button
-            className="send-now-action"
-            onClick={() => onSendNow(activeRunId, queuedRunId)}
-            aria-label="Send now"
-          >Send now</button>}
-        </span>}
-        {queuePos < 0 && <MessageTime at={event.createdAt} />}
-      </article>
-    }
-    if (kind === "assistant_message" || kind === "assistant_delta" || kind === "assistant_segment") {
-      const agentId = String(payload.harnessId ?? session.harnessId)
-      const name = String(payload.harnessName ?? harnessNames.get(agentId) ?? agentId)
-      return <article key={id} className="message assistant-message" aria-label={name}>
-        {agentId !== session.harnessId && <small>{name}</small>}
-        <ResponseText sessionId={session.id} media={media} text={text} finished={kind === "assistant_message"} />
-        {kind === "assistant_message" && text && item.reasoningTokens && <span className="response-reasoning">
-          {item.reasoningTokens.toLocaleString()} reasoning token{item.reasoningTokens === 1 ? "" : "s"}
-        </span>}
-        {(kind === "assistant_message" || stopped.has(id)) && text && <div className="response-actions">
-          <CopyResponse text={text} /><MessageTime at={event.createdAt} />
-        </div>}
-      </article>
-    }
-    if (kind === "error") return <ErrorNotice key={id}>{text || "This turn failed. Try again."}</ErrorNotice>
-    if (kind === "status") return <p key={id} role="status" className="management-muted">{text || "Run interrupted"}</p>
-    return <p key={id} className="management-muted">{text || "Harness switched"}</p>
+    const Row = eventSlot(item)?.component
+    if (!Row) return undefined
+    const draw = () => <Row key={rowKey(item)} row={item} index={index} rows={items} view={view} />
+    if (!alone.has(Row)) return draw()
+    // Besides `around`, a row reads whether it is the live activity and whether it is the reply a stopped turn ended on.
+    const live = item === active
+    const isStopped = item.kind === "message" && stopped.has(item.event.id)
+    const kept = keptRows.get(item)
+    if (kept && kept.by === Row && kept.live === live && kept.stopped === isStopped) return kept.node
+    const node = draw()
+    keptRows.set(item, { node, by: Row, live, stopped: isStopped })
+    return node
   }
 
   const waiting = live && !active && (queued || !streaming) && !compactionStartedAt

@@ -3977,6 +3977,92 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.equal(await workspace.isActiveThread(installation, "C1", root), false)
 })
 
+test("opening a Slack thread checks the room beside the read and asks for each person once", async t => {
+  const { send, signIn, link, workspace, starts } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const root = "1700.100"
+  await send(slackEvent("run checks", "channel", "U2", { ts: root }))
+  const id = starts[0].sessionId
+  // Every Slack call waits for the next round, so the rounds count how long a reader waits on Slack.
+  const waiting: Array<() => void> = []
+  const asked: string[] = []
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    asked.push(method)
+    await new Promise<void>(resolve => waiting.push(resolve))
+    if (method === "conversations.info") {
+      return { ok: true, channel: { id: body.channel, name: "release", is_member: true, is_channel: true, is_archived: false,
+        is_private: false, context_team_id: "T1" } }
+    }
+    if (method === "conversations.members") return { ok: true, members: ["U2"] }
+    if (method === "users.info") return { ok: true, user: { profile: { real_name: `Person ${String(body.user)}` } } }
+    return { ok: true, messages: [
+      { ts: root, user: "U2", text: "run checks" },
+      { ts: "1700.101", user: "U3", text: "new report for <@U9>" },
+      { ts: "1700.102", user: "U4", text: "thanks <@U3>" },
+    ] }
+  })
+  const read = async () => {
+    asked.length = 0
+    let rounds = 0
+    let page: Awaited<ReturnType<typeof workspace.sessionThread>> | undefined
+    const reading = workspace.sessionThread(user, id).then(result => { page = result })
+    while (!page) {
+      for (let turn = 0; turn < 20 && !page; turn++) await new Promise(resolve => setImmediate(resolve))
+      if (page) break
+      assert.ok(waiting.length, "the read is waiting on something other than Slack")
+      rounds++
+      for (const release of waiting.splice(0)) release()
+    }
+    await reading
+    return { rounds, page, people: asked.filter(method => method === "users.info").length }
+  }
+  const first = await read()
+  assert.deepEqual(first.page.users, { U3: "Person U3", U4: "Person U4", U9: "Person U9" })
+  // The room and the reader's membership are asked for together, then the room's members beside the replies, then the people.
+  assert.equal(first.rounds, 3)
+  assert.equal(first.people, 3)
+  const again = await read()
+  assert.deepEqual(again.page.users, first.page.users)
+  assert.equal(again.rounds, 2)
+  // Opening the thread again asks Slack for nobody it has just named.
+  assert.equal(again.people, 0)
+})
+
+test("a Slack thread is not returned when its owner unlinks while the room check is still out", async t => {
+  const { send, signIn, link, workspace, starts } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await send(slackEvent("run checks", "channel", "U2", { ts: "1700.100" }))
+  const id = starts[0].sessionId
+  let members = 0
+  let room!: () => void
+  const asked = new Promise<void>(resolve => {
+    t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+      if (method === "conversations.info") {
+        return { ok: true, channel: { id: body.channel, name: "release", is_member: true, is_channel: true, is_archived: false,
+          is_private: false, context_team_id: "T1" } }
+      }
+      // The reader's own membership answers at once. The room's members, asked for after its details, stay out.
+      if (method === "conversations.members" && ++members === 2) {
+        resolve()
+        await new Promise<void>(release => { room = release })
+      }
+      if (method === "conversations.members") return { ok: true, members: ["U2"] }
+      return { ok: true, messages: [{ ts: "1700.100", user: "U2", text: "run checks" }] }
+    })
+  })
+  const reading = workspace.sessionThread(user, id)
+  await asked
+  // The replies are read and every other check has passed by now.
+  for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve))
+  await send(slackEvent("unlink"))
+  room()
+  await assert.rejects(reading, /not found/)
+})
+
 test("a late mention retains recent context across long history without exposing the execution suffix", async t => {
   const { send, signIn, link, workspace, starts } = await setup()
   t.after(() => workspace.close())
