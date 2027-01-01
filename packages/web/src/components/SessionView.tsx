@@ -72,6 +72,7 @@ interface SessionViewProps {
   /** This session's unsent message, kept while the person looks elsewhere. */
   composerDraft: ComposerDraft
   slackChannelName?: string
+  slackThreadUrl?: string
   slackDestination?: string
   /** Moyai's replies are posted there too. */
   slackReplies?: boolean
@@ -135,7 +136,7 @@ interface SessionViewProps {
 
 export function SessionView({
   session,
-  slackChannelName, slackDestination,
+  slackChannelName, slackThreadUrl, slackDestination,
   slackReplies = false,
   sessions,
   timeline,
@@ -559,7 +560,8 @@ export function SessionView({
             {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title)}
           </h1>
           {(session.incognito || botChat.bot?.incognito) && <IncognitoBadge unpersonalized={session.unpersonalized} />}
-          {slackChannelName && <span className="session-channel" title={`#${slackChannelName}`}>#{slackChannelName}</span>}
+          {slackChannelName && <a className="session-channel" href={slackThreadUrl} target="_blank" rel="noreferrer"
+            title={`Open thread in Slack: #${slackChannelName}`}>#{slackChannelName}</a>}
           {botChat.bot && !botChat.owner && <span className="bot-owner">Shared with you</span>}
           {session.sharedBy && <span className="bot-owner">Started by {session.sharedBy}</span>}
           {(phone || !running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&

@@ -322,6 +322,10 @@ export const SLACK_COMMANDS_SUMMARY =
 
 export const slackChannelUrl = (channel: string) => `https://slack.com/archives/${encodeURIComponent(channel)}`
 
+/** Opens the thread itself. A plain permalink to its first message only shows that message in the channel. */
+export const slackThreadUrl = (channel: string, threadTs: string) =>
+  `${slackMessageUrl(channel, threadTs)}?${new URLSearchParams({ thread_ts: threadTs, cid: channel })}`
+
 export function slackMessageUrl(channel: string, ts: string, threadTs?: string) {
   const url = `${slackChannelUrl(channel)}/p${encodeURIComponent(ts.replace(".", ""))}`
   return threadTs && ts !== threadTs ? `${url}?${new URLSearchParams({ thread_ts: threadTs, cid: channel })}` : url
