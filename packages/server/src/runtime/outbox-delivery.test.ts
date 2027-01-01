@@ -279,14 +279,17 @@ describe("session command outbox", { timeout: 20_000 }, () => {
     fake.enqueueSilently(...["1", "2", "3"].flatMap(name => [command("a", name), command("b", name)]))
     const inFlight = new Set<string>()
     const sent: string[] = []
+    // Recorded, not thrown: the relay would take a throw here for a failed send and retry it.
+    const overlapped: string[] = []
     relay(t, fake, async queued => {
-      assert.equal(inFlight.has(queued.sessionId), false, `${queued.id} overlapped an earlier command of its session`)
+      if (inFlight.has(queued.sessionId)) overlapped.push(queued.id)
       inFlight.add(queued.sessionId)
       await settle()
       inFlight.delete(queued.sessionId)
       sent.push(queued.id)
     })
     for (let round = 0; round < 10 && sent.length < 6; round++) await settle()
+    assert.deepEqual(overlapped, [], "a command started while an earlier one of its session was still being sent")
     assert.deepEqual(sent.filter(id => id.startsWith("a-")), ["a-1", "a-2", "a-3"])
     assert.deepEqual(sent.filter(id => id.startsWith("b-")), ["b-1", "b-2", "b-3"])
   })
@@ -331,6 +334,8 @@ describe("lost turn reconciliation", { timeout: 20_000 }, () => {
     t.mock.method(console, "warn", () => {})
     const pages: string[] = []
     const requeued: string[] = []
+    // Recorded, not asserted in place: the loop under test swallows what a requeue throws.
+    const workflowChecks = new Set<unknown>()
     const needsRestart = async () => true
     const stop = startTurnReconciliation({
       turnRecoveryCandidates: async (afterSeq, limit) => {
@@ -339,7 +344,7 @@ describe("lost turn reconciliation", { timeout: 20_000 }, () => {
         return all.filter(candidate => Number(candidate.seq) > Number(afterSeq)).slice(0, limit)
       },
       requeueLostTurns: async (candidate, workflowNeedsRestart) => {
-        assert.equal(workflowNeedsRestart, needsRestart, "the caller's workflow check is what reaches the store")
+        workflowChecks.add(workflowNeedsRestart)
         requeued.push(candidate.id)
         await requeue(candidate)
       },
@@ -347,14 +352,15 @@ describe("lost turn reconciliation", { timeout: 20_000 }, () => {
     let stopped: Promise<void> | undefined
     const stopOnce = () => stopped ??= stop()
     t.after(stopOnce)
-    return { pages, requeued, stop: stopOnce, poll: async () => { t.mock.timers.tick(5000); await settle() } }
+    return { pages, requeued, workflowChecks, needsRestart, stop: stopOnce, poll: async () => { t.mock.timers.tick(5000); await settle() } }
   }
 
   it("checks for lost turns as soon as it starts", async t => {
-    const { pages, requeued } = reconciler(t, candidates(3))
+    const { pages, requeued, workflowChecks, needsRestart } = reconciler(t, candidates(3))
     await settle()
     assert.deepEqual(pages, ["0"])
     assert.deepEqual(requeued, ["command-1", "command-2", "command-3"])
+    assert.deepEqual([...workflowChecks], [needsRestart], "the caller's workflow check is what reaches the store")
   })
 
   it("works through a long list page by page without skipping a turn, then starts over", async t => {

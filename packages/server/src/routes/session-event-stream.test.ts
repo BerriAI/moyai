@@ -117,7 +117,8 @@ async function start(t: TestContext, store: MemoryStore = new NotifyingStore()) 
         return (await stream.read(count)).map(frame => frame.event.seq)
       },
       async close() {
-        if (!streams.delete(stream)) return
+        // The server may have ended the stream already, and then no further close event comes.
+        if (!streams.delete(stream) || response.closed) return
         const closed = once(response, "close")
         response.destroy()
         await closed
@@ -127,56 +128,77 @@ async function start(t: TestContext, store: MemoryStore = new NotifyingStore()) 
     return stream
   }
 
-  return { server, address, session, append, open }
+  type Stream = Awaited<ReturnType<typeof open>>
+
+  // Proves the streams have nothing left to deliver: the next frame each one carries is a marker
+  // written now. A repeated or stray event would arrive ahead of it.
+  async function nothingMore(sessionId: string, ...opened: Stream[]) {
+    const marker = await server.store.appendEvent(sessionId, null, "status", { marker: true })
+    for (const stream of opened) {
+      assert.deepEqual((await stream.read(1)).map(frame => frame.event), [marker], "an unexpected extra event was delivered")
+    }
+  }
+
+  return { server, address, session, append, open, nothingMore }
 }
 
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) => from + index)
 
 describe("session event stream", () => {
   it("replays the whole log in order, one frame per event, with the sequence number as the frame id", async t => {
-    const { server, session, append, open } = await start(t)
+    const { server, session, append, open, nothingMore } = await start(t)
     const id = await session()
     await append(id, 3)
     await server.store.appendEvent(id, null, "status", { text: "line one\nline \"two\" ✓" })
-    const frames = await (await open(id)).read(4)
+    const stream = await open(id)
+    const frames = await stream.read(4)
     assert.deepEqual(frames.map(frame => frame.id), ["1", "2", "3", "4"])
     assert.deepEqual(frames.map(frame => frame.event), await server.store.listEvents(id))
     for (const { event } of frames) assert.deepEqual(SessionEventSchema.parse(event), event)
+    await nothingMore(id, stream)
   })
 
   it("replays only the events after the afterSeq query cursor", async t => {
-    const { session, append, open } = await start(t)
+    const { session, append, open, nothingMore } = await start(t)
     const id = await session()
     await append(id, 6)
-    assert.deepEqual(await (await open(id, { afterSeq: 0 })).seqs(6), [1, 2, 3, 4, 5, 6])
-    assert.deepEqual(await (await open(id, { afterSeq: 4 })).seqs(2), [5, 6])
+    const [fromStart, fromFour] = [await open(id, { afterSeq: 0 }), await open(id, { afterSeq: 4 })]
+    assert.deepEqual(await fromStart.seqs(6), [1, 2, 3, 4, 5, 6])
+    assert.deepEqual(await fromFour.seqs(2), [5, 6])
+    await nothingMore(id, fromStart, fromFour)
   })
 
   it("replays only the events after the Last-Event-ID header, as a reconnecting EventSource sends it", async t => {
-    const { session, append, open } = await start(t)
+    const { session, append, open, nothingMore } = await start(t)
     const id = await session()
     await append(id, 6)
-    assert.deepEqual(await (await open(id, { lastEventId: 4 })).seqs(2), [5, 6])
+    const stream = await open(id, { lastEventId: 4 })
+    assert.deepEqual(await stream.seqs(2), [5, 6])
+    await nothingMore(id, stream)
   })
 
   it("starts after the later of the two cursors when a client sends both", async t => {
-    const { session, append, open } = await start(t)
+    const { session, append, open, nothingMore } = await start(t)
     const id = await session()
     await append(id, 6)
-    assert.deepEqual(await (await open(id, { afterSeq: 2, lastEventId: 5 })).seqs(1), [6])
-    assert.deepEqual(await (await open(id, { afterSeq: 5, lastEventId: 2 })).seqs(1), [6])
+    const [headerLater, queryLater] = [await open(id, { afterSeq: 2, lastEventId: 5 }), await open(id, { afterSeq: 5, lastEventId: 2 })]
+    assert.deepEqual(await headerLater.seqs(1), [6])
+    assert.deepEqual(await queryLater.seqs(1), [6])
+    await nothingMore(id, headerLater, queryLater)
   })
 
   it("replays a backlog longer than one page without a gap or a repeat", async t => {
-    const { session, append, open } = await start(t)
+    const { session, append, open, nothingMore } = await start(t)
     const id = await session()
     await append(id, 250)
-    assert.deepEqual(await (await open(id)).seqs(250), range(1, 250))
-    assert.deepEqual(await (await open(id, { afterSeq: 120 })).seqs(130), range(121, 250))
+    const [fromStart, fromMiddle] = [await open(id), await open(id, { afterSeq: 120 })]
+    assert.deepEqual(await fromStart.seqs(250), range(1, 250))
+    assert.deepEqual(await fromMiddle.seqs(130), range(121, 250))
+    await nothingMore(id, fromStart, fromMiddle)
   })
 
   it("delivers events written after the replay, in order and once each", async t => {
-    const { session, append, open } = await start(t)
+    const { session, append, open, nothingMore } = await start(t)
     const id = await session()
     await append(id, 2)
     const stream = await open(id)
@@ -185,20 +207,22 @@ describe("session event stream", () => {
     const frames = await stream.read(5)
     assert.deepEqual(frames.map(frame => frame.event), live)
     assert.deepEqual(frames.map(frame => frame.id), ["3", "4", "5", "6", "7"])
+    await nothingMore(id, stream)
   })
 
   it("delivers a burst of concurrent writes in sequence order with none missing", async t => {
-    const { server, session, open } = await start(t)
+    const { server, session, open, nothingMore } = await start(t)
     const id = await session()
     const stream = await open(id)
     await Promise.all(range(1, 60).map(index => server.store.appendEvent(id, "run-1", "assistant_delta", { index })))
     const frames = await stream.read(60)
     assert.deepEqual(frames.map(frame => frame.event.seq), range(1, 60))
     assert.deepEqual(frames.map(frame => frame.event), await server.store.listEvents(id))
+    await nothingMore(id, stream)
   })
 
   it("lets a client that reconnects with its last frame id resume without a gap or a repeat", async t => {
-    const { session, append, open } = await start(t)
+    const { session, append, open, nothingMore } = await start(t)
     const id = await session()
     await append(id, 4)
     const first = await open(id)
@@ -211,10 +235,11 @@ describe("session event stream", () => {
     await append(id, 2, 8)
     seen.push(...await second.read(2))
     assert.deepEqual(seen.map(frame => frame.event.seq), range(1, 9))
+    await nothingMore(id, second)
   })
 
   it("sends every open stream of a session the same events, each from its own cursor", async t => {
-    const { session, append, open } = await start(t)
+    const { session, append, open, nothingMore } = await start(t)
     const id = await session()
     await append(id, 3)
     const [fromStart, fromTwo, fromTail] = await Promise.all([open(id), open(id, { afterSeq: 2 }), open(id, { afterSeq: 3 })])
@@ -222,6 +247,7 @@ describe("session event stream", () => {
     assert.deepEqual(await fromStart.seqs(5), [1, 2, 3, 4, 5])
     assert.deepEqual(await fromTwo.seqs(3), [3, 4, 5])
     assert.deepEqual(await fromTail.seqs(2), [4, 5])
+    await nothingMore(id, fromStart, fromTwo, fromTail)
   })
 
   it("keeps one session's events out of another session's stream", async t => {
@@ -236,21 +262,23 @@ describe("session event stream", () => {
   })
 
   it("replays nothing for a cursor at the end of the log, then delivers the next event", async t => {
-    const { session, append, open } = await start(t)
+    const { session, append, open, nothingMore } = await start(t)
     const id = await session()
     await append(id, 3)
     const stream = await open(id, { afterSeq: 3 })
     await append(id, 1, 4)
     assert.deepEqual(await stream.seqs(1), [4])
+    await nothingMore(id, stream)
   })
 
   it("delivers to a client whose cursor is ahead of the log only the events after that cursor", async t => {
-    const { session, append, open } = await start(t)
+    const { session, append, open, nothingMore } = await start(t)
     const id = await session()
     await append(id, 2)
     const stream = await open(id, { afterSeq: 5 })
     await append(id, 5, 3)
     assert.deepEqual(await stream.seqs(2), [6, 7])
+    await nothingMore(id, stream)
   })
 
   it("accepts the largest cursor and an empty log", async t => {
