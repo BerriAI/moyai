@@ -1,4 +1,5 @@
 import { WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api"
+import { trace } from "@opentelemetry/api"
 import { toolErrorContent, type SlackToolErrorClass } from "@moyai/shared"
 import { WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
 import { DeliveryError } from "./delivery.js"
@@ -26,6 +27,26 @@ const rooms: Record<SlackRoomDenial, Cause> = {
   restricted_room: unavailable("From this conversation, only public channels that aren’t shared outside the workspace can be reached. Use one of those; inviting the app won’t help."),
   shared_origin: unavailable("This conversation is shared outside the workspace, so other channels can’t be reached from it. Stay in this conversation."),
   bot_app_missing: unavailable("This bot’s Slack app isn’t connected. Ask its owner to set it up; retrying won’t help until then."),
+}
+
+export function channelMembershipReason(error: unknown) {
+  const reason = error instanceof WebAPIPlatformError ? error.data.error
+    : error instanceof SlackAccessDenied ? error.room ?? error.reason : undefined
+  if (reason === "not_in_channel" || reason === "bot_not_in_channel") return reason
+}
+
+export function channelMembershipRequired(channel: string, reason: "not_in_channel" | "bot_not_in_channel", cached: boolean) {
+  trace.getActiveSpan()?.setAttributes({
+    "moyai.slack.channel_denial_reason": reason,
+    "moyai.slack.channel_denial_cached": cached,
+  })
+  const invite = reason === "bot_not_in_channel"
+    ? "This bot’s Slack app isn’t in that channel. Ask its owner to add it."
+    : "The Slack app isn’t in that channel. Ask someone there to add it with /invite."
+  return {
+    outcome: "channel_membership_required", channel, reason, cached,
+    message: `${invite} Do not retry reading this channel in this run. Use another channel if appropriate.`,
+  }
 }
 const reconnect: Cause = {
   errorClass: "slack.access_denied",

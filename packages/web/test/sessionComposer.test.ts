@@ -152,11 +152,11 @@ async function sessionView(t: TestContext, initialPath = "/") {
   }
   const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "account" | "section" | "peopleTab" | "onSelectSection">) => {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
-    await act(() => root.render(React.createElement(Settings, {
+    await act(() => root.render(React.createElement(AccountQueries, null, React.createElement(Settings, {
       onAccountChange: noop, onGatewayChange: noop, harnesses: [], models: [], modelsError: "", profileError: "",
       onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {},
       collapsed: false, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
-    })))
+    }))))
   }
   const renderBoard = async (props: Partial<React.ComponentProps<typeof KanbanBoard>>) => {
     const { KanbanBoard } = await server.ssrLoadModule("/components/KanbanBoard.tsx") as typeof import("../src/components/KanbanBoard")
@@ -304,6 +304,33 @@ test("Home's working link lists running sessions that are pinned or in a project
   assert.deepEqual(titles(), ["Pinned run", "Project run"])
   await act(() => window.document.querySelector<HTMLButtonElement>(".mobile-sidebar .session-filter-clear")!.click())
   assert.ok(titles().includes("Quiet"))
+})
+
+test("a Home link opens the sections it leads to, even ones closed by hand earlier", async t => {
+  const { window, renderSidebar } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = (id: string, extra: object) => SessionSchema.parse({
+    id, userId: "alex", title: id, harnessId: "claude-code", modelId: "test-model", blueprintId: "portable-default",
+    status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now, ...extra,
+  })
+  const props = { activeTab: "sessions" as const, onSelectTab() {}, sessions: [
+    session("Asking", { needsYou: "Pick one" }), session("Pinned run", { status: "running", pinned: true }), session("Run", { status: "running" })] }
+  const open = () => Object.fromEntries([...window.document.querySelectorAll<HTMLDetailsElement>(".mobile-sidebar details[data-group]")]
+    .map(section => [section.dataset.group, section.open]))
+  await renderSidebar({ ...props, mobileOpen: true })
+  for (const summary of window.document.querySelectorAll<HTMLElement>(".mobile-sidebar details[data-group] summary")) act(() => summary.click())
+  // The browser reports each toggle after the click, as an event of its own.
+  await act(() => new Promise<void>(resolve => setTimeout(resolve)))
+  await renderSidebar({ ...props, mobileOpen: false })
+  await renderSidebar({ ...props, mobileOpen: true })
+  assert.deepEqual(open(), { Pinned: false, "Needs you": false, Working: false })
+  await renderSidebar({ ...props, mobileOpen: false })
+  await renderSidebar({ ...props, mobileOpen: true, mobileGroup: "Needs you" })
+  assert.deepEqual(open(), { Pinned: false, "Needs you": true, Working: false })
+  // The working link lists only running work, under the sections it is filed in.
+  await renderSidebar({ ...props, mobileOpen: false })
+  await renderSidebar({ ...props, mobileOpen: true, mobileGroup: "Working" })
+  assert.deepEqual(open(), { Pinned: true, Working: true })
 })
 
 test("the board says why a session needs you, opens or acknowledges it from the card, and folds long finished work", async t => {
