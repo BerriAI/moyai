@@ -53,6 +53,7 @@ import type {
   Session,
   SessionGoal,
   SessionPreference,
+  FollowUpMode,
   SessionProfile,
   SessionProfiles,
   SessionFolder,
@@ -244,6 +245,8 @@ export const api = {
     req<{ knowledgeSkips: KnowledgeSkips }>("/api/me/knowledge-skips", { method: "PUT", body: JSON.stringify({ accountId, change }) }),
   saveSessionPreference: (accountId: string, choice: SessionPreference | null) =>
     req<{ sessionPreference: SessionPreference | null }>("/api/me/session-preference", { method: "PUT", body: JSON.stringify({ accountId, choice }) }),
+  saveFollowUpMode: (accountId: string, mode: FollowUpMode) =>
+    req<{ followUpMode: FollowUpMode }>("/api/me/follow-up-mode", { method: "PUT", body: JSON.stringify({ accountId, mode }) }),
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
   profiles: () => req<{ profiles: SessionProfiles }>("/api/profiles"),
   saveProfile: (name: string, profile: SessionProfile) => req<{ profiles: SessionProfiles }>(`/api/profiles/${encodeURIComponent(name)}`, {
@@ -448,10 +451,10 @@ export const api = {
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ reasoningEffort }) }),
   modelEfforts: (modelId: string, signal?: AbortSignal) =>
     req<{ efforts: ReasoningEffort[] }>(`/api/models/efforts?${new URLSearchParams({ model: modelId })}`, { signal }),
-  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles, operationKey = `op-${crypto.randomUUID()}`, reasoningEffort?: ReasoningEffort) =>
+  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles, operationKey = `op-${crypto.randomUUID()}`, reasoningEffort?: ReasoningEffort, steer?: boolean) =>
     req<{ run?: Run; deduplicated?: boolean; steered?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content, modelId, reasoningEffort, mentions, operationKey, ...uploads }),
+      body: JSON.stringify({ content, modelId, reasoningEffort, mentions, operationKey, ...uploads, ...(steer && { steer }) }),
     }),
   sendSessionFeedback: async (sessionId: string, expectations: string): Promise<{ outcome: "sent" | "disabled" | "failed" }> => {
     const { outcome } = await req<{ outcome: "sent" | "disabled" | "failed" }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {

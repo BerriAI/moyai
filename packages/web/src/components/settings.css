@@ -208,6 +208,8 @@
 .session-pickers .search-select { width: 100%; }
 .session-pickers:has(> .effort-trigger) { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; align-items: end; }
 .session-pickers > .effort-trigger { width: auto; }
+.follow-up-picker { max-width: 320px; }
+.follow-up-picker .search-select { width: 100%; }
 .session-default-status { display: flex; flex-wrap: wrap; align-items: center; row-gap: 4px; min-height: 24px; font-size: 13px; }
 .session-default-status > :not(:last-child, :empty) { margin-right: 12px; }
 .session-default-status button { color: var(--ui-accent); font-weight: 500; border-radius: 4px; }

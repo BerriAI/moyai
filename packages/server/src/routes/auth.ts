@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import {
-  ACCESS_COOKIE, BASELINE_PERMISSIONS, builtInPermissions, DEFAULT_HARNESSES, DesktopSignInRequest, gatewayUsageUrl, KnowledgeSkip, SessionPreferenceSchema,
+  ACCESS_COOKIE, BASELINE_PERMISSIONS, builtInPermissions, DEFAULT_HARNESSES, DesktopSignInRequest, FollowUpModeSchema, gatewayUsageUrl, KnowledgeSkip, SessionPreferenceSchema,
   type AuthOptions,
 } from "@moyai/shared"
 import { sealSignIn } from "@moyai/shared/desktop-sign-in"
@@ -13,7 +13,7 @@ import type { SsoConfiguration } from "../auth/sso.js"
 import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
-import { readSessionPreference, writeSessionPreference } from "../session-defaults.js"
+import { readFollowUpMode, readSessionPreference, writeFollowUpMode, writeSessionPreference } from "../session-defaults.js"
 import {
   readKnowledgeSkips, readResponsePreference, ResponsePreferenceText, writeKnowledgeSkip, writeResponsePreference,
 } from "../response-preferences.js"
@@ -29,6 +29,7 @@ const SignIn = z.object({ email: z.string().max(254), password: z.string().max(2
 const ResponsePreferenceInput = z.object({ accountId: z.string().min(1), text: ResponsePreferenceText.nullable() }).strict()
 const KnowledgeSkipInput = z.object({ accountId: z.string().min(1), change: KnowledgeSkip }).strict()
 const SessionPreferenceInput = z.object({ accountId: z.string().min(1), choice: SessionPreferenceSchema.nullable() }).strict()
+const FollowUpModeInput = z.object({ accountId: z.string().min(1), mode: FollowUpModeSchema }).strict()
 
 export interface AuthRouteOptions {
   login?: SessionLogin
@@ -83,6 +84,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       directoryId: account?.id ?? null,
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
       sessionPreference: store && await readSessionPreference(store, account?.id ?? directoryId(user)),
+      followUpMode: store && await readFollowUpMode(store, account?.id ?? directoryId(user)),
       responsePreference: store && await readResponsePreference(store, account?.id ?? directoryId(user)),
       knowledgeSkips: store && await readKnowledgeSkips(store, account?.id ?? directoryId(user)),
       signIn,
@@ -115,6 +117,16 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     }
     await writeSessionPreference(store, owner, choice)
     return { sessionPreference: choice }
+  })
+
+  if (store) app.put("/api/me/follow-up-mode", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { accountId, mode } = FollowUpModeInput.parse(request.body)
+    const owner = (await accounts?.me(user))?.id ?? directoryId(user)
+    if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your preference." })
+    await writeFollowUpMode(store, owner, mode)
+    return { followUpMode: mode }
   })
 
   if (store) app.put("/api/me/response-preference", async (request, reply) => {

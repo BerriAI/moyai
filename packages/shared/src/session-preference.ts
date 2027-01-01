@@ -14,6 +14,10 @@ export const SessionPreferenceSchema = z.discriminatedUnion("kind", [
 
 export type SessionPreference = z.infer<typeof SessionPreferenceSchema>
 
+/** What a message does when its sender's turn is still running: join that turn, or wait behind it. */
+export const FollowUpModeSchema = z.enum(["steer", "queue"])
+export type FollowUpMode = z.infer<typeof FollowUpModeSchema>
+
 export interface HarnessModel { id: string; isAutoRouter?: boolean; harnessIds?: string[] }
 
 /** An omitted scope preserves hosted catalogs that offer every model to every harness. */

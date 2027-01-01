@@ -141,6 +141,15 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual((await save("  Short replies  ")).json(), { responsePreference: "Short replies" })
     assert.equal((await call("GET", "/api/me", member)).json().responsePreference, "Short replies")
     assert.equal((await call("GET", "/api/me", admin)).json().responsePreference, null)
+    const followUp = (mode: unknown, id = accountId) => call("PUT", "/api/me/follow-up-mode", member, { accountId: id, mode })
+    assert.equal((await call("GET", "/api/me", member)).json().followUpMode, "steer")
+    assert.equal((await followUp("queue", adminId)).statusCode, 409)
+    assert.equal((await followUp("interrupt")).statusCode, 400)
+    assert.deepEqual((await followUp("queue")).json(), { followUpMode: "queue" })
+    assert.equal((await call("GET", "/api/me", member)).json().followUpMode, "queue")
+    assert.equal((await call("GET", "/api/me", admin)).json().followUpMode, "steer")
+    assert.deepEqual((await followUp("steer")).json(), { followUpMode: "steer" })
+    assert.equal((await call("GET", "/api/me", member)).json().followUpMode, "steer")
     const skip = (change: unknown, id = accountId) => call("PUT", "/api/me/knowledge-skips", member, { accountId: id, change })
     const skips = async (user = member) => (await call("GET", "/api/me", user)).json().knowledgeSkips
     const [one, two] = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"]

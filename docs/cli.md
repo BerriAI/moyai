@@ -45,7 +45,7 @@ Inside the terminal:
 
 | Key or command | Action |
 | --- | --- |
-| Enter | Send. A message sent while a turn is running steers it, as in the web UI |
+| Enter | Send. A message sent while a turn is running steers it, as in the web UI. To queue it until the turn finishes, choose **Queue** under **Settings → Session preferences**. In the web UI, Cmd+Enter or Ctrl+Enter still sends it now |
 | `\` then Enter, or Ctrl+J | New line |
 | Esc | Interrupt the running turn |
 | Up, Down | Earlier messages |
