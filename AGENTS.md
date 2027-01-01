@@ -2,6 +2,8 @@
 
 Always read [VISION.md](VISION.md) before designing or reviewing a change. If a change adds orchestration that the model or harness could do itself, simplify it.
 
+Read [ARCHITECTURE.md](ARCHITECTURE.md) before adding a package or moving code between packages. It describes the target layout (`@moyai/core`, `@moyai/durable`, apps and plugins) and its import rules; [#2114](https://github.com/BerriAI/moyai/issues/2114) tracks what has landed.
+
 # Moyai contributor checks
 
 - Install dev dependencies with `npm ci --include=dev` from the repository root.

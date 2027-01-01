@@ -1,5 +1,6 @@
 import type {
   Approval,
+  GatewayModelCatalogView, GatewayModelInput, GatewayModelsView, GatewayProviderInput,
   RoleInputBody,
   RoleView,
   Automation,
@@ -375,7 +376,8 @@ export const api = {
   }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean }>("/api/harnesses"),
-  models: () => req<{ models: ModelItem[] }>("/api/models"),
+  /** `fresh` skips the server's short model list cache, for right after the gateway's models change. */
+  models: (fresh = false) => req<{ models: ModelItem[] }>(fresh ? "/api/models?fresh=1" : "/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
 
   listSkills: (query: string, offset: number, signal: AbortSignal) =>
@@ -660,6 +662,17 @@ export const api = {
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
   saveConnectorOAuthClient: (serverId: string, client: { clientId: string; clientSecret: string }) =>
     req<{ saved: true }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/oauth-client`, { method: "PUT", body: JSON.stringify(client) }),
+  gatewayModels: () => req<GatewayModelsView>("/api/integrations/gateway-models"),
+  gatewayModelCatalog: (provider: string) =>
+    req<GatewayModelCatalogView>(`/api/integrations/gateway-model-catalog?provider=${encodeURIComponent(provider)}`),
+  addGatewayProvider: (body: GatewayProviderInput) =>
+    req<{ saved: true }>("/api/integrations/gateway-providers", { method: "POST", body: JSON.stringify(body) }),
+  removeGatewayProvider: (name: string) =>
+    req<{ deleted: true }>(`/api/integrations/gateway-providers/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  addGatewayModel: (body: GatewayModelInput) =>
+    req<{ saved: true }>("/api/integrations/gateway-models", { method: "POST", body: JSON.stringify(body) }),
+  removeGatewayModel: (id: string) =>
+    req<{ deleted: true }>(`/api/integrations/gateway-models/${encodeURIComponent(id)}`, { method: "DELETE" }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
