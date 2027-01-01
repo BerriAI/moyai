@@ -128,6 +128,7 @@ const LIST_REQUEST_WAIT_MS = 10_000
     keep the person's own sessions current. `read` is called when the list must be read. */
 export function sessionListSync<T extends { id: string; updatedAt: string; sharedBy?: string }, F = never>(
   read: () => void, now: () => number = Date.now,
+  later: (run: () => void, ms: number) => void = (run, ms) => { setTimeout(run, ms) },
 ) {
   // The list the page holds, as the server names it. Unknown once a change lands on a list that was not being followed.
   let stamp: string | undefined
@@ -143,6 +144,21 @@ export function sessionListSync<T extends { id: string; updatedAt: string; share
   const awaited = () => [...requests].some(request => now() - request.at <= LIST_REQUEST_WAIT_MS)
   // Messages that arrived while a request was in flight. Its response may predate them.
   let arrived: SessionListFrame<T, F>[] = []
+  // Where in `arrived` the messages after the latest one that asked for the list begin.
+  let askedAt = 0
+  // The list held came without a stamp: the server could not check the joined sessions, and only a request asks again.
+  let unnamed = false
+  let checking = false
+  // Reads the list unless a recent request may still bring it. That request may never answer, so it is looked at again.
+  const readUnlessAwaited = () => {
+    if (!awaited()) return read()
+    if (checking) return
+    checking = true
+    later(() => {
+      checking = false
+      if (open && !following) readUnlessAwaited()
+    }, LIST_REQUEST_WAIT_MS)
+  }
   // Changes not yet put into the list. A session changes several times within a moment, and the list is redrawn once for all of them.
   let pending: SessionListFrame<T, F>[] = []
   return {
@@ -154,6 +170,7 @@ export function sessionListSync<T extends { id: string; updatedAt: string; share
     lost() {
       open = false
       following = false
+      unnamed = false
     },
     /** A message arrived. Returns whether changes are waiting to be put into the list with `take`. */
     receive(frame: SessionListFrame<T, F>) {
@@ -161,16 +178,17 @@ export function sessionListSync<T extends { id: string; updatedAt: string; share
       open = true
       const changes = Array.isArray(frame.removed)
       if (changes && requests.size) arrived.push(frame)
-      if (changes && !frame.refetch) {
+      if (changes && !frame.refetch && !unnamed) {
         stamp = following ? frame.stamp : undefined
-      } else if (changes && frame.stamp !== undefined && frame.stamp === stamp && !requests.size) {
+      } else if (changes && frame.refetch && frame.stamp !== undefined && frame.stamp === stamp && !requests.size) {
         following = true
       } else {
         following = false
         asked++
-        wanted = changes ? frame.stamp : undefined
+        askedAt = arrived.length
+        wanted = changes && frame.refetch ? frame.stamp : undefined
         // A request already in flight may bring the list this message names, so it is not read twice.
-        if (!awaited()) read()
+        readUnlessAwaited()
       }
       if (changes && (frame.sessions.length || frame.removed?.length || frame.folders)) pending.push(frame)
       return pending.length > 0
@@ -193,9 +211,13 @@ export function sessionListSync<T extends { id: string; updatedAt: string; share
       return {
         apply(sessions: T[], folders: F[], responseStamp?: string) {
           stamp = responseStamp
+          unnamed = open && responseStamp === undefined
           // The response replaces the list, and the messages it may predate are put back below.
           pending = []
-          const since = arrived.slice(from)
+          // A response that is the very list a message named already holds everything up to that message. What
+          // arrived before it may be older than the response, from a connection since dropped, and is left out.
+          const named = began !== asked && responseStamp !== undefined && responseStamp === wanted
+          const since = arrived.slice(named ? Math.max(from, askedAt) : from)
           sessions = applySessionFrames(sessions, since)
           for (const frame of since) {
             if (frame.folders) folders = frame.folders
@@ -208,8 +230,11 @@ export function sessionListSync<T extends { id: string; updatedAt: string; share
         },
         done() {
           if (!requests.delete(request)) return
-          if (!requests.size) arrived = []
-          if (open && !following && began !== asked && !awaited()) read()
+          if (!requests.size) {
+            arrived = []
+            askedAt = 0
+          }
+          if (open && !following && began !== asked) readUnlessAwaited()
         },
       }
     },

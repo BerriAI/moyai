@@ -338,7 +338,7 @@ export function registerSessionRoutes(
     }
 
     let pendingSessions: { sessions: Session[]; details: SessionListDetails } | null = null
-    const changes = sessionListChanges()
+    let changes = sessionListChanges()
     let flushing = false
     const flushSessions = async () => {
       if (flushing || closed) return
@@ -363,6 +363,8 @@ export function registerSessionRoutes(
           const frame = withGoals
             ? changes(await attachReports(await attachCheckIns(user, withGoals)), slack ? next.details : { ...next.details, shared: "" })
             : { sessions: [], removed: [], refetch: true }
+          // What the viewer reads now is not what this connection last sent, so the next message starts over from the whole list.
+          if (!withGoals) changes = sessionListChanges()
           if (closed || reply.raw.writableEnded) return
           if (frame) sendSse(frame)
         }

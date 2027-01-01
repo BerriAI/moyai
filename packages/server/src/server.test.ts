@@ -4491,6 +4491,23 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const foldered = await nextFrame()
     assert.deepEqual(foldered.sessions, [])
     assert.deepEqual(foldered.folders, [folder])
+
+    // Goals cannot be read for one message. The viewer is told to read the list, and since what they read is not
+    // what this connection last sent, its next message starts over from the whole list instead of from a change.
+    const listGoals = store.listGoals.bind(store)
+    let reads = 0
+    const failing = t.mock.method(store, "listGoals", async (...args: Parameters<typeof listGoals>) => {
+      // The watcher reads goals first and the stream route second.
+      if (++reads === 2) throw new Error("Transient database timeout")
+      return listGoals(...args)
+    })
+    assert.equal((await server.app.inject({ method: "PATCH", url: `/api/sessions/${quiet[1].id}`, payload: { pinned: true } })).statusCode, 200)
+    assert.deepEqual(await nextFrame(), { sessions: [], removed: [], refetch: true })
+    failing.mock.restore()
+    assert.equal((await server.app.inject({ method: "PATCH", url: `/api/sessions/${quiet[1].id}`, payload: { pinned: false } })).statusCode, 200)
+    const restarted = await nextFrame()
+    assert.deepEqual({ ...restarted, stamp: "" }, { sessions: [], removed: [], stamp: "", refetch: true })
+    assert.equal((await list()).stamp, restarted.stamp)
     await reader.cancel()
   })
 

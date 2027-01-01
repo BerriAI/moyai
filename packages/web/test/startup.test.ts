@@ -471,8 +471,15 @@ test("a stream message changes only the sessions it names and keeps the list in 
 function followedList(start = 1_000) {
   let clock = start
   let reads = 0
-  const sync = sessionListSync<Listed, { id: string }>(() => { reads++ }, () => clock)
-  return { sync, reads: () => reads, wait(ms: number) { clock += ms } }
+  let checks: (() => void)[] = []
+  const sync = sessionListSync<Listed, { id: string }>(() => { reads++ }, () => clock, run => { checks.push(run) })
+  return { sync, reads: () => reads, wait(ms: number) { clock += ms },
+    /** Runs what the sync asked to look at again later. */
+    later() {
+      const due = checks
+      checks = []
+      for (const run of due) run()
+    } }
 }
 const frame = (more: Partial<SessionListFrame<Listed, { id: string }>> = {}): SessionListFrame<Listed, { id: string }> =>
   ({ sessions: [], removed: [], ...more })
@@ -604,20 +611,76 @@ test("a stream that goes quiet or drops stops being trusted", () => {
 })
 
 test("a list request that never answers is not waited for", () => {
-  const { sync, reads, wait } = followedList()
+  const { sync, reads, wait, later } = followedList()
+  // The first list hangs, and the stream's first message arrives while it may still answer.
   const hung = sync.request()
   wait(5_000)
   sync.receive(frame({ stamp: "s1", refetch: true }))
   assert.equal(reads(), 0, "a request five seconds old may still answer")
-  wait(6_000)
-  sync.receive(frame({ stamp: "s2", refetch: true }))
-  assert.equal(reads(), 1, "after ten seconds the list is read anyway")
+  // No other message asks for the list: a quiet account sends only pings. The page still gets its list.
+  wait(10_000)
+  sync.heard()
+  later()
+  assert.equal(reads(), 1, "the list is read once the request has had its time")
   const read = sync.request()
-  read.apply([], [], "s2")
+  read.apply([], [], "s1")
   read.done()
   assert.equal(sync.following(), true)
   hung.done()
+  later()
   assert.equal(reads(), 1, "the list is already current when the old request gives up")
+})
+
+test("a request that answers in time is not followed by another", () => {
+  const { sync, reads, wait, later } = followedList()
+  const request = sync.request()
+  sync.receive(frame({ stamp: "s1", refetch: true }))
+  request.apply([], [], "s1")
+  request.done()
+  wait(10_000)
+  sync.heard()
+  later()
+  assert.equal(reads(), 0)
+  assert.equal(sync.following(), true)
+})
+
+test("a change from a connection since dropped is not put on top of the newer list that follows it", () => {
+  const { sync, reads } = followedList()
+  const request = sync.request()
+  // An update to "a" arrives, then the stream drops and comes back naming a newer list.
+  sync.receive(frame({ sessions: [listed("a", "2027-01-02", { title: "older" })], stamp: "s1" }))
+  sync.lost()
+  sync.receive(frame({ stamp: "s2", refetch: true }))
+  sync.receive(frame({ sessions: [listed("b", "2027-01-04")], stamp: "s3" }))
+  // The response is the list the new connection named, so it already holds everything up to that message.
+  const { sessions } = request.apply([listed("a", "2027-01-03", { title: "newer" })], [], "s2")
+  request.done()
+  assert.deepEqual(sessions, [listed("b", "2027-01-04"), listed("a", "2027-01-03", { title: "newer" })],
+    "the older update is left out, and the change that came after the named list is kept")
+  assert.equal(sync.following(), true)
+  assert.equal(reads(), 0)
+})
+
+test("a list that could not be named is read again with every change, as it was before changes were sent", () => {
+  const { sync, reads } = followedList()
+  const first = sync.request()
+  sync.receive(frame({ stamp: "s0", refetch: true }))
+  // Slack gave no answer about a joined session, so the list came without a stamp. Only a request asks Slack again.
+  first.apply([], [], undefined)
+  first.done()
+  assert.equal(reads(), 1)
+  const second = sync.request()
+  second.apply([], [], undefined)
+  second.done()
+  assert.equal(sync.receive(frame({ sessions: [listed("a", "2027-01-02")], stamp: "s1" })), true, "the change is still put into the list")
+  assert.equal(reads(), 2, "and the list is read, which asks Slack again")
+  // Slack answers: the list is named, followed, and a change no longer reads it.
+  const third = sync.request()
+  third.apply([listed("a", "2027-01-02")], [], "s1")
+  third.done()
+  assert.equal(sync.following(), true)
+  sync.receive(frame({ sessions: [listed("a", "2027-01-03")], stamp: "s2" }))
+  assert.equal(reads(), 2)
 })
 
 test("changes to a list that is not being followed leave its name unknown", () => {

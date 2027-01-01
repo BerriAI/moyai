@@ -339,7 +339,12 @@ test("the app redraws only what an event changed", async t => {
     // Changes wait a moment, so that a burst of them draws the list once.
     const until = async (done: () => unknown) => { for (let tries = 0; tries < 60 && !done(); tries++) await drawn(() => {}) }
     await drawn(() => page.querySelector<HTMLButtonElement>(".mobile-menu button")!.click())
-    assert.ok(listed(/Session two/))
+    assert.ok(listed(/Another session, renamed/))
+    // The stream names the list it holds. The page reads the list once to hold that one too, and follows the stream from there.
+    server.stamp = "s0"
+    server.requests.length = 0
+    await drawn(() => listChanged({ sessions: [], removed: [], stamp: "s0", refetch: true }))
+    assert.equal(listReads(), 1)
     server.requests.length = 0
     await drawn(() => listChanged({ sessions: [sessionRow("two", { title: "Renamed elsewhere", updatedAt: "2027-01-01T10:10:00.000Z" })], removed: [], stamp: "s1" }))
     await until(() => listed(/Renamed elsewhere/))
@@ -350,25 +355,24 @@ test("the app redraws only what an event changed", async t => {
     assert.ok(!listed(/Renamed elsewhere/), "a session that is gone leaves the menu")
     assert.equal(listReads(), 0, "none of that read the whole list")
 
-    // The stream names the list it holds. The page reads the list once to hold that one too.
+    // An event on the open session reads the session, and the stream is trusted for the list.
     server.sessions = [sessionRow("one", { ...open, status: "paused" })]
-    server.stamp = "s3"
-    await drawn(() => listChanged({ sessions: [], removed: [], stamp: "s3", refetch: true }))
-    assert.equal(listReads(), 1)
     await drawn(() => listed(/Renamed by the agent/)!.click())
     for (let tries = 0; tries < 50 && !page.querySelector(".assistant-message"); tries++) await drawn(() => {})
     assert.equal(window.location.pathname, "/sessions/one")
-    // From then on an event on the open session reads the session, and the stream is trusted for the list.
+    server.requests.length = 0
     await reading("/api/sessions/one", readAgain)
     assert.equal(listReads(), 0)
     // A session this person joined changed: only a request lists those, so the page is told to read the list.
     server.requests.length = 0
     await drawn(() => listChanged({ sessions: [], removed: [], stamp: "s4", refetch: true }))
     assert.equal(listReads(), 1)
-    // A list that comes back without a name cannot be followed, so events read it again as they always did.
+    // A list that comes back without a name cannot be followed: Slack gave no answer about a joined session.
+    // Changes and events read it again as they always did, which asks Slack again.
     server.stamp = undefined
     await drawn(() => listChanged({ sessions: [], removed: [], stamp: "s5", refetch: true }))
     await reading("/api/sessions", readAgain)
+    await reading("/api/sessions", () => listChanged({ sessions: [sessionRow("one", { ...open, status: "paused", updatedAt: "2027-01-01T10:20:00.000Z" })], removed: [], stamp: "s6" }))
   })
 
   await t.test("a memoized component handed new handlers is not drawn again, and the one it holds runs the newest on screen", async () => {
