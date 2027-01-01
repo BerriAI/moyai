@@ -4,6 +4,7 @@ import type { SessionEvent } from "@moyai/shared"
 import { createSessionTimeline } from "../src/components/sessionTimeline"
 import { slackTimeline } from "../src/components/slackTimeline"
 import { hasOtherSpeakers, stoppedReplies, transcriptRows } from "../src/components/transcriptRows"
+import { nextStep } from "../src/components/historySteps"
 
 let seq = 0
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], at: number, runId: string | null = "run"): SessionEvent {
@@ -122,4 +123,17 @@ test("a bot chat heads each reply with its time, so scheduled runs in a row stay
 test("the rest of a steered turn is headed after the steer, and a second prompt that day needs no label", () => {
   const list = rows([prompt(0), running(1), say("Looking.", 2), event("user_message", { text: "also this", steered: true }, 4), answer(9)], { headings: true })
   assert.deepEqual(list.flatMap(row => row.kind === "heading" ? [Date.parse(row.at) / 1000] : []), [0, 1, 4])
+})
+
+test("history steps double while the page keeps up, stop at a ceiling, and shrink after a slow one", () => {
+  // The first draw holds the latest three rows. Laid out quickly or not, the step after it adds six.
+  assert.equal(nextStep(3, 1), 6)
+  assert.equal(nextStep(3, 400), 6)
+  assert.deepEqual([6, 12, 24, 24].map(rows => nextStep(rows, 5)), [12, 24, 24, 24])
+  // A step that took twice the time allowed is followed by one half its size, and never by fewer than six rows.
+  assert.equal(nextStep(24, 120), 12)
+  assert.equal(nextStep(24, 90), 16)
+  assert.equal(nextStep(6, 500), 6)
+  // A clock too coarse to time the step counts as keeping up.
+  assert.equal(nextStep(12, 0), 24)
 })
