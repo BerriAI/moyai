@@ -642,6 +642,8 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
       },
       query: async () => ({ rows: [], rowCount: 0 }),
       end: async () => {},
+      listeners: () => [],
+      on: () => {},
     } as unknown as pg.Pool
 
     const store = new PostgresStore(fakePool)
