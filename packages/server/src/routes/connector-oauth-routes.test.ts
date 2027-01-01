@@ -338,6 +338,18 @@ describe("connector OAuth routes", () => {
       `/api/integrations/connectors/oauth/callback?error=access_denied&state=${encodeURIComponent(windowState)}`, member)
     assert.equal(declinedForeign.statusCode, 400)
     assert.doesNotMatch(declinedForeign.body, /Try again<|linear-1/)
+    // Signed out in the sign-in window: a page with a way to start over, not a bare API error.
+    const signedOutStart = await call("GET", "/api/integrations/connectors/linear-1/oauth/start?popup=1")
+    assert.equal(signedOutStart.statusCode, 401)
+    assert.match(signedOutStart.body, /sign in, then try again below\./)
+    assert.match(signedOutStart.body, /oauth\/start\?popup=1">Try again/)
+    const signedOutCallback = await call("GET",
+      `/api/integrations/connectors/oauth/callback?code=code-1&state=${encodeURIComponent(windowState)}`)
+    assert.equal(signedOutCallback.statusCode, 401)
+    assert.match(signedOutCallback.body, /oauth\/start\?popup=1">Try again/)
+    // A plain tab keeps its page without the retry, and other API routes still answer as an API.
+    assert.match((await call("GET", "/api/integrations/connectors/linear-1/oauth/start")).body, /Sign in to Moyai first/)
+    assert.deepEqual((await call("GET", "/api/integrations/mcps")).json(), { error: "Not authenticated" })
     // Another account's sign-in is not theirs to retry.
     const foreignInWindow = await call("GET",
       `/api/integrations/connectors/oauth/callback?code=code-1&state=${encodeURIComponent(windowState)}`, member)

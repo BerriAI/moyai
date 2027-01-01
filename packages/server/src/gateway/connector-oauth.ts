@@ -149,12 +149,13 @@ export class ConnectorOAuth {
   }
 
   /**
-   * Which of this person's sign-ins a callback belongs to, without using the state up.
-   * Null when it cannot be read or was started by another account.
+   * Which sign-in a callback belongs to, without using the state up. Null when it cannot be read or was
+   * started by another account. A signed-out browser may ask: the state only ever travels in the browser
+   * that started the sign-in, and the answer leads to a start that asks for a sign-in first.
    */
-  describe(userId: string, sealedState: string): { serverId: string; popup: boolean } | null {
+  describe(userId: string | undefined, sealedState: string): { serverId: string; popup: boolean } | null {
     const state = this.login.open<OAuthState>(statePurpose, sealedState)
-    if (!state || state.userId !== userId || typeof state.serverId !== "string") return null
+    if (!state || (userId !== undefined && state.userId !== userId) || typeof state.serverId !== "string") return null
     return { serverId: state.serverId, popup: state.popup === true }
   }
 

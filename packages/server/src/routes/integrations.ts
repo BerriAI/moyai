@@ -233,11 +233,13 @@ export function registerIntegrationRoutes(
 
     app.get(connectorFlow.callbackPath, async (request, reply) => {
       const user = getRequestUser(request, config)
-      if (!user) {
-        return reply.status(401).type("text/html").send(page(
-          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
-      }
       const query = request.query as Record<string, unknown>
+      if (!user) {
+        const lapsed = typeof query.state === "string" && query.state ? connectorFlow.describe(undefined, query.state) : null
+        return reply.status(401).type("text/html").send(page(
+          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false,
+          undefined, false, lapsed?.popup ? retryInWindow(lapsed.serverId) : undefined))
+      }
       // Only this person's own sign-in is theirs to retry; another account's state describes nothing here.
       const attempt = typeof query.state === "string" && query.state ? connectorFlow.describe(user.id, query.state) : null
       const retry = attempt?.popup ? retryInWindow(attempt.serverId) : undefined
