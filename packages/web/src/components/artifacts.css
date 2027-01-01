@@ -67,6 +67,7 @@
 .workspace:has(> .artifact-viewer) { grid-template-columns: minmax(345px, 1fr) minmax(0, var(--side-width, 62%)); }
 @media (max-width: 1000px) {
   .workspace:has(> .artifact-viewer) { grid-template-columns: minmax(0, 1fr); }
-  .workspace > .chat:has(~ .artifact-viewer) { display: none; }
+  .workspace > .artifact-viewer { grid-area: 1 / 1; z-index: 1; }
+  .workspace > .chat:has(~ .artifact-viewer) { display: var(--chat-covered); content-visibility: hidden; }
   .artifact-viewer > header { padding: 8px; gap: 1px; }
 }
