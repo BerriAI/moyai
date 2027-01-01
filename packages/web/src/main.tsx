@@ -265,6 +265,26 @@ function App({ account, onAccountChange }: {
       window.removeEventListener("focus", refreshProfiles)
     }
   }, [activeTab, refreshProfiles])
+  // An admin can connect the gateway from another session, so a page still offering to connect asks again.
+  const gatewayMissing = activeTab === "customizations" && account?.gatewayConnected === false
+  React.useEffect(() => {
+    if (!gatewayMissing) return
+    let current = true
+    const check = async () => {
+      try {
+        const response = await fetch("/api/me", { cache: "no-store" })
+        if (!response.ok) return
+        const { gatewayConnected, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl } = await response.json() as Partial<GatewayAccount>
+        if (current && gatewayConnected) onAccountChange({ gatewayConnected, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl })
+      } catch { /* Keep the current state if the check fails. */ }
+    }
+    void check()
+    window.addEventListener("focus", check)
+    return () => {
+      current = false
+      window.removeEventListener("focus", check)
+    }
+  }, [gatewayMissing, onAccountChange])
   const onProfilesChange = (profiles: SessionProfiles) => {
     ++profileRequest.current
     setProfileState({ owner: accountId, profiles })
