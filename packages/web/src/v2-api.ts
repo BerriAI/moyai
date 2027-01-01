@@ -214,6 +214,11 @@ async function onceMoreWhenUnready<T>(load: () => Promise<T>, signal?: AbortSign
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await send(path, init)).json() as Promise<T>
+}
+
+/** `conditional` lets a request that names what the caller already holds come back as a 304. */
+async function send(path: string, init?: RequestInit, conditional = false): Promise<Response> {
   // A read the page already started while this script was downloading is not sent twice.
   const early = init?.method === undefined && init?.body === undefined ? takeBootRequest(path) : undefined
   const res = (early && await early) ?? await fetch(path, {
@@ -226,13 +231,20 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   })
   // The sign-in is over, so nothing it stored on this device may stay. A refused password ends nothing.
   if (res.status === 401 && path !== "/api/auth/password") void clearDeviceSessions()
+  if (res.status === 401) heldSessionList = undefined
   if (res.status === 401 && !signingOut) window.dispatchEvent(new Event("moyai-session-ended"))
-  if (!res.ok) {
+  if (!res.ok && !(conditional && res.status === 304)) {
     const body = await res.json().catch(() => ({}))
     throw new ApiError((body as { error?: string }).error ?? `Request failed (${res.status})`, res.status)
   }
-  return res.json() as Promise<T>
+  return res
 }
+
+type SessionList = { sessions: Session[]; folders: SessionFolder[]; sharedPending?: string[] }
+// The last whole list the server sent, with its tag. An unchanged list comes back as a 304, not as the list again.
+// It is dropped when the sign-in ends, so one person's list is not kept for the next.
+let heldSessionList: { etag: string; list: SessionList } | undefined
+let sessionRowsServed = true
 
 function slackChanged<T>(result: T) {
   window.dispatchEvent(new Event("moyai-slack-changed"))
@@ -426,7 +438,25 @@ export const api = {
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
     req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
-  listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[]; sharedPending?: string[] }>("/api/sessions"),
+  listSessions: async (): Promise<SessionList> => {
+    const held = heldSessionList
+    const res = await send("/api/sessions", held && { headers: { "if-none-match": held.etag } }, true)
+    if (res.status === 304 && held) return held.list
+    const list = await res.json() as SessionList
+    const etag = res.headers.get("etag")
+    heldSessionList = etag ? { etag, list } : undefined
+    return list
+  },
+  /**
+   * Only the named rows of the list. A server that predates this sends the whole list, without `partial`.
+   * Once it has, rows are not asked for again, so that server is not sent two whole-list requests per change.
+   */
+  listSessionRows: async (ids: readonly string[]): Promise<{ sessions: Session[]; partial?: boolean }> => {
+    if (!sessionRowsServed) return { sessions: [] }
+    const rows = await req<{ sessions: Session[]; partial?: boolean }>(`/api/sessions?ids=${ids.map(encodeURIComponent).join(",")}`)
+    sessionRowsServed = rows.partial === true
+    return rows
+  },
   getSession: (id: string, metadataOnly = false, signal?: AbortSignal) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`, { signal },
@@ -741,14 +771,18 @@ export const api = {
 
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed"
 
+/**
+ * Follows the session list. Each change names the rows that changed, or null when the whole list has to
+ * be loaded again. A server that predates signals sends the whole list in every frame, which reads as null.
+ */
 export function subscribeSessions(
-  onSessions: (sessions: Session[]) => void,
+  onChanged: (ids: string[] | null) => void,
   onStateChange?: (state: StreamState) => void,
 ): () => void {
   let closedByCaller = false
   let openedOnce = false
   onStateChange?.("connecting")
-  const es = new EventSource("/api/sessions/stream")
+  const es = new EventSource("/api/sessions/stream?signal=1")
   es.onopen = () => {
     if (closedByCaller) return
     openedOnce = true
@@ -765,8 +799,9 @@ export function subscribeSessions(
   es.onmessage = (msg) => {
     if (closedByCaller) return
     try {
-      const data = JSON.parse(msg.data) as { sessions?: unknown }
-      if (Array.isArray(data?.sessions)) onSessions(data.sessions as Session[])
+      const data = JSON.parse(msg.data) as { sessions?: unknown; changed?: unknown }
+      if (Array.isArray(data?.changed) && data.changed.every(id => typeof id === "string")) onChanged(data.changed)
+      else if (data?.changed === "all" || Array.isArray(data?.sessions)) onChanged(null)
     } catch {
       // ignore malformed frames
     }

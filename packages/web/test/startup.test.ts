@@ -4,7 +4,7 @@ import test, { type TestContext } from "node:test"
 import { BOOT_REQUEST_MAX_AGE_MS, dropBootRequests, takeBootRequest } from "../src/bootRequests"
 import { afterStartupList, runStartupFetches, STARTUP_LIST_WAIT_MS } from "../src/startup"
 import { api } from "../src/v2-api"
-import { keepPendingSessions, keepUnchanged, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "../src/sessionAlerts"
+import { followSessionList, keepPendingSessions, keepUnchanged, listRequestSettled, ownSessionIds, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "../src/sessionAlerts"
 
 test("sessions failure preserves models and selection", async () => {
   let onModelErrorCalled = false
@@ -259,6 +259,337 @@ test("a superseded list never reports its pending sessions", async () => {
   assert.deepEqual(applied, [["slow"]])
 })
 
+function deferred<T = void>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+test("list changes that arrive while a request is out fold into one more request", async () => {
+  const calls: Array<string[] | "all"> = []
+  const gates: Array<ReturnType<typeof deferred<boolean>>> = []
+  const changed = followSessionList({
+    refreshAll: () => { calls.push("all"); const gate = deferred<boolean>(); gates.push(gate); return gate.promise },
+    refreshRows: ids => { calls.push(ids); const gate = deferred<boolean>(); gates.push(gate); return gate.promise },
+  })
+  const first = changed(["a"])
+  // Five signals land while the first request is still out.
+  const burst = [changed(["b"]), changed(["a"]), changed(["c"]), changed(["b"]), changed(["c"])]
+  assert.deepEqual(calls, [["a"]])
+  gates[0].resolve(true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [["a"], ["b", "a", "c"]])
+  await first
+  let settled = false
+  void Promise.all(burst).then(() => { settled = true })
+  // A change that arrives now does not hold up the ones already on their way.
+  const late = changed(["z"])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, false, "a change resolves only after the request that carries it")
+  gates[1].resolve(true)
+  await Promise.all(burst)
+  assert.deepEqual(calls, [["a"], ["b", "a", "c"], ["z"]])
+  gates[2].resolve(true)
+  await late
+  assert.equal(calls.length, 3)
+
+  // Once idle, the next change starts a request of its own.
+  const later = changed(["d"])
+  assert.deepEqual(calls.at(-1), ["d"])
+  gates[3].resolve(true)
+  await later
+})
+
+test("a whole-list change outranks named rows, and rows that cannot be applied load the whole list", async () => {
+  const calls: Array<string[] | "all"> = []
+  let rowsResult: boolean | Error = true
+  const changed = followSessionList({
+    refreshAll: async () => { calls.push("all") },
+    refreshRows: async ids => {
+      calls.push(ids)
+      if (rowsResult instanceof Error) throw rowsResult
+      return rowsResult
+    },
+  })
+  const gate = deferred<boolean>()
+  const holding = followSessionList({
+    refreshAll: async () => { calls.push("all") },
+    refreshRows: () => gate.promise,
+  })
+  const out = holding(["a"])
+  void holding(["b"])
+  void holding(null)
+  void holding(["c"])
+  gate.resolve(true)
+  await out
+  assert.deepEqual(calls, ["all"], "rows folded with a whole-list change are covered by the whole list")
+
+  calls.length = 0
+  await changed(["a"])
+  assert.deepEqual(calls, [["a"]])
+
+  calls.length = 0
+  rowsResult = false
+  await changed(["a"])
+  assert.deepEqual(calls, [["a"], "all"], "rows that could not be applied fall back to the whole list")
+
+  calls.length = 0
+  rowsResult = new Error("offline")
+  await changed(["a"])
+  assert.deepEqual(calls, [["a"], "all"], "a failed row request falls back to the whole list and its retries")
+
+  calls.length = 0
+  await changed(null)
+  assert.deepEqual(calls, ["all"])
+})
+
+test("a failed whole-list refresh does not stop the next change from being followed", async () => {
+  let fail = true
+  const calls: string[] = []
+  const changed = followSessionList({
+    refreshAll: async () => { calls.push("all"); if (fail) throw new Error("offline") },
+    refreshRows: async () => false,
+  })
+  await changed(["a"])
+  fail = false
+  await changed(null)
+  assert.deepEqual(calls, ["all", "all"])
+})
+
+test("a list request that never answers does not stop later changes from being followed", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const calls: Array<string[] | "all"> = []
+  const never = new Promise<never>(() => {})
+  let rows: Promise<boolean> = never
+  let whole: Promise<void> = never
+  const wanted: Array<() => boolean> = []
+  const changed = followSessionList({
+    refreshAll: () => { calls.push("all"); return whole },
+    refreshRows: (ids, stillWanted) => { calls.push(ids); wanted.push(stillWanted); return rows },
+  })
+  // The phone changed network under this row request: its connection is dead and no error ever comes.
+  const stalled = changed(["a"])
+  void changed(["b"])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [["a"]])
+  t.mock.timers.tick(29_999)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [["a"]])
+  assert.equal(wanted[0](), true)
+  // Past the wait the rows are given up for the whole list, which is dead too.
+  t.mock.timers.tick(1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [["a"], "all"])
+  assert.equal(wanted[0](), false, "rows given up on must not land later, over newer ones")
+  // The connection works again. The change that arrived meanwhile is followed as soon as the wait is over.
+  rows = Promise.resolve(true)
+  whole = Promise.resolve()
+  t.mock.timers.tick(30_000)
+  await stalled
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [["a"], "all", ["b"]])
+  assert.equal(wanted[1](), false, "rows that were applied are done")
+  await changed(null)
+  assert.deepEqual(calls, [["a"], "all", ["b"], "all"])
+})
+
+test("rows that stopped being wanted while they waited are neither fetched nor applied", async () => {
+  // The rows wait for a whole-list request that is still out. The wait for them ends meanwhile.
+  const list = heldList(["a"])
+  const whole = deferred()
+  list.out.current = whole.promise
+  let wanted = true
+  let asked = 0
+  let applied = 0
+  const waiting = refreshSessionRows(async () => { asked += 1; return { partial: true, sessions: [{ id: "a" }] } }, ["a"], list, () => wanted, () => { applied += 1 })
+  wanted = false
+  whole.resolve()
+  assert.equal(await waiting, true)
+  assert.deepEqual([asked, applied], [0, 0])
+
+  // The wait ends while the row request itself is out: its answer is dropped.
+  const rows = deferred<{ partial: boolean; sessions: { id: string }[] }>()
+  wanted = true
+  const fetching = refreshSessionRows(() => { asked += 1; return rows.promise }, ["a"], heldList(["a"]), () => wanted, () => { applied += 1 })
+  await new Promise(resolve => setImmediate(resolve))
+  wanted = false
+  rows.resolve({ partial: true, sessions: [{ id: "a" }] })
+  assert.equal(await fetching, true)
+  assert.deepEqual([asked, applied], [1, 0])
+})
+
+test("the stream's whole-list refresh goes out after one that is still out, and not later than the wait", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  // The first list is still downloading when the stream says the list changed.
+  const first = deferred()
+  const out = { current: first.promise as Promise<unknown> }
+  let settled = 0
+  void listRequestSettled(out).then(() => { settled += 1 })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, 0, "asking now would download the list a second time beside the first")
+  // Another whole-list request goes out before the first has answered: that one is waited for too.
+  const second = deferred()
+  out.current = second.promise
+  first.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, 0)
+  second.reject(new Error("offline"))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, 1, "a failed request is settled too")
+
+  // A request on a dead connection is waited for 30 seconds and no longer.
+  const dead = { current: new Promise<unknown>(() => {}) }
+  void listRequestSettled(dead).then(() => { settled += 1 })
+  t.mock.timers.tick(29_999)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, 1)
+  t.mock.timers.tick(1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, 2)
+
+  // Nothing out: nothing to wait for.
+  await listRequestSettled({ current: Promise.resolve() })
+})
+
+test("an overtaken list refresh waits for the newer request before it decides to retry", async () => {
+  // Request 4 was given up on after its wait and request 5 went out. Request 4 now answers, too late to apply.
+  const newer = deferred()
+  const list = { applied: { current: 3 }, out: { current: newer.promise as Promise<unknown> } }
+  let behind: boolean | undefined
+  void sessionListBehind(4, list).then(value => { behind = value })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(behind, undefined, "retrying now would discard the newer request's answer")
+  list.applied.current = 5
+  newer.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(behind, false)
+
+  // The newer request failed, so the list is still behind and the retry is due.
+  const failing = deferred()
+  const failed = { applied: { current: 3 }, out: { current: failing.promise as Promise<unknown> } }
+  const stillBehind = sessionListBehind(4, failed)
+  failing.reject(new Error("offline"))
+  assert.equal(await stillBehind, true)
+
+  // Another request went out while this one waited: it is waited for as well.
+  const first = deferred()
+  const second = deferred()
+  const chained = { applied: { current: 3 }, out: { current: first.promise as Promise<unknown> } }
+  const waiting = sessionListBehind(4, chained)
+  chained.out.current = second.promise
+  first.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  chained.applied.current = 6
+  second.resolve()
+  assert.equal(await waiting, false)
+
+  // A list that is already up to date needs nothing.
+  assert.equal(await sessionListBehind(3, { applied: { current: 3 }, out: { current: new Promise(() => {}) } }), false)
+})
+
+test("a newer list request that never answers does not keep an overtaken refresh from retrying", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  // The newer request is stuck on a dead connection: no answer and no error will ever come.
+  const list = { applied: { current: 3 }, out: { current: new Promise<unknown>(() => {}) } }
+  let behind: boolean | undefined
+  void sessionListBehind(4, list).then(value => { behind = value })
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(29_999)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(behind, undefined)
+  t.mock.timers.tick(1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(behind, true, "the retry is due once the wait is over")
+})
+
+function heldList(ids: string[], generation = 3) {
+  return {
+    issued: { current: generation }, applied: { current: generation },
+    out: { current: Promise.resolve() as Promise<unknown> }, has: (id: string) => ids.includes(id),
+  }
+}
+
+test("fresh rows replace only the rows they name", async () => {
+  const list = heldList(["a", "b"])
+  let applied: Map<string, { id: string; title: string }> | undefined
+  const asked: string[][] = []
+  assert.equal(await refreshSessionRows(
+    async ids => { asked.push(ids); return { partial: true, sessions: [{ id: "a", title: "new" }] } },
+    ["a"], list, () => true, rows => { applied = rows },
+  ), true)
+  assert.deepEqual(asked, [["a"]])
+  assert.deepEqual([...applied!], [["a", { id: "a", title: "new" }]])
+  assert.equal(list.issued.current, 3, "a row refresh never supersedes a whole-list request")
+})
+
+test("a row refresh lands after a whole-list request that is still out", async () => {
+  const list = heldList([])
+  const whole = deferred()
+  list.out.current = whole.promise
+  list.issued.current = 4
+  let asked = 0
+  let applied = 0
+  const rows = refreshSessionRows(async () => { asked += 1; return { partial: true, sessions: [{ id: "a" }] } }, ["a"], list, () => true, () => { applied += 1 })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(asked, 0, "the rows wait instead of starting a second whole-list request")
+  // The whole list lands, holding the row.
+  list.applied.current = 4
+  list.has = id => id === "a"
+  whole.resolve()
+  assert.equal(await rows, true)
+  assert.deepEqual([asked, applied], [1, 1])
+
+  // A whole-list request that failed leaves nothing to merge rows into.
+  const failed = heldList(["a"])
+  failed.out.current = Promise.reject(new Error("offline"))
+  failed.issued.current = 4
+  assert.equal(await refreshSessionRows(async () => { asked += 1; return { partial: true, sessions: [{ id: "a" }] } }, ["a"], failed, () => true, () => { applied += 1 }), false)
+  assert.deepEqual([asked, applied], [1, 1])
+})
+
+test("rows that cannot be trusted ask for the whole list instead", async () => {
+  const list = heldList(["a"])
+  let applied = 0
+  let asked = 0
+  const apply = () => { applied += 1 }
+  // An older server ignores the row request and sends the whole list.
+  assert.equal(await refreshSessionRows(async () => ({ sessions: [{ id: "a" }, { id: "b" }] }), ["a"], list, () => true, apply), false)
+  // A row the list does not hold is never fetched alone.
+  assert.equal(await refreshSessionRows(async () => { asked += 1; return { partial: true, sessions: [{ id: "new" }] } }, ["new"], list, () => true, apply), false)
+  // Nor are more rows than one request should name.
+  const many = Array.from({ length: 21 }, (_, index) => `s${index}`)
+  assert.equal(await refreshSessionRows(async () => { asked += 1; return { partial: true, sessions: [] } }, many, heldList(many), () => true, apply), false)
+  assert.equal(asked, 0)
+  // A row the server no longer lists, such as a deleted session.
+  assert.equal(await refreshSessionRows(async () => ({ partial: true, sessions: [] }), ["a"], list, () => true, apply), false)
+  // A whole-list request issued while the rows were out can land later with older rows.
+  const rows = deferred<{ partial: boolean; sessions: { id: string }[] }>()
+  const racing = refreshSessionRows(() => rows.promise, ["a"], list, () => true, apply)
+  await new Promise(resolve => setImmediate(resolve))
+  list.issued.current += 1
+  rows.resolve({ partial: true, sessions: [{ id: "a" }] })
+  assert.equal(await racing, false)
+  assert.equal(applied, 0)
+  // A view that went away has nothing left to refresh.
+  assert.equal(await refreshSessionRows(async () => ({ partial: true, sessions: [{ id: "a" }] }), ["a"], heldList(["a"]), () => false, apply), true)
+  assert.equal(applied, 0)
+})
+
+test("a row that did not change leaves the list as it was", () => {
+  const a = { id: "a", title: "A", pinned: false }
+  const b = { id: "b", title: "B", pinned: false }
+  const list = [a, b]
+  // The same row again: React sees the same list and draws nothing.
+  assert.equal(replaceSessionRows(list, new Map([["a", { ...a }]])), list)
+  assert.equal(replaceSessionRows(list, new Map([["missing", { id: "missing", title: "", pinned: false }]])), list)
+  const renamed = { ...b, title: "B, renamed" }
+  const next = replaceSessionRows(list, new Map([["a", { ...a }], ["b", renamed]]))
+  assert.notEqual(next, list)
+  assert.deepEqual(next, [a, renamed])
+  assert.equal(next[0], a, "an unchanged row keeps its identity")
+})
+
 const never = new Promise<void>(() => {})
 
 test("a refresh asked for while the first session list loads runs once, after it", async () => {
@@ -470,4 +801,10 @@ test("a session link this device kept a copy of asks only for the session's curr
   const broken = await bootPage(`http://localhost/sessions/${id}`, { stored: { "moyai-device-sessions": "{" } })
   broken.downloaded(broken.app.src)
   assert.deepEqual(broken.asked(), ["/api/auth/config", "/api/me", `/api/sessions/${id}`])
+})
+
+test("the list stream speaks only for the person's own sessions", () => {
+  // A teammate's shared session wakes its owner's list stream, not the viewer's, so its events still reload the list.
+  const own = ownSessionIds([{ id: "mine" }, { id: "theirs", sharedBy: "Sam" }, { id: "also-mine", sharedBy: undefined }])
+  assert.deepEqual([...own], ["mine", "also-mine"])
 })
