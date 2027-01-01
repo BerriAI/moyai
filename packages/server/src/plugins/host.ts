@@ -55,17 +55,25 @@ function recordRoutes(trigger: Trigger, calls: RouteCall[]): void {
     },
   })
   // Each declaration returns the recorder, so declarations can be chained as on the real app.
+  // What is checked is what gets mounted: the method and path are read once and copied, so changing the
+  // options object afterwards, or a getter that answers differently the second time, changes nothing.
   recorder.route = (options: { method: string | string[]; url?: string; path?: string }) => {
-    calls.push({ method: "route", args: [options], verbs: [options.method].flat().map(verb => String(verb).toUpperCase()), url: String(options.url ?? options.path) })
+    const { path, ...rest } = options
+    const verbs = [rest.method].flat().map(verb => String(verb).toUpperCase())
+    const url = String(rest.url ?? path)
+    calls.push({ method: "route", args: [{ ...rest, method: verbs, url }], verbs, url })
     return proxy
   }
   for (const method of ROUTE_METHODS) {
     recorder[method] = (url: string, ...rest: unknown[]) => {
-      calls.push({ method, args: [url, ...rest], verbs: [method.toUpperCase()], url: String(url) })
+      const fixed = String(url)
+      calls.push({ method, args: [fixed, ...rest], verbs: [method.toUpperCase()], url: fixed })
       return proxy
     }
   }
   const result: unknown = trigger.routes?.(proxy as unknown as FastifyInstance)
+  // An expression-bodied callback returns the recorder itself, which is fine.
+  if (result === proxy) return
   // A callback that is still running after it returns could declare routes, or fail, once the plugin is already committed.
   if (result && typeof (result as PromiseLike<unknown>).then === "function") {
     void Promise.resolve(result).catch(() => {})
