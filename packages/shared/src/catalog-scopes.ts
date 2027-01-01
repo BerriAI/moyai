@@ -20,7 +20,8 @@ export type CatalogScopes = z.infer<typeof CatalogScopes>
 const widestFirst: readonly CatalogScope[] = ["global", "org", "team", "personal"]
 
 /**
- * Everyone an item reaches, widest first. Something nobody else was granted is personal.
+ * Everyone an item reaches, widest first. Something no team and not everyone was granted is personal.
+ * Personal does not promise one person: the gateway can grant an item to other people or keys directly.
  * Undefined when that cannot be told: no grant is known and the grants are incomplete.
  */
 export function catalogAudiences(scopes: Pick<CatalogScopes, "complete">, granted: readonly CatalogAudience[] | undefined, everyone = false): CatalogAudience[] | undefined {

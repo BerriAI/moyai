@@ -147,7 +147,8 @@ export function ConnectorsPanel({
   }, [mcps, refreshTools])
 
   const search = query.trim().toLowerCase()
-  const granted = scopes.data?.mcps
+  // After a failed read the last answer may be out of date, so nothing is labelled until a retry works.
+  const granted = scopes.isError ? undefined : scopes.data?.mcps
   const shared = granted && scopes.data
   const audiencesOf = (server: GatewayMcpServer) => shared
     && catalogAudiences(shared, Object.hasOwn(granted, server.id) ? granted[server.id] : undefined)

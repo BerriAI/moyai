@@ -41,7 +41,8 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
   const attach = (skill: Skill) => onUse(SkillRefSchema.parse(skill))
   const scopes = useCatalogScopes()
   const [filter, setFilter] = React.useState<CatalogScopeFilter>({ scope: "all" })
-  const shared = scopes.data
+  // After a failed read the last answer may be out of date, so nothing is labelled until a retry works.
+  const shared = scopes.isError ? undefined : scopes.data
   const audiencesOf = (skill: Skill) => shared
     && catalogAudiences(shared, Object.hasOwn(shared.skills, skill.name) ? shared.skills[skill.name] : undefined, skill.visibility === "public")
   const visible = page?.skills.filter(skill => !shared || inCatalogScope(audiencesOf(skill), filter)) ?? []
@@ -76,7 +77,7 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
             <div className="management-row-copy">
               <button type="button" disabled={!skill.portable} onClick={() => onPreviewChange(skill.name)}>
                 {skill.name}
-                {!shared && skill.visibility === "private" && <LockKeyhole size={13} aria-label="Private" />}
+                {!audiencesOf(skill) && skill.visibility === "private" && <LockKeyhole size={13} aria-label="Private" />}
               </button>
               <p>{skill.portable ? skill.description : "No downloadable SKILL.md"}</p>
             </div>

@@ -18,8 +18,8 @@ export function useCatalogScopes() {
 
 function viewAudience(filter: CatalogScopeFilter, what: string, name?: string) {
   switch (filter.scope) {
-    case "all": return `Personal ${what} are only yours. Team and organization ${what} are shared with their members. Global ${what} are available to everyone.`
-    case "personal": return `Only you can use these ${what}.`
+    case "all": return `Personal ${what} are not shared with a team or with everyone. Team and organization ${what} are shared with their members. Global ${what} are available to everyone.`
+    case "personal": return `These ${what} are not shared with any of your teams or with everyone. The gateway can still grant one to other people directly.`
     case "team": return name ? `Shared with everyone on the ${name} team.` : "Shared with members of each team."
     case "org": return name ? `Shared with everyone in ${name}.` : "Shared with everyone in each organization."
     case "global": return "Available to everyone on the gateway."
@@ -73,7 +73,7 @@ function badgeText(audiences: readonly CatalogAudience[]) {
 }
 
 const reach: Record<CatalogScope, string> = {
-  global: "Everyone on the gateway", org: "Organization", team: "Team", personal: "Only you",
+  global: "Everyone on the gateway", org: "Organization", team: "Team", personal: "Not shared with a team or everyone",
 }
 
 /** The widest audience an item reaches, with every audience in its tooltip. */
