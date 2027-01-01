@@ -134,7 +134,7 @@
     .mobile-menu[data-session] button { border-radius: 50%; }
     .conversation .topbar { position: relative; z-index: 5; flex-wrap: nowrap; gap: 8px; min-height: 60px; padding: 8px 8px 8px 60px; pointer-events: none; }
     .conversation .topbar > * { pointer-events: auto; }
-    .conversation .workspace > .chat:not(:has(.talk-stage)) { margin-top: -60px; }
+    .conversation .workspace > .chat { margin-top: -60px; }
     .chat > :first-child:not(.transcript-wrap) { margin-top: 68px; }
     /* The title piece is always 44px and clips what it cannot fit: the title on top, then one line that never wraps.
        On that line the state gives way last, after the crumb and the setup have shortened. */

@@ -27,7 +27,8 @@ export function useTalkInvite(talk: Talk | undefined, speech: Speech, accountId 
   }, [accountId])
   // A call that connected, from anywhere, means they have found Talk. One that failed to start brings the invitation back.
   const on = talk?.on
-  const live = Boolean(on) && talk?.phase !== "connecting"
+  // A call shows as live from the tap, so it is the open line that says it connected.
+  const live = Boolean(on) && talk?.up === true
   React.useEffect(() => {
     if (live) hide()
   }, [live, hide])

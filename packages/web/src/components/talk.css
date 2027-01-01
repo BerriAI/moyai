@@ -99,7 +99,7 @@
   .chat:has(.talk-stage):not(:has(.approval-request, .bot-approval-notice)) > .composer-wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
   .chat:not(:has(.approval-request, .bot-approval-notice)) .talk-stage[data-size=small] {
     --orb: clamp(140px, 26dvh, 220px); --talk-top: 68px; --talk-gap: 10px;
-    order: -1; flex: 1 1 auto; min-height: 0; overflow: hidden; gap: var(--talk-gap); padding: 0;
+    order: -1; flex: 1 1 auto; min-height: 0; overflow: hidden; gap: var(--talk-gap); padding: 60px 0 0;
   }
   .chat:not(:has(.approval-request, .bot-approval-notice)) .talk-stage[data-size=small]::before { content: ""; flex: 0 1000 calc(50dvh - var(--talk-top) - var(--orb) / 2 - var(--talk-gap)); min-height: 0; }
   .chat:not(:has(.approval-request, .bot-approval-notice)) .talk-stage[data-size=small] > .talk-orb { flex: 0 1 var(--orb); width: auto; min-height: 0; }
