@@ -30,7 +30,12 @@ state.record("launch", { pid: process.pid, cwd: process.cwd(), gateway: process.
 const connection = agent({ name: "moyai-fake-harness" })
   .onRequest(methods.agent.initialize, ({ params }) => {
     state.record("initialize", params)
-    return { protocolVersion: PROTOCOL_VERSION, agentCapabilities: {} }
+    return { protocolVersion: PROTOCOL_VERSION, agentCapabilities: { loadSession: true } }
+  })
+  // A later turn can come to a new process with the earlier session id. The script carries on from the next turn.
+  .onRequest(methods.agent.session.load, ({ params }) => {
+    state.record("session/load", params)
+    return {}
   })
   .onRequest(methods.agent.session.new, ({ params }) => {
     state.record("session/new", params)
