@@ -20,7 +20,8 @@ type Part = Awaited<ReturnType<CaptureFiles["prepare"]>>
 // One spoken line: where it starts in the video, how long it takes to say, and its audio file.
 // `free` is when the audio track is clear again after this line, whether or not it was spoken.
 type Line = { clip: Clip; at: number; seconds: number; free: number; path?: string; done?: Promise<void> }
-type Clip = { source: "agent" | "user"; parts: Part[]; lines: Line[] }
+// `sealed`: the stop has chosen its lines. A line that comes back later is not on the video.
+type Clip = { source: "agent" | "user"; parts: Part[]; lines: Line[]; sealed?: boolean }
 // A line is at most a few sentences, so a stop never waits long for the last one.
 const LAST_LINE_WAIT_MS = 60_000
 // A stop holds the desktop this long, like any other desktop action, for a line still at the gateway.
@@ -143,11 +144,11 @@ export class Capture {
     const gone = () => new RecordingError("No recording in progress")
     const done = (async () => {
       const [spoken] = await Promise.all([audio, before?.done])
-      if (this.clip !== clip) throw gone()
+      if (this.clip !== clip || clip.sealed) throw gone()
       const path = join(this.display.dir, "narration-" + randomUUID())
       await writeFile(path, spoken, { mode: 0o600 })
       const seconds = await this.seconds(path)
-      if (this.clip !== clip || !seconds) {
+      if (this.clip !== clip || clip.sealed || !seconds) {
         await rm(path, { force: true })
         throw seconds ? gone() : new RecordingError("Could not read the narration audio")
       }
@@ -253,33 +254,38 @@ export class Capture {
         await wait(left)
       }
     }
-    await this.pause()
-    // Only lines that were spoken by now. A line that comes back later is told the recording is over.
+    // Only lines spoken by now, chosen while the screen is still recording so each has had its
+    // time. A line that comes back later is told the recording is over.
     const lines = clip.lines.flatMap(({ at, path }) => path ? [{ at, path }] : [])
+    clip.sealed = true
+    await this.pause()
     this.clip = undefined
     try {
       if (!parts.length) throw new RecordingError("Recording contained no frames")
-      let joined: string | undefined
+      // Nothing is published until the final video exists, so Computer never lists a copy that is about to be replaced.
+      let silent = parts[0]
       if (parts.length > 1) {
+        const joined = await this.files.prepare("recording")
         try {
-          joined = await this.files.save("recording", output => this.combine(parts, output))
+          await this.combine(parts, joined.path)
         } catch {
+          await rm(joined.path, { force: true })
           this.recordingError = "Could not join the recording. Saved the clips as separate videos."
           return parts.map(part => part.publish())
         }
         await Promise.all(parts.map(part => rm(part.path, { force: true })))
+        silent = joined
       }
-      const silent = joined ?? parts[0].path
       if (lines.length) {
         // A failed mix still leaves the silent video to deliver.
-        const path = await this.files.save("recording", output => this.mix(silent, lines, output, settle)).catch(() => undefined)
+        const path = await this.files.save("recording", output => this.mix(silent.path, lines, output, settle)).catch(() => undefined)
         if (path) {
-          await rm(silent, { force: true })
+          await rm(silent.path, { force: true })
           this.narrated = true
           return [path]
         }
       }
-      return [joined ?? parts[0].publish()]
+      return [silent.publish()]
     } finally {
       await Promise.all(lines.map(line => rm(line.path, { force: true })))
     }

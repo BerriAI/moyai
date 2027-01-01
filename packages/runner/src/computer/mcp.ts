@@ -541,7 +541,16 @@ export function computerMcp(computer: Computer, signal: AbortSignal, passwords?:
     const signal = active(extra.signal)
     const call = (run: (capture: Capture) => Promise<CallToolResult>) => callDesktop(computer, action === "inspect" || action === "screenshot",
       signal, (_, capture) => run(capture), "computer.capture_failed", "Could not capture the desktop.", action)
-    if (action !== "narrate") return call(capture => captured(capture, action, signal))
+    if (action !== "narrate") {
+      // A stop that finished has saved its video. Report it even if the call was cancelled meanwhile.
+      let finished: CallToolResult | undefined
+      const result = await call(async capture => {
+        const done = await captured(capture, action, signal)
+        if (action === "stop_recording") finished = done
+        return done
+      })
+      return finished ?? result
+    }
     const words = spokenText.safeParse(spoken)
     if (!words.success) return failedTool("computer.capture_failed", "Pass the words to speak in text, up to 600 characters.")
     // Hold the desktop only to mark the moment, never while the gateway speaks.
@@ -559,7 +568,7 @@ export function computerMcp(computer: Computer, signal: AbortSignal, passwords?:
       if (signal.aborted) return failedTool("computer.cancelled", "Computer call cancelled.")
       if (error instanceof RecordingError) return failedTool("computer.capture_failed", error.message)
       return failedTool("computer.narration_unavailable", (error instanceof SpeechUnavailable ? error.message : "Moyai could not speak this line.") +
-        " Keep recording: this line has no narration." + silentVideo)
+        " Keep recording: this line is not on the video. stop_recording will say whether the video has any narration.")
     }
   })
 
@@ -572,7 +581,7 @@ export function computerMcp(computer: Computer, signal: AbortSignal, passwords?:
       const paths = await capture.stop(signal)
       const message = capture.recordingError ?? (capture.narrated ? "Video with narration ready in Computer." : "Video ready in Computer.")
       return text(message + (paths.length === 1 ? " Saved in the sandbox at " + paths[0] : "\nClips in order:\n" + paths.join("\n")) + captureLifetime +
-        (capture.narrated ? "" : "\nThis video has no narration or audio." + silentVideo))
+        (capture.narrated ? capture.recordingError ? "\nThis video has narration." : "" : "\nThis video has no narration or audio." + silentVideo))
     }
     const { data, path } = await capture.screenshot(action === "screenshot")
     const result: CallToolResult = { content: [{ type: "image", data: data.toString("base64"), mimeType: "image/png" }] }

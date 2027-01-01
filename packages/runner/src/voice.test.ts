@@ -115,6 +115,17 @@ it("puts narration on the audio track of a recording, and leaves an un-narrated 
   assert.throws(() => capture.mark(), /A person started this recording/)
   await capture.stop()
 
+  // A recording split by a handoff publishes one video, the narrated one, and never the silent join.
+  await capture.start("agent")
+  await sleep(600)
+  await capture.pause()
+  await capture.endPause("resume")
+  await say()
+  const listed = (await capture.files.list()).length
+  const [split] = await capture.stop(turn.signal)
+  assert.deepEqual(await streams(split), ["audio", "video"])
+  assert.equal((await capture.files.list()).length, listed + 1)
+
   // Stop task ends the wait for the last line instead of recording on.
   await capture.start("agent")
   const late = await say()
@@ -266,8 +277,18 @@ it("narrates in the Moyai voice and reports a speech failure without losing the 
   fail = true
   narrated = false
   const refused = await call("narrate", "And here it is working.")
-  assert.match(refused.text, /computer\.narration_unavailable\n.*HTTP 403.*no narration/s)
+  assert.match(refused.text, /computer\.narration_unavailable\n.*HTTP 403.*this line is not on the video/s)
+  assert.doesNotMatch(refused.text, /never say/, "one failed line does not deny the lines already on the video")
   assert.match((await call("stop_recording")).text, /no narration or audio/)
+
+  // A stop that ended early still says the video is narrated.
+  narrated = true
+  t.mock.method(Capture.prototype, "stop", async function (this: Capture) {
+    this.narrated = true
+    this.recordingError = "The recorder stopped early."
+    return ["/tmp/video.mp4"]
+  })
+  assert.match((await call("stop_recording")).text, /^The recorder stopped early\..*\nThis video has narration\.$/s)
 })
 
 it("offers a speak tool that saves a voice note in the workspace", async t => {
