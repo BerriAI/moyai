@@ -47,11 +47,10 @@
 .talk-stage[data-working] .talk-orb::before, .talk-stage[data-working] .talk-orb::after { animation-duration: 6s; }
 
 .talk-state { color: var(--ui-muted); font-size: 13px; font-weight: 480; letter-spacing: 0; }
-/* Shows the newest words: lines that do not fit leave from the top. */
-.talk-caption { display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; margin: 0; max-width: min(34rem, 100%); color: var(--ui-foreground); }
-.talk-caption > span { flex: none; margin-bottom: auto; }
-.talk-stage[data-size=large] .talk-caption { height: 4.2em; font-size: 20px; line-height: 1.4; letter-spacing: -.018em; font-weight: 450; }
-.talk-stage[data-size=small] .talk-caption { height: 3em; font-size: 14px; line-height: 1.5; }
+/* An error, or the microphone being off. What is said is never written here: it is in the transcript after the call. */
+.talk-caption { overflow: hidden; margin: 0; max-width: min(34rem, 100%); height: 3em; font-size: 14px; line-height: 1.5; color: var(--ui-foreground); }
+/* On Home it keeps the room the spoken words had, so the orb stays where it was. */
+.talk-stage[data-size=large] .talk-caption { height: 84px; }
 /* On Home the call is the page: the orb takes the heading's place and everything under the composer steps back. */
 .home-content[data-talking] > :not(.talk-stage, .home-prompt) { display: none; }
 .home:has(.talk-stage) .composer { --input-min: 44px; }

@@ -72,6 +72,7 @@ import { sendFile } from "./file-response.js"
 import { listWorkspaceDirectory, openWorkspaceMedia, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 import {
   addRedactedSecret,
+  isEnvironmentSecret,
   initRunnerTelemetry,
   redactRunnerError,
   redactRunnerText,
@@ -126,13 +127,6 @@ export interface RunnerOptions {
   preparationTimeoutMs?: number
   /** @internal For testing only — overrides the internal computer with a stub. */
   _computer?: ComputerHandle
-}
-
-const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH|DATABASE_URL|DB_URL)/i
-
-function isEnvironmentSecret(key: string, value: string | undefined): value is string {
-  return SECRET_ENV_KEY_RE.test(key) && typeof value === "string"
-    && value.length >= 4 && !/^(true|false)$/i.test(value)
 }
 
 const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000

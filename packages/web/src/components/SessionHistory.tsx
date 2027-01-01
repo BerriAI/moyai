@@ -115,9 +115,21 @@ export function settledStatus({ status, checkpointAfterFailure }: Pick<Session, 
 
 /** One word and a color per row so in-progress, blocked and finished work stand apart at a glance. */
 export function rowState(session: Session, sent: Date, now = Date.now()): { tone: RowTone; label: string } {
+  return toneAndLabel(session, now, sent)
+}
+
+/** The tone alone. Grouping asks it of every session on the list, and a label's relative time is slow to format. */
+function rowTone(session: Session, now: number): RowTone {
+  return toneAndLabel(session, now).tone
+}
+
+/** Without `sent` the labels that format a time are left empty. */
+function toneAndLabel(session: Session, now: number, sent?: Date): { tone: RowTone; label: string } {
   const status = settledStatus(session)
   switch (status) {
-    case "allocating": case "running": return { tone: "working", label: "Working" }
+    case "allocating": return { tone: "working", label: "Working" }
+    // While it runs, the row says what the agent is doing right now instead of only that it is busy.
+    case "running": return { tone: "working", label: session.activity || "Working" }
     case "waiting_approval": return { tone: "attention", label: "Needs approval" }
     case "failed": return { tone: "failed", label: "Failed" }
     case "archived": return { tone: "quiet", label: "Archived" }
@@ -127,13 +139,13 @@ export function rowState(session: Session, sent: Date, now = Date.now()): { tone
   if (goal === "blocked") return { tone: "attention", label: goalStateLabel.blocked }
   if (goal === "active" || goal === "verifying") return { tone: "working", label: goalStateLabel[goal] }
   if (goal === "paused") return { tone: "quiet", label: "Goal paused" }
-  if (session.checkInAt) return { tone: "waiting", label: checkInLabel(session.checkInAt, now) }
+  if (session.checkInAt) return { tone: "waiting", label: sent ? checkInLabel(session.checkInAt, now) : "" }
   const lastActive = Date.parse(session.lastActiveAt)
   // No recorded events means it never ran. A harness-switch fork records a status event on creation,
   // so it only counts once someone has prompted it.
   const ran = session.latestEventSeq > 0 && !(session.linkedFromSessionId && !session.lastUserMessage)
   if (status === "idle" && ran && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
-  return { tone: "quiet", label: timeAgo(sent, now) }
+  return { tone: "quiet", label: sent ? timeAgo(sent, now) : "" }
 }
 
 function displayTitle(title: string, slack: boolean, preview: string) {
@@ -191,11 +203,24 @@ export function sessionBotId(session: Session, sessions: Session[]) {
   return session.botId ?? rootOf(session, new Map(sessions.map(item => [item.id, item]))).botId ?? undefined
 }
 
+/** The bot each session works for, left out when it has none. Asking `sessionBotId` about every session
+    indexes the whole list once per session, so anything that needs them all reads them here, from one index. */
+export function sessionBotIds(sessions: Session[]) {
+  const byId = new Map(sessions.map(session => [session.id, session]))
+  const bots = new Map<Session, string>()
+  for (const session of sessions) {
+    const botId = session.botId ?? rootOf(session, byId).botId
+    if (botId != null) bots.set(session, botId)
+  }
+  return bots
+}
+
 /** What the left bar lists under a bot: everything it did that is off the personal list, except the chat itself. */
 export function botSessions(botId: string | undefined, sessions: Session[]) {
   if (!botId) return []
   const personal = new Set(personalSessions(sessions))
-  return sessions.filter(session => !session.isBotChat && !personal.has(session) && sessionBotId(session, sessions) === botId)
+  const bots = sessionBotIds(sessions)
+  return sessions.filter(session => !session.isBotChat && !personal.has(session) && bots.get(session) === botId)
 }
 
 /** This person's existing chat with a bot. An archived bot cannot start one, but its old chat still opens. */
@@ -203,25 +228,42 @@ export function botChat(botId: string, sessions: Session[]) {
   return sessions.find(session => session.isBotChat && session.botId === botId && !session.sharedBy)
 }
 
+function historyRow(session: Session, isSlack: boolean) {
+  const message = session.lastUserMessage
+  const sent = new Date(message?.at ?? session.createdAt)
+  const text = message?.text ?? ""
+  const title = session.titleEdited ? session.title : displayTitle(session.title, isSlack, text)
+  // An automatic title is usually just the beginning of the first message.
+  const shown = title.replace(/…$/, "").replace(/\s+/g, " ").trim()
+  const preview = text.startsWith(shown) || readableTitle(text, 200).startsWith(shown) ? "" : text
+  return { session, isSlack, title, preview, sent, day: date.format(sent), clock: time.format(sent) }
+}
+
+type Row = ReturnType<typeof historyRow>
+
+/** The row last built for each session object. Cleaning a title and formatting its times is the slow part of a
+    list, a list update keeps the object of every session that did not change, and the sidebar, Home and the
+    board all list the same ones. A row also depends on whether its session came from Slack, and one is kept for the last answer. Rows are shared, so nothing may write to one. */
+const builtRows = new WeakMap<Session, Row>()
+
+/** What a search looks through on each row, lowercased when the row is built and not again for every key typed. */
+const searchText = new WeakMap<Row, string[]>()
+const searchTextOf = ({ session, title }: Row) => [session.title, title, session.lastUserMessage?.text ?? ""].map(value => value.toLowerCase())
+
 export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
   return sessions.map(session => {
-    const message = session.lastUserMessage
-    const sent = new Date(message?.at ?? session.createdAt)
     const isSlack = Boolean(session.sharedBy) || slack.has(session.id)
-    const text = message?.text ?? ""
-    const title = session.titleEdited ? session.title : displayTitle(session.title, isSlack, text)
-    // An automatic title is usually just the beginning of the first message.
-    const shown = title.replace(/…$/, "").replace(/\s+/g, " ").trim()
-    const preview = text.startsWith(shown) || readableTitle(text, 200).startsWith(shown) ? "" : text
-    return { session, isSlack, title, preview, sent, day: date.format(sent), clock: time.format(sent) }
+    let row = builtRows.get(session)
+    if (row?.isSlack !== isSlack) {
+      builtRows.set(session, row = historyRow(session, isSlack))
+      searchText.set(row, searchTextOf(row))
+    }
+    return row
   }).sort((a, b) => b.sent.getTime() - a.sent.getTime() || a.session.id.localeCompare(b.session.id))
 }
 
-type Row = ReturnType<typeof historyRows>[number]
-
 export function filterHistoryRows(rows: Row[], term: string) {
-  return term ? rows.filter(({ session, title }) =>
-    [session.title, title, session.lastUserMessage?.text ?? ""].some(value => value.toLowerCase().includes(term))) : rows
+  return term ? rows.filter(row => (searchText.get(row) ?? searchTextOf(row)).some(value => value.includes(term))) : rows
 }
 
 export type OrganizationAction =
@@ -295,6 +337,8 @@ function ActionsMenu({ name, children, open: chosen, onOpenChange }: {
 
 /** How far a resting finger may drift before a hold counts as a scroll. */
 const HOLD_SLOP = 10
+/** How long a finger rests before the press is a hold for the row's actions, not a tap. */
+const HOLD_MS = 450
 
 /** Press and hold, or right-click, for a row's actions. iOS sends no contextmenu event, so a timer covers touch. */
 function useHold(open: () => void) {
@@ -308,7 +352,7 @@ function useHold(open: () => void) {
     fired.current = false
     stop()
     from.current = { x: touch.clientX, y: touch.clientY }
-    timer.current = window.setTimeout(() => { fired.current = true; open() }, 450)
+    timer.current = window.setTimeout(() => { fired.current = true; open() }, HOLD_MS)
   }
   const move = (event: React.TouchEvent) => {
     const touch = event.touches[0]
@@ -326,6 +370,12 @@ function useHold(open: () => void) {
     },
   }
 }
+
+/**
+ * Told when a press on a session's row is about to open it, and when that press is called off, so the session
+ * can load ahead of the click. The app sets it while it is mounted.
+ */
+export const sessionPress: { current: { start: (id: string) => void; cancel: (id: string) => void } | null } = { current: null }
 
 const unseenDot = <span className="session-unseen" role="img" aria-label="Unread update" />
 
@@ -369,8 +419,16 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
   const phone = usePhone()
   const [menuOpen, setMenuOpen] = React.useState(false)
   const { held, ...touch } = useHold(() => setMenuOpen(true))
+  // A mouse press is already a choice. A finger may be starting a scroll or a hold, so a touch counts once it lifts as a tap.
+  const pressedAt = React.useRef(0)
   return <div className="sidebar-session" data-tone={tone}>
     <button className="sidebar-session-link" {...(phone && touch)} onClick={() => { if (!held()) onOpen(session.id) }}
+      onPointerDown={event => {
+        pressedAt.current = event.timeStamp
+        if (event.pointerType === "mouse" && event.button === 0) sessionPress.current?.start(session.id)
+      }}
+      onPointerUp={event => { if (event.pointerType !== "mouse" && event.timeStamp - pressedAt.current < HOLD_MS) sessionPress.current?.start(session.id) }}
+      onPointerCancel={() => sessionPress.current?.cancel(session.id)}
       aria-current={selected === session.id ? "page" : undefined}
       title={[session.title, needsYou(session) && session.needsYou, preview, sessionStatus[session.status], day, clock].filter(Boolean).join(" · ")}>
       <span className="sidebar-session-heading">
@@ -473,6 +531,9 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
   // Sessions that touch the same pull request belong together: the most recent one leads the cluster.
   const prHeads = new Map<string, string>()
   const related = new Set<string>()
+  // Each top-level row with its place in `recent`, so a row on a shared pull request finds its heads without scanning the list.
+  const tops = new Map<string, { row: Row; place: number }>()
+  let placed = 0
   for (const row of rows) {
     if (!flat && row.session.pinned && !needsYou(row.session)) {
       pinned.push(row)
@@ -488,8 +549,9 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
     // The most recent head leads: rows arrive newest first, whatever order the pull requests are listed in.
     const heads = new Set(keys.flatMap(key => prHeads.get(key) ?? []).filter(id => id !== row.session.id))
     // Automation runs only join someone's own session: with each other they stay separate, so each automation's group counts them all.
-    const [headId, ...otherHeads] = heads.size ? recent.flatMap(head =>
-      heads.has(head.session.id) && !(row.session.automationId && head.session.automationId) ? [head.session.id] : []) : []
+    const [headId, ...otherHeads] = [...heads].flatMap(id => tops.get(id) ?? [])
+      .filter(head => !(row.session.automationId && head.row.session.automationId))
+      .sort((a, b) => a.place - b.place).map(head => head.row.session.id)
     if (headId) {
       if (!children.has(headId)) children.set(headId, [])
       // A row linked to several clusters joins them: the other heads, with their rows, move under the first.
@@ -497,6 +559,7 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
         const at = recent.findIndex(head => head.session.id === other)
         if (at < 0) continue
         children.get(headId)!.push(...recent.splice(at, 1))
+        tops.delete(other)
         related.add(other)
         for (const [key, id] of prHeads) if (id === other) prHeads.set(key, headId)
       }
@@ -507,6 +570,7 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
       continue
     }
     for (const key of keys) if (!prHeads.has(key)) prHeads.set(key, row.session.id)
+    tops.set(row.session.id, { row, place: placed++ })
     recent.push(row)
   }
   // Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
@@ -557,7 +621,9 @@ export function filterableRows(rows: Row[], folders: SessionFolder[]): Row[] {
   return [...groups.values(), recent].flatMap(section => groupFamilies(section, false, false).recent)
 }
 
-export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, inProject, openFolder, onToggleDefault, automationNames, firstRows, ...actions }: Actions & {
+const NO_FOLDERS: SessionFolder[] = []
+
+export function SessionHistory({ rows, folders = NO_FOLDERS, flat, unlabeled, matches, inProject, openFolder, onToggleDefault, automationNames, firstRows, ...actions }: Actions & {
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
   /** How many rows each list draws before the rest, where a screen shows fewer than usual. */
   firstRows?: number
@@ -576,9 +642,11 @@ export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, i
 }) {
   // The project facet is about where each session is filed, so it narrows per session before families nest:
   // a matching child stands alone when its parent is pinned, filed elsewhere, or filtered out. Search ignores it.
-  const shown = !flat && inProject ? rows.filter(inProject) : rows
-  if (flat) return <DayGroups rows={shown} flat unlabeled={unlabeled} firstRows={firstRows} {...actions} />
-  const { pinned, groups, recent } = splitFolders(shown, folders)
+  const shown = React.useMemo(() => !flat && inProject ? rows.filter(inProject) : rows, [rows, flat, inProject])
+  // The sections keep their rows between renders, so each regroups only when the list itself changes.
+  const split = React.useMemo(() => flat ? undefined : splitFolders(shown, folders), [shown, folders, flat])
+  if (!split) return <DayGroups rows={shown} flat unlabeled={unlabeled} firstRows={firstRows} {...actions} />
+  const { pinned, groups, recent } = split
   return <>
     {pinned.length > 0 && <DayGroups rows={pinned} automationNames={automationNames} firstRows={firstRows} {...actions} />}
     {folders.map(folder => <FolderGroup key={folder.id} folder={folder} rows={groups.get(folder.id)!} matches={matches}
@@ -619,7 +687,7 @@ function ChildGroup({ parent, rows, kind = "child", ...rowProps }: Actions & {
   const unseen = React.useContext(UnseenSessions)
   const active = rows.some(row => row.session.id === rowProps.selected)
   // Families start tucked away so a fan-out doesn't flood the list; the toggle says what is inside.
-  const tones = rows.map(row => rowState(row.session, row.sent, now).tone)
+  const tones = rows.map(row => rowTone(row.session, now))
   const working = tones.filter(tone => tone === "working").length
   const blocked = tones.filter(tone => tone === "attention" || tone === "failed").length
   const asking = rows.filter(row => needsYou(row.session)).length
@@ -663,15 +731,15 @@ function ChildGroup({ parent, rows, kind = "child", ...rowProps }: Actions & {
 
 /** Long-quiet work the UI tucks away everywhere: archived by status, or idle with no timer past the
     configured window (Settings → Auto-archive after; a quiet family leaves Recent for the closed Archive section). */
-export function autoArchived(session: Session, sent: Date, now = Date.now(), afterMs = archiveAfterMs()) {
+export function autoArchived(session: Session, now = Date.now(), afterMs = archiveAfterMs()) {
   if (session.status === "archived") return true
   if (session.pinned || afterMs === null) return false
-  return rowState(session, sent, now).tone === "quiet" && now - Date.parse(session.lastActiveAt) > afterMs
+  return rowTone(session, now) === "quiet" && now - Date.parse(session.lastActiveAt) > afterMs
 }
 
 /** A turn paused on an approval is still in progress, as on the board. */
-function inProgress({ session, sent }: Row, now: number) {
-  return session.status === "waiting_approval" || rowState(session, sent, now).tone === "working"
+function inProgress({ session }: Row, now: number) {
+  return session.status === "waiting_approval" || rowTone(session, now) === "working"
 }
 
 /** Families with work running and nothing waiting on the user, wherever the list files them. */
@@ -720,27 +788,34 @@ function DayGroups({ rows, flat, unlabeled, scope, matches, automationNames, fir
 }) {
   const now = useMinuteClock() // A family moves between groups as its state changes, on the shared clock.
   const unseen = React.useContext(UnseenSessions)
-  React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays) // Regroup when the window changes.
-  // While a filter is active, related pull-request sessions stay unclustered so each match shows on its own.
-  const { pinned, recent: families, descendants, related } = groupFamilies(rows, flat, !matches)
-  // A family is judged by the session that started it, so a child follows its parent in or out.
-  const recent = matches ? families.filter(matches) : families
-  // Families that need the user and live families lead so the list answers "what needs me?" before "what happened?".
-  const asking: Row[] = []
-  const working: Row[] = []
-  const rest: Row[] = []
-  const archived: Row[] = []
-  for (const row of recent) {
-    // Nested work counts too: a quiet head whose child needs the user or is running surfaces with it.
-    const family = flat || unlabeled ? [] : [row, ...descendants(row.session.id)]
-    if (family.some(member => needsYou(member.session))) asking.push(row)
-    else if (family.some(member => inProgress(member, now))) working.push(row)
-    // A family whose work ended long ago archives itself, children and all, so Recent stays short.
-    // The open session or an unread update keeps a family out of the Archive; a timer or recent activity keeps a member live.
-    else if (family.length && !family.some(member => member.session.id === rowProps.selected || unseen.has(member.session.id))
-      && family.every(member => autoArchived(member.session, member.sent, now))) archived.push(row)
-    else rest.push(row)
-  }
+  const archiveAfter = React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays) // Regroup when the window changes.
+  const { selected } = rowProps
+  // Grouping reads every session on the list, the closed Archive included, so it is redone only for a new list,
+  // minute, selection, unread set or archive window, and not each time the page around the list renders.
+  const { pinned, recent, descendants, related, asking, working, rest, archived } = React.useMemo(() => {
+    // While a filter is active, related pull-request sessions stay unclustered so each match shows on its own.
+    const { pinned, recent: families, descendants, related } = groupFamilies(rows, flat, !matches)
+    // A family is judged by the session that started it, so a child follows its parent in or out.
+    const recent = matches ? families.filter(matches) : families
+    // Families that need the user and live families lead so the list answers "what needs me?" before "what happened?".
+    const asking: Row[] = []
+    const working: Row[] = []
+    const rest: Row[] = []
+    const archived: Row[] = []
+    for (const row of recent) {
+      // Nested work counts too: a quiet head whose child needs the user or is running surfaces with it.
+      const family = flat || unlabeled ? [] : [row, ...descendants(row.session.id)]
+      if (family.some(member => needsYou(member.session))) asking.push(row)
+      else if (family.some(member => inProgress(member, now))) working.push(row)
+      // A family whose work ended long ago archives itself, children and all, so Recent stays short.
+      // The open session or an unread update keeps a family out of the Archive; a timer or recent activity keeps a member live.
+      else if (family.length && !family.some(member => member.session.id === selected || unseen.has(member.session.id))
+        && family.every(member => autoArchived(member.session, now))) archived.push(row)
+      else rest.push(row)
+    }
+    return { pinned, recent, descendants, related, asking, working, rest, archived }
+  // autoArchived reads the archive window itself, so the window is listed for a change of it to regroup.
+  }, [rows, flat, unlabeled, matches, now, unseen, selected, archiveAfter])
   // A deleted automation is no longer listed, but its runs were titled after it. Agents can retitle a run, so any run may hold the name.
   const automationName = (id: string) => automationNames?.get(id)
     ?? rows.find(row => row.session.automationId === id && row.session.title.startsWith("[Auto] "))?.session.title.slice("[Auto] ".length)
