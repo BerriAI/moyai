@@ -547,7 +547,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     allowSource: deps.allowPluginSource ?? (repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl)),
     apiFor: plugin => plugins.scope(plugin.id),
   })
-  registerPluginRoutes(app, config, installedPlugins)
+  const loadedPlugins = await installedPlugins.list().catch(() => [])
+  registerPluginRoutes(app, config, installedPlugins, () => loadedPlugins)
   await installedPlugins.loadAll()
 
   let closing: Promise<void> | undefined
