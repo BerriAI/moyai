@@ -343,7 +343,10 @@ export function useTalk(options: TalkOptions) {
         }
         // What was said on Home before this request opens the session it starts, ahead of the request itself.
         const home = !current.session && !latest.current.sessionId
-        const before = home ? current.ready.splice(0).slice(-OPENING) : []
+        const waiting = home ? current.ready.splice(0) : []
+        const before = waiting.slice(-OPENING)
+        // More than a new session can open with. The oldest are saved once the session exists, or kept if none does.
+        const older = waiting.slice(0, -OPENING)
         if (!home) keep(current)
         current.flying++
         setState(now => ({ ...now, sending: now.sending + 1 }))
@@ -363,7 +366,7 @@ export function useTalk(options: TalkOptions) {
           if (!home || !current.session) return onSend(action.message, before)
           // An earlier request of this call has started its session since, so this one belongs there, not in a
           // second new session. What was to open a session is kept the usual way.
-          current.ready.unshift(...before.splice(0))
+          current.ready.unshift(...older.splice(0), ...before.splice(0))
           if (latest.current.sessionId !== current.session) throw new Error("The session this call started is not open.")
           return latest.current.onSend(action.message, [])
         })
@@ -372,12 +375,13 @@ export function useTalk(options: TalkOptions) {
           settled(Boolean(started))
           // The session the request went to keeps the call from here, whether or not the call is still up.
           if (started) current.session ??= started
-          else current.ready.unshift(...before)
+          else current.ready.unshift(...older.splice(0), ...before)
+          if (started) save(current, started, older)
           answer(current, action.callId, "Sent. The agent's answer will follow.", false)
           keep(current)
         }, error => {
           current.starting = current.starting.filter(said => said.callId !== action.callId)
-          current.ready.unshift(...before)
+          current.ready.unshift(...older, ...before)
           settled(false)
           answer(current, action.callId, `It was not sent: ${errorMessage(error)}`)
           keep(current)
@@ -394,6 +398,9 @@ export function useTalk(options: TalkOptions) {
   const start = async () => {
     const { sessionId, timeline } = latest.current
     if (call.current) return
+    // A call that was just ended and is still waiting for its last words is closed first, so its turns are kept
+    // as its own and are not mistaken for this call's.
+    leaving.current?.(false)
     const peer = new RTCPeerConnection()
     const speaker = new Audio()
     speaker.autoplay = true
