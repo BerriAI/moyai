@@ -321,7 +321,8 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .prompt-connect-blocked a { color: var(--ui-accent); font-weight: 500; }
 .prompt-menu-connect { flex: none; font-style: normal; font-size: 12.5px; font-weight: 500; color: var(--ui-accent); }
 @container composer (max-width: 560px) {
-  .composer-tools span { display: none; }
+  /* The labels read a property, so the rule that brings them back can end at its :has() and touch no other span. */
+  .composer-tools span { display: var(--composer-tool-labels, none); }
   .composer-tools button { min-width: 36px; justify-content: center; }
   .composer-selects, .composer-actions, .composer-tools { gap: 0; }
   .composer-send, .composer-stop { margin-left: 4px; }
@@ -331,7 +332,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
   .composer-selects { order: -1; width: 100%; justify-content: flex-start; }
   .composer-selects .search-select { max-width: 60%; }
   .composer-selects .setup-trigger { max-width: 100%; }
-  .composer-actions:has(.composer-selects) .composer-tools span { display: inline; }
+  .composer-actions:has(.composer-selects) { --composer-tool-labels: inline; }
 }
 @container chat (max-width: 560px) {
   .transcript { padding-inline: 18px; }

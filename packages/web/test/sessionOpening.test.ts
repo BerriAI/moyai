@@ -142,3 +142,64 @@ test("pseudo-elements carry what the reset for every element no longer gives the
   assert.ok(moving.includes(".talk-orb::before"), "finds the moving highlights of the Talk orb")
   for (const selector of moving) assert.ok(still?.selectors.includes(selector), `reduced motion stops ${selector}`)
 })
+
+/** Every selector in the app's stylesheets, with comments removed and comma lists split. */
+function stylesheetSelectors() {
+  const selectors: { file: string; selector: string }[] = []
+  for (const root of ["../src", "../ui"]) {
+    const files = readdirSync(new URL(root, import.meta.url), { recursive: true, encoding: "utf8" }).filter(name => name.endsWith(".css"))
+    for (const name of files) {
+      const css = readFileSync(new URL(`${root}/${name}`, import.meta.url), "utf8").replace(/\/\*[^]*?\*\//g, "")
+      for (const [, prelude] of css.matchAll(/([^{};]+)\{/g)) {
+        if (prelude.trim().startsWith("@")) continue
+        for (const selector of splitOutsideBrackets(prelude, char => char === ",")) selectors.push({ file: name, selector: selector.trim() })
+      }
+    }
+  }
+  return selectors
+}
+
+function splitOutsideBrackets(text: string, separates: (char: string) => boolean) {
+  const parts: string[] = []
+  let depth = 0, part = ""
+  for (const char of text) {
+    if (char === "(" || char === "[") depth++
+    if (char === ")" || char === "]") depth--
+    if (depth === 0 && separates(char)) { if (part) parts.push(part); part = "" } else part += char
+  }
+  if (part) parts.push(part)
+  return parts
+}
+
+// Regression for menus, pickers and the details card opening slowly over a long conversation. The browser keeps one
+// list of what to restyle after any :has() that sits before the last part of a selector, shared by every such rule.
+// A rule there that ends in a bare tag puts "every span" or "every p" on that list, so a tap that changes any state
+// named in a :has() restyles each of them in the conversation, under every element such a rule starts from.
+test("a selector with :has() before its last part ends in a class, id or attribute", () => {
+  const selectors = stylesheetSelectors()
+  assert.ok(selectors.some(({ selector }) => selector.includes(":has(")), "the stylesheets were read")
+  const broad = selectors.filter(({ selector }) => {
+    const parts = splitOutsideBrackets(selector, char => /[\s>+~]/.test(char))
+    const last = parts.pop() ?? ""
+    if (!parts.some(part => part.includes(":has("))) return false
+    // What :not() names is what the element is not, so it gives the browser nothing to look for.
+    let positive = "", depth = 0
+    for (let at = 0; at < last.length; at++) {
+      if (depth === 0 && last.startsWith(":not(", at)) { depth = 1; at += 4; continue }
+      if (depth > 0) { if (last[at] === "(") depth++; if (last[at] === ")") depth--; continue }
+      positive += last[at]
+    }
+    return !/[.#[]/.test(positive)
+  })
+  assert.deepEqual(broad.map(({ file, selector }) => `${file}: ${selector}`), [])
+})
+
+// Regression for the details card: giving the workspace its position only while the card is open made every tap on
+// the card's button rework the paint of the whole conversation.
+test("opening the details card does not change how the workspace itself is positioned", () => {
+  const details = readFileSync(new URL("../src/components/details.css", import.meta.url), "utf8")
+  assert.match(details, /^\.workspace \{ position: relative; \}$/m, "the workspace is always positioned")
+  for (const css of [details, readFileSync(new URL("../src/mobile.css", import.meta.url), "utf8")]) {
+    for (const [, body] of css.matchAll(/\.workspace\.details-open \{([^}]*)\}/g)) assert.doesNotMatch(body, /\bposition:/)
+  }
+})

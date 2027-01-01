@@ -82,9 +82,10 @@
   .home-content > .talk-stage > .talk-orb { flex: 0 1 var(--orb); width: auto; min-height: 0; }
   /* The composer steps back to one line, so the middle of the screen is free for the orb. A plain textarea keeps
      its four rows unless it is sized by its content, or given the height where a browser cannot do that. */
-  html .home:has(.talk-stage) .composer { --input-min: 44px; }
-  .home:has(.talk-stage) .composer textarea { field-sizing: content; }
-  @supports not (field-sizing: content) { .home:has(.talk-stage) .composer textarea { height: var(--input-min); } }
+  /* The textarea reads both from properties, so these rules end at their :has() and match no other textarea. */
+  html .home:has(.talk-stage) .composer { --input-min: 44px; --talk-input-sizing: content; --talk-input-height: var(--input-min); }
+  .home .composer textarea { field-sizing: var(--talk-input-sizing, fixed); }
+  @supports not (field-sizing: content) { .home .composer textarea { height: var(--talk-input-height, auto); } }
   .talk-mute, .talk-end { width: 40px; height: 40px; }
 }
 /* In a session on a phone the call takes the page, as it does on Home: the transcript steps out and the stage gets
