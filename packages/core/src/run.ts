@@ -1,11 +1,13 @@
 import { spawn, spawnSync } from "node:child_process"
 import { Readable, Writable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
+import { isDeepStrictEqual } from "node:util"
 import {
   client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError,
   type RequestPermissionResponse, type SessionUpdate, type StopReason,
 } from "@agentclientprotocol/sdk"
 import type { HarnessDefinition } from "./harness.js"
+import type { BeforeResult, HookRunner } from "./hooks.js"
 
 export type RunOptions = {
   /** Id of a harness added with `moyai.harness()`. */
@@ -26,6 +28,77 @@ export type Run = {
   events: AsyncIterable<RunEvent>
 }
 
+/** A turn, as before("turn") and after("turn") hooks see it. */
+export type TurnPayload = {
+  harness: string
+  model: string
+  workspace: string
+  /** What the agent is asked. A before hook may rewrite it; after hooks keep what was asked. */
+  prompt: string
+  /** A before hook may add instructions. They go to the agent ahead of the prompt. */
+  instructions?: string[]
+  /** Only after("turn") hooks get this: how the turn ended, and its reply so far or why it failed. */
+  result?: { status: "completed" | "failed" | "interrupted"; text: string }
+}
+
+/** A tool call the harness asked permission for, as before("tool") hooks see it. */
+export type ToolPayload = {
+  toolCallId: string
+  title?: string
+  kind?: string
+  input?: unknown
+}
+
+export type RunPayloads = { turn: TurnPayload; tool: ToolPayload }
+export type RunHooks = HookRunner<RunPayloads>
+
+function blockedBy(what: string, { hook, reason, error }: Extract<BeforeResult<unknown>, { blocked: true }>): Error {
+  const why = error instanceof Error && error.message ? error.message : reason === "timeout" ? "it timed out" : "it failed"
+  return new Error(`${what} blocked by hook "${hook}": ${why}`, { cause: error })
+}
+
+/**
+ * One agent turn with its hooks. before("turn") hooks run first and fail closed: a throw or timeout
+ * means the harness never starts. after("turn") hooks run last, however the turn ended, and fail open.
+ * A permission request is allowed only when a before("tool") hook is set (`hasToolPolicy`) and none blocks it.
+ */
+export async function* runTurn(
+  harness: HarnessDefinition, options: RunOptions, gateway: Record<string, string>, hooks: RunHooks, hasToolPolicy: () => boolean,
+): AsyncGenerator<RunEvent> {
+  const asked: TurnPayload = { harness: harness.id, model: options.model, workspace: options.workspace, prompt: options.prompt }
+  let status: NonNullable<TurnPayload["result"]>["status"] = "interrupted"
+  let text = ""
+  try {
+    // A copy, so a hook that edits the turn in place cannot change what after hooks are told was asked.
+    const before = await hooks.runBefore("turn", { ...asked })
+    if (before.blocked) throw blockedBy("Turn", before)
+    const { prompt, instructions } = before.payload ?? {}
+    if (typeof prompt !== "string" || !prompt.trim()) throw new Error("Turn blocked by its hooks: they left no prompt")
+    if (instructions !== undefined && !(Array.isArray(instructions) && instructions.every(line => typeof line === "string"))) {
+      throw new Error("Turn blocked by its hooks: instructions must be a list of strings")
+    }
+    // Core cannot send a changed tool call back to the harness, so a hook that changes one has not
+    // approved what will run. That call is refused.
+    const allowTool = async (tool: ToolPayload, stop: AbortSignal) => {
+      if (!hasToolPolicy()) return false
+      const verdict = await hooks.runBefore("tool", structuredClone(tool), stop)
+      return !verdict.blocked && isDeepStrictEqual(verdict.payload, tool)
+    }
+    const turn = { ...options, prompt: [...(instructions ?? []), prompt].filter(Boolean).join("\n\n") }
+    for await (const event of harnessTurn(harness, turn, gateway, allowTool)) {
+      if (event.type === "done") status = event.stopReason === "cancelled" ? "interrupted" : "completed"
+      else if (event.update.sessionUpdate === "agent_message_chunk" && event.update.content.type === "text") text += event.update.content.text
+      yield event
+    }
+  } catch (error) {
+    status = "failed"
+    text = error instanceof Error ? error.message : String(error)
+    throw error
+  } finally {
+    await hooks.runAfter("turn", { ...asked, result: { status, text } })
+  }
+}
+
 const STDERR_TAIL = 2000
 const METHOD_NOT_FOUND = -32601
 const EXIT_GRACE_MS = 1000
@@ -41,10 +114,12 @@ function describe(error: unknown): Error {
 }
 
 /**
- * One agent turn in this process: start the harness, send the prompt, stream what it does.
- * No sandbox and no crash recovery. `gateway` holds the variables that point the harness at the model gateway.
+ * Starts the harness, sends the prompt and streams what it does. No sandbox and no crash recovery.
+ * `gateway` holds the variables that point the harness at the model gateway.
  */
-export async function* runTurn(harness: HarnessDefinition, options: RunOptions, gateway: Record<string, string>): AsyncGenerator<RunEvent> {
+async function* harnessTurn(
+  harness: HarnessDefinition, options: RunOptions, gateway: Record<string, string>, allowTool: (tool: ToolPayload, stop: AbortSignal) => Promise<boolean>,
+): AsyncGenerator<RunEvent> {
   const child = spawn(harness.launch.executable, harness.launch.args, {
     cwd: options.workspace,
     // The caller's environment wins over the harness's defaults, as the registry promises.
@@ -84,6 +159,8 @@ export async function* runTurn(harness: HarnessDefinition, options: RunOptions, 
   const queue: RunEvent[] = []
   let failure: Error | undefined
   let stopped = false
+  // Aborts when the turn stops, so a hook still deciding on a tool call is told to give up.
+  const stop = new AbortController()
   let wake = () => {}
   let drained = () => {}
   let held = false
@@ -115,13 +192,34 @@ export async function* runTurn(harness: HarnessDefinition, options: RunOptions, 
     })
   })
 
+  // What the harness has said about each tool call so far.
+  const tools = new Map<string, ToolPayload>()
+  const describeTool = ({ toolCallId, title, kind, rawInput }: { toolCallId: string; title?: string | null; kind?: string | null; rawInput?: unknown }) => {
+    const tool: ToolPayload = {
+      ...tools.get(toolCallId), toolCallId,
+      ...(title && { title }), ...(kind && { kind }),
+      // A request can carry null input for a call whose input an earlier update gave.
+      ...(rawInput != null && { input: rawInput }),
+    }
+    tools.set(toolCallId, tool)
+    // A deep copy, so a hook that edits the input cannot change what the next hook run is shown.
+    return structuredClone(tool)
+  }
+
   const connection = client({ name: "moyai-core" })
-    .onNotification(methods.client.session.update, ({ params }) => push({ type: "update", update: params.update }))
-    // Core has no sandbox and no approval step, so it allows what the harness asks for.
-    .onRequest(methods.client.session.requestPermission, ({ params }): RequestPermissionResponse => {
-      const allow = params.options.find(option => option.kind === "allow_once")
-        ?? params.options.find(option => option.kind === "allow_always")
-      return { outcome: allow ? { outcome: "selected", optionId: allow.optionId } : { outcome: "cancelled" } }
+    .onNotification(methods.client.session.update, ({ params }) => {
+      const { update } = params
+      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") describeTool(update)
+      push({ type: "update", update })
+    })
+    // Core has no sandbox, so nothing is allowed unless a before("tool") hook is there to decide.
+    .onRequest(methods.client.session.requestPermission, async ({ params }): Promise<RequestPermissionResponse> => {
+      // The request may carry only the id of a call an earlier update described, so the hook gets both.
+      // A turn that was stopped while the hooks were deciding allows nothing.
+      const allowed = await allowTool(describeTool(params.toolCall), stop.signal) && !stopped
+      // One-time answers only: a remembered "always" would let later calls skip the hooks. Without one the request is cancelled.
+      const option = params.options.find(candidate => candidate.kind === (allowed ? "allow_once" : "reject_once"))
+      return { outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" } }
     })
     .connect(ndJsonStream(Writable.toWeb(child.stdin), (Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>).pipeThrough(paced)))
 
@@ -167,6 +265,7 @@ export async function* runTurn(harness: HarnessDefinition, options: RunOptions, 
     }
   } finally {
     stopped = true
+    stop.abort(new Error("The turn stopped"))
     drained()
     connection.close()
     try {

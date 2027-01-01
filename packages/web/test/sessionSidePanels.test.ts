@@ -7,7 +7,7 @@ import test, { type TestContext } from "node:test"
 import { HarnessEntrySchema, SessionSchema, type ComputerMedia, type ComputerState, type Session, type SessionEvent } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import { ComposerDraft } from "../src/components/composerDraft"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {

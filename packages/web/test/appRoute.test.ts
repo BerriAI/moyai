@@ -97,6 +97,8 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
   for (const [path, canonical] of [
     ["/sessions", "/"], ["/sessions/", "/"], ["/sessions/sess-1/", "/sessions/sess-1"],
     ["/sessions/%E0%A4%A", "/"], ["/sessions/%20%20", "/"], ["/sessions/a/extra", "/"],
+    // The API's event stream for the session list lives at this name, so it is never a session.
+    ["/sessions/stream", "/"],
     ["/unknown?q=ignore", "/"], ["/bots/unknown", "/"], ["/settings/feedback", "/settings"],
     ["/board/?view=all&q=&agent=", "/board"], ["/board?view=unknown&project=", "/board"],
     ["/board?layout=list&q=bug&agent=codex", "/board?q=bug&harness=codex"],

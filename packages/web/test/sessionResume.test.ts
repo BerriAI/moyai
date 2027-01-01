@@ -893,12 +893,50 @@ test("only a person's own listed session is shown from the menu's row", () => {
   assert.equal(rememberedSessionRow([{ ...row, isBotChat: true }], "A", "me", false), undefined, "a bot chat")
   assert.equal(rememberedSessionRow([{ ...row, status: "waiting_approval" as const }], "A", "me", false), undefined, "waiting on an approval")
   assert.equal(rememberedSessionRow([row], "A", "me", true), undefined, "a Slack conversation")
+  // The row can be behind on an approval, and the link's request must arrive with the view.
+  assert.equal(rememberedSessionRow([row], "A", "me", false, true), undefined, "opened from a link to one of its approvals")
 })
 
 test("remembered events say by themselves that a conversation is a Slack one", () => {
   assert.equal(fromSlack([message("A", 1)]), false)
   assert.equal(fromSlack([message("A", 1), { ...message("A", 2), payload: { text: "hi", source: { ts: "1.2" } } }]), true)
   assert.equal(fromSlack([message("A", 1), { ...message("A", 2), kind: "conversation_changed", payload: { ts: "1.2" } }]), true)
+})
+
+test("a harness picked on a session shown early stands even when its row was behind on the harness", () => {
+  const row = { id: "A", harnessId: "claude-code" }
+  const answer = { id: "A", harnessId: "codex", modelId: "server-model" }
+  const choices: string[] = []
+  const choose = (choice: { harnessId: string; modelId: string }) => { choices.push(`${choice.harnessId}/${choice.modelId}`) }
+
+  // The person chose a harness over the one shown, so the answer naming yet another does not undo it.
+  const picked = { current: null as string | null }
+  keepSessionChoice(picked, row, true)
+  initializeSessionChoice(picked, answer, choose)
+  assert.deepEqual(choices, [])
+  // From then on the session has its metadata: the same harness changes nothing, a harness changed elsewhere is adopted.
+  initializeSessionChoice(picked, answer, choose)
+  assert.deepEqual(choices, [])
+  initializeSessionChoice(picked, { ...answer, harnessId: "pi", modelId: "next" }, choose)
+  assert.deepEqual(choices, ["pi/next"])
+
+  // A model picked first and a harness after it is still a harness picked.
+  const both = { current: null as string | null }
+  keepSessionChoice(both, row)
+  keepSessionChoice(both, row, true)
+  initializeSessionChoice(both, answer, choose)
+  assert.deepEqual(choices, ["pi/next"])
+
+  // A model alone was picked for the harness shown. When the session runs another, the answer's choice replaces it.
+  const model = { current: null as string | null }
+  keepSessionChoice(model, row)
+  initializeSessionChoice(model, answer, choose)
+  assert.deepEqual(choices, ["pi/next", "codex/server-model"])
+
+  // A harness picked on a session that has its metadata leaves the marker alone, as before.
+  const loaded = { current: JSON.stringify(["A", "claude-code"]) }
+  keepSessionChoice(loaded, row, true)
+  assert.equal(loaded.current, JSON.stringify(["A", "claude-code"]))
 })
 
 test("a message names no model until the session shown early has its metadata or a pick made by hand", () => {

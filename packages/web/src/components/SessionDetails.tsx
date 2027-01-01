@@ -1,5 +1,5 @@
 import React from "react"
-import { ChevronRight, Circle, FileDiff, FolderGit2, Monitor, PanelRight, PauseCircle, SquareMenu } from "lucide-react"
+import { ChevronRight, Circle, FileDiff, FolderGit2, Monitor, PanelRight, PauseCircle, Puzzle, SquareMenu } from "lucide-react"
 import { canUseSessionGit, type PullRequestRef, type Session } from "@moyai/shared"
 import { HarnessLogo } from "./HarnessLogo"
 import { SessionGit } from "./SessionGit"
@@ -73,7 +73,7 @@ export function SessionToggles({ rows, details, onDetails, filesOpen, workspaceB
 }
 
 export function SessionDetails({ session, rows, computer, files, filesTruncated, completedTurn, busy, desktopBusy,
-  onComputer, onWorkspace, onCheckpoint, onSelectSession, onOpenPullRequest, links }: {
+  onComputer, onWorkspace, onCheckpoint, onSelectSession, onOpenPullRequest, links, panels = [] }: {
   session: Session
   rows: DetailRows
   computer: Computer
@@ -89,6 +89,8 @@ export function SessionDetails({ session, rows, computer, files, filesTruncated,
   onOpenPullRequest?: (pr: PullRequestRef) => void
   /** Panels that have their own top bar button when there is room for one. */
   links?: React.ReactNode
+  /** Panels the `session.sidePanel` slot holds beyond the built-in ones, such as a plugin's. Each gets a row. */
+  panels?: { id: string; title: string; onOpen: () => void }[]
 }) {
   const { children, desktop, workspace, workspaceReady, pause, changes } = rows
   const running = children.filter(child => child.status === "running" || child.status === "waiting_approval").length
@@ -117,6 +119,12 @@ export function SessionDetails({ session, rows, computer, files, filesTruncated,
         <FileDiff size={16} aria-hidden /><span>Changes</span>
         <span className="details-value">{files.length}{filesTruncated && "+"} {files.length === 1 && !filesTruncated ? "file" : "files"}</span>
       </button>}
+    </section>}
+    {panels.length > 0 && <section aria-label="Plugins">
+      {panels.map(panel => <button key={panel.id} type="button" className="details-row" onClick={panel.onOpen}>
+        <Puzzle size={16} aria-hidden /><span className="details-title">{panel.title}</span>
+        <ChevronRight size={16} className="details-trail" aria-hidden />
+      </button>)}
     </section>}
     {children.length > 0 && <section aria-label="Child sessions">
       <h3>Child sessions{running > 0 && ` · ${running} running`}</h3>

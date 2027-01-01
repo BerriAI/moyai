@@ -1,6 +1,8 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Slack, Star, Trash2 } from "lucide-react"
+import { MenuTrigger } from "./MenuTrigger"
+import { PageBehind } from "./PageBehind"
+import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Play, Slack, Star, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { UnseenSessions } from "../desktop"
 import { archiveAfterDays, archiveAfterMs, subscribeArchiveAfter } from "../archivePreference"
@@ -111,6 +113,24 @@ export function needsYou(session: Session): boolean {
 export function settledStatus({ status, checkpointAfterFailure }: Pick<Session, "status" | "checkpointAfterFailure">): Session["status"] {
   if (status !== "checkpointing") return status
   return checkpointAfterFailure ? "failed" : "idle"
+}
+
+/** The picture or video a session last showed, small enough to sit in its row. A video has no still, so it shows a play mark. */
+function SessionProof({ sessionId, proof }: { sessionId: string; proof: string }) {
+  // A still that fails to load is tried twice more, so a dropped request does not hide it for good.
+  const [attempt, setAttempt] = React.useState(0)
+  const [missing, setMissing] = React.useState(false)
+  React.useEffect(() => {
+    if (!missing || attempt >= 2) return
+    const timer = setTimeout(() => { setAttempt(attempt + 1); setMissing(false) }, 5000 * (attempt + 1))
+    return () => clearTimeout(timer)
+  }, [missing, attempt])
+  if (missing) return null
+  if (/\.(mp4|webm)$/.test(proof)) return <span className="session-proof" aria-hidden><Play size={14} /></span>
+  return <span className="session-proof" aria-hidden>
+    <img src={`/api/sessions/${encodeURIComponent(sessionId)}/thumbnails/${proof}`} alt="" loading="lazy" decoding="async" key={attempt}
+      onError={() => setMissing(true)} />
+  </span>
 }
 
 /** One word and a color per row so in-progress, blocked and finished work stand apart at a glance. */
@@ -326,10 +346,11 @@ function ActionsMenu({ name, children, open: chosen, onOpenChange }: {
       change(true)
     }}><Ellipsis size={16} /></button>
   return <DropdownMenu.Root open={open} onOpenChange={change}>
-    <DropdownMenu.Trigger className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></DropdownMenu.Trigger>
+    <MenuTrigger className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></MenuTrigger>
     <DropdownMenu.Portal>
       <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
         {children}
+        <PageBehind scrim />
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
   </DropdownMenu.Root>
@@ -446,6 +467,7 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
         {session.incognito && !child && <span className="session-source"><IncognitoIcon size={12} aria-label="Incognito" /></span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
       </span>
+      {!phone && session.proof && <SessionProof key={session.proof} sessionId={session.id} proof={session.proof} />}
     </button>
     {!phone && asking.length > 0 && <button className="sidebar-session-ack" aria-label={`Acknowledge: ${title}`} title="Acknowledge"
       onClick={() => onAcknowledge(asking)}><Check size={15} aria-hidden /></button>}
