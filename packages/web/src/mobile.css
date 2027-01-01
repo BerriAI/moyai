@@ -56,7 +56,12 @@
     .mobile-sidebar .sidebar-session-heading { flex: 1; min-width: 0; }
     .mobile-sidebar .sidebar-session .session-title { font-weight: 450; color: var(--ui-foreground); }
     .mobile-sidebar .session-byline { flex: none; max-width: 40%; }
-    .mobile-sidebar .session-byline > :not(.session-state) { display: none; }
+    .mobile-sidebar .session-byline > :not(.session-state, .session-prs) { display: none; }
+    /* The pull request icon sits before the state, so times stay in one column down the right edge. */
+    .mobile-sidebar .session-byline { gap: 8px; }
+    .mobile-sidebar .session-prs { order: -1; font-size: 13px; }
+    .mobile-sidebar .session-prs::before { content: none; }
+    .mobile-sidebar .session-prs svg { width: 15px; height: 15px; }
     .mobile-sidebar .session-state { font-size: 13px; }
     .mobile-sidebar .session-state[data-tone="quiet"] { font-size: 0; }
     .mobile-sidebar .session-state[data-tone="quiet"]::after { content: attr(data-short); font-size: 13px; }
