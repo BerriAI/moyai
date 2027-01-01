@@ -38,6 +38,8 @@ A dense, quiet workspace for watching agents work. Near-black (dark) or white (l
 
 Status colors always travel with a word or icon. Color alone never carries state.
 
+Plugins can override these tokens at runtime with `ui.theme()`. The tokens it accepts are listed in [Theme tokens](../../../docs/theme-tokens.md); a token added to `theme.css` must be added there or marked as fixed.
+
 ## Type
 
 Geist for text, Geist Mono for code, paths, branches and commands. Base is `400 14px/1.5`, letter-spacing `-0.008em`.
