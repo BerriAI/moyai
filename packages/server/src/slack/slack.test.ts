@@ -27,6 +27,7 @@ import { slackCommandHelp, type SlackEffortCatalog, type SlackModelCatalog, type
 import { deliverSlackReply, formatSlackReply, respondToInteraction, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
 import { watchTurn } from "./turn-watch.js"
 import { SlackThreadEvents, threadMessage } from "./thread.js"
+import { goalStore } from "../plugins/goals/store.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -6476,7 +6477,7 @@ test("a slow Slack holds up neither this person's own sessions nor the finished 
   await settle()
   const before = received.length
   const shared = complete.sessions.find(session => session.sharedBy)!
-  t.mock.method(store, "listGoals", async () => [{ sessionId: shared.id, userId: user.id, updatedAt: "2026-12-22T00:00:00Z" }] as never)
+  t.mock.method(goalStore(store), "listGoals", async () => [{ sessionId: shared.id, userId: user.id, updatedAt: "2026-12-22T00:00:00Z" }] as never)
   store["notifyUserSessions"](teammate.id)
   await settle()
   assert.equal(received.length, before + 1)

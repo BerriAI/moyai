@@ -45,6 +45,7 @@ import { pullRequestApprovalId } from "../credentials/github.js"
 import { GitHubAccessError } from "../github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
+import { goalStore } from "../plugins/goals/store.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -110,7 +111,7 @@ export function registerSessionRoutes(
   // Goals still in flight ride the session list and its live stream so the
   // sidebar can show them; finished goals stay on the session page only.
   async function attachGoals(sessions: Session[]): Promise<Session[]> {
-    const goals = await store.listGoals(LIVE_GOAL_STATES)
+    const goals = await goalStore(store).listGoals(LIVE_GOAL_STATES)
     if (!goals.length) return sessions
     const bySession = new Map(goals.map(goal => [goal.sessionId, goal]))
     return sessions.map(session => {
@@ -484,7 +485,7 @@ export function registerSessionRoutes(
       store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
       BotPolicy.load(store, session),
-      store.sessionGoal(id),
+      goalStore(store).sessionGoal(id),
       shared ? undefined : store.listLocalHandoffs(id),
     ])
     return {
@@ -550,7 +551,7 @@ export function registerSessionRoutes(
     // A live goal is a standing commitment; deleting the session ends it silently.
     const { force } = request.query as { force?: string }
     if (force !== "true") {
-      const goal = await store.sessionGoal(id)
+      const goal = await goalStore(store).sessionGoal(id)
       if (goal && LIVE_GOAL_STATES.includes(goal.state)) {
         return reply.status(409).send({ error: `This session has a ${goal.state} goal. Cancel it first, or delete with ?force=true.` })
       }

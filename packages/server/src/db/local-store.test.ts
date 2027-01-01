@@ -12,6 +12,8 @@ import { RunSchema, SessionSchema } from "@moyai/shared"
 import { LocalStore } from "./local-store.js"
 import { MemoryStore } from "./store.js"
 import { defineStoreSlice } from "./slice.js"
+import { goalStore } from "../plugins/goals/store.js"
+import type { Goal } from "../runtime/goals.js"
 import { outcomeStore } from "../plugins/outcomes/store.js"
 
 async function fixture(t: TestContext) {
@@ -259,6 +261,19 @@ it("tells a session-scoped slice when a session is deleted, even one nothing has
   assert.deepEqual(await store.slice(marksSlice).marked(), ["other"])
   await copy.deleteSession("chat")
   assert.deepEqual(await copy.slice(marksSlice).marked(), ["other"], "the copy had not loaded the slice when the session went")
+})
+
+it("keeps goals under the field name the local store file already uses, and drops one with its session", async () => {
+  const store = new MemoryStore()
+  const before = Object.keys(store.snapshot())
+  await store.createSession(session())
+  await goalStore(store).saveGoal({ sessionId: "chat", state: "active" } as Goal)
+  assert.deepEqual(Object.keys(store.snapshot()).filter(key => !before.includes(key)), ["goals"])
+  const copy = new MemoryStore()
+  copy.restore(store.snapshot())
+  await copy.deleteSession("chat")
+  assert.equal(await goalStore(copy).sessionGoal("chat"), null)
+  assert.equal((await goalStore(store).sessionGoal("chat"))?.state, "active")
 })
 
 it("persists a slice across restart and rolls it back with a failed transaction", async t => {
