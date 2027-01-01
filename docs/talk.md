@@ -52,7 +52,7 @@ sequenceDiagram
 
 ## The voice
 
-Moyai speaks with the `cedar` voice and a prompt that keeps it low, calm and unhurried, in two sentences at most. It never reads out code, paths or links. Both live in [`packages/server/src/runtime/talk.ts`](../packages/server/src/runtime/talk.ts).
+Moyai speaks with the `cedar` voice and a prompt that keeps it low, calm and unhurried, in two sentences at most. It never reads out code, paths or links. The voice and its style are the one [Moyai voice](spoken-voice.md), shared with narrated videos and voice notes. The rest of the prompt lives in [`packages/server/src/runtime/talk.ts`](../packages/server/src/runtime/talk.ts).
 
 ## Not in this version
 
