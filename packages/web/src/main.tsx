@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, gatewayUsageUrl, modelAvailableForHarness, resolveSessionPreference } from "@moyai/shared"
-import type { Approval, GatewaySettingsView, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, GatewaySettingsView, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./desktop.css"
@@ -45,7 +45,9 @@ import {
   openCreatedSession, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
-import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
+import { defaultRoute, routeTabId, useAppRoute, type AppRoute, type SettingsRoute, type SettingsSection } from "./routing"
+import { NavTabView } from "./builtInTabs"
+import { navTab } from "./navTab"
 import { appRouteUrl, canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { usePageUsage } from "./pageUsage"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
@@ -64,6 +66,8 @@ import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, t
 import { lazyChunk } from "./lazyChunk"
 import { installPressFeedback } from "./press"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
+import { useLatestHandlers, withLatestHandlers } from "./latestHandlers"
+import { keepSame } from "./sameData"
 import { Menu } from "lucide-react"
 import { closeMobileMenu, openMobileMenu, useMobileMenu } from "./mobileMenu"
 import "./mobile.css"
@@ -78,6 +82,12 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
 }
 
 const Settings = lazyChunk(() => import("./components/Settings").then(module => module.default))
+// App builds most handlers on every render, and any of its state changing renders it. These two hold the
+// session list and the conversation, so they redraw only when data they are given changes.
+const AppSidebar = withLatestHandlers(Sidebar)
+const AppSessionView = withLatestHandlers(SessionView)
+const noHarnesses: HarnessEntry[] = []
+const noSpeech = {}
 const emptyTimeline = createSessionTimeline().snapshot()
 const NO_MODELS = "No models are available. Ask an admin to check the AI Gateway settings."
 /** Whether the composer of a chat offers skills and connectors. Other chats send a chosen skill to a new one. */
@@ -120,6 +130,7 @@ function App({ account, onAccountChange }: {
   const routeRef = React.useRef(route)
   routeRef.current = route
   const activeTab = route.tab
+  const activeTabId = routeTabId(route)
   const boardScope = route.tab === "board" ? route.scope : defaultBoardScope
   const lastBoardScope = React.useRef(boardScope)
   const lastSettingsRoute = React.useRef<SettingsRoute>({ tab: "settings", section: "profile" })
@@ -247,7 +258,7 @@ function App({ account, onAccountChange }: {
   }, [])
   const { catalog: harnessCatalog, failed: harnessCatalogFailed, refresh: refreshHarnessCatalog, markFailed: markHarnessCatalogFailed } =
     useScopedCatalog(api.harnesses, onHarnessCatalogLoaded, accountId)
-  const harnesses = harnessCatalog?.harnesses ?? []
+  const harnesses = harnessCatalog?.harnesses ?? noHarnesses
   const defaults = harnessCatalog?.defaults
   // Undefined until /api/harnesses reports the capability; stays undefined when
   // the catalog fails or an older server omits the field, so the composer
@@ -274,7 +285,8 @@ function App({ account, onAccountChange }: {
     setProfileFailure(undefined)
     try {
       const { profiles } = await api.profiles()
-      if (request === profileRequest.current) setProfileState({ owner: accountId, profiles })
+      // The profiles are read again on every window focus. Unchanged ones must not redraw the page.
+      if (request === profileRequest.current) setProfileState(current => keepSame(current, { owner: accountId, profiles }))
     } catch (err) {
       if (request === profileRequest.current) setProfileFailure({ owner: accountId, message: errorMessage(err) })
     }
@@ -370,8 +382,9 @@ function App({ account, onAccountChange }: {
   }, [])
 
   React.useEffect(() => {
-    if (activeTab !== "sessions") document.title = `${activeTab[0].toUpperCase()}${activeTab.slice(1)} · Moyai`
-  }, [activeTab])
+    const label = navTab.get(activeTabId)?.label
+    if (activeTabId !== "sessions" && label) document.title = `${label} · Moyai`
+  }, [activeTabId])
 
   const sessionRefreshRef = React.useRef(0)
   const appliedSessionRevision = React.useRef(0)
@@ -382,10 +395,12 @@ function App({ account, onAccountChange }: {
   const settledRuns = React.useRef(new Map<string, FinishedRunSettlement>())
   const applySessionState = React.useCallback((fresh: { session: Session; runs: Run[]; approvals: Approval[] }, revision = 0) => {
     const detail = settleSessionSnapshot(fresh, settledRuns.current, revision)
-    setActiveSession(detail.session)
+    // A refresh often returns what is already shown. Keeping what it did not change keeps the view from redrawing.
+    setActiveSession(current => keepSame<Session | null>(current, detail.session))
     initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
-    setRuns(detail.runs)
-    setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+    setRuns(current => keepSame(current, detail.runs))
+    const pending = detail.approvals.filter(a => !decidedApprovals.current.has(a.id))
+    setApprovals(current => keepSame(current, pending))
     return detail
   }, [])
 
@@ -395,10 +410,10 @@ function App({ account, onAccountChange }: {
     if (resolved !== current) navigate(resolved, { replace: true })
   }, [folders, foldersLoaded, navigate, route])
 
-  const selectTab = (tab: NavTab) => {
+  const selectTab = (tab: string) => {
     closeMobileMenu()
-    if (routeRef.current.tab === tab) return
-    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, q: "", harnessId: null })
+    if (routeTabId(routeRef.current) === tab) return
+    if (tab === "board") navigate({ tab: "board", scope: lastBoardScope.current, q: "", harnessId: null })
     else if (tab === "settings") navigate(lastSettingsRoute.current)
     else navigate(defaultRoute(tab))
   }
@@ -412,7 +427,8 @@ function App({ account, onAccountChange }: {
     if (draft) composerDrafts.open(id).setMessage({ text: draft, mentions: [] })
     setSessionsCollapsed(false)
     navigate({ tab: "sessions", sessionId: id }, { replace })
-    void refreshSessions().catch(() => {})
+    // A chat the list already holds is not new to it, and reading the whole list again would hold up the chat.
+    if (!sessions.some(session => session.id === id)) void refreshSessions().catch(() => {})
   }
 
   const canManageGateway = Boolean(account?.permissions?.includes("gateway.manage"))
@@ -458,10 +474,11 @@ function App({ account, onAccountChange }: {
         recentSessionsGeneration,
         accept,
         (nextSessions, nextFolders, pending) => {
-          setFolders(nextFolders)
+          // The list is read again after most events. One that comes back unchanged keeps its identity, so nothing redraws.
+          setFolders(previous => keepSame(previous, nextFolders))
           setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
-          setSessions(previous => keepPendingSessions(previous, nextSessions, pending))
+          setSessions(previous => keepSame(previous, keepPendingSessions(previous, nextSessions, pending)))
           window.clearTimeout(sharedRetry.current)
           if (pending.length) sharedRetry.current = window.setTimeout(() => void refreshSessions(accept).catch(() => {}), 3_000)
           onSessionsAppliedRef.current?.()
@@ -940,7 +957,7 @@ function App({ account, onAccountChange }: {
   const opened = activeSession?.id === activeSessionId ? activeSession : null
   // A bot speaks for itself and a teammate's session belongs to its owner, so only Home and a person's own session can be spoken with.
   const canTalk = activeSessionId ? Boolean(opened && !opened.sharedBy && !opened.botId) : true
-  const talk = useTalk({
+  const talk = useLatestHandlers(useTalk({
     sessionId: activeSessionId ?? undefined, timeline, needsApproval: opened?.status === "waiting_approval",
     busy: Boolean(activeOrQueuedRunId(runs, activeSessionId)),
     // The call ends when the person leaves for another page, so the microphone is never open without its controls
@@ -962,7 +979,7 @@ function App({ account, onAccountChange }: {
       if (!activeSessionId) throw new Error("Nothing is running.")
       await handleInterrupt()
     },
-  })
+  }))
   const listed = sessions.find(item => item.id === activeSession?.id)
   // One object until one of its sources changes, so what is drawn from the session is not drawn again on every render.
   const shownSession = React.useMemo(() => activeSession && listed ? {
@@ -973,15 +990,21 @@ function App({ account, onAccountChange }: {
     title: listed.title,
     titleEdited: listed.titleEdited,
   } : activeSession, [activeSession, listed])
+  const runQueueStates = timeline.runQueueStates
+  const followUpRuns = React.useMemo(() => activeSessionId ? computeFollowUpRuns(runs, activeSessionId, runQueueStates) : undefined,
+    [runs, activeSessionId, runQueueStates])
   const syncedListedRef = React.useRef<Session | undefined>(undefined)
   React.useEffect(() => {
-    if (!activeSession || !listed || syncedListedRef.current === listed) return
+    if (!activeSession || !listed) return
+    // After a refresh that changed nothing the row is the same object as before, so only a changed list counts as news.
+    const changed = syncedListedRef.current !== listed
     syncedListedRef.current = listed
     const current = activeSession.goal
     const next = listed.goal
-    if (next && (!current || next.updatedAt > current.updatedAt)) {
+    // Two goals are told apart by their times, whichever arrived last. A goal on one side only is taken from a changed list.
+    if (next && (current ? next.updatedAt > current.updatedAt : changed)) {
       setActiveSession(session => session && session.id === activeSession.id ? { ...session, goal: next } : session)
-    } else if (!next && current && current.state in goalStateLabel) {
+    } else if (changed && !next && current && current.state in goalStateLabel) {
       void refreshAfterSessionChange(activeSession.id)
     }
   }, [activeSession, listed])
@@ -1006,11 +1029,11 @@ function App({ account, onAccountChange }: {
 
   return (
     <SlackSessions.Provider value={slackSessions}><SlackNames.Provider value={slackNames}><UnseenSessions.Provider value={unseen}><div className="app">
-      <Sidebar
+      <AppSidebar
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
         onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : setSessionsCollapsed)(value => !value)}
-        activeTab={activeTab}
+        activeTab={activeTabId}
         onSelectTab={selectTab}
         onOpenSlackConnection={workspace => openConnection("slack", workspace && canManageWorkspaceApp(workspaceApps, "slack") ? true : undefined)}
         folders={folders}
@@ -1097,7 +1120,7 @@ function App({ account, onAccountChange }: {
         )}
         {(activeSession?.id ?? null) === activeSessionId &&
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
-          <SessionView
+          <AppSessionView
             key={activeSessionId}
             composerDraft={composerDrafts.open(activeSessionId)}
             slackChannelName={channelName}
@@ -1127,10 +1150,10 @@ function App({ account, onAccountChange }: {
             yoloAllowed={yoloAllowed}
             // The desktop app does not grant the microphone yet, so it offers no speech.
             talk={canTalk && !desktop ? talk : undefined}
-            speech={desktop ? {} : speech}
+            speech={desktop ? noSpeech : speech}
             accountId={accountId}
             canManageGateway={account?.permissions ? account.permissions.includes("gateway.manage") : account?.role === "admin"}
-            followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
+            followUpRuns={followUpRuns}
             runningRunId={interruptibleRunId(runs, activeSessionId)}
             compactionStartedAt={activeSessionId ? selectCompactionStartedAt(timeline, activeSessionId) : undefined}
             streamState={streamState}
@@ -1159,6 +1182,17 @@ function App({ account, onAccountChange }: {
             incognito={incognito}
             onChangeIncognito={setIncognito}
             onSubmitPrompt={handleSubmitPrompt}
+            onQueueSession={async (prompt, from) => {
+              // The follow-up keeps everything chosen for the session it came from, its privacy above all.
+              await api.createSession({
+                prompt, harnessId: from.harnessId, modelId: from.modelId, blueprintId: from.blueprintId, folderId: from.folderId,
+                ...(from.reasoningEffort && { reasoningEffort: from.reasoningEffort }),
+                ...(from.incognito && { incognito: true, unpersonalized: from.unpersonalized === true }),
+                operationKey: `op-${crypto.randomUUID()}`,
+              })
+              // The session exists by now, so a failed list refresh must not read as a failed start.
+              void refreshSessions().catch(() => {})
+            }}
             hasRuns={runs.some(run => run.sessionId === activeSessionId)}
             onStartBacklog={async draft => {
               if (activeSessionId) await submitSessionMessage(activeSessionId, () =>
@@ -1194,7 +1228,10 @@ function App({ account, onAccountChange }: {
             } : undefined}
           />
         </React.Activity>}
-        {route.tab === "board" && (
+        <NavTabView route={route} views={{
+        // The session stays mounted above while another tab is open, so it keeps its draft.
+        sessions: () => null,
+        board: route => (
           <KanbanBoard
             sessions={sessions}
             folders={folders}
@@ -1233,16 +1270,16 @@ function App({ account, onAccountChange }: {
             onAction={setBoardAction}
             onDeleteSession={setBoardDeleting}
           />
-        )}
-        {route.tab === "automations" && <AutomationsPage route={route} navigate={navigate} sessions={sessions}
+        ),
+        automations: route => <AutomationsPage route={route} navigate={navigate} sessions={sessions}
           harnesses={harnesses} models={models} defaults={defaults} accountId={account?.id} ownerName={account?.name}
           onOpenSession={id => {
             navigateSession(id)
             void refreshSessions().catch(() => {})
           }}
-          onRunStarted={() => void refreshSessions().catch(() => {})} />}
-        {route.tab === "artifacts" && <ArtifactLibrary route={route} navigate={navigate} />}
-        {route.tab === "customizations" && (
+          onRunStarted={() => void refreshSessions().catch(() => {})} />,
+        artifacts: route => <ArtifactLibrary route={route} navigate={navigate} />,
+        customizations: route => (
           <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}
             gateway={account?.gatewayConnected === undefined ? undefined : {
               connected: account.gatewayConnected,
@@ -1258,6 +1295,8 @@ function App({ account, onAccountChange }: {
               isAdmin={account.role === "admin"}
               skips={account.knowledgeSkips ?? undefined}
               onSkip={async change => onAccountChange(await api.saveKnowledgeSkip(account.directoryId ?? account.subject ?? account.id, change))}
+              alwaysOn={account.responsePreference}
+              onAlwaysOn={async text => onAccountChange(await api.saveResponsePreference(account.directoryId ?? account.subject ?? account.id, text))}
               onOpenGatewaySettings={() => openSettings("gateway")} />}
             {route.section === "skills" && (account?.skillsEnabled
               ? <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} query={route.q} skillName={route.skillName}
@@ -1272,8 +1311,8 @@ function App({ account, onAccountChange }: {
             {route.section === "mcp" && <ConnectorsPanel query={route.q}
               onQueryChange={q => navigate({ ...route, q }, { replace: true })} />}
           </Customizations>
-        )}
-        {route.tab === "bots" && route.outcomeId && (
+        ),
+        bots: route => route.outcomeId ? (
           <OutcomeDetailPanel
             id={route.outcomeId}
             onBack={() => navigate({ ...route, outcomeId: null })}
@@ -1282,11 +1321,10 @@ function App({ account, onAccountChange }: {
               void refreshSessions().catch(() => {})
             }}
           />
-        )}
-        {route.tab === "bots" && !route.outcomeId && (
+        ) : (
           <BotsHome accountId={accountId} sessions={sessions} toolsEnabled={account?.skillsEnabled} onOpenSession={openBotSession} />
-        )}
-        {route.tab === "settings" && account && (
+        ),
+        settings: route => account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} peopleTab={route.peopleTab} onSelectSection={openSettings}
               onReplaceSection={replaceSettingsSection}
@@ -1327,7 +1365,8 @@ function App({ account, onAccountChange }: {
               onGatewayChange={applyGatewaySettings}
               collapsed={settingsCollapsed} />
           </React.Suspense>
-        )}
+        ),
+        }} />
       </main>
     </div></UnseenSessions.Provider></SlackNames.Provider></SlackSessions.Provider>
   )
