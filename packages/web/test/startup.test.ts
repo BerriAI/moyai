@@ -318,8 +318,10 @@ test("early answers are dropped before someone else signs in", async t => {
 /** Runs the script at the top of index.html against a fake page and reports what it asked for. */
 async function bootPage(url: string, { tag = true } = {}) {
   const html = await readFile(new URL("../src/index.html", import.meta.url), "utf8")
-  const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1]
-  assert.ok(script, "index.html starts the first requests itself")
+  // The page's own script is the only one without attributes. It is read by position, since nothing here filters HTML.
+  const from = html.indexOf("<script>")
+  assert.ok(from >= 0, "index.html starts the first requests itself")
+  const script = html.slice(from + "<script>".length, html.indexOf("</script>", from))
   const asked: { path: string; cache?: string }[] = []
   const listeners: Record<string, (() => void)[]> = { load: [], DOMContentLoaded: [] }
   let observed: ((entries: { getEntries(): { name: string }[] }) => void) | undefined
