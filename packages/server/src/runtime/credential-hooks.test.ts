@@ -152,8 +152,10 @@ test("a turn picked up after a restart still redacts the secret its hook granted
   })
   await store.init()
   const endpoint = "http://runner.example.test"
-  const sessions = new SessionOrchestrator(
-    loadConfig({ DATABASE_URL: isolatedUrl.toString(), MOYAI_TEMPORAL_ENABLED: "true", MOYAI_SESSION_SECRET: `${randomUUID()}${randomUUID()}` }),
+  const config = loadConfig({ DATABASE_URL: isolatedUrl.toString(), MOYAI_TEMPORAL_ENABLED: "true", MOYAI_SESSION_SECRET: `${randomUUID()}${randomUUID()}` })
+  // Each call is a server process of its own: nothing the first one holds in memory reaches the second.
+  const worker = () => new SessionOrchestrator(
+    config,
     store,
     {
       allocate: async () => assert.fail("Unexpected sandbox allocation"), release: async () => {}, close: async () => {},
@@ -167,6 +169,7 @@ test("a turn picked up after a restart still redacts the secret its hook granted
     } as never,
     { workspaceContext: async () => ({ env: {}, workspaceFiles: {}, scopedSecrets: [] }) } as never,
   )
+  const sessions = worker()
   const session = await sessions.createSession({ userId: `recovery-${randomUUID()}`, title: "Credential hook recovery" })
   await store.updateSession(session.id, { sandboxId: "sandbox-1", sandboxEndpoint: endpoint, writerEpoch: 1, status: "running" })
   const run: Run = {
@@ -180,7 +183,7 @@ test("a turn picked up after a restart still redacts the secret its hook granted
   await store.enqueue(turn, session.userId, null)
   const unseen = witness(t, store)
 
-  const worker = new AbortController()
+  const stopping = new AbortController()
   const shutdown = new CancelledFailure("WORKER_SHUTDOWN")
   const encoder = new TextEncoder()
   let streamed = false
@@ -192,7 +195,7 @@ test("a turn picked up after a restart still redacts the secret its hook granted
     return new Response(new ReadableStream<Uint8Array>({
       pull(controller) {
         if (streamed) {
-          worker.abort(shutdown)
+          stopping.abort(shutdown)
           return controller.error(shutdown)
         }
         streamed = true
@@ -200,15 +203,15 @@ test("a turn picked up after a restart still redacts the secret its hook granted
       },
     }, { highWaterMark: 0 }))
   })
-  const remove = sessions.credentials.hooks.register("vault", () => ({ secrets: { VAULT_TOKEN: secret } }))
-  await assert.rejects(sessions.recoverTurn(turn, worker.signal), error => error === shutdown)
+  sessions.credentials.hooks.register("vault", () => ({ secrets: { VAULT_TOKEN: secret } }))
+  await assert.rejects(sessions.recoverTurn(turn, stopping.signal), error => error === shutdown)
   assert.deepEqual(submitted.map(turn => turn.personalSecrets), [{ VAULT_TOKEN: secret }])
   assert.equal((await store.getRun(run.id))?.finishedAt, null)
 
-  // The next worker starts with an empty redaction list and does not ask the hooks again for a submitted turn.
-  remove()
-  sessions.credentials.hooks.register("vault", () => assert.fail("a submitted turn asked its credential hooks again"))
-  await sessions.recoverTurn(turn, new AbortController().signal)
+  // The next worker starts with nothing in memory, and does not ask the hooks again for a submitted turn.
+  const next = worker()
+  next.credentials.hooks.register("vault", () => assert.fail("a submitted turn asked its credential hooks again"))
+  await next.recoverTurn(turn, new AbortController().signal)
   const finished = await store.getRun(run.id)
   assert.equal(finished?.status, "completed")
   const events = (await store.listEvents(session.id)).filter(event => event.runId === run.id)
