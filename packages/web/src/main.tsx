@@ -1058,6 +1058,10 @@ function App({ account, onAccountChange }: {
             incognito={incognito}
             onChangeIncognito={setIncognito}
             onSubmitPrompt={handleSubmitPrompt}
+            onQueueSession={async (prompt, from) => {
+              await api.createSession({ prompt, harnessId: from.harnessId, modelId: from.modelId, folderId: from.folderId, operationKey: `op-${crypto.randomUUID()}` })
+              await refreshSessions()
+            }}
             hasRuns={runs.some(run => run.sessionId === activeSessionId)}
             onStartBacklog={async draft => {
               if (activeSessionId) await submitSessionMessage(activeSessionId, () =>
