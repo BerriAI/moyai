@@ -931,6 +931,10 @@ test("opening a long conversation parses each finished reply once, reopening par
 
 test("a long conversation's history arrives in a few growing steps, and so does history that lands while it is open", async t => {
   const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  // Steps are sized by how long the page took over the last one. The test owns the clock, so the sizes below hold
+  // wherever it runs: every reading is a thousandth of a millisecond after the last, until the test makes it more.
+  let clock = 0, pace = 0.001
+  t.mock.method(performance, "now", () => clock += pace)
   const { createRoot } = await import("react-dom/client")
   const now = new Date().toISOString()
   const session = SessionSchema.parse({
@@ -976,6 +980,18 @@ test("a long conversation's history arrives in a few growing steps, and so does 
   await show([...Array.from({ length: 4 }, (_, index): SessionEvent => ({ ...events[0], id: `before-${index}`, seq: 0, payload: { text: `Message ${index - 3}.` } })), ...longer])
   assert.deepEqual(steps(), [4])
   await act(async () => root.unmount())
+  // A page that takes twice the time allowed over every step gets no larger steps than the six rows it started with.
+  pace = 120
+  seen = 0
+  const slow = createRoot(host)
+  await act(async () => slow.render(React.createElement(React.Profiler, {
+    id: "transcript", onRender: () => { counts.push(host.querySelectorAll(".transcript .message").length) },
+  }, React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(events.slice(0, 40)).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))))
+  assert.deepEqual(steps(), [3, 6, 6, 6, 6, 6, 6, 1])
+  await act(async () => slow.unmount())
 })
 
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {
