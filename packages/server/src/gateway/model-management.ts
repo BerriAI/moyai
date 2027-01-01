@@ -4,7 +4,7 @@ import {
   type GatewayModelInput, type GatewayModelsView, type GatewayModelView, type GatewayProviderField,
   type GatewayProviderInput, type GatewayProviderType, type GatewayProviderView,
 } from "@moyai/shared"
-import { readGatewayErrorText, sanitizeGatewayError } from "./errors.js"
+import { readGatewayErrorText, sanitizeGatewayError } from "@moyai/core"
 import { jsonRequest, type ManagementRequest } from "./management-request.js"
 
 type Send = (path: string, init: RequestInit) => Promise<Response>

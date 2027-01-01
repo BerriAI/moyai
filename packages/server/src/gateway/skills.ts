@@ -5,7 +5,7 @@ import { AccountError } from "../auth/accounts.js"
 import { SkillName, mentionText, skillNameFromTitle, type Mention, type Skill, type SkillDetail, type SkillDraft, type SkillPage, type SkillPublication, type SkillRef } from "@moyai/shared"
 import { buildSkillArchive, pluginSkillArchive, readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
-import { readGatewayErrorText } from "./errors.js"
+import { readGatewayErrorText } from "@moyai/core"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "./login.js"
 
 const root = "/skill-hub/skills"

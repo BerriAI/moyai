@@ -376,7 +376,7 @@ it("diagnoses managed GitHub App pull request write denials without retrying the
     managedInstallation: () => lookup(),
   })
   t.after(() => { runnerServer.close() })
-  const open = () => sessions.openPullRequestFromRun(run, prInput, [prInput.repository])
+  const open = () => sessions.git.pullRequests.openFromRun(run, prInput, [prInput.repository])
 
   await assert.rejects(open(), {
     statusCode: 403, reason: "app_not_installed",
@@ -470,22 +470,22 @@ it("checks the requesting and approving scopes before creating, notifying or con
   const input = { ...prInput, baseBranch: "main", asOriginalRequester: true }
   const blocked: Array<string[] | "legacy"> = [[], ["Example/other"], "legacy"]
   for (const scope of blocked) {
-    await assert.rejects(sessions.openPullRequestFromRun(run, input, scope), { statusCode: 403 })
+    await assert.rejects(sessions.git.pullRequests.openFromRun(run, input, scope), { statusCode: 403 })
   }
   assert.equal(request.mock.callCount(), 0)
   assert.equal(notices, 0)
-  const pending = await sessions.openPullRequestFromRun(run, input, [prInput.repository.toLowerCase()])
+  const pending = await sessions.git.pullRequests.openFromRun(run, input, [prInput.repository.toLowerCase()])
   assert.ok("actionId" in pending)
   assert.equal(notices, 1)
   const approval = { ...prInput, handoffId: pending.actionId }
-  await assert.rejects(sessions.openPullRequestFromRun(run, approval, ["Example/other"]), { statusCode: 403 })
-  await assert.rejects(sessions.openPullRequestFromRun(run, approval, "handoff-only"), { statusCode: 403 })
-  await assert.rejects(sessions.openPullRequestFromRun(run, prInput, "handoff-only"), { statusCode: 403 })
-  await assert.rejects(sessions.openPullRequestFromRun(run, { ...prInput, asOriginalRequester: true }, "handoff-only"), {
+  await assert.rejects(sessions.git.pullRequests.openFromRun(run, approval, ["Example/other"]), { statusCode: 403 })
+  await assert.rejects(sessions.git.pullRequests.openFromRun(run, approval, "handoff-only"), { statusCode: 403 })
+  await assert.rejects(sessions.git.pullRequests.openFromRun(run, prInput, "handoff-only"), { statusCode: 403 })
+  await assert.rejects(sessions.git.pullRequests.openFromRun(run, { ...prInput, asOriginalRequester: true }, "handoff-only"), {
     statusCode: 422, message: "Specify the exact base branch before requesting a handoff.",
   })
   assert.equal(consume.mock.callCount(), 0)
-  const requestOnly = await sessions.openPullRequestFromRun(run, input, "handoff-only")
+  const requestOnly = await sessions.git.pullRequests.openFromRun(run, input, "handoff-only")
   assert.deepEqual(requestOnly, pending)
   assert.equal(githubCalls.length, 0)
   assert.equal(pushBodies.length, 0)
@@ -808,7 +808,7 @@ it("opens a ready-for-review PR from an active run via the agent tool path", asy
   const { sessions, run, store, pushBodies, runnerServer } = await setup()
   after(() => runnerServer.close())
 
-  const result = await sessions.openPullRequestFromRun(run, { ...prInput, updateExisting: false })
+  const result = await sessions.git.pullRequests.openFromRun(run, { ...prInput, updateExisting: false })
 
   assert.equal(result.url, "https://github.com/Example/project/pull/42")
   assert.equal(pushBodies.length, 1)
@@ -833,7 +833,7 @@ it("rejects with a clear error when the run's sandbox epoch is stale", async () 
   after(() => runnerServer.close())
 
   await assert.rejects(
-    sessions.openPullRequestFromRun(run, prInput),
+    sessions.git.pullRequests.openFromRun(run, prInput),
     { message: /Session workspace has changed/ },
   )
 })
@@ -843,7 +843,7 @@ it("rejects a foreign repository outside the configured GitHub organization", as
   after(() => runnerServer.close())
 
   await assert.rejects(
-    sessions.openPullRequestFromRun(run, prInput),
+    sessions.git.pullRequests.openFromRun(run, prInput),
     { message: /outside the configured GitHub organization/ },
   )
 })
@@ -852,7 +852,7 @@ it("patches title and body when update_description is explicitly set and base ma
   const { sessions, run, pushBodies, patchBodies, githubCalls, runnerServer } = await setup({ existingPrBase: "main" })
   after(() => runnerServer.close())
 
-  const result = await sessions.openPullRequestFromRun(run, {
+  const result = await sessions.git.pullRequests.openFromRun(run, {
     ...prInput, body: prInput.body + "\n\nGenerated with Claude Code", updateDescription: true,
   })
 
@@ -870,7 +870,7 @@ it("updates the PR targeting the requested base when the head has another open P
   const { sessions, run, patchBodies, runnerServer } = await setup({ matchingPrAfterOtherBase: true })
   after(() => runnerServer.close())
 
-  const result = await sessions.openPullRequestFromRun(run, { ...prInput, updateDescription: true })
+  const result = await sessions.git.pullRequests.openFromRun(run, { ...prInput, updateDescription: true })
 
   assert.equal(result.url, "https://github.com/Example/project/pull/99")
   assert.deepEqual(patchBodies.map(patch => patch.number), [99])
@@ -951,7 +951,7 @@ it("does not patch PR metadata on an ordinary agent retry without update_descrip
   const { sessions, run, pushBodies, patchBodies, githubCalls, runnerServer } = await setup({ existingPrBase: "main" })
   after(() => runnerServer.close())
 
-  const result = await sessions.openPullRequestFromRun(run, { ...prInput })
+  const result = await sessions.git.pullRequests.openFromRun(run, { ...prInput })
 
   assert.equal(result.url, "https://github.com/Example/project/pull/99")
   assert.equal(pushBodies.length, 1, "branch must still be pushed on retry")
@@ -964,7 +964,7 @@ it("applies updateDescription PATCH via the duplicate-422 recovery path when a c
   const { sessions, run, pushBodies, patchBodies, githubCalls, runnerServer } = await setup({ concurrentRace: true })
   after(() => runnerServer.close())
 
-  const result = await sessions.openPullRequestFromRun(run, { ...prInput, updateDescription: true })
+  const result = await sessions.git.pullRequests.openFromRun(run, { ...prInput, updateDescription: true })
 
   assert.equal(result.url, "https://github.com/Example/project/pull/99")
   assert.equal(pushBodies.length, 1, "must push exactly once despite the creation race")
@@ -983,7 +983,7 @@ it("does not PATCH via the duplicate-422 recovery path without explicit update_d
   const { sessions, run, pushBodies, patchBodies, githubCalls, runnerServer } = await setup({ concurrentRace: true })
   after(() => runnerServer.close())
 
-  const result = await sessions.openPullRequestFromRun(run, { ...prInput })
+  const result = await sessions.git.pullRequests.openFromRun(run, { ...prInput })
 
   assert.equal(result.url, "https://github.com/Example/project/pull/99")
   assert.equal(pushBodies.length, 1, "must push exactly once")
@@ -1166,7 +1166,7 @@ it("caps non_fast_forward rebase retries and also rebases browser PR pushes", as
     rebaseResult: { body: { ok: true, commit: rebasedCommit } },
   })
   t.after(() => capped.runnerServer.close())
-  await assert.rejects(capped.sessions.openPullRequestFromRun(capped.run, prInput), /non_fast_forward/)
+  await assert.rejects(capped.sessions.git.pullRequests.openFromRun(capped.run, prInput), /non_fast_forward/)
   assert.equal(capped.rebaseBodies.length, 2)
   assert.equal(capped.pushBodies.length, 3)
 
@@ -1188,7 +1188,7 @@ it("caps non_fast_forward rebase retries and also rebases browser PR pushes", as
   t.after(() => handoff.runnerServer.close())
   t.mock.method(handoff.sessions.credentials.github, "consumePullRequest", async () => prInput)
   await assert.rejects(
-    handoff.sessions.openPullRequestFromRun(handoff.run, { ...prInput, handoffId: "f".repeat(64) }),
+    handoff.sessions.git.pullRequests.openFromRun(handoff.run, { ...prInput, handoffId: "f".repeat(64) }),
     /non_fast_forward/,
   )
   assert.equal(handoff.rebaseBodies.length, 0)
