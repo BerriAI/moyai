@@ -16,8 +16,10 @@ import { fileURLToPath } from "node:url"
 /** @type {{ model: string, messages: { role: string, content: string }[], key: string | undefined }[]} */
 const modelCalls = []
 let gateway, app, origin, home
+/** While set, the gateway stops after the first piece of a reply until this is released. */
+let midReply
 
-/** Stands in for the AI gateway: it says "pong", or fails when the newest message asks it to. */
+/** Stands in for the AI gateway: it says "pong" in two pieces, or fails when the newest message asks it to. */
 async function startGateway() {
   const server = createServer(async (req, res) => {
     let body = ""
@@ -27,7 +29,10 @@ async function startGateway() {
     modelCalls.push({ model, messages, key: req.headers.authorization })
     if (messages.at(-1).content.endsWith("please fail")) return res.writeHead(502).end("model exploded")
     res.writeHead(200, { "content-type": "text/event-stream" })
-    for (const content of ["po", "ng"]) res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`)
+    const piece = content => res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`)
+    piece("po")
+    await midReply?.promise
+    piece("ng")
     res.end("data: [DONE]\n\n")
   }).listen(0, "127.0.0.1")
   await once(server, "listening")
@@ -74,34 +79,45 @@ const post = (path, body) => fetch(origin + path, {
   method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
 })
 
-/** Follows a session's event stream from a cursor until one run's reply or error arrives. */
-async function streamUntilRunEnds(sessionId, runId, afterSeq = 0) {
+/** Opens a session's event stream from a cursor. `until` reads on until an event matches and returns everything read so far. */
+async function openStream(sessionId, afterSeq = 0) {
   const response = await fetch(`${origin}/api/sessions/${sessionId}/events?afterSeq=${afterSeq}`, { signal: AbortSignal.timeout(15_000) })
   assert.equal(response.status, 200)
   assert.match(response.headers.get("content-type"), /^text\/event-stream/)
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
   const events = []
-  let buffered = ""
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      assert.ok(!done, `the stream closed before run ${runId} ended: ${JSON.stringify(events.map(event => event.kind))}`)
-      buffered += value
-      const frames = buffered.split("\n\n")
-      buffered = frames.pop()
-      for (const frame of frames) {
-        const lines = frame.split("\n")
-        const data = lines.find(line => line.startsWith("data: "))
-        if (!data) continue // a keep-alive comment
-        const event = JSON.parse(data.slice(6))
-        // A browser resumes from the frame's id, so it has to be the event's own position.
-        assert.equal(lines.find(line => line.startsWith("id: ")), `id: ${event.seq}`)
-        events.push(event)
-        if (event.runId === runId && ["assistant_message", "error"].includes(event.kind)) return events
+  let buffered = "", checked = 0
+  return {
+    async until(matches) {
+      for (;;) {
+        while (checked < events.length) if (matches(events[checked++])) return [...events]
+        const { done, value } = await reader.read()
+        assert.ok(!done, `the stream closed early: ${JSON.stringify(events.map(event => event.kind))}`)
+        buffered += value
+        const frames = buffered.split("\n\n")
+        buffered = frames.pop()
+        for (const frame of frames) {
+          const lines = frame.split("\n")
+          const data = lines.find(line => line.startsWith("data: "))
+          if (!data) continue // a keep-alive comment
+          const event = JSON.parse(data.slice(6))
+          // A browser resumes from the frame's id, so it has to be the event's own position.
+          assert.equal(lines.find(line => line.startsWith("id: ")), `id: ${event.seq}`)
+          events.push(event)
+        }
       }
-    }
+    },
+    close: () => reader.cancel().catch(() => {}),
+  }
+}
+
+/** Follows a session's event stream from a cursor until one run's reply or error arrives. */
+async function streamUntilRunEnds(sessionId, runId, afterSeq = 0) {
+  const stream = await openStream(sessionId, afterSeq)
+  try {
+    return await stream.until(event => event.runId === runId && ["assistant_message", "error"].includes(event.kind))
   } finally {
-    await reader.cancel().catch(() => {})
+    await stream.close()
   }
 }
 
@@ -120,6 +136,7 @@ const kinds = events => events.map(event => event.kind)
 const typed = events => events.filter(event => event.kind === "assistant_delta").map(event => event.payload.text).join("")
 
 test("a message becomes a streamed reply and a completed run, and the next message continues the same session", { timeout: 30_000 }, async () => {
+  midReply = Promise.withResolvers()
   const created = await post("/api/sessions", { prompt: "ping", harnessId: "claude-code", modelId: "claude-test", operationKey: "smoke-1" })
   assert.equal(created.status, 201, await created.clone().text())
   const { session, run } = await created.json()
@@ -127,7 +144,22 @@ test("a message becomes a streamed reply and a completed run, and the next messa
   assert.equal(run.prompt, "ping")
   assert.deepEqual([session.harnessId, session.modelId, run.harnessId, run.modelId], ["claude-code", "claude-test", "claude-code", "claude-test"])
 
-  const first = await streamUntilRunEnds(session.id, run.id)
+  // The reply is delivered as the model writes it: its first piece arrives while the model is still mid-reply.
+  const live = await openStream(session.id)
+  let first
+  try {
+    const early = await live.until(event => event.kind === "assistant_delta")
+    assert.deepEqual(early.at(-1).payload, { text: "po" })
+    assert.ok(!kinds(early).includes("assistant_message"))
+    const during = await (await fetch(`${origin}/api/sessions/${session.id}`)).json()
+    assert.deepEqual([during.session.status, during.runs[0].status, during.runs[0].finishedAt ?? null], ["running", "running", null])
+    midReply.resolve()
+    first = await live.until(event => event.kind === "assistant_message")
+  } finally {
+    midReply.resolve()
+    midReply = undefined
+    await live.close()
+  }
   // Every event belongs to this session and run, and positions count up from 1 with no gaps.
   assert.deepEqual(first.map(event => event.seq), first.map((_, index) => index + 1))
   assert.deepEqual([...new Set(first.map(event => event.sessionId))], [session.id])
