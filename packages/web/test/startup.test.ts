@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { runStartupFetches } from "../src/startup"
-import { followSessionList, keepPendingSessions, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, sessionAlertMessage } from "../src/sessionAlerts"
+import { followSessionList, keepPendingSessions, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage } from "../src/sessionAlerts"
 
 test("sessions failure preserves models and selection", async () => {
   let onModelErrorCalled = false
@@ -399,4 +399,18 @@ test("rows that cannot be trusted ask for the whole list instead", async () => {
   // A view that went away has nothing left to refresh.
   assert.equal(await refreshSessionRows(async () => ({ partial: true, sessions: [{ id: "a" }] }), ["a"], heldList(["a"]), () => false, apply), true)
   assert.equal(applied, 0)
+})
+
+test("a row that did not change leaves the list as it was", () => {
+  const a = { id: "a", title: "A", pinned: false }
+  const b = { id: "b", title: "B", pinned: false }
+  const list = [a, b]
+  // The same row again: React sees the same list and draws nothing.
+  assert.equal(replaceSessionRows(list, new Map([["a", { ...a }]])), list)
+  assert.equal(replaceSessionRows(list, new Map([["missing", { id: "missing", title: "", pinned: false }]])), list)
+  const renamed = { ...b, title: "B, renamed" }
+  const next = replaceSessionRows(list, new Map([["a", { ...a }], ["b", renamed]]))
+  assert.notEqual(next, list)
+  assert.deepEqual(next, [a, renamed])
+  assert.equal(next[0], a, "an unchanged row keeps its identity")
 })

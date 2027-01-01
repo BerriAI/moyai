@@ -54,7 +54,7 @@ import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
 import { runStartupFetches } from "./startup"
-import { followSessionList, keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, sessionAlertMessage } from "./sessionAlerts"
+import { followSessionList, keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
@@ -392,8 +392,8 @@ function App({ account, onAccountChange }: {
 
   const lastAppliedSessionsGeneration = React.useRef(0)
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
-  // Set while the list stream is open: refreshes one session's row instead of the whole list.
-  const refreshSessionRow = React.useRef<((id: string) => Promise<void>) | null>(null)
+  // True while the list stream is open. It reports every change to the list, so nothing else has to reload it.
+  const sessionListLive = React.useRef(false)
 
   const sharedRetry = React.useRef<number | undefined>(undefined)
   React.useEffect(() => () => window.clearTimeout(sharedRetry.current), [])
@@ -497,17 +497,15 @@ function App({ account, onAccountChange }: {
       refreshRows: ids => refreshSessionRows(api.listSessionRows, ids, {
         issued: recentSessionsGeneration, applied: lastAppliedSessionsGeneration, out: sessionListOut,
         has: id => listedSessionIds.current.has(id),
-      }, () => !cancelled, rows => setSessions(previous => previous.map(session => rows.get(session.id) ?? session))),
+      }, () => !cancelled, rows => setSessions(previous => replaceSessionRows(previous, rows))),
     })
     const unsubscribeSessions = typeof EventSource === "undefined"
       ? undefined
-      : subscribeSessions(ids => void listChanged(ids), state => {
-        refreshSessionRow.current = state === "open" ? id => listChanged([id]) : null
-      })
+      : subscribeSessions(ids => void listChanged(ids), state => { sessionListLive.current = state === "open" })
     return () => {
       cancelled = true
       onSessionsAppliedRef.current = null
-      refreshSessionRow.current = null
+      sessionListLive.current = false
       clearRetry()
       unsubscribeSessions?.()
     }
@@ -578,8 +576,8 @@ function App({ account, onAccountChange }: {
           if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
         })
       },
-      // The list stream reports every other change. Without it the whole list is loaded, as before.
-      () => (refreshSessionRow.current?.(activeSessionId) ?? refreshSessions()).catch(() => {}),
+      // The list stream reports this session's row like any other. Without it the whole list is loaded, as before.
+      () => sessionListLive.current ? Promise.resolve() : refreshSessions().catch(() => {}),
     ), () => cancelled)
 
     const initial = newSession.current

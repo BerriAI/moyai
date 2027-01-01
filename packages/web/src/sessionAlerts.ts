@@ -92,6 +92,21 @@ export async function refreshSessionRows<T extends { id: string }>(
 }
 
 /**
+ * The list with fresh rows in place. Returns the same list when no row differs, so a refresh that
+ * found nothing new does not draw the whole list again.
+ */
+export function replaceSessionRows<T extends { id: string }>(previous: T[], rows: ReadonlyMap<string, T>) {
+  let changed = false
+  const next = previous.map(session => {
+    const row = rows.get(session.id)
+    if (!row || JSON.stringify(row) === JSON.stringify(session)) return session
+    changed = true
+    return row
+  })
+  return changed ? next : previous
+}
+
+/**
  * Applies session list changes one request at a time. A change that arrives while a request is out folds
  * into the next one, so a burst on a slow link costs one request instead of one each. Named rows are
  * fetched alone when `refreshRows` can apply them; anything else loads the whole list.

@@ -137,6 +137,27 @@ test("an unchanged session list comes back as a 304 and whole-list requests neve
   assert.deepEqual(await api.listSessions(), next)
 })
 
+test("the held session list is dropped when the sign-in ends", async t => {
+  const globals = globalThis as unknown as { window?: unknown }
+  const original = globals.window
+  globals.window = { dispatchEvent: () => true }
+  t.after(() => { globals.window = original })
+  let status = 200
+  const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) => status === 200
+    ? Response.json({ folders: [], sessions: [{ id: "mine" }] }, { headers: { etag: 'W/"mine"' } })
+    : Response.json({ error: "Not authenticated" }, { status }))
+  const sent = () => (fetch.mock.calls.at(-1)!.arguments[1]?.headers as Record<string, string> | undefined)?.["if-none-match"]
+  await api.listSessions()
+  await api.listSessions()
+  assert.equal(sent(), 'W/"mine"')
+  status = 401
+  await assert.rejects(api.secretNames(), { status: 401 })
+  status = 200
+  // Whoever signs in next starts without the previous person's list.
+  await api.listSessions()
+  assert.equal(sent(), undefined)
+})
+
 test("a whole-list request that hangs does not hold up the next one for good", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   let release!: () => void

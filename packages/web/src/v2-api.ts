@@ -202,6 +202,7 @@ async function send(path: string, init?: RequestInit, conditional = false): Prom
       ...(init?.headers ?? {}),
     },
   })
+  if (res.status === 401) heldSessionList = undefined
   if (res.status === 401 && !signingOut) window.dispatchEvent(new Event("moyai-session-ended"))
   if (!res.ok && !(conditional && res.status === 304)) {
     const body = await res.json().catch(() => ({}))
@@ -212,6 +213,7 @@ async function send(path: string, init?: RequestInit, conditional = false): Prom
 
 type SessionList = { sessions: Session[]; folders: SessionFolder[]; sharedPending?: string[] }
 // The last whole list the server sent, with its tag. An unchanged list comes back as a 304, not as the list again.
+// It is dropped when the sign-in ends, so one person's list is not kept for the next.
 let heldSessionList: { etag: string; list: SessionList } | undefined
 // One whole-list request at a time. A call made while one is out waits for it and then asks with its tag, so
 // two lists never download side by side on a slow link. Calls that wait together share the next request.
