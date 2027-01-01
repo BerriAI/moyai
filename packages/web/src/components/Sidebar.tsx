@@ -6,8 +6,9 @@ import {
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { Initials, MoyaiBrand, SidebarLogo } from "../brand"
+import { MoyaiBrand, SidebarLogo } from "../brand"
 import { api } from "../v2-api"
+import { AccountAvatar } from "./AccountAvatar"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
@@ -95,7 +96,7 @@ function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onO
     {failed && <p role="alert">Couldn’t sign out. Try again.</p>}
     <DropdownMenu.Root>
       <DropdownMenu.Trigger className="account-menu" aria-label={`Account, ${account.name}`}>
-        <Initials name={account.name} />
+        <AccountAvatar name={account.name} />
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content className="menu account-actions" side="top" sideOffset={6} align="start" collisionPadding={10}>
