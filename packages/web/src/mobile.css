@@ -131,11 +131,10 @@
       border: 1px solid var(--ui-border); background: color-mix(in srgb, var(--ui-background) 86%, transparent);
       backdrop-filter: blur(12px);
     }
-    .mobile-menu[data-session] { left: 12px; }
     .mobile-menu[data-session] button { border-radius: 50%; }
-    .conversation .topbar { position: relative; z-index: 5; flex-wrap: nowrap; gap: 8px; min-height: 60px; padding: 8px 12px 8px 64px; pointer-events: none; }
+    .conversation .topbar { position: relative; z-index: 5; flex-wrap: nowrap; gap: 8px; min-height: 60px; padding: 8px 8px 8px 60px; pointer-events: none; }
     .conversation .topbar > * { pointer-events: auto; }
-    .conversation .workspace > .chat { margin-top: -60px; }
+    .conversation .workspace > .chat:not(:has(.talk-stage)) { margin-top: -60px; }
     .chat > :first-child:not(.transcript-wrap) { margin-top: 68px; }
     /* The title piece is always 44px and clips what it cannot fit: the title on top, then one line that never wraps.
        On that line the state gives way last, after the crumb and the setup have shortened. */
@@ -147,11 +146,10 @@
     .session-heading > .session-status { flex-shrink: 1; }
     .session-heading > .session-setup { display: flex; align-items: center; gap: 5px; order: 1; color: var(--ui-muted); }
     .session-setup > :first-child { flex: none; }
-    .session-heading:has(.parent-crumb, .session-channel, .bot-owner) > .session-setup, .session-heading > .crumb-separator { display: none; }
+    .session-heading > .crumb-separator { display: none; }
     /* A lost connection takes the whole second line, Reconnect first. The whole title piece is its target, so it is
        44px tall and stays easy to hit even where a crowded row cuts the label short. */
     .session-heading:has(> .stream-status) > [class]:not(.stream-status) { display: none; }
-    .session-heading > .stream-status { min-width: 0; }
     .session-heading > .stream-status button { position: relative; order: -1; flex: none; padding: 0 8px; line-height: 14px; }
     .session-heading > .stream-status button::after { content: ""; position: absolute; inset: -44px -100vw; }
     .header-controls { flex: none; flex-wrap: nowrap; gap: 0; height: 44px; border-radius: 22px; }
