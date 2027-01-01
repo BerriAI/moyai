@@ -186,13 +186,26 @@ function SharedVideo({ url, label, onError }: { url: string; label: string; onEr
 function SharedMedia({ url, kind, filename, text, label = filename }: {
   url: string; kind: "image" | "video"; filename: string; text?: string; label?: string
 }) {
+  const place = React.useContext(Place)
   const [failed, setFailed] = React.useState(false)
-  if (failed) return <span className="management-muted">{kind === "video" ? "Video" : "Image"} unavailable</span>
-  return <figure className="generated-image">
+  const shown = React.useRef<HTMLElement>(null)
+  const notice = React.useRef<HTMLSpanElement>(null)
+  // How tall it was drawn when it failed. The short notice that takes its place changes the page by the difference.
+  const was = React.useRef<number>(undefined)
+  const fail = () => {
+    was.current = shown.current?.getBoundingClientRect().height
+    setFailed(true)
+  }
+  React.useLayoutEffect(() => {
+    const node = notice.current
+    if (node && was.current !== undefined) place?.current(node, node.getBoundingClientRect().height - was.current)
+  }, [failed, place])
+  if (failed) return <span ref={notice} className="management-muted">{kind === "video" ? "Video" : "Image"} unavailable</span>
+  return <figure ref={shown} className="generated-image">
     {kind === "video"
-      ? <SharedVideo url={url} label={label} onError={() => setFailed(true)} />
+      ? <SharedVideo url={url} label={label} onError={fail} />
       : <ImagePreview src={url} name={filename}>
-        <img src={url} alt={label} loading="lazy" onError={() => setFailed(true)} />
+        <img src={url} alt={label} loading="lazy" onError={fail} />
       </ImagePreview>}
     {text && <figcaption>{text}</figcaption>}
     <a href={url} download={filename} className="copy-response"><Download size={15} />Download</a>
@@ -438,7 +451,9 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       if (!node) return
       if (follow.current) return jump()
       const held = getComputedStyle(node).overflowAnchor === "auto"
-      if (!held && row.getBoundingClientRect().top < node.getBoundingClientRect().top) node.scrollTop += grew
+      // Only a row that ended above the view pushes what is being read. One that reaches into it is being looked at.
+      const box = row.getBoundingClientRect()
+      if (!held && box.top + box.height - grew <= node.getBoundingClientRect().top) node.scrollTop += grew
       // Whoever moved the view, the first row drawn moved with it, and history arriving above is measured from where it sits.
       mark()
     }

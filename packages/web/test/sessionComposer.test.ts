@@ -634,7 +634,7 @@ test("a shared video fetches nothing until it is within a screen of the view, an
     id: "shared-video", userId: "alex", title: "Demo", harnessId: "claude-code", modelId: "test-model",
     blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
   })
-  const files = Array.from({ length: 6 }, () => ({ name: `${crypto.randomUUID()}.mp4`, kind: "video", mimeType: "video/mp4", size: 2048, filename: "demo.mp4" }))
+  const files = Array.from({ length: 8 }, () => ({ name: `${crypto.randomUUID()}.mp4`, kind: "video", mimeType: "video/mp4", size: 2048, filename: "demo.mp4" }))
   const events: SessionEvent[] = [
     ...files.map((file, index): SessionEvent => ({ id: `shown-${index}`, sessionId: session.id, runId: "run", seq: index + 1, createdAt: now, kind: "shared_file", payload: file })),
     { id: "answer", sessionId: session.id, runId: "run", seq: 9, createdAt: now, kind: "assistant_message", payload: { text: "Here they are." } },
@@ -678,6 +678,14 @@ test("a shared video fetches nothing until it is within a screen of the view, an
 
   // The view starts out resting on the latest message.
   await scrollTo(900)
+  // A video that cannot be played gives way to a short notice. Above a reader, the view follows by what that took away.
+  await scrollTo(500)
+  videos[6].closest("figure")!.getBoundingClientRect = () => ({ top: -300, height: 250 }) as DOMRect
+  window.HTMLSpanElement.prototype.getBoundingClientRect = () => ({ top: -300, height: 20 }) as DOMRect
+  await act(async () => { videos[6].dispatchEvent(new window.Event("error")) })
+  Reflect.deleteProperty(window.HTMLSpanElement.prototype, "getBoundingClientRect")
+  assert.match(container.querySelector(".transcript-body")!.textContent!, /Video unavailable/)
+  assert.equal(region.scrollTop, 270)
   // Above a reader who has scrolled up, the view follows by as much as the video grew, since this page has no
   // scroll anchoring of its own. It is told once.
   await scrollTo(100)
@@ -689,8 +697,10 @@ test("a shared video fetches nothing until it is within a screen of the view, an
   await load(videos[1], -300, 150, 115, async () => { Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1210 }) })
   assert.equal(region.scrollTop, 765)
   Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
-  // On screen it moves nothing above the reader.
+  // On screen it moves nothing above the reader, and neither does one that reaches into the view from above.
   await load(videos[2], 40, 150, 260)
+  assert.equal(region.scrollTop, 765)
+  await load(videos[7], -100, 150, 205)
   assert.equal(region.scrollTop, 765)
   // Its size can arrive while the conversation is hidden. The place is kept when it is drawn again.
   await scrollTo(300)
