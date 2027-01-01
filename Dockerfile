@@ -19,8 +19,6 @@ RUN curl -fsSL --retry 3 --max-time 30 https://models.dev/api.json -o /opt/herme
     /opt/hermes/bin/python -c 'import json; data = json.load(open("/opt/hermes-src/models-dev-registry.json")); assert isinstance(data, dict) and data and all(isinstance(entry.get("models"), dict) for entry in data.values())'
 RUN /opt/hermes/bin/python -m compileall -q -j 4 -x '/(tests|docs|scripts|node_modules)/' \
     /opt/hermes/lib /opt/hermes-src
-RUN --network=none --mount=type=bind,source=packages/runner/test/hermes-plugin-recovery.py,target=/tmp/hermes-plugin-recovery.py \
-    /opt/hermes/bin/python /tmp/hermes-plugin-recovery.py
 
 FROM node AS antigravity
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
@@ -46,8 +44,7 @@ RUN --mount=type=cache,target=/root/.npm \
     cd packages/server && \
     binary="$(node -p 'require("@temporalio/core-bridge/common.js").getPrebuiltPath()')" && \
     target="$(dirname "$binary")" && \
-    find "$(dirname "$target")" -mindepth 1 -maxdepth 1 -type d ! -path "$target" -exec rm -rf -- {} + && \
-    node -e 'require("@temporalio/worker")'
+    find "$(dirname "$target")" -mindepth 1 -maxdepth 1 -type d ! -path "$target" -exec rm -rf -- {} +
 
 FROM node AS builder
 WORKDIR /app
@@ -59,6 +56,7 @@ RUN --mount=type=cache,target=/root/.npm \
     rm -rf node_modules packages/*/node_modules
 
 FROM node AS sandbox-tools
+ARG TARGETARCH
 COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs /opt/moyai/
 # codex-acp 2.16.1 constructs the Codex turn sandbox policy from explicit
 # sandbox_workspace_write configuration; the runner relies on that to enable
@@ -74,11 +72,17 @@ RUN --mount=type=cache,target=/root/.npm \
       @opencode/cli@2.6.6 \
       @earendil-works/pi-coding-agent@1.10.0 \
       pi-acp@0.0.36 \
+      @github/copilot@1.0.129 \
       open-computer-use@1.1.7 && \
-    adapter="$(npm root -g)/@agentclientprotocol/claude-agent-acp" && \
+    tools="$(npm root -g)" && \
+    adapter="$tools/@agentclientprotocol/claude-agent-acp" && \
     patch -d "$adapter" -p1 --forward --fuzz=0 < /opt/moyai/claude-acp-0.118.0.patch && \
     cp /opt/moyai/claude-acp-prepared-mcp.mjs "$adapter/dist/v1/moyai-prepared-mcp.mjs" && \
     ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp && \
+    # OpenCode's postinstall materializes the selected executable in bin/opencode.exe. \
+    rm -rf "$tools/@opencode/cli/node_modules/@opencode"/cli-linux-* \
+        "$tools/open-computer-use/dist/Open Computer Use.app" "$tools/open-computer-use/dist/windows" && \
+    find "$tools/open-computer-use/dist/linux" -mindepth 1 -maxdepth 1 -type d ! -name "$TARGETARCH" -exec rm -rf -- {} + && \
     rm -rf /var/lib/apt/lists/*
 RUN codex debug models --bundled > /opt/codex-bundled-models.json
 ENV MOYAI_CODEX_BUILTIN_CATALOG=/opt/codex-bundled-models.json
@@ -94,44 +98,50 @@ RUN mkdir -p /etc/opencode && printf '%s\n' \
   '{"action":"provider.use","resource":"moyai","effect":"allow"}]}' \
   > /etc/opencode/opencode.json
 
-FROM sandbox-tools AS moyai
+FROM sandbox-tools AS moyai-base
 COPY --from=hermes /opt/hermes-python /opt/hermes-python
 COPY --from=hermes /opt/hermes /opt/hermes
 COPY --from=hermes /opt/hermes-src /opt/hermes-src
 COPY --from=antigravity /usr/local/bin/agy /usr/local/bin/agy
 ENV PATH="/opt/hermes/bin:${PATH}"
-# Sandbox agents get pip only by bootstrapping a repo-local venv: the default
-# python3 ships without pip, and ensurepip installs it from the wheel bundled
-# with the uv-managed CPython without touching the network. Fail the build if
-# a uv or Python bump drops that wheel.
-RUN python3 -m venv /tmp/venv-smoke && \
-    /tmp/venv-smoke/bin/python3 -m pip --version && \
-    rm -rf /tmp/venv-smoke
 # The agent and browser share one headful X display. Start it on demand, never at image build time.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean && \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      git gh jq curl ca-certificates tar gzip unzip rsync ripgrep \
+      git gh jq curl ca-certificates tar gzip zstd unzip rsync ripgrep \
       openssh-client build-essential python3-pip python3-venv \
-      xvfb xauth x11-utils x11vnc openbox chromium ffmpeg \
+      xvfb xauth x11-utils x11-xserver-utils x11vnc openbox chromium ffmpeg \
       fonts-liberation fonts-noto-color-emoji fonts-noto-cjk \
       dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 python3-pyatspi \
-      xdotool xclip mousepad
+      xdotool xclip mousepad xterm xfonts-base xdg-utils
+# The window manager runs as the runner. The agent and the subscription CLI can
+# send input to its desktop, so it must never start a program for them.
+RUN printf '%s\n' '<openbox_menu xmlns="http://openbox.org/"><menu id="root-menu" label="Moyai"/></openbox_menu>' \
+      > /etc/xdg/openbox/menu.xml && \
+    perl -0pi -e 's{<keybind key="[^"]*">\s*<action name="Execute">.*?</keybind>}{}gs' /etc/xdg/openbox/rc.xml && \
+    ! grep -q Execute /etc/xdg/openbox/rc.xml /etc/xdg/openbox/menu.xml
 # Do not prompt to save a person's credentials in a shared session.
 RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
     '{"PasswordManagerEnabled":false,"AutofillCreditCardEnabled":false,"AutofillAddressEnabled":false}' \
     > /etc/chromium/policies/managed/moyai.json
 
+# The agent drives this browser, so it never runs as the runner.
+RUN printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/moyai-agent-isolation browser exec /usr/bin/chromium "$@"' \
+      > /usr/local/bin/moyai-agent-chromium && chmod 755 /usr/local/bin/moyai-agent-chromium
+
 WORKDIR /app
 COPY packages/runner/agent-isolation.c /tmp/agent-isolation.c
 RUN groupadd -g 1001 moyai-agent && useradd -u 1001 -g 1001 -m moyai-agent && \
-    chmod 0700 /home/moyai-agent && mkdir -p /workspace && chown 1000:1000 /workspace && chmod 2775 /workspace && \
+    groupadd -g 1002 moyai-subscription && useradd -u 1002 -g 1002 -m moyai-subscription && \
+    groupadd -g 1003 moyai-browser && useradd -u 1003 -g 1003 -m moyai-browser && \
+    chmod 0700 /home/moyai-agent /home/moyai-subscription && chmod 0711 /home/moyai-browser && mkdir -p /workspace && chown 1000:1000 /workspace && chmod 2775 /workspace && \
     cc -std=c11 -O2 -Wall -Wextra -Werror /tmp/agent-isolation.c -o /usr/local/bin/moyai-agent-isolation && \
     chown 0:1000 /usr/local/bin/moyai-agent-isolation && chmod 4750 /usr/local/bin/moyai-agent-isolation && \
     rm /tmp/agent-isolation.c
 ENV MOYAI_ISOLATE_HARNESS=true
+COPY packages/runner/src/computer/terminal.py /usr/local/lib/moyai-terminal.py
 ENV MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
 COPY --from=prod-deps /app/package.json /app/package-lock.json ./
 COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/
@@ -143,8 +153,19 @@ COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
 COPY --from=builder /app/packages/runner/dist ./packages/runner/dist
 COPY --from=builder /app/packages/server/dist ./packages/server/dist
 COPY --from=builder /app/packages/web/dist ./packages/web/dist
+
+FROM moyai-base AS moyai-test
+RUN --network=none opencode --version && COPILOT_AUTO_UPDATE=false copilot --version && open-computer-use --version
+RUN --network=none --mount=type=bind,source=packages/runner/test/hermes-plugin-recovery.py,target=/tmp/hermes-plugin-recovery.py \
+    /opt/hermes/bin/python /tmp/hermes-plugin-recovery.py
+RUN --network=none python3 -m venv /tmp/venv-smoke && \
+    /tmp/venv-smoke/bin/python3 -m pip --version && \
+    rm -rf /tmp/venv-smoke
+RUN --network=none cd packages/server && node -e 'require("@temporalio/worker")'
 RUN --network=none --mount=type=bind,source=packages/runner/test/agent-isolation.py,target=/tmp/agent-isolation.py \
     python3 /tmp/agent-isolation.py && rm /workspace/child.pid
+
+FROM moyai-base AS moyai
 USER 1000:1000
 EXPOSE 8787 8788
 CMD ["env", "NODE_ENV=production", "node", "/app/packages/server/dist/index.js"]

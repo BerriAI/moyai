@@ -18,6 +18,7 @@ function fakeDeps(overrides: Partial<SessionRecoveryDeps> = {}) {
     options: ssoOptions,
     search: "",
     startOidcLogin: async () => ({ url: "https://idp.example.test/authorize?state=s" }),
+    startGatewayLogin: async () => ({ url: "https://gateway.example.test/authorize?state=s" }),
     savePendingRoute: () => { calls.saved++ },
     replace: url => { calls.replaced.push(url) },
     showLogin: () => { calls.logins++ },
@@ -43,7 +44,7 @@ test("a sign-in notice or the password form stops the redirect, preventing loops
   }
 })
 
-test("deployments without accounts-mode SSO fall back to the sign-in screen", async () => {
+test("deployments without automatic SSO fall back to the sign-in screen", async () => {
   for (const options of [
     undefined,
     { ...ssoOptions, ssoSignIn: false },
@@ -54,6 +55,23 @@ test("deployments without accounts-mode SSO fall back to the sign-in screen", as
     assert.deepEqual(calls.replaced, [])
     assert.equal(calls.logins, 1)
   }
+})
+
+test("a local workspace starts gateway SSO while hosted gateways still show sign-in", async () => {
+  const options = { ...ssoOptions, mode: "litellm", localWorkspace: true }
+  const { deps, calls } = fakeDeps({ options, startOidcLogin: async () => { throw new Error("wrong sign-in endpoint") } })
+  assert.equal(await recoverEndedSession(deps), true)
+  assert.deepEqual(calls.replaced, ["https://gateway.example.test/authorize?state=s"])
+  assert.equal(calls.logins, 0)
+  assert.equal(straightToSso({ ...options, localWorkspace: false }, ""), false)
+  assert.equal(straightToSso(options, "", true), false)
+  for (const search of ["?signin=failed", "?signin=cancelled", "?signin=signed_out", "?local"]) {
+    assert.equal(straightToSso(options, search, false), false, search)
+  }
+  const failed = fakeDeps({ options, startGatewayLogin: async () => { throw new Error("unavailable") } })
+  assert.equal(await recoverEndedSession(failed.deps), false)
+  assert.equal(failed.calls.logins, 1)
+  assert.deepEqual(failed.calls.replaced, [])
 })
 
 test("a failed sign-in start falls back to the sign-in screen", async () => {

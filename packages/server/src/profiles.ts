@@ -36,6 +36,15 @@ export class ProfileStore {
     })
   }
 
+  /** Saves only an unused name, checked in the same update as the write. */
+  async create(userId: string, name: string, profile: SessionProfile) {
+    return this.update(userId, profiles => {
+      if (Object.hasOwn(profiles, name)) return { result: undefined, changed: false }
+      profiles[name] = profile
+      return { result: profiles, changed: true }
+    })
+  }
+
   async remove(userId: string, name: string) {
     return this.update(userId, profiles => {
       if (!Object.hasOwn(profiles, name)) return { result: undefined, changed: false }

@@ -112,7 +112,7 @@ describe("connector OAuth", () => {
     assert.match(flow.startPath("team.docs v2"), /team\.docs%20v2/)
     await flow.begin("user-1", "team.docs v2")
     assert.equal(calls.authorize[0].serverId, "team.docs v2")
-    await assert.rejects(flow.prepareCard("user-1", "Multiple"), /Connect it from Integrations/)
+    await assert.rejects(flow.prepareCard("user-1", "Multiple"), /Connect it from Connectors/)
   })
 
   it("completes once per state, for the signed-in account only, and stores the credential", async () => {

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="stylesheet" href="shell.css" />
+    <title>Moyai</title>
+  </head>
+  <body>
+    <main>
+      <h1><img src="moyai-mark.svg" alt="" />Moyai</h1>
+      <form data-view="connect" hidden>
+        <label for="address">Your Moyai address</label>
+        <input id="address" placeholder="moyai.example.com" autocomplete="off" autocapitalize="off" spellcheck="false" required />
+        <p class="error" role="alert" hidden></p>
+        <button type="submit">Connect</button>
+      </form>
+      <section data-view="sign-in" hidden>
+        <p>Sign in to <span class="host"></span></p>
+        <button data-action="signIn">Continue in browser</button>
+        <p class="waiting" role="status" hidden>Finish signing in in your browser. Nothing opened? Try again.</p>
+        <button class="quiet" data-action="changeServer">Use another server</button>
+      </section>
+      <section data-view="offline" hidden>
+        <p role="status">Can’t reach <span class="host"></span>. Retrying…</p>
+        <button data-action="retry">Try now</button>
+        <button class="quiet" data-action="changeServer">Use another server</button>
+      </section>
+    </main>
+    <script src="shell.js"></script>
+  </body>
+</html>

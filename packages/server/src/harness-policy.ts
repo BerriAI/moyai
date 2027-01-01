@@ -7,6 +7,25 @@ import type { Store } from "./db/store.js"
 
 export const DISABLED_HARNESSES_KEY = "disabled_harnesses"
 export const HARNESS_SETTINGS_KEY = "harness_settings"
+export const HARNESS_PERMISSIONS_KEY = "harness_permissions"
+
+export const HarnessPermissionsInput = z.object({ allowYolo: z.boolean() }).strict()
+
+/**
+ * Whether harness permission requests may be auto-approved (YOLO). On unless an
+ * administrator turned it off, in which case every session asks before tools run.
+ */
+export async function readYoloAllowed(store: Pick<Store, "getSetting">): Promise<boolean> {
+  return (await store.getSetting(HARNESS_PERMISSIONS_KEY))?.value?.allowYolo !== false
+}
+
+export class YoloDisabledError extends Error {
+  readonly statusCode = 403
+
+  constructor() {
+    super("YOLO mode is disabled by an administrator. Approve each tool request instead.")
+  }
+}
 
 // Caps the admin-provided settings document so a single setting row can never
 // bloat every turn payload sent to runners.
@@ -72,7 +91,8 @@ export async function readHarnessPolicy(store: Store, subject?: HarnessSubject, 
     const teamId = config?.authMode === "proxy" && subject.teamId != null
       ? proxyTeamId(config)
       : grantTeamId ?? (user ? user.teamId : subject.teamId)
-    const role: UserRole = user?.role ?? (subject.isAdmin ? "admin" : "member")
+    // Custom roles are Member plus admin grants, so Member harness rules still bind them.
+    const role: UserRole = (user?.role ?? (subject.isAdmin ? "admin" : "member")) === "admin" ? "admin" : "member"
     for (const rule of roleRules) {
       if (rule.teamId === teamId && rule.role === role) for (const id of rule.disabledHarnessIds) disabled.add(id)
     }

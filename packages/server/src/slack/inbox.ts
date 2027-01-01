@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
+import { SpanStatusCode } from "@opentelemetry/api"
 import type { Store } from "../db/store.js"
-import { getTracer } from "../telemetry.js"
+import { withSpan } from "../telemetry.js"
 import type { ProfileLink, SecretBox, WorkspaceContext } from "../workspace/messages.js"
 import { slackDecision, type SlackEventTelemetry } from "./telemetry.js"
 
@@ -12,6 +13,9 @@ export type SlackCommand =
   | { action: "feedback"; expectations: string }
   | { action: "goal"; op: "status" | "pause" | "resume" | "cancel" }
   | { action: "profile"; op: "list" } | { action: "profile"; op: "apply" | "save" | "delete"; name: string }
+  | { action: "pin"; pinned: boolean }
+  /** `button` marks a press of Slack's own stop button instead of a typed command. */
+  | { action: "stop"; button?: true }
   | { action: "sleep" }
   | { action: "help" }
 
@@ -64,7 +68,7 @@ export function slackMessageId(channel: string, ts: string, managedBotId?: strin
 
 export function slackRequestEvent(request: SlackRequest): SlackEventTelemetry {
   return { ...request.telemetry, installation: request.installation, channel: request.channel, ts: request.ts,
-    eventType: request.isMention ? "app_mention" : "message" }
+    eventType: request.telemetry?.eventType ?? (request.isMention ? "app_mention" : "message") }
 }
 
 async function managedWithdrawal(store: Store, request: SlackRequest): Promise<boolean> {
@@ -192,17 +196,16 @@ export class SlackInbox {
   }
 
   private process(key: string, ticket: Ticket, reason: "received" | "recovered" | "link_confirmed") {
-    void getTracer().startActiveSpan("moyai.slack.inbox.dispatch", async span => {
+    void withSpan("moyai.slack.inbox.dispatch", {}, async span => {
       const event = slackRequestEvent(ticket.request)
       slackDecision(event, "lease_acquired", reason)
       try {
         await this.dispatchTicket(key, ticket, event)
       } catch (error) {
+        span.setStatus({ code: SpanStatusCode.ERROR })
         slackDecision(event, "failed", "dispatch_error", { error })
-      } finally {
-        span.end()
       }
-    })
+    }, { earlyParent: true })
   }
 
   private async dispatchTicket(key: string, ticket: Ticket, event: SlackEventTelemetry) {

@@ -7,6 +7,7 @@ import { verifyCheckpointSignature } from "./checkpoint-auth.js"
 
 const DEFAULT_CHECKPOINT_MAX_BYTES = 1024 ** 3
 export const CHECKPOINT_CHUNK_BYTES = 1024 * 1024
+const READ_BATCH_CHUNKS = 8
 /** Transfers use their own small pool so slow clients cannot take connections from queries and turns. */
 export const CHECKPOINT_MAX_TRANSFERS = 4
 export { CHECKPOINT_TRANSFER_TIMEOUT_MS }
@@ -175,7 +176,7 @@ export class PostgresCheckpointStore {
   }
 
   /** Opens a consistent snapshot of one archive. The returned stream owns the connection until it closes. */
-  async open(key: string): Promise<{ bytes: number; stream: Readable } | undefined> {
+  async open(key: string, timing?: { dbReadMs: number }): Promise<{ bytes: number; stream: Readable } | undefined> {
     let stream: Readable | undefined
     let reason: Error | undefined
     const abort = (err: Error) => {
@@ -216,25 +217,37 @@ export class PostgresCheckpointStore {
       }
       let seq = 0
       let reading = false
+      const queue: Buffer[] = []
       const conn = client
       stream = new Readable({
         read() {
           if (reading) return
+          const next = queue.shift()
+          if (next !== undefined) { this.push(next); return }
           if (seq >= manifest.chunks) { this.push(null); return }
+          const batchStart = seq
+          const batchEnd = Math.min(batchStart + READ_BATCH_CHUNKS, manifest.chunks)
           reading = true
-          conn.query<{ data: Buffer }>(
-            "SELECT data FROM checkpoint_chunks WHERE key = $1 AND generation = $2 AND seq = $3",
-            [key, manifest.generation, seq],
+          const readStarted = performance.now()
+          conn.query<{ seq: number; data: Buffer }>(
+            "SELECT seq, data FROM checkpoint_chunks WHERE key = $1 AND generation = $2 AND seq >= $3 AND seq < $4 ORDER BY seq ASC",
+            [key, manifest.generation, batchStart, batchEnd],
           ).then(result => {
+            if (timing) timing.dbReadMs += performance.now() - readStarted
             reading = false
             if (this.destroyed) return
-            const row = result.rows[0]
-            if (!row) { this.destroy(new Error("Checkpoint is incomplete.")); return }
-            seq++
-            this.push(row.data)
+            const rows = result.rows
+            if (rows.length !== batchEnd - batchStart || rows.some((row, index) => row.seq !== batchStart + index)) {
+              this.destroy(new Error("Checkpoint is incomplete."))
+              return
+            }
+            seq = batchEnd
+            queue.push(...rows.slice(1).map(row => row.data))
+            this.push(rows[0].data)
           }, err => { reading = false; this.destroy(err) })
         },
         destroy(err, callback) {
+          queue.length = 0
           void finish().then(() => callback(err), () => callback(err))
         },
       })
@@ -331,10 +344,20 @@ export function registerPostgresCheckpointRelay(app: FastifyInstance, checkpoint
       if (!verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) return reply.status(401).send(unauthorized)
       if (!validCheckpointKey(req.params.key)) return reply.status(400).send({ error: "Invalid checkpoint key" })
       const started = performance.now()
-      const found = await checkpoints.open(req.params.key)
+      const timing = { dbReadMs: 0, writeWaitMs: 0 }
+      const found = await checkpoints.open(req.params.key, timing)
       if (!found) return reply.status(404).send({ error: "Checkpoint not found" })
+      let drainStarted: number | undefined
+      found.stream.on("pause", () => {
+        if (reply.raw.writableNeedDrain) drainStarted ??= performance.now()
+      })
+      reply.raw.on("drain", () => {
+        if (drainStarted === undefined) return
+        timing.writeWaitMs += performance.now() - drainStarted
+        drainStarted = undefined
+      })
       reply.raw.once("close", () => found.stream.destroy())
-      reply.raw.once("finish", () => console.info("[moyai-checkpoint] served", { key: req.params.key, bytes: found.bytes, durationMs: performance.now() - started }))
+      reply.raw.once("finish", () => console.info("[moyai-checkpoint] served", { key: req.params.key, bytes: found.bytes, durationMs: performance.now() - started, ...timing }))
       return reply.type("application/gzip").header("content-length", found.bytes).send(found.stream)
     })
   })
