@@ -5,6 +5,7 @@ import { captureLinks } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
 import { ImagePreview } from "./ImagePreview"
 import { Markdown } from "./Markdown"
+import { StreamingMarkdown } from "./StreamingMarkdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
 import { Disclosure, SessionActivity, type OpenFile } from "./SessionActivity"
@@ -54,12 +55,17 @@ function MessageTime({ at }: { at: string }) {
 }
 
 // Avoid parsing the entire Markdown history on every streaming update.
-const ResponseText = React.memo(function ResponseText({ text, sessionId, media, finished }: {
+const ResponseText = React.memo(function ResponseText({ text, sessionId, media, finished, streaming }: {
   text: string; sessionId: string; media?: ComputerMedia[]
   /** A finished reply keeps its parsed form for the next time the conversation opens. One still streaming changes with every word. */
   finished: boolean
+  /** More text can still arrive, so the blocks already complete are not parsed again with each addition. */
+  streaming: boolean
 }) {
-  return <Markdown text={text} mentions urlTransform={captureLinks(sessionId, media)}
+  // One function for as long as it reads the same media: the parts of a streaming reply are redrawn when it changes.
+  const links = React.useMemo(() => captureLinks(sessionId, media), [sessionId, media])
+  if (streaming) return <StreamingMarkdown text={text} urlTransform={links} />
+  return <Markdown text={text} mentions urlTransform={links}
     reuse={finished ? [sessionId, ...(media ?? []).map(item => item.id)].join(" ") : undefined} />
 })
 
@@ -154,15 +160,21 @@ const row = <Kind extends TranscriptRow["kind"]>(kind: Kind) =>
 const message = (...kinds: SessionEventKind[]) =>
   (item: TranscriptRow): item is MessageRow => item.kind === "message" && (!kinds.length || kinds.includes(item.event.kind))
 
-function event<Row extends TranscriptRow>(id: string, match: EventSlot<Row>["match"], component: EventSlot<Row>["component"]) {
+/** Renderers that draw a row from the row and the view alone. Such a row keeps its element while neither changes. */
+const alone = new WeakSet<object>()
+
+function event<Row extends TranscriptRow>(id: string, match: EventSlot<Row>["match"], component: EventSlot<Row>["component"], keep = true) {
   registerEvent({ id, match, component })
+  if (keep) alone.add(component)
 }
 
-// The built-in rows. The newest renderer that matches a row draws it, so a renderer for any message comes
-// before the ones for a kind of message, and a Slack message after the plain one it is a kind of.
-event("heading", row("heading"), ({ row, view: { bot, session } }) => <MessageHeading row={row} name={bot?.name ?? session.title} bot={bot} />)
-event("byline", row("byline"), () => <MoyaiByline />)
-event("work", row("work"), ({ row, view }) => <TurnWork row={row} draw={view.render} />)
+// The built-in rows. Headings, bylines and a turn's work are made anew with each list of rows, and pages read
+// the rows next to them, so those four are drawn every time. The newest renderer that matches a row draws it,
+// so a renderer for any message comes before the ones for a kind of message, and a Slack message after the
+// plain one it is a kind of.
+event("heading", row("heading"), ({ row, view: { bot, session } }) => <MessageHeading row={row} name={bot?.name ?? session.title} bot={bot} />, false)
+event("byline", row("byline"), () => <MoyaiByline />, false)
+event("work", row("work"), ({ row, view }) => <TurnWork row={row} draw={view.render} />, false)
 event("activity", row("activity"), ({ row: item, view: { active, running, onOpenFile } }) => <SessionActivity
   active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
   reasoningTokens={item.reasoningTokens} running={running && !item.finished} onOpenFile={onOpenFile} />)
@@ -183,7 +195,7 @@ event("page", row("page"), ({ row: item, index, rows, view: { artifactCache, ope
     {pages.map(page => <InlineArtifact key={page.artifactId + page.id} id={page.artifactId} version={page.id} cache={artifactCache}
       selected={page.artifactId === openArtifact} open={() => onOpenArtifact(page.artifactId)} />)}
   </div>
-})
+}, false)
 event("preview", row("preview"), ({ row: item, view: { session, onOpenTab } }) => {
   // A preview opens the live sandbox, which stays with the session owner.
   if (session.sharedBy) return <p className="management-muted">Preview · {item.preview.name}</p>
@@ -205,7 +217,7 @@ event("assistant", message("assistant_message", "assistant_delta", "assistant_se
   const name = String(payload.harnessName ?? harnessNames.get(agentId) ?? agentId)
   return <article className="message assistant-message" aria-label={name}>
     {agentId !== session.harnessId && <small>{name}</small>}
-    <ResponseText sessionId={session.id} media={media} text={text} finished={kind === "assistant_message"} />
+    <ResponseText sessionId={session.id} media={media} text={text} finished={kind === "assistant_message"} streaming={kind === "assistant_delta"} />
     {kind === "assistant_message" && text && item.reasoningTokens && <span className="response-reasoning">
       {item.reasoningTokens.toLocaleString()} reasoning token{item.reasoningTokens === 1 ? "" : "s"}
     </span>}
@@ -309,6 +321,28 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const openTab = React.useRef(onOpenTab)
   React.useLayoutEffect(() => { openTab.current = onOpenTab })
   const openFile = React.useCallback<OpenFile>((file, opener) => openTab.current(workspaceTab(file), opener), [])
+  // The handlers as they are now, read when one is used, so a row drawn earlier never calls an old one.
+  const latest = React.useRef({ onSelectSession, onSendNow })
+  React.useLayoutEffect(() => { latest.current = { onSelectSession, onSendNow } })
+  const [handlers] = React.useState(() => ({
+    onOpenTab: (tab: ArtifactTab, opener: HTMLElement) => openTab.current(tab, opener),
+    onSelectSession: (id: string) => latest.current.onSelectSession(id),
+    onSendNow: (running: string, queued: string) => latest.current.onSendNow?.(running, queued),
+  }))
+  // The computer is polled while a session runs and hands over a new list each time. The same captures keep the
+  // list already in use, so a poll alone draws nothing again.
+  const captured = JSON.stringify(media)
+  const captures = React.useMemo(() => media, [captured])
+
+  // A row that reads the same as last time keeps the element it was drawn with, so React passes over it: a reply
+  // streaming in below does not draw the history above it again on every chunk. `around` is everything in the
+  // view that a row can read and that is not a handler. Any change there draws every row anew.
+  const around = [session, sessions, captures, bot, harnessNames, running, activeRunId, Boolean(onSendNow),
+    followUpRuns?.map(run => run.id).join(" "), openArtifact, new Date().toDateString()]
+  const drawn = React.useRef<{ around: unknown[]; rows: WeakMap<TranscriptRow, { node: React.ReactNode; by: unknown; live: boolean; stopped: boolean }> }>(undefined)
+  if (!drawn.current || drawn.current.around.some((value, index) => value !== around[index])) drawn.current = { around, rows: new WeakMap() }
+  // Held by this render's rows, so a turn that draws its steps later still files them with the view they were drawn from.
+  const keptRows = drawn.current.rows
 
   function jump() {
     const node = viewport.current
@@ -354,12 +388,23 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   }
 
   const view: TranscriptView = {
-    session, sessions, bot, media, running, active, activeRunId, followUpRuns, harnessNames, stopped, artifactCache, openArtifact,
-    render: renderRow, onOpenFile: openFile, onOpenTab, onOpenArtifact, onSelectSession, onSendNow,
+    session, sessions, bot, media: captures, running, active, activeRunId, followUpRuns, harnessNames, stopped, artifactCache, openArtifact,
+    render: renderRow, onOpenFile: openFile, onOpenTab: handlers.onOpenTab, onOpenArtifact, onSelectSession: handlers.onSelectSession,
+    onSendNow: onSendNow && handlers.onSendNow,
   }
   function renderRow(item: TranscriptRow, index: number, items: TranscriptRow[]): React.ReactNode {
     const Row = eventSlot(item)?.component
-    return Row && <Row key={rowKey(item)} row={item} index={index} rows={items} view={view} />
+    if (!Row) return undefined
+    const draw = () => <Row key={rowKey(item)} row={item} index={index} rows={items} view={view} />
+    if (!alone.has(Row)) return draw()
+    // Besides `around`, a row reads whether it is the live activity and whether it is the reply a stopped turn ended on.
+    const live = item === active
+    const isStopped = item.kind === "message" && stopped.has(item.event.id)
+    const kept = keptRows.get(item)
+    if (kept && kept.by === Row && kept.live === live && kept.stopped === isStopped) return kept.node
+    const node = draw()
+    keptRows.set(item, { node, by: Row, live, stopped: isStopped })
+    return node
   }
 
   const waiting = live && !active && (queued || !streaming) && !compactionStartedAt

@@ -52,7 +52,7 @@ html[data-theme="light"] .session-details { box-shadow: var(--ui-shadow); border
 .session-details .session-git-note { padding: 2px 10px 6px 36px; font-size: 12px; line-height: 1.4; color: var(--ui-muted); }
 .details-harness { position: relative; display: inline-flex; flex: none; }
 .details-harness::after {
-  content: ""; position: absolute; right: -3px; bottom: -3px; width: 8px; height: 8px; border-radius: 50%;
+  content: ""; position: absolute; right: -3px; bottom: -3px; box-sizing: border-box; width: 8px; height: 8px; border-radius: 50%;
   border: 2px solid var(--ui-background); background: var(--ui-muted);
 }
 .details-harness[data-status="running"]::after { background: var(--ui-accent); }

@@ -25,6 +25,9 @@ const queryTimers = {
   setInterval: (run: () => void, delay?: number) => setInterval(run, delay), clearInterval: (id?: NodeJS.Timeout) => clearInterval(id),
 }
 
+// The dev server behind a test's window, for a test that asks which modules were loaded.
+const testServers = new WeakMap<object, Awaited<ReturnType<typeof createServer>>>()
+
 async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   // The app reads the phone width once, as it loads.
@@ -48,6 +51,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   window.HTMLElement.prototype.scrollIntoView = () => {}
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   cleanup.push(() => server.close())
+  testServers.set(window, server)
   const { SessionView, preloadPromptInput } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
   const { BotsHome, BotSidebar } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
@@ -703,6 +707,101 @@ test("history arriving above keeps the reader's place when the page has moved th
   const added = drawn() - latest
   assert.ok(added > 0)
   assert.equal(viewport().scrollTop, 1000 + added * 100)
+})
+
+test("a reply streaming in is drawn in parts, leaves the rows above it alone, and ends as one parsed reply", async t => {
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "streaming", userId: "alex", title: "Streaming", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "running", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  let seq = 0
+  const event = (runId: string, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent =>
+    ({ id: `event-${++seq}`, sessionId: session.id, runId, seq, createdAt: now, kind, payload })
+  // One timeline that events are added to, as a live session has: a row that did not change stays the same object.
+  const timeline = createSessionTimeline([
+    event("earlier", "user_message", { text: "First question" }), event("earlier", "assistant_message", { text: "First answer." }),
+    event("earlier", "task_result", { taskId: "child", title: "Side task", status: "completed" }),
+    event("live", "user_message", { text: "Second question" }),
+    event("live", "assistant_delta", { text: "## Plan\n\nThe first paragraph is complete.\n\n- one\n- two\n\nThe second para" }),
+  ])
+  // Drawing the side task's row asks whether its session is listed, so this counts how often that row is drawn.
+  let taskRowsDrawn = 0
+  const listed = (sessions: Session[]) => Object.assign(sessions, { some: (...args: Parameters<Session[]["some"]>) => { taskRowsDrawn++; return Array.prototype.some.apply(sessions, args) } })
+  const sessions = listed([session])
+  const harnesses: HarnessEntry[] = []
+  const draw = async (list = sessions) => {
+    await render(false, session, harnesses, undefined, list, { timeline: timeline.snapshot() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  }
+  await draw()
+  const reply = () => [...container.querySelectorAll(".assistant-message")].at(-1)!
+  const blocks = () => [...reply().querySelectorAll(":scope > * > .markdown > *, :scope > .markdown > *")].map(block => block.outerHTML)
+  assert.ok(reply().querySelector(".markdown-stream"), "a reply that is still arriving is drawn in parts")
+  const heading = reply().querySelector("h2")!
+  const firstAnswer = container.querySelector(".assistant-message .markdown")!
+  assert.equal(container.querySelector(".task-notice")!.tagName, "DIV")
+
+  taskRowsDrawn = 0
+  timeline.append(event("live", "assistant_delta", { text: "graph grows.\n\n```ts\nconst a = 1\n" }))
+  await draw()
+  assert.equal(taskRowsDrawn, 0, "a row above the streaming reply is not drawn again when more text arrives")
+  assert.ok(reply().querySelectorAll(".markdown-stream > .markdown").length > 1, "finished blocks sit in parts of their own")
+  assert.ok(reply().querySelector("h2") === heading, "a finished block keeps its element")
+  assert.ok(container.querySelector(".assistant-message .markdown") === firstAnswer)
+  const streamed = blocks()
+  assert.deepEqual(streamed.map(block => block.match(/^<(\w+)/)![1]), ["h2", "p", "ul", "p", "figure"])
+
+  // What a row reads from outside itself still reaches it: once the side task's session is listed, its row opens it.
+  await draw(listed([session, { ...session, id: "child" }]))
+  assert.equal(container.querySelector(".task-notice")!.tagName, "BUTTON")
+
+  timeline.append(event("live", "assistant_delta", { text: "```\n" }))
+  timeline.append(event("live", "assistant_message", {
+    text: "## Plan\n\nThe first paragraph is complete.\n\n- one\n- two\n\nThe second paragraph grows.\n\n```ts\nconst a = 1\n```\n" }))
+  await draw()
+  assert.equal(container.querySelectorAll(".markdown-stream").length, 0, "the finished reply is one parsed text again")
+  assert.deepEqual(blocks(), streamed, "and reads exactly as it did while it streamed")
+})
+
+test("a computer poll that brings the same captures draws no row again, and a new capture reaches the rows", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  const { createRoot } = await import("react-dom/client")
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "polled", userId: "alex", title: "Polled", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "running", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const event = (seq: number, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent =>
+    ({ id: `event-${seq}`, sessionId: session.id, runId: "run", seq, createdAt: now, kind, payload })
+  const timeline = createSessionTimeline([
+    event(1, "user_message", { text: "Take a screenshot" }), event(2, "task_result", { taskId: "child", title: "Side task", status: "completed" }),
+    event(3, "assistant_delta", { text: "Here it is: [the capture](sandbox:/tmp/captures/shot.png)" }),
+  ])
+  // Drawing the side task's row asks whether its session is listed, so this counts how often that row is drawn.
+  let taskRowsDrawn = 0
+  const sessions = Object.assign([session], { some: (...args: Parameters<Session[]["some"]>) => { taskRowsDrawn++; return Array.prototype.some.apply([session], args) } })
+  const harnesses: HarnessEntry[] = []
+  type Media = NonNullable<React.ComponentProps<typeof Transcript>["media"]>
+  // Each poll parses its own response, so the list and everything in it are new objects every time.
+  const poll = (...ids: string[]): Media => ids.map(id => ({ id, kind: "screenshot", createdAt: now }))
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  const draw = (media: Media) => act(async () => root.render(React.createElement(Transcript, {
+    session, sessions, timeline: timeline.snapshot(), approvals: [], harnesses, media, running: true,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  })))
+  await draw(poll("earlier"))
+  const link = () => host.querySelector(".assistant-message a")!.getAttribute("href")
+  assert.equal(link(), null, "a capture that was not saved links nowhere")
+  taskRowsDrawn = 0
+  await draw(poll("earlier"))
+  assert.equal(taskRowsDrawn, 0)
+  await draw(poll("earlier", "shot"))
+  assert.equal(taskRowsDrawn, 1, "a new capture draws the rows again")
+  assert.match(link()!, /\/computer\/media\/shot$/)
+  await act(async () => root.unmount())
 })
 
 test("a finished turn draws its steps only when its row is opened, and a running turn keeps its current step in view", async t => {
@@ -3219,6 +3318,72 @@ test("Settings groups the same authorized sections in the sidebar and mobile pic
   assert.deepEqual(sidebarGroups(), expectedGroups.slice(0, 2))
   assert.deepEqual(pickerGroups(), expectedGroups.slice(0, 2))
   assert.equal(picker().value, "profile")
+})
+
+test("Settings leaves the Usage and Administration code out of what Profile loads, and fetches it once the page is idle", async t => {
+  const { renderSettings, renderProfiles, container, window } = await sessionView(t)
+  const server = testServers.get(window)!
+  // Every section here draws its heading before its data, so a failed read is enough.
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Unavailable" }, { status: 503 }))
+  const idle: Array<(() => void) | undefined> = []
+  Object.assign(window, {
+    requestIdleCallback: (run: () => void) => idle.push(run) - 1,
+    cancelIdleCallback: (id: number) => { idle[id] = undefined },
+  })
+  const sections = ["UsageAnalyticsPanel", "HarnessSettings", "GatewayModelsCard", "WorkloadIdentitySettings"]
+  const loaded = async () => (await Promise.all(sections.map(async file =>
+    (await server.moduleGraph.getModuleByUrl(`/components/${file}.tsx`, true))?.ssrModule ? file : null))).filter(Boolean)
+  const shown = async (heading: string) => {
+    for (let tries = 0; tries < 200 && ![...container.querySelectorAll("h1, h2")].some(node => node.textContent === heading); tries++) {
+      await act(() => new Promise(resolve => setTimeout(resolve, 10)))
+    }
+    return [...container.querySelectorAll("h1, h2")].some(node => node.textContent === heading)
+  }
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "accounts" } as const
+  const props = { section: "profile" as const, onSelectSection: () => {} }
+
+  await renderSettings({ ...props, account })
+  assert.equal(container.querySelector("h1")?.textContent, "Profile")
+  assert.deepEqual(await loaded(), [], "Profile draws without the code of any other section")
+  assert.equal(idle.length, 1, "of those sections a member can open only Usage, so only that is fetched ahead")
+
+  // An old link to a section a member may not open lands on Profile without waiting for that section's code.
+  await renderSettings({ ...props, account, section: "harnesses" })
+  assert.equal(container.querySelector("h1")?.textContent, "Profile")
+  assert.deepEqual(await loaded(), [])
+
+  // Settings opened straight on a section waits for its code before it draws, so no loading line shows inside it.
+  const admin = { ...account, role: "admin" } as const
+  let loadingLines = 0
+  const watch = new window.MutationObserver(() => { if (/Loading settings/.test(container.textContent ?? "")) loadingLines++ })
+  await renderProfiles()
+  watch.observe(container, { childList: true, subtree: true, characterData: true })
+  await renderSettings({ ...props, account: admin, section: "session-execution" })
+  assert.ok(await shown("Session execution"))
+  assert.equal(container.querySelector('header [aria-current="page"]')?.textContent, "Session execution")
+  assert.equal(loadingLines, 0)
+  watch.disconnect()
+
+  // Switching to a section before its code arrives keeps the page frame and says it is loading.
+  await renderSettings({ ...props, account: admin, section: "security-privacy" })
+  assert.equal(container.querySelector('header [aria-current="page"]')?.textContent, "Security & privacy")
+  assert.equal(container.querySelector("h1")?.textContent, "Security & privacy")
+  assert.ok(await shown("Cloud access"))
+
+  await renderSettings({ ...props, account: admin })
+  assert.deepEqual(await loaded(), ["WorkloadIdentitySettings"], "only the section that was opened")
+  assert.equal(idle.filter(Boolean).length, 4, "an admin's other four sections wait for the page to be idle")
+  for (const run of idle) run?.()
+  for (let tries = 0; tries < 200 && (await loaded()).length < sections.length; tries++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(await loaded(), sections)
+
+  // Fetched ahead, a section opens in the same render. The loading line is never drawn, not even for a moment.
+  watch.observe(container, { childList: true, subtree: true, characterData: true })
+  await renderSettings({ ...props, account: admin, section: "harnesses" })
+  await act(() => new Promise(resolve => setTimeout(resolve, 20)))
+  watch.disconnect()
+  assert.equal(container.querySelector("h1")?.textContent, "Coding harnesses")
+  assert.equal(loadingLines, 0)
 })
 
 test("clicking the current People & access sidebar item leaves the tab open", async t => {

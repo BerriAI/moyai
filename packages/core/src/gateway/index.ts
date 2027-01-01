@@ -1,3 +1,4 @@
+export { GatewayClient, type GatewayClientOptions } from "./client.js"
 export { gatewayBearerExpiry, readGatewayErrorText, sanitizeGatewayError } from "./errors.js"
 export { gatewayIdentityHeaders, isDirectProvider, type GatewayIdentityOptions } from "./identity.js"
 export { InferenceKeys } from "./inference-keys.js"

@@ -38,6 +38,7 @@ import {
   ConnectorsPanel,
   OutcomeDetailPanel,
 } from "./components/Panels"
+import { pacedFrames } from "./streamPacing"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
@@ -60,6 +61,7 @@ import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
+import { lazyChunk } from "./lazyChunk"
 import { installPressFeedback } from "./press"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 import { useLatestHandlers, withLatestHandlers } from "./latestHandlers"
@@ -77,7 +79,7 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
   return apps
 }
 
-const Settings = React.lazy(() => import("./components/Settings"))
+const Settings = lazyChunk(() => import("./components/Settings").then(module => module.default))
 // App builds most handlers on every render, and any of its state changing renders it. These two hold the
 // session list and the conversation, so they redraw only when data they are given changes.
 const AppSidebar = withLatestHandlers(Sidebar)
@@ -120,6 +122,9 @@ function App({ account, onAccountChange }: {
     navigate: navigateRoute,
   } = useAppRoute(workspaceApps)
   usePageUsage(route)
+  // Settings is one tap from every page, so its code is fetched while the page is idle instead of on that tap.
+  const signedIn = Boolean(account)
+  React.useEffect(() => { if (signedIn) return Settings.preloadWhenIdle() }, [signedIn])
   const routeRef = React.useRef(route)
   routeRef.current = route
   const activeTab = route.tab
@@ -630,6 +635,7 @@ function App({ account, onAccountChange }: {
 
     const initial = newSession.current
     newSession.current = null
+    const frames = pacedFrames()
     const transcript = openSessionTranscript({
       id: activeSessionId,
       cache: transcriptCache,
@@ -637,8 +643,8 @@ function App({ account, onAccountChange }: {
       revision: { issued: sessionRefreshRef, applied: appliedSessionRevision },
       getSession: api.getSession,
       subscribe: subscribeSessionEvents,
-      requestFrame: (callback) => requestAnimationFrame(callback),
-      cancelFrame: (handle) => cancelAnimationFrame(handle),
+      requestFrame: frames.request,
+      cancelFrame: frames.cancel,
       onLoaded: (detail) => {
         setSessionLoadError("")
         applySessionState(detail)
@@ -970,10 +976,14 @@ function App({ account, onAccountChange }: {
     },
   }))
   const listed = sessions.find(item => item.id === activeSession?.id)
-  // Only the sidebar response includes pull request summaries, and it is also the
-  // live source for titles: agent renames update it without setting titleEdited.
-  const viewedSession = React.useMemo(() => activeSession && listed ? {
-    ...activeSession, pullRequests: listed.pullRequests, title: listed.title, titleEdited: listed.titleEdited,
+  // One object until one of its sources changes, so what is drawn from the session is not drawn again on every render.
+  const shownSession = React.useMemo(() => activeSession && listed ? {
+    ...activeSession,
+    // Only the sidebar response includes pull request summaries, and it is also the
+    // live source for titles: agent renames update it without setting titleEdited.
+    pullRequests: listed.pullRequests,
+    title: listed.title,
+    titleEdited: listed.titleEdited,
   } : activeSession, [activeSession, listed])
   const runQueueStates = timeline.runQueueStates
   const followUpRuns = React.useMemo(() => activeSessionId ? computeFollowUpRuns(runs, activeSessionId, runQueueStates) : undefined,
@@ -1111,7 +1121,7 @@ function App({ account, onAccountChange }: {
             slackChannelName={channelName}
             slackDestination={slackDestination}
             slackReplies={repliesShared}
-            session={viewedSession}
+            session={shownSession}
             sessions={sessions}
             timeline={timeline}
             approvals={approvals}
