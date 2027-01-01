@@ -1,12 +1,14 @@
-import type { Session, SessionEvent } from "@moyai/shared"
+import type { Run, Session, SessionEvent } from "@moyai/shared"
 
-/** What a call is told about its session. The conversation is the harness's own history: requests and answers. */
+/** What a call is told about its session. */
 export type TalkBriefInput = {
   session: Pick<Session, "title" | "status"> & { needsYou?: string | null }
-  /** Requests and answers, oldest first. Anything else is ignored. */
-  events: Array<Pick<SessionEvent, "kind" | "payload">>
+  /** The session's events, oldest first. Only the conversation in them is used: requests, answers and failed turns. */
+  events: Array<Pick<SessionEvent, "kind" | "payload"> & { runId?: string | null }>
   /** The request that started the session, for when `events` no longer reaches back that far. */
   first?: string
+  /** The turns that have not finished, oldest first: the one being worked on and any queued behind it. */
+  runs?: Array<Pick<Run, "id" | "status">>
   pullRequests?: Array<{ repository: string; prNumber: number; status: string }>
 }
 
@@ -29,39 +31,54 @@ const line = (text: unknown, max: number) => {
   return flat.length > max ? `${flat.slice(0, max).trimEnd()}…` : flat
 }
 
+type Said = { who: "Person" | "Automatic" | "Me" | "Failed"; text: string; runId?: string | null }
+const QUEUED = 3
+
 /**
  * The session as the voice should remember it: what it is, what state the work is in, and the last few
  * requests with their answers. Written in the first person because the voice speaks as the agent.
  * Everything a person or a tool wrote sits inside the fence, flattened to one line each.
+ * The conversation is what `read_session` shows of a session: messages with words, and turns that failed.
  */
-export function talkBrief({ session, events, first, pullRequests = [] }: TalkBriefInput): string {
-  const said = events.flatMap(({ kind, payload }) => {
-    if (kind !== "user_message" && kind !== "assistant_message") return []
-    return typeof payload.text === "string" && payload.text.trim() ? [{ mine: kind === "assistant_message", text: payload.text }] : []
+export function talkBrief({ session, events, first, runs = [], pullRequests = [] }: TalkBriefInput): string {
+  const said = events.flatMap(({ kind, payload, runId }): Said[] => {
+    const text = kind === "error" ? payload.message : payload.text
+    if (typeof text !== "string" || !text.trim()) return []
+    // A wake or a delegated result the platform queued is not something the person asked.
+    if (kind === "user_message") return [{ who: payload.automatic === true || payload.scheduled === true || payload.background === true ? "Automatic" : "Person", text, runId }]
+    return kind === "assistant_message" ? [{ who: "Me", text, runId }] : kind === "error" ? [{ who: "Failed", text, runId }] : []
   })
+  const asks = (entry: Said) => entry.who === "Person" || entry.who === "Automatic"
+  const named = (entry?: Said) => !entry ? "a request"
+    : `${entry.who === "Automatic" ? "an automatic follow-up, " : ""}"${line(entry.text, OLDER)}"`
+  const requestOf = (run: { id: string }) => said.findLast(entry => entry.runId === run.id && asks(entry))
+  // A request sent while another is running is in the conversation already, but it is queued, not being worked on.
+  const busy = session.status === "running" || session.status === "allocating" || session.status === "waiting_approval"
+  const active = runs.find(run => run.status !== "queued") ?? (busy ? runs[0] : undefined)
+  const current = active ? requestOf(active) : busy ? said.findLast(asks) : undefined
+  const queued = runs.filter(run => run !== active).flatMap(run => requestOf(run) ?? []).slice(0, QUEUED)
   const last = said.at(-1)
-  const asked = said.findLast(entry => !entry.mine)
-  const request = asked ? `"${line(asked.text, OLDER)}"` : "a request"
-  const state = session.status === "waiting_approval"
-    ? `I have stopped in the middle of ${request} and am waiting for the person to approve or deny an action on their screen.`
-    : session.status === "running" || session.status === "allocating"
-      ? `I am working right now on ${request}. It is not finished.`
+  const state = active?.status === "waiting_approval" || session.status === "waiting_approval"
+    ? `I have stopped in the middle of ${named(current)} and am waiting for the person to approve or deny an action on their screen.`
+    : active || busy ? `I am working right now on ${named(current)}. It is not finished.`
       : !last ? "Nothing has been asked in this session yet."
-      : last.mine ? "I am not working right now. My last answer below is where we are."
+      : last.who === "Me" ? "I am not working right now. My last answer below is where we are."
+      : last.who === "Failed" ? "I am not working right now. My last turn failed, as the end of the conversation below shows."
       : "I am not working right now. The last request has no answer from me on record, so it may have failed or been stopped."
   const head = [
     `Session: ${line(session.title, 120) || "Untitled"}`,
     `State: ${state}`,
+    ...(queued.length ? [`Queued behind it, not started: ${queued.map(named).join("; ")}`] : []),
     ...(session.needsYou ? [`Waiting on the person for: ${line(session.needsYou, 200)}`] : []),
     ...pullRequests.slice(0, PULL_REQUESTS).map(pr => `Pull request ${pr.prNumber} in ${line(pr.repository, 80)}: ${line(pr.status, 20)}`),
   ]
-  const opening = line(first ?? said.find(entry => !entry.mine)?.text, OLDER)
+  const opening = line(first ?? said.find(entry => entry.who === "Person")?.text, OLDER)
   // Newest first, so when the cap is reached it is the oldest that goes.
   const shown: string[] = []
   let room = TALK_BRIEF_CHARS - head.join("\n").length - opening.length - 200
   let answers = 0
   for (const entry of said.slice(-MESSAGES).reverse()) {
-    const text = `${entry.mine ? "Me" : "Person"}: ${line(entry.text, entry.mine && answers++ === 0 ? NEWEST : OLDER)}`
+    const text = `${entry.who}: ${line(entry.text, entry.who === "Me" && answers++ === 0 ? NEWEST : OLDER)}`
     if (text.length > room) break
     room -= text.length + 1
     shown.unshift(text)

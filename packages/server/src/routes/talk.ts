@@ -7,7 +7,6 @@ import { allowsAdminRoute } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { conversationKinds } from "../runtime/lifecycle.js"
 import { talkBrief } from "../runtime/talk-brief.js"
 import { talkSession } from "../runtime/talk.js"
 
@@ -19,8 +18,10 @@ const SpeechInput = z.object({ talkModel: Model, dictationModel: Model }).strict
 const USED_WRITE_MS = 500
 // About ten minutes of compressed speech.
 const RECORDING_BYTES = 12 * 1024 * 1024
-// How much of the conversation is read to brief a call, newest first. The brief itself is far smaller.
-const BRIEF_READ_CHARS = 12_000
+// How many of the newest turns are read to brief a call. The brief itself keeps less.
+const BRIEF_TURNS = 8
+// How long a call waits for its brief. Past this it starts as it did before there was one.
+const BRIEF_WAIT_MS = 1500
 // The request that started a session is among its first events.
 const FIRST_EVENTS = 20
 
@@ -30,7 +31,7 @@ const FIRST_EVENTS = 20
  * Work still goes through the session's own message route, so nothing here can start or steer a turn.
  */
 export function registerTalkRoutes(
-  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting" | "initSetting" | "getUser" | "findUserByGrant" | "recentTranscript" | "listEvents" | "listSessionPullRequests">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
+  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting" | "initSetting" | "getUser" | "findUserByGrant" | "listEvents" | "listRuns" | "turnStart" | "listSessionPullRequests">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
 ) {
   const limited = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }
   // An admin's choice wins. Left blank, the gateway's own model list decides, so nothing has to be set.
@@ -81,19 +82,29 @@ export function registerTalkRoutes(
   app.get(settingsPath, settings)
   app.put(settingsPath, settings)
 
-  // What the voice is told about the session it speaks for: the harness's own history, cut down. A call still
-  // starts when this cannot be read, knowing only the title.
+  // What the voice is told about the session it speaks for. Only the newest turns are read, however long the
+  // session is, and a call never depends on it: one that cannot be read in time starts knowing only the title.
+  const read = async (session: Session) => {
+    const [runs, opening, pullRequests] = await Promise.all([
+      store.listRuns(session.id), store.listEvents(session.id, 0, FIRST_EVENTS), store.listSessionPullRequests([session.id]),
+    ])
+    const oldest = runs[BRIEF_TURNS - 1]
+    const from = oldest ? (await store.turnStart(session.id, oldest.id))?.seq ?? 1 : 1
+    const events = from <= 1 && opening.length < FIRST_EVENTS ? opening : await store.listEvents(session.id, from - 1)
+    const asked = opening.find(event => event.kind === "user_message" && !event.payload.automatic)?.payload.text
+    return talkBrief({
+      session, events, pullRequests, first: typeof asked === "string" ? asked : undefined,
+      // Newest first from the store. The brief wants the one being worked on before those queued behind it.
+      runs: runs.filter(run => !run.finishedAt).reverse(),
+    })
+  }
   const brief = async (session: Session) => {
+    let deadline: NodeJS.Timeout | undefined
+    const late = new Promise<undefined>(resolve => { deadline = setTimeout(() => resolve(undefined), BRIEF_WAIT_MS) })
     try {
-      const [recent, first, pullRequests] = await Promise.all([
-        store.recentTranscript(session.id, 2 ** 31 - 1, conversationKinds, BRIEF_READ_CHARS, "history"),
-        store.listEvents(session.id, 0, FIRST_EVENTS),
-        store.listSessionPullRequests([session.id]),
-      ])
-      const opening = first.find(event => event.kind === "user_message")?.payload.text
-      return talkBrief({ session, events: recent.events, first: typeof opening === "string" ? opening : undefined, pullRequests })
-    } catch {
-      return undefined
+      return await Promise.race([read(session).catch(() => undefined), late])
+    } finally {
+      clearTimeout(deadline)
     }
   }
 

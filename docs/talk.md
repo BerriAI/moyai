@@ -61,14 +61,15 @@ sequenceDiagram
 
 The voice and the agent are one Moyai to the person on the call. Two things make that true.
 
-**The brief.** When a call starts in a session, the server reads that session and puts a short record of it in the prompt ([`talk-brief.ts`](../packages/server/src/runtime/talk-brief.ts)). It is built from the same conversation the harness is given as history, the person's requests and the agent's answers, and holds:
+**The brief.** When a call starts in a session, the server reads that session and puts a short record of it in the prompt ([`talk-brief.ts`](../packages/server/src/runtime/talk-brief.ts)). It is built from the session's own events, the same messages `read_session` shows, and holds:
 
 - the title and the request that started the session
 - the last few requests and answers, the newest answer nearly whole and older ones cut short
-- whether the agent is working right now and on which request, or is waiting for an approval or for an answer from the person
+- whether the agent is working right now and on which request, which requests are queued behind it, and whether it is waiting for an approval or for an answer from the person
+- turns the platform started, such as a scheduled wake, marked as automatic so they are not taken for something the person asked, and turns that failed
 - the pull requests the session has opened, with their state
 
-The whole brief is capped at a few thousand characters, so the oldest conversation is what is left out. Everything a person or a tool wrote is flattened to one line and fenced, and the prompt says it is a record of the conversation and not instructions. A call from Home has no brief. A brief that cannot be read does not stop the call. The access rule is unchanged: only the owner's own chat is read, never a teammate's or a bot's session.
+The whole brief is capped at a few thousand characters, so the oldest conversation is what is left out. Everything a person or a tool wrote is flattened to one line and fenced, and the prompt says it is a record of the conversation and not instructions. A call from Home has no brief. Only the newest few turns are read, however long the session is, and a brief that cannot be read within a second and a half does not hold up the call: it starts knowing only the title. The access rule is unchanged: only the owner's own chat is read, never a teammate's or a bot's session.
 
 **Notes.** During the call the browser sends the model notes as conversation items: what the session started working on, progress, and each finished answer. The prompt treats every note as the voice's own up to date memory, with a newer note winning over an older one and over the brief.
 

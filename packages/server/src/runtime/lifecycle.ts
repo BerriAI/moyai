@@ -355,7 +355,7 @@ const handoffKinds: readonly SessionEventKind[] = [
   "user_message", "assistant_delta", "assistant_message", "tool_call", "tool_result",
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
-export const conversationKinds: readonly SessionEventKind[] = ["user_message", "assistant_message"]
+const conversationKinds: readonly SessionEventKind[] = ["user_message", "assistant_message"]
 // Exported for tests, which shrink the waits; production never mutates this.
 // serverGraceMs keeps a runner that honors progressDeadline the single author
 // of the tool-first notice: the server fallback waits it out before speaking
