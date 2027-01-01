@@ -2027,6 +2027,7 @@ describe("delegated LiteLLM Skills Hub", () => {
     assert.equal(me.json().skillsEnabled, true)
     assert.equal(me.json().gatewaySignIn, true)
     assert.equal(me.json().skillsHubUrl, issuer + "/ui/skills")
+    assert.equal(me.json().gatewayConnected, true)
     assert.equal((await server.app.inject({ url: "/api/skills" })).statusCode, 401)
     const list = await get("?query=team+%26+ops&offset=2")
     assert.deepEqual(list.json(), { skills: [{ ...ref, description: skill.description, visibility: "private", portable: true }], nextOffset: 4 })
