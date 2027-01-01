@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/button"
 import { linkedArtifact, tabHref, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { InlineArtifact, type ArtifactCache } from "./Artifacts"
 import { eventSlot, registerEvent, type EventSlot, type TranscriptView } from "./transcriptEvent"
+import { EARLIER_ROWS, LATEST_ROWS, nextStep } from "./historySteps"
 
 function CopyResponse({ text }: { text: string }) {
   const [result, setResult] = React.useState<"copied" | "error">()
@@ -275,10 +276,6 @@ function rowKey(item: TranscriptRow) {
   return item.kind === "heading" || item.kind === "byline" || item.kind === "work" || item.kind === "activity" ? `${item.kind}-${item.id}` : item.id
 }
 
-/** The rows a conversation draws first, enough to fill a screen, and how many earlier ones each later step adds. */
-const LATEST_ROWS = 3
-const EARLIER_ROWS = 6
-
 interface TranscriptProps {
   session: Session
   sessions: Session[]
@@ -312,14 +309,31 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // Opening a long conversation draws its latest rows at once, since those are the ones on screen.
   // The history above them follows in steps that yield to touches and typing.
   const [skipped, setSkipped] = React.useState(() => Math.max(0, rows.length - LATEST_ROWS))
+  const step = React.useRef({ rows: LATEST_ROWS, began: 0 })
   React.useEffect(() => {
-    if (skipped) React.startTransition(() => setSkipped(count => Math.max(0, count - EARLIER_ROWS)))
+    if (skipped) React.startTransition(() => setSkipped(count => Math.max(0, count - step.current.rows)))
   }, [skipped])
   let start = skipped ? Math.min(skipped, Math.max(0, rows.length - LATEST_ROWS)) : 0
+  // History can also arrive while the conversation is open, as a Slack thread does once it is read. Whatever then
+  // lands above the rows already drawn is held back from this draw and joins the steps, so a long thread never
+  // arrives as one block.
+  const before = React.useRef<{ rows: number; shown: TranscriptRow[] }>({ rows: rows.length, shown: [] })
+  let held = false
+  if (rows.length - before.current.rows > EARLIER_ROWS) {
+    const drawn = new Set(before.current.shown.map(rowKey))
+    const kept = rows.findIndex(row => drawn.has(rowKey(row)))
+    const above = kept < 0 ? Math.max(0, rows.length - LATEST_ROWS) : kept
+    held = above > start + EARLIER_ROWS
+    if (held) start = above
+  }
   // Pages next to each other share one grid, so the drawn part never starts inside such a run: a grid that
   // gained earlier pages would be drawn anew.
   while (start > 0 && rows[start].kind === "page" && rows[start - 1].kind === "page") start--
   const shown = start ? rows.slice(start) : rows
+  React.useLayoutEffect(() => {
+    before.current = { rows: rows.length, shown }
+    if (held) setSkipped(start)
+  })
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
@@ -373,6 +387,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // it moved on screen is how far the view has to follow.
   const body = React.useRef<HTMLDivElement>(null)
   const place = React.useRef<{ row: Element; top: number }>(undefined)
+  React.useLayoutEffect(() => { step.current.began = performance.now() }, [skipped])
   // Measured from the conversation's own box. The page around it can move it without drawing it again, as a notice
   // closing above it does, and that must not be taken for history arriving.
   const offset = (row: Element) => row.getBoundingClientRect().top - (viewport.current?.getBoundingClientRect().top ?? 0)
@@ -393,6 +408,10 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   }, [items, lastUserMessageId, approvals, running, skipped])
 
   React.useLayoutEffect(mark)
+  // By now the step's rows are laid out: keeping the view in place just read where they ended up.
+  React.useLayoutEffect(() => {
+    step.current.rows = nextStep(step.current.rows, performance.now() - step.current.began)
+  }, [skipped])
 
   // Modified clicks keep the browser's own behavior, such as opening a new tab.
   function followArtifact(event: React.MouseEvent<HTMLElement>) {
