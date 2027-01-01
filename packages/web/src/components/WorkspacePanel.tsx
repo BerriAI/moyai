@@ -85,6 +85,7 @@ function WorkspaceChanges({ session, running, completedTurn }: {
   const { id } = session
   // Start from the checkouts the details card already read, so the changes load while the list is read again.
   const [repositories, setRepositories] = React.useState<SessionGitRepository[] | "failed" | undefined>(() => api.knownCheckouts(id))
+  const read = React.useRef(false)
   const [path, setPath] = React.useState("")
   // Results carry the checkout they were read from, so a stale response never renders under another repository.
   const [loaded, setLoaded] = React.useState<{ path: string; files: SessionGitChange[]; truncated: boolean }>()
@@ -98,9 +99,14 @@ function WorkspaceChanges({ session, running, completedTurn }: {
   React.useEffect(() => {
     const controller = new AbortController()
     void api.sessionGit(id, controller.signal)
-      .then(result => { if (!controller.signal.aborted) setRepositories(result.repositories) })
-      // A failed refresh keeps the last known checkouts; only the first load reports the failure.
-      .catch(() => { if (!controller.signal.aborted) setRepositories(current => Array.isArray(current) ? current : "failed") })
+      .then(result => {
+        if (controller.signal.aborted) return
+        read.current = true
+        setRepositories(result.repositories)
+      })
+      // A failed refresh keeps the last known checkouts; only the first load reports the failure. The list Files
+      // started from is not one it has read, so a first load that fails says so and offers Retry.
+      .catch(() => { if (!controller.signal.aborted) setRepositories(current => read.current && Array.isArray(current) ? current : "failed") })
     return () => controller.abort()
     // The checkout list also resolves pull-request state on GitHub, so the 15s poll leaves it alone.
   }, [id, completedTurn, repositories === "failed" ? refreshedAt : 0])

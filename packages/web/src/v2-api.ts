@@ -192,7 +192,8 @@ export class ApiError extends Error {
 
 // The checkouts each session last reported. The details card reads them before Files opens, so Files can ask for
 // the changes at once instead of waiting for the list a second time.
-const knownCheckouts = new Map<string, SessionGitStatus["repositories"]>()
+const knownCheckouts = new Map<string, { asked: number; repositories: SessionGitStatus["repositories"] }>()
+let checkoutReads = 0
 
 // One key per set of attached files, so resending a message never sends them twice.
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
@@ -411,8 +412,10 @@ export const api = {
     ),
   sessionGit: async (id: string, signal?: AbortSignal) => {
     const load = async () => {
+      const asked = ++checkoutReads
       const status = await req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal })
-      knownCheckouts.set(id, status.repositories)
+      // The card and Files can read at the same time. An answer to the earlier question must not replace a later one.
+      if ((knownCheckouts.get(id)?.asked ?? 0) < asked) knownCheckouts.set(id, { asked, repositories: status.repositories })
       return status
     }
     try {
@@ -426,7 +429,7 @@ export const api = {
     }
   },
   /** The checkouts from the last Git status read for this session, if there were any. They can be out of date. */
-  knownCheckouts: (id: string) => knownCheckouts.get(id)?.length ? knownCheckouts.get(id) : undefined,
+  knownCheckouts: (id: string) => knownCheckouts.get(id)?.repositories.length ? knownCheckouts.get(id)!.repositories : undefined,
   sessionGitChanges: (id: string, path: string, signal?: AbortSignal) =>
     req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }),
   sessionGitPatch: async (id: string, path: string, file: string, from?: string, signal?: AbortSignal) => {
@@ -498,8 +501,8 @@ export const api = {
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
   /** Trades a WebRTC offer for the voice model's answer. Without a session the call starts one. */
-  talk: (id: string | undefined, sdp: string) =>
-    req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }) }),
+  talk: (id: string | undefined, sdp: string, signal?: AbortSignal) =>
+    req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }), signal }),
   sendNow: async (sessionId: string, activeRunId: string, queuedRunId: string) => {
     const { ok } = await req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/send-now`, {
       method: "POST",

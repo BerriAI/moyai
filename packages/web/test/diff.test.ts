@@ -160,3 +160,56 @@ it("draws a diff as blocks that say how many lines they hold and how wide the fi
   assert.equal(markup.match(/class="diff-hunk"/g)?.length, 2)
   assert.equal(markup.match(/class="diff-line /g)?.length, 111)
 })
+
+
+it("Files says so when its first read of the checkouts fails, even when it started from the card's list", async t => {
+  const { createRequire } = await import("node:module")
+  const { JSDOM } = createRequire(import.meta.url)("jsdom")
+  const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
+  const cleanup: (() => unknown)[] = [() => window.close()]
+  t.after(async () => { for (const close of cleanup.reverse()) await close() })
+  let gitFails = false
+  const requests: string[] = []
+  const globals = {
+    window, document: window.document, Event: window.Event, Element: window.Element, HTMLElement: window.HTMLElement,
+    Node: window.Node, MutationObserver: window.MutationObserver, IS_REACT_ACT_ENVIRONMENT: true,
+    fetch: async (url: string) => {
+      const path = new URL(url, "http://localhost").pathname
+      requests.push(path)
+      if (path.endsWith("/git/changes")) return Response.json({ files: [{ file: "src/app.ts", status: "modified" }], truncated: false })
+      return gitFails ? Response.json({ error: "down" }, { status: 502 })
+        : Response.json({ repositories: [{ path: "repositories/acme/widgets", repository: "acme/widgets", branch: "main", dirty: true, ahead: null, upstream: null, lastCommit: null }], truncated: false })
+    },
+  }
+  for (const [key, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+    cleanup.push(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key))
+  }
+  const { createServer } = await import("vite")
+  const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true, hmr: false }, appType: "custom" })
+  cleanup.push(() => server.close())
+  const { api } = await server.ssrLoadModule("/v2-api.ts") as typeof import("../src/v2-api")
+  const { WorkspacePanel } = await server.ssrLoadModule("/components/WorkspacePanel.tsx") as typeof import("../src/components/WorkspacePanel")
+  const { act, createElement } = await import("react")
+  const { createRoot } = await import("react-dom/client")
+  // The details card reads the checkouts before Files opens.
+  await api.sessionGit("session-files")
+  gitFails = true
+  requests.length = 0
+  const props = {
+    session: { id: "session-files", sandboxId: "sandbox", status: "idle", writerEpoch: 1 }, timeline: { items: [], files: [] },
+    expanded: false, onExpand() {}, onClose() {}, startInFiles: false, onOpenFile() {}, openTabs: [], onSelectTab() {},
+  } as unknown as Parameters<typeof WorkspacePanel>[0]
+  const root = createRoot(window.document.querySelector("#root")!)
+  cleanup.push(() => act(async () => root.unmount()))
+  await act(async () => root.render(createElement(WorkspacePanel, props)))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  assert.ok(requests.includes("/api/sessions/session-files/git/changes"), "the changes are asked for without waiting for the list")
+  assert.match(window.document.querySelector('[role="alert"]')?.textContent ?? "", /checkouts could not be loaded/)
+  gitFails = false
+  const retry = [...window.document.querySelectorAll("button")].find(button => button.textContent?.includes("Retry"))
+  await act(async () => { retry?.dispatchEvent(new window.MouseEvent("click", { bubbles: true })) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  assert.equal(window.document.querySelector(".workspace-change-file")?.textContent, "src/app.ts", "Retry reads the list again")
+})

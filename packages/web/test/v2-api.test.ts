@@ -96,6 +96,19 @@ test("the checkouts a Git status read found are kept for the Files panel", async
   assert.equal(api.knownCheckouts("another-session"), undefined)
 })
 
+test("a slow answer to an earlier Git status read does not replace a later one's checkouts", async t => {
+  const repository = (path: string) => ({ path, repository: "acme/widgets", branch: "main", dirty: false, ahead: null, upstream: null, lastCommit: null })
+  const answers: ((response: Response) => void)[] = []
+  t.mock.method(globalThis, "fetch", () => new Promise<Response>(resolve => { answers.push(resolve) }))
+  const earlier = api.sessionGit("session-order")
+  const later = api.sessionGit("session-order")
+  answers[1](Response.json({ repositories: [repository("new")], truncated: false }))
+  await later
+  answers[0](Response.json({ repositories: [repository("old")], truncated: false }))
+  assert.deepEqual((await earlier).repositories, [repository("old")], "each caller still gets its own answer")
+  assert.deepEqual(api.knownCheckouts("session-order"), [repository("new")])
+})
+
 function bootRequests(t: TestContext, requests: Record<string, { at: number; response: Promise<Response> }>) {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "window")
   const events: string[] = []
