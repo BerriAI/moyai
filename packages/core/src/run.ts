@@ -31,6 +31,7 @@ const METHOD_NOT_FOUND = -32601
 const EXIT_GRACE_MS = 1000
 /** Events held for a slow reader before core stops reading from the harness. */
 const QUEUE_LIMIT = 1000
+const PARENT_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const
 
 /** Adapters send the useful part of an ACP error in data.details, not in the message. */
 function describe(error: unknown): Error {
@@ -56,10 +57,22 @@ export async function* runTurn(harness: HarnessDefinition, options: RunOptions, 
   const signal = (name: NodeJS.Signals) => {
     try {
       if (child.pid === undefined) return
-      if (process.platform === "win32") child.kill(name)
-      else process.kill(-child.pid, name)
+      if (process.platform !== "win32") process.kill(-child.pid, name)
+      // Windows has no process groups to signal. taskkill /T ends the harness and what it started.
+      else if (name === "SIGKILL") spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" }).on("error", () => {})
+      else child.kill(name)
     } catch { /* already gone */ }
   }
+  // The harness is outside this process's group, so Ctrl-C or an exit here would leave it running.
+  const onExit = () => signal("SIGKILL")
+  const onSignal = (name: NodeJS.Signals) => {
+    signal("SIGKILL")
+    process.off(name, onSignal)
+    // Nobody else handles the signal, so finish what it asked for.
+    if (process.listenerCount(name) === 0) process.kill(process.pid, name)
+  }
+  process.once("exit", onExit)
+  for (const name of PARENT_SIGNALS) process.on(name, onSignal)
   let stderr = ""
   child.stderr.setEncoding("utf8")
   child.stderr.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-STDERR_TAIL) })
@@ -72,11 +85,16 @@ export async function* runTurn(harness: HarnessDefinition, options: RunOptions, 
   let stopped = false
   let wake = () => {}
   let drained = () => {}
+  let held = false
+  let lastOutput = Date.now()
   const push = (event: RunEvent) => { queue.push(event); wake() }
   // A full queue stops this stream, which fills the pipe and makes the harness wait for the reader.
   const paced = new TransformStream<Uint8Array, Uint8Array>({
     async transform(chunk, controller) {
+      held = true
       while (queue.length >= QUEUE_LIMIT && !stopped) await new Promise<void>(resolve => { drained = resolve })
+      held = false
+      lastOutput = Date.now()
       controller.enqueue(chunk)
     },
   })
@@ -87,9 +105,12 @@ export async function* runTurn(harness: HarnessDefinition, options: RunOptions, 
       const fail = () => reject(new Error(
         `Harness '${harness.id}' exited with code ${code ?? killedBy} before the turn finished${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
       ))
-      // Output can trail the exit, so wait for the pipes, but not for long: a worker it left behind can hold them open.
-      child.once("close", fail)
-      setTimeout(fail, EXIT_GRACE_MS).unref()
+      // Its output is complete at "close", and all of it has been read once the connection closes.
+      child.once("close", () => void connection.closed.then(fail))
+      // A worker it left behind can hold the pipes open, so also stop once the output has gone quiet.
+      // A reader that is holding the stream back has not seen the output yet, so that is not quiet.
+      const quiet = () => setTimeout(() => (held || Date.now() - lastOutput < EXIT_GRACE_MS ? quiet() : fail()), EXIT_GRACE_MS).unref()
+      quiet()
     })
   })
 
@@ -144,6 +165,8 @@ export async function* runTurn(harness: HarnessDefinition, options: RunOptions, 
       if (failure) throw failure
     }
   } finally {
+    process.off("exit", onExit)
+    for (const name of PARENT_SIGNALS) process.off(name, onSignal)
     stopped = true
     drained()
     connection.close()
