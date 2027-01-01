@@ -3,7 +3,7 @@ import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
 import { HarnessEntrySchema, RunSchema, SessionSchema, type Run, type Session, type SessionEvent, type SessionGoal } from "@moyai/shared"
 import React, { act } from "react"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string; pretendToBeVisual: boolean }) => { window: Window & typeof globalThis }
