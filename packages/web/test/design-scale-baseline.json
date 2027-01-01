@@ -92,7 +92,7 @@
     "font-size": 12
   },
   "src/components/knowledge.css": {
-    "space": 15,
+    "space": 16,
     "font-weight": 12,
     "font-size": 8,
     "colour": 3
@@ -128,7 +128,7 @@
     "space": 6
   },
   "src/components/session.css": {
-    "space": 51,
+    "space": 57,
     "radius": 11,
     "font-weight": 13,
     "font-size": 4,
