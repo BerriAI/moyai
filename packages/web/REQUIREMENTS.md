@@ -55,6 +55,15 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
 - A finished reply is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer replies have taken its place.
 
+## Speed on this device
+
+- Settings, Profile shows how long this browser took to load, to open each session (split into the request leaving, the network, parsing and drawing, with the payload size and event count), to open the menu and to show a sent message, since the page loaded. It can be copied.
+- It also lists each input and each task that held the page for more than 200 ms, with what the person was doing.
+- The most recent 40 things the person did and the most recent 40 slow inputs and tasks stay in the page's memory. Nothing is sent anywhere.
+- A timing holds numbers and fixed words only: no message text, titles, names, emails or ids.
+- A timing that spans the page being in the background is dropped. What a browser cannot measure is listed as not measured, never shown as zero.
+- Asking for the open session again, as switching tabs does, is not counted as opening it.
+
 ## Navigation
 
 - The URL is the single source of truth for navigation (active tab, session, and settings section); never mirror route state in React `useState` or hand-roll `window.history` sync.

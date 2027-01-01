@@ -34,6 +34,7 @@ import { currentAppearance, setAppearance, subscribeAppearance, type Appearance 
 import { archiveAfterDays, setArchiveAfterDays, subscribeArchiveAfter, type ArchiveAfterDays } from "../archivePreference"
 import { desktop } from "../desktop"
 import { NotificationSettings } from "./NotificationSettings"
+import { SpeedReport } from "./SpeedReport"
 import "./settings.css"
 
 const BUILT_IN_ROLE_LABEL: Record<string, string> = { admin: "Admin", member: "Member" }
@@ -196,6 +197,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
         </header>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "profile" && <AppearanceSettings />}
+        {active === "profile" && <SpeedReport />}
         {active === "profile" && account && <PersonalResponsePreferences key={"preferences:" + account.id} account={account} onAccountChange={onAccountChange} />}
         {active === "personal-credentials" && <>
           <PanelHeader title="Personal credentials" description="Only you can use these credentials in Moyai." />

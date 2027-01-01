@@ -16,6 +16,7 @@ import { setSidebarOpen } from "../sidebarOpenState"
 import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, personalSessions, SessionHistory, sessionBotId, workingFamilies, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
 import { usePhone } from "../phone"
+import { useShellTiming } from "../timing"
 import { BotSidebar } from "./BotsPanel"
 import { botState } from "./botWorkState"
 import { SlackSessions } from "./SlackThread"
@@ -215,6 +216,7 @@ export function Sidebar({
   const [search, setSearch] = React.useState("")
   const mobileScroll = React.useRef<HTMLDivElement>(null)
   const phone = usePhone()
+  useShellTiming(mobileOpen, sessions.length)
   const [paneWidth, setPaneWidth] = React.useState(savedPaneWidth)
   const slack = React.useContext(SlackSessions)
   const [action, setAction] = React.useState<OrganizationAction>()

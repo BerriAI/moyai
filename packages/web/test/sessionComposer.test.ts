@@ -2774,6 +2774,25 @@ test("Settings Profile changes the theme, saves the choice, and follows appearan
   assert.equal(container.querySelector('select[aria-label="Theme"]'), null)
 })
 
+test("Settings Profile shows what this browser timed, ready to copy, and says nothing about the account", async t => {
+  const { renderSettings, container } = await sessionView(t)
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "accounts" } as const
+  await renderSettings({ account, section: "profile", onSelectSection: () => {} })
+  const heading = [...container.querySelectorAll("h2")].find(node => node.textContent === "Speed on this device")
+  const section = heading?.closest("section")
+  assert.ok(section, "Profile has the speed section")
+  const report = section.querySelector("pre")?.textContent ?? ""
+  // Nothing has been timed in this page, and a browser that cannot measure something says so.
+  assert.match(report, /^Moyai speed on this device\n/)
+  assert.match(report, /\nLoad: not measured\n/)
+  assert.match(report, /\nSlowest input under 200 ms\. Over 200 ms: 0 inputs, 0 long tasks\.$/)
+  assert.doesNotMatch(report, /alex/i)
+  assert.ok(section.querySelector('button[aria-label="Copy speed report"]'))
+
+  await renderSettings({ account, section: "connections", onSelectSection: () => {} })
+  assert.equal([...container.querySelectorAll("h2")].some(node => node.textContent === "Speed on this device"), false)
+})
+
 test("The sidebar keeps the theme toggle only when there is no account to open Settings", async t => {
   const { container, renderSidebar, window } = await sessionView(t)
   const root = window.document.documentElement

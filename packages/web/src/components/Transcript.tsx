@@ -19,6 +19,7 @@ import mark from "../assets/moyai-mark.png"
 import { Button } from "@/components/ui/button"
 import { linkedArtifact, tabHref, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { InlineArtifact, type ArtifactCache } from "./Artifacts"
+import { useTranscriptTiming } from "../timing"
 
 function CopyResponse({ text }: { text: string }) {
   const [result, setResult] = React.useState<"copied" | "error">()
@@ -175,6 +176,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   React.useEffect(() => {
     if (skipped) React.startTransition(() => setSkipped(count => Math.max(0, count - EARLIER_ROWS)))
   }, [skipped])
+  useTranscriptTiming(session.id, rows.length, skipped, lastUserMessageId)
   let start = skipped ? Math.min(skipped, Math.max(0, rows.length - LATEST_ROWS)) : 0
   // Pages next to each other share one grid, so the drawn part never starts inside such a run: a grid that
   // gained earlier pages would be drawn anew.
