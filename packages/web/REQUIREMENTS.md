@@ -69,6 +69,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - The composer can be written in as soon as it is drawn. Where skills are on, the mention editor is fetched while the session loads. If it is still on its way, a plain box of the same height takes the words, and the editor takes them over when it arrives, with the caret at their end if the box was being typed in. Drawing a long history does not hold the editor back.
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
+- Those steps start small and double while the page lays each one out in time, up to 24 rows, and shrink after a slow one, so a long conversation is not drawn again once for every six rows. History that lands above what is drawn while the conversation is open, such as a Slack thread once it is read, arrives in the same steps.
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up. The place is kept when the page around the conversation moves it in the meantime.
 - A session's row asks for its session ahead of the click that opens it, one session at a time: a mouse as it presses, a finger as it lifts from a tap. A touch that scrolls or holds asks for nothing, and a request no click follows within two seconds is stopped.
 - A conversation kept from a recent visit draws from the list’s row and the kept messages once the tap has painted, without waiting for the server. Its running state and approvals follow with the server's answer, and a failed answer shows the error and Retry in its place. Bot chats, a teammate's session and a link to an approval wait for the answer. Up to two conversations are kept, each up to about eight million characters.
@@ -83,6 +84,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Only the unfinished end of a reply is parsed when more of it arrives. Blocks that are complete keep their drawn form.
 - What is on screen always equals the text so far parsed once: across open code fences, tables and lists, and once a link or footnote definition arrives. The finished reply is one parsed text.
 - Rows above the reply are not drawn again as it grows.
+- Typing in the message box and a reply arriving do not restyle the conversation already on screen, however long it is.
 - Draws are spaced by what the last one cost, a quarter of a second at most, so a long reply on a slow phone leaves about half of the main thread to touches and typing.
 
 ## Redrawing
