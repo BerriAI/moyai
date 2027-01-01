@@ -159,16 +159,18 @@ test("the held session list is dropped when the sign-in ends", async t => {
 })
 
 test("a whole-list request that hangs does not hold up the next one for good", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout"] })
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
   let release!: () => void
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ folders: [], sessions: [] }))
   await api.listSessions()
   fetch.mock.mockImplementationOnce(() => new Promise<Response>(resolve => { release = () => resolve(Response.json({ folders: [], sessions: [] })) }))
   const hung = api.listSessions()
+  // The wait is measured from when the request went out, not from when a caller started waiting for it.
+  t.mock.timers.tick(20_000)
   const after = api.listSessions()
   await Promise.resolve()
   const before = fetch.mock.callCount()
-  t.mock.timers.tick(29_999)
+  t.mock.timers.tick(9_999)
   await Promise.resolve()
   assert.equal(fetch.mock.callCount(), before)
   t.mock.timers.tick(1)

@@ -54,6 +54,8 @@ export async function refreshSessionDetailAndList(
 
 /** Past this many changed rows one whole-list request is cheaper than naming them. */
 const MAX_ROWS = 20
+/** A large list on a slow phone link can take most of this long. Past it the request is taken for dead. */
+export const LIST_REQUEST_WAIT_MS = 30_000
 
 /**
  * Replaces the named rows of the list with fresh ones. Rows merge into the list the client holds, so a
@@ -115,11 +117,21 @@ export function followSessionList(options: {
   refreshAll: () => Promise<unknown> | undefined
   /** Resolves false when the rows could not be applied and the whole list is needed. */
   refreshRows: (ids: string[]) => Promise<boolean>
+  /** How long one request may hold up the changes behind it. */
+  waitMs?: number
 }) {
   let all = false
   const rows = new Set<string>()
   let waiting: Array<() => void> = []
   let busy = false
+  // A request on a dead connection may never answer. The changes behind it go ahead without it: rows it
+  // answers late are refused because a whole-list request has started since, and a late whole list applies
+  // only while no newer one has been asked for.
+  const within = <T>(work: Promise<T>, late: T) => new Promise<T>(resolve => {
+    const timer = setTimeout(() => resolve(late), options.waitMs ?? LIST_REQUEST_WAIT_MS)
+    const settle = (value: T) => { clearTimeout(timer); resolve(value) }
+    work.then(settle, () => settle(late))
+  })
   const drain = async () => {
     try {
       while (all || rows.size) {
@@ -128,8 +140,8 @@ export function followSessionList(options: {
         all = false
         rows.clear()
         waiting = []
-        const applied = ids !== null && await options.refreshRows(ids).catch(() => false)
-        if (!applied) await Promise.resolve(options.refreshAll()).catch(() => {})
+        const applied = ids !== null && await within(options.refreshRows(ids), false)
+        if (!applied) await within(Promise.resolve(options.refreshAll()), undefined)
         for (const done of carried) done()
       }
     } finally {

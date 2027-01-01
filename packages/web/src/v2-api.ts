@@ -225,9 +225,11 @@ let heldSessionList: { etag: string; list: SessionList } | undefined
 // One whole-list request at a time. A call made while one is out waits for it and then asks with its tag, so
 // two lists never download side by side on a slow link. Calls that wait together share the next request.
 let sessionListOut: Promise<void> | undefined
+let sessionListOutSince = 0
 let sessionListNext: Promise<SessionList> | undefined
-// A request that hangs on a dead connection must not hold up the list for good. A large list on a slow
-// phone link can take most of this long, so waiting less would bring back the side-by-side downloads.
+// A request that hangs on a dead connection must not hold up the list for good, so one that has been out
+// this long is no longer waited for. A large list on a slow phone link can take most of it, and waiting
+// less would bring back the side-by-side downloads.
 const SESSION_LIST_WAIT_MS = 30_000
 let sessionRowsServed = true
 
@@ -236,6 +238,7 @@ function loadSessionList(): Promise<SessionList> {
   let finish!: () => void
   const out = new Promise<void>(resolve => { finish = resolve })
   sessionListOut = out
+  sessionListOutSince = Date.now()
   return send("/api/sessions", held && { headers: { "if-none-match": held.etag } }, true).then(async res => {
     if (res.status === 304 && held) return held.list
     const list = await res.json() as SessionList
@@ -250,7 +253,7 @@ function loadSessionList(): Promise<SessionList> {
 
 function loadSessionListAfter(out: Promise<void>): Promise<SessionList> {
   return new Promise<void>(resolve => {
-    const timer = setTimeout(resolve, SESSION_LIST_WAIT_MS)
+    const timer = setTimeout(resolve, Math.max(0, SESSION_LIST_WAIT_MS - (Date.now() - sessionListOutSince)))
     void out.then(() => { clearTimeout(timer); resolve() })
   }).then(() => {
     sessionListNext = undefined

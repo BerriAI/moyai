@@ -331,6 +331,39 @@ test("a failed whole-list refresh does not stop the next change from being follo
   assert.deepEqual(calls, ["all", "all"])
 })
 
+test("a list request that never answers does not stop later changes from being followed", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const calls: Array<string[] | "all"> = []
+  const never = new Promise<never>(() => {})
+  let rows: Promise<boolean> = never
+  let whole: Promise<void> = never
+  const changed = followSessionList({
+    refreshAll: () => { calls.push("all"); return whole },
+    refreshRows: ids => { calls.push(ids); return rows },
+  })
+  // The phone changed network under this row request: its connection is dead and no error ever comes.
+  const stalled = changed(["a"])
+  void changed(["b"])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [["a"]])
+  t.mock.timers.tick(29_999)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [["a"]])
+  // Past the wait the rows are given up for the whole list, which is dead too.
+  t.mock.timers.tick(1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [["a"], "all"])
+  // The connection works again. The change that arrived meanwhile is followed as soon as the wait is over.
+  rows = Promise.resolve(true)
+  whole = Promise.resolve()
+  t.mock.timers.tick(30_000)
+  await stalled
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [["a"], "all", ["b"]])
+  await changed(null)
+  assert.deepEqual(calls, [["a"], "all", ["b"], "all"])
+})
+
 function heldList(ids: string[], generation = 3) {
   return {
     issued: { current: generation }, applied: { current: generation },
