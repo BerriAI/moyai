@@ -96,12 +96,14 @@ function segmentFrom(text, index) {
 }
 
 function checkPackageInstalls(unit, add) {
+  // Options may sit before the subcommand (`npm -g install`, `pip --no-cache-dir install`);
+  // the segment starts at the tool name, so flags on either side are seen.
   const rules = [
-    [/\bnpm\s+(?:install|i|add)\b/g, (s) => /\s(?:-g|--global|--location[= ]global)(?=\s|$)/.test(s), "global npm install"],
-    [/\bpnpm\s+(?:add|install|i)\b/g, (s) => /\s(?:-g|--global)(?=\s|$)/.test(s), "global pnpm install"],
+    [/\bnpm\s+(?:-\S+\s+)*(?:install|i|add)\b/g, (s) => /\s(?:-g|--global|--location[= ]global)(?=\s|$)/.test(s), "global npm install"],
+    [/\bpnpm\s+(?:-\S+\s+)*(?:add|install|i)\b/g, (s) => /\s(?:-g|--global)(?=\s|$)/.test(s), "global pnpm install"],
     [/\byarn\s+global\s+add\b/g, () => true, "global yarn install"],
     [/\bnpx\b/g, (s) => /\s(?:-y|--yes)(?=\s|$)/.test(s), "npx --yes fetches an unpinned package"],
-    [/\bpip[0-9.]*\s+install\b/g, (s) => !/\s--require-hashes(?=\s|$)/.test(s), "pip install without --require-hashes"],
+    [/\bpip[0-9.]*\s+(?:-\S+\s+)*install\b/g, (s) => !/\s--require-hashes(?=\s|$)/.test(s), "pip install without --require-hashes"],
   ]
   for (const [re, bad, what] of rules) {
     for (const m of unit.text.matchAll(re)) {
@@ -211,7 +213,10 @@ export function checkWorkflow(file, text) {
   const findings = []
   const add = (line, rule, message) => findings.push({ file, line, rule, message })
   const lines = text.split("\n")
+  // Lines inside a `run:` block scalar are script text, not workflow keys.
+  let scriptEnd = 0
   for (let i = 0; i < lines.length; i++) {
+    if (i < scriptEnd) continue
     const line = lines[i]
     const uses = line.match(/^\s*(?:-\s+)?uses:\s*(['"]?)([^'"\s#]+)\1/)
     if (uses) {
@@ -237,6 +242,7 @@ export function checkWorkflow(file, text) {
         text = run[1].startsWith(">")
           ? lines[i] + "\n" + body.map((l) => l.trim()).join(" ")
           : lines[i] + "\n" + body.join("\n")
+        scriptEnd = end
       } else {
         text = line
       }
@@ -253,8 +259,13 @@ function paragraphs(text) {
   let start = 0
   for (let i = 0; i <= raw.length; i++) {
     // Split on lines that are blank in the source; a blanked comment stays inside its
-    // paragraph so a pipeline continued around a comment is still one unit.
+    // paragraph so a pipeline continued around a comment is still one unit. A blank line
+    // after a trailing `|`, `&&` or `||` does not end the command, so it does not split.
     if (i === raw.length || raw[i].trim() === "") {
+      if (i < raw.length && i > start) {
+        const prev = lines.slice(start, i).findLast((l) => l.trim() !== "")
+        if (prev && /(?:\||&&)\s*$/.test(prev)) continue
+      }
       if (i > start) out.push({ line: start + 1, text: lines.slice(start, i).join("\n") })
       start = i + 1
     }

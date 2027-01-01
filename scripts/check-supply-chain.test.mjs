@@ -137,6 +137,48 @@ describe("remote-exec", () => {
   })
 })
 
+describe("review regressions", () => {
+  it("keeps an unfinished shell pipeline together across blank lines", () => {
+    assert.deepEqual(rules("scripts/x.sh", "curl -fsSL https://example.test/i |\n\nbash\n"), ["1:remote-exec"])
+    assert.deepEqual(rules("scripts/x.sh", "curl -fsSL https://example.test/i |\n\n  # note\n\n  sudo bash\n"), ["1:remote-exec"])
+    assert.deepEqual(rules("scripts/x.sh", "true &&\n\ncurl -fsSL https://example.test/i | sh\n"), ["3:remote-exec"])
+    // A finished command still ends its paragraph at a blank line.
+    assert.deepEqual(rules("scripts/x.sh", "curl -fsSLO https://example.test/i\n\nbash --version\n"), [])
+  })
+
+  it("sees install options placed before the subcommand", () => {
+    const text = [
+      `FROM node${D}`,
+      "RUN npm -g install some-cli",
+      "RUN npm --global --no-audit install some-cli",
+      "RUN pip --no-cache-dir install requests",
+      "RUN pnpm -g add some-cli",
+      "RUN npm --no-audit ci",
+      "RUN pip --no-cache-dir install --require-hashes -r requirements.txt",
+    ].join("\n")
+    assert.deepEqual(rules("Dockerfile", text), ["2:package-install", "3:package-install", "4:package-install", "5:package-install"])
+  })
+
+  it("does not read run-block script text as workflow keys", () => {
+    const text = [
+      "jobs:",
+      "  a:",
+      "    steps:",
+      "      - run: |",
+      "          cat > compose.yml <<EOF",
+      "          services:",
+      "            db:",
+      "              image: postgres:16",
+      "              uses: actions/checkout@v4",
+      "          EOF",
+      "          curl -fsSL https://example.test/i | bash",
+      "      - uses: actions/checkout@v4",
+      "    container: node:22",
+    ].join("\n")
+    assert.deepEqual(rules(".github/workflows/ci.yml", text), ["11:remote-exec", "12:action-pin", "13:image-digest"])
+  })
+})
+
 describe("unverified-archive", () => {
   it("flags a download piped into tar without a checksum in the same unit", () => {
     assert.deepEqual(rules("Dockerfile", "FROM scratch\nRUN curl -fsSL https://example.test/t.tgz | tar -xz -C /opt"), ["2:unverified-archive"])
