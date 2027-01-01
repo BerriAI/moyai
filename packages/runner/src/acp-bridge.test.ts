@@ -4117,6 +4117,13 @@ describe("ACP process reuse", () => {
         terminal: { content: content(output("Moyai tool error: onepassword.access_denied\n1Password access was denied for this turn (HTTP 403).")) } },
       { name: "mcp__onepassword__list_onepassword", reason: "onepassword.lookup_failed", errorClass: "onepassword.lookup_failed", httpStatus: undefined,
         terminal: { content: content(output("Moyai tool error: onepassword.lookup_failed\nCould not retrieve the requested 1Password data.")) } },
+      { name: "mcp__litellm__litellm_publish_artifact", reason: "artifact.upstream_error", errorClass: "artifact.upstream_error", httpStatus: 504,
+        terminal: { content: content(output("Moyai tool error: artifact.upstream_error\nLiteLLM could not complete this MCP request (HTTP 504). " +
+          "The publish may or may not have completed, and it was not retried.")) } },
+      { name: "litellm: litellm_publish_files", reason: "artifact.rate_limited", errorClass: "artifact.rate_limited", httpStatus: 429,
+        terminal: { content: content("```\n" + output("Moyai tool error: artifact.rate_limited\nLiteLLM could not complete this MCP request (HTTP 429).") + "\n```") } },
+      { name: "mcp__litellm__litellm_publish_artifact", reason: "artifact.upstream_error", errorClass: "artifact.upstream_error", httpStatus: undefined,
+        terminal: { content: content(output("The page could not be stored. Ask the gateway admin to check artifact storage.")) } },
       { name: "slack_files: send_file", reason: "tool call failed", errorClass: "mcp.tool_failed",
         detail: "Connector did not provide a safe error detail",
         terminal: { content: content(output("Moyai tool error: github.checks_not_found\nNot available.")) } },
