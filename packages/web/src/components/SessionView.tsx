@@ -1,6 +1,6 @@
 import React from "react"
 import { useLocation } from "react-router"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Mic, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
@@ -29,6 +29,8 @@ import { SlackAccess } from "./SlackAccount"
 import { useChatSharing } from "./ChatSurfaceAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
+import { SpeechMissing } from "./Speech"
+import { DictationBar, useDictation } from "./Dictation"
 import "./session.css"
 import "./markdown.css"
 import "../home.css"
@@ -98,6 +100,10 @@ interface SessionViewProps {
   activeRunId?: string | null
   queuesFollowUps?: boolean
   yoloAllowed?: boolean
+  /** Whether the gateway serves each kind of speech. Undefined until known, and then the control stays hidden. */
+  speech?: { talk?: boolean; dictation?: boolean }
+  /** This person may change the gateway's settings, including the speech models. */
+  canManageGateway?: boolean
   followUpRuns?: Array<{ id: string }>
   runningRunId?: string
   compactionStartedAt?: string
@@ -159,6 +165,7 @@ export function SessionView({
   activeRunId = null,
   queuesFollowUps,
   yoloAllowed = true,
+  speech = {},
   followUpRuns,
   runningRunId,
   compactionStartedAt,
@@ -169,7 +176,7 @@ export function SessionView({
   onViewBots, onOpenAutomations, onOpenMenu,
   onOpenOutcome,
   pendingSkill,
-  mentionsEnabled, allowToolChoice, onOpenSlackSettings, isAdmin, onOpenGatewaySettings,
+  mentionsEnabled, allowToolChoice, onOpenSlackSettings, isAdmin, canManageGateway, onOpenGatewaySettings,
   onSkillInserted,
   onManageRepositories,
   onChangeHarness,
@@ -399,6 +406,31 @@ export function SessionView({
     }
   }
 
+  // The control shows as soon as the gateway has answered. Without a model it says who can add one instead of starting.
+  const [missing, setMissing] = React.useState<"talk" | "dictation" | null>(null)
+
+  // Stop leaves the words in the composer to edit. Send sends them, unless a draft is already being written.
+  const dictation = useDictation(async (text, send, wanted) => {
+    setSubmissionError("")
+    // Added after whatever is in the composer right now, which may be newer than this recording.
+    const keep = () => {
+      const { message: held } = composerDraft.get()
+      composerDraft.setMessage({ text: held.text.trim() ? `${held.text.trimEnd()} ${text}` : text, mentions: held.mentions })
+      requestAnimationFrame(() => (editor.current ?? promptRef.current)?.focus())
+    }
+    // Sent only when typing the same words and pressing Send would have sent them. Otherwise they wait in the composer.
+    if (!send || prompt.trim() || uploads.hasFiles || awaitingModels || !acceptsSubmission(text, flags) || composerCommand(text, [], harnesses)) return keep()
+    try {
+      await onSubmitPrompt(text)
+      sent.current = { sessionId: session?.id, text }
+    } catch (error) {
+      // The words are not lost with the failed send, unless the person has discarded them since.
+      if (!wanted()) return
+      keep()
+      throw error
+    }
+  })
+
   const label = session ? "Follow-up message" : "Message"
   const placeholder = !session ? "Describe a task or ask a question…"
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
@@ -436,10 +468,13 @@ export function SessionView({
     {hint && <p className="composer-hint" role="status">{hint}</p>}
     {chatDestination && <p className="composer-hint">Your new messages here{(slackDestination ? slackReplies : sharedInTeams) ? " and Moyai’s replies" : ""} also appear in {chatDestination}.</p>}
     {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
+    {dictation.error && <ErrorNotice>{dictation.error}</ErrorNotice>}
+    {missing && !speech[missing] && <SpeechMissing kind={missing} admin={canManageGateway} onOpenSettings={onOpenGatewaySettings} onDismiss={() => setMissing(null)} />}
     {session?.goal && !shared && <SessionGoal key={session.id} goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
-    <form className="composer" data-rest={phone && session && !composing && !prompt && !uploads.hasFiles || undefined}
+    <form className="composer" data-dictating={dictation.on || undefined} data-rest={phone && session && !composing && !prompt && !uploads.hasFiles && !dictation.on || undefined}
       onFocusCapture={phone ? event => { if (event.target.matches("textarea, [contenteditable]")) setComposing(event.currentTarget) } : undefined}
       onSubmit={submit} onPasteCapture={shared ? undefined : uploads.paste}>
+      {dictation.on && <DictationBar dictation={dictation} />}
       {uploads.previews}
       {input}
       <div className="composer-actions">
@@ -476,6 +511,8 @@ export function SessionView({
             onChangeModel={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }}
             onChangeEffort={onChangeEffort && (effort => perform(async () => onChangeEffort(effort)))} />
         </div>}
+        {speech.dictation !== undefined && !shared && <button type="button" className="composer-mic" aria-label="Dictate" title="Dictate"
+          disabled={submitting} onClick={speech.dictation ? dictation.start : () => setMissing("dictation")}><Mic size={17} /></button>}
         {controls.stop.visible && !shared &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
             onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>}
