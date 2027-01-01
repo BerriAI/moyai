@@ -4,7 +4,7 @@ import { api } from "../v2-api"
 import { ErrorNotice, Field, PanelHeader, errorMessage, useLoad } from "./ManagementUI"
 
 /** Which gateway models voice and dictation use. Blank means the one Moyai finds on the gateway, so most deployments never open this. */
-export function SpeechSettings({ onSave }: { onSave?: () => void }) {
+export function SpeechSettings() {
   const { data, setData, error } = useLoad(api.speechSettings)
   const [draft, setDraft] = React.useState<{ talkModel?: string; dictationModel?: string }>({})
   const [busy, setBusy] = React.useState(false)
@@ -24,7 +24,6 @@ export function SpeechSettings({ onSave }: { onSave?: () => void }) {
       }))
       setDraft({})
       setSaved(true)
-      onSave?.()
     } catch (err) {
       setSaveError(errorMessage(err))
     } finally {

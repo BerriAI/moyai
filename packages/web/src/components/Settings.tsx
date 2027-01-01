@@ -8,6 +8,7 @@ import { modelAfterHarnessChange, modelLabel, modelsForHarness } from "../modelS
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, Select, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
+import { AccountAvatar } from "./AccountAvatar"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
 import { HarnessSettings } from "./HarnessSettings"
@@ -102,6 +103,8 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   connections?: React.ReactNode
 }) {
   const admin = account?.role === "admin"
+  // A different gateway serves different models, so the voice card reads them again after a save.
+  const [gatewaySaves, setGatewaySaves] = React.useState(0)
   const held = account?.permissions ?? (admin ? PERMISSIONS.map(({ id }) => id) : [...BASELINE_PERMISSIONS])
   const canDo = (permission: Permission) => held.includes(permission)
   // Mirrors the server's usesDirectory: only these modes serve the directory APIs (users, teams, roles).
@@ -229,7 +232,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
         </Tabs.Root>}
         {active === "gateway" && canDo("gateway.manage") && <>
           {account?.mode === "accounts"
-            ? <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />
+            ? <GatewaySettings onSave={settings => { setGatewaySaves(saves => saves + 1); onGatewayChange(settings) }} signedInWithSso={account.signIn === "sso"} />
             : <section className="settings-section">
                 <PanelHeader title="AI Gateway"
                   description={account?.mode === "litellm"
@@ -238,7 +241,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
                 <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
                 <A2AGatewayCard />
               </section>}
-          <SpeechSettings onSave={onCatalogChange} />
+          <SpeechSettings key={gatewaySaves} />
         </>}
         {active === "harnesses" && <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
           defaults={<>
@@ -320,7 +323,7 @@ function ProfileSettings({ account, onAccountChange }: { account?: GatewayAccoun
     <PanelHeader title="Profile" />
     <form className="profile-form" onSubmit={save}>
       <div className="profile-summary">
-        <Initials name={account?.name || ""} />
+        <AccountAvatar name={account?.name || ""} />
         <div><h2>{account?.name}</h2><p className="management-muted">{account?.email}</p></div>
       </div>
       {password && <Field label="Full name"><input value={name} onChange={event => setName(event.target.value)}
