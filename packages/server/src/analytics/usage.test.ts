@@ -259,6 +259,73 @@ describe("UsageAnalyticsService", () => {
     assert.equal(userRow?.email, "dev@example.com")
   })
 
+  it("keeps incognito sessions private, links every publisher to a pull request, and rows older sessions that spent", async () => {
+    const store = await seedAnalyticsFixture()
+    const admin = { id: "user-admin", email: "admin@example.com", name: "Alice Admin", role: "admin" as const, teamId: "team-core" }
+    await store.createSession(makeSession({
+      id: "sess-private", title: "Secret plan", userId: "user-dev", teamId: "team-infra", incognito: true,
+      createdAt: "2026-04-14T09:00:00.000Z",
+    }))
+    await store.createSession(makeSession({
+      id: "sess-own-private", title: "My secret", userId: "user-admin", teamId: "team-core", incognito: true,
+      createdAt: "2026-04-14T09:30:00.000Z",
+    }))
+    const sha = "b".repeat(40)
+    // sess-3 takes over the pull request sess-1 opened, and a GitLab merge request is tracked by its host.
+    await store.upsertSessionPullRequest({
+      repository: "BerriAI/moyai", prNumber: 102, sessionId: "sess-3", branch: "feat/webhook-tests", headSha: sha, status: "open",
+    })
+    await store.upsertSessionPullRequest({
+      repository: "gitlab.example.com/payments/core/api", prNumber: 12, sessionId: "sess-3", branch: "fix/flaky", headSha: sha, status: "open",
+    })
+    const service = new UsageAnalyticsService(store, {
+      async fetchSpend() {
+        return {
+          source: "litellm",
+          entries: [{
+            sessionId: "sess-prev", userId: null, teamId: null, model: "", provider: "", spendUsd: 4, totalTokens: 100,
+            promptTokens: 60, completionTokens: 40, date: "2026-04-14", tags: ["moyai", "moyai-session:sess-prev"],
+          }],
+        }
+      },
+    }, () => NOW, async (_viewer, sessions) => new Set(sessions.filter(session => session.id === "sess-2").map(session => session.id)))
+
+    const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false })
+    const ids = report.sessions.map(row => row.id)
+    // A teammate's session is linked only when the viewer can open it, as a Slack participant can.
+    assert.equal(report.sessions.find(row => row.id === "sess-2")?.canOpen, true)
+    assert.ok(!ids.includes("sess-private"))
+    assert.ok(ids.includes("sess-own-private"))
+    assert.equal(report.sessions.find(row => row.id === "sess-1")?.canOpen, true)
+    assert.equal(report.sessions.find(row => row.id === "sess-3")?.canOpen, false)
+
+    // Both publishers keep the shared pull request, and the total counts it once.
+    assert.deepEqual(report.sessions.find(row => row.id === "sess-1")?.prs.map(pr => pr.prNumber).sort(), [101, 102])
+    const third = report.sessions.find(row => row.id === "sess-3")
+    assert.deepEqual(third?.prs.map(pr => pr.url).sort(), [
+      "https://github.com/berriai/moyai/pull/102",
+      "https://gitlab.example.com/payments/core/api/-/merge_requests/12",
+    ])
+    assert.equal(report.summary.prsCreatedCount, 4)
+    // Both publishers run on claude-code, so that harness counts the shared pull request once.
+    assert.equal(report.harnesses.find(row => row.harnessId === "claude-code")?.prsCreatedCount, 3)
+    // The shared pull request is dated by the session that published it first, not by spend order.
+    assert.equal(report.daily.find(point => point.date === "2026-04-12")?.prsCreatedCount, 2)
+    assert.equal(report.daily.find(point => point.date === "2026-04-14")?.prsCreatedCount, 1)
+
+    // The older session shows its spend without counting as a session created in the range.
+    const older = report.sessions.find(row => row.id === "sess-prev")
+    assert.equal(older?.createdInRange, false)
+    assert.equal(older?.spendUsd, 4)
+    assert.equal(report.summary.sessionsCount, 4)
+    const alice = report.users.find(row => row.userId === "user-admin")
+    assert.equal(alice?.spendUsd, 4)
+    assert.equal(alice?.sessionsCount, 2)
+
+    const asAgent = await service.getUsage(admin, { days: 7, scope: "all", refresh: false }, true)
+    assert.ok(!asAgent.sessions.some(row => row.id === "sess-own-private" || row.id === "sess-private"))
+  })
+
   it("restricts non-admin users to their own sessions even when requesting scope=all", async () => {
     const store = await seedAnalyticsFixture()
     const spendClient: GatewaySpendFetcher = {

@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify"
 import { UsageAnalyticsQuerySchema } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
-import { getRequestUser } from "../auth/auth.js"
+import { actingUser, getRequestUser } from "../auth/auth.js"
 import type { UsageAnalyticsService } from "../analytics/usage.js"
 
 export function registerAnalyticsRoutes(
@@ -13,6 +13,6 @@ export function registerAnalyticsRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
     const query = UsageAnalyticsQuerySchema.parse(request.query ?? {})
-    return analytics.getUsage(user, query)
+    return analytics.getUsage(user, query, Boolean(actingUser(request)))
   })
 }

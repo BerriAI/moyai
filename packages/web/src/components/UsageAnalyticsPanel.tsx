@@ -943,14 +943,20 @@ export default function UsageAnalyticsPanel({
                         {filteredSessions.map(session => (
                           <tr key={session.id}>
                             <td className="an-session-cell">
-                              <button
-                                type="button"
-                                className="an-session-link"
-                                onClick={() => onOpenSession(session.id)}
-                                title={session.title}
-                              >
-                                {session.title || session.id}
-                              </button>
+                              {session.canOpen ? (
+                                <button
+                                  type="button"
+                                  className="an-session-link"
+                                  onClick={() => onOpenSession(session.id)}
+                                  title={session.title}
+                                >
+                                  {session.title || session.id}
+                                </button>
+                              ) : (
+                                <span className="an-session-title" title={session.title}>
+                                  {session.title || session.id}
+                                </span>
+                              )}
                             </td>
                             <td>
                               <span className="an-area-pill">

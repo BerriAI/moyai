@@ -97,7 +97,7 @@ describe("rankToolUse", () => {
 
 describe("UsageAnalyticsService MCP and skill rankings", () => {
   it("ranks MCP servers and skills with calls, sessions, users and share", async () => {
-    const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, servers)
+    const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, undefined, servers)
     const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false })
 
     assert.deepEqual(report.mcps.map(row => [row.name, row.source, row.callsCount, row.sessionsCount, row.usersCount]), [
@@ -117,7 +117,7 @@ describe("UsageAnalyticsService MCP and skill rankings", () => {
   })
 
   it("follows the date range and the team and harness filters", async () => {
-    const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, servers)
+    const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, undefined, servers)
     const wide = await service.getUsage(admin, { days: 90, scope: "all", refresh: false })
     assert.ok(wide.mcps.some(row => row.id === "notion"))
     assert.ok(wide.skills.some(row => row.id === "release-notes"))
@@ -131,7 +131,7 @@ describe("UsageAnalyticsService MCP and skill rankings", () => {
   })
 
   it("shows people without usage.view-all only their own sessions' tools", async () => {
-    const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, servers)
+    const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, undefined, servers)
     const report = await service.getUsage(member, { days: 7, scope: "all", refresh: false })
     assert.equal(report.scope.effective, "mine")
     assert.deepEqual(report.mcps.map(row => [row.id, row.callsCount, row.usersCount]), [["linear", 1, 1], ["litellm", 1, 1], ["moyai", 1, 1]])
@@ -139,7 +139,7 @@ describe("UsageAnalyticsService MCP and skill rankings", () => {
   })
 
   it("still ranks when the gateway's connector list is unavailable", async () => {
-    const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, async () => { throw new Error("gateway down") })
+    const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, undefined, async () => { throw new Error("gateway down") })
     const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false })
     assert.deepEqual(report.mcps.map(row => [row.id, row.callsCount]), [["linear", 3], ["moyai", 2], ["google", 1], ["litellm", 1]])
   })
@@ -151,7 +151,7 @@ describe("UsageAnalyticsService MCP and skill rankings", () => {
       passwordHash: null, disabled: false, sessionEpoch: 1, grantIds: ["user-dev"],
       createdAt: "2026-01-01T00:00:00.000Z", lastSignInAt: null,
     })
-    const service = new UsageAnalyticsService(store, noSpend, () => NOW, servers)
+    const service = new UsageAnalyticsService(store, noSpend, () => NOW, undefined, servers)
     const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false })
     assert.deepEqual(report.mcps.find(row => row.id === "linear"), {
       id: "linear", name: "Linear", source: "gateway", logoUrl: "https://gateway.example/linear.svg",

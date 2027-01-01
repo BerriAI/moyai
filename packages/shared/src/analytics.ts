@@ -120,6 +120,10 @@ export interface UsageAnalyticsSessionRow {
   prs: UsageAnalyticsPullRequest[]
   createdAt: string
   lastActiveAt: string
+  /** False for an older session listed only because it spent in the range. Session and PR counts leave it out. */
+  createdInRange: boolean
+  /** Whether the viewer can open the session. Seeing its usage does not grant access to it. */
+  canOpen: boolean
 }
 
 export interface UsageAnalyticsUserRow {

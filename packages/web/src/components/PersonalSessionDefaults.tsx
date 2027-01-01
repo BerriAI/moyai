@@ -7,6 +7,7 @@ import { EffortSelect } from "./EffortSelect"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { HarnessLogo } from "./HarnessLogo"
 import { ErrorNotice, Field, PanelHeader, errorMessage } from "./ManagementUI"
+import { ModelLogo } from "./ModelLogo"
 import { SearchSelect } from "./SearchSelect"
 
 // Saves run in order per account, even after leaving and reopening the page, so an older pick can't replace a newer one.
@@ -79,8 +80,8 @@ export function PersonalSessionDefaults({
   const suggested = pair ? suggestedModels(models, pair.harnessId) : []
   const offered = pair ? models.filter(model => modelAvailableForHarness(model, pair.harnessId)) : []
   const modelOptions = [
-    ...suggested.map(({ id }) => ({ value: id, label: modelLabel(id), group: "Suggested" })),
-    ...offered.filter(model => !suggested.includes(model)).map(({ id }) => ({ value: id, label: modelLabel(id), group: "All models" })),
+    ...suggested.map(({ id }) => ({ value: id, label: modelLabel(id), icon: <ModelLogo modelId={id} />, group: "Suggested" })),
+    ...offered.filter(model => !suggested.includes(model)).map(({ id }) => ({ value: id, label: modelLabel(id), icon: <ModelLogo modelId={id} />, group: "All models" })),
   ]
 
   return <section className="settings-section-group">
