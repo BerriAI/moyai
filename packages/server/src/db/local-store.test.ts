@@ -174,6 +174,13 @@ const notesSlice = defineStoreSlice<Notes>({
   },
 })
 
+// A slice that answers without a promise, or saves a value the local store cannot check, does not compile.
+// @ts-expect-error a slice method must return a promise
+defineStoreSlice<{ listNotes(): string[] }>
+defineStoreSlice<Notes>({ ...notesSlice,
+  // @ts-expect-error a saved field must be a map, set, list or number
+  memory: () => ({ ...notesSlice.memory(), snapshot: () => ({ enabled: false }) }) })
+
 it("saves a slice's fields beside the store's own and keeps those of a slice nothing asked for", async () => {
   const store = new MemoryStore()
   const before = Object.keys(store.snapshot())
@@ -187,6 +194,13 @@ it("saves a slice's fields beside the store's own and keeps those of a slice not
   assert.deepEqual(await copy.slice(notesSlice).listNotes(), ["first"])
   copy.restore(new MemoryStore().snapshot())
   assert.deepEqual(await copy.slice(notesSlice).listNotes(), [], "a snapshot without the slice empties it")
+
+  const clashing = defineStoreSlice<Notes>({ ...notesSlice, id: "test-clash", memory: () => ({ ...notesSlice.memory(), snapshot: () => ({ settings: new Map() }) }) })
+  await store.putSetting("kept", { value: true })
+  assert.throws(() => store.slice(clashing), /cannot save a field named settings/)
+  const other = defineStoreSlice<Notes>({ ...notesSlice, id: "test-other" })
+  assert.throws(() => store.slice(other), /cannot save a field named testNotes/)
+  assert.deepEqual((await store.getSetting("kept"))?.value, { value: true })
 
   const damaged = new MemoryStore()
   damaged.restore({ ...store.snapshot(), testNotes: new Map() })

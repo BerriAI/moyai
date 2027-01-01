@@ -4,7 +4,7 @@ import { assertSnapshot } from "./snapshot.js"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
-import type { MemorySlice, SliceOperation, StoreSlice } from "./slice.js"
+import type { MemorySlice, SliceMethods, SliceOperation, StoreSlice } from "./slice.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -205,7 +205,7 @@ export interface Store {
   readonly attachments: AttachmentStore
   readonly media: MediaStore
   /** Storage a feature owns. Inside a transaction, its calls run in that transaction. */
-  slice<T extends object>(slice: StoreSlice<T>): T
+  slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
@@ -522,11 +522,11 @@ export class PostgresStore implements Store {
     this.media = new PostgresMedia(this.pool)
   }
 
-  private readonly slices = new Map<StoreSlice<object>, object>()
+  private readonly slices = new Map<object, object>()
 
-  slice<T extends object>(slice: StoreSlice<T>): T {
-    let instance = this.slices.get(slice as StoreSlice<object>)
-    if (!instance) this.slices.set(slice as StoreSlice<object>, instance = slice.postgres(this.db))
+  slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T {
+    let instance = this.slices.get(slice)
+    if (!instance) this.slices.set(slice, instance = slice.postgres(this.db))
     return instance as T
   }
 
@@ -2626,19 +2626,22 @@ function claimSliceFields(slice: MemorySlice, fields: Record<string, unknown>): 
 }
 
 export class MemoryStore implements Store {
-  private readonly slices = new Map<StoreSlice<object>, MemorySlice>()
+  private readonly slices = new Map<{ memory(): MemorySlice }, MemorySlice>()
   // Restored fields of slices nothing has asked for yet. They are saved back unchanged.
   private detached: Record<string, unknown> = {}
 
-  slice<T extends object>(slice: StoreSlice<T>): T {
-    const key = slice as StoreSlice<object>
-    let instance = this.slices.get(key)
+  slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T {
+    let instance = this.slices.get(slice)
     if (!instance) {
       instance = slice.memory()
+      // A slice that reused a field name would replace that data on the next save.
+      const taken = new Set([...Object.keys(this.ownSnapshot()), ...[...this.slices.values()].flatMap(other => Object.keys(other.snapshot()))])
+      const clash = Object.keys(instance.snapshot()).find(name => taken.has(name))
+      if (clash) throw new Error(`Store slice ${slice.id} cannot save a field named ${clash}: it is already in use.`)
       const saved = claimSliceFields(instance, this.detached)
       if (saved) instance.restore(saved)
       this.adoptSlice(instance, slice.operations)
-      this.slices.set(key, instance)
+      this.slices.set(slice, instance)
     }
     return instance as unknown as T
   }
