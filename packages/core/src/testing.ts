@@ -24,24 +24,34 @@ export interface FakeTurn {
 
 /** What the fake harness was asked, in order. */
 export interface FakeRequest {
-  method: "launch" | "initialize" | "session/new" | "session/set_model" | "session/prompt" | "permission"
+  method: "launch" | "initialize" | "session/new" | "session/set_config_option" | "session/set_model" | "session/prompt" | "permission"
   params: unknown
 }
 
 export interface FakeHarness extends HarnessDefinition {
   /** Everything the fake harness has been asked so far, across runs. */
   requests(): FakeRequest[]
+  /** Removes the fake's temporary files. They are also removed when the process exits. */
+  close(): void
+}
+
+// One exit listener for every fake, so a fake per test does not pile up listeners.
+const open = new Set<string>()
+function removeOnExit(dir: string): void {
+  if (open.size === 0) process.once("exit", () => { for (const left of open) rmSync(left, { recursive: true, force: true }) })
+  open.add(dir)
 }
 
 /**
  * A harness that replays scripted ACP turns, so tests need no model.
  * It is a real ACP process, launched the same way as any other harness.
  * Each prompt plays the next turn; a prompt past the last turn fails.
+ * With `models`, it offers an ACP model option (the first is current) and records the model a client selects.
  */
-export function fakeHarness(options: { id?: string; turns: FakeTurn[] }): FakeHarness {
+export function fakeHarness(options: { id?: string; turns: FakeTurn[]; models?: string[] }): FakeHarness {
   const dir = mkdtempSync(join(tmpdir(), "moyai-fake-harness-"))
-  process.once("exit", () => rmSync(dir, { recursive: true, force: true }))
-  writeFileSync(join(dir, "turns.json"), JSON.stringify(options.turns))
+  removeOnExit(dir)
+  writeFileSync(join(dir, "script.json"), JSON.stringify({ turns: options.turns, models: options.models }))
   const log = join(dir, "requests.jsonl")
 
   // Run from source under tsx in this repo's own tests, from dist once built.
@@ -55,5 +65,9 @@ export function fakeHarness(options: { id?: string; turns: FakeTurn[] }): FakeHa
     requests: () => existsSync(log)
       ? readFileSync(log, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as FakeRequest)
       : [],
+    close: () => {
+      open.delete(dir)
+      rmSync(dir, { recursive: true, force: true })
+    },
   }
 }
