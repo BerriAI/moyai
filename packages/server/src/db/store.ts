@@ -9,7 +9,7 @@ import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNul
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import type { Goal, GoalState } from "../runtime/goals.js"
-import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import {
   SandboxPluginSchema,
   slackVisibleText,
@@ -320,6 +320,8 @@ export interface Store {
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean; userAuthored?: boolean; ownerSchedule?: boolean; othersWork?: boolean | null } | undefined>
+  /** Which of these sessions have an unfinished turn whose result will wake their parent. */
+  sessionsWakingParent(sessionIds: string[]): Promise<string[]>
   pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   latestUserMessage(sessionId: string, runId: string): Promise<{ seq: number; text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff" | "in-place-handoff"): Promise<TranscriptContext>
@@ -469,6 +471,14 @@ const recoverableTurn = sql`
     WHERE earlier.session_id = c.session_id AND earlier.kind = 'turn' AND earlier.seq < c.seq
       AND prior.finished_at IS NULL
   )`
+
+// Pull requests any of these sessions published. Each row's few publishers are looked up in the list,
+// which Postgres hashes once: `session_ids && list` would unpack the whole list again for every row.
+function publishedBy(sessionIds: string[]) {
+  const ids = sql.param(sessionIds)
+  return sql`(session_pull_requests.session_id = ANY(${ids}::text[]) OR EXISTS (
+    SELECT 1 FROM unnest(session_pull_requests.session_ids) AS publisher WHERE publisher = ANY(${ids}::text[])))`
+}
 
 function commandDispatchLock(sessionId: string) {
   return sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${`moyai:session-command:${sessionId}`}, 0)) AS locked`
@@ -1381,10 +1391,9 @@ export class PostgresStore implements Store {
       lastUserMessage: sql<Session["lastUserMessage"] | null>`last_user_message - 'slackTs'`,
     }).from(sessionsTable).where(where).orderBy(...(first ? [desc(first)] : []), desc(sessionsTable.updatedAt))
     const rows = limit === undefined ? await query : await query.limit(limit)
-    const ids = sql.param(rows.map(row => row.id))
     const pullRequests = await this.db.execute<SessionPullRequestSummary & { sessionId: string; sessionIds: string[] | null }>(sql`
       SELECT session_id AS "sessionId", session_ids AS "sessionIds", repository, pr_number AS "prNumber", branch, status
-      FROM session_pull_requests WHERE session_id = ANY(${ids}::text[]) OR session_ids && ${ids}::text[]
+      FROM session_pull_requests WHERE ${publishedBy(rows.map(row => row.id))}
       ORDER BY updated_at DESC, repository, pr_number`)
     const bySession = groupPullRequestSummaries(pullRequests.rows)
     return rows.map(({ lastUserMessage, ...row }) => ({
@@ -1901,6 +1910,29 @@ export class PostgresStore implements Store {
     return result.rows[0]
   }
 
+  // One statement for a whole session list. It applies runWakesParent's rule to every unfinished turn.
+  async sessionsWakingParent(sessionIds: string[]) {
+    if (!sessionIds.length) return []
+    // JSON null, false, 0 and "" are what that rule reads as absent.
+    const present = (value: SQL) => sql`COALESCE(${value} NOT IN ('null', 'false', '0', '""'), FALSE)`
+    const { rows } = await this.db.execute<{ id: string }>(sql`
+      SELECT DISTINCT s.id FROM sessions s
+      JOIN runs r ON r.session_id = s.id AND r.finished_at IS NULL
+      CROSS JOIN LATERAL (
+        SELECT payload->'reportToParent' AS report,
+          COALESCE(NULLIF(payload->'taskOrigin', 'null'), payload->'reportToParent') AS origin
+        FROM session_events WHERE session_id = r.session_id AND run_id = r.id AND kind = 'user_message'
+        ORDER BY seq LIMIT 1
+      ) start
+      LEFT JOIN runs asking ON ${present(sql`start.origin->'parentRunId'`)} AND asking.id = start.origin->>'parentRunId'
+      WHERE s.id = ANY(${sql.param(sessionIds)}::text[]) AND s.parent_session_id <> s.id
+        AND CASE WHEN s.task_key IS NOT NULL THEN r.operation_key = s.task_key
+          ELSE s.bot_id IS NULL AND ${present(sql`start.report`)} END
+        AND ${present(sql`start.origin`)}
+        AND asking.status IS DISTINCT FROM 'interrupted'`)
+    return rows.map(row => row.id)
+  }
+
   async pendingTaskFollowup(sessionId: string) {
     const result = await this.db.execute<{ payload: SessionEvent["payload"] }>(sql`
       SELECT event.payload FROM session_events event
@@ -2413,9 +2445,7 @@ export class PostgresStore implements Store {
     if (sessionIds && sessionIds.length === 0) return []
     const query = this.db.select().from(sessionPullRequestsTable)
     const rows = sessionIds
-      ? await query.where(sql`${sessionPullRequestsTable.sessionId} = ANY(${sql.param(sessionIds)}::text[])
-          OR ${sessionPullRequestsTable.sessionIds} && ${sql.param(sessionIds)}::text[]`)
-        .orderBy(desc(sessionPullRequestsTable.updatedAt))
+      ? await query.where(publishedBy(sessionIds)).orderBy(desc(sessionPullRequestsTable.updatedAt))
       : await query.orderBy(desc(sessionPullRequestsTable.updatedAt))
     return rows.map(mapSessionPullRequest)
   }
@@ -3300,6 +3330,22 @@ export class MemoryStore implements Store {
   async turnStart(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
     if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, uploads: event.payload.uploads, taskOrigin: event.payload.taskOrigin, reportToParent: event.payload.reportToParent, background: event.payload.background === true, interactive: event.payload.interactive === true, userAuthored: event.payload.userAuthored === true, ownerSchedule: event.payload.ownerSchedule === true, othersWork: event.payload.othersWork as boolean | undefined }
+  }
+
+  async sessionsWakingParent(sessionIds: string[]) {
+    const waking: string[] = []
+    for (const id of sessionIds) {
+      const session = this.sessions.get(id)
+      if (!session) continue
+      for (const run of await this.listRuns(id, { unfinishedOnly: true })) {
+        if (session.taskKey && run.operationKey !== session.taskKey) continue
+        if (await runWakesParent(this, session, run)) {
+          waking.push(id)
+          break
+        }
+      }
+    }
+    return waking
   }
 
   async pendingTaskFollowup(sessionId: string) {

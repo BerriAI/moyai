@@ -92,6 +92,7 @@ const operations = {
   copyTranscript: "write",
   latestSwitch: "read",
   turnStart: "read",
+  sessionsWakingParent: "read",
   pendingTaskFollowup: "read",
   latestUserMessage: "read",
   recentTranscript: "read",
