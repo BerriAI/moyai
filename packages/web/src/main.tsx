@@ -370,7 +370,8 @@ function App({ account, onAccountChange }: {
     if (draft) composerDrafts.open(id).setMessage({ text: draft, mentions: [] })
     setSessionsCollapsed(false)
     navigate({ tab: "sessions", sessionId: id }, { replace })
-    void refreshSessions().catch(() => {})
+    // A chat the list already holds is not new to it, and reading the whole list again would hold up the chat.
+    if (!sessions.some(session => session.id === id)) void refreshSessions().catch(() => {})
   }
 
   function openSettings(section: SettingsSection, peopleTab?: SettingsRoute["peopleTab"]) {

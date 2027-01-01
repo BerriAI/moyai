@@ -55,6 +55,15 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
 - A finished reply is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer replies have taken its place.
 
+## Bots and automations
+
+- Bots opens the last bot talked to. When the session list already holds that chat it opens at once: it does not wait for the bot list, ask for the chat or read the session list again. A chat the list does not hold is still asked for, and so is one whose bot was renamed since, once the bot list has been read.
+- A bot that was archived or removed stops being where Bots opens once its old chat has shown that.
+- Choosing a bot in the left bar opens a chat the session list holds the same way.
+- The Bots page, the left bar and an open bot chat share one read of the bot list, and each shows what was last read while it reads again. A list read in the last ten seconds is not read again only because another of them came on screen. Changing a bot, a turn ending and opening a bot's settings read it at once.
+- An outcome's page shows what was last read, by itself or by the outcome beside the chat, while it reads again.
+- The Automations list writes its times in the viewer's time zone, read once for the page, and its rows share their date formatters.
+
 ## Navigation
 
 - The URL is the single source of truth for navigation (active tab, session, and settings section); never mirror route state in React `useState` or hand-roll `window.history` sync.

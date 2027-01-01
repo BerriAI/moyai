@@ -1,4 +1,5 @@
 import React from "react"
+import { useQueryClient } from "@tanstack/react-query"
 import { BookOpenText, ChartLine, KeyRound, Settings, Wrench } from "lucide-react"
 import { canEditBot, currentOutcome, type Bot, type Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -7,13 +8,13 @@ import { BotAccessSettings } from "./BotAccess"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotGitHubIdentity } from "./BotGitHubIdentity"
 import { BotOutcome } from "./BotOutcome"
-import { rememberBot } from "./BotsPanel"
+import { botsKey, forgetBot, rememberBot, useBotList } from "./BotsPanel"
 import { BotSlackButton } from "./BotSlack"
 import { BotTools } from "./BotTools"
 import { SecretList } from "./SecretList"
 import { KnowledgePanel } from "./KnowledgeSettings"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
-import { useOutcomes } from "./OutcomesPanel"
+import { outcomesKey, useOutcomes } from "./OutcomesPanel"
 
 type BotView = "outcome" | "settings"
 const settingsTabs = ["General", "Tools", "Secrets", "Knowledge"] as const
@@ -22,42 +23,37 @@ const settingsIcons = { General: Settings, Knowledge: BookOpenText, Tools: Wrenc
 /** `running` matters because a turn is when the bot sets itself up: read its name, job and outcome again as one ends. */
 export function useBotChatView(session: Session | null, running: boolean, toolsEnabled: boolean) {
   const botId = session?.isBotChat ? session.botId ?? undefined : undefined
-  const [bot, setBot] = React.useState<Bot>()
-  const [botError, setBotError] = React.useState("")
+  const queryClient = useQueryClient()
   const [view, setView] = React.useState<BotView | null>(null)
-  const request = React.useRef(0)
-  const loaded = React.useRef<string>(undefined)
-  const loadBot = React.useCallback(async () => {
-    if (!botId) return
-    const id = ++request.current
-    try {
-      const result = await api.listBots()
-      if (request.current !== id) return
-      const found = result.bots.find(item => item.id === botId)
-      if (!found) throw new Error("Bot not found.")
-      setBot(found)
-      loaded.current = botId
-      setBotError("")
-    } catch (cause) {
-      if (request.current === id) setBotError(errorMessage(cause))
-    }
-  }, [botId])
+  // The left bar and the Bots page read the same list, so a chat opened from either has its bot without asking again.
+  const list = useBotList(Boolean(botId))
+  const bot = botId ? list.data?.bots.find(item => item.id === botId) : undefined
+  // A list still being read may be about to name this bot. Its read time draws again when that read ends, even with the same list.
+  const settled = list.dataUpdatedAt > 0 && queryClient.getQueryState(botsKey)?.fetchStatus !== "fetching"
+  const botError = !botId ? "" : list.error ? errorMessage(list.error) : settled && !bot ? "Bot not found." : ""
+  const { refetch } = list
+  const loadBot = React.useCallback(async () => { if (botId) await refetch() }, [botId, refetch])
+  const setBot = React.useCallback((saved: Bot) => {
+    queryClient.setQueryData<Awaited<ReturnType<typeof api.listBots>>>(botsKey, current => current && { ...current, bots: current.bots.map(item => item.id === saved.id ? saved : item) })
+  }, [queryClient])
   const owner = !!bot && bot.ownerId === session?.userId
-  const { outcomes, reload } = useOutcomes(botId && owner ? session?.userId : undefined)
+  const { outcomes } = useOutcomes(botId && owner ? session?.userId : undefined)
+  const last = React.useRef({ botId, running })
   React.useEffect(() => {
-    // Opened mid-turn, the chat still needs the bot’s name and portrait.
-    if (running && loaded.current === botId) return
-    void loadBot()
-    void reload()
-    return () => { request.current++ }
-  }, [botId, loadBot, reload, running])
+    const before = last.current
+    last.current = { botId, running }
+    // Opening reads the bot and its outcome by itself, mid-turn included. After that they are read again as a turn ends.
+    if (!botId || running || before.botId !== botId || !before.running) return
+    void queryClient.invalidateQueries({ queryKey: botsKey })
+    void queryClient.invalidateQueries({ queryKey: outcomesKey })
+  }, [botId, queryClient, running])
+  // Bots opens the last bot talked to. An archived or removed one still shows its old chat, but is not where Bots goes next.
+  const state = bot ? bot.enabled ? "usable" : "gone" : settled ? "gone" : "unread"
   React.useEffect(() => {
-    // Its menu in the left bar can rename it while this chat is open.
-    const update = () => void loadBot()
-    window.addEventListener("moyai:bots-updated", update)
-    return () => window.removeEventListener("moyai:bots-updated", update)
-  }, [loadBot])
-  React.useEffect(() => { if (botId) rememberBot(botId) }, [botId])
+    if (!botId || state === "unread") return
+    if (state === "usable") rememberBot(botId)
+    else forgetBot(botId)
+  }, [botId, state])
   const mine = outcomes?.filter(item => item.botId === botId) ?? []
   const outcome = currentOutcome(mine) ?? mine[0]
   return { bot, setBot, owner, toolsEnabled, view, select: setView, loadBot, botError,
