@@ -4,6 +4,7 @@ import { assertSnapshot } from "./snapshot.js"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
+import type { MemorySlice, SliceMethods, SliceOperation, StoreSlice } from "./slice.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -212,6 +213,8 @@ export type ToolUseCount = {
 export interface Store {
   readonly attachments: AttachmentStore
   readonly media: MediaStore
+  /** Storage a feature owns. Inside a transaction, its calls run in that transaction. */
+  slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
@@ -542,6 +545,14 @@ export class PostgresStore implements Store {
     this.transactional = db !== undefined
     this.attachments = new PostgresAttachments(this.pool, this.db)
     this.media = new PostgresMedia(this.pool)
+  }
+
+  private readonly slices = new Map<object, object>()
+
+  slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T {
+    let instance = this.slices.get(slice)
+    if (!instance) this.slices.set(slice, instance = slice.postgres(this.db))
+    return instance as T
   }
 
   warmSlots(pool: string) {
@@ -2667,9 +2678,50 @@ export class PostgresStore implements Store {
   }
 }
 
+/** A slice's saved fields, checked, or undefined when `fields` has none. The caller removes them once the slice holds them. */
+function savedSliceFields(slice: MemorySlice, fields: Record<string, unknown>): Record<string, unknown> | undefined {
+  const shape = slice.snapshot()
+  const names = Object.keys(shape).filter(name => Object.hasOwn(fields, name))
+  if (!names.length) return undefined
+  const saved = Object.fromEntries(names.map(name => [name, fields[name]]))
+  assertSnapshot(shape, saved)
+  return saved
+}
+
 export class MemoryStore implements Store {
+  private readonly slices = new Map<{ memory(): MemorySlice }, MemorySlice>()
+  // Restored fields of slices nothing has asked for yet. They are saved back unchanged.
+  private detached: Record<string, unknown> = {}
+
+  slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T {
+    let instance = this.slices.get(slice)
+    if (!instance) {
+      instance = slice.memory()
+      // A slice that reused a field name would replace that data on the next save.
+      const taken = new Set([...Object.keys(this.ownSnapshot()), ...[...this.slices.values()].flatMap(other => Object.keys(other.snapshot()))])
+      const clash = Object.keys(instance.snapshot()).find(name => taken.has(name))
+      if (clash) throw new Error(`Store slice ${slice.id} cannot save a field named ${clash}: it is already in use.`)
+      const saved = savedSliceFields(instance, this.detached)
+      if (saved) instance.restore(saved)
+      this.adoptSlice(instance, slice.operations)
+      // Only now does the slice hold its data. A failure above leaves the saved fields where they were.
+      this.slices.set(slice, instance)
+      for (const name of Object.keys(saved ?? {})) delete this.detached[name]
+    }
+    return instance as unknown as T
+  }
+
+  /** Called once for each new slice, before anything uses it. */
+  protected adoptSlice(_instance: object, _operations: Record<string, SliceOperation>): void {}
+
   /** Data only: local persistence never saves promises, listeners or in-flight ownership claims. */
-  snapshot() {
+  snapshot(): Record<string, unknown> {
+    const data: Record<string, unknown> = { ...this.ownSnapshot(), ...this.detached }
+    for (const slice of this.slices.values()) Object.assign(data, slice.snapshot())
+    return data
+  }
+
+  private ownSnapshot() {
     return {
       folders: this.folders,
       grants: this.grants,
@@ -2710,11 +2762,23 @@ export class MemoryStore implements Store {
     if (snapshot && Object.getPrototypeOf(snapshot) === Object.prototype && !Object.hasOwn(snapshot, "runSlackChannelDenials")) {
       snapshot = { ...snapshot, runSlackChannelDenials: new Map() }
     }
-    assertSnapshot(this.snapshot(), snapshot)
-    const { attachments, media, ...data } = snapshot
+    if (!snapshot || Object.getPrototypeOf(snapshot) !== Object.prototype) throw new Error("Invalid local store data")
+    const shape = this.ownSnapshot()
+    // Fields the store does not own belong to slices.
+    const own: Record<string, unknown> = {}
+    const detached: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(snapshot)) (Object.hasOwn(shape, key) ? own : detached)[key] = value
+    assertSnapshot(shape, own)
+    // Check every slice before replacing any live data. A slice the snapshot does not mention starts empty.
+    const slices = [...this.slices].map(([slice, instance]) =>
+      [instance, savedSliceFields(instance, detached) ?? slice.memory().snapshot()] as const)
+    for (const [, fields] of slices) for (const name of Object.keys(fields)) delete detached[name]
+    const { attachments, media, ...data } = own
     this.attachments.restore(attachments)
     this.media.restore(media)
     Object.assign(this, data)
+    this.detached = detached
+    for (const [instance, fields] of slices) instance.restore(fields)
   }
 
 
