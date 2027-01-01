@@ -7,9 +7,8 @@ import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { GatewayAppOptions } from "./app-options.js"
-import { gatewayRoot, loopback, signInEndpoint } from "./url.js"
+import { gatewayRoot, loopback, signInEndpoint, withUpstreamRequest, type UpstreamRequestHook } from "@moyai/core"
 import { SubjectIndex } from "./subject-index.js"
-import { withUpstreamRequest, type UpstreamRequestHook } from "./upstream.js"
 
 const FLOW_SECONDS = 600
 export const SESSION_SECONDS = 7 * 86400

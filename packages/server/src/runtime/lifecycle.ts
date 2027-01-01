@@ -2,12 +2,13 @@ import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:cryp
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
 import type { ChatSurfaceId } from "../agentchat/types.js"
+import { chatSurface } from "../agentchat/surfaces.js"
 import { context, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import { adminMcpSession } from "../credentials/gateway.js"
 import { CredentialBroker } from "../credentials/broker.js"
-import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
+import { delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
 import {
   CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED,
   CHECKPOINT_UPLOAD_MARGIN_MS,
@@ -30,7 +31,6 @@ import {
   type RunnerStreamEvent,
   type Run,
   type Session,
-  type OpenSessionPullRequest,
   SESSION_GIT_PATCH_LIMITS,
   canUseSessionGit,
   SESSION_GIT_TIMEOUTS,
@@ -181,8 +181,6 @@ type RunFinalization = [
     inAttempt?: boolean
   },
 ]
-
-type PullRequestScope = string[] | "legacy" | "handoff-only"
 
 interface Recovery {
   workerId: string
@@ -565,6 +563,8 @@ export class SessionOrchestrator {
       gitStatus: (session, path) => this.gitStatus(session, path),
       gitRequest: (session, path, init, onPushConflict) => this.gitRequest(session, path, init, onPushConflict),
       trackPullRequest: (session, input, url) => this.pullRequestEvents.trackPullRequest(session, input, url),
+      emitEvent: (sessionId, runId, kind, payload) => this.emitEvent(sessionId, runId, kind, payload),
+      notifyCredentialHandoff: (session, original, message) => this.notifyCredentialHandoff?.(session, original, message),
       busy: () => new SessionBusy(),
     })
     this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools, this.git.registry)
@@ -1520,7 +1520,7 @@ export class SessionOrchestrator {
     let queuedLoginRevision: string | undefined
     const principal = params.initiator ? params.initiator.userId : params.userId
     if (this.durable && this.gateway.login && params.interactive && principal) {
-      if (params.message?.source.kind !== "slack") {
+      if (!chatSurface(params.message?.source)?.senderLogin) {
         const { revision, queuedRevision } = await this.gateway.login.account(principal, params.loginRevision, "queue")
         params = { ...params, loginRevision: params.loginRevision ?? revision }
         queuedLoginRevision = queuedRevision
@@ -2023,69 +2023,7 @@ export class SessionOrchestrator {
     } catch { /* The runner is unreachable or the client left. */ }
   }
 
-  /**
-   * Agent-initiated PR path: called from the open_pull_request MCP tool during an active run.
-   * Does not require idle/failed session status — the agent IS the running turn.
-   * Fences: sandbox and writer epoch must match the run's binding; session must have an active sandbox.
-   */
-  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest & { asOriginalRequester?: false }): Promise<{ url: string }>
-  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest, scope?: PullRequestScope): Promise<{ url: string } | { code: "credential_handoff_required"; actionId: string }>
-  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest, scope?: PullRequestScope) {
-    const span = trace.getActiveSpan()
-    span?.setAttribute("moyai.pull_request.stage", "prepare")
-    const session = await this.store.getSession(run.sessionId)
-    if (!session || !session.sandboxId || !session.sandboxEndpoint) {
-      throw new GitHubAccessError("Session workspace is not active.", 409, "workspace_inactive")
-    }
-    if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
-      throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409, "workspace_changed")
-    }
-    if (!run.initiatorUserId || run.initiatorSource === "delegation" || (run.initiatorSource === "automation" && !await githubPrincipal(this.store, run))) throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403, "automation_initiator")
-    const binding = { runId: run.id, sessionId: session.id, userId: run.initiatorUserId,
-      writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires: Date.parse(run.startedAt) + RUN_CREDENTIAL_TTL_MS, renews: true as const }
-    const assertActive = async () => {
-      if (!await activeCredentialGrant(this.store, binding)) throw new GitHubAccessError("This turn is no longer active.", 403, "turn_inactive")
-    }
-    await assertActive()
-    if (Array.isArray(scope) && !scope.some(repo => repo.toLowerCase() === input.repository.toLowerCase())) {
-      throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403, "repo_outside_grant")
-    }
-    if (scope === "legacy" && input.handoffId) throw new GitHubToolGuidanceError("Start a fresh turn to approve a repository-scoped handoff.", 403, "legacy_handoff_grant")
-    if (input.asOriginalRequester && !input.handoffId) {
-      const original = await this.credentials.github.originalRequester(session.id)
-      if (!original?.initiatorUserId) throw new GitHubAccessError("The original requester could not be verified.", 403, "original_requester_unverified")
-      if (original.initiatorUserId !== run.initiatorUserId) {
-        if (scope === "legacy") throw new GitHubToolGuidanceError("Start a fresh turn to request a repository-scoped handoff.", 403, "legacy_handoff_grant")
-        if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422, "handoff_missing_base_branch")
-        const action = await this.credentials.github.requestPullRequestHandoff(run, original, input)
-        if (!action.pending) throw new GitHubAccessError("This handoff is invalid or already used.", 403, "handoff_invalid")
-        const message = `To approve opening the pull request for ${input.repository} (${input.branch} → ${input.baseBranch}, ${input.commit}), the original requester must send a fresh message: approve pr ${action.id}`
-        if (action.created) {
-          await this.emitEvent(session.id, run.id, "status", { code: "credential_handoff_required", message })
-        }
-        await this.notifyCredentialHandoff?.(session, original, message).catch(() => {})
-        return { code: "credential_handoff_required" as const, actionId: action.id }
-      }
-    }
-    if (scope === "handoff-only") throw new GitHubToolGuidanceError("This turn can only request a handoff to the original requester. Retry with asOriginalRequester: true and an explicit baseBranch.", 403, "handoff_only_turn")
-    const approvedHandoff = Boolean(input.handoffId)
-    if (input.handoffId) {
-      const consumed = await this.credentials.github.consumePullRequest(run, input.handoffId, input)
-      if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403, "handoff_invalid")
-      input = consumed
-    }
-    const mode = scope === "legacy" ? "linked-user" : "user-or-app"
-    let pushedCommit = input.commit
-    const opened = await this.credentials.github.openPullRequest(run, { ...input, updateExisting: true }, async () => {
-      await assertActive()
-      span?.setAttribute("moyai.pull_request.stage", "push")
-      pushedCommit = await this.git.pullRequests.pushBranch(session, input, { run, mode, allowRebase: !approvedHandoff, assertActive, span })
-      span?.setAttribute("moyai.pull_request.stage", "publish")
-    }, assertActive, mode)
-    if (run.initiatorUserId === session.userId) await this.pullRequestEvents.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})
-    return opened
-  }
-
+  /** Set by the Slack integration to tell the original requester a pull request needs their approval. */
   notifyCredentialHandoff?: (session: Session, original: Run, message: string) => Promise<void>
 
   private async assertTurnOwnership(
@@ -2303,9 +2241,8 @@ export class SessionOrchestrator {
     // the same connector access as the session that spawned them.
     const inheritedMcp = !taskMcp && !allowTools && delegateMcp
       && !session.taskKey && !!session.parentSessionId && !session.botId
-    const slackSource = source as { kind?: string; connectorId?: string } | undefined
-    const connectorId = run.initiatorSource === "connector" && !interactive && !session.botId && slackSource?.kind === "slack"
-      && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
+    const connectorId = run.initiatorSource === "connector" && !interactive && !session.botId && chatSurface(source)?.connectorWakes
+      && run.operationKey.startsWith(wakePrefix) ? (source as { connectorId?: string }).connectorId : undefined
     // Whose memory and preferences shape this turn. Agent-started turns have no human sender.
     const personalSender = agentStarted || session.unpersonalized ? null : userId
     const steeringKey = (source && !session.botId) || allowTools ? this.steeringKey(session, run.id) : undefined
