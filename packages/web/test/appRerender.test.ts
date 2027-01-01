@@ -269,17 +269,22 @@ test("the app redraws only what an event changed", async t => {
     assert.doesNotMatch(page.querySelector(".composer-wrap")?.textContent ?? "", /Ship the fix/)
   })
 
-  await t.test("a list that changed elsewhere is still news for an open session whose own row did not change", async () => {
-    // The session was read with a goal its list row does not carry, and nothing on the list has changed since.
-    server.detail = sessionRow("one", { status: "paused", goal: goal("Write the notes", "2027-01-01T10:09:00.000Z") })
-    await drawn(readAgain)
+  await t.test("a list that changed elsewhere does not bring back a goal the open session dropped", async () => {
+    const ended = goal("Write the notes", "2027-01-01T10:09:00.000Z")
+    server.sessions = [sessionRow("one", { ...open, status: "paused", goal: ended }), sessionRow("two")]
+    server.detail = sessionRow("one", { status: "paused", goal: ended })
+    await drawn(refreshList)
     assert.match(page.querySelector(".composer-wrap")?.textContent ?? "", /Write the notes/)
-    // The goal ends, and the only row the next list changes is another session's. The open session's row is kept as
-    // the object it was, so it is the list that says to read the session again.
+    // The goal ends and the session is read again before the list catches up.
     server.detail = sessionRow("one", { status: "paused" })
+    await drawn(readAgain)
+    assert.doesNotMatch(page.querySelector(".composer-wrap")?.textContent ?? "", /Write the notes/)
+    // Another session changes. The open session's row says what it said before, so it is not news.
+    server.sessions = [sessionRow("one", { ...open, status: "paused", goal: ended }), sessionRow("two", { title: "Another session, renamed" })]
+    await drawn(refreshList)
+    assert.doesNotMatch(page.querySelector(".composer-wrap")?.textContent ?? "", /Write the notes/)
     server.sessions = [sessionRow("one", { ...open, status: "paused" }), sessionRow("two", { title: "Another session, renamed" })]
     await drawn(refreshList)
-    await drawn(() => {})
     assert.doesNotMatch(page.querySelector(".composer-wrap")?.textContent ?? "", /Write the notes/)
   })
 

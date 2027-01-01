@@ -994,22 +994,21 @@ function App({ account, onAccountChange }: {
   const runQueueStates = timeline.runQueueStates
   const followUpRuns = React.useMemo(() => activeSessionId ? computeFollowUpRuns(runs, activeSessionId, runQueueStates) : undefined,
     [runs, activeSessionId, runQueueStates])
-  const syncedListedRef = React.useRef<{ listed: Session; sessions: Session[] } | undefined>(undefined)
+  const syncedListedRef = React.useRef<Session | undefined>(undefined)
   React.useEffect(() => {
     if (!activeSession || !listed) return
-    // After a refresh that changed nothing the row is the same object as before, so only a changed list counts as news.
-    // The row is also the same object when the list changed elsewhere, so the list is compared with it.
-    const changed = syncedListedRef.current?.listed !== listed || syncedListedRef.current.sessions !== sessions
-    syncedListedRef.current = { listed, sessions }
+    // After a refresh that did not change this row it is the same object as before, so only a changed row counts as news.
+    const changed = syncedListedRef.current !== listed
+    syncedListedRef.current = listed
     const current = activeSession.goal
     const next = listed.goal
-    // Two goals are told apart by their times, whichever arrived last. A goal on one side only is taken from a changed list.
+    // Two goals are told apart by their times, whichever arrived last. A goal on one side only is taken from a changed row.
     if (next && (current ? next.updatedAt > current.updatedAt : changed)) {
       setActiveSession(session => session && session.id === activeSession.id ? { ...session, goal: next } : session)
     } else if (changed && !next && current && current.state in goalStateLabel) {
       void refreshAfterSessionChange(activeSession.id)
     }
-  }, [activeSession, listed, sessions])
+  }, [activeSession, listed])
 
   const handleGoalChange = React.useCallback((sessionId: string, goal: SessionGoal | null) => {
     setActiveSession(current => current && current.id === sessionId ? { ...current, goal } : current)
