@@ -20,7 +20,7 @@ function page() {
     for (const done of waiting.splice(0)) done(time)
   }
   return {
-    timing, paint,
+    timing, paint, requests,
     /** The browser timed a request to `path`. Sizes are in bytes. */
     requested(path: string, start: number, end: number, bytes: number, wireBytes: number) {
       requests.set(path, [...requests.get(path) ?? [], { start, end, bytes, wireBytes }])
@@ -29,7 +29,7 @@ function page() {
     /** An input at `time`, which the page hears about no earlier than that. `send` when it sends a message. */
     input(type: "tap" | "key" | "back", time: number, send = false) {
       clock.time = Math.max(clock.time, time)
-      timing.input(type, time)
+      timing.input(type, time, send)
       if (send) timing.sending()
     },
     /** The app's frame is up, so what follows is no longer part of loading. */
@@ -216,6 +216,41 @@ test("a timing that spans the page being in the background is dropped", () => {
   timing.longTask(96_000, 250)
   assert.deepEqual(entries().map(entry => [entry.kind, entry.at]), [["menu_open", 61_000], ["long_task", 96_000]])
   assert.deepEqual([timing.snapshot().longTasks, timing.snapshot().slowInputs], [1, 0])
+})
+
+test("a page that loaded in view keeps its load times when it is hidden before they are heard of", () => {
+  const { timing, at, paint } = page()
+  timing.shellDrawn()
+  at(900)
+  timing.visibilityChanged(true)
+  // The browser reports the paints late, and the frame callback only runs once the page is back.
+  timing.paint("first-paint", 400)
+  timing.paint("first-contentful-paint", 420)
+  at(30_000)
+  timing.visibilityChanged(false)
+  paint(30_050)
+  assert.deepEqual(timing.snapshot().load, { paint: 400, content: 420 })
+})
+
+test("a request is read before the browser lets go of its timings", () => {
+  const { timing, at, paint, entries, input, requested, requests } = page()
+  input("tap", 1000)
+  at(1010)
+  const opening = timing.sessionOpening("a", false)
+  requested("/api/sessions/a", 1012, 1300, 1024 * 1024, 100 * 1024)
+  at(1350)
+  opening.loaded(100)
+  timing.transcriptDrawn("a", 50, false, true)
+  paint(1700)
+  // History and other requests fill the browser's list while the rest is drawn, and it is cleared.
+  timing.requestsClearing()
+  requests.clear()
+  timing.transcriptDrawn("a", 50, true, false)
+  paint(3000)
+  assert.deepEqual(entries(), [{
+    kind: "session_open", at: 1000, from: "tap", cached: false,
+    request: 12, network: 288, parse: 50, kb: 1024, wireKb: 100, draw: 350, first: 700, full: 2000, events: 100, rows: 50,
+  }])
 })
 
 test("a page opened in the background has no honest load time", () => {
@@ -688,4 +723,48 @@ test("a remembered session drawn at once, before its answer arrives, is timed wi
   timing.transcriptDrawn("b", 9, true, true)
   paint(70_100)
   assert.equal(entries().length, 2)
+})
+
+test("a tap while a session is still being drawn does not lose its opening, and one held behind another tab is not one", () => {
+  const { timing, at, paint, entries, input } = page()
+  input("tap", 1000)
+  at(1010)
+  timing.sessionOpening("a", false).loaded(40)
+  // The phone is slow and the person taps the menu while the conversation is being put together.
+  input("tap", 1200)
+  at(1500)
+  timing.transcriptDrawn("a", 12, true, true)
+  paint(1600)
+  assert.deepEqual(entries().map(entry => [entry.kind, entry.at]), [["session_open", 1000]])
+  // A session that loaded while the person was on another tab is drawn when they come back, seconds later.
+  input("tap", 5000)
+  at(5010)
+  timing.sessionOpening("b", false).loaded(40)
+  input("tap", 9000)
+  at(9010)
+  timing.transcriptDrawn("b", 12, true, true, true)
+  paint(9100)
+  assert.equal(entries().length, 1)
+})
+
+test("a send with files counts from the tap on send, through the upload", () => {
+  const { timing, at, paint, entries } = page()
+  at(1000)
+  timing.input("tap", 1000, true)
+  // The files upload for four seconds before the message is accepted.
+  at(5000)
+  timing.sending()
+  at(5400)
+  timing.messageShown()
+  paint(5450)
+  assert.deepEqual(entries(), [{ kind: "send", at: 1000, ms: 4450 }])
+  // Any other input that old is not what sent a message accepted now, as when one is spoken.
+  at(20_000)
+  timing.input("tap", 20_000)
+  at(24_000)
+  timing.sending()
+  at(24_300)
+  timing.messageShown()
+  paint(24_350)
+  assert.deepEqual(entries()[1], { kind: "send", at: 24_000, ms: 350 })
 })

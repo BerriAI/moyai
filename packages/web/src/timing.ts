@@ -17,6 +17,8 @@ export const SLOW_MS = 200
 const INPUT_FRESH_MS = 5_000
 /** A press can start a session's request this long before the tap it becomes. */
 const PRESS_MS = 1_000
+/** A conversation put together this long before it reached the page was waiting behind another tab. */
+const HELD_MS = 2_000
 /** A sent message that has not appeared after this long is no longer waited for. */
 const SEND_WAIT_MS = 30_000
 /**
@@ -83,6 +85,8 @@ interface Opening {
   /** Asked for while its conversation was already on the page, which is a refresh unless a new one is drawn. */
   again: boolean
   loaded?: number; events?: number; first?: number; rows?: number; asked?: "first" | "full"
+  /** The browser's timing of the request, when it had to be read before the browser let go of it. */
+  request?: Fetched
   /** Drawn from memory before the answer arrived, so the request was no part of the wait. */
   ahead?: boolean
 }
@@ -98,7 +102,7 @@ export function createTiming(clock: Clock) {
   const load: LoadTimes = {}
   let sessions: number | undefined
   let worstInput = 0, slowInputs = 0, longTasks = 0, worstTask = 0
-  let lastInput: { type: Input; at: number; used: boolean } | undefined
+  let lastInput: { type: Input; at: number; used: boolean; sends: boolean } | undefined
   /** The last few stretches the page spent in the background. The newest has no end while the page is still there. */
   const hiddenSpans: Array<{ from: number; until?: number }> = []
   let usableAt: number | undefined
@@ -107,6 +111,7 @@ export function createTiming(clock: Clock) {
   let drawnId: string | undefined
   let pendingMenu: number | undefined
   let pendingSend: number | undefined
+  let sentBy: typeof lastInput
   let othersWrite = false
   let slowest: { id: number; entry: Extract<TimingEntry, { kind: "slow_input" }> } | undefined
 
@@ -149,16 +154,19 @@ export function createTiming(clock: Clock) {
     return "idle"
   }
 
+  // Every refresh asks for the same address, so the request is picked by when it ran. A session opened by a link
+  // may have been asked for while the app's script was still downloading, at any time since the page started,
+  // and one opened by a tap as the finger came down, a moment before the tap.
+  const requestOf = (span: Opening, loaded: number) =>
+    clock.request?.(sessionPath(span.id, span.cached), span.from === "load" ? 0 : span.start - PRESS_MS, loaded + 5)
+
   function finishOpening(span: Opening, fullAt?: number) {
     if (opening === span) opening = undefined
     if (span.first === undefined || hiddenSince(span.start)) return
     const waited = !span.ahead && span.loaded !== undefined ? { loaded: span.loaded } : undefined
     if (!waited && !span.ahead) return
-    // Every refresh asks for the same address, so the request is picked by when it ran. It is looked up here, after
-    // the conversation is on screen, to keep the lookup out of the time being measured. A session opened by a link
-    // may have been asked for while the app's script was still downloading, at any time since the page started,
-    // and one opened by a tap as the finger came down, a moment before the tap.
-    const request = waited && clock.request?.(sessionPath(span.id, span.cached), span.from === "load" ? 0 : span.start - PRESS_MS, waited.loaded + 5)
+    // Looked up here, after the conversation is on screen, to keep the lookup out of the time being measured.
+    const request = waited && (span.request ?? requestOf(span, waited.loaded))
     keep({
       kind: "session_open", at: whole(span.start), from: span.from, cached: span.cached,
       ...(waited && {
@@ -176,19 +184,25 @@ export function createTiming(clock: Clock) {
   }
 
   return {
-    /** A tap, a key or a step through history. */
-    input(type: Input, at: number) {
-      lastInput = { type, at, used: false }
+    /** A tap, a key or a step through history. `sends` for the send button or Enter in the composer. */
+    input(type: Input, at: number, sends = false) {
+      lastInput = { type, at, used: false, sends }
     },
 
     /**
      * A message was accepted for sending. It counts from the tap or the key that sent it. Enter in the composer can
-     * also pick a skill or be refused, so the input alone does not say a message is on its way.
+     * also pick a skill or be refused, so the input alone does not say a message is on its way. Files are uploaded
+     * between the tap and the acceptance, and the person waits for that too, so a tap on send is looked back for
+     * further than any other input.
      */
     sending() {
       if (othersWrite) return
       const now = clock.now()
-      pendingSend = lastInput && lastInput.at > 0 && lastInput.at <= now && now - lastInput.at <= 1000 ? lastInput.at : now
+      const age = lastInput && lastInput.at > 0 && lastInput.at <= now ? now - lastInput.at : Infinity
+      // One tap sends one message. The next one accepted with no input behind it, a spoken one, counts from now.
+      const from = lastInput && lastInput !== sentBy && age <= (lastInput.sends ? SEND_WAIT_MS : 1000) ? lastInput : undefined
+      sentBy = from ?? sentBy
+      pendingSend = from ? from.at : now
     },
 
     /** The page went to the background, or came back from it. */
@@ -204,7 +218,8 @@ export function createTiming(clock: Clock) {
 
     paint(name: string, at: number) {
       // A page opened in the background paints when it is first looked at, which is not how long it took to load.
-      if (hiddenSince(0)) return
+      // One that went to the background after it painted still loaded in view, however late this is heard of.
+      if (hiddenDuring(0, at)) return
       if (name === "first-paint") load.paint = whole(at)
       else if (name === "first-contentful-paint") load.content = whole(at)
     },
@@ -215,7 +230,7 @@ export function createTiming(clock: Clock) {
       shell = true
       clock.afterPaint(at => {
         usableAt = at
-        if (!hiddenSince(0)) load.usable = whole(at)
+        if (!hiddenDuring(0, at)) load.usable = whole(at)
       })
     },
 
@@ -232,6 +247,11 @@ export function createTiming(clock: Clock) {
         if (hiddenSince(start)) return
         keep({ kind: "menu_open", at: whole(start), ms: whole(at - start) })
       })
+    },
+
+    /** The browser is about to let go of its request timings. The session being opened reads its own first. */
+    requestsClearing() {
+      if (opening && opening.loaded !== undefined && !opening.ahead) opening.request ??= requestOf(opening, opening.loaded)
     },
 
     /** A session's transcript was asked for. `cached` when its events are already in memory. */
@@ -259,20 +279,22 @@ export function createTiming(clock: Clock) {
     /**
      * A conversation's rows were put on the page: `mounted` the first time it draws, `full` once none are left to add.
      * Switching tabs asks for the open session again without drawing it anew, and only a newly drawn one was opened.
+     * `held` when it was put together long before it reached the page, which is a session loaded behind another tab.
      */
-    transcriptDrawn(id: string, rows: number, full: boolean, mounted: boolean) {
+    transcriptDrawn(id: string, rows: number, full: boolean, mounted: boolean, held = false) {
       if (mounted) drawnId = id
       const span = opening
       // Only a remembered session can be drawn before its answer arrives.
       if (!span || span.id !== id || (span.loaded === undefined && !span.cached)) return
       if (mounted) {
-        // With nothing to draw, a row that arrives later is a reply and not the session opening. Neither is a
-        // conversation drawn after the person did something else: an empty chat shows a welcome and no conversation
-        // until its first message is sent, and a session that loaded behind another tab is drawn on coming back.
+        // With nothing to draw, a row that arrives later is a reply and not the session opening. Neither is the
+        // first message of an empty chat, which shows a welcome and no conversation until that message is sent, nor
+        // a session that loaded behind another tab and is drawn on coming back. A tap while the session is still
+        // being drawn is none of these, and the opening is kept.
         // A remembered session is drawn at once, without waiting. Then the bound counts from the asking.
         const since = span.loaded ?? span.requested
-        const acted = lastInput !== undefined && lastInput.at > since
-        if (!rows || acted || clock.now() - since > DRAW_WAIT_MS) { opening = undefined; return }
+        const sent = pendingSend !== undefined && pendingSend >= since
+        if (!rows || sent || held || clock.now() - since > DRAW_WAIT_MS) { opening = undefined; return }
         span.ahead = span.loaded === undefined
         span.asked = "first"
         clock.afterPaint(at => { span.first = at - span.start })
@@ -415,12 +437,16 @@ export function startTiming(): void {
   if (document.visibilityState === "hidden") timing.visibilityChanged(true)
   document.addEventListener("visibilitychange", () => timing.visibilityChanged(document.visibilityState === "hidden"))
   const passive = { capture: true, passive: true }
-  document.addEventListener("click", event => timing.input("tap", event.timeStamp), passive)
-  document.addEventListener("keydown", event => timing.input("key", event.timeStamp), passive)
+  const within = (event: Event, selector: string) => event.target instanceof Element && Boolean(event.target.closest(selector))
+  document.addEventListener("click", event => timing.input("tap", event.timeStamp, within(event, ".composer-send")), passive)
+  document.addEventListener("keydown", event => timing.input("key", event.timeStamp, event.key === "Enter" && within(event, ".composer")), passive)
   window.addEventListener("popstate", event => timing.input("back", event.timeStamp))
   try {
     // The browser stops timing requests once it holds 250 of them. Nothing else here reads them, so they make room.
-    performance.addEventListener("resourcetimingbufferfull", () => performance.clearResourceTimings())
+    performance.addEventListener("resourcetimingbufferfull", () => {
+      timing.requestsClearing()
+      performance.clearResourceTimings()
+    })
   } catch { /* Without it the request sizes stop being filled in, and the timings go on. */ }
   observe("paint", "first paint", { buffered: true }, entry => timing.paint(entry.name, entry.startTime))
   observe("longtask", LONG_TASKS, { buffered: true }, entry => timing.longTask(entry.startTime, entry.duration))
@@ -457,10 +483,13 @@ export function useTranscriptTiming(sessionId: string, rows: number, skipped: nu
   const full = skipped === 0
   // Kept with the conversation on the page, so one that is hidden and shown again is not taken for a new one.
   const told = React.useRef<Told>(undefined)
+  // A conversation behind another tab is put together there and reaches the page only when the tab is shown.
+  const made = React.useRef(0)
+  made.current ||= performance.now()
   React.useLayoutEffect(() => {
     const next = transcriptStep(told.current, rows, full)
     if (!next) return
-    timing.transcriptDrawn(sessionId, rows, full, !told.current)
+    timing.transcriptDrawn(sessionId, rows, full, !told.current, performance.now() - made.current > HELD_MS)
     told.current = next
   }, [sessionId, full])
   React.useLayoutEffect(() => () => timing.transcriptLeft(sessionId), [sessionId])
