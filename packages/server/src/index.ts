@@ -49,6 +49,7 @@ import { ProfileStore } from "./profiles.js"
 import { registerProfileRoutes } from "./routes/profiles.js"
 import { SecretBox, WorkspaceAccessRevoked } from "./workspace/messages.js"
 import { registerComputerRoutes } from "./routes/computer.js"
+import { registerTalkRoutes } from "./routes/talk.js"
 import { registerUploads } from "./routes/uploads.js"
 import { registerPublications } from "./routes/publications.js"
 import { createPreviewServer, registerPreviewLink } from "./routes/preview.js"
@@ -381,6 +382,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPreviewLink(app, config, store)
   const previews = await createPreviewServer(config, store, orchestrator)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
+  registerTalkRoutes(app, config, store, gateway)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())

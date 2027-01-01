@@ -1,0 +1,47 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
+import { z } from "zod"
+import { getRequestUser } from "../auth/auth.js"
+import type { AppConfig } from "../config.js"
+import type { Store } from "../db/store.js"
+import type { LiteLLMGateway } from "../gateway/litellm.js"
+import { talkSession } from "../runtime/talk.js"
+
+const Offer = z.object({ sdp: z.string().min(1).max(20000) }).strict()
+
+/**
+ * Talk trades the browser's WebRTC offer for a realtime model's answer, and audio then flows between the browser
+ * and the model. Work still goes through the session's own message route, so nothing here can start or steer a turn.
+ */
+export function registerTalkRoutes(
+  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession">, gateway: Pick<LiteLLMGateway, "realtimeCall" | "speechModels">,
+) {
+  const limited = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }
+
+  // What the web app can offer this person. Nothing is configured: the gateway's own model list decides.
+  app.get("/api/speech", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    const models = await gateway.speechModels(user.id)
+    reply.header("cache-control", "private, no-store")
+    return { talk: Boolean(models.talk), dictation: Boolean(models.dictation) }
+  })
+
+  async function talk(request: FastifyRequest, reply: FastifyReply, sessionId?: string) {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    const model = (await gateway.speechModels(user.id)).talk
+    if (!model) return reply.code(404).send({ error: "Your AI gateway has no realtime voice model. Ask an admin to add one." })
+    const session = sessionId === undefined ? undefined : await store.getSession(sessionId)
+    // A bot speaks for itself and a teammate's session belongs to its owner.
+    if (sessionId !== undefined && (!session || session.userId !== user.id || session.botId)) {
+      return reply.code(404).send({ error: "Session not found" })
+    }
+    const { sdp } = Offer.parse(request.body)
+    reply.header("cache-control", "private, no-store")
+    return { sdp: await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title)) }
+  }
+  // From Home the call has no session yet. The first spoken request starts one, as the first typed one does.
+  app.post("/api/talk", { bodyLimit: 32768, ...limited }, (request, reply) => talk(request, reply))
+  app.post<{ Params: { id: string } }>("/api/sessions/:id/talk", { bodyLimit: 32768, ...limited },
+    (request, reply) => talk(request, reply, request.params.id))
+}
