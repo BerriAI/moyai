@@ -18,6 +18,13 @@ test("a model shows its gateway provider's logo, else its family's", () => {
     "openai-auto": "openai",
     "gemini-4-neon": "gemini",
     "team/deepseek-v4-pro": "deepseek",
+    "gpt4o-team": "openai",
+    // A family name has to start a word: GPTQ is a quantization, and ollama is not Llama.
+    "TheBloke/Llama-2-7B-GPTQ": "meta",
+    "TheBloke/Mistral-7B-GPTQ": "mistral",
+    "local/phi-4-GPTQ": undefined,
+    "my-ollama/phi-4": undefined,
+    "codellama-13b": "meta",
     "fal_ai/fal-ai/flux-2/turbo": undefined,
     "test-model": undefined,
     [NATIVE_DEFAULT_MODEL]: undefined,

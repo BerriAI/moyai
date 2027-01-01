@@ -13,9 +13,12 @@ const providers: Record<string, ModelBrand> = {
 }
 
 // Model families, for IDs whose prefix names no provider we know ("claude-auto", "team/gpt-6").
+// Each name must start a word, so "GPTQ" is not GPT and "ollama" is not Llama.
+const word = (names: string) => new RegExp(`(?:^|[^a-z0-9])(?:${names})`)
 const families: [RegExp, ModelBrand][] = [
-  [/claude|anthropic/, "claude"], [/gpt|openai|codex/, "openai"], [/gemini|gemma/, "gemini"], [/llama/, "meta"],
-  [/mistral|mixtral|codestral/, "mistral"], [/deepseek/, "deepseek"],
+  [word("claude|anthropic"), "claude"], [word("gpt(?![a-z])|chatgpt|openai|codex"), "openai"],
+  [word("gemini|gemma"), "gemini"], [word("(?:code)?llama"), "meta"],
+  [word("mistral|mixtral|codestral"), "mistral"], [word("deepseek"), "deepseek"],
 ]
 
 /** Whose logo a model shows: its gateway provider, else the family its name gives away. */
