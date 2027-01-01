@@ -337,7 +337,14 @@ export function useTalk(options: TalkOptions) {
         // finished turn does, so no answer has to be matched to the request that asked for it.
         // It goes to the session the person was in when they asked, whatever page is open once it is its turn.
         const { onSend } = latest.current
-        const sent = current.saving.then(() => onSend(action.message, before))
+        const sent = current.saving.then(() => {
+          if (!home || !current.session) return onSend(action.message, before)
+          // An earlier request of this call has started its session since, so this one belongs there, not in a
+          // second new session. What was to open a session is kept the usual way.
+          current.ready.unshift(...before.splice(0))
+          if (latest.current.sessionId !== current.session) throw new Error("The session this call started is not open.")
+          return latest.current.onSend(action.message, [])
+        })
         // What is said next is kept after the request, which is what it answers.
         current.saving = Promise.allSettled([current.saving, sent])
         sent.then(started => {
