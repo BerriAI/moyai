@@ -1,8 +1,11 @@
 import assert from "node:assert/strict"
+import { readdirSync, readFileSync } from "node:fs"
 import test from "node:test"
 import { createElement } from "react"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { renderToStaticMarkup } from "react-dom/server"
 import { Markdown } from "../src/components/Markdown"
+import { streamedParts, type StreamedParts } from "../src/components/StreamingMarkdown"
 import { slackMarkdown } from "../src/components/slackTimeline"
 import { captureLinks } from "../src/components/computerMedia"
 import { slackVisibleText } from "@moyai/shared"
@@ -91,4 +94,170 @@ test("text parsed once is drawn again without parsing, and only for the same set
   for (let index = 0; index < 11; index++) draw(`${index} ${"word ".repeat(20_000)}`, "session-1")
   draw(text, "session-1")
   assert.equal(parses, 5)
+})
+
+const queries = new QueryClient()
+const drawn = new Map<string, string>()
+/** What a reply's text draws, without the wrapper `Markdown` puts around it. */
+function reply(text: string) {
+  let html = drawn.get(text)
+  if (html === undefined) {
+    html = renderToStaticMarkup(createElement(QueryClientProvider, { client: queries }, createElement(Markdown, { text, mentions: true }))).replace(/^<div class="markdown">/, "").replace(/<\/div>$/, "")
+    drawn.set(text, html)
+  }
+  return html
+}
+
+const fence = "```"
+const streamedReplies = {
+  prose: [
+    "# Plan", "", "First paragraph with **bold** text, `code` and a [link](https://example.com/a).", "Same paragraph, next line.", "#hashtag joins it, though a lone # would start a heading", "",
+    "Setext title", "===", "", "Second title", "---", "", "#hashtag is text, not a heading", "", "***", "",
+    "> A quote that", "runs on lazily", ">", "> - with a list", "", "> A second quote", "", "Hello <@U123ABC|alex> in <#C123ABC|general>, see www.example.com.", "",
+    "    indented code", "", "    more of it", "", "Done.", "",
+  ].join("\n"),
+  lists: [
+    "Steps:", "- tight one", "- tight two", "", "- now loose", "", "  with a second paragraph", "", `  ${fence}sh`, "  npm ci", "", "  npm test", `  ${fence}`, "",
+    "- last item", "* another list", "", "1. first", "2. second", "   - nested", "", "     deeper text", "3. third", "", "7) starts at seven", "",
+    "- [x] shipped", "- [ ] pending", "", "Paragraph after the lists", "2. not a list, it cannot interrupt", "", "-", "", "End.", "",
+  ].join("\n"),
+  code: [
+    "Before the code.", "", `${fence}ts`, "interface Options {", "  [key: string]: unknown", "}", "", "# not a heading", "", "- not a list", "~~~", `${fence}`,
+    "Right after, no blank line.", "", "~~~~md", `${fence}js`, "still inside", `${fence}`, "", "| not | a table |", "~~~~", "", `   ${fence}`, "   indented fence", "", `   ${fence}`, "",
+    "Text with `inline", "code across lines` and *emphasis", "across lines*.", "",
+  ].join("\n"),
+  tables: [
+    "Intro", "| Check | Before | After |", "| --- | :-: | --: |", "| typecheck | fail | pass |", "| tests | 41 | 44 |", "a row without pipes", "#tag is a row too", "",
+    "| a | b |", "| - | - |", "| 1 | 2 |", "# Heading ends the table", "| not | a table |", "", "| lonely | header |", "", "| h |", "| - |", "> quote ends it", "",
+  ].join("\n"),
+  definitions: [
+    "See [the guide] and [another][ref].", "", "A full block before the definitions.", "", "- a list", "", "[the guide]: https://example.com/guide", "",
+    "[ref]:", "  https://example.com/ref", "", "After.", "",
+  ].join("\n"),
+  footnotes: ["A claim[^1] and more.", "", "Second paragraph.", "", "Third paragraph.", "", "[^1]: The source.", "", "End.", ""].join("\n"),
+  html: [
+    "Opening paragraph.", "", "Second paragraph.", "", "<!-- a comment", "", "that spans a blank line -->", "", "<details>", "<summary>More</summary>", "", "Inside.", "",
+    "</details>", "", "After.", "",
+  ].join("\n"),
+  windows: ["# Title", "", "Para one", "continues.", "", "- a", "- b", "", `${fence}`, "code", "", "more", `${fence}`, "", "\tTabbed code", "", "End"].join("\r\n"),
+}
+
+test("a reply drawn in parts while it streams equals the same text drawn once, wherever the stream stops", () => {
+  for (const [name, text] of Object.entries(streamedReplies)) {
+    // Every chunk size starts at each of its offsets, so a chunk ends at every character, mid-line ones included.
+    for (const size of [1, 2, 3, 7, 24, 97]) for (let first = 1; first <= Math.min(size, 7); first++) {
+      let parts: StreamedParts | undefined
+      for (let end = first; end < text.length + size; end += size) {
+        const soFar = text.slice(0, end)
+        parts = streamedParts(parts, soFar)
+        assert.equal(parts.parts.join(""), soFar)
+        assert.equal(parts.parts.map(reply).join("\n"), reply(soFar), `${name}, ${size} characters at a time from ${first}, stopped after ${JSON.stringify(soFar.slice(-40))}`)
+      }
+    }
+  }
+})
+
+test("only the unfinished end of a streaming reply is parsed again", () => {
+  const section = (n: number) => [
+    `## Step ${n}`, "", `A paragraph about step ${n} with a [link](https://example.com/${n}) that wraps onto`, "a second line.", "",
+    "- one", "- two", "", `${fence}ts`, `export const step${n} = ${n}`, "", `console.log(step${n})`, fence, "", "| Check | Result |", "| --- | --- |", `| step ${n} | pass |`, "", "",
+  ].join("\n")
+  const text = Array.from({ length: 30 }, (_, index) => section(index + 1)).join("")
+  let parts: StreamedParts | undefined
+  let longest = 0
+  for (let end = 24; end < text.length + 24; end += 24) {
+    const before = parts?.parts.slice(0, -1) ?? []
+    parts = streamedParts(parts, text.slice(0, end))
+    // A finished part is never cut again, so its parsed form stays in use.
+    assert.deepEqual(parts.parts.slice(0, before.length), before)
+    longest = Math.max(longest, parts.parts.at(-1)!.length)
+  }
+  assert.ok(parts!.parts.length > 100, `cut into ${parts!.parts.length} parts`)
+  assert.ok(longest < 400, `the part parsed on each addition stays one block long, at most ${longest} of ${text.length} characters`)
+
+  // One long block is searched for an end only as it grows by a quarter, not on each of its lines.
+  const lines = Array.from({ length: 400 }, (_, index) => `line ${index}\n`)
+  let code: StreamedParts | undefined
+  let searches = 0
+  for (let count = 1; count <= lines.length; count++) {
+    const due: number | undefined = code?.due
+    code = streamedParts(code, `${fence}\n${lines.slice(0, count).join("")}`)
+    if (code.due !== due) searches++
+  }
+  assert.equal(code!.parts.length, 1)
+  assert.ok(searches < 40, `searched ${searches} times over ${lines.length} lines`)
+})
+
+test("a reply that is not growing is drawn whole, and changed text starts over", () => {
+  const text = "One.\n\nTwo.\n\nThree.\n"
+  // Opened from history, such as a reply that was stopped: parsed once, as a finished one is.
+  const opened = streamedParts(undefined, text)
+  assert.deepEqual(opened.parts, [text])
+  assert.equal(streamedParts(opened, text), opened)
+  const grown = streamedParts(opened, text + "\nFour.\n")
+  assert.deepEqual(grown.parts, ["One.\n\nTwo.\n\nThree.\n\n", "Four.\n"])
+  // Raw HTML draws as bare text, which the space between parts cannot follow, so its reply is not cut.
+  let html: StreamedParts | undefined
+  for (let end = 1; end <= streamedReplies.html.length; end++) html = streamedParts(html, streamedReplies.html.slice(0, end))
+  assert.deepEqual(html!.parts, [streamedReplies.html])
+  // A rewrite is not an addition, so nothing cut from the old text is kept.
+  assert.deepEqual(streamedParts(grown, "Another answer.\n\nEntirely.\n").parts, ["Another answer.\n\nEntirely.\n"])
+})
+
+test("the parts of a streaming reply lay out as one block list", () => {
+  const css = readFileSync(new URL("../src/components/markdown.css", import.meta.url), "utf8")
+  // Only the wrapper makes a box, so blocks in different parts are neighbours whose margins collapse as usual.
+  assert.match(css, /\.markdown-stream > \.markdown \{ display: contents; \}/)
+  assert.match(css, /\.markdown-stream \{ display: flow-root; white-space: normal; \}/)
+  // Each part's first block would otherwise lose the space above it, as the reply's first block does.
+  assert.match(css, /\.markdown-stream > \.markdown ~ \.markdown > :first-child \{ margin-top: \.8em; \}/)
+})
+
+/** The selectors of a stylesheet, one per comma, with comments and declarations left out. */
+function selectors(css: string) {
+  const found: string[] = []
+  for (const [, prelude] of css.replace(/\/\*[^]*?\*\//g, "").matchAll(/([^{};]+)\{/g)) {
+    if (prelude.trim().startsWith("@")) continue
+    let depth = 0, from = 0
+    for (let at = 0; at <= prelude.length; at++) {
+      const char = prelude[at]
+      if (char === "(" || char === "[") depth++
+      else if (char === ")" || char === "]") depth--
+      else if (at === prelude.length || (char === "," && !depth)) { found.push(prelude.slice(from, at).trim()); from = at + 1 }
+    }
+  }
+  return found.filter(Boolean)
+}
+
+/** The last compound of a selector: what the rule styles. */
+function subject(selector: string) {
+  let depth = 0
+  for (let at = selector.length - 1; at >= 0; at--) {
+    const char = selector[at]
+    if (char === ")" || char === "]") depth++
+    else if (char === "(" || char === "[") depth--
+    else if (!depth && /[\s>+~]/.test(char)) return selector.slice(at + 1)
+  }
+  return selector
+}
+
+test("no rule lets something added to the page restyle all of it", () => {
+  // After a :has(), a subject with no tag, class, id or attribute of its own can be any element. The browser then
+  // restyles everything under every :has() on the page whenever an element is added below one, which a streaming
+  // reply does with each new block: 25 ms at a time, unthrottled, at the end of a long conversation.
+  const files = [...readdirSync(new URL("../src/", import.meta.url), { recursive: true, encoding: "utf8" }).map(name => `../src/${name}`),
+    ...readdirSync(new URL("../ui/", import.meta.url), { encoding: "utf8" }).map(name => `../ui/${name}`)].filter(name => name.endsWith(".css"))
+  assert.ok(files.length > 10, "the stylesheets were found")
+  const named = (compound: string) => {
+    let bare = compound
+    // What :not() names is what the element is not.
+    for (let last = ""; last !== bare;) { last = bare; bare = bare.replace(/:not\((?:[^()]|\([^()]*\))*\)/g, "") }
+    return /^[a-z]|[.#[]/i.test(bare)
+  }
+  assert.equal(named(":not(.talk-stage, .home-prompt)"), false)
+  assert.equal(named("p:first-child"), true)
+  const loose = files.flatMap(name => selectors(readFileSync(new URL(name, import.meta.url), "utf8"))
+    .filter(selector => selector.includes(":has(") && !subject(selector).includes(":has(") && !named(subject(selector)))
+    .map(selector => `${name}: ${selector}`))
+  assert.deepEqual(loose, [])
 })

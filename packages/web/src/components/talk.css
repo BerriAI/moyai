@@ -53,7 +53,9 @@
 .talk-stage[data-size=large] .talk-caption { height: 4.2em; font-size: 20px; line-height: 1.4; letter-spacing: -.018em; font-weight: 450; }
 .talk-stage[data-size=small] .talk-caption { height: 3em; font-size: 14px; line-height: 1.5; }
 /* On Home the call is the page: the orb takes the heading's place and everything under the composer steps back. */
-.home:has(.talk-stage) .home-content > :not(.talk-stage, .home-prompt) { display: none; }
+/* No :has() here: a rule that can hide any element under one makes the browser restyle the whole page when
+   anything is added to it, such as each new line of a streaming reply. */
+.home-content > .talk-stage ~ :not(.home-prompt) { display: none; }
 .home:has(.talk-stage) .composer { --input-min: 44px; }
 .home-content > .talk-stage { align-self: end; }
 .talk-caption[data-error] { color: var(--ui-danger); }

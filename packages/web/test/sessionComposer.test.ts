@@ -525,6 +525,62 @@ test("a long conversation ends up with its whole history in order, after drawing
   assert.deepEqual(shown, events.map(event => event.payload.text))
 })
 
+test("a reply streaming in is drawn in parts, leaves the rows above it alone, and ends as one parsed reply", async t => {
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "streaming", userId: "alex", title: "Streaming", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "running", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  let seq = 0
+  const event = (runId: string, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent =>
+    ({ id: `event-${++seq}`, sessionId: session.id, runId, seq, createdAt: now, kind, payload })
+  // One timeline that events are added to, as a live session has: a row that did not change stays the same object.
+  const timeline = createSessionTimeline([
+    event("earlier", "user_message", { text: "First question" }), event("earlier", "assistant_message", { text: "First answer." }),
+    event("earlier", "task_result", { taskId: "child", title: "Side task", status: "completed" }),
+    event("live", "user_message", { text: "Second question" }),
+    event("live", "assistant_delta", { text: "## Plan\n\nThe first paragraph is complete.\n\n- one\n- two\n\nThe second para" }),
+  ])
+  // Drawing the side task's row asks whether its session is listed, so this counts how often that row is drawn.
+  let taskRowsDrawn = 0
+  const listed = (sessions: Session[]) => Object.assign(sessions, { some: (...args: Parameters<Session[]["some"]>) => { taskRowsDrawn++; return Array.prototype.some.apply(sessions, args) } })
+  const sessions = listed([session])
+  const harnesses: HarnessEntry[] = []
+  const draw = async (list = sessions) => {
+    await render(false, session, harnesses, undefined, list, { timeline: timeline.snapshot() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  }
+  await draw()
+  const reply = () => [...container.querySelectorAll(".assistant-message")].at(-1)!
+  const blocks = () => [...reply().querySelectorAll(":scope > * > .markdown > *, :scope > .markdown > *")].map(block => block.outerHTML)
+  assert.ok(reply().querySelector(".markdown-stream"), "a reply that is still arriving is drawn in parts")
+  const heading = reply().querySelector("h2")!
+  const firstAnswer = container.querySelector(".assistant-message .markdown")!
+  assert.equal(container.querySelector(".task-notice")!.tagName, "DIV")
+
+  taskRowsDrawn = 0
+  timeline.append(event("live", "assistant_delta", { text: "graph grows.\n\n```ts\nconst a = 1\n" }))
+  await draw()
+  assert.equal(taskRowsDrawn, 0, "a row above the streaming reply is not drawn again when more text arrives")
+  assert.ok(reply().querySelectorAll(".markdown-stream > .markdown").length > 1, "finished blocks sit in parts of their own")
+  assert.equal(reply().querySelector("h2"), heading, "a finished block keeps its element")
+  assert.equal(container.querySelector(".assistant-message .markdown"), firstAnswer)
+  const streamed = blocks()
+  assert.deepEqual(streamed.map(block => block.match(/^<(\w+)/)![1]), ["h2", "p", "ul", "p", "figure"])
+
+  // What a row reads from outside itself still reaches it: once the side task's session is listed, its row opens it.
+  await draw(listed([session, { ...session, id: "child" }]))
+  assert.equal(container.querySelector(".task-notice")!.tagName, "BUTTON")
+
+  timeline.append(event("live", "assistant_delta", { text: "```\n" }))
+  timeline.append(event("live", "assistant_message", {
+    text: "## Plan\n\nThe first paragraph is complete.\n\n- one\n- two\n\nThe second paragraph grows.\n\n```ts\nconst a = 1\n```\n" }))
+  await draw()
+  assert.equal(container.querySelector(".markdown-stream"), null, "the finished reply is one parsed text again")
+  assert.deepEqual(blocks(), streamed, "and reads exactly as it did while it streamed")
+})
+
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {
   const artifactId = crypto.randomUUID()
   t.mock.method(globalThis, "fetch", async (input: string) => input.endsWith("/api/artifacts/" + artifactId)
