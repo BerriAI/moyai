@@ -1,3 +1,6 @@
+import type { Session } from "@moyai/shared"
+import type { Store } from "../db/store.js"
+import type { AuthoredMessage, SecretBox } from "../workspace/messages.js"
 import type { ChatSurfaceId } from "./types.js"
 
 // Kept free of runtime imports: the runtime reads definitions through
@@ -9,6 +12,17 @@ export interface ReplyContext {
   channel?: string
   threadTs?: string
   ts?: string
+}
+
+/** How an automatic turn (a scheduled wake or a delegated task's result) returns to the conversation it came from. */
+export interface ChatContinuation {
+  /** The owner still consents to their tools being used in this destination. */
+  ownerTools: boolean
+  /** The owner's own latest request there, replayed when the turn keeps their access. */
+  ownerText: string
+  ownerRequest: boolean
+  message: AuthoredMessage
+  onQueued(tx: Store, runId: string, cursor: number): Promise<void>
 }
 
 /**
@@ -29,6 +43,11 @@ export interface AgentChatDefinition {
   }
   /** Platform rules appended after the shared chat instructions, for example its markup. */
   replyStyle(context: ReplyContext): string[]
+  /**
+   * Resolves the conversation an automatic turn in `parent` reports to, from the turn that
+   * started it. Returns nothing when that turn did not come from this surface.
+   */
+  continuation?(store: Store, box: SecretBox, parent: Session, parentRunId?: string, scheduled?: string): Promise<ChatContinuation | undefined>
 }
 
 export const defineChatSurface = <const T extends AgentChatDefinition>(definition: T) => definition
