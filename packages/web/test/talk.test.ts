@@ -110,3 +110,20 @@ it("reads out an answer as the session shows it, not as the finished event store
   ])
   assert.deepEqual(finishedTurns(items).map(turn => turn.text), ["Running them now.\n\nAll pass.", "Clean."])
 })
+
+it("keeps the start of an answer when a direction arrives partway, and never carries rows into another run", () => {
+  const event = (seq: number, runId: string, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent => ({
+    id: `event-${seq}`, sessionId: "session", runId, seq, kind, payload, createdAt: new Date(seq * 1000).toISOString(),
+  })
+  const items = sessionTimeline([
+    event(1, "one", "user_message", { text: "run the tests" }),
+    event(2, "one", "assistant_segment", { text: "The unit tests pass." }),
+    event(3, "one", "user_message", { text: "and the linter?" }),
+    event(4, "one", "assistant_message", { text: "The linter is clean too." }),
+    // This run ends on an empty answer, so its progress is never read out.
+    event(5, "two", "assistant_segment", { text: "Looking." }),
+    event(6, "two", "assistant_message", { text: "" }),
+    event(7, "three", "assistant_message", { text: "Done." }),
+  ])
+  assert.deepEqual(finishedTurns(items).map(turn => turn.text), ["The unit tests pass.\n\nThe linter is clean too.", "Done."])
+})

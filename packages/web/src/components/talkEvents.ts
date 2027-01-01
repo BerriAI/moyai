@@ -1,4 +1,4 @@
-import { TALK_SEND, TALK_STOP } from "@moyai/shared"
+import { joinTextSegments, TALK_SEND, TALK_STOP } from "@moyai/shared"
 import type { SessionTimeline } from "./sessionTimeline"
 
 /** What the voice is doing once the call is up. */
@@ -89,24 +89,23 @@ export interface FinishedTurn {
 
 /** Every turn in a session that has ended, oldest first: an answer, a failure or a stop. */
 export function finishedTurns(items: SessionTimeline["items"]): FinishedTurn[] {
-  // An answer can be shown as several rows. The voice gets the rows as shown, newest kept when they run long.
-  let rows: string[] = []
+  // An answer can be shown as several rows, with a direction from the person between them. The voice gets the
+  // rows of that run as shown, newest kept when they run long.
+  const rows = new Map<string | null, string[]>()
   return items.flatMap((item): FinishedTurn[] => {
     if (item.kind !== "message") return []
-    const { id, kind, payload } = item.event
+    const { id, kind, payload, runId } = item.event
     if (kind === "assistant_segment") {
-      rows.push(item.text)
+      rows.set(runId, [...rows.get(runId) ?? [], item.text])
       return []
     }
-    const earlier = rows
-    rows = []
-    if (kind === "assistant_message") {
-      const shown = [...earlier, item.text].filter(text => text.trim())
-      while (shown.length > 1 && shown.join("\n\n").length > SPOKEN) shown.shift()
-      return [{ id, text: shown.join("\n\n") }]
-    }
-    if (kind === "error") return [{ id, text: item.text }]
-    return kind === "status" && payload.status === "interrupted" ? [{ id, text: item.text, stopped: true }] : []
+    const stopped = kind === "status" && payload.status === "interrupted"
+    if (kind !== "assistant_message" && kind !== "error" && !stopped) return []
+    const shown = [...rows.get(runId) ?? [], item.text]
+    rows.delete(runId)
+    if (kind !== "assistant_message") return [{ id, text: item.text, ...(stopped && { stopped }) }]
+    while (shown.length > 1 && joinTextSegments(shown).length > SPOKEN) shown.shift()
+    return [{ id, text: joinTextSegments(shown) }]
   })
 }
 
