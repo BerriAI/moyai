@@ -59,7 +59,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
-import { Menu } from "lucide-react"
+import { ChevronLeft, Menu } from "lucide-react"
 import "./mobile.css"
 
 /** The workspace apps this account may configure: every app for Admin, otherwise those its role grants. */
@@ -1011,7 +1011,8 @@ function App({ account, onAccountChange }: {
       <main className="main">
         <div className="mobile-menu">
           <button type="button" aria-label="Open menu" aria-expanded={mobileOpen} onClick={() => openMobileSidebar()}>
-            <Menu size={20} aria-hidden />
+            {/* In a session the menu is the way back to the list. */}
+            {activeTab === "sessions" && activeSessionId ? <ChevronLeft size={22} aria-hidden /> : <Menu size={20} aria-hidden />}
             {sessions.some(needsYou) && <span className="mobile-menu-dot" role="img" aria-label="A session needs you" />}
           </button>
         </div>

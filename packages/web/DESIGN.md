@@ -24,7 +24,8 @@ At 720px and below, move navigation into the drawer. Adapt each panel to its ava
 - Each page has one top row: the menu button, its title, then its main action. There is no bottom tab bar.
 - The drawer is one column: search, destinations, then sessions on one line each. The group names the state, so a row adds only a dot, a word or a short time. Hold a row for its actions.
 - Home shows up to two sessions that need the user and a count of running ones. Its message box stays full size at the bottom.
-- In a session the composer rests on one line until tapped. The details card is the only top bar button and opens Files, Computer, pull requests and artifacts.
+- In a session the transcript runs to the top edge and the top row floats over it as three rounded pieces: the way back to the session list, the title with its harness and model underneath, and the session's buttons. The last of those, three dots, opens the details card with Files, Computer, pull requests and artifacts.
+- The composer is the same shape on Home and in a session: the message on top, then one row with +, the setup, the microphone and Send. It does not collapse.
 - The + button holds files, skills, connectors and, on Home, bots. Pickers and dialogs rise from the bottom edge.
 
 ## Session chrome

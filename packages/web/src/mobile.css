@@ -105,8 +105,9 @@
     .home .session-access { margin-left: -9px; }
     .session-access button { font-size: 14px; }
 
-    /* Composer. On Home it is always open; in a session it rests on one line until tapped. */
-    .composer, .home .composer { --input-size: 16px; --inset: 8px; border-radius: 16px; }
+    /* Composer: the message on top and its controls in a row underneath, on Home and in a session alike. */
+    .composer, .home .composer { --input-size: 16px; --inset: 8px; border-radius: 24px; }
+    .chat .composer { --input-min: 40px; }
     .home .composer { --input-min: clamp(56px, calc(40dvh - 200px), 120px); }
     .composer .skill-editor, .composer textarea, .composer .skill-editor-placeholder { padding: 8px 10px; line-height: 24px; }
     .composer .composer-actions { flex-wrap: nowrap; margin-top: 4px; gap: 0; }
@@ -120,30 +121,37 @@
     .composer .setup-effort, .home .composer .search-select > .lucide-chevron-down { display: none; }
     .composer :is(.composer-send, .composer-stop) { position: relative; width: 34px; height: 34px; min-width: 34px; min-height: 34px; margin: 5px 5px 5px 7px; }
     .composer :is(.composer-send, .composer-stop)::after { content: ""; position: absolute; inset: -5px; }
-    .composer[data-rest] { display: flex; align-items: center; padding: 4px; }
-    .composer[data-rest] > .composer-actions { display: contents; }
-    .composer[data-rest] .composer-tools { order: -1; }
-    .composer[data-rest] > :is(.editor-input, textarea) { flex: 1; min-width: 0; min-height: 0; padding-left: 0; }
-    .composer[data-rest] :is(.skill-editor, textarea) { min-height: 40px; }
-    .composer[data-rest] :is(.skill-editor, textarea, .skill-editor-placeholder) { padding: 8px 4px; white-space: nowrap; overflow: hidden; }
-    .composer[data-rest] .composer-selects, .composer[data-rest] .composer-send { display: none; }
-    .composer[data-rest]:not(:has(.composer-tools button)) { padding-inline: 12px; }
     .chat .composer-wrap { width: calc(100% - 32px); padding: 8px 0 max(16px, env(safe-area-inset-bottom)); }
     .composer-hint { font-size: 14px; }
     .session-goal { font-size: 14px; }
 
-    /* Session: the title keeps the row, and every panel opens from the details card. */
-    .conversation .topbar { flex-wrap: nowrap; min-height: 60px; padding: 8px 12px 8px 60px; }
-    .session-heading { flex-wrap: wrap; gap: 0 8px; }
-    .session-heading h1 { flex: 1 0 100%; font-size: 16px; line-height: 22px; }
-    .session-heading > :not(h1) { order: 1; font-size: 13px; line-height: 18px; }
+    /* Session: the transcript runs to the top edge and the top row floats over it in three pieces:
+       the way back to the list, the title with its setup underneath, and the session's own buttons. */
+    .main:has(> .conversation) .mobile-menu button, .conversation .session-heading, .conversation .header-controls {
+      border: 1px solid var(--ui-border); background: color-mix(in srgb, var(--ui-background) 86%, transparent);
+      -webkit-backdrop-filter: blur(20px) saturate(1.5); backdrop-filter: blur(20px) saturate(1.5); box-shadow: 0 6px 20px -10px rgb(0 0 0 / .45);
+    }
+    .main:has(> .conversation) .mobile-menu { left: 12px; }
+    .main:has(> .conversation) .mobile-menu button { border-radius: 50%; }
+    .conversation .topbar { position: relative; z-index: 5; flex-wrap: nowrap; gap: 8px; min-height: 60px; padding: 8px 12px 8px 64px; pointer-events: none; }
+    .conversation .topbar::before { content: ""; position: absolute; z-index: -1; inset: 0 0 -16px; background: linear-gradient(var(--ui-canvas) 20%, transparent); }
+    .conversation .topbar > * { pointer-events: auto; }
+    .conversation .workspace > .chat { margin-top: -60px; }
+    .chat > :first-child:not(.transcript-wrap) { margin-top: 68px; }
+    .session-heading { flex: 0 1 auto; flex-wrap: wrap; gap: 0 8px; min-height: 44px; margin-right: auto; padding: 3px 16px; border-radius: 22px; }
+    .session-heading h1 { flex: 1 0 100%; font-size: 15px; line-height: 20px; }
+    .session-heading > :not(h1) { order: 1; font-size: 12px; line-height: 16px; }
+    .session-setup { display: flex; align-items: center; gap: 5px; min-width: 0; color: var(--ui-muted); }
+    .session-setup svg, .session-setup img { flex: none; }
     .session-heading > .crumb-separator { display: none; }
     .parent-crumb, .session-channel { max-width: 60%; margin: 0; }
     .session-heading > .bot-owner { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .header-controls { flex: none; flex-wrap: nowrap; }
+    .header-controls { flex: none; flex-wrap: nowrap; gap: 0; height: 44px; border-radius: 22px; }
+    .header-controls:empty { display: none; }
+    .header-controls .session-toggles { margin: 0; }
+    .header-controls :is(.session-toggles button, .talk-button) { border-radius: 50%; }
     .bot-chat-controls { flex-wrap: nowrap; gap: 0; }
-    .session-opening .topbar { padding-left: 60px; }
-    .transcript { padding: 12px 24px 20px; }
+    .transcript { padding: 76px 24px 20px; }
     .transcript-body { gap: 24px; }
     .message { font-size: 16px; line-height: 1.6; }
     .user-message { max-width: 85%; padding: 11px 16px; line-height: 1.5; }

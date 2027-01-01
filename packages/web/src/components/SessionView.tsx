@@ -38,7 +38,8 @@ import "./markdown.css"
 import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
 import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
-import { draftAwaitingModels } from "../modelSelection"
+import { draftAwaitingModels, modelDisplay } from "../modelSelection"
+import { HarnessLogo } from "./HarnessLogo"
 import { HomeBots } from "./BotsPanel"
 import { botExamples } from "./botExamples"
 import { returningFromSlack } from "./BotSlack"
@@ -54,22 +55,6 @@ import { HomeActivity } from "./HomeActivity"
 import { usePhone } from "../phone"
 
 const PromptInput = React.lazy(() => import("./PromptInput"))
-
-/** The form being written in. A phone composer rests on one line until it is tapped, and again after a tap elsewhere.
-    Focus alone can't decide: iOS moves it away as soon as a button in the composer is tapped. */
-function useComposing() {
-  const [form, setForm] = React.useState<HTMLFormElement | null>(null)
-  React.useEffect(() => {
-    if (!form) return
-    const leave = (event: PointerEvent) => {
-      if (event.target instanceof Element && !form.contains(event.target)
-        && !event.target.closest("[data-radix-popper-content-wrapper], [role=dialog]")) setForm(null)
-    }
-    document.addEventListener("pointerdown", leave)
-    return () => document.removeEventListener("pointerdown", leave)
-  }, [form])
-  return [form, setForm] as const
-}
 
 interface SessionViewProps {
   session: Session | null
@@ -304,7 +289,6 @@ export function SessionView({
   const [detailsOpen, setDetailsOpen] = React.useState(() =>
     !session?.isBotChat && (window.matchMedia?.("(min-width: 1180px)").matches ?? true))
   const phone = usePhone()
-  const [composing, setComposing] = useComposing()
   const { message: draft, submitting, error: sendError } = React.useSyncExternalStore(composerDraft.subscribe, composerDraft.get)
   const prompt = draft.text
   // A failed send is kept with its draft. Other errors describe an action in this view and leave with it.
@@ -528,9 +512,7 @@ export function SessionView({
     {/* In a session the orb sits above the composer. On Home it is the page, and only a failed call is told here. */}
     {talk && (session || !talk.on) && <TalkStage talk={talk} size="small" />}
     {session?.goal && !shared && <SessionGoal key={session.id} goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
-    <form className="composer" data-dictating={dictation.on || undefined} data-rest={phone && session && !composing && !prompt && !uploads.hasFiles && !dictation.on || undefined}
-      onFocusCapture={phone ? event => { if (event.target.matches("textarea, [contenteditable]")) setComposing(event.currentTarget) } : undefined}
-      onSubmit={submit} onPasteCapture={shared ? undefined : uploads.paste}>
+    <form className="composer" data-dictating={dictation.on || undefined} onSubmit={submit} onPasteCapture={shared ? undefined : uploads.paste}>
       {dictation.on && <DictationBar dictation={dictation} />}
       {uploads.previews}
       {input}
@@ -658,6 +640,9 @@ export function SessionView({
           {slackChannelName && <span className="session-channel" title={`#${slackChannelName}`}>#{slackChannelName}</span>}
           {botChat.bot && !botChat.owner && <span className="bot-owner">Shared with you</span>}
           {session.sharedBy && <span className="bot-owner">Started by {session.sharedBy}</span>}
+          {phone && !session.isBotChat && <span className="session-setup">
+            <HarnessLogo harnessId={session.harnessId} size={14} />{modelDisplay(session.modelId).name}
+          </span>}
           {(phone || !running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
             <SessionStatus status={isQueued ? "queued" : session.status} />}
           {streamState === "reconnecting" && (
