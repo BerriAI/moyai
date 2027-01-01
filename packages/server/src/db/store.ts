@@ -5,7 +5,7 @@ import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import type { MemorySlice, SliceMethods, SliceOperation, StoreSlice } from "./slice.js"
-import { PostgresOutcomes } from "../plugins/outcomes/store.js"
+import { outcomesSlice } from "../plugins/outcomes/store.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -22,7 +22,6 @@ import {
   type Outcome,
   type OutcomeData,
   type OutcomePost,
-  OutcomeDataSchema,
   type LocalHandoff,
   type SandboxPlugin,
   type UserRole,
@@ -202,6 +201,15 @@ type AutomationOutcome = {
   lastStartError?: string | null
 }
 
+export type ToolUseCount = {
+  sessionId: string
+  kind: "tool_call" | "skill_loaded"
+  name: string
+  /** YYYY-MM-DD the calls were made on, in the requested time zone. */
+  day: string
+  count: number
+}
+
 export interface Store {
   readonly attachments: AttachmentStore
   readonly media: MediaStore
@@ -313,6 +321,12 @@ export interface Store {
   lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string): Promise<Record<string, unknown> | undefined>
   /** The newest publication of each file and preview these sessions made, newest first. */
   listPublications(sessionIds: string[]): Promise<Pick<SessionEvent, "sessionId" | "kind" | "payload">[]>
+  /**
+   * How often each of these sessions called each tool and loaded each skill on each day since `since`.
+   * Days are in `timeZone`, a valid IANA zone. A call counts once, on the day and under the name
+   * it was first stored with. Copied transcripts are not counted.
+   */
+  countToolUse(sessionIds: string[], since: Date, timeZone: string): Promise<ToolUseCount[]>
   latestAnswers(sessionIds: string[]): Promise<Map<string, string>>
   previewSessionId(id: string, ownerId: string): Promise<string | undefined>
   previewIdByName(sessionId: string, name: string): Promise<string | undefined>
@@ -1799,6 +1813,25 @@ export class PostgresStore implements Store {
     return rows
   }
 
+  async countToolUse(sessionIds: string[], since: Date, timeZone: string) {
+    if (!sessionIds.length) return []
+    // A tool call is stored again when its details update, possibly on a later day or under a new
+    // name. Its first event decides the day and the name, so it counts once.
+    const { rows } = await this.db.execute<ToolUseCount>(sql`
+      SELECT "sessionId", kind, name, to_char(created_at AT TIME ZONE ${timeZone}, 'YYYY-MM-DD') AS day, count(*)::int AS count
+      FROM (
+        SELECT DISTINCT ON (session_id, kind, COALESCE(payload->>'callId', id))
+          session_id AS "sessionId", kind, payload->>'name' AS name, created_at
+        FROM session_events WHERE session_id = ANY(${sql.param(sessionIds)}::text[])
+          AND kind IN ('tool_call', 'skill_loaded') AND payload->>'name' IS NOT NULL
+          AND payload->'sourceRunId' IS NULL
+        ORDER BY session_id, kind, COALESCE(payload->>'callId', id), seq
+      ) first_events
+      WHERE created_at >= ${since.toISOString()}::timestamptz
+      GROUP BY "sessionId", kind, name, day`)
+    return rows.map(row => ({ ...row, count: Number(row.count) }))
+  }
+
   async latestAnswers(sessionIds: string[]) {
     if (!sessionIds.length) return new Map<string, string>()
     const { rows } = await this.db.execute<{ id: string; text: string | null }>(sql`
@@ -2139,7 +2172,7 @@ export class PostgresStore implements Store {
   }
 
   // Outcome storage lives in plugins/outcomes. These stay until every caller asks it directly.
-  private get outcomes() { return new PostgresOutcomes(this.db) }
+  private get outcomes() { return this.slice(outcomesSlice) }
   listOutcomes(ownerId?: string) { return this.outcomes.listOutcomes(ownerId) }
   getOutcome(id: string) { return this.outcomes.getOutcome(id) }
   upsertOutcome(outcome: Outcome) { return this.outcomes.upsertOutcome(outcome) }
@@ -2633,10 +2666,6 @@ export class MemoryStore implements Store {
       localHandoffs: this.localHandoffs,
       approvals: this.approvals,
       bots: this.bots,
-      outcomes: this.outcomes,
-      outcomeData: this.outcomeData,
-      outcomeCounts: this.outcomeCounts,
-      outcomePosts: this.outcomePosts,
       automations: this.automations,
       connections: this.connections,
       sandboxPlugins: this.sandboxPlugins,
@@ -2687,6 +2716,29 @@ export class MemoryStore implements Store {
     }
     return [...latest.values()].sort((a, b) => b.seq - a.seq)
       .map(({ sessionId, kind, payload }) => ({ sessionId, kind, payload }))
+  }
+  async countToolUse(sessionIds: string[], since: Date, timeZone: string) {
+    const counts = new Map<string, ToolUseCount>()
+    const dayOf = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
+    for (const sessionId of new Set(sessionIds)) {
+      // A call counts once, on the day and under the name of its first event.
+      const seen = new Set<string>()
+      for (const event of this.events.get(sessionId) ?? []) {
+        const { kind, payload } = event
+        if ((kind !== "tool_call" && kind !== "skill_loaded") || typeof payload.name !== "string" || payload.sourceRunId !== undefined) continue
+        const call = JSON.stringify([kind, typeof payload.callId === "string" ? payload.callId : event.id])
+        if (seen.has(call)) continue
+        seen.add(call)
+        const at = new Date(event.createdAt)
+        if (at < since) continue
+        const day = dayOf.format(at)
+        const key = JSON.stringify([sessionId, kind, payload.name, day])
+        const entry = counts.get(key) ?? { sessionId, kind, name: payload.name, day, count: 0 }
+        entry.count += 1
+        counts.set(key, entry)
+      }
+    }
+    return [...counts.values()]
   }
   async latestAnswers(sessionIds: string[]) {
     const answers = new Map<string, string>()
@@ -2857,10 +2909,6 @@ export class MemoryStore implements Store {
   private localHandoffs = new Map<string, Map<string, { handoff: LocalHandoff; bytes: Buffer }>>()
   private approvals = new Map<string, Approval>()
   private bots = new Map<string, Bot>()
-  private outcomes = new Map<string, Outcome>()
-  private outcomeData = new Map<string, OutcomeData>()
-  private readonly outcomeCounts = new Set<string>()
-  private outcomePosts: OutcomePost[] = []
   private automations = new Map<string, Automation>()
   private connections = new Map<string, Connection>()
   private sandboxPlugins = new Map<string, SandboxPlugin>()
@@ -3486,54 +3534,17 @@ export class MemoryStore implements Store {
     return this.bots.delete(id)
   }
 
-  async listOutcomes(ownerId?: string): Promise<Outcome[]> {
-    return [...this.outcomes.values()].filter(o => !ownerId || o.ownerId === ownerId)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  // Outcome storage lives in plugins/outcomes. These stay until every caller asks it directly.
+  listOutcomes(ownerId?: string) { return this.slice(outcomesSlice).listOutcomes(ownerId) }
+  getOutcome(id: string) { return this.slice(outcomesSlice).getOutcome(id) }
+  upsertOutcome(outcome: Outcome) { return this.slice(outcomesSlice).upsertOutcome(outcome) }
+  deleteOutcome(id: string) { return this.slice(outcomesSlice).deleteOutcome(id) }
+  getOutcomeData(id: string) { return this.slice(outcomesSlice).getOutcomeData(id) }
+  updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string) {
+    return this.slice(outcomesSlice).updateOutcomeData(id, update, claim)
   }
-
-  async getOutcome(id: string): Promise<Outcome | null> {
-    return this.outcomes.get(id) ?? null
-  }
-
-  async upsertOutcome(o: Outcome): Promise<Outcome> {
-    const current = this.outcomes.get(o.id)
-    this.outcomes.set(o.id, { ...o, createdAt: current?.createdAt ?? o.createdAt })
-    if (!this.outcomeData.has(o.id)) this.outcomeData.set(o.id, { metrics: [], dashboards: [] })
-    return o
-  }
-
-  async deleteOutcome(id: string): Promise<boolean> {
-    this.outcomeData.delete(id)
-    this.outcomePosts = this.outcomePosts.filter(post => post.outcomeId !== id)
-    return this.outcomes.delete(id)
-  }
-
-  async getOutcomeData(id: string): Promise<OutcomeData | null> {
-    const data = this.outcomeData.get(id)
-    return data ? structuredClone(data) : null
-  }
-
-  async updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null> {
-    const data = this.outcomeData.get(id)
-    if (!data) return null
-    const key = claim && JSON.stringify([id, claim(data)])
-    const next = OutcomeDataSchema.parse(update(structuredClone(data), !key || !this.outcomeCounts.has(key)))
-    if (key) this.outcomeCounts.add(key)
-    this.outcomeData.set(id, next)
-    return structuredClone(next)
-  }
-
-  async addOutcomePost(post: OutcomePost): Promise<OutcomePost> {
-    if (!this.outcomes.has(post.outcomeId)) throw new Error(`Outcome ${post.outcomeId} not found`)
-    this.outcomePosts.push(post)
-    return post
-  }
-
-  async listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]> {
-    return this.outcomePosts.filter(post => post.outcomeId === outcomeId && (!before || post.createdAt < before))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
-      .slice(0, limit)
-  }
+  addOutcomePost(post: OutcomePost) { return this.slice(outcomesSlice).addOutcomePost(post) }
+  listOutcomePosts(outcomeId: string, limit: number, before?: string) { return this.slice(outcomesSlice).listOutcomePosts(outcomeId, limit, before) }
 
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     const current = this.automations.get(a.id)
