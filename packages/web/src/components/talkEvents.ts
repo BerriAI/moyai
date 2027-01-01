@@ -119,3 +119,125 @@ export function unheardTurns(turns: FinishedTurn[], heard?: string): FinishedTur
 export function latestAnswer(items: SessionTimeline["items"]): { id: string; text: string } | undefined {
   return finishedTurns(items).filter(turn => !turn.stopped).at(-1)
 }
+
+/** What a session is doing right now, read off what its page already shows. */
+export interface TalkLive {
+  state: "idle" | "working" | "queued" | "waiting"
+  /** The turn that is under way or waiting to start. */
+  turn?: string
+  /** What the person asked for in it. */
+  request?: string
+  /** The step the page shows as under way: the plan's current step, or the newest tool. */
+  step?: string
+  /** The newest thing the agent wrote on its way. */
+  said?: string
+}
+
+// A note is the voice's memory, not the transcript. Each part is cut short so a long run cannot fill the call.
+const REQUEST = 400
+const STEP = 160
+const SAID = 300
+const clip = (value: string, max: number) => {
+  const flat = value.replace(/\s+/g, " ").trim()
+  return flat.length > max ? flat.slice(0, max) + "…" : flat
+}
+
+/** Reads the turn under way off the timeline. `busy` and `waiting` are the session's own state, as the page has it. */
+export function talkLive({ items, runQueueStates }: Pick<SessionTimeline, "items" | "runQueueStates">, busy: boolean, waiting: boolean): TalkLive {
+  if (!busy && !waiting) return { state: "idle" }
+  const ended = new Set<string | null>([null])
+  for (const item of items) {
+    if (item.kind !== "message") continue
+    const { kind, payload } = item.event
+    if (kind === "assistant_message" || kind === "error" || (kind === "status" && payload.status === "interrupted")) ended.add(eventTurn(item.event))
+  }
+  // The oldest turn still open is the one being worked on. Anything asked after it waits behind it.
+  const asked = items.filter(item => item.kind === "message" && item.event.kind === "user_message" && !ended.has(eventTurn(item.event)))
+  const first = asked[0]
+  const turn = (first?.kind === "message" && eventTurn(first.event)) || undefined
+  const state = waiting ? "waiting" : turn && runQueueStates.get(turn)?.state === "queued" ? "queued" : "working"
+  if (!turn) return { state }
+  // A direction given partway belongs to the same turn, so it is part of what was asked.
+  const request = clip(asked.flatMap(item => item.kind === "message" && eventTurn(item.event) === turn ? [item.text] : []).join(" "), REQUEST)
+  let step: string | undefined
+  let said: string | undefined
+  for (let at = items.length - 1; at >= 0 && !(step && said); at--) {
+    const item = items[at]
+    if (item.kind === "activity" && item.runId === turn && !item.finished && !step) {
+      const tool = item.tools.filter(tool => tool.state === "pending").at(-1) ?? item.tools.at(-1)
+      const detail = tool?.details?.command ?? tool?.details?.path
+      step = item.plan?.find(entry => entry.status === "in_progress")?.content ?? (tool && (detail ? `${tool.name}: ${detail}` : tool.name))
+      if (step) step = clip(step, STEP)
+    // The row still being written changes with every word, so only a row that something followed is quoted.
+    } else if (item.kind === "message" && item.event.kind.startsWith("assistant_") && eventTurn(item.event) === turn && at < items.length - 1 && !said) {
+      said = clip(item.text, SAID) || undefined
+    }
+  }
+  return { state, turn, ...(request && { request }), ...(step && { step }), ...(said && { said }) }
+}
+
+/** The session's state in a line, in the voice's own terms: the voice and the agent are one to the person. */
+function talkState({ state, request }: TalkLive) {
+  if (state === "idle") return "Nothing is running."
+  if (state === "waiting") return `You are waiting for the person to allow an action. The request is on their screen.${request ? ` You were working on: ${request}` : ""}`
+  if (state === "queued") return `The person's request is queued and you have not started on it yet${request ? `: ${request}` : "."}`
+  return `You are working right now${request ? ` on: ${request}` : "."}`
+}
+
+const talkDoing = ({ step, said }: TalkLive) =>
+  [step && `What you are doing now: ${step}`, said && `The last thing you noted: ${said}`].filter(Boolean).join("\n") || undefined
+
+// The server puts the longer history in the call's instructions. This is only where things stand.
+const FINISHED = 2000
+const FINISHED_BUSY = 600
+
+/**
+ * What a call is told, in silence, when it joins a session, so it carries on mid-conversation and can say what is
+ * being worked on without asking the agent. `finished` is the newest answer in the session.
+ */
+export function talkOpening(live: TalkLive, finished?: string): string {
+  const idle = live.state === "idle"
+  const last = finished?.trim().slice(0, idle ? FINISHED : FINISHED_BUSY)
+  return [
+    "Where this session stands as you join it. This is what you already know, not news. Do not say it unless asked.",
+    talkState(live),
+    !idle && talkDoing(live),
+    last ? `${idle ? "The last thing you finished" : "The last thing you finished before this"}: ${last}` : idle && "Nothing has been done in this session yet.",
+  ].filter(Boolean).join("\n")
+}
+
+/** What a call has been told of the turn under way. */
+export interface TalkTold {
+  /** The turn and its state when it was last described. */
+  key?: string
+  /** The step it was last told of. */
+  doing?: string
+  /** When it was last told anything about this turn, and how many times since the turn was described. */
+  at: number
+  notes: number
+}
+
+// Progress is rare: the gap doubles with every note in a turn, so an hour of work is a dozen short notes, not hundreds.
+export const PROGRESS_GAP = 30_000
+export const PROGRESS_GAP_MAX = 5 * 60_000
+
+/**
+ * Decides what a call is told, in silence, as its session moves on: a note when a turn starts or changes state, and
+ * now and then the step it is on. A turn that ends and an approval are news, which is spoken elsewhere, so they get
+ * no note here. `wait` is how long until a step that was held back may be told.
+ */
+export function talkUpdate(told: TalkTold, live: TalkLive, now: number): { told: TalkTold; note?: string; wait?: number } {
+  const active = live.state === "working" || live.state === "queued"
+  // A turn the page has not named yet is described once it has, so it is not described twice.
+  if (active && !live.turn) return { told }
+  const key = live.state === "idle" ? undefined : `${live.state}:${live.turn ?? ""}`
+  const doing = talkDoing(live)
+  if (key !== told.key) {
+    const note = active ? [talkState(live), doing].filter(Boolean).join("\n") : undefined
+    return { told: { key, doing, at: now, notes: 0 }, ...(note && { note }) }
+  }
+  if (live.state !== "working" || !doing || doing === told.doing) return { told }
+  const due = told.at + Math.min(PROGRESS_GAP * 2 ** told.notes, PROGRESS_GAP_MAX)
+  if (now < due) return { told, wait: due - now }
+  return { told: { key, doing, at: now, notes: told.notes + 1 }, note: `You are still working on it.\n${doing}` }
+}
