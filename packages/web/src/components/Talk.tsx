@@ -590,6 +590,13 @@ export function useTalk(options: TalkOptions) {
     // Muting lets go of what was being kept, so it is not sent later when they unmute. Closing the hold hands the
     // line back to the microphone's own track, which is now off.
     if (muted) try { call.current?.hold?.close() } catch {}
+    // Words that were dropped that way get no answer, so news stops waiting for one.
+    const current = call.current
+    if (muted && current?.unanswered) {
+      clearTimeout(current.due)
+      current.replying = current.unanswered = false
+      flush(current)
+    }
     for (const track of call.current?.mic?.getAudioTracks() ?? []) track.enabled = !muted
     return { ...now, muted }
   })
@@ -672,7 +679,8 @@ const words = { connecting: "Connecting…", speaking: "Speaking", working: "Wor
  */
 export function TalkStage({ talk, size }: { talk: Talk; size: "large" | "small" }) {
   if (!talk.on) return talk.error ? <p className="talk-failed" role="alert">{talk.error}</p> : null
-  const word = talk.phase === "connecting" ? words.connecting : talk.phase === "speaking" ? words.speaking
+  // A slow line is not named while what is said is being kept for it: the call is already listening.
+  const word = talk.phase === "connecting" && !(talk.mic && talk.kept) ? words.connecting : talk.phase === "speaking" ? words.speaking
     : talk.up && talk.working ? words.working : talk.mic === false ? words.noMic : talk.muted ? words.muted : talk.mic && (talk.up || talk.kept) ? words.listening : "\u00a0"
   const line = talk.error
     || (talk.phase !== "connecting" && talk.mic === false ? "Allow the microphone to speak. Answers are still read aloud." : "")

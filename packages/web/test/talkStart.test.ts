@@ -688,6 +688,21 @@ it("does not make news wait for an answer to words a muted hold never sent", asy
   assert.equal(peer.channel.sent.filter(message => message.type === "response.create").length, 1)
 })
 
+it("stops news waiting for an answer when the words it waited on are dropped by muting", async t => {
+  const { page, hold, asked } = await holdingWithNews(t)
+  await page.step(() => hold.say({ spoke: true }))
+  assert.equal(asked(), 0)
+  await page.mute()
+  assert.equal(asked(), 1)
+})
+
+it("still says it is listening when the line is slow, while what is said is being kept", async t => {
+  const { page } = await holding(t)
+  await page.wait(SLOW)
+  assert.equal(page.phase(), "connecting")
+  assert.equal(page.word(), "Listening")
+})
+
 it("tells waiting news after a quarter of a second when the hold does not answer", async t => {
   const { page, hold, asked } = await holdingWithNews(t)
   await page.wait(249)
