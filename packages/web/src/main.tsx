@@ -1250,6 +1250,8 @@ function App({ account, onAccountChange }: {
               isAdmin={account.role === "admin"}
               skips={account.knowledgeSkips ?? undefined}
               onSkip={async change => onAccountChange(await api.saveKnowledgeSkip(account.directoryId ?? account.subject ?? account.id, change))}
+              alwaysOn={account.responsePreference}
+              onAlwaysOn={async text => onAccountChange(await api.saveResponsePreference(account.directoryId ?? account.subject ?? account.id, text))}
               onOpenGatewaySettings={() => openSettings("gateway")} />}
             {route.section === "skills" && (account?.skillsEnabled
               ? <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} query={route.q} skillName={route.skillName}

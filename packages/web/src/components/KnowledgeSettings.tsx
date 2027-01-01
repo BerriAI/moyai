@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { formatRelativeTime } from "./kanbanState"
+import { ALWAYS_ON_MAX, addAlwaysOn, isAlwaysOn, removeAlwaysOn, replaceAlwaysOn } from "./alwaysOn"
 import "./knowledge.css"
 
 const flag = "litellm_settings:\n  beta_memory_features_enabled: true"
@@ -12,6 +13,9 @@ const labels = { all: "All", personal: "Personal", team: "Teams", org: "Organiza
 const icons = { personal: UserRound, team: Users, org: Building2, agent: Bot }
 type Tab = keyof typeof labels
 type Draft = { space: KnowledgeSpace; entry?: KnowledgeEntry }
+/** A personal entry the editor changed: its old text, and its new text or null once it is deleted or shared. */
+type PersonalChange = { from: string; to: string | null }
+const alwaysOnFull = "Your preferences are full, so this entry can’t be always on. Shorten them in Settings → Profile."
 
 export interface KnowledgePanelProps {
   query?: string
@@ -22,6 +26,10 @@ export interface KnowledgePanelProps {
   /** The shared knowledge this person keeps out of their own sessions. */
   skips?: KnowledgeSkips
   onSkip?: (change: KnowledgeSkip) => Promise<void>
+  /** The person's standing preference, which Moyai follows on every turn they send. */
+  alwaysOn?: string | null
+  /** Saves a new standing preference. Personal entries get an "Always on" checkbox when this is set. */
+  onAlwaysOn?: (text: string | null) => Promise<void>
 }
 
 function Setup({ enabledVersion, isAdmin, onOpenGatewaySettings, retry, embedded }: {
@@ -108,7 +116,7 @@ function viewAudience(tab: Tab, current?: KnowledgeSpace, scopedBot?: { id: stri
 const same = (a: KnowledgeSpace, b: KnowledgeSpace) => a.scope === b.scope && a.scope_id === b.scope_id
 
 function Editor({ draft, spaces, botId, close, done }: {
-  draft: Draft; spaces: KnowledgeSpace[]; botId?: string; close: () => void; done: () => void
+  draft: Draft; spaces: KnowledgeSpace[]; botId?: string; close: () => void; done: (change?: PersonalChange) => void
 }) {
   const { entry } = draft
   const [space, setSpace] = React.useState(draft.space)
@@ -143,7 +151,8 @@ function Editor({ draft, spaces, botId, close, done }: {
       if (entry) await api.saveKnowledge(confirm ? "DELETE" : "PUT", entry.memory_id,
         confirm ? undefined : moved ? { content, scope: space.scope, scope_id: space.scope_id } : { content }, botId)
       else await api.saveKnowledge("POST", undefined, { content, scope: space.scope, scope_id: space.scope_id }, botId)
-      done()
+      done(entry && draft.space.scope === "personal"
+        ? { from: entry.value, to: confirm || space.scope !== "personal" ? null : content } : undefined)
     } catch (err) { setError(errorMessage(err)); setBusy(false) }
   }
   const promptLabel = space.scope === "agent" ? "What should this bot remember?" : "What should harnesses remember?"
@@ -177,17 +186,19 @@ function Editor({ draft, spaces, botId, close, done }: {
 
 const isShared = (entry: KnowledgeEntry) => entry.scope === "team" || entry.scope === "org"
 
-function Rows({ entries, spaces, edit, select, use, inherited = false }: {
+function Rows({ entries, spaces, edit, select, use, always, inherited = false }: {
   entries: KnowledgeEntry[]
   spaces: KnowledgeSpace[]
   edit: (draft: Draft) => void
   select?: (space: KnowledgeSpace) => void
   use?: { skips: KnowledgeSkips; busy: boolean; onSkip: (change: KnowledgeSkip) => void }
+  always?: { preference: string; busy: boolean; onToggle: (value: string, on: boolean) => void }
   inherited?: boolean
 }) {
   const choices = entries.some(isShared) ? use : undefined
-  return <div className={choices && "knowledge-choices"}>
-    <div className="knowledge-row labels"><span>Saved knowledge</span><span>Saved in</span><span>Access</span><span>Updated</span>{choices && <span>In my sessions</span>}</div>
+  const standing = entries.some(entry => entry.scope === "personal") ? always : undefined
+  return <div className={[choices && "knowledge-choices", standing && "knowledge-always"].filter(Boolean).join(" ") || undefined}>
+    <div className="knowledge-row labels"><span>Saved knowledge</span><span>Saved in</span><span>Access</span><span>Updated</span>{choices && <span>In my sessions</span>}{standing && <span>Always on</span>}</div>
     {entries.map(entry => {
       const space = spaces.find(s => s.scope === entry.scope && s.scope_id === entry.scope_id)
       if (!space) return null
@@ -215,6 +226,12 @@ function Rows({ entries, spaces, edit, select, use, inherited = false }: {
             onChange={event => choices.onSkip({ entry: entry.memory_id, skip: !event.target.checked })} />
           <span aria-hidden="true">In my sessions</span>
         </label> : <span className="use" />)}
+        {standing && (entry.scope === "personal" ? <label className="use">
+          <input type="checkbox" aria-label={"Always on: " + entry.value}
+            checked={isAlwaysOn(standing.preference, entry.value)} disabled={standing.busy}
+            onChange={event => standing.onToggle(entry.value, event.target.checked)} />
+          <span aria-hidden="true">Always on</span>
+        </label> : <span className="use" />)}
         <Button variant="ghost" size="icon-sm" aria-label={entry.can_edit ? "Edit entry" : "View entry"} onClick={open}>
           {entry.can_edit ? <Pencil /> : <Eye />}
         </Button>
@@ -231,6 +248,8 @@ export function KnowledgePanel({
   scopedBot,
   skips = { team: false, entries: [] },
   onSkip,
+  alwaysOn,
+  onAlwaysOn,
 }: KnowledgePanelProps) {
   const [tab, setTab] = React.useState<Tab>(scopedBot ? "agent" : "all")
   const [id, setId] = React.useState(scopedBot?.id ?? "")
@@ -302,6 +321,31 @@ export function KnowledgePanel({
   }
   const use = onSkip && { skips, busy: skipping, onSkip: (change: KnowledgeSkip) => void skip(change) }
 
+  const preference = alwaysOn ?? ""
+  // Saves the preference, then reports `full` when a line had to stay out of it.
+  async function savePreference(next: string, full = false) {
+    setSkipping(true); setSkipError("")
+    try {
+      if (next !== preference) await onAlwaysOn?.(next.trim() || null)
+      if (full) setSkipError(alwaysOnFull)
+    } catch (err) { setSkipError(errorMessage(err)) } finally { setSkipping(false) }
+  }
+  const always = onAlwaysOn && !scopedBot ? {
+    preference, busy: skipping,
+    onToggle: (value: string, on: boolean) => {
+      const next = on ? addAlwaysOn(preference, value) : removeAlwaysOn(preference, value)
+      if (next.length > ALWAYS_ON_MAX) setSkipError(alwaysOnFull)
+      else void savePreference(next)
+    },
+  } : undefined
+  // An always-on entry that was edited keeps its line; one that was deleted or shared loses it.
+  function follow({ from, to }: PersonalChange) {
+    if (!always || !isAlwaysOn(preference, from)) return
+    const next = replaceAlwaysOn(preference, from, to)
+    const full = next.length > ALWAYS_ON_MAX
+    void savePreference(full ? removeAlwaysOn(preference, from) : next, full)
+  }
+
   const wrap = (content: React.ReactNode) => scopedBot
     ? <div className="knowledge knowledge-embedded">{content}</div>
     : <div className="management-panel"><div className="panel-content knowledge">{content}</div></div>
@@ -346,6 +390,7 @@ export function KnowledgePanel({
       <p className="knowledge-info">
         {viewAudience(effectiveTab, current, scopedBot)}
         {effectiveTab === "all" && skips.team && " Your sessions skip team entries."}
+        {always && (effectiveTab === "all" || effectiveTab === "personal") && " Always on adds a personal entry to your preferences, which Moyai follows on every turn you send."}
         {botId && <> <button onClick={() => { setShared(!shared); setPage(1); setResult(undefined) }}>
           {shared ? "Hide inherited knowledge" : "Show what this bot inherits"}
         </button></>}
@@ -377,7 +422,7 @@ export function KnowledgePanel({
                 : <p className="management-muted">{paginated ? "No inherited team or organization entries on this page." : "No inherited team or organization entries."}</p>}
             </div>
           </div>
-          : <Rows entries={data.memories} spaces={spaces} edit={edit} select={rowSelect} use={use} />
+          : <Rows entries={data.memories} spaces={spaces} edit={edit} select={rowSelect} use={use} always={always} />
         )
         : <EmptyState icon={BookOpenText} title={query ? "No matching knowledge" : "Nothing saved here yet"}
           description={query ? "Try a shorter phrase or clear the search." : target
@@ -393,7 +438,8 @@ export function KnowledgePanel({
       </div>}
     </section>
     {draft && <Editor draft={draft} spaces={spaces} botId={botId} close={() => edit(undefined)}
-      done={() => {
+      done={change => {
+        if (change) follow(change)
         if (!mounted.current) return
         edit(undefined); setQuery(""); setPage(1); refresh()
       }} />}
