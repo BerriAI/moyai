@@ -8,10 +8,11 @@ import { PassThrough, Readable } from "node:stream"
 import { it, type TestContext } from "node:test"
 import { createHash } from "node:crypto"
 import { serialize } from "node:v8"
-import { RunSchema, SessionSchema } from "@moyai/shared"
+import { RunSchema, SessionSchema, type Bot } from "@moyai/shared"
 import { LocalStore } from "./local-store.js"
 import { MemoryStore } from "./store.js"
 import { defineStoreSlice } from "./slice.js"
+import { botStore } from "../plugins/bots/store.js"
 import { goalStore } from "../plugins/goals/store.js"
 import type { Goal } from "../runtime/goals.js"
 import { outcomeStore } from "../plugins/outcomes/store.js"
@@ -295,6 +296,17 @@ it("gives an in-memory slice the store that owns it", async () => {
   await store.createSession(session())
   assert.equal(await store.slice(titles).title("chat"), "Saved chat")
   assert.equal(await new MemoryStore().slice(titles).title("chat"), undefined)
+})
+
+it("keeps bots under the field name the local store file already uses, and sees a bot's sessions through its store", async () => {
+  const store = new MemoryStore()
+  const before = Object.keys(store.snapshot())
+  await botStore(store).upsertBot({ id: "bot" } as Bot)
+  assert.deepEqual(Object.keys(store.snapshot()).filter(key => !before.includes(key)), ["bots"])
+  assert.equal(await botStore(store).botInUse("bot"), false)
+  await store.createSession({ ...session(), botId: "bot", isBotChat: true })
+  assert.equal(await botStore(store).botInUse("bot"), true)
+  assert.equal(await botStore(store).botInUse("other"), false)
 })
 
 it("persists a slice across restart and rolls it back with a failed transaction", async t => {

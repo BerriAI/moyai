@@ -4,6 +4,7 @@ import { assertSnapshot } from "./snapshot.js"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
+import { botsSlice } from "../plugins/bots/store.js"
 import { sessionScopedSlices, type AnyStoreSlice, type MemorySlice, type SliceMethods, type SliceOperation, type StoreSlice } from "./slice.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
@@ -31,7 +32,6 @@ import {
   approvalsTable,
   automationsTable,
   BOOTSTRAP_STATEMENTS,
-  botsTable,
   connectionsTable,
   runsTable,
   sandboxPluginsTable,
@@ -2032,59 +2032,12 @@ export class PostgresStore implements Store {
     })
   }
 
-  async upsertBot(b: Bot): Promise<Bot> {
-    await this.db
-      .insert(botsTable)
-      .values({ ...b, createdAt: new Date(b.createdAt), updatedAt: new Date(b.updatedAt) })
-      .onConflictDoUpdate({
-        target: botsTable.id,
-        set: {
-          name: b.name,
-          description: b.description,
-          avatarIcon: b.avatarIcon,
-          avatarColor: b.avatarColor,
-          visibility: b.visibility ?? "private",
-          chatGuests: b.chatGuests ?? [],
-          sharedTeamIds: b.sharedTeamIds ?? [],
-          sharedOrganizationId: b.sharedOrganizationId ?? null,
-          workspaceEdit: b.workspaceEdit ?? null,
-          incognito: b.incognito ?? false,
-          mcpAccess: b.mcpAccess ?? "all",
-          harnessId: b.harnessId,
-          blueprintId: b.blueprintId,
-          modelId: b.modelId,
-          systemPrompt: b.systemPrompt,
-          maxChildSessions: b.maxChildSessions,
-          githubIdentity: b.githubIdentity ?? "owner",
-          schedulePaused: b.schedulePaused ?? false,
-          enabled: b.enabled,
-          updatedAt: new Date(b.updatedAt),
-        },
-      })
-    return b
-  }
-
-  async listBots(): Promise<Bot[]> {
-    const rows = await this.db.select().from(botsTable).orderBy(desc(botsTable.updatedAt))
-    return rows.map((r) => ({ ...r, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt) }))
-  }
-
-  async getBot(id: string): Promise<Bot | null> {
-    const [r] = await this.db.select().from(botsTable).where(eq(botsTable.id, id))
-    return r ? { ...r, createdAt: toIso(r.createdAt), updatedAt: toIso(r.updatedAt) } : null
-  }
-
-  async botInUse(id: string): Promise<boolean> {
-    const result = await this.db.execute(sql`SELECT
-      EXISTS (SELECT 1 FROM sessions WHERE bot_id = ${id} AND (is_bot_chat OR task_key IS NOT NULL))
-      OR EXISTS (SELECT 1 FROM automations WHERE bot_id = ${id}) AS used`)
-    return result.rows[0].used === true
-  }
-
-  async deleteBot(id: string): Promise<boolean> {
-    const res = await this.db.delete(botsTable).where(eq(botsTable.id, id)).returning()
-    return res.length > 0
-  }
+  // Bot storage lives in plugins/bots. These stay until every caller asks it directly.
+  upsertBot(bot: Bot) { return this.slice(botsSlice).upsertBot(bot) }
+  listBots() { return this.slice(botsSlice).listBots() }
+  getBot(id: string) { return this.slice(botsSlice).getBot(id) }
+  botInUse(id: string) { return this.slice(botsSlice).botInUse(id) }
+  deleteBot(id: string) { return this.slice(botsSlice).deleteBot(id) }
 
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     return this.db.transaction(async tx => {
@@ -2567,7 +2520,6 @@ export class MemoryStore implements Store {
       images: this.images,
       localHandoffs: this.localHandoffs,
       approvals: this.approvals,
-      bots: this.bots,
       automations: this.automations,
       connections: this.connections,
       sandboxPlugins: this.sandboxPlugins,
@@ -2786,7 +2738,6 @@ export class MemoryStore implements Store {
   private images = new Map<string, Map<string, Buffer>>()
   private localHandoffs = new Map<string, Map<string, { handoff: LocalHandoff; bytes: Buffer }>>()
   private approvals = new Map<string, Approval>()
-  private bots = new Map<string, Bot>()
   private automations = new Map<string, Automation>()
   private connections = new Map<string, Connection>()
   private sandboxPlugins = new Map<string, SandboxPlugin>()
@@ -3382,25 +3333,12 @@ export class MemoryStore implements Store {
     return next
   }
 
-  async upsertBot(b: Bot): Promise<Bot> {
-    const saved: Bot = { ...b, visibility: b.visibility ?? "private", mcpAccess: b.mcpAccess ?? "all" }
-    this.bots.set(b.id, saved)
-    return { ...saved }
-  }
-  async listBots(): Promise<Bot[]> {
-    return [...this.bots.values()]
-  }
-  async getBot(id: string): Promise<Bot | null> {
-    return this.bots.get(id) ?? null
-  }
-  async botInUse(id: string): Promise<boolean> {
-    for (const s of this.sessions.values()) if (s.botId === id && (s.isBotChat || s.taskKey != null)) return true
-    for (const a of this.automations.values()) if (a.botId === id) return true
-    return false
-  }
-  async deleteBot(id: string): Promise<boolean> {
-    return this.bots.delete(id)
-  }
+  // Bot storage lives in plugins/bots. These stay until every caller asks it directly.
+  upsertBot(bot: Bot) { return this.slice(botsSlice).upsertBot(bot) }
+  listBots() { return this.slice(botsSlice).listBots() }
+  getBot(id: string) { return this.slice(botsSlice).getBot(id) }
+  botInUse(id: string) { return this.slice(botsSlice).botInUse(id) }
+  deleteBot(id: string) { return this.slice(botsSlice).deleteBot(id) }
 
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     const current = this.automations.get(a.id)
