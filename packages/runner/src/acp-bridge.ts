@@ -513,12 +513,12 @@ function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) 
 }
 
 function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
-  if (name === "Read" || name === "WebSearch" || name === "TaskStop") {
+  if (name === "Read" || name === "WebSearch" || name === "WebFetch" || name === "TaskStop") {
     for (const text of signals) {
       const errorClass = readBuiltinToolErrorClass(name, text)
       if (errorClass) return errorClass
     }
-    return name === "Read" ? "read.failed" : name === "WebSearch" ? "web_search.failed" : "task_stop.failed"
+    return name === "Read" ? "read.failed" : name === "WebSearch" ? "web_search.failed" : name === "WebFetch" ? "web_fetch.failed" : "task_stop.failed"
   }
   const raw = update.rawOutput
   for (const blocks of [update.content, field(raw, "content"), field(field(raw, "result"), "content")]) {
