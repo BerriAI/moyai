@@ -1,6 +1,6 @@
 import React from "react"
 import { useLocation } from "react-router"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Mic, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Mic, Slack, Square, SquarePen, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
@@ -167,6 +167,8 @@ interface SessionViewProps {
   selectedEffort?: ReasoningEffort | null
   onChangeEffort?: (effort: ReasoningEffort | null) => void | Promise<void>
   onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
+  /** Starts a suggested next step as its own session, set up like this one, without leaving it. */
+  onQueueSession?: (prompt: string, from: Session) => Promise<void>
   hasRuns: boolean
   onStartBacklog: (draft: NonNullable<Session["backlogDraft"]>) => Promise<void>
   onInterrupt: () => Promise<void>
@@ -259,6 +261,7 @@ export function SessionView({
   selectedEffort = null,
   onChangeEffort,
   onSubmitPrompt,
+  onQueueSession,
   hasRuns,
   onStartBacklog,
   onInterrupt,
@@ -453,6 +456,11 @@ export function SessionView({
     input.style.height = `${Math.min(input.scrollHeight, 240)}px`
   }, [prompt, session?.id, mentionsEnabled])
 
+  // Next steps this session already started as their own sessions.
+  const [startedSteps, setStartedSteps] = React.useState<string[]>([])
+  // A refreshed session carries a new array with the same steps, which must not make a started step clickable again.
+  const nextStepsKey = session?.nextSteps?.join("\n") ?? ""
+  React.useEffect(() => setStartedSteps([]), [session?.id, nextStepsKey])
   const submit = async (e?: React.FormEvent) => {
     e?.preventDefault()
     if (awaitingModels || awaitingSkill) return
@@ -578,6 +586,20 @@ export function SessionView({
     {/* In a session the orb sits above the composer. On Home it is the page, and only a failed call is told here. */}
     {talk && (session || !talk.on) && <TalkStage talk={talk} size="small" />}
     {session?.goal && !shared && <SessionGoal key={session.id} goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
+    {session && !running && !prompt && !shared && !uploads.hasFiles && onQueueSession && (session.nextSteps?.length ?? 0) > 0 &&
+      <div className="next-steps" role="group" aria-label="Suggested next steps">
+        <span>Queue next</span>
+        {session.nextSteps!.map(step => startedSteps.includes(step)
+          ? <span key={step} className="next-step" data-started><span>{step}</span><em>Started as a new session</em></span>
+          : <span key={step} className="next-step">
+            <button type="button" title="Send in this session" disabled={busy || !acceptsSubmission(step, flags)}
+              onClick={() => void perform(() => onSubmitPrompt(step, []))}>{step}</button>
+            {/* A new session would not ask before tools or run as this bot, so those sessions only send here. */}
+            {session.permissionMode !== "ask" && !session.botId && !session.isBotChat &&
+              <button type="button" aria-label={`Start "${step}" as a new session`} title="Start as a new session" disabled={busy || submitting}
+                onClick={() => void perform(async () => { await onQueueSession(step, session); setStartedSteps(steps => [...steps, step]) })}><SquarePen size={13} aria-hidden /></button>}
+          </span>)}
+      </div>}
     <form className="composer" data-dictating={dictation.on || undefined} data-rest={phone && session && !composing && !prompt && !uploads.hasFiles && !dictation.on || undefined}
       onFocusCapture={phone ? event => { if (event.target.matches("textarea, [contenteditable]")) setComposing(event.currentTarget) } : undefined}
       onSubmit={submit} onPasteCapture={shared ? undefined : uploads.paste}>
