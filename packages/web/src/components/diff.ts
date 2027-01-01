@@ -67,8 +67,11 @@ export function parseUnifiedDiff(patch: string): FileDiff {
   return { hunks, binary, additions, deletions }
 }
 
-/** Lines drawn as one block. A block is a little taller than a phone screen. */
-export const DIFF_BLOCK_LINES = 50
+/**
+ * Lines drawn as one block, about two phone screens. The browser watches every block while the file scrolls, so
+ * smaller blocks cost more on each frame, and larger ones take too long to lay out in one step.
+ */
+export const DIFF_BLOCK_LINES = 100
 
 /** Splits a hunk's lines into blocks, so a view can lay out only the blocks near the screen. */
 export function diffBlocks(lines: DiffLine[], size = DIFF_BLOCK_LINES): DiffLine[][] {

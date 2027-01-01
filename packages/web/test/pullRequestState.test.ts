@@ -159,12 +159,12 @@ test("a pull request's overview does not wait for its description", async t => {
   await act(async () => root.render(createElement(Overview, { details: { ...details, bodyHtml: "" } })))
   assert.equal(description.querySelector("p")?.textContent, "No description.")
 
-  // Left closed, it is drawn in the first quiet moment, so it opens at once and find in page reaches it.
+  // Left closed, it is drawn a moment later, so it opens at once and find in page reaches it.
   const later = createRoot(window.document.body.appendChild(window.document.createElement("div")))
   cleanup.push(() => act(async () => later.unmount()))
   await act(async () => later.render(createElement(Overview, { details })))
   const closed = window.document.querySelectorAll(".pull-request-description")[1]
   assert.equal(closed.querySelector(".markdown"), null)
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
   assert.equal(closed.querySelector(".markdown h2")?.textContent, "Why")
 })

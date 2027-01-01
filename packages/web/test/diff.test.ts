@@ -92,12 +92,12 @@ it("formats byte sizes and decodes UTF-8 base64 text", () => {
 })
 
 it("splits a long hunk into blocks that keep every line in order", () => {
-  const patch = ["@@ -0,0 +1,120 @@", ...Array.from({ length: 120 }, (_, index) => `+line ${index + 1}`), ""].join("\n")
+  const patch = ["@@ -0,0 +1,220 @@", ...Array.from({ length: 220 }, (_, index) => `+line ${index + 1}`), ""].join("\n")
   const [hunk] = parseUnifiedDiff(patch).hunks
   const blocks = diffBlocks(hunk.lines)
-  assert.deepEqual(blocks.map(block => block.length), [50, 50, 20])
+  assert.deepEqual(blocks.map(block => block.length), [100, 100, 20])
   assert.deepEqual(blocks.flat(), hunk.lines)
-  assert.deepEqual(diffBlocks(hunk.lines, 200).map(block => block.length), [120])
+  assert.deepEqual(diffBlocks(hunk.lines, 300).map(block => block.length), [220])
   assert.deepEqual(diffBlocks([]), [])
 })
 
@@ -153,10 +153,10 @@ it("draws a diff as blocks that say how many lines they hold and how wide the fi
   const { DiffView } = await server.ssrLoadModule("/components/WorkspacePanel.tsx") as typeof import("../src/components/WorkspacePanel")
   const { createElement } = await import("react")
   const { renderToStaticMarkup } = await import("react-dom/server")
-  const patch = ["@@ -1,2 +1,60 @@", " first", ...Array.from({ length: 59 }, (_, index) => `+line ${index}`), "@@ -9 +70 @@", "-a much longer line than the others", ""].join("\n")
+  const patch = ["@@ -1,2 +1,110 @@", " first", ...Array.from({ length: 109 }, (_, index) => `+line ${index}`), "@@ -9 +120 @@", "-a much longer line than the others", ""].join("\n")
   const markup = renderToStaticMarkup(createElement(DiffView, { diff: parseUnifiedDiff(patch) }))
   assert.match(markup, /class="workspace-diff" style="--diff-columns:34"><div class="diff-width"><\/div>/)
-  assert.deepEqual([...markup.matchAll(/class="diff-block" style="--diff-lines:(\d+)"/g)].map(match => Number(match[1])), [50, 10, 1])
+  assert.deepEqual([...markup.matchAll(/class="diff-block" style="--diff-lines:(\d+)"/g)].map(match => Number(match[1])), [100, 10, 1])
   assert.equal(markup.match(/class="diff-hunk"/g)?.length, 2)
-  assert.equal(markup.match(/class="diff-line /g)?.length, 61)
+  assert.equal(markup.match(/class="diff-line /g)?.length, 111)
 })

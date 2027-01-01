@@ -59,7 +59,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - On a narrow screen a panel (Files, a pull request, an artifact or Computer) covers the chat instead of removing it. Closing the panel shows the transcript where the reader left it, without drawing it again.
 - A long diff draws the lines near the screen first and lays the rest out in quiet moments. Its scrollbars do not move as more of it is drawn, and every line can be found, selected and scrolled to sideways.
-- A pull request’s overview is drawn before its description. The description follows in the first quiet moment, or at once when it is opened first.
+- A pull request’s overview is drawn before its description. The description follows a moment later, or at once when it is opened first.
 - Files asks for a checkout's changes at once when the details card has already read the checkouts, and reads the checkouts again beside it.
 - A Computer poll that finds nothing new does not draw the session again.
 

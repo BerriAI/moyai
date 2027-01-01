@@ -155,17 +155,12 @@ export function Overview({ details }: { details: PullRequestDetails }) {
   const dialog = React.useRef<HTMLDialogElement>(null)
   const [preview, setPreview] = React.useState<{ src: string; alt: string }>()
   // A long description is thousands of elements and stays collapsed, so the overview does not wait for it.
-  // It is drawn in the first quiet moment after, or at once when it is opened before that.
+  // It is drawn a moment after the overview is on screen, or at once when it is opened before that.
   const [described, setDescribed] = React.useState(false)
   React.useEffect(() => {
     if (described) return
-    const draw = () => setDescribed(true)
-    if (!window.requestIdleCallback) {
-      const timer = window.setTimeout(draw, 200)
-      return () => window.clearTimeout(timer)
-    }
-    const idle = window.requestIdleCallback(draw, { timeout: 2000 })
-    return () => window.cancelIdleCallback(idle)
+    const timer = window.setTimeout(() => setDescribed(true), 300)
+    return () => window.clearTimeout(timer)
   }, [described])
   const { label, Icon } = states[details.state]
   const failed = details.checks?.filter(check => check.state === "failed") ?? []
