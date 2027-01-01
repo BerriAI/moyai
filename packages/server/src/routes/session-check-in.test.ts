@@ -20,6 +20,13 @@ async function isolatedPool() {
   url.pathname = `/${database}`
   const drop = async () => {
     try {
+      // The pool reports itself ended before its sockets have closed. Forcing the drop then terminates those
+      // connections, and a closing client reports that as an uncaught error, so wait for them to go first.
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const open = await admin.query("SELECT 1 FROM pg_stat_activity WHERE datname = $1 LIMIT 1", [database])
+        if (!open.rowCount) break
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
       await admin.query(`DROP DATABASE "${database}" WITH (FORCE)`)
     } finally {
       await admin.end()
