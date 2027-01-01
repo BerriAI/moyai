@@ -60,6 +60,8 @@ export default async function setup(moyai) {
 - Moyai does not run `npm install`. Ship an entry that needs no packages, or commit a bundled file.
 - Use `.mjs`, or `.js` with `"type": "module"` in the repository's `package.json`.
 
+[`examples/plugin-audit`](../examples/plugin-audit) is a sample plugin with an audit log and a bash policy. It needs the hook calls, so the server skips it until they arrive.
+
 ## Install, list and remove
 
 ```bash
