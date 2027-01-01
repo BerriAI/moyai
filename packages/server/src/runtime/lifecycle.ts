@@ -2650,12 +2650,12 @@ export class SessionOrchestrator {
     const workspaceRestartNotice = failed && submitted && !superseded
       ? failedTurnNotice(text, (await store.getSession(sessionId))?.workspaceRestartNotice)
       : undefined
-    await store.updateSession(sessionId, {
-      ...(!preserveSessionStatus && { status: failed ? "failed" : "idle" }),
-      ...(workspaceRestartNotice && { workspaceRestartNotice }),
-      // The step the sidebar row names belongs to this turn, so a turn queued behind it starts with none.
-      activity: null,
-    })
+    if (!preserveSessionStatus || workspaceRestartNotice) {
+      await store.updateSession(sessionId, {
+        ...(!preserveSessionStatus && { status: failed ? "failed" : "idle", activity: null }),
+        ...(workspaceRestartNotice && { workspaceRestartNotice }),
+      })
+    }
     const task = await store.getSession(sessionId)
     if (task?.automationId && task.taskKey === run.operationKey) {
       const completed = status === "completed"
