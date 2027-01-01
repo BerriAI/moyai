@@ -648,6 +648,8 @@ async function disposableTemporal(t: TestContext, ...options: string[]) {
     let stderr = ""
     child.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-2_000) })
     const exited = once(child, "exit")
+    // "close" follows "exit" once the stderr pipe has drained.
+    const closed = once(child, "close")
     const stop = () => { child.kill("SIGKILL"); return exited }
     t.after(stop)
     const started = await Promise.race([
@@ -660,7 +662,7 @@ async function disposableTemporal(t: TestContext, ...options: string[]) {
       }, 8_000),
       exited.then(() => false),
     ])
-    return started ? { stop } : { failure: `Temporal exited at startup: ${await exited}\n${stderr}` }
+    return started ? { stop } : { failure: `Temporal exited at startup: ${await closed}\n${stderr}` }
   }
   async function start(choosePort: () => number | Promise<number>) {
     let failure = ""
