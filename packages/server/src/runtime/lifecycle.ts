@@ -2684,7 +2684,7 @@ export class SessionOrchestrator {
         span.end()
       }
     }
-    afterCommit(store, record)
+    store.afterCommit(record)
   }
 
   private async finishRun(store: Store, ...[run, status, text, {
