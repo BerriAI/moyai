@@ -3,7 +3,7 @@ import { z } from "zod"
 import type { Store } from "../db/store.js"
 import type { DelegatedGatewayLogin } from "./login.js"
 import type { GatewaySettings } from "./settings.js"
-import { isDirectProvider } from "./identity.js"
+import { isDirectProvider } from "@moyai/core"
 import { AccountError } from "../auth/accounts.js"
 
 type Connection = NonNullable<Awaited<ReturnType<GatewaySettings["current"]>>>

@@ -40,6 +40,9 @@
 
 /* Clip, not hidden: a hidden box still scrolls from script, so scrollIntoView() inside an artifact frame moved the whole app. */
 .app { height: 100dvh; grid-template-rows: minmax(0, 1fr); display: grid; grid-template-columns: auto minmax(0, 1fr); overflow: clip; }
+/* press.ts marks the control under a finger as it lands. The tint is a see-through layer over the control's own fill, so it reads the same on a row and on a filled button, and no fill shorthand can hide it. Made from the text color, it follows any theme. */
+html { --press-tint: color-mix(in srgb, var(--ui-foreground) 8%, transparent); }
+[data-pressed] { background-image: linear-gradient(var(--press-tint), var(--press-tint)) !important; }
 @keyframes spin-icon { to { transform: rotate(360deg); } }
 @keyframes appear { from { opacity: 0; transform: translateY(3px); } }
 .spinning, .session-status:is([data-status="running"], [data-status="allocating"], [data-status="checkpointing"]) svg {

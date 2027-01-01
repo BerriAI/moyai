@@ -1,6 +1,6 @@
 # The Moyai voice
 
-Moyai speaks in one voice. Demo videos it records carry spoken narration in that voice, and the same voice says anything else Moyai delivers as audio, such as a voice note or a spoken update.
+Moyai speaks in one voice. A [Talk](talk.md) call uses it, demo videos Moyai records carry spoken narration in it, and it says anything else Moyai delivers as audio, such as a voice note or a spoken update.
 
 This page is about how Moyai sounds. For how it learns a team's writing style, see [Team voice and implicit feedback](voice.md).
 
@@ -9,10 +9,10 @@ This page is about how Moyai sounds. For how it learns a team's writing style, s
 | Setting | Default | Why |
 | --- | --- | --- |
 | Speech model | `openai/gpt-4o-mini-tts` | It takes a speaking style in plain words, so the voice can match how Moyai writes. It is fast and cheap enough to call once per line. |
-| Voice | `ash` | A clear, even voice that sounds like a coworker talking, not an announcer. It also exists on `openai/tts-1` and `openai/tts-1-hd`, so changing the model keeps the voice. |
-| Speaking style | "Speak like a teammate giving a quick update out loud: calm, plain and direct, at an easy pace. No announcer or sales tone." | Moyai writes in short, plain sentences. It should sound the same way. |
+| Voice | `cedar` | A low, even voice that sounds like a coworker talking, not an announcer. It is the voice Talk has always used, and both `openai/gpt-4o-mini-tts` and the realtime models offer it. |
+| Speaking style | "Low, calm and unhurried, like carved stone that has seen a lot and is in no rush. Warm underneath. Dry humour, rarely. Never chirpy, never salesy." | Moyai writes in short, plain sentences. It should sound the same way. |
 
-The voice is defined once, in `moyaiVoice()` in `packages/runner/src/voice.ts`. Nothing else names a model or a voice. The agent never picks one either: it supplies words, and the platform decides how they sound.
+The voice name and the style are defined once, in `packages/shared/src/spoken-voice.ts`. Talk (`packages/server/src/runtime/talk.ts`) and spoken messages (`moyaiVoice()` in `packages/runner/src/voice.ts`) both read them from there, so a call and a narrated video cannot drift apart. The agent never picks a voice either: it supplies words, and the platform decides how they sound.
 
 ### Change it
 
@@ -20,9 +20,11 @@ Set these on the Moyai server. It hands them to every sandbox it creates, so new
 
 | Environment variable | Helm value | Sets |
 | --- | --- | --- |
-| `MOYAI_VOICE_MODEL` | `voice.model` | The gateway speech model, such as `openai/tts-1-hd`. |
-| `MOYAI_VOICE` | `voice.name` | The voice name that model offers, such as `sage`. |
-| `MOYAI_VOICE_STYLE` | `voice.style` | The speaking style, in a sentence. Models that take no style ignore it. |
+| `MOYAI_VOICE_MODEL` | `voice.model` | The gateway speech model for narration and voice notes, such as `openai/tts-1-hd`. Talk uses the realtime model chosen in [Settings](talk.md). |
+| `MOYAI_VOICE` | `voice.name` | The voice name, such as `sage`. It sets Talk as well as narration and voice notes. |
+| `MOYAI_VOICE_STYLE` | `voice.style` | The speaking style, in a sentence. It sets Talk as well. Speech models that take no style ignore it. |
+
+Pick a voice both kinds of model offer, so a call and a video sound the same: `alloy`, `ash`, `ballad`, `cedar`, `coral`, `echo`, `marin`, `sage`, `shimmer` or `verse`. The realtime models refuse `fable`, `onyx` and `nova`, so with one of those narration uses it and Talk stays on `cedar`. `openai/tts-1` and `openai/tts-1-hd` do not offer `cedar`, `marin`, `ballad` or `verse`, so set a voice along with either of those models. Talk reads the voice when a call starts, so a server restart is enough for it.
 
 The model must be one the signed-in user can call on the LiteLLM gateway. Any model that serves `/v1/audio/speech` works.
 
