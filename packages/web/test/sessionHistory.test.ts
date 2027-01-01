@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema, type Session, type SessionFolder } from "@moyai/shared"
 import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, sessionBotId, sessionBotIds, shortTime, timeAgo, workingFamilies } from "../src/components/SessionHistory"
+import { sessionPress } from "../src/components/SessionHistory"
 import { HomeActivity } from "../src/components/HomeActivity"
 import { boardTasks } from "../src/components/kanbanState"
 import { UnseenSessions } from "../src/desktop"
@@ -45,6 +46,18 @@ test("existing automatic titles drop Slack markup and raw links; renamed titles 
   const [row] = historyRows([greeting], new Set(["greeting"]))
   assert.equal(row.title, "look at BerriAI/moyai#9")
   assert.equal(row.preview, "")
+})
+
+test("a row shows the last picture or video its session showed", () => {
+  const render = (proof?: string) => renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([{ ...first, id: "s 1", proof }], new Set()), selected: "", onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  }))
+  assert.match(render("images/image-1.png"), /class="session-proof" aria-hidden="true"><img src="\/api\/sessions\/s%201\/thumbnails\/images\/image-1\.png" alt=""/)
+  // A video has no still, so the row asks the server for nothing.
+  const video = render("media/00000000-0000-4000-8000-000000000000.mp4")
+  assert.match(video, /class="session-proof" aria-hidden="true"><svg[^>]*lucide-play/)
+  assert.doesNotMatch(video, /thumbnails/)
+  assert.doesNotMatch(render(), /session-proof/)
 })
 
 test("nests child sessions under their parent; orphans stay top-level", () => {
@@ -658,6 +671,55 @@ test("a checkmark acknowledges anything in Needs you, whatever its state, and a 
   assert.deepEqual(checks(), [])
   assert.deepEqual(groups(), ["Pinned1", "Working1", "Recent5"])
   assert.ok(boardTasks(sessions, [], new Set()).every(task => task.column !== "needs_input"))
+})
+
+test("a row announces its session before the click: a mouse as it presses, a finger as it lifts from a tap", async t => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom")
+  const { window } = new JSDOM("<main></main>", { url: "https://moyai.example" })
+  t.mock.property(globalThis, "window", window)
+  t.mock.property(globalThis, "document", window.document)
+  t.mock.property(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }, "IS_REACT_ACT_ENVIRONMENT", true)
+  const container: HTMLElement = window.document.querySelector("main")!
+  const root = createRoot(container)
+  t.after(async () => { sessionPress.current = null; await act(() => root.unmount()); window.close() })
+  const calls: string[] = []
+  sessionPress.current = { start: (id: string) => { calls.push(`start:${id}`) }, cancel: (id: string) => { calls.push(`cancel:${id}`) } }
+  await act(() => root.render(createElement(SessionHistory, {
+    rows: historyRows([first], new Set()), selected: null, onOpen(id: string) { calls.push(`open:${id}`) },
+    onDelete() {}, onTogglePin() {}, onAction() {}, onAcknowledge() {},
+  })))
+  const row = container.querySelector<HTMLButtonElement>(".sidebar-session-link")!
+  let now = 1000
+  const pointer = (type: string, pointerType: string, button = 0) => act(async () => {
+    const event = new window.MouseEvent(type, { bubbles: true, button })
+    Object.defineProperty(event, "pointerType", { value: pointerType })
+    Object.defineProperty(event, "timeStamp", { value: now })
+    row.dispatchEvent(event)
+  })
+  // A mouse press is announced as it goes down, ahead of its click.
+  await pointer("pointerdown", "mouse")
+  await pointer("pointerup", "mouse")
+  await act(async () => row.click())
+  assert.deepEqual(calls, ["start:first", "open:first"])
+  calls.length = 0
+  await pointer("pointerdown", "mouse", 2)
+  assert.deepEqual(calls, [], "a right-click asks for the menu, not the session")
+  // A finger going down may be a scroll, which the browser cancels, so only the lift of a tap is announced.
+  await pointer("pointerdown", "touch")
+  await pointer("pointercancel", "touch")
+  assert.deepEqual(calls, ["cancel:first"])
+  calls.length = 0
+  await pointer("pointerdown", "touch")
+  now += 80
+  await pointer("pointerup", "touch")
+  await act(async () => row.click())
+  assert.deepEqual(calls, ["start:first", "open:first"])
+  // A finger that rested long enough to ask for the row's actions is not opening the session.
+  calls.length = 0
+  await pointer("pointerdown", "touch")
+  now += 460
+  await pointer("pointerup", "touch")
+  assert.deepEqual(calls, [])
 })
 
 test("phone rows say how long ago in a few characters", () => {

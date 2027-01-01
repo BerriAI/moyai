@@ -112,6 +112,8 @@ export const SessionSchema = z.object({
   nextSteps: z.array(z.string()).nullable().optional(),
   /** What the agent is doing now: the short label of its latest tool call. Cleared by the next message and when the run that named it finishes. */
   activity: z.string().nullable().optional(),
+  /** The picture or video the session last showed, as `images/<name>` or `media/<name>`, for its sidebar row. */
+  proof: z.string().nullable().optional(),
   pullRequests: z.array(SessionPullRequestSummarySchema).optional(),
   backlogDraft: z.object({ content: z.string(), mentions: Mentions.optional() }).nullable().optional(),
   nativeSessionId: z.string().nullable().default(null),

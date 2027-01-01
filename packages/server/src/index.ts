@@ -24,6 +24,8 @@ import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoin
 import { createSandboxProvider, waitForSandboxController, type SandboxProvider } from "./runtime/opensandbox.js"
 import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
+import { PluginRegistry } from "./runtime/plugin-registry.js"
+import { pluginSourceAllowed } from "./runtime/plugin-sources.js"
 import { PARTICIPATED_LIMIT, SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
@@ -61,6 +63,7 @@ import { PostHogFeedback } from "./posthog-feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerSandboxRoutes } from "./routes/sandboxes.js"
+import { registerPluginRoutes } from "./routes/plugins.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
 import { createMcpOAuth, registerManagementMcp, mcpCallbacks } from "./routes/management-mcp.js"
@@ -109,6 +112,8 @@ export interface ServerDeps {
   /** Original provider environment, delegated only to explicitly selected local existing agents. */
   localHarnessEnv?: Record<string, string>
   sandboxes?: SandboxProvider
+  /** Tests allow local repositories. Deployments use MOYAI_PLUGIN_SOURCES. */
+  allowPluginSource?: (repoUrl: string) => boolean
   storage?: CheckpointStorage
   github?: GitHubAccess
 }
@@ -119,6 +124,8 @@ export interface MoyaiServer {
   config: AppConfig
   store: Store
   sandboxes: SandboxProvider
+  /** The plugins an admin installed from Git. It loads each one and hands it to `plugins`, where it runs. */
+  pluginRegistry: PluginRegistry
   orchestrator: SessionOrchestrator
   scheduler: AutomationScheduler
   plugins: PluginHost
@@ -539,6 +546,18 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     await registerStaticWeb(app, staticDir, config.previewDomain, mainPool && new PostgresWebAssets(mainPool))
   }
 
+  // The registry records the plugins an admin installed from Git. It fetches and checks each one, then hands it to the
+  // plugin host above: the plugin's setup gets a host scope as its API, so the host is the one place plugins register
+  // and run. There are none unless the operator set MOYAI_PLUGIN_SOURCES. They load last, after every route of the
+  // server's own, so a plugin that wants a path the server has is the one refused. A broken plugin is skipped and
+  // reported, never fatal.
+  const pluginRegistry = new PluginRegistry(store, {
+    allowSource: deps.allowPluginSource ?? (repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl)),
+    apiFor: plugin => plugins.scope(plugin.id),
+  })
+  registerPluginRoutes(app, config, pluginRegistry, () => pluginRegistry.loaded())
+  await pluginRegistry.loadAll()
+
   let closing: Promise<void> | undefined
   async function close() {
     drainingHttp = true
@@ -561,6 +580,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }
     await stopWorker?.()
     await sandboxes.close()
+    await pluginRegistry.close()
     await store.close()
     await shutdownTelemetry()
   }
@@ -571,6 +591,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     config,
     store,
     sandboxes,
+    pluginRegistry,
     orchestrator,
     scheduler,
     plugins,

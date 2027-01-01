@@ -14,7 +14,7 @@
   "scripts": {
     "build": "npm run build -w @moyai/shared && sh -c 'tsc -b & p1=$!; npm run build -w @moyai/web & p2=$!; wait $p1 && wait $p2'",
     "typecheck": "tsc -b && npm run typecheck -w @moyai/web",
-    "test": "node scripts/check-size-ceilings.mjs && node --test scripts/package-boundaries.test.mjs && node --test scripts/api-snapshot.test.mjs && tsc -b packages/shared packages/runner packages/core && node scripts/api-snapshot.mjs && npm run test -w @moyai/shared && npm run test -w @moyai/core && npm run test -w @moyai/runner && npm run test -w @moyai/server && npm run test -w @moyai/web",
+    "test": "node scripts/check-size-ceilings.mjs && node --test scripts/package-boundaries.test.mjs && node --test scripts/api-snapshot.test.mjs && tsc -b packages/shared packages/runner packages/core packages/durable && node scripts/api-snapshot.mjs && npm run test -w @moyai/shared && npm run test -w @moyai/core && npm run test -w @moyai/durable && npm run test -w @moyai/runner && npm run test -w @moyai/server && npm run test -w @moyai/web",
     "test:computer": "sh packages/runner/test/computer.sh",
     "dev": "npm run dev -w @moyai/server",
     "dev:web": "npm run dev -w @moyai/web",
@@ -22,7 +22,7 @@
     "desktop:install": "bash packages/desktop/install.sh",
     "cli": "npm --prefix packages/cli ci --no-audit --no-fund && npm --prefix packages/cli start --",
     "moyai": "node scripts/local/index.mjs",
-    "test:e2e": "node --test e2e/*.test.mjs",
+    "test:e2e": "node --test --test-concurrency=1 e2e/*.test.mjs",
     "pack:npm": "node scripts/local/pack.mjs",
     "api:check": "tsc -b packages/core && node scripts/api-snapshot.mjs",
     "api:update": "tsc -b packages/core && node scripts/api-snapshot.mjs --update",
