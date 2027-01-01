@@ -80,7 +80,8 @@ const ids = (payload: { sessions: Array<{ id: string }> }) => payload.sessions.m
 const EVERY_CALLER = [
   "cancel_scheduled_task", "create_session", "delegate_to_bot", "delete_session", "get_session", "goal_create", "goal_status",
   "goal_update", "interrupt_session", "list_bots", "list_outcomes", "list_scheduled_tasks", "list_sessions", "outcome_state",
-  "read_attached_file", "read_feed", "read_session", "schedule_task", "send_message", "set_needs_you", "set_session_title",
+  "read_attached_file", "read_feed", "read_session", "schedule_task", "send_message", "set_needs_you", "set_next_steps",
+  "set_session_title",
 ]
 const AUTOMATION_WRITES = ["create_automation", "delete_automation", "run_automation", "update_automation"]
 const offered = (...extra: string[]) => [...EVERY_CALLER, ...extra].sort()

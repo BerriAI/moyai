@@ -1,3 +1,5 @@
+import { sameData } from "./sameData"
+
 export const RECENT_SESSIONS_ERROR = "Couldn’t update recent sessions."
 
 export function sessionAlertMessage(sessionError: string, recentSessionsError: string) {
@@ -101,7 +103,7 @@ export function replaceSessionRows<T extends { id: string }>(previous: T[], rows
   let changed = false
   const next = previous.map(session => {
     const row = rows.get(session.id)
-    if (!row || JSON.stringify(row) === JSON.stringify(session)) return session
+    if (!row || sameData(row, session)) return session
     changed = true
     return row
   })

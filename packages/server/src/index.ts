@@ -398,7 +398,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     userId => gateway.listMcpServers(userId))
   registerAnalyticsRoutes(app, config, analytics)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
-  registerTalkRoutes(app, config, store, gateway)
+  registerTalkRoutes(app, config, store, gateway, orchestrator)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
