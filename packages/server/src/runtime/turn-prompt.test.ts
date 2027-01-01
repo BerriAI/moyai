@@ -75,9 +75,9 @@ describe("instructions assembled for a turn", () => {
   })
 
   /** Runs the first turn of a new session and returns what the runner was sent. */
-  async function firstTurn(options: { bot?: boolean; source?: Record<string, string> } = {}) {
+  async function firstTurn(options: { bot?: "private chat" | "thread"; source?: Record<string, string> } = {}) {
     const session = await sessions.createSession({
-      userId: owner, ...(options.bot ? { botId: "bot-triage", isBotChat: true } : {}),
+      userId: owner, ...(options.bot ? { botId: "bot-triage", isBotChat: options.bot === "private chat" } : {}),
     })
     const { run } = await sessions.startTurn({
       sessionId: session.id, userId: owner, prompt: question,
@@ -154,15 +154,15 @@ describe("instructions assembled for a turn", () => {
   })
 
   it("orders a bot owner's private chat as bot instructions, owner tools, outcome ask, then the message", async () => {
-    const turn = await firstTurn({ bot: true })
+    const turn = await firstTurn({ bot: "private chat" })
     assertSnapshot("bot-owner-chat.prompt.txt", turn.prompt)
     assertSnapshot("workspace-instructions.txt", turn.workspaceInstructions)
     assert.equal(turn.streamMessages, undefined)
     assert.equal(turn.replyServer, undefined)
   })
 
-  it("puts the bot's instructions ahead of the Slack thread rules in a bot's Slack turn", async () => {
-    const turn = await firstTurn({ bot: true, source: { kind: "slack", intent: "mention", ...thread } })
+  it("sends a bot's Slack thread its instructions then the Slack rules, without the private chat's owner asks", async () => {
+    const turn = await firstTurn({ bot: "thread", source: { kind: "slack", intent: "mention", ...thread } })
     assertSnapshot("bot-slack-thread-mention.prompt.txt", turn.prompt)
     assert.equal(turn.streamMessages, true)
   })
