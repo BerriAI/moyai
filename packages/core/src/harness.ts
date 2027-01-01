@@ -1,7 +1,7 @@
 /** The program that speaks ACP over stdio for a harness, and the arguments that start it. */
 export type HarnessLaunch = {
-  executable: string
-  args: readonly string[]
+  readonly executable: string
+  readonly args: readonly string[]
 }
 
 /**
@@ -11,10 +11,10 @@ export type HarnessLaunch = {
  * move here as they leave the runner.
  */
 export type HarnessDefinition = {
-  id: string
-  launch: HarnessLaunch
+  readonly id: string
+  readonly launch: HarnessLaunch
   /** Environment the harness starts with. The caller's own environment takes precedence. */
-  env?: Readonly<Record<string, string>>
+  readonly env?: Readonly<Record<string, string>>
 }
 
 export class HarnessRegistry {
