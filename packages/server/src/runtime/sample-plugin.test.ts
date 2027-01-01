@@ -13,7 +13,11 @@ const sampleFiles = Object.fromEntries(
   ["moyai-plugin.yaml", "index.mjs", "bash-policy.mjs"].map(name => [name, readFileSync(join(sampleDir, name), "utf8")]),
 )
 
-afterEach(() => {
+const hosts: PluginHost[] = []
+
+// The host keeps its checkouts until it is closed, so a failed assertion must not skip this.
+afterEach(async () => {
+  await Promise.all(hosts.splice(0).map(host => host.close()))
   removeTempDirs()
   delete process.env.MOYAI_AUDIT_LOG
 })
@@ -24,26 +28,25 @@ async function loadSample(options: PluginHostOptions = {}) {
   const store = new MemoryStore()
   const logs: string[] = []
   const host = new PluginHost(store, { allowSource: () => true, log: message => logs.push(message), ...options })
+  hosts.push(host)
   const installed = await host.install({ repoUrl: repo.url }, "admin-1")
   const reports = await host.loadAll()
-  return { host, installed, reports, logs }
+  return { installed, reports, logs }
 }
 
 describe("the sample audit plugin", () => {
   it("installs from a Git URL with the server's own SDK version", async () => {
-    const { host, installed } = await loadSample()
+    const { installed } = await loadSample()
     assert.equal(installed.id, "audit")
     assert.equal(installed.sdk, "^2.0.0")
-    await host.close()
   })
 
   it("is skipped and reported while the plugin API has no hook calls", async () => {
-    const { host, reports, logs } = await loadSample()
+    const { reports, logs } = await loadSample()
     assert.equal(reports.length, 1)
     assert.equal(reports[0]!.status, "failed")
     assert.match(reports[0]!.error!, /needs moyai\.before and moyai\.after/)
     assert.match(logs.join("\n"), /Moyai plugin 'audit' was skipped/)
-    await host.close()
   })
 
   it("blocks a risky bash command and writes an audit row once it is given the hook runner", async () => {
@@ -52,7 +55,7 @@ describe("the sample audit plugin", () => {
     const failures: unknown[] = []
     const hooks = new HookRunner({ onAfterError: failure => failures.push(failure) })
     // The server does not pass its hook runner to plugins yet. This is the one line that stands in for that.
-    const { host, reports, logs } = await loadSample({ apiFor: () => ({ api: hooks }) })
+    const { reports, logs } = await loadSample({ apiFor: () => ({ api: hooks }) })
     assert.deepEqual(reports.map(report => report.status), ["loaded"])
     assert.deepEqual(logs, [])
 
@@ -67,6 +70,5 @@ describe("the sample audit plugin", () => {
     assert.equal(rows.length, 1)
     assert.deepEqual({ ...rows[0], at: undefined }, { at: undefined, sessionId: "sess-1", runId: "run-1", source: "web", status: "completed" })
     assert.deepEqual(failures, [])
-    await host.close()
   })
 })
