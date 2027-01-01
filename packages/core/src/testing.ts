@@ -24,7 +24,7 @@ export interface FakeTurn {
 
 /** What the fake harness was asked, in order. */
 export interface FakeRequest {
-  method: "launch" | "initialize" | "session/new" | "session/set_config_option" | "session/set_model" | "session/prompt" | "permission"
+  method: "launch" | "initialize" | "session/new" | "session/load" | "session/set_config_option" | "session/set_model" | "session/prompt" | "permission"
   params: unknown
 }
 
@@ -37,8 +37,10 @@ export interface FakeHarness extends HarnessDefinition {
 
 // One exit listener for every fake, so a fake per test does not pile up listeners.
 const open = new Set<string>()
+let listening = false
 function removeOnExit(dir: string): void {
-  if (open.size === 0) process.once("exit", () => { for (const left of open) rmSync(left, { recursive: true, force: true }) })
+  if (!listening) process.once("exit", () => { for (const left of open) rmSync(left, { recursive: true, force: true }) })
+  listening = true
   open.add(dir)
 }
 
@@ -47,6 +49,7 @@ function removeOnExit(dir: string): void {
  * It is a real ACP process, launched the same way as any other harness.
  * Each prompt plays the next turn; a prompt past the last turn fails.
  * With `models`, it offers an ACP model option (the first is current) and records the model a client selects.
+ * Its script and log are files only the current user can read, so launch it as the user that created it.
  */
 export function fakeHarness(options: { id?: string; turns: FakeTurn[]; models?: string[] }): FakeHarness {
   const dir = mkdtempSync(join(tmpdir(), "moyai-fake-harness-"))
