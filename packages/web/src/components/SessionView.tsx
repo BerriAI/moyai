@@ -809,10 +809,6 @@ export function SessionView({
           </Button>}
           {!phone && <SessionMediaButton prCount={otherPullRequests} media={media} open={mediaOpen}
             onToggle={() => selectPanel(mediaOpen ? null : "media")} />}
-          {/* A panel with a title, such as a plugin's, gets its own button. The built-in ones have theirs above. */}
-          {!phone && sessionSidePanel.list().map(({ id, title, available }) => title && available(panelState) &&
-            <Button key={id} size="sm" variant={openPanel === id ? "secondary" : "outline"} aria-expanded={openPanel === id}
-              onClick={() => selectPanel(openPanel === id ? null : id)}>{title}</Button>)}
           {talkButton}
           {detailRows && <SessionToggles phone={phone} rows={detailRows} details={showDetails} onDetails={toggleDetails}
             filesOpen={filesOpen} workspaceButton={workspaceButton} onWorkspace={toggleFiles}
@@ -867,6 +863,8 @@ export function SessionView({
         {phone && showDetails && <button type="button" className="details-shade" aria-label="Close session details" onClick={toggleDetails} />}
         {detailRows && <React.Activity mode={showDetails ? "visible" : "hidden"}>
           <SessionDetails session={session} rows={detailRows}
+            panels={sessionSidePanel.list().flatMap(({ id, title, available }) =>
+              title && available(panelState) ? [{ id, title, onOpen: () => selectPanel(id) }] : [])}
             links={phone && (latest || pullRequests.length > 0 || media.length > 0 || otherPullRequests > 0) && <>
               {latest && <DetailsLink icon={<FileText size={16} aria-hidden />} label="Artifacts" value={timeline.artifacts.length}
                 onClick={() => { selectPanel(null); setArtifact(latest[0]) }} />}
