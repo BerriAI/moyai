@@ -35,6 +35,17 @@ export type ShareMedia = (path: string, requestKey: string, text: string | undef
 
 // People in Slack see none of this, so the agent must not tell them a file is there.
 const webChatOnly = "It was not posted to Slack or any other chat app, so do not tell people there that it is attached."
+// An attached file sits in a side panel the reader may never open, and a reader in Slack cannot see it at all.
+// The link is the one thing the agent can put in a reply that reaches both.
+export const attachedInWebChat = (url: string | undefined, slackFiles: boolean) => [
+  url ? `Attached in the Moyai web chat only. Link: ${url}` : "Attached in the Moyai web chat only, in this session's side panel.",
+  "It was not posted to Slack or any other chat app.",
+  url ? "Include this link in your reply wherever you mention the file, so the reader can open it." : "Say where it is when you mention the file.",
+  slackFiles
+    ? "If the person you are answering reads in Slack, also upload the file there with send_file."
+    : `If the person you are answering reads in Slack, the file did not reach them and no Slack file tool is available on this turn, so ${url ? "the link is how they open it" : "tell them to open this session in the Moyai web app"}.`,
+  url ? "Never say a file is attached without the link or a send_file result that confirms it was posted." : "Never tell them it is attached there.",
+].join(" ")
 export const shownInWebChat = (kind: SharedMediaKind) =>
   `Shown inline in the Moyai web chat only, as ${kind === "video" ? "a video" : "an image"}. ${webChatOnly}`
 
@@ -107,19 +118,21 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
       abort.addEventListener("abort", () => { if (current?.endpoint === endpoint) current = undefined }, { once: true })
       return mcp.begin(abort, signal => {
         const server = new McpServer({ name: "publications", version: "1.0.0" })
-        const publish = async (data: object, toolSignal: AbortSignal): Promise<number | "network"> => {
+        const publish = async (data: object, toolSignal: AbortSignal, onPublished?: (body: unknown) => void): Promise<number | "network"> => {
           try {
             const response = await fetch(endpoint, {
               method: "POST", redirect: "error", signal: AbortSignal.any([signal, toolSignal, AbortSignal.timeout(15000)]),
               headers: { authorization: `Bearer ${grant.token}`, "content-type": "application/json" },
               body: JSON.stringify({ ...data, writerEpoch: turn.writerEpoch }),
             })
-            await response.body?.cancel()
+            // The file is stored once the status says so. A body that cannot be read only costs the link.
+            if (response.ok && onPublished) onPublished(await response.json().catch(() => undefined))
+            else await response.body?.cancel()
             return response.status
           } catch { return "network" }
         }
         server.registerTool("attach_file", {
-          description: "Attach a copy of a text, code or document file from the workspace to the Moyai web chat side panel so the user can open it there. It never posts to Slack. To show an image or video inline in the chat, use send_file instead. Never attach secrets. Files must be at most 2 MiB.",
+          description: "Attach a copy of a text, code or document file from the workspace to the Moyai web chat side panel so the user can open it there. It never posts to Slack. The result gives a link to the attached file: include it in your reply wherever you mention the file, and never say a file is attached without it. To show an image or video inline in the chat, use send_file instead. Never attach secrets. Files must be at most 2 MiB.",
           inputSchema: { path: z.string().min(1).max(4096).describe(workspacePathHint) },
         }, async ({ path }, extra) => {
           let local: string
@@ -140,8 +153,11 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
             }
           } catch { return failedTool("publication.unreadable", "Could not read the workspace file.")
           } finally { await handle.close() }
-          const status = await publish({ kind: "artifact", path: local, content: bytes.subarray(0, size).toString("base64") }, extra.signal)
-          if (typeof status === "number" && status >= 200 && status < 300) return result(`Attached in the Moyai web chat only. ${webChatOnly}`)
+          let url: string | undefined
+          const status = await publish({ kind: "artifact", path: local, content: bytes.subarray(0, size).toString("base64") }, extra.signal, body => {
+            url = z.object({ url: z.string().url().regex(/^https?:\/\//).max(2048) }).safeParse(body).data?.url
+          })
+          if (typeof status === "number" && status >= 200 && status < 300) return result(attachedInWebChat(url, Boolean(options.slackFiles)))
           const { errorClass, message } = publishFailure(status)
           return failedTool(errorClass, message)
         })

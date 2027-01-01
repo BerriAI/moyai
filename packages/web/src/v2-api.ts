@@ -603,6 +603,7 @@ export const api = {
     req<{ name?: string }>(`/api/integrations/slack/channels/${encodeURIComponent(id)}`, { signal }),
   slackUser: (id: string, signal: AbortSignal) =>
     req<{ name?: string }>(`/api/integrations/slack/users/${encodeURIComponent(id)}`, { signal }),
+  slackAvatar: () => req<{ avatarUrl?: string }>("/api/integrations/slack/avatar"),
   slackThread: (id: string, signal: AbortSignal, cursor?: string, oldest?: string) => {
     const query = new URLSearchParams()
     if (cursor) query.set("cursor", cursor)
