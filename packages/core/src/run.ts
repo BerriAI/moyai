@@ -68,14 +68,15 @@ export async function* runTurn(
   let status: NonNullable<TurnPayload["result"]>["status"] = "interrupted"
   let text = ""
   try {
-    const before = await hooks.runBefore("turn", asked)
+    // A copy, so a hook that edits the turn in place cannot change what after hooks are told was asked.
+    const before = await hooks.runBefore("turn", { ...asked })
     if (before.blocked) throw blockedBy("Turn", before)
     const { prompt, instructions } = before.payload ?? {}
     if (typeof prompt !== "string" || !prompt.trim()) throw new Error("Turn blocked by its hooks: they left no prompt")
     const allowTool = async (tool: ToolPayload) => hasToolPolicy() && !(await hooks.runBefore("tool", tool)).blocked
     const turn = { ...options, prompt: [...(instructions ?? []), prompt].filter(Boolean).join("\n\n") }
     for await (const event of harnessTurn(harness, turn, gateway, allowTool)) {
-      if (event.type === "done") status = "completed"
+      if (event.type === "done") status = event.stopReason === "cancelled" ? "interrupted" : "completed"
       else if (event.update.sessionUpdate === "agent_message_chunk" && event.update.content.type === "text") text += event.update.content.text
       yield event
     }
@@ -184,7 +185,8 @@ async function* harnessTurn(
     .onRequest(methods.client.session.requestPermission, async ({ params }): Promise<RequestPermissionResponse> => {
       const { toolCallId, title, kind, rawInput } = params.toolCall
       const allowed = await allowTool({ toolCallId, ...(title && { title }), ...(kind && { kind }), ...(rawInput !== undefined && { input: rawInput }) })
-      const wanted = allowed ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"]
+      // Never "allow always": it would let later calls skip the hooks. Without a one-time option the request is cancelled.
+      const wanted = allowed ? ["allow_once"] : ["reject_once", "reject_always"]
       const option = wanted.map(kind => params.options.find(candidate => candidate.kind === kind)).find(Boolean)
       return { outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" } }
     })
