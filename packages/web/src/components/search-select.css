@@ -37,7 +37,7 @@
 .select-badge svg { flex: none; }
 .select-menu p { padding: 10px; color: var(--ui-muted); }
 @container composer (max-width: 560px) {
-  .search-select > .select-badge > svg + span { display: none; }
+  .search-select > .select-badge:has(svg) > span { display: none; }
 }
 @media (max-width: 720px), (pointer: coarse) {
   .search-select.compact { min-height: 44px; }
