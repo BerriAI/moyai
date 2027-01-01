@@ -2179,7 +2179,8 @@ export class AcpBridge {
     const key = JSON.stringify([workspaceRoot, req.sessionId, req.writerEpoch,
       req.attribution["x-moyai-user-id"], req.attribution["x-moyai-team-id"]])
     const cached = this.processes.get(key)
-    if (cached?.command === req.harness.command || await isExecutableAvailable(harnessLaunch(req.harness, this.harnesses)?.executable)) {
+    const launch = harnessLaunch(req.harness, this.harnesses)
+    if (launch && (cached?.command === req.harness.command || await isExecutableAvailable(launch.executable))) {
       const cwd = await repositoryCwd(workspaceRoot)
       if (harnessForCommand(req.harness.command)?.reusable || req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret)
