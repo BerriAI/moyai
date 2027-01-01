@@ -7,6 +7,8 @@
 }
 .talk-button:hover { background: var(--ui-hover); color: var(--ui-foreground); }
 .talk-button[aria-pressed=true] { background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: var(--ui-accent); }
+/* In the phone composer it is the round button where Send sits: full foreground, so it reads as ready, not as live. */
+.composer-send.composer-talk { background: var(--ui-foreground); color: var(--ui-canvas); }
 .home { position: relative; }
 /* On Home it sits with the incognito control and matches its size. */
 .home > .talk-button { position: absolute; top: 12px; right: 16px; z-index: 1; width: 36px; height: 36px; }

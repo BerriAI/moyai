@@ -437,7 +437,9 @@ export function SessionView({
   // A call that is up keeps its controls even if a later availability check fails.
   const talk = speech.talk === undefined && !call?.on ? undefined : call
   const [missing, setMissing] = React.useState<"talk" | "dictation" | null>(null)
-  const talkButton = talk && <TalkButton talk={talk} onUnavailable={speech.talk || talk.on ? undefined : () => setMissing("talk")} />
+  const talkUnavailable = speech.talk || talk?.on ? undefined : () => setMissing("talk")
+  // On a phone the call starts from the composer, so the top row has no button for it.
+  const talkButton = talk && !phone && <TalkButton talk={talk} onUnavailable={talkUnavailable} />
 
   // The words always go into the composer first, after whatever is there. Stop leaves them to edit. Send then sends
   // them, and a send that fails finds them still in the composer, as a typed one would.
@@ -502,6 +504,8 @@ export function SessionView({
     && (item.event.payload.source as { kind?: string } | undefined)?.kind === "teams")
   const sharedInTeams = useChatSharing("teams", startedInTeams && !slackDestination ? session?.id : undefined)
   const chatDestination = slackDestination ?? (sharedInTeams ? "the Teams conversation" : undefined)
+  // With nothing to send, the phone composer offers a call where Send sits. Typing or attaching brings Send back.
+  const talkTakesSend = phone && !shared && talk && !talk.on && !dictation.on && !prompt.trim() && !uploads.hasFiles && !submitting && !awaitingModels
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}
@@ -556,7 +560,8 @@ export function SessionView({
         {controls.stop.visible && !shared &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
             onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>}
-        {controls.send.visible &&
+        {talkTakesSend ? <TalkButton talk={talk} onUnavailable={talkUnavailable} filled />
+          : controls.send.visible &&
           <button type="submit" className="composer-send"
             aria-label={awaitingModels ? "Loading models…" : submitting ? "Sending…" : "Send message"}
             title={awaitingModels ? "Loading models…" : "Send message (Enter)"}

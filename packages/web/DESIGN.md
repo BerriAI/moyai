@@ -25,7 +25,7 @@ At 720px and below, move navigation into the drawer. Adapt each panel to its ava
 - The drawer is one column: search, destinations, then sessions on one line each. The group names the state, so a row adds only a dot, a word or a short time. Hold a row for its actions.
 - Home shows up to two sessions that need the user and a count of running ones. Its message box stays full size at the bottom.
 - In a session the transcript runs to the top edge and the top row floats over it as three rounded pieces: the way back to the session list, the title with its harness and model underneath, and the session's buttons. The last of those, three dots, opens the details card with Files, Computer, pull requests and artifacts.
-- The composer is the same shape on Home and in a session: the message on top, then one row with +, the setup, the microphone and Send. It does not collapse.
+- The composer is the same shape on Home and in a session: the message on top, then one row with +, the setup, the microphone and Send. It does not collapse. While there is nothing to send, Talk takes Send's place as a filled round button, and typing or attaching brings Send back. The top row has no Talk button on a phone.
 - The + button holds files, skills, connectors and, on Home, bots. Pickers and dialogs rise from the bottom edge.
 
 ## Session chrome

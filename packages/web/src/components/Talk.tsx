@@ -318,11 +318,12 @@ export function useTalk(options: TalkOptions) {
 }
 
 /** The round button that starts and ends a call, at the top right of Home and of a session. */
-export function TalkButton({ talk, onUnavailable }: { talk: Talk; onUnavailable?: () => void }) {
+/** Starts a call, or ends the one that is up. `filled` is the round button in the composer, where Send sits on a phone. */
+export function TalkButton({ talk, onUnavailable, filled }: { talk: Talk; onUnavailable?: () => void; filled?: boolean }) {
   return (
-    <button type="button" className="talk-button" aria-pressed={talk.on} aria-label={talk.on ? "End voice" : "Talk to Moyai"}
+    <button type="button" className={filled ? "composer-send composer-talk" : "talk-button"} aria-pressed={talk.on} aria-label={talk.on ? "End voice" : "Talk to Moyai"}
       title={talk.on ? "End voice" : "Talk to Moyai"} onClick={talk.on ? talk.end : onUnavailable ?? talk.start}>
-      <AudioLines size={16} />
+      <AudioLines size={filled ? 18 : 16} />
     </button>
   )
 }
