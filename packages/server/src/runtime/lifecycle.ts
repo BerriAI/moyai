@@ -8,7 +8,6 @@ import { Agent } from "undici"
 import { adminMcpSession } from "../credentials/gateway.js"
 import { CredentialBroker } from "../credentials/broker.js"
 import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
-import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
 import {
   CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED,
   CHECKPOINT_UPLOAD_MARGIN_MS,
@@ -81,6 +80,8 @@ import { findDirectoryUser } from "../auth/accounts.js"
 import { proxyTeamId } from "../auth/auth.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
 import { SecretBox, workspaceDirection, workspaceInputs, type AuthoredMessage } from "../workspace/messages.js"
+import { workspaceReply } from "../workspace/reply.js"
+import type { TurnActor, WorkspaceTools } from "../workspace/tools.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, ownerTools, sessionKeepsAccess, wakeKeepsAccess, type SessionWake } from "./session-wakes.js"
 import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
@@ -533,7 +534,7 @@ export class SessionOrchestrator {
   readonly pullRequestEvents: PullRequestEvents
   /** Repository-keyed git provider calls (GitHub, plus any other configured provider). */
   readonly git: GitRouter
-  /** Set by the Slack integration to mark merged PRs in their session's thread. */
+  /** Set by a chat surface to mark merged PRs in their session's conversation. */
   onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
@@ -2336,9 +2337,8 @@ export class SessionOrchestrator {
     return this.runtime().blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
   }
 
-  // Early tool-first progress belongs to turns a person is watching: the web
-  // composer, or a chat conversation that streams messages (Slack and other
-  // agentchat DMs and threads). Wakes and task follow-ups stay silent.
+  // Early tool-first progress belongs to turns a person is watching: the web composer, or a chat
+  // conversation that streams messages (agentchat DMs and threads). Wakes and task follow-ups stay silent.
   private turnProgressDeadline(run: Run, reply: { streamMessages?: boolean } | undefined) {
     return (run.initiatorSource === "web" || reply?.streamMessages)
       && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
@@ -2466,7 +2466,7 @@ export class SessionOrchestrator {
       ? (tools.length <= 2048 ? `The bot's current LiteLLM MCP tools are ${tools}. ` : "")
         + "For connector requests, look up the selected tool with ToolSearch when available."
       : undefined
-    const reply = this.credentials.slack.reply(source)
+    const reply = workspaceReply(source)
     const progressDeadline = this.turnProgressDeadline(run, reply)
     const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
@@ -3165,7 +3165,7 @@ export class SessionOrchestrator {
           // dropped secret-bearing deltas, so replayed ones are recorded.
           resumedWithSecrets = secrets.length > 0
           const prompt = await this.store.turnStart(sessionId, run.id)
-          progressDeadline = this.turnProgressDeadline(run, this.credentials.slack.reply(prompt?.source ?? undefined))
+          progressDeadline = this.turnProgressDeadline(run, workspaceReply(prompt?.source ?? undefined))
         }
         return { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody }
       }
