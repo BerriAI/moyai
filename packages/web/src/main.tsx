@@ -1022,6 +1022,7 @@ function App({ account, onAccountChange }: {
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
             yoloAllowed={yoloAllowed}
+            talkEnabled={harnessCatalog?.talk === true}
             followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
             runningRunId={interruptibleRunId(runs, activeSessionId)}
             compactionStartedAt={activeSessionId ? selectCompactionStartedAt(timeline, activeSessionId) : undefined}

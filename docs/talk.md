@@ -1,0 +1,54 @@
+# Talk
+
+Talk lets a person speak with a session instead of typing. A realtime speech model listens and answers out loud. It is a voice for the session, not a second agent: anything that needs the work goes to the session's harness as an ordinary message, and the harness's answer comes back to be summed up aloud.
+
+This is a proof of concept. It is off until an administrator names a model.
+
+## Turn it on
+
+Set `MOYAI_TALK_MODEL` on the server to a realtime model your gateway serves, for example `openai/gpt-realtime`. The gateway needs LiteLLM's `/v1/realtime/client_secrets` and `/v1/realtime/calls` routes. A Talk button then appears in the composer of a person's own sessions. Bot chats and sessions shared by a teammate do not have it.
+
+The browser asks for the microphone. Without one, Talk still connects and reads answers aloud.
+
+## How it works
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant S as Moyai server
+    participant G as LiteLLM gateway
+    participant M as Realtime model
+    participant H as Session harness
+
+    B->>S: POST /api/sessions/:id/talk (WebRTC offer)
+    S->>G: /v1/realtime/client_secrets as the person (voice, prompt, tools)
+    G-->>S: one-call secret
+    S->>G: /v1/realtime/calls with that secret and the offer
+    G-->>S: answer
+    S-->>B: answer
+    B<<->>M: audio and events over WebRTC
+    M-->>B: send_to_agent("run the auth tests")
+    B->>S: POST /api/sessions/:id/messages (the usual route)
+    S->>H: turn
+    H-->>B: answer, in the transcript as always
+    B->>M: the answer, as the tool result
+    M-->>B: two spoken sentences
+```
+
+- The server adds one route. It sets the voice, the prompt and the two tools, so the browser cannot change them. The person's gateway credential mints a secret that is good for one call, and neither reaches the browser.
+- Audio flows between the browser and the model provider, not through Moyai. LiteLLM records the call against the person who started it.
+- The model has two tools, `send_to_agent` and `stop_agent`. The browser carries them out with the same message and interrupt routes the composer uses, so approvals, queueing and permissions are unchanged. Spoken requests appear in the transcript as the person's messages.
+- While a call is up, every answer that finishes is spoken, whether the request was said or typed. When the harness asks for an approval, the voice says so and the decision stays on screen.
+
+## The voice
+
+Moyai speaks with the `cedar` voice and a prompt that keeps it low, calm and unhurried, in two sentences at most. It never reads out code, paths or links. Both live in [`packages/server/src/runtime/talk.ts`](../packages/server/src/runtime/talk.ts).
+
+## Not in this version
+
+- Home has no Talk button, because a call needs a session to speak for. Starting a session by voice is the next step.
+- The person's own words are not captioned. That needs a transcription model beside the realtime one.
+- An answer is matched to the oldest spoken request still waiting. If a typed turn was already running when a request is said, its answer is read as the reply to that request.
+- A call ends when its session view is left. There is no call that follows the person across sessions, and no phone-style full-screen view.
+- The voice cannot approve an action, switch models or open panels.
+- One voice for every deployment. Bots have no voice of their own.

@@ -34,6 +34,7 @@ export function registerCatalogRoutes(
       defaults: await resolveSessionDefaults(store, config, disabled),
       queuesFollowUps: orchestrator.queuesFollowUps,
       yoloAllowed: await readYoloAllowed(store),
+      talk: Boolean(config.talkModel),
     }
   })
 

@@ -162,6 +162,8 @@ const ConfigSchema = z.object({
   gatewayExtraRequestTags: z.array(z.string().regex(/^[\x20-\x7e]+$/, "Gateway tags must contain only printable ASCII characters")).default([]),
   anthropicApiKey: z.string().optional(),
   defaultModel: z.string().default("anthropic/claude-fable-5"),
+  // Realtime speech model on the gateway, such as openai/gpt-realtime. Unset leaves Talk off.
+  talkModel: z.string().trim().max(512).optional(),
 
   // GitHub repository access (per-user OAuth App or single org GitHub App installation).
   githubOrganization: z.string().optional(),
@@ -318,6 +320,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
     anthropicApiKey: env.ANTHROPIC_API_KEY,
+    talkModel: env.MOYAI_TALK_MODEL?.trim() || undefined,
     githubOrganization: env.GITHUB_ORGANIZATION,
     githubAppId: env.GITHUB_APP_ID,
     githubAppSlug: env.GITHUB_APP_SLUG,

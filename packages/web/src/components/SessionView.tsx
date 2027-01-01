@@ -1,6 +1,6 @@
 import React from "react"
 import { useLocation } from "react-router"
-import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, AudioLines, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
@@ -29,6 +29,7 @@ import { SlackAccess } from "./SlackAccount"
 import { useChatSharing } from "./ChatSurfaceAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
+import { TalkBar, useTalk } from "./Talk"
 import "./session.css"
 import "./markdown.css"
 import "../home.css"
@@ -98,6 +99,8 @@ interface SessionViewProps {
   activeRunId?: string | null
   queuesFollowUps?: boolean
   yoloAllowed?: boolean
+  /** The deployment has a realtime speech model, so a session can be spoken with. */
+  talkEnabled?: boolean
   followUpRuns?: Array<{ id: string }>
   runningRunId?: string
   compactionStartedAt?: string
@@ -159,6 +162,7 @@ export function SessionView({
   activeRunId = null,
   queuesFollowUps,
   yoloAllowed = true,
+  talkEnabled = false,
   followUpRuns,
   runningRunId,
   compactionStartedAt,
@@ -399,6 +403,13 @@ export function SessionView({
     }
   }
 
+  // A bot speaks for itself and a teammate's session belongs to its owner, so only a person's own session can be spoken with.
+  const canTalk = Boolean(talkEnabled && session && !shared && !session.botId)
+  const talk = useTalk({
+    sessionId: canTalk ? session?.id : undefined, timeline, needsApproval: session?.status === "waiting_approval",
+    onSend: message => onSubmitPrompt(message), onStop: onInterrupt,
+  })
+
   const label = session ? "Follow-up message" : "Message"
   const placeholder = !session ? "Describe a task or ask a question…"
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
@@ -436,6 +447,7 @@ export function SessionView({
     {hint && <p className="composer-hint" role="status">{hint}</p>}
     {chatDestination && <p className="composer-hint">Your new messages here{(slackDestination ? slackReplies : sharedInTeams) ? " and Moyai’s replies" : ""} also appear in {chatDestination}.</p>}
     {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
+    <TalkBar talk={talk} />
     {session?.goal && !shared && <SessionGoal key={session.id} goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
     <form className="composer" data-rest={phone && session && !composing && !prompt && !uploads.hasFiles || undefined}
       onFocusCapture={phone ? event => { if (event.target.matches("textarea, [contenteditable]")) setComposing(event.currentTarget) } : undefined}
@@ -476,6 +488,9 @@ export function SessionView({
             onChangeModel={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }}
             onChangeEffort={onChangeEffort && (effort => perform(async () => onChangeEffort(effort)))} />
         </div>}
+        {canTalk && talk.phase === "off" &&
+          <button type="button" className="composer-talk" aria-label="Talk to Moyai" title="Talk to Moyai"
+            onClick={talk.start}><AudioLines size={16} /></button>}
         {controls.stop.visible && !shared &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
             onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>}

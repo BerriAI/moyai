@@ -309,6 +309,46 @@ export class LiteLLMGateway {
     return fetch(base + path, { ...init, headers, redirect: "error" })
   }
 
+  /**
+   * Opens a WebRTC call with a realtime model and returns the SDP answer. The
+   * person's own credential only mints a one-call secret, and that secret is
+   * the only thing the call route accepts. Neither reaches the browser.
+   */
+  async realtimeCall(userId: string | undefined, offer: string, session: object): Promise<string> {
+    const unavailable = (status: number) => new AccountError(status === 401 || status === 403 || status === 404
+      ? "The AI gateway refused the voice model. Check that it is deployed and that you can use it."
+      : "Could not start a voice call through the AI gateway. Try again.", 502)
+    const connection = await this.settings?.current()
+    if (this.settings && !connection) throw new AccountError("An administrator has not configured the AI gateway.", 503)
+    const root = connection?.url ?? stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
+    const headers = new Headers(injectTraceHeaders(this.identityHeaders()))
+    headers.set("content-type", "application/json")
+    const init = { method: "POST", headers, body: JSON.stringify({ session }), signal: AbortSignal.timeout(15000) }
+    let minted: Response
+    if (this.login) {
+      if (!userId) throw new SignInRequired()
+      minted = await this.login.request(userId, "/v1/realtime/client_secrets", init)
+    } else {
+      if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
+      minted = await fetch(root + "/v1/realtime/client_secrets", { ...init, redirect: "error" })
+    }
+    if (!minted.ok) {
+      await minted.body?.cancel()
+      throw unavailable(minted.status)
+    }
+    const secret = z.object({ value: z.string().min(1) }).safeParse(await minted.json().catch(() => null))
+    if (!secret.success) throw unavailable(502)
+    const answer = await fetch(root + "/v1/realtime/calls", {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(15000), body: offer,
+      headers: { authorization: `Bearer ${secret.data.value}`, "content-type": "application/sdp" },
+    })
+    if (!answer.ok) {
+      await answer.body?.cancel()
+      throw unavailable(answer.status)
+    }
+    return answer.text()
+  }
+
   private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void, metadataTimeoutMs = 1000) {
     const metadata = path === "/model/info"
     const signal = metadata ? undefined : AbortSignal.timeout(4000)

@@ -60,3 +60,12 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - The page refuses to work inside a frame, and an incomplete link says so instead of opening Moyai.
 - Admins list the HTTPS callbacks of hosted MCP apps under Settings → Security & privacy, one per line. Apps on a person’s own computer and the AI gateway need no entry.
 - Settings → Connections lists Connected apps only when there is one or when loading them failed. Disconnect asks for confirmation and names the app. A paused approval says so in place of its date, and can still be disconnected.
+
+## Talk
+
+- The Talk button shows only in a person's own session, and only when the server reports a voice model. Bot chats, shared sessions and Home have none.
+- While a call is up, the bar above the composer shows Connecting, Listening, Speaking, Working, Muted or Microphone off, and the button is replaced by End Talk in the bar.
+- A spoken request is sent as the person's message through the usual route and shows in the transcript. "Stop" interrupts the running turn.
+- Every answer that finishes during a call is spoken once, whether it was asked aloud or typed. Answers from before the call are not read out.
+- A refused microphone does not end the call: answers are still read aloud and the bar says how to speak.
+- Leaving the session ends the call and releases the microphone.
