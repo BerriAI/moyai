@@ -4351,3 +4351,24 @@ test("Home marks a call in progress itself, so hiding what is under the orb cost
   assert.ok(container.querySelector(".home-content:not([data-talking])"))
   assert.equal(container.querySelector(".talk-stage"), null)
 })
+
+test("a session marks a call in progress itself, so looking for an approval costs a keystroke nothing", async t => {
+  const { container, render } = await sessionView(t)
+  const talk = { on: true, phase: "listening", mic: true, muted: false, working: false, caption: "", error: undefined,
+    orb: { current: null }, start() {}, end() {}, mute() {} } as unknown as React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["talk"]
+  const session = SessionSchema.parse({
+    id: "spoken", userId: "alex", title: "Spoken", harnessId: "claude-code", modelId: "test-model", blueprintId: "portable-default",
+    status: "idle", sandboxId: "sandbox", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", lastActiveAt: "2026-01-01T00:00:00.000Z",
+  })
+  await render(false, session, [], undefined, [session], { talk })
+  // The mark is there exactly when the orb is, which is what the rules used to search the chat for.
+  assert.ok(container.querySelector(".chat[data-talking] > .composer-wrap > .talk-stage"))
+  const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8").replace(/\/\*[^]*?\*\//g, "")
+  // Every rule that looks through the chat for an approval asks for the mark first, so without a call it is never tried.
+  const searching = [...css.matchAll(/([^{};]+)\{/g)].map(rule => rule[1].trim()).filter(selector => /\.chat[^\s>]*:has\(/.test(selector))
+  assert.ok(searching.length >= 5)
+  for (const selector of searching) assert.match(selector, /^\.chat\[data-talking\]:not\(:has\(/, selector)
+  await render(false, session, [], undefined, [session], { talk: { ...talk!, on: false, phase: "off" } as typeof talk })
+  assert.ok(container.querySelector(".chat:not([data-talking])"))
+  assert.equal(container.querySelector(".chat .talk-stage"), null)
+})

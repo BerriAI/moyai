@@ -81,6 +81,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Only the unfinished end of a reply is parsed when more of it arrives. Blocks that are complete keep their drawn form.
 - What is on screen always equals the text so far parsed once: across open code fences, tables and lists, and once a link or footnote definition arrives. The finished reply is one parsed text.
 - Rows above the reply are not drawn again as it grows.
+- Typing in the message box and a reply arriving do not restyle the conversation already on screen, however long it is.
 - Draws are spaced by what the last one cost, a quarter of a second at most, so a long reply on a slow phone leaves about half of the main thread to touches and typing.
 
 ## Redrawing
