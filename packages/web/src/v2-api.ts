@@ -771,13 +771,16 @@ export type StreamState = "connecting" | "open" | "reconnecting" | "closed"
  * be loaded again. A server that predates signals sends the whole list in every frame, which reads as null.
  */
 export function subscribeSessions(
-  onChanged: (ids: string[] | null) => void,
+  /** The rows that changed, with the new and the removed ones beside them, or null for the whole list. */
+  onChanged: (ids: string[] | null, also?: { added: string[]; removed: string[] }) => void,
   onStateChange?: (state: StreamState) => void,
 ): () => void {
   let closedByCaller = false
   let openedOnce = false
   onStateChange?.("connecting")
-  const es = new EventSource("/api/sessions/stream?signal=1")
+  // `rows=1` says this page can place a new row and drop a removed one, so those are named too.
+  // A server that predates it sends the whole-list signal for them, as before.
+  const es = new EventSource("/api/sessions/stream?signal=1&rows=1")
   es.onopen = () => {
     if (closedByCaller) return
     openedOnce = true
@@ -794,8 +797,9 @@ export function subscribeSessions(
   es.onmessage = (msg) => {
     if (closedByCaller) return
     try {
-      const data = JSON.parse(msg.data) as { sessions?: unknown; changed?: unknown }
-      if (Array.isArray(data?.changed) && data.changed.every(id => typeof id === "string")) onChanged(data.changed)
+      const data = JSON.parse(msg.data) as { sessions?: unknown; changed?: unknown; added?: unknown; removed?: unknown }
+      const ids = (value: unknown): value is string[] => Array.isArray(value) && value.every(id => typeof id === "string")
+      if (ids(data?.changed)) onChanged(data.changed, { added: ids(data.added) ? data.added : [], removed: ids(data.removed) ? data.removed : [] })
       else if (data?.changed === "all" || Array.isArray(data?.sessions)) onChanged(null)
     } catch {
       // ignore malformed frames

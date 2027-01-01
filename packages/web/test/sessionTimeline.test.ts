@@ -623,10 +623,12 @@ test("subscribeSessions reports which rows changed, ignores malformed frames, an
   try {
     const states: StreamState[] = []
     const changes: Array<string[] | null> = []
-    const unsub = subscribeSessions(ids => changes.push(ids), s => states.push(s))
+    const placed: Array<{ added: string[]; removed: string[] } | undefined> = []
+    const unsub = subscribeSessions((ids, also) => { changes.push(ids); placed.push(also) }, s => states.push(s))
     const es = FakeEventSource.last!
-    // The flag asks the server to name changed rows instead of sending the whole list in every frame.
-    assert.equal(es.url, "/api/sessions/stream?signal=1")
+    // The first flag asks the server to name changed rows instead of sending the whole list in every frame,
+    // and the second to name a new or removed session too, which this page can place itself.
+    assert.equal(es.url, "/api/sessions/stream?signal=1&rows=1")
 
     es.readyState = FakeEventSource.OPEN
     es.onopen?.()
@@ -644,11 +646,18 @@ test("subscribeSessions reports which rows changed, ignores malformed frames, an
 
     assert.deepEqual(states, ["connecting", "open", "reconnecting", "closed"])
     assert.deepEqual(changes, [null, ["sess-1", "sess-2"], null])
+    assert.deepEqual(placed, [undefined, { added: [], removed: [] }, undefined])
+
+    // A session that appeared and one that went away are named beside the rows that changed.
+    es.onmessage?.({ data: JSON.stringify({ changed: [], added: ["sess-new"], removed: ["sess-gone"] }) })
+    es.onmessage?.({ data: JSON.stringify({ changed: ["sess-1"], added: "sess-new", removed: [7] }) })
+    assert.deepEqual(changes.slice(3), [[], ["sess-1"]])
+    assert.deepEqual(placed.slice(3), [{ added: ["sess-new"], removed: ["sess-gone"] }, { added: [], removed: [] }])
 
     unsub()
     assert.equal(es.closed, true)
     es.onmessage?.({ data: JSON.stringify({ changed: ["sess-3"] }) })
-    assert.equal(changes.length, 3)
+    assert.equal(changes.length, 5)
   } finally {
     ;(globalThis as unknown as { EventSource: typeof originalEventSource }).EventSource = originalEventSource
   }

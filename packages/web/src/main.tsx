@@ -629,14 +629,18 @@ function App({ account, onAccountChange }: {
         syncSessionsFromStream()
         return sessionListOut.current
       },
-      refreshRows: (ids, wanted) => refreshSessionRows(api.listSessionRows, ids, {
+      refreshRows: (ids, wanted, also) => refreshSessionRows(api.listSessionRows, ids, {
         issued: recentSessionsGeneration, applied: lastAppliedSessionsGeneration, out: sessionListOut,
         has: id => ownSessions.current.has(id),
-      }, () => !cancelled && wanted(), rows => setSessions(previous => replaceSessionRows(previous, rows))),
+      }, () => !cancelled && wanted(), (rows, placed) => {
+        // A new session joins the rows the stream speaks for, and a removed one leaves them.
+        ownSessions.current = new Set([...ownSessions.current, ...placed.added].filter(id => !placed.removed.includes(id)))
+        setSessions(previous => replaceSessionRows(previous, rows, placed))
+      }, also),
     })
     const unsubscribeSessions = typeof EventSource === "undefined"
       ? undefined
-      : subscribeSessions(ids => void listChanged(ids), state => { sessionListLive.current = state === "open" })
+      : subscribeSessions((ids, also) => void listChanged(ids, also), state => { sessionListLive.current = state === "open" })
     return () => {
       cancelled = true
       onSessionsAppliedRef.current = null
