@@ -2,7 +2,9 @@
 @font-face { font-family: "Geist Mono"; src: url("./assets/fonts/geist-mono-variable.woff2") format("woff2"); font-weight: 100 900; font-style: normal; font-display: swap; }
 
 @layer base {
-  *, ::before, ::after { box-sizing: border-box; border: 0 solid var(--ui-border); }
+  /* Elements only. A rule that every ::before and ::after matches makes Safari work out two more styles for each element,
+     over a third of its style work on a long conversation. A pseudo-element with a size and a border or padding sets box-sizing itself. */
+  * { box-sizing: border-box; border: 0 solid var(--ui-border); }
   /* Overscroll at the root pans the whole shell, moving the sidebar off-screen. */
   html, body { overscroll-behavior: none; }
   html:has(#root > .app) { overflow: hidden; }
@@ -69,7 +71,8 @@ html { --press-tint: color-mix(in srgb, var(--ui-foreground) 8%, transparent); }
   .app { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  /* The pseudo-elements that move are named, since matching every one of them costs Safari the same as in the reset above. */
+  *, .talk-orb::before, .talk-orb::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
 @media (forced-colors: active) {
   button, input, textarea, [role="dialog"], [role="menu"] { border: 1px solid ButtonText; }
