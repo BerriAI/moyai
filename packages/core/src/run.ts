@@ -1,0 +1,123 @@
+import { spawn } from "node:child_process"
+import { Readable, Writable } from "node:stream"
+import { setTimeout as delay } from "node:timers/promises"
+import {
+  client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError,
+  type RequestPermissionResponse, type SessionUpdate, type StopReason,
+} from "@agentclientprotocol/sdk"
+import type { HarnessDefinition } from "./harness.js"
+
+export type RunOptions = {
+  /** Id of a harness added with `moyai.harness()`. */
+  harness: string
+  model: string
+  prompt: string
+  /** Directory the harness runs in. Core does not isolate it. */
+  workspace: string
+}
+
+/** ACP session updates as the harness sent them, then one `done`. */
+export type RunEvent =
+  | { type: "update"; update: SessionUpdate }
+  | { type: "done"; stopReason: StopReason }
+
+export type Run = {
+  /** The turn starts when iteration starts. Leaving the loop early stops the harness. */
+  events: AsyncIterable<RunEvent>
+}
+
+const STDERR_TAIL = 2000
+const METHOD_NOT_FOUND = -32601
+const EXIT_GRACE_MS = 1000
+
+/** Adapters send the useful part of an ACP error in data.details, not in the message. */
+function describe(error: unknown): Error {
+  if (!(error instanceof Error)) return new Error(String(error))
+  const details = error instanceof RequestError && (error.data as { details?: unknown } | undefined)?.details
+  return typeof details === "string" ? new Error(`${error.message}: ${details}`, { cause: error }) : error
+}
+
+/**
+ * One agent turn in this process: start the harness, send the prompt, stream what it does.
+ * No sandbox and no crash recovery. `gateway` holds the variables that point the harness at the model gateway.
+ */
+export async function* runTurn(harness: HarnessDefinition, options: RunOptions, gateway: Record<string, string>): AsyncGenerator<RunEvent> {
+  const child = spawn(harness.launch.executable, harness.launch.args, {
+    cwd: options.workspace,
+    // The caller's environment wins over the harness's defaults, as the registry promises.
+    env: { ...harness.env, ...process.env, ...gateway },
+    stdio: ["pipe", "pipe", "pipe"],
+  })
+  let stderr = ""
+  child.stderr.setEncoding("utf8")
+  child.stderr.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-STDERR_TAIL) })
+  // A harness that dies mid-write is reported through `exited` below.
+  child.stdin.on("error", () => {})
+
+  // Events wait here until the consumer asks for them.
+  const queue: RunEvent[] = []
+  let failure: Error | undefined
+  let wake = () => {}
+  const push = (event: RunEvent) => { queue.push(event); wake() }
+
+  const exited = new Promise<never>((_, reject) => {
+    child.once("error", error => reject(new Error(`Could not start harness '${harness.id}': ${error.message}`)))
+    child.once("close", code => reject(new Error(
+      `Harness '${harness.id}' exited with code ${code} before the turn finished${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
+    )))
+  })
+
+  const connection = client({ name: "moyai-core" })
+    .onNotification(methods.client.session.update, ({ params }) => push({ type: "update", update: params.update }))
+    // Core has no sandbox and no approval step, so it allows what the harness asks for.
+    .onRequest(methods.client.session.requestPermission, ({ params }): RequestPermissionResponse => {
+      const allow = params.options.find(option => option.kind === "allow_once")
+        ?? params.options.find(option => option.kind === "allow_always")
+      return { outcome: allow ? { outcome: "selected", optionId: allow.optionId } : { outcome: "cancelled" } }
+    })
+    .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
+
+  const drive = async (): Promise<StopReason> => {
+    const { agent } = connection
+    await agent.request(methods.agent.initialize, {
+      protocolVersion: PROTOCOL_VERSION,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+    })
+    const { sessionId, configOptions } = await agent.request(methods.agent.session.new, { cwd: options.workspace, mcpServers: [] })
+    const model = configOptions?.find(option => option.category === "model")
+    if (model) {
+      await agent.request(methods.agent.session.setConfigOption, { sessionId, configId: model.id, value: options.model })
+    } else {
+      // Older adapters take the model here. One that takes it nowhere keeps its own default.
+      await agent.request("session/set_model", { sessionId, modelId: options.model }).catch(error => {
+        if (!(error instanceof RequestError) || error.code !== METHOD_NOT_FOUND) throw error
+      })
+    }
+    const result = await agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text: options.prompt }] })
+    return result.stopReason
+  }
+  // The pipe closes just before the process reports its exit. Wait for the exit so the error says why.
+  const turn = drive().catch(async error => {
+    if (connection.signal.aborted) await Promise.race([exited, delay(EXIT_GRACE_MS, undefined, { ref: false })])
+    throw error
+  })
+  void Promise.race([turn, exited]).then(
+    stopReason => push({ type: "done", stopReason }),
+    error => { failure = describe(error); wake() },
+  )
+
+  try {
+    for (;;) {
+      if (queue.length === 0 && !failure) await new Promise<void>(resolve => { wake = resolve })
+      while (queue.length > 0) {
+        const event = queue.shift()!
+        yield event
+        if (event.type === "done") return
+      }
+      if (failure) throw failure
+    }
+  } finally {
+    connection.close()
+    child.kill()
+  }
+}

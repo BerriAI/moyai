@@ -3,3 +3,4 @@
 // moves in under #2114. It may not import @moyai/durable or any app or plugin code.
 export * from "./harness.js"
 export * from "./moyai.js"
+export type { Run, RunEvent, RunOptions } from "./run.js"
