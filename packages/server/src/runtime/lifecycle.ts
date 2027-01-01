@@ -794,7 +794,7 @@ export class SessionOrchestrator {
         // The list keeps streaming if they cannot be read.
         const wakes = (await Promise.resolve().then(() => this.store.sessionWakes({ userId: state.userId })).catch(() => []))
           .map(wake => [wake.id, wake.dueAt])
-        const joinedRows = joined.map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt])
+        const joinedRows = joined.map(({ id, title, status, pinned, updatedAt, pullRequests }) => [id, title, status, pinned, updatedAt, pullRequests])
         const rest = JSON.stringify([await this.store.listFolders(state.userId), goals, joinedRows, wakes])
         const json = JSON.stringify(sessions) + rest
         for (const watcher of [...state.viewers]) {
