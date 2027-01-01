@@ -44,6 +44,11 @@ it("names the request that is running, not a newer one queued behind it", () => 
   assert.match(text, /^State: I am working right now on "run the tests"\. It is not finished\.\nQueued behind it, not started: "then open a pr"; "and tell the team"$/m)
   assert.match(brief(events, { status: "waiting_approval" }, { runs: [{ id: "b", status: "waiting_approval" }, runs[1]] }),
     /^State: I have stopped in the middle of "run the tests" and am waiting .+\nQueued behind it, not started: "then open a pr"$/m)
+  // With nothing running yet, the oldest queued request is the one about to start, and the rest wait behind it.
+  assert.match(brief(events, { status: "idle" }, { runs: runs.slice(1) }), /^State: I am working right now on "then open a pr"\. It is not finished\.\nQueued behind it, not started: "and tell the team"$/m)
+  // A record that starts after the session did says so, even when everything read is shown.
+  assert.ok(lines(brief(events, {}, { partial: true })).includes("(Earlier conversation is left out.)"))
+  assert.ok(!lines(brief(events)).includes("(Earlier conversation is left out.)"))
   // A session row that has not caught up with its turn is still working.
   assert.match(brief(events, { status: "idle" }, { runs: runs.slice(0, 1) }), /^State: I am working right now on "run the tests"/m)
   // A message sent into the running turn is what that turn is now about.

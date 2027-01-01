@@ -200,8 +200,8 @@ it("tells the voice what its session has been doing, so it can answer without as
 it("reads only the newest turns of a long session, and still knows how it started", async t => {
   const { talk, seen, reads } = await setup(t)
   assert.equal((await talk("long")).statusCode, 200)
-  // The first few events for the opening request, then the last eight turns of ten.
-  assert.deepEqual(reads, [20, 240])
+  // The first few events for the opening request, then the last six turns of ten.
+  assert.deepEqual(reads, [20, 180])
   const { instructions } = JSON.parse(seen[0].body.toString()).session as { instructions: string }
   const record = instructions.slice(instructions.lastIndexOf("<session_record>")).split("\n")
   assert.deepEqual(record.slice(1, 6), [
@@ -214,7 +214,7 @@ it("reads only the newest turns of a long session, and still knows how it starte
 it("reads back to the turn being worked on, however many requests are queued behind it", async t => {
   const { talk, seen, reads } = await setup(t)
   assert.equal((await talk("queue")).statusCode, 200)
-  // From the third turn, which is the one running, not from the eighth newest.
+  // From the third turn, which is the one running, not from the sixth newest.
   assert.deepEqual(reads, [13, 11])
   const { instructions } = JSON.parse(seen[0].body.toString()).session as { instructions: string }
   assert.match(instructions, /^State: I am working right now on "ask 3"\. It is not finished\.\nQueued behind it, not started: "ask 4"; "ask 5"; "ask 6"$/m)

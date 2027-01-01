@@ -5,6 +5,8 @@ export type TalkBriefInput = {
   session: Pick<Session, "title" | "status"> & { needsYou?: string | null }
   /** The session's events, oldest first. Only the conversation in them is used: requests, answers, failed turns and what was said in earlier calls. */
   events: Array<Pick<SessionEvent, "kind" | "payload"> & { runId?: string | null }>
+  /** Whether `events` starts after the session did, so there is earlier conversation it does not hold. */
+  partial?: boolean
   /** The request that started the session, when it is known. `events` may not reach back that far. */
   first?: string
   /** The turns that have not finished, oldest first: the one being worked on and any queued behind it. */
@@ -46,7 +48,7 @@ const QUEUED = 3
  * Everything a person or a tool wrote sits inside the fence, flattened to one line each.
  * The conversation is what `read_session` shows of a session: messages with words, and turns that failed.
  */
-export function talkBrief({ session, events, first, runs = [], pullRequests = [] }: TalkBriefInput): string {
+export function talkBrief({ session, events, partial, first, runs = [], pullRequests = [] }: TalkBriefInput): string {
   const said = events.flatMap(({ kind, payload, runId }): Said[] => {
     const text = kind === "error" ? payload.message : payload.text
     if (typeof text !== "string" || !text.trim()) return []
@@ -62,7 +64,8 @@ export function talkBrief({ session, events, first, runs = [], pullRequests = []
   const requestOf = (run: { id: string }) => said.findLast(entry => entry.runId === run.id && asks(entry))
   // A request sent while another is running is in the conversation already, but it is queued, not being worked on.
   const busy = session.status === "running" || session.status === "allocating" || session.status === "waiting_approval"
-  const active = runs.find(run => run.status !== "queued") ?? (busy ? runs[0] : undefined)
+  // With nothing running yet, the oldest unfinished turn is the one about to start.
+  const active = runs.find(run => run.status !== "queued") ?? runs[0]
   const current = active ? requestOf(active) : busy ? said.findLast(asks) : undefined
   const queued = runs.filter(run => run !== active).flatMap(run => requestOf(run) ?? []).slice(0, QUEUED)
   const spoken = (entry: Said) => entry.who.endsWith("(spoken)")
@@ -100,7 +103,7 @@ export function talkBrief({ session, events, first, runs = [], pullRequests = []
   }
   const shown = said.filter(entry => kept.has(entry)).map(written)
   const started = opening && shown[0] !== `Person: ${opening}` ? [`First request: ${opening}`] : []
-  const older = said.length > shown.length || started.length ? ["(Earlier conversation is left out.)"] : []
+  const older = partial || said.length > shown.length || started.length ? ["(Earlier conversation is left out.)"] : []
   return [
     TALK_BRIEF_OPEN, ...head, ...started,
     ...(shown.length ? ["Recent conversation, oldest first:", ...older, ...shown] : []),

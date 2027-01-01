@@ -20,7 +20,7 @@ const USED_WRITE_MS = 500
 // About ten minutes of compressed speech.
 const RECORDING_BYTES = 12 * 1024 * 1024
 // How many of the newest turns are read to brief a call. The brief itself keeps less.
-const BRIEF_TURNS = 8
+const BRIEF_TURNS = 6
 // How long a call waits for its brief. Past this it starts as it did before there was one.
 const BRIEF_WAIT_MS = 1000
 // The request that started a session is among its first events.
@@ -112,7 +112,7 @@ export function registerTalkRoutes(
     // Left out when the session did not open with the person's own request, so a later one is never taken for it.
     const asked = opening.find(event => event.kind === "user_message" && !talkAutomatic(event.payload))?.payload.text
     return talkBrief({
-      session, events, pullRequests, first: typeof asked === "string" ? asked : undefined,
+      session, events, pullRequests, partial: from > 1, first: typeof asked === "string" ? asked : undefined,
       // Newest first from the store. The brief wants the one being worked on before those queued behind it.
       runs: runs.filter(run => !run.finishedAt).reverse(),
     })
