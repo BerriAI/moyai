@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { resolve } from "node:path"
 import { test } from "node:test"
@@ -50,15 +50,18 @@ test("the page links a manifest with the Moyai name, colors and icons", () => {
   }
 })
 
-// The mark is drawn 20 to 38px wide: on the loading and sign-in screens and beside every reply. It is fetched on
+// The mark is drawn 18 to 38px wide: on the loading and sign-in screens and beside every reply. It is fetched on
 // every cold load, alongside the text font, so the app takes a copy sized for that and not the 1384px original.
-test("the Moyai mark in the app is a small picture", () => {
-  for (const file of ["brand.tsx", "components/Transcript.tsx"]) {
-    const source = resolve(src, file)
-    const asset = /import mark from "(.+\.png)"/.exec(readFileSync(source, "utf8"))?.[1]
-    assert.ok(asset, `${file} imports the mark`)
-    const bytes = readFileSync(resolve(source, "..", asset))
-    assert.ok(bytes.length < 6000, `${asset} is ${bytes.length} bytes`)
+test("every Moyai mark the app shows is a small picture", () => {
+  const used = new Map<string, string[]>()
+  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
+    if (!/\.(tsx?|html|css)$/.test(file) || file.includes(".test.")) continue
+    for (const [, asset] of readFileSync(resolve(src, file), "utf8").matchAll(/assets\/(moyai-mark[\w-]*\.png)/g)) used.set(asset, [...used.get(asset) ?? [], file])
+  }
+  assert.ok([...used.values()].flat().includes("index.html") && [...used.values()].flat().includes("brand.tsx"), "the loading screen and the brand show the mark")
+  for (const [asset, files] of used) {
+    const bytes = readFileSync(resolve(src, "assets", asset))
+    assert.ok(bytes.length < 6000, `${asset} is ${bytes.length} bytes, used by ${files.join(", ")}`)
     // Sharp at 38px on a screen with three device pixels to one.
     assert.ok(bytes.readUInt32BE(16) >= 114 && bytes.readUInt32BE(16) === bytes.readUInt32BE(20), `${asset} is square and at least 114px`)
   }
