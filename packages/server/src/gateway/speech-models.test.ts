@@ -12,6 +12,8 @@ it("picks the speech models from what the gateway lists", () => {
   assert.deepEqual(pickSpeechModels(listed), { talk: "openai/gpt-realtime-2.1", dictation: "openai/gpt-4o-mini-transcribe" })
   assert.deepEqual(pickSpeechModels(["gpt-realtime-2025-08-28", "gpt-realtime-mini", "whisper-1"]), { talk: "gpt-realtime-2025-08-28", dictation: "whisper-1" })
   assert.deepEqual(pickSpeechModels(["anthropic/claude-haiku-5-5"]), { talk: undefined, dictation: undefined })
+  // The version decides, not the provider prefix in front of it.
+  assert.equal(pickSpeechModels(["openai/gpt-realtime-2", "azure/gpt-realtime-2.1"]).talk, "azure/gpt-realtime-2.1")
 })
 
 /** A gateway that lists its models, mints a call secret for the deployment key and answers an offer only for that secret. */
@@ -46,8 +48,10 @@ it("finds the speech models once and asks again after a failure", async t => {
   assert.deepEqual(await working.litellm.speechModels("user"), { talk: "openai/gpt-realtime-2.1", dictation: "openai/gpt-4o-mini-transcribe" })
   await working.litellm.speechModels("user")
   assert.equal(working.seen.length, 1)
+  // Two lookups that overlap share one request and the same answer, also when it fails.
   const failing = await gateway(t, { models: 500 })
-  assert.deepEqual(await failing.litellm.speechModels("user"), {})
+  assert.deepEqual(await Promise.all([failing.litellm.speechModels("user"), failing.litellm.speechModels("user")]), [{}, {}])
+  assert.equal(failing.seen.length, 1)
   await failing.litellm.speechModels("user")
   assert.equal(failing.seen.length, 2)
 })
@@ -75,4 +79,19 @@ it("turns one recording into text", async t => {
   assert.match(seen[0].body, /name="model"\r\n\r\nopenai\/gpt-4o-mini-transcribe/)
   assert.match(seen[0].body, /filename="speech\.webm"\r\nContent-Type: audio\/webm/)
   assert.ok(seen[0].body.includes("opus bytes"))
+})
+
+it("stays off when the local gateway is turned off", async t => {
+  const seen: string[] = []
+  const server = createServer((request, response) => { seen.push(request.url ?? ""); response.writeHead(500).end() })
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+  t.after(() => server.close())
+  const litellm = new LiteLLMGateway(loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_LOCAL_WORKSPACE: "true", MOYAI_LOCAL_GATEWAY_ENABLED: "false",
+    LITELLM_API_BASE: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+  }))
+  assert.deepEqual(await litellm.speechModels("user"), {})
+  await assert.rejects(litellm.realtimeCall("user", "v=0 offer", {}), /turned off/)
+  await assert.rejects(litellm.transcribe("user", "whisper-1", Buffer.from("audio"), "audio/webm"), /turned off/)
+  assert.deepEqual(seen, [])
 })

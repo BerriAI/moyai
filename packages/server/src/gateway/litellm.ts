@@ -188,7 +188,10 @@ export interface SpeechModels {
   dictation?: string
 }
 
-const newest = (ids: string[]) => ids.sort((a, b) => b.localeCompare(a, "en", { numeric: true }))[0]
+// The version is in the model's own name, so a provider prefix must not decide which one is newest.
+const bare = (id: string) => id.slice(id.lastIndexOf("/") + 1)
+const newest = (ids: string[]) => [...ids].sort((a, b) =>
+  bare(b).localeCompare(bare(a), "en", { numeric: true }) || b.localeCompare(a, "en", { numeric: true }))[0]
 
 /**
  * Picks the speech models from what the gateway lists, so nobody configures them.
@@ -377,14 +380,21 @@ export class LiteLLMGateway {
     return result.data.text.trim()
   }
 
-  /** The speech models this person's gateway offers. Empty when it has none or cannot be asked. */
-  speechModels(userId: string | undefined): Promise<SpeechModels> {
-    const key = userId ?? ""
+  /** The speech models this person's gateway offers. Empty when it has none, is off, or cannot be asked. */
+  async speechModels(userId: string | undefined): Promise<SpeechModels> {
+    if (!this.enabled) return {}
+    const connection = await this.settings?.current().catch(() => null)
+    if (this.settings && !connection) return {}
+    // A changed gateway, sign-in or personal key must not answer with the old one's models.
+    const account = this.login && userId ? await this.login.account(userId).catch(() => undefined) : undefined
+    if (this.login && !account) return {}
+    const key = JSON.stringify([userId, account?.revision, connection?.url ?? this.baseUrl, connection?.revision])
     const now = Date.now()
+    for (const [id, entry] of this.speech) if (entry.until <= now) this.speech.delete(id)
     const saved = this.speech.get(key)
-    if (saved && saved.until > now) return saved.models
-    const models = (async (): Promise<SpeechModels> => {
-      const root = await this.speechRoot()
+    if (saved) return saved.models
+    // Every caller gets the same answer, including the ones that arrive while the gateway is being asked.
+    const models: Promise<SpeechModels> = (async () => {
       const headers = new Headers(injectTraceHeaders(this.identityHeaders()))
       const init = { headers, signal: AbortSignal.timeout(8000) }
       let response: Response
@@ -393,7 +403,7 @@ export class LiteLLMGateway {
         response = await this.login.request(userId, "/v1/models", init)
       } else {
         if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
-        response = await fetch(root + "/v1/models", { ...init, redirect: "error" })
+        response = await fetch(await this.speechRoot() + "/v1/models", { ...init, redirect: "error" })
       }
       if (!response.ok) {
         await response.body?.cancel()
@@ -401,16 +411,17 @@ export class LiteLLMGateway {
       }
       const list = z.object({ data: z.array(z.object({ id: z.string() })) }).parse(await response.json())
       return pickSpeechModels(list.data.map(model => model.id))
-    })()
-    this.speech.set(key, { until: now + 10 * 60_000, models })
-    // A gateway that could not answer is asked again next time.
-    return models.catch(() => {
+    })().catch(() => {
+      // A gateway that could not answer is asked again next time.
       if (this.speech.get(key)?.models === models) this.speech.delete(key)
       return {}
     })
+    this.speech.set(key, { until: now + 10 * 60_000, models })
+    return models
   }
 
   private async speechRoot() {
+    if (!this.enabled) throw new AccountError("The AI gateway is turned off for this workspace.", 503)
     const connection = await this.settings?.current()
     if (this.settings && !connection) throw new AccountError("An administrator has not configured the AI gateway.", 503)
     return connection?.url ?? stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
