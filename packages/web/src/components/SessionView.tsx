@@ -413,12 +413,12 @@ export function SessionView({
   // them, and a send that fails finds them still in the composer, as a typed one would.
   const dictation = useDictation(async (text, send) => {
     setSubmissionError("")
-    const { message: held } = composerDraft.get()
+    const { message: held, files } = composerDraft.get()
     // The mention editor holds its own text, so the words are written into it and it updates the draft.
     if (editor.current) editor.current.append(text)
     else composerDraft.setMessage({ text: held.text.trim() ? `${held.text.trimEnd()} ${text}` : text, mentions: held.mentions })
     // Sent only when typing the same words and pressing Send would have sent them. Otherwise they wait in the composer.
-    if (!send || held.text.trim() || uploads.hasFiles || awaitingModels || !acceptsSubmission(text, flags) || composerCommand(text, [], harnesses)) {
+    if (!send || held.text.trim() || files.length || awaitingModels || !acceptsSubmission(text, flags) || composerCommand(text, [], harnesses)) {
       requestAnimationFrame(() => (editor.current ?? promptRef.current)?.focus())
       return
     }
@@ -428,7 +428,8 @@ export function SessionView({
     try {
       await onSubmitPrompt(text)
       sent.current = { sessionId: session?.id, text }
-      composerDraft.sent(written)
+      // Only the words are taken out. A file attached while they were on their way stays for the next message.
+      composerDraft.update(now => now.message.text === written ? { message: { text: "", mentions: [] } } : {})
     } finally {
       composerDraft.update(() => ({ submitting: false }))
     }
