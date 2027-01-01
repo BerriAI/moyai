@@ -4,7 +4,7 @@
 
 > **Core alone gives you no sandbox and no crash recovery.** The harness runs as you, in the folder you name, with your files, credentials and network. Core refuses every tool call the harness asks permission for unless you set a `before("tool")` hook, and a harness that never asks is not checked at all. If your process or the harness dies, the turn is lost and nothing resumes it. Sessions, the sandbox, credentials and recovery come from the Moyai server.
 
-The package lives in this repository at `packages/core` and is not published to npm yet.
+The package lives in this repository at `packages/core` and is not published to npm yet. `run()` is tested on Linux only. On Windows the harness executable must be a program, not a `.cmd` or `.bat` command shim.
 
 ## Run one turn
 
@@ -53,7 +53,7 @@ moyai.after("turn", turn => console.log(turn.result?.status))
 ```
 
 - `before("turn")` runs before the harness starts. It may return a changed turn: `run()` reads its `prompt` and `instructions`, and sends the instructions ahead of the prompt. A throw or a timeout blocks the turn, and the harness never starts.
-- `before("tool")` is the permission policy. When the harness asks permission for a tool call, the hooks see `{ toolCallId, title, kind, input }`. The call is allowed if a hook is set and none throws. Core only ever grants a one-time allow: if the harness offers nothing but "always allow", the request is cancelled. With no `before("tool")` hook, every request is refused. A harness running in a mode that never asks does not reach this hook.
+- `before("tool")` is the permission policy. When the harness asks permission for a tool call, the hooks see `{ toolCallId, title, kind, input }`. The call is allowed if a hook is set and none throws. Core only ever gives a one-time answer, allow or refuse: if the harness offers nothing but "always" options, the request is cancelled. The hook also gets what earlier updates said about the call, so a request that carries only an id still shows its title and input. With no `before("tool")` hook, every request is refused. A harness running in a mode that never asks does not reach this hook.
 - `after("turn")` runs last, however the turn ended. It gets what was asked plus `result`: `completed`, `failed` or `interrupted`, with the reply so far or the error. A turn the harness reports as cancelled counts as `interrupted`. A throw is logged and ignored.
 - `run()` does not call `after("tool")` hooks yet.
 - `before` and `after` return a function that removes the hook.
