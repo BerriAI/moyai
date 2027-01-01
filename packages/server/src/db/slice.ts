@@ -1,4 +1,5 @@
 import type { NodePgDatabase } from "drizzle-orm/node-postgres"
+import type { Automation, Session } from "@moyai/shared"
 import type { Store } from "./store.js"
 
 /** How the local store treats a slice method: a write is on disk before its caller continues. */
@@ -32,7 +33,16 @@ export interface StoreSlice<T extends SliceMethods<T>> {
   readonly sessionScoped?: boolean
   postgres(db: NodePgDatabase<Record<string, unknown>>): T
   /** `store` is the in-memory store that owns the slice, for the reads Postgres does with a join. */
-  memory(store: Store): T & MemorySlice
+  memory(store: MemoryOwner): T & MemorySlice
+}
+
+/**
+ * The in-memory store that owns a slice. Besides the store's own methods it gives what it holds right now,
+ * without waiting, so a check over several kinds of row sees one moment in time, as one Postgres query does.
+ */
+export interface MemoryOwner extends Store {
+  sessionsNow(): readonly Session[]
+  automationsNow(): readonly Automation[]
 }
 
 /** A slice whose methods the holder does not need to know. */
