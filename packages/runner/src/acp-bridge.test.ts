@@ -1025,12 +1025,15 @@ describe("ACP process reuse", () => {
     t.after(() => app.close())
     const req = request()
     const address = await app.listen({ host: "127.0.0.1", port: 0 })
-    for (const mode of ["baseline", "candidate"] as const) {
+    // The deadline is a clock time, so the modes are chosen to need no measured wait: one already due, one that may
+    // fall before or after the first tool call, and one the turn finishes long before.
+    const deadlines = { baseline: undefined, due: 0, candidate: 100, late: 60_000 }
+    for (const mode of ["baseline", "due", "candidate", "late"] as const) {
       const start = Date.now()
       const response = await fetch(address + "/turns", {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ ...req, runId: mode, prompt: "tool-first replay",
-          progressDeadline: mode === "candidate" ? start + 100 : undefined }),
+          progressDeadline: deadlines[mode] === undefined ? undefined : start + deadlines[mode] }),
         signal: AbortSignal.timeout(5_000),
       })
       assert.equal(response.status, 200)
@@ -1053,12 +1056,16 @@ describe("ACP process reuse", () => {
       }
       assert.equal(events.filter(event => event.type === "tool_call").length, 107)
       const statuses = events.filter(event => event.type === "status")
-      assert.deepEqual(statuses, mode === "baseline" ? [] : [
+      assert.deepEqual(statuses, mode === "baseline" || mode === "late" ? [] : [
         { type: "status", code: "long_wait", message: "I’m reading files." },
       ])
-      if (mode === "candidate") {
-        assert.ok(events.indexOf(statuses[0]) < events.findIndex(event => event.type === "delta" && event.text === "Done."))
-        assert.ok(firstReply! >= 100)
+      if (statuses.length) {
+        const notice = events.indexOf(statuses[0])
+        const firstToolCall = events.findIndex(event => event.type === "tool_call" && event.name !== "ToolSearch")
+        assert.ok(notice < events.findIndex(event => event.type === "delta" && event.text === "Done."))
+        // A due deadline is reported with the first tool call. A later one is never reported before it.
+        if (mode === "due") assert.equal(notice, firstToolCall + 1)
+        else assert.ok(notice > firstToolCall)
       }
       assert.equal(events.at(-1)?.type, "complete")
       t.diagnostic(`${mode}: first tool ${firstTool} ms, first visible-reply event ${firstReply} ms`)
