@@ -330,6 +330,23 @@ test("saving and reading never leave the browser profile", async t => {
   assert.equal(fetch.mock.callCount(), 0)
 })
 
+/** A factory whose database opens only when released, like a cold or stalled store. */
+function delayedOpen(indexedDB: IDBFactory) {
+  let release = () => {}
+  const factory = { open: (...args: Parameters<IDBFactory["open"]>) => {
+    const request = {} as IDBOpenDBRequest
+    release = () => {
+      const real = indexedDB.open(...args)
+      Object.defineProperty(request, "result", { get: () => real.result })
+      real.onupgradeneeded = event => request.onupgradeneeded?.(event)
+      real.onsuccess = event => request.onsuccess?.(event)
+    }
+    return request
+  } } as unknown as IDBFactory
+  return { factory, release: () => release() }
+}
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
 test("a store that never answers does not hold a session back", async () => {
   // The open request is accepted and then nothing ever comes back.
   const stalled = { open: () => ({}) } as unknown as IDBFactory
@@ -339,37 +356,29 @@ test("a store that never answers does not hold a session back", async () => {
   const never = new DeviceSessions("owner", { indexedDB: stalled, hints, readDeadlineMs: 20, giveUpMs: 60 })
   assert.equal(never.hasTranscript("a"), true)
   assert.equal(await never.readTranscript("a"), undefined)
-  assert.equal(never.hasTranscript("a"), false, "one wait is enough: the page stops asking")
-  assert.equal(hints.getItem("moyai-device-sessions"), null, "and so does the next page")
-  // A page that asks for nothing gives the store up after the longer wait, and the next page is not misled.
-  hints.setItem("moyai-device-sessions", JSON.stringify({ owner: "owner", ids: ["a"] }))
-  const quiet = new DeviceSessions("owner", { indexedDB: stalled, hints, giveUpMs: 10 })
-  await new Promise(resolve => setTimeout(resolve, 40))
-  assert.equal(quiet.hasTranscript("a"), false)
-  assert.equal(hints.getItem("moyai-device-sessions"), null)
-  // Past the longer wait the store is given up on: later sessions are not made to wait at all.
-  await new Promise(resolve => setTimeout(resolve, 80))
+  // Past the longer wait the store is given up on: later sessions are not made to wait, on this page or the next.
+  await pause(80)
   assert.equal(never.hasTranscript("a"), false)
+  assert.equal(hints.getItem("moyai-device-sessions"), null)
   await never.forgetTranscript("a")
   await never.flush()
   const started = Date.now()
   await clearDeviceSessions(stalled, 20)
   assert.ok(Date.now() - started < 1_000, "signing out does not wait for a store that never answers")
 
-  // The database opened, but a read stalls behind a transaction that never finishes.
+  // The database opened, but one transaction never finishes. Everything queued behind it would wait too.
   const indexedDB = new IDBFactory()
-  const store = new DeviceSessions("owner", { ...profile(indexedDB), readDeadlineMs: 20 })
+  const store = new DeviceSessions("owner", { ...profile(indexedDB), readDeadlineMs: 20, giveUpMs: 60 })
   await save(store, "a", events("a", 1, 3))
-  assert.equal(await store.hasTranscript("a"), true)
   await save(store, "b", events("b", 1, 3))
   const original = IDBObjectStore.prototype.getAll
   IDBObjectStore.prototype.getAll = function () { return {} as IDBRequest }
   try {
     assert.equal(await store.readTranscript("a"), undefined)
+    await pause(80)
   } finally {
     IDBObjectStore.prototype.getAll = original
   }
-  // Everything queued behind the stalled read would wait too, so the page gives the store up.
   assert.equal(store.hasTranscript("b"), false)
   assert.equal(await store.readTranscript("b"), undefined)
   await store.flush()
@@ -380,24 +389,49 @@ test("a store that never answers does not hold a session back", async () => {
   const kept = new DeviceSessions("owner", profile(slow))
   await save(kept, "s", events("s", 1, 2))
   const hint = profile(slow).local.get("moyai-device-sessions")
-  const open = slow.open.bind(slow)
-  let release!: () => void
-  const late = { open: (...args: Parameters<IDBFactory["open"]>) => {
-    const request = {} as IDBOpenDBRequest
-    release = () => {
-      const real = open(...args)
-      real.onsuccess = event => { Object.defineProperty(request, "result", { value: real.result }); request.onsuccess?.(event) }
-    }
-    return request
-  } } as unknown as IDBFactory
-  const gaveUp = new DeviceSessions("owner", { indexedDB: late, hints: profile(slow).hints, giveUpMs: 10 })
-  profile(slow).local.set("moyai-device-sessions", hint!)
-  await new Promise(resolve => setTimeout(resolve, 30))
+  const { factory, release } = delayedOpen(slow)
+  const gaveUp = new DeviceSessions("owner", { indexedDB: factory, hints: profile(slow).hints, giveUpMs: 10 })
+  await pause(30)
   profile(slow).local.set("moyai-device-sessions", hint!)
   release()
-  await new Promise(resolve => setTimeout(resolve, 30))
+  await pause(30)
   assert.equal(gaveUp.hasTranscript("s"), false)
   assert.equal(profile(slow).local.get("moyai-device-sessions"), hint)
+})
+
+test("a store that is only slow keeps its copies and stays in use", async () => {
+  const indexedDB = new IDBFactory()
+  const first = new DeviceSessions("owner", profile(indexedDB))
+  await save(first, "a", events("a", 1, 3))
+  // A cold start: the database takes longer to open than a session is willing to wait for its copy.
+  const { factory, release } = delayedOpen(indexedDB)
+  const cold = new DeviceSessions("owner", { indexedDB: factory, hints: profile(indexedDB).hints, readDeadlineMs: 20 })
+  assert.equal(cold.hasTranscript("a"), true)
+  assert.equal(await cold.readTranscript("a"), undefined, "this once the session downloads")
+  release()
+  await pause(20)
+  assert.equal(cold.hasTranscript("a"), true)
+  assert.deepEqual(seqs(await cold.readTranscript("a")), [1, 2, 3])
+  assert.deepEqual(note(indexedDB), { owner: "owner", ids: ["a"] })
+  await save(cold, "b", events("b", 1, 2))
+  assert.deepEqual((await stored(indexedDB)).transcripts, ["a", "b"])
+})
+
+test("a clear that arrives after its caller stopped waiting removes nothing of a later sign-in", async () => {
+  const indexedDB = new IDBFactory()
+  const ended = new DeviceSessions("owner", profile(indexedDB))
+  await save(ended, "a", events("a", 1, 3))
+  const { factory, release } = delayedOpen(indexedDB)
+  await clearDeviceSessions(factory, 20, profile(indexedDB).hints)
+  assert.equal(profile(indexedDB).local.size, 0, "the note goes at once, so no page opens from the copy")
+  // Someone signs in and stores a session before the stalled clear gets its turn.
+  const next = new DeviceSessions("someone else", profile(indexedDB))
+  await save(next, "b", events("b", 1, 2))
+  release()
+  await pause(30)
+  assert.deepEqual(await stored(indexedDB), { state: ["someone else"], transcripts: ["b"], events: [JSON.stringify(events("b", 1, 2))] })
+  assert.deepEqual(seqs(await next.readTranscript("b")), [1, 2])
+  assert.deepEqual(note(indexedDB), { owner: "someone else", ids: ["b"] })
 })
 
 test("a transcript whose session left the server's list, or may no longer be kept, is removed", async () => {
@@ -441,11 +475,42 @@ test("a session missing from one list is stored again once a later list names it
   const store = new DeviceSessions("owner", profile(indexedDB))
   const created = events("new", 1, 2)
   await save(store, "new", created)
-  // A list requested before the session existed.
+  // A list requested before the session existed. From here nothing of the session is written, whether the
+  // write was asked for before the list was applied to the database or after.
   store.keepOnly([session("old")])
-  await store.flush()
-  created.push(event("new", 3))
-  await save(store, "new", created)
+  const put = IDBObjectStore.prototype.put
+  let writes = 0
+  IDBObjectStore.prototype.put = function (...args: Parameters<typeof put>) {
+    writes += 1
+    return put.apply(this, args)
+  }
+  try {
+    created.push(event("new", 3))
+    await save(store, "new", created)
+    await save(store, "new", created)
+  } finally {
+    IDBObjectStore.prototype.put = put
+  }
+  assert.equal(writes, 0)
+  assert.deepEqual((await stored(indexedDB)).transcripts, [])
+
+  // A write already waiting its turn when the list arrives is dropped too.
+  const waiting = new DeviceSessions("owner", profile(indexedDB))
+  await opened(waiting)
+  waiting.saveTranscript("new", created)
+  const turn = waiting.flush()
+  waiting.keepOnly([session("old")])
+  IDBObjectStore.prototype.put = function (...args: Parameters<typeof put>) {
+    writes += 1
+    return put.apply(this, args)
+  }
+  try {
+    await turn
+    await waiting.flush()
+  } finally {
+    IDBObjectStore.prototype.put = put
+  }
+  assert.equal(writes, 0)
   assert.deepEqual((await stored(indexedDB)).transcripts, [])
 
   store.keepOnly([session("old"), session("new")])
@@ -515,15 +580,7 @@ test("a page still opening its store when the account signed out and in again do
   const first = new DeviceSessions("owner", profile(indexedDB))
   await save(first, "a", events("a", 1, 3))
   // This page starts under the same sign-in, but its database opens late.
-  let release!: () => void
-  const slow = { open: (...args: Parameters<IDBFactory["open"]>) => {
-    const request = {} as IDBOpenDBRequest
-    release = () => {
-      const real = indexedDB.open(...args)
-      real.onsuccess = event => { Object.defineProperty(request, "result", { value: real.result }); request.onsuccess?.(event) }
-    }
-    return request
-  } } as unknown as IDBFactory
+  const { factory: slow, release } = delayedOpen(indexedDB)
   const late = new DeviceSessions("owner", { indexedDB: slow, hints: profile(indexedDB).hints })
   late.saveTranscript("a", events("a", 1, 4))
   // Meanwhile the account signs out in another tab, and signs in again.

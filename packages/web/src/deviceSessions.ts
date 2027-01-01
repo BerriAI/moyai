@@ -41,12 +41,14 @@ const RECONCILE_DELAY_MS = 2_000
 /** A write waits for a quiet moment on the page, but not longer than this. */
 const IDLE_TIMEOUT_MS = 2_000
 /**
- * A store that never answers (some browsers stall IndexedDB after a restore) must not hold a session back.
- * Past this wait the session loads from the server as if nothing were stored.
+ * A store that is slow to answer must not hold a session back. Past this wait the session loads from the
+ * server as if nothing were stored.
  */
 const READ_DEADLINE_MS = 3_000
-/** A store still not open after this long is treated as unavailable for the rest of the page. */
+/** A store still not open, or one transaction still not finished, after this long is given up for the page. */
 const GIVE_UP_MS = 5_000
+/** Marks a read that ran out of time, as distinct from one that found nothing. */
+const late: SessionEvent[] = []
 /** Signing out waits for the store to be emptied, but not for a store that never answers. */
 const CLEAR_DEADLINE_MS = 2_000
 
@@ -191,23 +193,29 @@ export function clearDeviceSessions(
   }
   forgetHint()
   if (!factory) return Promise.resolve()
+  let overdue = false
   const clear = async () => {
     try {
       const db = await openDatabase(factory)
+      let cleared = false
       try {
         await transact(db, "readwrite", async tx => {
+          // The caller stopped waiting, and someone may have signed in since. A clear that arrives this late
+          // removes nothing: the sign-in screen, which loads next, clears again.
+          if (overdue) return
           for (const store of STORES) tx.objectStore(store).clear()
+          cleared = true
         })
       } finally {
         db.close()
       }
+      // A tab that was mid-write when this started may have put its hint back.
+      if (cleared) forgetHint()
     } catch {
       // Nothing could be stored in a profile whose store cannot be opened.
     }
-    // A tab that was mid-write when this started may have put its hint back.
-    forgetHint()
   }
-  return within(clear(), deadlineMs, undefined)
+  return within(clear(), deadlineMs, undefined, () => { overdue = true })
 }
 
 export class DeviceSessions {
@@ -221,6 +229,7 @@ export class DeviceSessions {
   private readonly startedUnder: string | undefined
   private superseded = false
   private readonly readDeadlineMs: number
+  private readonly giveUpMs: number
   private readonly db: Promise<IDBDatabase | null>
   private opened = false
   /** The stored set changed since the hint was last written. */
@@ -229,13 +238,14 @@ export class DeviceSessions {
   private readonly stored = new Set<string>()
   /** Sessions not written again from this page: deleted, not allowed, too large, or a write failed. */
   private readonly skipped = new Set<string>()
-  /** Sessions the server's list did not name. They are not written until a later list names them. */
-  private readonly unlisted = new Set<string>()
   private readonly pending = new Map<string, readonly SessionEvent[]>()
   /** What the latest server list allows, until it has been applied to the database. */
   private listed: ReadonlySet<string> | undefined
-  /** The sessions the latest server list allows. */
-  private latest: ReadonlySet<string> = new Set()
+  /**
+   * The sessions the latest server list allows. Once a list has arrived nothing else is written: a session
+   * created a moment ago can be missing from a list requested before it, and is written once a later list names it.
+   */
+  private latest: ReadonlySet<string> | undefined
   private reconciled = false
   private cancelReconcile: (() => void) | undefined
   private cancelTranscriptWrite: (() => void) | undefined
@@ -256,7 +266,8 @@ export class DeviceSessions {
     this.readDeadlineMs = options.readDeadlineMs ?? READ_DEADLINE_MS
     this.db = this.owner && factory ? this.claim(factory, this.owner).catch(() => null) : Promise.resolve(null)
     // A store that never opens would otherwise make every session wait out the open deadline and queue every write.
-    const giveUp = setTimeout(() => this.retire(true), options.giveUpMs ?? GIVE_UP_MS)
+    this.giveUpMs = options.giveUpMs ?? GIVE_UP_MS
+    const giveUp = setTimeout(() => this.retire(true), this.giveUpMs)
     void this.db.then(db => {
       clearTimeout(giveUp)
       this.opened = true
@@ -362,6 +373,8 @@ export class DeviceSessions {
       if (!db || !this.owner) return undefined
       let record: OwnerRecord | undefined | null = null
       const mine = () => record?.owner === this.owner && record?.signIn === this.signIn
+      // A transaction that never ends would hold up everything queued behind it for the rest of the page.
+      const stalled = setTimeout(() => this.retire(true), this.giveUpMs)
       try {
         return await transact(db, mode, async tx => {
           record = await request(tx.objectStore(STATE).get("owner")) as OwnerRecord | undefined
@@ -370,6 +383,7 @@ export class DeviceSessions {
       } catch {
         return undefined
       } finally {
+        clearTimeout(stalled)
         // No owner at all means the store was emptied (a sign-out), so nothing stands behind this page's hint.
         if (!mine()) this.retire(record === undefined)
         else if (this.hintStale) this.writeHint()
@@ -404,15 +418,22 @@ export class DeviceSessions {
         }
       }
       return events
-    }), this.readDeadlineMs, undefined, () => this.retire(true))
+    }), this.readDeadlineMs, late)
+    // A read that is only slow (a cold database, a long transcript) sends its session to the server this once.
+    // The copy and the store stay as they are.
+    if (events === late) return undefined
     if (events?.length) return events
     this.unremember(id)
     return undefined
   }
 
+  private allowed(id: string) {
+    return !this.skipped.has(id) && (!this.latest || this.latest.has(id))
+  }
+
   /** Keeps the newest events given for this session. The write happens shortly after, and once for a burst. */
   saveTranscript(id: string, events: readonly SessionEvent[]) {
-    if (!this.owner || this.skipped.has(id) || this.unlisted.has(id) || !events.length) return
+    if (!this.owner || !this.allowed(id) || !events.length) return
     this.pending.set(id, events)
     this.cancelTranscriptWrite ??= later(() => {
       this.cancelTranscriptWrite = undefined
@@ -429,7 +450,8 @@ export class DeviceSessions {
   private async writeTranscript(id: string, events: readonly SessionEvent[]) {
     const evicted = await this.run("readwrite", async tx => {
       if (this.skipped.has(id)) return undefined
-      if (this.unlisted.has(id)) return []
+      // The list may have changed while this write waited its turn.
+      if (!this.allowed(id)) return []
       const records = tx.objectStore(TRANSCRIPTS)
       const chunks = tx.objectStore(EVENTS)
       let record = await request(records.get(id)) as TranscriptRecord | undefined
@@ -482,7 +504,7 @@ export class DeviceSessions {
       this.unremember(id)
       return
     }
-    if (!this.unlisted.has(id)) this.remember(id)
+    if (this.allowed(id)) this.remember(id)
     for (const other of evicted) this.unremember(other)
     if (this.hintStale && this.owner) this.writeHint()
   }
@@ -500,14 +522,8 @@ export class DeviceSessions {
       // An older answer for this session may still be on its way, and must not store it again.
       else this.skipped.add(session.id)
     }
-    for (const id of this.unlisted) if (listed.has(id)) this.unlisted.delete(id)
-    for (const id of [...this.pending.keys()]) {
-      if (listed.has(id)) continue
-      this.pending.delete(id)
-      // A session created a moment ago can be missing from a list requested before it. A later list restores it.
-      this.unlisted.add(id)
-    }
     this.latest = listed
+    for (const id of [...this.pending.keys()]) if (!listed.has(id)) this.pending.delete(id)
     this.listed = listed
     // Lists arrive in bursts. The first is applied at once and the rest shortly after the last of a burst.
     this.cancelReconcile ??= later(() => {
@@ -527,11 +543,7 @@ export class DeviceSessions {
       for (const id of gone) dropTranscript(tx, id)
       return gone
     }).then(gone => {
-      for (const id of gone ?? []) {
-        this.unremember(id)
-        // A newer list may have arrived while this one was applied, and the newest decides what may be saved.
-        if (!this.skipped.has(id) && !this.latest.has(id)) this.unlisted.add(id)
-      }
+      for (const id of gone ?? []) this.unremember(id)
       if (this.hintStale && this.owner) this.writeHint()
     })
   }
