@@ -469,14 +469,13 @@ export function useTalk(options: TalkOptions) {
         try { follow(current) } catch {}
         // Until the line is up nothing said would reach the model. It is kept, and sent once the line is there.
         making = true
-        const hold = meter && current.events.readyState !== "open" ? await holdSpeech(meter, mic!) : undefined
+        // Nothing is kept for someone who is muted.
+        const hold = meter && !current.muted && current.events.readyState !== "open" ? await holdSpeech(meter, mic!) : undefined
         making = false
         if (call.current !== current) return hold?.close()
-        // The line came up meanwhile, so there is nothing to keep.
-        if (current.events.readyState === "open") hold?.close()
+        // The line came up meanwhile, or they muted, so there is nothing to keep.
+        if (current.events.readyState === "open" || current.muted) hold?.close()
         else current.hold = hold
-        // A hold that is muted sends nothing it has kept either.
-        if (hold) hold.track.enabled = !current.muted
         const kept = current.hold
         if (kept) {
           // The microphone's own track takes over once nothing is kept any more: everything was sent, or the hold
@@ -557,8 +556,7 @@ export function useTalk(options: TalkOptions) {
         // A hold that was closed meanwhile cannot say, and counts as nobody having spoken.
         void sent.catch(() => {}).then(() => Promise.race([hold.release(), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 250))])).catch(() => false).then(spoke => {
           if (call.current !== current) return
-          // What a muted hold kept was not sent, so there is nothing for the model to answer.
-          if (spoke && !current.muted) {
+          if (spoke) {
             // The news waits for the answer to what they said, as it does for any reply. The wait is counted from
             // the last of their words, which the hold is still sending. If no answer starts, it is said anyway.
             current.unanswered = true
@@ -589,7 +587,9 @@ export function useTalk(options: TalkOptions) {
   const mute = () => setState(now => {
     const muted = !now.muted
     if (call.current) call.current.muted = muted
-    if (call.current?.hold) call.current.hold.track.enabled = !muted
+    // Muting lets go of what was being kept, so it is not sent later when they unmute. Closing the hold hands the
+    // line back to the microphone's own track, which is now off.
+    if (muted) try { call.current?.hold?.close() } catch {}
     for (const track of call.current?.mic?.getAudioTracks() ?? []) track.enabled = !muted
     return { ...now, muted }
   })

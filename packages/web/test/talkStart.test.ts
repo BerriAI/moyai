@@ -874,28 +874,28 @@ it("closes the hold and lets go of the microphone when ended while keeping", asy
   assert.equal(late.page.talk().error, "")
 })
 
-it("mutes the microphone itself while it is being kept", async t => {
+it("lets go of what it was keeping when muted, so it is not sent on unmuting", async t => {
   const { page, mic, peer, hold, kept } = await holding(t)
   await page.mute()
-  // The hold is fed by the microphone, so a muted one keeps nothing.
   assert.equal(mic.tracks[0].enabled, false)
-  // Nor does it send what it had already kept.
-  assert.equal(kept.enabled, false)
   assert.equal(page.muteButton()?.getAttribute("aria-pressed"), "true")
   assert.equal(page.word(), "Muted")
-  assert.deepEqual(peer.replaced, [kept])
+  // The hold is closed and the line has the microphone's own track, which is off.
+  assert.deepEqual(peer.replaced, [kept, mic.tracks[0]])
+  assert.equal(kept.stopped, true)
+  assert.equal(hold.port.closed, true)
 
   await page.mute()
   assert.equal(mic.tracks[0].enabled, true)
-  assert.equal(kept.enabled, true)
-  assert.equal(page.word(), "Listening")
+  // Nothing is being kept any more, so it does not say it is listening until the line is up.
+  assert.notEqual(page.word(), "Listening")
   await page.mute()
 
-  // Still muted once the line has the microphone's own track.
   await page.step(() => page.posts[0].answer())
   await page.open(peer)
-  await page.step(() => hold.say({ spoke: false }))
-  await page.step(() => hold.say({ live: true }))
+  // The hold is gone, so nothing is released and nothing it says later matters.
+  assert.deepEqual(hold.port.posted, [])
+  await page.step(() => hold.say({ spoke: true }))
   assert.deepEqual(peer.replaced, [kept, mic.tracks[0]])
   assert.equal(mic.tracks[0].enabled, false)
   assert.equal(page.word(), "Muted")
