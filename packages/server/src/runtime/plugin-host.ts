@@ -189,18 +189,22 @@ export class PluginHost {
       throw new Error(`moyai-plugin.yaml has id '${loaded.manifest.id}', not '${plugin.id}'.`)
     }
     this.requireSdk(loaded)
-    const module = await import(pathToFileURL(loaded.entryPath!).href) as { default?: unknown }
-    const setup = module.default
-    if (typeof setup !== "function") {
-      throw new Error(`${loaded.manifest.entry} must default-export a setup function.`)
-    }
     const scope = this.apiFor(plugin)
+    // One deadline covers the import and the setup call: an entry that waits forever at module scope is skipped too.
+    const start = async (): Promise<void> => {
+      const module = await import(pathToFileURL(loaded.entryPath!).href) as { default?: unknown }
+      const setup = module.default
+      if (typeof setup !== "function") {
+        throw new Error(`${loaded.manifest.entry} must default-export a setup function.`)
+      }
+      await (setup as (api: unknown) => unknown)(scope.api)
+    }
     let timer: NodeJS.Timeout | undefined
     try {
       await Promise.race([
-        Promise.resolve().then(() => (setup as (api: unknown) => unknown)(scope.api)),
+        start(),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Setup did not finish within ${this.setupTimeoutMs} ms.`)), this.setupTimeoutMs)
+          timer = setTimeout(() => reject(new Error(`Import and setup did not finish within ${this.setupTimeoutMs} ms.`)), this.setupTimeoutMs)
         }),
       ])
     } finally {
