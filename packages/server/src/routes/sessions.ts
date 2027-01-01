@@ -72,15 +72,29 @@ const SessionGitPatchQuery = z.object({
 })
 const unpersonalizedMentions = "This chat is unpersonalized, so skills and connectors are off. Start a personalized chat to use them."
 const SessionGitChangesQuery = z.object({ path: z.string().min(1).max(512) })
+// A comment keeps the connection open but a browser never shows it to the page. A client that asks with
+// ?ping=1 gets an event it can see, so it can tell a dead connection from a quiet one.
+const heartbeatFrame = (request: { query: unknown }) =>
+  (request.query as { ping?: string }).ping === "1" ? "event: ping\ndata: {}\n\n" : ": ping\n\n"
 // Past this many changed rows the list stream tells its client to load the whole list.
 const MAX_SIGNALLED_ROWS = 20
 const WorkspaceListQuery = z.object({ dir: z.string().min(1).max(1024).default(".") })
 const WorkspaceFileQuery = z.object({ file: z.string().min(1).max(1024) })
 
+// How many events one request for part of a conversation may ask for, and how many a page of history holds by default.
+const MAX_EVENT_PAGE = 2000
+const HISTORY_PAGE = 500
+/** Query values arrive as text. Only plain digits from 1 to `max` count, so "1e3" or a repeated parameter is refused with null, not guessed at. */
+function eventCount(value: string, max: number) {
+  const count = /^\d{1,10}$/.test(value) ? Number(value) : 0
+  return count >= 1 && count <= max ? count : null
+}
+
 // What a participant can do with someone else's session. Everything else stays with its owner.
 const participantRoutes = new Set([
   "GET /api/sessions/:id",
   "GET /api/sessions/:id/events",
+  "GET /api/sessions/:id/history",
   "GET /api/sessions/:id/images/:name",
   "GET /api/sessions/:id/media/:name",
   "GET /api/sessions/:id/uploads/:fileId",
@@ -412,7 +426,7 @@ export function registerSessionRoutes(
           close()
           return
         }
-        if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+        if (!reply.raw.writableEnded) reply.raw.write(heartbeatFrame(request))
         if (authState === "valid" && pendingSessions) void flushSessions()
       }).finally(() => {
         heartbeatChecking = false
@@ -529,10 +543,16 @@ export function registerSessionRoutes(
     const { id } = request.params as { id: string }
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
-    const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
+    const query = request.query as { metadataOnly?: string; tail?: string }
+    const metadataOnly = query.metadataOnly === "true"
+    // A long conversation is megabytes of events. A reader who asks for its tail gets only the latest ones,
+    // and the cursor they start after, and reads the rest from /history. Without it every event is returned.
+    const tail = query.tail === undefined ? undefined : eventCount(query.tail, MAX_EVENT_PAGE)
+    if (tail === null) return reply.code(400).send({ error: `Tail must be a whole number from 1 to ${MAX_EVENT_PAGE}` })
+    const eventsAfter = tail === undefined ? 0 : Math.max(0, session.latestEventSeq - tail)
     const shared = session.userId !== user.id
     const [events, runs, approvals, policy, goal, handoffs] = await Promise.all([
-      metadataOnly ? [] : store.listEvents(id, 0),
+      metadataOnly ? [] : store.listEvents(id, eventsAfter),
       // The event snapshot may predate a just-queued run or be omitted entirely.
       store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
@@ -545,8 +565,23 @@ export function registerSessionRoutes(
         ...(shared && { ...await sharedFields(session), pinned: undefined }) },
       // Only the owner can decide an approval.
       events, approvals: shared ? [] : approvals, runs,
+      ...(tail !== undefined && !metadataOnly && { eventsAfter }),
       ...(handoffs && { localHandoffs: handoffs.map(handoff => ({ ...handoff, url: orchestrator.localHandoffUrl(id, handoff.runId) })) }),
     }
+  })
+
+  // Earlier events are read a page at a time, so no response has to carry a whole conversation. A page ends
+  // just before `before`, and its `eventsAfter` is 0 once the first event has been reached.
+  app.get("/api/sessions/:id/history", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const query = request.query as { before?: string; limit?: string }
+    const before = eventCount(query.before ?? "", 2 ** 31 - 1)
+    const limit = query.limit === undefined ? HISTORY_PAGE : eventCount(query.limit, MAX_EVENT_PAGE)
+    if (before === null || limit === null) {
+      return reply.code(400).send({ error: `Expected an event sequence to read before, and a limit from 1 to ${MAX_EVENT_PAGE}` })
+    }
+    const eventsAfter = Math.max(0, before - 1 - limit)
+    return { events: await store.listEvents(id, eventsAfter, undefined, before - 1), eventsAfter }
   })
 
   app.get<{ Params: { id: string; name: string } }>("/api/sessions/:id/images/:name", async (request, reply) => {
@@ -923,7 +958,7 @@ export function registerSessionRoutes(
     })
 
     const heartbeat = setInterval(() => {
-      if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+      if (!reply.raw.writableEnded) reply.raw.write(heartbeatFrame(request))
       // Leaving the channel, unlinking or an owner's revoke ends a participant's stream.
       if (session.userId !== user.id) void isParticipant(user, session).then(allowed => { if (!allowed) reply.raw.end() }, () => {})
     }, 15_000)
