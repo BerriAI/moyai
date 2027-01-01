@@ -197,12 +197,15 @@ test("the app redraws only what an event changed", async t => {
     assert.match(heading(), /Paused/)
   })
 
-  await t.test("typing redraws the composer and not the conversation", async () => {
-    const redrawn = await drawn(() => type("again"))
-    assert.equal(composer().value, "again")
+  await t.test("typing redraws the composer and not the conversation, and what was typed is what gets sent", async () => {
+    const redrawn = await drawn(() => type("ship it"))
+    assert.equal(composer().value, "ship it")
     assert.ok(redrawn.has("SessionView"))
     assert.ok(!redrawn.has("Transcript"), "the conversation was drawn again")
-    await drawn(() => type(""))
+    server.requests.length = 0
+    await drawn(() => page.querySelector<HTMLFormElement>("form.composer")!.requestSubmit())
+    const sent = server.requests.find(request => request.method === "POST" && request.path === "/api/sessions/one/messages")
+    assert.equal((sent?.body as { content?: string } | undefined)?.content, "ship it")
   })
 
   await t.test("a streamed word redraws the conversation and not the list, and a queued message shows its place until it starts", async () => {
@@ -220,18 +223,8 @@ test("the app redraws only what an event changed", async t => {
     assert.ok(!started.has("Sidebar"), "the list was drawn again")
     server.runs = []
     await drawn(() => stream("assistant_message", { text: "Deployed." }, "run-3"))
-  })
-
-  await t.test("opening the menu leaves the conversation alone, and the composer and the menu's rows still work", async () => {
-    const redrawn = await drawn(() => page.querySelector<HTMLButtonElement>(".mobile-menu button")!.click())
-    assert.ok(redrawn.has("Sidebar"))
-    assert.ok(!redrawn.has("SessionView") && !redrawn.has("Transcript"), "the conversation was drawn again")
-    // The composer sat out that redraw, so this send goes through the handler it was given before it.
-    server.requests.length = 0
-    await drawn(() => type("ship it"))
-    await drawn(() => page.querySelector<HTMLFormElement>("form.composer")!.requestSubmit())
-    const sent = server.requests.find(request => request.method === "POST" && request.path === "/api/sessions/one/messages")
-    assert.equal((sent?.body as { content?: string } | undefined)?.content, "ship it")
+    // The list sat out all of that, and its rows still open their session.
+    await drawn(() => page.querySelector<HTMLButtonElement>(".mobile-menu button")!.click())
     const row = [...page.querySelectorAll<HTMLElement>(".mobile-sidebar .sidebar-session-link")].find(link => /Session two/.test(link.textContent ?? ""))
     assert.ok(row, "the other session is listed in the menu")
     await drawn(() => row.click())

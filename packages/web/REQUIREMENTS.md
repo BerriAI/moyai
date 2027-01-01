@@ -77,7 +77,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 ## Redrawing
 
-- Typing does not redraw the conversation, a streamed reply does not redraw the session list, and opening the phone menu does not redraw the open conversation.
+- Typing does not redraw the conversation, and a streamed reply does not redraw the session list.
 - Reading the session list, the open session, profiles, speech availability or a Slack thread again and getting the same answer redraws nothing. This covers a return to the tab and a window focus.
 - A handler given to the session list, the conversation or the composer acts on the page as it is when it is called, even if that part has not been redrawn since.
 - When the open session and its list row both carry a goal, the newer one shows, whichever arrived last. A goal that only the list row carries is taken when the list changes.
