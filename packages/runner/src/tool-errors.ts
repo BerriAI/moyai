@@ -297,11 +297,17 @@ export function readBuiltinToolErrorClass(name: "Read" | "WebSearch" | "WebFetch
     if (/\b(?:file too large|file (?:is )?too (?:large|big)|exceeds (?:the )?maximum allowed (?:size|tokens?))\b/i.test(text)) return "read.too_large"
     if (/\b(?:EINVAL|invalid (?:arguments?|parameters?|input|offset|limit)|validation (?:error|failed))\b/i.test(text)) return "read.invalid_arguments"
   } else if (name === "WebFetch") {
-    if (/\b(?:HTTP(?:\/\d(?:\.\d)?)? (?:status )?429|status code 429|rate[ -]limit(?:ed|ing)?|too many requests)\b/i.test(text)) return "web_fetch.rate_limited"
-    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return "web_fetch.timeout"
-    if (/\b(?:network error|fetch failed|failed to (?:fetch|connect)|socket hang up|connection (?:refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH)\b/i.test(text)) return "web_fetch.network_error"
-    if (/\b(?:unable to (?:fetch from|verify if domain)|(?:domain|host|url) (?:is )?(?:blocked|not allowed)|blocked by)\b/i.test(text)) return "web_fetch.blocked"
-    if (/\b(?:invalid (?:arguments?|parameters?|input|url)|validation (?:error|failed)|url (?:is )?required)\b/i.test(text)) return "web_fetch.invalid_arguments"
+    // A system error code names the failure exactly, so it wins over any wording.
+    if (/\b(?:ETIMEDOUT|ESOCKETTIMEDOUT)\b/.test(text)) return "web_fetch.timeout"
+    if (/\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH)\b/.test(text)) return "web_fetch.network_error"
+    // The error text can repeat the requested URL or host. Drop them so a host
+    // such as "timeout.example" cannot choose the class.
+    const words = text.replace(/\b[a-z][a-z\d+.-]*:\/\/\S*/gi, " ").replace(/\b(?:[a-z\d-]+\.)+[a-z][a-z\d-]*\S*/gi, " ")
+    if (/\b(?:HTTP(?:\/\d(?:\.\d)?)? (?:status )?429|status code 429|rate[ -]limit(?:ed|ing)?|too many requests)\b/i.test(words)) return "web_fetch.rate_limited"
+    if (/\b(?:timed out|timeout|deadline exceeded)\b/i.test(words)) return "web_fetch.timeout"
+    if (/\b(?:network error|fetch failed|failed to (?:fetch|connect)|socket hang up|connection (?:refused|reset|closed|failed))\b/i.test(words)) return "web_fetch.network_error"
+    if (/\b(?:unable to (?:fetch from|verify if domain)|(?:domain|host|url) (?:is )?(?:blocked|not allowed)|blocked by)\b/i.test(words)) return "web_fetch.blocked"
+    if (/\b(?:invalid (?:arguments?|parameters?|input|url)|validation (?:error|failed)|url (?:is )?required)\b/i.test(words)) return "web_fetch.invalid_arguments"
   } else {
     if (/\b(?:HTTP(?:\/\d(?:\.\d)?)? (?:status )?429|rate[ -]limit(?:ed|ing)?|too many requests|quota exceeded)\b/i.test(text)) return "web_search.rate_limited"
     if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return "web_search.timeout"

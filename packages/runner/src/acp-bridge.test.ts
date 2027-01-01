@@ -4486,6 +4486,10 @@ describe("ACP process reuse", () => {
       ["WebFetch", "web_fetch.rate_limited", content("Request failed with status code 429")],
       ["WebFetch", "web_fetch.blocked", content("Unable to verify if domain is safe to fetch")],
       ["WebFetch", "web_fetch.invalid_arguments", content("Invalid URL")],
+      // Words in the requested host or URL do not choose the class.
+      ["WebFetch", "web_fetch.network_error", content("getaddrinfo ENOTFOUND timeout.example")],
+      ["WebFetch", "web_fetch.timeout", content("connect ETIMEDOUT rate-limited.example:443")],
+      ["WebFetch", "web_fetch.failed", content("Request to https://rate-limited.example/timeout was refused")],
       ["WebFetch", "web_fetch.failed", content("Unexpected response")],
       ["WebFetch", undefined, { ...content("The server returned HTTP 404 Not Found."), status: "completed" }],
       ["TaskStop", "task_stop.not_running", content("Task b1 is not running (status: completed)")],
