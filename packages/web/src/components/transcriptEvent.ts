@@ -48,6 +48,12 @@ export interface EventSlot<Row extends TranscriptRow = TranscriptRow> {
 
 export const transcriptEvent = createSlot<EventSlot>("transcript.event")
 
+/** Adds a renderer for the rows its `match` accepts, and returns a function that removes it. */
+export function registerEvent<Row extends TranscriptRow>(slot: EventSlot<Row>) {
+  // The guard is what makes it safe to hand the component only its own kind of row.
+  return transcriptEvent.register(slot as unknown as EventSlot)
+}
+
 /** A renderer registered later is more specific than the ones before it, so the newest match draws the row. */
 export function eventSlot(row: TranscriptRow): EventSlot | undefined {
   const slots = transcriptEvent.list()

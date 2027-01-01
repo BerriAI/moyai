@@ -19,7 +19,7 @@ import mark from "../assets/moyai-mark.png"
 import { Button } from "@/components/ui/button"
 import { linkedArtifact, tabHref, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { InlineArtifact, type ArtifactCache } from "./Artifacts"
-import { eventSlot, transcriptEvent, type EventSlot, type TranscriptView } from "./transcriptEvent"
+import { eventSlot, registerEvent, type EventSlot, type TranscriptView } from "./transcriptEvent"
 
 function CopyResponse({ text }: { text: string }) {
   const [result, setResult] = React.useState<"copied" | "error">()
@@ -143,8 +143,7 @@ const message = (...kinds: SessionEventKind[]) =>
   (item: TranscriptRow): item is MessageRow => item.kind === "message" && (!kinds.length || kinds.includes(item.event.kind))
 
 function event<Row extends TranscriptRow>(id: string, match: EventSlot<Row>["match"], component: EventSlot<Row>["component"]) {
-  // The guard is what makes it safe to hand the component only its own kind of row.
-  transcriptEvent.register({ id, match, component } as unknown as EventSlot)
+  registerEvent({ id, match, component })
 }
 
 // The built-in rows. The newest renderer that matches a row draws it, so a renderer for any message comes
