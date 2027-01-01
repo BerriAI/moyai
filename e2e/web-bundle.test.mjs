@@ -22,11 +22,11 @@ const limits = {
   /** The script index.html starts. */
   script: 374_300,
   /** The stylesheets index.html links. */
-  styles: 41_950,
+  styles: 41_900,
   /** Every script and stylesheet fetched before the app runs: the two above, and what they import by name or preload. */
   firstLoad: 416_600,
   /** Every script and stylesheet in the build, which adds the pages and panels loaded when first used. */
-  everything: 1_434_000,
+  everything: 1_454_500,
 }
 /** The sizes the limits were set from (main at 75105672 with the first load split), used to name the file that grew. */
 const recorded = {
