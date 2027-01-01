@@ -36,6 +36,7 @@ A turn names its harness by `id`, with the executable and arguments it expects. 
 - Other arguments for a registered id: the turn fails with `Harness launch configuration is not in the allowlist`.
 - Another executable, or an id nobody registered: the program is never started. The turn is handled like one whose harness is not installed, by calling the gateway directly with no harness.
 - The id of a built-in harness: the built-in launch is used and the registration is ignored.
+- A relative path such as `./my-agent-acp` as the executable: refused, because it would start from the workspace, which the agent can write to.
 
 ## Where this works today
 
