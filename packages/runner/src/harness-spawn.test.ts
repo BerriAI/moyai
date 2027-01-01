@@ -1,0 +1,53 @@
+import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import { it } from "node:test"
+import { HARNESS_SPAWN_IDS, harnessPrewarmProfile, harnessSpawnEnvironment, type HarnessSpawnContext } from "./harness-spawn.js"
+
+// The file itself, so a list written anywhere else cannot stand in for it.
+const catalog: { id: string; command: string; commandAliases?: string[] }[] =
+  JSON.parse(readFileSync(new URL("../../shared/src/harnesses.json", import.meta.url), "utf8"))
+
+const context: HarnessSpawnContext = {
+  model: "gpt-5.4", gateway: "https://gateway.test/v1", gatewayKey: "key",
+  moyaiGateway: false, relay: false, ask: false, overrides: {},
+}
+const spawned = (command: string, overrides: Partial<HarnessSpawnContext> = {}) =>
+  harnessSpawnEnvironment(command, { BASE: "1" }, { ...context, ...overrides })
+
+it("gives spawn behaviour only to harnesses harnesses.json lists", () => {
+  const ids = catalog.map(entry => entry.id)
+  for (const id of HARNESS_SPAWN_IDS) assert.ok(ids.includes(id), id)
+})
+
+it("adds only a harness's own variables to the environment every harness gets", () => {
+  assert.deepEqual(spawned("claude-code-acp", { moyaiGateway: true, relay: true }), { BASE: "1" })
+  assert.deepEqual(spawned("claude-agent-acp", { moyaiGateway: true, relay: true }), { BASE: "1" })
+  assert.deepEqual(spawned("moyai-custom-acp", { moyaiGateway: true, relay: true }), { BASE: "1" })
+  assert.deepEqual(spawned("hermes"), { BASE: "1" })
+  assert.deepEqual(spawned("hermes", { moyaiGateway: true }), { BASE: "1", CUSTOM_BASE_URL: context.gateway })
+  assert.deepEqual(spawned("agy"), { BASE: "1" })
+  assert.deepEqual(spawned("agy", { relay: true }), { BASE: "1", GOOGLE_GEMINI_BASE_URL: "https://gateway.test" })
+  assert.deepEqual(spawned("copilot"), {
+    BASE: "1", COPILOT_PROVIDER_BASE_URL: context.gateway, COPILOT_PROVIDER_BEARER_TOKEN: "key", COPILOT_MODEL: "gpt-5.4",
+  })
+  assert.deepEqual(spawned("codex-acp"), { BASE: "1" })
+  assert.deepEqual(JSON.parse(spawned("codex-acp", { moyaiGateway: true, model: "anthropic/claude-fable-5" }).CODEX_CONFIG!), {
+    model_context_window: 200_000, model_auto_compact_token_limit: 170_000,
+  })
+  assert.equal(JSON.parse(spawned("opencode").OPENCODE_CONFIG_CONTENT!).model, "moyai/gpt-5.4")
+  assert.deepEqual(spawned("opencode", { overrides: { OPENCODE_CONFIG_CONTENT: "{}" } }), { BASE: "1" })
+})
+
+it("leaves a command that is not a harness exactly as it was given", () => {
+  for (const command of ["moyai-smoke-no-harness", "bash", "hermes-acp", "__proto__", "constructor"]) {
+    assert.deepEqual(spawned(command, { moyaiGateway: true, relay: true }), { BASE: "1" }, command)
+    assert.equal(harnessPrewarmProfile(command, {}, "gpt-5.4", context.gateway), undefined, command)
+  }
+})
+
+it("prewarms only Hermes from a generated profile, and a managed Hermes keeps its own", () => {
+  const managed = { HERMES_MANAGED_DIR: "/managed" }
+  for (const command of catalog.flatMap(entry => [entry.command, ...entry.commandAliases ?? []])) {
+    assert.equal(harnessPrewarmProfile(command, managed, "gpt-5.4", context.gateway), undefined, command)
+  }
+})
