@@ -159,6 +159,15 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Code fetched ahead of need never reloads the page when the fetch fails. Opening that page later reloads once, as for any missing chunk.
 - Home on a phone builds its session rows when the session list changes, not each time the app draws. It stays mounted behind Settings and Customizations, where each letter typed in a search box draws the app again.
 
+## Speed on this device
+
+- Settings, Profile shows how long this browser took to load, to open each session (split into the request leaving, the network, parsing and drawing, with the payload size and the count of events it opened with), to open the menu and to show a sent message, since the page loaded. It can be copied.
+- It also lists each input and each task that held the page for more than 200 ms, with what the person was doing.
+- The most recent 40 things the person did and the most recent 40 slow inputs and tasks stay in the page's memory. Nothing is sent anywhere.
+- A timing holds numbers and fixed words only: no message text, titles, names, emails or ids.
+- A timing that spans the page being in the background is dropped. What a browser cannot measure is listed as not measured and left out, never shown as zero.
+- Asking for the open session again, as switching tabs does, is not counted as opening it.
+
 ## Connecting an MCP client
 
 - `/connect/mcp` shows the app's name and the address it returns to, and nothing is granted until the person chooses Allow access. Cancel returns to the app with a refusal.

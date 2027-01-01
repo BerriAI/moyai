@@ -54,6 +54,7 @@ import { NavTabView } from "./builtInTabs"
 import { navTab } from "./navTab"
 import { appRouteUrl, canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { usePageUsage } from "./pageUsage"
+import { startTiming, timedSessionLoad, timing } from "./timing"
 // Listed before any plugin loads, so the built-in sections keep their places in Settings.
 import "./builtInSettingsSections"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
@@ -752,7 +753,7 @@ function App({ account, onAccountChange }: {
       cache: transcriptCache,
       initial: initial?.session.id === activeSessionId ? initial : undefined,
       revision: { issued: sessionRefreshRef, applied: appliedSessionRevision },
-      getSession: (id, metadataOnly) => {
+      getSession: timedSessionLoad((id, metadataOnly) => {
         const asked = !metadataOnly && sessionPrefetch.take(id)
         if (!asked) return api.getSession(id, metadataOnly)
         // The request a press started may already have its answer. The tap is drawn first, as on any other open.
@@ -761,7 +762,7 @@ function App({ account, onAccountChange }: {
           await painted
           return detail
         })
-      },
+      }),
       getHistory: api.getSessionHistory,
       whenDrawn: (callback) => {
         // The transcript says when what is loaded is on screen. A session that shows none still gets its history, later.
@@ -1080,6 +1081,7 @@ function App({ account, onAccountChange }: {
       await runComposerCommand(command)
       return
     }
+    if (prompt) timing.sending()
     // A call kept after it ended has no prompt, and is a session of its own wherever the person is by then.
     if (!activeSessionId || (said?.length && !prompt)) {
       // A call kept without a prompt asks the agent for nothing, so it is saved even when no coding model can be
@@ -1625,6 +1627,7 @@ const chunkReloadDeps: ChunkReloadDeps = {
 installChunkReloadHandlers(window, chunkReloadDeps)
 warmMarkdownIn(window)
 installPressFeedback(window)
+startTiming()
 
 // Opening a Slack link over an existing home tab changes only the fragment.
 // Run the same session check as a new tab, including SSO for expired grants.

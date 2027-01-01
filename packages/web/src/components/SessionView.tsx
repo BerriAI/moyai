@@ -52,6 +52,7 @@ import { IncognitoBadge, IncognitoControls, IncognitoIntro, type IncognitoMode }
 import { ComposerBots, ComposerMenu } from "./ComposerMenu"
 import { HomeActivity } from "./HomeActivity"
 import { usePhone } from "../phone"
+import { timing } from "../timing"
 import { loadMarkdown } from "./LazyMarkdown"
 import { lazyChunk } from "../lazyChunk"
 import { withLatestHandlers } from "../latestHandlers"
@@ -525,6 +526,7 @@ export function SessionView({
     setSubmissionError("")
     setRefusal(null)
     let undo: (() => void) | undefined
+    const began = timing.submitting()
     try {
       if (local && uploads.hasFiles) throw new Error("Remove attachments before sending a command.")
       const batch = uploads.hasFiles ? await uploads.prepare() : undefined
@@ -548,6 +550,7 @@ export function SessionView({
       const message = error instanceof Error ? error.message : "Could not send your message. Please try again."
       composerDraft.update(() => ({ error: message }))
     } finally {
+      timing.submitted(began)
       composerDraft.update(() => ({ submitting: false }))
     }
   }

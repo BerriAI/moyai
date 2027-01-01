@@ -20,6 +20,7 @@ import { useSessionFilter } from "./SessionFilter"
 import { usePhone } from "../phone"
 import { closeMobileMenu, useMobileMenu } from "../mobileMenu"
 import { PageBehind } from "./PageBehind"
+import { useShellTiming } from "../timing"
 import { BotSidebar } from "./BotsPanel"
 import { anyBotNeedsYou } from "./botWorkState"
 import { SlackSessions } from "./SlackThread"
@@ -214,6 +215,7 @@ export function Sidebar({
   const phone = usePhone()
   // The group is the one the phone menu scrolls to as it opens.
   const { open: mobileOpen, group: mobileGroup } = useMobileMenu()
+  useShellTiming(mobileOpen, sessions.length)
   const [paneWidth, setPaneWidth] = React.useState(savedPaneWidth)
   const slack = React.useContext(SlackSessions)
   const [action, setAction] = React.useState<OrganizationAction>()

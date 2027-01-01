@@ -22,6 +22,7 @@ import { linkedArtifact, tabHref, workspaceTab, type ArtifactTab } from "./artif
 import { InlineArtifact, type ArtifactCache } from "./Artifacts"
 import { eventSlot, registerEvent, type EventSlot, type TranscriptView } from "./transcriptEvent"
 import { EARLIER_ROWS, LATEST_ROWS, nextStep } from "./historySteps"
+import { useTranscriptTiming } from "../timing"
 
 function CopyResponse({ text }: { text: string }) {
   const [result, setResult] = React.useState<"copied" | "error">()
@@ -392,6 +393,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   React.useEffect(() => {
     if (skipped) React.startTransition(() => setSkipped(count => Math.max(0, count - step.current.rows)))
   }, [skipped])
+  useTranscriptTiming(session.id, rows.length, skipped, lastUserMessageId, shared)
   let start = skipped ? Math.min(skipped, Math.max(0, rows.length - LATEST_ROWS)) : 0
   // History can also arrive while the conversation is open, as a Slack thread does once it is read. Whatever then
   // lands above the rows already drawn is held back from this draw and joins the steps, so a long thread never

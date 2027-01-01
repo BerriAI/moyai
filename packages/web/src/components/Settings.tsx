@@ -35,6 +35,7 @@ import { archiveAfterDays, setArchiveAfterDays, subscribeArchiveAfter, type Arch
 import { desktop } from "../desktop"
 import { NotificationSettings } from "./NotificationSettings"
 import { lazyChunk } from "../lazyChunk"
+import { SpeedReport } from "./SpeedReport"
 import "./settings.css"
 
 // The Administration sections are most of the Settings code and members never open them, so each is its own
@@ -197,6 +198,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
         profile: () => <>
           <ProfileSettings account={account} onAccountChange={onAccountChange} />
           <AppearanceSettings />
+          <SpeedReport />
           {account && <PersonalResponsePreferences key={"preferences:" + account.id} account={account} onAccountChange={onAccountChange} />}
         </>,
         "personal-credentials": () => <>
