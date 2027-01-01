@@ -94,6 +94,7 @@ import type {
   SkillPublication,
 } from "@moyai/shared"
 import { clearDeviceSessions } from "./deviceSessions"
+import { takeBootRequest } from "./bootRequests"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 /** Providers other than GitHub, which share one settings card and set of routes. */
@@ -194,7 +195,9 @@ export class ApiError extends Error {
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  // A read the page already started while this script was downloading is not sent twice.
+  const early = init?.method === undefined && init?.body === undefined ? takeBootRequest(path) : undefined
+  const res = (early && await early) ?? await fetch(path, {
     cache: "no-store",
     ...init,
     headers: {
