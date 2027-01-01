@@ -92,6 +92,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.
 
+## Settings
+
+- Profile draws without the code for the Usage dashboard and the Administration sections (Session execution, Harnesses, the AI Gateway model list, Cloud access). Each is its own chunk, fetched when its section is first opened.
+- Once the signed-in page is idle it fetches the Settings code, and open Settings fetches those sections the account can open. A section whose code is already there draws in the same step as the tap, with no loading line.
+- Switching to a section whose code has not arrived says so inside the Settings frame: the section list and the page title stay. Settings opened straight on Usage, Session execution or Harnesses waits for that code behind the loading line already showing and draws once. A link to a section the account may not open lands on Profile without waiting for that section's code.
+- Code fetched ahead of need never reloads the page when the fetch fails. Opening that page later reloads once, as for any missing chunk.
+- Home on a phone builds its session rows when the session list changes, not each time the app draws. It stays mounted behind Settings and Customizations, where each letter typed in a search box draws the app again.
+
 ## Connecting an MCP client
 
 - `/connect/mcp` shows the app's name and the address it returns to, and nothing is granted until the person chooses Allow access. Cancel returns to the app with a refusal.

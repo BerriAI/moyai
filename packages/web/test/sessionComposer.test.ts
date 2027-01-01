@@ -25,6 +25,9 @@ const queryTimers = {
   setInterval: (run: () => void, delay?: number) => setInterval(run, delay), clearInterval: (id?: NodeJS.Timeout) => clearInterval(id),
 }
 
+// The dev server behind a test's window, for a test that asks which modules were loaded.
+const testServers = new WeakMap<object, Awaited<ReturnType<typeof createServer>>>()
+
 async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   // The app reads the phone width once, as it loads.
@@ -48,6 +51,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   window.HTMLElement.prototype.scrollIntoView = () => {}
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   cleanup.push(() => server.close())
+  testServers.set(window, server)
   const { SessionView, preloadPromptInput } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
   const { BotsHome, BotSidebar } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
@@ -3277,6 +3281,72 @@ test("Settings groups the same authorized sections in the sidebar and mobile pic
   assert.deepEqual(sidebarGroups(), expectedGroups.slice(0, 2))
   assert.deepEqual(pickerGroups(), expectedGroups.slice(0, 2))
   assert.equal(picker().value, "profile")
+})
+
+test("Settings leaves the Usage and Administration code out of what Profile loads, and fetches it once the page is idle", async t => {
+  const { renderSettings, renderProfiles, container, window } = await sessionView(t)
+  const server = testServers.get(window)!
+  // Every section here draws its heading before its data, so a failed read is enough.
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Unavailable" }, { status: 503 }))
+  const idle: Array<(() => void) | undefined> = []
+  Object.assign(window, {
+    requestIdleCallback: (run: () => void) => idle.push(run) - 1,
+    cancelIdleCallback: (id: number) => { idle[id] = undefined },
+  })
+  const sections = ["UsageAnalyticsPanel", "HarnessSettings", "GatewayModelsCard", "WorkloadIdentitySettings"]
+  const loaded = async () => (await Promise.all(sections.map(async file =>
+    (await server.moduleGraph.getModuleByUrl(`/components/${file}.tsx`, true))?.ssrModule ? file : null))).filter(Boolean)
+  const shown = async (heading: string) => {
+    for (let tries = 0; tries < 200 && ![...container.querySelectorAll("h1, h2")].some(node => node.textContent === heading); tries++) {
+      await act(() => new Promise(resolve => setTimeout(resolve, 10)))
+    }
+    return [...container.querySelectorAll("h1, h2")].some(node => node.textContent === heading)
+  }
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "accounts" } as const
+  const props = { section: "profile" as const, onSelectSection: () => {} }
+
+  await renderSettings({ ...props, account })
+  assert.equal(container.querySelector("h1")?.textContent, "Profile")
+  assert.deepEqual(await loaded(), [], "Profile draws without the code of any other section")
+  assert.equal(idle.length, 1, "of those sections a member can open only Usage, so only that is fetched ahead")
+
+  // An old link to a section a member may not open lands on Profile without waiting for that section's code.
+  await renderSettings({ ...props, account, section: "harnesses" })
+  assert.equal(container.querySelector("h1")?.textContent, "Profile")
+  assert.deepEqual(await loaded(), [])
+
+  // Settings opened straight on a section waits for its code before it draws, so no loading line shows inside it.
+  const admin = { ...account, role: "admin" } as const
+  let loadingLines = 0
+  const watch = new window.MutationObserver(() => { if (/Loading settings/.test(container.textContent ?? "")) loadingLines++ })
+  await renderProfiles()
+  watch.observe(container, { childList: true, subtree: true, characterData: true })
+  await renderSettings({ ...props, account: admin, section: "session-execution" })
+  assert.ok(await shown("Session execution"))
+  assert.equal(container.querySelector('header [aria-current="page"]')?.textContent, "Session execution")
+  assert.equal(loadingLines, 0)
+  watch.disconnect()
+
+  // Switching to a section before its code arrives keeps the page frame and says it is loading.
+  await renderSettings({ ...props, account: admin, section: "security-privacy" })
+  assert.equal(container.querySelector('header [aria-current="page"]')?.textContent, "Security & privacy")
+  assert.equal(container.querySelector("h1")?.textContent, "Security & privacy")
+  assert.ok(await shown("Cloud access"))
+
+  await renderSettings({ ...props, account: admin })
+  assert.deepEqual(await loaded(), ["WorkloadIdentitySettings"], "only the section that was opened")
+  assert.equal(idle.filter(Boolean).length, 4, "an admin's other four sections wait for the page to be idle")
+  for (const run of idle) run?.()
+  for (let tries = 0; tries < 200 && (await loaded()).length < sections.length; tries++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(await loaded(), sections)
+
+  // Fetched ahead, a section opens in the same render. The loading line is never drawn, not even for a moment.
+  watch.observe(container, { childList: true, subtree: true, characterData: true })
+  await renderSettings({ ...props, account: admin, section: "harnesses" })
+  await act(() => new Promise(resolve => setTimeout(resolve, 20)))
+  watch.disconnect()
+  assert.equal(container.querySelector("h1")?.textContent, "Coding harnesses")
+  assert.equal(loadingLines, 0)
 })
 
 test("clicking the current People & access sidebar item leaves the tab open", async t => {
