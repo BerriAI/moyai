@@ -766,6 +766,9 @@ test("after a reload a stored transcript opens from the device once it holds eve
   // Nothing changed while the tab was gone: the copy is complete and draws on the server's answer.
   const same = harness(server)
   const unchanged = reloaded(indexedDB)
+  // A press on its row need not start the full download either, as for a transcript remembered in the page.
+  assert.equal(unchanged.keep("A"), true)
+  assert.equal(unchanged.keep("never opened"), false)
   const idle = same.open("A", unchanged)
   await drain(unchanged)
   assert.deepEqual(same.requests, [{ id: "A", metadataOnly: true }], "the transcript is not downloaded again")

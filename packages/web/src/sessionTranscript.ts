@@ -180,12 +180,28 @@ export async function openCreatedSession<S extends { id: string }>(
 }
 
 const MAX_CACHED_TRANSCRIPTS = 2
-const MAX_CACHED_TRANSCRIPT_CHARS = 1_000_000
+// Long agent sessions run to several megabytes of tool output, and they are the ones that cost most to fetch again.
+const MAX_CACHED_TRANSCRIPT_CHARS = 8_000_000
 /** A device copy this many events behind the server is downloaded again instead of replayed one by one. */
 const MAX_CATCH_UP_EVENTS = 500
 /** How long the replay of what a device copy is missing may take before the transcript is downloaded instead. */
 const CATCH_UP_DEADLINE_MS = 5_000
 
+/**
+ * About how many characters a value takes as JSON. It walks the value instead of writing it out, so leaving a
+ * session of several megabytes builds no string of that size on the way to the next one.
+ */
+function jsonSize(value: unknown): number {
+  if (typeof value === "string") return value.length + 2
+  if (value === null || typeof value !== "object") return 8
+  let size = 2
+  if (Array.isArray(value)) {
+    for (const item of value) size += jsonSize(item) + 1
+    return size
+  }
+  for (const key in value) size += key.length + 4 + jsonSize((value as Record<string, unknown>)[key])
+  return size
+}
 
 /** Where transcripts outlive the page. `DeviceSessions` is the real one; the default keeps nothing. */
 export interface TranscriptDevice {
@@ -217,6 +233,20 @@ export class SessionTranscriptCache {
   }
 
 
+
+  /**
+   * Whether a transcript is kept for a session about to open. It becomes the
+   * newest, so closing the session on screen cannot push it out first.
+   */
+  keep(id: string): boolean {
+    const events = this.entries.get(id)
+    // A copy on the device opens without the full download too, so a press need not start one.
+    if (!events) return this.device.hasTranscript(id)
+    this.entries.delete(id)
+    this.entries.set(id, events)
+    return true
+  }
+
   take(id: string): SessionEvent[] | undefined {
     const events = this.entries.get(id)
     this.entries.delete(id)
@@ -226,7 +256,7 @@ export class SessionTranscriptCache {
   remember(id: string, events: SessionEvent[]) {
     let size = 0
     for (const event of events) {
-      size += JSON.stringify(event).length
+      size += jsonSize(event)
       if (size > MAX_CACHED_TRANSCRIPT_CHARS) return
     }
 
@@ -261,6 +291,72 @@ export function rememberedSessionRow<S extends Pick<Session, "id" | "userId" | "
  */
 export function fromSlack(events: readonly SessionEvent[]): boolean {
   return events.some(event => event.kind === "conversation_changed" || Boolean(event.payload.source))
+}
+
+/** How long a detail requested on a press waits for the click that opens the session. */
+const MAX_PREFETCH_AGE_MS = 2_000
+
+/**
+ * Requests a session's detail when a press on its row begins, so the answer is
+ * on its way before the click that opens it. It holds one request at a time and
+ * never lets one run unclaimed: a press on another row, one that turns into a
+ * scroll, or one no click follows aborts the request and its download.
+ */
+export class SessionDetailPrefetch<D> {
+  private pending?: { id: string; detail: Promise<D>; expiry: ReturnType<typeof setTimeout>; abort: () => void }
+
+  constructor(
+    private readonly load: (id: string, signal: AbortSignal) => Promise<D>,
+    private readonly maxAgeMs = MAX_PREFETCH_AGE_MS,
+  ) {}
+
+  start(id: string) {
+    if (this.pending?.id === id) return
+    this.drop(true)
+    const controller = new AbortController()
+    const detail = this.load(id, controller.signal)
+    const entry = { id, detail, expiry: setTimeout(() => this.cancel(id), this.maxAgeMs), abort: () => controller.abort() }
+    this.pending = entry
+    // A failed request is dropped, so opening the session asks again and reports its own error.
+    detail.catch(() => {
+      if (this.pending === entry) this.drop(false)
+    })
+  }
+
+  /** Stops the request made for this session, or whichever one is out when no session is named. */
+  cancel(id?: string) {
+    if (id === undefined || this.pending?.id === id) this.drop(true)
+  }
+
+  /** Hands over the request made for this session, once. From here it is the caller's and is never aborted. */
+  take(id: string): Promise<D> | undefined {
+    if (this.pending?.id !== id) return
+    const { detail } = this.pending
+    this.drop(false)
+    return detail
+  }
+
+  private drop(abort: boolean) {
+    if (!this.pending) return
+    clearTimeout(this.pending.expiry)
+    if (abort) this.pending.abort()
+    this.pending = undefined
+  }
+}
+
+/**
+ * Resolves once the frame being prepared has been drawn, or after a short wait when no frame comes, as in a
+ * hidden tab. An answer that is already here waits for this, so it cannot hold back the paint of the tap.
+ */
+export function afterPaint(
+  requestFrame: (callback: () => void) => unknown = callback => requestAnimationFrame(callback),
+  setTimer: (callback: () => void, delay: number) => unknown = (callback, delay) => setTimeout(callback, delay),
+): Promise<void> {
+  return new Promise(resolve => {
+    // A frame's callback runs before the frame is drawn, and a timer it sets runs after.
+    requestFrame(() => setTimer(resolve, 0))
+    setTimer(resolve, 100)
+  })
 }
 
 export function transcriptCursor(events: readonly SessionEvent[]): number {
