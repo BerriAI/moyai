@@ -721,6 +721,8 @@ test("the Archive draws its rows once opened, and a long list draws every row af
     const drawnIn = (label: string) => (renderToStaticMarkup(createElement(SessionHistory, { rows: mixed, ...props }))
       .split("<details").find(part => part.includes(`data-group="${label}"`))?.match(/class="session-title"/g) ?? []).length
     assert.deepEqual([drawnIn("Working"), drawnIn("Recent")], [20, 0], "an open Working section fills the first screenful")
+    // A phone shows fewer rows, so its menu asks for a smaller first screenful.
+    assert.equal((renderToStaticMarkup(createElement(SessionHistory, { rows: mixed, firstRows: 12, ...props })).match(/class="session-title"/g) ?? []).length, 12)
     setSidebarOpen("group:Working", false)
     assert.deepEqual([drawnIn("Working"), drawnIn("Recent")], [0, 20])
     setSidebarOpen("group:Working", true)
