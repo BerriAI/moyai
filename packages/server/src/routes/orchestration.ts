@@ -46,7 +46,7 @@ export const ATTACHED_FILE_CHUNK_BYTES = 63 * 1024
 
 const CHILD_WITHOUT_OWNER_ACCESS = "This child runs with the bot's own access, not the owner's GitHub account or connectors. "
   + "It may be unable to push, open or merge pull requests, or call the owner's tools, so do not make those the child's last step. "
-  + "Ask it to commit locally and attach a git format-patch with attach_file, then apply that here with read_attached_file and publish from a turn that can."
+  + "Ask it to commit locally and attach a git format-patch with attach_file (a git bundle when its commits include a merge, which format-patch leaves out), then apply that here with read_attached_file and publish from a turn that can."
 
 /** Read from the started run, not the caller: a retried call can return a run an earlier turn started with other access. */
 const botChildAccess = (run: Run) => run.initiatorUserId ? {} : { ownerAccess: false, note: CHILD_WITHOUT_OWNER_ACCESS }
@@ -645,7 +645,7 @@ export function registerOrchestration(
         maxTicks: z.number().int().positive().optional()
           .describe("Optional budget: maximum working turns. Only set it when the user asked for a cap; otherwise the goal runs until met."),
         maxHours: z.number().positive().optional()
-          .describe("Optional budget: hours before the goal expires. Set it when the user asked to work for a stated amount of time (\"work on this for 3 hours\"); otherwise the goal runs until met."),
+          .describe("Optional budget: hours before the goal expires. Set it when the user asked to work for a stated amount of time (\"work on this for 3 hours\"); otherwise the goal runs until met. A time box is a request for that much work: use it, and do not report done minutes in because the criteria passed."),
       },
     }, async (params) => scheduled(() => goals.create(caller, run, params)))
 
@@ -1060,7 +1060,7 @@ export function registerOrchestration(
 
     registerTool("read_attached_file", {
       title: "Read attached file",
-      description: "List the files a session in your scope attached with attach_file, or read one by fileId. Attached files outlive the session's sandbox, so this works while it is paused. Use it to pick up a child's unpushed commits from an attached git format-patch file and apply them with git am instead of redoing the work. Large files come back in chunks: when nextOffset is set, call again with that offset and concatenate the content.",
+      description: "List the files a session in your scope attached with attach_file, or read one by fileId. Attached files outlive the session's sandbox, so this works while it is paused. Use it to pick up a child's unpushed commits from an attached git format-patch file and apply them with git am instead of redoing the work (an attached git bundle, used when the commits include a merge, comes back base64: decode it to a file and git fetch from it, which moves no branch by itself; then, if the branch exists here, check it out and git merge --ff-only FETCH_HEAD, and if it does not, create it with git checkout -b <branch> FETCH_HEAD). Large files come back in chunks: when nextOffset is set, call again with that offset and concatenate the content.",
       inputSchema: {
         sessionId: z.string().trim().min(1).describe("Target session id."),
         fileId: z.string().uuid().optional().describe("Attached file id from the listing. Omit to list the session's attached files."),

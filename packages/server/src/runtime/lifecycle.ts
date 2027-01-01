@@ -4209,6 +4209,10 @@ export class SessionOrchestrator {
   }
 
   private async enqueueWake(tx: Store, session: Session, wake: SessionWake) {
+    if (wake.goalId) {
+      const timeBox = await this.goals.timeBox(tx, session.id)
+      if (timeBox) wake = { ...wake, prompt: `${wake.prompt}\n\n${timeBox}` }
+    }
     const personal = await this.keepsOwnerAccess(tx, session)
     const scheduled = await wakeKeepsAccess(tx, session, wake)
     const continuation = wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, wake.prompt) : undefined
