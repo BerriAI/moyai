@@ -7,6 +7,7 @@ import Fastify from "fastify"
 import { TALK_SEND, TALK_STOP, type Permission, type Session } from "@moyai/shared"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
+import type { DirectoryUser, Store } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerTalkRoutes } from "./talk.js"
 
@@ -20,8 +21,10 @@ const listed = ["anthropic/claude-haiku-5-5", "openai/gpt-realtime", "openai/gpt
   "openai/gpt-realtime-2025-08-28", "openai/gpt-realtime-translate", "openai/whisper-1", "openai/gpt-4o-mini-transcribe"]
 
 /** A gateway that lists its models, mints a call secret for the deployment key and answers an offer only for that secret. */
-async function setup(t: TestContext, { models = listed, mint = 200, env = {}, chosen }: {
+async function setup(t: TestContext, { models = listed, mint = 200, env = {}, chosen, store = {} }: {
   models?: string[]; mint?: number; env?: Record<string, string>; chosen?: Record<string, unknown>
+  /** Replaces parts of the store, for one that fails or that knows a person under another ID. */
+  store?: Partial<Pick<Store, "getSetting" | "initSetting" | "getUser" | "findUserByGrant">>
 } = {}) {
   let listings = 0
   const seen: Array<{ path: string; authorization?: string; type?: string; body: Buffer }> = []
@@ -62,6 +65,14 @@ async function setup(t: TestContext, { models = listed, mint = 200, env = {}, ch
     getSetting: async key => saved.get(key) ? { value: saved.get(key)!, updatedAt: "" } : null,
     putSetting: async (key, value) => { saved.set(key, value) },
     lastPublication: async (sessionId, kind, id) => kept.find(event => event.sessionId === sessionId && event.kind === kind && event.payload.id === id)?.payload,
+    // As the real stores do it: the first value written stays.
+    initSetting: async (key, value) => {
+      if (!saved.get(key)) saved.set(key, value)
+      return { value: saved.get(key)!, updatedAt: "" }
+    },
+    getUser: async () => null,
+    findUserByGrant: async () => null,
+    ...store,
   }, new LiteLLMGateway(config), {
     emitEvent: async (sessionId, runId, kind, payload) => {
       kept.push({ sessionId, runId, kind, payload })
@@ -77,13 +88,14 @@ async function setup(t: TestContext, { models = listed, mint = 200, env = {}, ch
     { id: "user-2", email: "sam@moyai.local", name: "Sam", role: "member", teamId: "team-default", ...(permissions && { permissions }) }, config.sessionSecret)}` })
   const said = (id: string, payload: object, headers?: Record<string, string>) =>
     app.inject({ method: "POST", url: `/api/sessions/${id}/talk/turns`, payload, headers })
-  return { app, talk, dictate, said, kept, seen, as, saved, listings: () => listings }
+  const speech = async (headers?: Record<string, string>) => (await app.inject({ url: "/api/speech", headers })).json()
+  return { app, talk, dictate, said, kept, speech, seen, as, saved, listings: () => listings }
 }
 
 it("offers speech only when the gateway has the models, with nothing configured", async t => {
   const speech = async (models?: string[]) => (await (await setup(t, { models })).app.inject({ url: "/api/speech" })).json()
-  assert.deepEqual(await speech(), { talk: true, dictation: true })
-  assert.deepEqual(await speech(["anthropic/claude-haiku-5-5", "openai/whisper-1"]), { talk: false, dictation: true })
+  assert.deepEqual(await speech(), { talk: true, dictation: true, talkUsed: false })
+  assert.deepEqual(await speech(["anthropic/claude-haiku-5-5", "openai/whisper-1"]), { talk: false, dictation: true, talkUsed: false })
 })
 
 it("answers an offer with a secret the browser never sees and a session it cannot change", async t => {
@@ -213,9 +225,9 @@ it("lets an admin choose the models, and falls back to what the gateway lists wh
 
 it("makes speech available on a gateway that lists no speech model once an admin names one", async t => {
   const { app } = await setup(t, { models: ["anthropic/claude-haiku-5-5"] })
-  assert.deepEqual((await app.inject({ url: "/api/speech" })).json(), { talk: false, dictation: false })
+  assert.deepEqual((await app.inject({ url: "/api/speech" })).json(), { talk: false, dictation: false, talkUsed: false })
   await app.inject({ method: "PUT", url: "/api/admin/settings/speech", payload: { talkModel: "my-voice", dictationModel: "my-stt" } })
-  assert.deepEqual((await app.inject({ url: "/api/speech" })).json(), { talk: true, dictation: true })
+  assert.deepEqual((await app.inject({ url: "/api/speech" })).json(), { talk: true, dictation: true, talkUsed: false })
 })
 
 it("keeps the model setting to people who manage the gateway", async t => {
@@ -242,7 +254,152 @@ it("offers no speech while the gateway is turned off, whatever was saved", async
   const { app, talk, seen } = await setup(t, {
     env: { MOYAI_LOCAL_WORKSPACE: "true", MOYAI_LOCAL_GATEWAY_ENABLED: "false" }, chosen: { talkModel: "my-voice", dictationModel: "my-stt" },
   })
-  assert.deepEqual((await app.inject({ url: "/api/speech" })).json(), { talk: false, dictation: false })
+  assert.deepEqual((await app.inject({ url: "/api/speech" })).json(), { talk: false, dictation: false, talkUsed: false })
   assert.equal((await talk("mine")).statusCode, 404)
   assert.equal(seen.length, 0)
+})
+
+it("tells a person who has never started a call that they have not", async t => {
+  const { app, speech, saved } = await setup(t)
+  const response = await app.inject({ url: "/api/speech" })
+  assert.equal(response.json().talkUsed, false)
+  assert.equal(response.headers["cache-control"], "private, no-store")
+  // Asking is not using it, however often.
+  assert.equal((await speech()).talkUsed, false)
+  assert.equal(saved.size, 0)
+})
+
+it("remembers that a person has talked once a call from Home is answered", async t => {
+  const { talk, speech } = await setup(t)
+  assert.equal((await talk()).statusCode, 200)
+  assert.deepEqual(await speech(), { talk: true, dictation: true, talkUsed: true })
+})
+
+it("remembers that a person has talked once a call inside a session is answered", async t => {
+  const { talk, speech } = await setup(t)
+  assert.equal((await talk("mine")).statusCode, 200)
+  assert.equal((await speech()).talkUsed, true)
+})
+
+it("does not count a call that never started", async t => {
+  const none = await setup(t, { models: ["anthropic/claude-haiku-5-5"] })
+  assert.equal((await none.talk()).statusCode, 404)
+  assert.equal((await none.talk("mine")).statusCode, 404)
+  assert.equal((await none.speech()).talkUsed, false)
+  const refused = await setup(t, { mint: 403 })
+  assert.equal((await refused.talk()).statusCode, 502)
+  assert.equal((await refused.speech()).talkUsed, false)
+  const { talk, speech, saved } = await setup(t)
+  for (const id of ["theirs", "bot", "missing"]) assert.equal((await talk(id)).statusCode, 404)
+  assert.notEqual((await talk(undefined, { sdp: "v=0", voice: "alloy" })).statusCode, 200)
+  assert.notEqual((await talk("mine", {})).statusCode, 200)
+  assert.equal((await talk(undefined, { sdp: "v".repeat(40000) })).statusCode, 413)
+  assert.equal((await speech()).talkUsed, false)
+  assert.equal(saved.size, 0)
+})
+
+it("keeps one person's first call from counting for anyone else", async t => {
+  const { app, talk, speech, as } = await setup(t)
+  assert.equal((await talk()).statusCode, 200)
+  assert.equal((await speech()).talkUsed, true)
+  assert.equal((await speech(as())).talkUsed, false)
+  const theirs = await app.inject({ method: "POST", url: "/api/talk", headers: as(), payload: { sdp: "v=0 offer" } })
+  assert.equal(theirs.statusCode, 200)
+  assert.equal((await speech(as())).talkUsed, true)
+  assert.equal((await speech()).talkUsed, true)
+})
+
+it("keeps when the first call started through every later one", async t => {
+  const { talk, speech, saved } = await setup(t)
+  await talk()
+  const [[key, first]] = [...saved]
+  assert.match(key, /^talk_used:/)
+  assert.ok(!Number.isNaN(Date.parse(String(first?.at))))
+  const kept = structuredClone(first)
+  await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal((await talk()).statusCode, 200)
+  assert.equal((await talk("mine")).statusCode, 200)
+  assert.deepEqual([...saved], [[key, kept]])
+  assert.equal((await speech()).talkUsed, true)
+})
+
+it("still answers the call when it cannot be remembered", async t => {
+  const initSetting = t.mock.fn<Store["initSetting"]>(async () => { throw new Error("The database is away.") })
+  const { talk, speech } = await setup(t, { store: { initSetting } })
+  for (const id of [undefined, "mine"]) {
+    const response = await talk(id)
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(response.json(), { sdp: "v=0 answer" })
+  }
+  assert.equal(initSetting.mock.callCount(), 2)
+  assert.equal((await speech()).talkUsed, false)
+})
+
+it("does not hold a call up for a database that is slow to remember it", async t => {
+  // The write never settles, as when the database has stalled.
+  const initSetting = t.mock.fn<Store["initSetting"]>(() => new Promise(() => {}))
+  const { talk } = await setup(t, { store: { initSetting } })
+  const started = Date.now()
+  const response = await talk()
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.json(), { sdp: "v=0 answer" })
+  assert.equal(initSetting.mock.callCount(), 1)
+  assert.ok(Date.now() - started < 5000)
+})
+
+it("still answers the call when the person cannot be looked up, and invites nobody it cannot read about", async t => {
+  const away = async () => { throw new Error("The database is away.") }
+  const lookup = await setup(t, { store: { getUser: away } })
+  for (const id of [undefined, "mine"]) {
+    const response = await lookup.talk(id)
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(response.json(), { sdp: "v=0 answer" })
+  }
+  assert.equal(lookup.saved.size, 0)
+  // Speech is still offered. Only the invitation is held back.
+  assert.deepEqual(await lookup.speech(), { talk: true, dictation: true, talkUsed: true })
+  // A call the gateway refuses is refused as before, with the lookup already under way.
+  const refused = await setup(t, { mint: 403, store: { getUser: away } })
+  assert.equal((await refused.talk()).statusCode, 502)
+  const grant = await setup(t, { store: { findUserByGrant: away } })
+  assert.equal((await grant.talk()).statusCode, 200)
+  assert.deepEqual(await grant.speech(), { talk: true, dictation: true, talkUsed: true })
+})
+
+it("says a person has talked when it cannot read whether they have", async t => {
+  const { app, speech, talk } = await setup(t, { store: {
+    // The model setting still reads. Only this person's own record does not.
+    getSetting: async key => {
+      if (key.startsWith("talk_used:")) throw new Error("The database is away.")
+      return null
+    },
+  } })
+  const response = await app.inject({ url: "/api/speech" })
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.json(), { talk: true, dictation: true, talkUsed: true })
+  assert.equal((await talk()).statusCode, 200)
+  assert.equal((await speech()).talkUsed, true)
+})
+
+it("reads back what it wrote for a person whose directory row has another ID than their sign-in", async t => {
+  // Found by what they signed in with, not by ID, as someone an admin added before their first sign-in is.
+  const row = { id: "row-7" } as DirectoryUser
+  const findUserByGrant = t.mock.fn<Store["findUserByGrant"]>(async id => id === "user-dev" ? row : null)
+  const { talk, speech, saved, as } = await setup(t, { store: { findUserByGrant } })
+  assert.equal((await speech()).talkUsed, false)
+  assert.equal((await talk()).statusCode, 200)
+  assert.deepEqual([...saved.keys()], ["talk_used:row-7"])
+  assert.equal((await speech()).talkUsed, true)
+  // Someone with no row at all is kept under the ID they signed in with.
+  assert.equal((await speech(as())).talkUsed, false)
+  assert.ok(findUserByGrant.mock.calls.some(call => call.arguments[0] === "user-2"))
+})
+
+it("prefers the directory row with a person's own ID to one found by what they signed in with", async t => {
+  const { talk, saved } = await setup(t, { store: {
+    getUser: async id => id === "user-dev" ? { id: "user-dev" } as DirectoryUser : null,
+    findUserByGrant: async () => ({ id: "row-7" }) as DirectoryUser,
+  } })
+  await talk()
+  assert.deepEqual([...saved.keys()], ["talk_used:user-dev"])
 })

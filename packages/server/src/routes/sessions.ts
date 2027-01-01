@@ -711,7 +711,7 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     const input = OpenSessionPullRequest.parse(request.body)
-    return reply.status(201).send(await orchestrator.openPullRequest(session, input))
+    return reply.status(201).send(await orchestrator.git.pullRequests.open(session, input))
   })
 
   app.post("/api/sessions/:id/messages", async (request, reply) => {
