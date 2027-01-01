@@ -118,7 +118,8 @@
 @container conversation (width < 740px) {
   .workspace-panel { border: 0; }
   .workspace > :is(.workspace-panel, .artifact-panel-slot) { grid-area: 1 / 1; z-index: 1; }
-  .workspace:has(> .workspace-panel, > .artifact-panel-slot:not([hidden])) .chat { display: var(--chat-covered); content-visibility: hidden; }
+  /* The chat looks for the panel beside it. Asking the workspace instead would have every keystroke search the whole conversation. */
+  .workspace > .chat:has(~ .workspace-panel, ~ .artifact-panel-slot:not([hidden])) { display: var(--chat-covered); content-visibility: hidden; }
   .workspace-panel .workspace-expand { display: none; }
 }
 @media (pointer: coarse), (max-width: 720px) {
