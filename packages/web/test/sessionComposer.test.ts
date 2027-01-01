@@ -2468,6 +2468,19 @@ test("the recorded message takes the shown one's place without pulling a reader 
   await v.record(2, "hello", "run-1")
   assert.equal(v.messages().length, 2)
   assert.equal(conversation.scrollTop, 300)
+  // A second message sent while the first is still only shown is new too, and is gone to.
+  await v.type("one")
+  await v.send()
+  await v.answer({ runId: "run-2" })
+  await act(async () => {
+    conversation.scrollTop = 300
+    conversation.dispatchEvent(new v.window.Event("scroll", { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 5))
+  })
+  await v.type("two")
+  await v.send()
+  assert.equal(v.messages().length, 4)
+  assert.equal(conversation.scrollTop, 2000)
 })
 
 test("a recorded message that arrives before the server's answer takes the shown one's place at once", async t => {

@@ -695,13 +695,16 @@ export function withPendingSends(timeline: SessionTimeline, sessionId: string,
   const recorded = recordedSends(timeline, sends)
   const waiting = sends.filter(send => !recorded.has(send.key))
   if (!waiting.length) return timeline
+  // The conversation goes to a message the person has just sent, and tells one by its place after everything shown
+  // before. A message on its way has no place in the session yet, so the time of its tap stands in: later than any
+  // recorded place, and later than the send before it. The recorded message that takes its place is then not taken
+  // for another new one, and a second send while the first is still shown is.
   const items = waiting.map((send): Message => ({ kind: "message", text: send.text, event: {
-    id: `pending-${send.key}`, sessionId, runId: null, seq: Number.MAX_SAFE_INTEGER, kind: "user_message", createdAt: send.at,
+    id: `pending-${send.key}`, sessionId, runId: null, seq: Date.parse(send.at), kind: "user_message", createdAt: send.at,
     payload: { text: send.text, ...(send.mentions.length && { mentions: send.mentions }), userAuthored: true },
   } }))
-  // The conversation goes to a message the person has just sent, and tells one by its place after everything shown
-  // before. These stand after everything, so the recorded message that takes their place is not taken for another.
-  return { ...timeline, items: [...timeline.items, ...items], lastUserMessageId: items[items.length - 1].event.id, latestSeq: Number.MAX_SAFE_INTEGER }
+  const last = items[items.length - 1].event
+  return { ...timeline, items: [...timeline.items, ...items], lastUserMessageId: last.id, latestSeq: last.seq }
 }
 
 // Text of the newest message the user sent from this UI, for composer recall.
