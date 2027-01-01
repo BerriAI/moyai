@@ -447,12 +447,12 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
       let resolveDone!: () => void
       const done = new Promise<void>(resolve => { resolveDone = resolve })
 
-      // Count the wakes that come from the store's listener, which is the
-      // only path a NOTIFY takes. The fallback poll calls the watch directly.
-      let pushWakes = 0
+      // Observe wakes that come from the store's listener, which is the only
+      // path a NOTIFY takes. The fallback poll calls the watch directly.
+      let onPushWake = () => {}
       const subscribeEvents = reader.subscribeEvents.bind(reader)
       t.mock.method(reader, "subscribeEvents", (id: string, onNotify: () => void, onDisconnect?: () => void) =>
-        subscribeEvents(id, () => { pushWakes += 1; onNotify() }, onDisconnect))
+        subscribeEvents(id, () => { onPushWake(); onNotify() }, onDisconnect))
 
       const watchStartedAt = performance.now()
       const unsub = orchestrator.watchEvents(
@@ -471,23 +471,31 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
       }
       assert.equal(reader.isEventPushConnected(), true)
 
-      const wakesBeforeWrite = pushWakes
+      const pushWoke = new Promise<true>(resolve => { onPushWake = () => resolve(true) })
       await writer.appendEvent(session.id, "run-pg", "assistant_delta", { text: "fast " })
       await writer.appendEvent(session.id, "run-pg", "assistant_delta", { text: "push" })
       await done
-      const wakesFromWrite = pushWakes - wakesBeforeWrite
       const sinceWatchMs = performance.now() - watchStartedAt
 
       assert.equal(received.length, 2)
       assert.deepEqual(received.map(e => e.seq), [1, 2])
-      assert.ok(wakesFromWrite >= 1, "expected a LISTEN/NOTIFY wake before the events were delivered")
       // Becoming connected re-arms the fallback poll, so no poll can fire
       // sooner than one connected interval after the watch started. Events
-      // delivered inside that window were pushed, however slow the runner is.
+      // delivered inside that window were not found by the poll, however slow
+      // the runner is.
       assert.ok(
         sinceWatchMs < CONNECTED_FALLBACK_POLL_MS,
         `expected delivery before the ${CONNECTED_FALLBACK_POLL_MS}ms fallback poll could fire, got ${sinceWatchMs.toFixed(2)}ms after the watch started`,
       )
+      // The catch-up read from connecting can still be in flight and return
+      // the new rows first, so allow the notification to land after delivery.
+      const wakeWait = new AbortController()
+      const woke = await Promise.race([
+        pushWoke,
+        delay(CONNECTED_FALLBACK_POLL_MS, false, { signal: wakeWait.signal }).catch(() => false),
+      ])
+      wakeWait.abort()
+      assert.equal(woke, true, "expected a LISTEN/NOTIFY wake for the cross-instance write")
       unsub()
     } finally {
       await writer.close()
