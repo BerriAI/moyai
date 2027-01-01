@@ -2614,14 +2614,13 @@ export class PostgresStore implements Store {
   }
 }
 
-/** Moves a slice's saved fields out of `fields`, or returns undefined when none are there. */
-function claimSliceFields(slice: MemorySlice, fields: Record<string, unknown>): Record<string, unknown> | undefined {
+/** A slice's saved fields, checked, or undefined when `fields` has none. The caller removes them once the slice holds them. */
+function savedSliceFields(slice: MemorySlice, fields: Record<string, unknown>): Record<string, unknown> | undefined {
   const shape = slice.snapshot()
   const names = Object.keys(shape).filter(name => Object.hasOwn(fields, name))
   if (!names.length) return undefined
   const saved = Object.fromEntries(names.map(name => [name, fields[name]]))
   assertSnapshot(shape, saved)
-  for (const name of names) delete fields[name]
   return saved
 }
 
@@ -2638,10 +2637,12 @@ export class MemoryStore implements Store {
       const taken = new Set([...Object.keys(this.ownSnapshot()), ...[...this.slices.values()].flatMap(other => Object.keys(other.snapshot()))])
       const clash = Object.keys(instance.snapshot()).find(name => taken.has(name))
       if (clash) throw new Error(`Store slice ${slice.id} cannot save a field named ${clash}: it is already in use.`)
-      const saved = claimSliceFields(instance, this.detached)
+      const saved = savedSliceFields(instance, this.detached)
       if (saved) instance.restore(saved)
       this.adoptSlice(instance, slice.operations)
+      // Only now does the slice hold its data. A failure above leaves the saved fields where they were.
       this.slices.set(slice, instance)
+      for (const name of Object.keys(saved ?? {})) delete this.detached[name]
     }
     return instance as unknown as T
   }
@@ -2706,7 +2707,8 @@ export class MemoryStore implements Store {
     assertSnapshot(shape, own)
     // Check every slice before replacing any live data. A slice the snapshot does not mention starts empty.
     const slices = [...this.slices].map(([slice, instance]) =>
-      [instance, claimSliceFields(instance, detached) ?? slice.memory().snapshot()] as const)
+      [instance, savedSliceFields(instance, detached) ?? slice.memory().snapshot()] as const)
+    for (const [, fields] of slices) for (const name of Object.keys(fields)) delete detached[name]
     const { attachments, media, ...data } = own
     this.attachments.restore(attachments)
     this.media.restore(media)

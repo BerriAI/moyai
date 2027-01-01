@@ -177,6 +177,8 @@ const notesSlice = defineStoreSlice<Notes>({
 // A slice that answers without a promise, or saves a value the local store cannot check, does not compile.
 // @ts-expect-error a slice method must return a promise
 defineStoreSlice<{ listNotes(): string[] }>
+// @ts-expect-error a slice method cannot be optional
+defineStoreSlice<{ listNotes?(): Promise<string[]> }>
 defineStoreSlice<Notes>({ ...notesSlice,
   // @ts-expect-error a saved field must be a map, set, list or number
   memory: () => ({ ...notesSlice.memory(), snapshot: () => ({ enabled: false }) }) })
@@ -205,6 +207,13 @@ it("saves a slice's fields beside the store's own and keeps those of a slice not
   const damaged = new MemoryStore()
   damaged.restore({ ...store.snapshot(), testNotes: new Map() })
   assert.throws(() => damaged.slice(notesSlice), /Invalid local store list/)
+  assert.ok(damaged.snapshot().testNotes instanceof Map, "a slice that fails to load leaves its saved fields in place")
+  const failing = defineStoreSlice<Notes>({ ...notesSlice, id: "test-failing", memory: () => ({ ...notesSlice.memory(), restore: () => { throw new Error("cannot load") } }) })
+  const unloaded = new MemoryStore()
+  unloaded.restore(store.snapshot())
+  assert.throws(() => unloaded.slice(failing), /cannot load/)
+  assert.deepEqual(unloaded.snapshot(), store.snapshot())
+  assert.deepEqual(await unloaded.slice(notesSlice).listNotes(), ["first"])
 })
 
 it("persists a slice across restart and rolls it back with a failed transaction", async t => {

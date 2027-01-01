@@ -3,8 +3,8 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres"
 /** How the local store treats a slice method: a write is on disk before its caller continues. */
 export type SliceOperation = "read" | "write"
 
-/** A slice method. The local store queues every call, so none may answer without a promise. */
-export type SliceMethods<T> = { [K in keyof T]: (...args: never[]) => Promise<unknown> }
+/** A slice method. The local store wraps and queues every one, so none may be optional or answer without a promise. */
+export type SliceMethods<T> = { [K in keyof T]-?: (...args: never[]) => Promise<unknown> }
 
 /** What a slice may save in a field: the collections and counters the local store checks on the way back in. */
 export type MemorySliceField = Map<unknown, unknown> | Set<unknown> | unknown[] | number
