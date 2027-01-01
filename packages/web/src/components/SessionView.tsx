@@ -19,7 +19,7 @@ import { SearchSelect } from "./SearchSelect"
 import { SetupPicker } from "./SetupPicker"
 import { SidePanelSplitter, useSidePanelWidth } from "./SidePanelSplitter"
 import { SessionStatus } from "./SessionStatus"
-import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
+import { fullTitle, lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { PullRequestPanel } from "./PullRequestPanel"
 import { reviewablePullRequests } from "./pullRequestState"
 import { SessionMediaButton, SessionMediaPanel } from "./SessionMedia"
@@ -692,6 +692,7 @@ export function SessionView({
     selectPanel("pullRequest")
   }
   const isSlack = shared || slack.has(session.id)
+  const title = session.titleEdited ? session.title : fullTitle(session.title, timeline.items)
   return (
     <div className="conversation">
       <header className="topbar">
@@ -701,9 +702,9 @@ export function SessionView({
               onClick={() => onSelectSession(parent.id)}>{parent.title}</button>
             <ChevronRight size={13} className="crumb-separator" aria-hidden />
           </>}
-          <h1 title={session.title}>
+          <h1 title={title}>
             {isSlack && <Slack size={15} aria-label="Slack" />}
-            {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title)}
+            {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : title)}
           </h1>
           {(session.incognito || botChat.bot?.incognito) && <IncognitoBadge unpersonalized={session.unpersonalized} />}
           {slackChannelName && <span className="session-channel" title={`#${slackChannelName}`}>#{slackChannelName}</span>}

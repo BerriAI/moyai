@@ -9,17 +9,18 @@
 }
 .home-content h1 { align-self: end; }
 .home h1 {
-  margin: 0 0 24px; font-size: clamp(29px, 2.7vw, 40px);
-  line-height: 1.13; letter-spacing: -.05em; font-weight: 570; text-wrap: balance;
+  margin: 0 0 var(--ui-space-7); font-size: var(--ui-text-2xl);
+  line-height: var(--ui-leading-tight); letter-spacing: -.02em; font-weight: var(--ui-weight-semibold); text-wrap: balance;
 }
-.home .composer { --input-min: clamp(80px, 11dvh, 112px); --input-size: 17px; --inset: 16px; border-radius: 20px; }
-.home .composer-actions { margin-block-start: 12px; }
+/* Heading, composer, the access chips and the bots list share one 760px column and one left edge. */
+.home .composer { --input-min: clamp(80px, 11dvh, 112px); --inset: var(--ui-space-6); }
+.home .composer-actions { margin-block-start: var(--ui-space-5); }
 .session-access, .home-bots-heading { display: flex; flex-wrap: wrap; align-items: center; }
-.session-access { gap: 2px; margin: 6px 0 0 4px; }
+.session-access { gap: var(--ui-space-1); margin: var(--ui-space-3) 0 0 calc(-1 * var(--ui-space-4)); }
 .session-access button, .home-bots-heading button {
   display: inline-flex; align-items: center; gap: 7px; min-height: var(--ui-control-height);
-  color: var(--ui-muted); font-size: 13.5px; font-weight: 470;
-  border-radius: var(--ui-radius); padding: 4px 9px;
+  color: var(--ui-muted); font-size: var(--ui-text-sm); font-weight: var(--ui-weight-medium);
+  border-radius: var(--ui-radius); padding: var(--ui-space-2) var(--ui-space-4);
 }
 .session-access button:hover, .home-bots-heading button:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
 .home-bots {
@@ -27,8 +28,9 @@
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 32px;
 }
 .home-bots > :not(.home-bot) { grid-column: 1 / -1; }
-.home-bots-heading { justify-content: space-between; margin-bottom: 8px; }
-.home-bots-heading button { margin-right: -9px; }
+.home-bots-heading { justify-content: space-between; margin-bottom: var(--ui-space-2); }
+.home-bots-heading h2 { color: var(--ui-muted); font-size: var(--ui-text-sm); font-weight: var(--ui-weight-medium); letter-spacing: 0; }
+.home-bots-heading button { margin-right: calc(-1 * var(--ui-space-4)); }
 .home-bot {
   display: flex; align-items: center; gap: 12px; text-align: left;
   padding: 11px 12px; margin: 0 -12px; width: calc(100% + 24px);
@@ -42,9 +44,7 @@
 @container home (max-width: 600px) {
   .home-content { display: block; flex: none; margin-block: auto; }
   .home-bots { grid-template-columns: minmax(0, 1fr); }
-  .home .composer { --input-size: 16px; --inset: 12px; --input-min: 120px; border-radius: 18px; }
-  .session-access { margin-left: -4px; }
-  .home h1 { font-size: clamp(26px, 7.7cqi, 34px); margin-bottom: 22px; }
+  .home .composer { --inset: var(--ui-space-5); --input-min: 120px; }
 }
 @media (max-width: 720px) {
   .home { padding-top: clamp(30px, 5vh, 56px); }

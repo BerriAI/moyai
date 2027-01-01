@@ -67,10 +67,16 @@ export function transcriptRows({ items, runTimes, scheduledRuns }: Pick<SessionT
   { shared, activeRunId, headings = false }: { shared: boolean; activeRunId?: string; headings?: boolean }): TranscriptRow[] {
   const answered = new Set<ReturnType<typeof itemTurn>>()
   const lastOf = new Map<ReturnType<typeof itemTurn>, number>()
+  // A turn with no recorded start is timed from its prompt to its answer, so every turn can say how long it took.
+  const asked = new Map<string, { startedAt: string; endedAt?: string }>()
   for (let index = 0; index < items.length; index++) {
-    const turn = itemTurn(items[index])
+    const item = items[index]
+    const turn = itemTurn(item)
     lastOf.set(turn, index)
-    if (isAnswer(items[index])) answered.add(turn)
+    if (isAnswer(item)) answered.add(turn)
+    if (!turn || item.kind !== "message") continue
+    if (isPrompt(item)) { if (!asked.has(turn)) asked.set(turn, { startedAt: item.event.createdAt }) }
+    else if (isAnswer(item)) { const clock = asked.get(turn); if (clock) clock.endedAt = item.event.createdAt }
   }
   const rows: TranscriptRow[] = []
   let speaking = false
@@ -109,7 +115,8 @@ export function transcriptRows({ items, runTimes, scheduledRuns }: Pick<SessionT
     const times = turn ? runTimes.get(turn) : undefined
     // A steer splits one turn in two. Only its last part knows how long it all took.
     const last = Boolean(turn) && lastOf.get(turn)! < end
-    const running = last && !done && turn === activeRunId && !times?.endedAt
+    const clock = times ?? (turn ? asked.get(turn) : undefined)
+    const running = last && !done && turn === activeRunId && !clock?.endedAt
     const byline = shared && !speaking && !headings
     const [first] = part
     const id = first.kind === "message" ? first.event.id : first.id
@@ -120,8 +127,8 @@ export function transcriptRows({ items, runTimes, scheduledRuns }: Pick<SessionT
       if (at) heading(id, !speaking && at < promptAt ? promptAt : at, false, Boolean(turn && scheduledRuns.has(turn)))
     }
     previousTurn = turn
-    if (steps.length || (running && times)) {
-      rows.push({ kind: "work", id, items: steps, byline, ...(last && times) })
+    if (steps.length || (running && clock)) {
+      rows.push({ kind: "work", id, items: steps, byline, ...(last && clock) })
     } else if (byline) rows.push({ kind: "byline", id })
     rows.push(...(steps.length ? part.filter(item => !isStep(item)) : part))
     speaking = true

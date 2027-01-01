@@ -655,6 +655,14 @@ export function lastUserPrompt({ items, lastUserMessageId }: SessionTimeline): s
   }
 }
 
+/** A title made from the first prompt is cut short where it is stored. Where there is room for more, the prompt's first line says the rest. */
+export function fullTitle(title: string, items: SessionTimeline["items"]): string {
+  if (!title.endsWith("…")) return title
+  const first = items.find(item => item.kind === "message" && item.event.kind === "user_message")
+  const line = first?.kind === "message" ? first.text.trim().split("\n", 1)[0].replace(/\s+/g, " ").slice(0, 240) : ""
+  return line.startsWith(title.slice(0, -1).trimEnd()) ? line : title
+}
+
 export function sessionTimeline(events: SessionEvent[]) {
   return createSessionTimeline(events).snapshot().items
 }

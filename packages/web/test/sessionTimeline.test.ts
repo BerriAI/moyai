@@ -1136,7 +1136,8 @@ test("generated sessions read as they did before activities were built in place,
     return hash.digest("hex").slice(0, 12)
   })
   assert.ok(omitted > 0)
-  // Recorded on main at 2c50780b, before this file's timeline changed. A different digest means a session reads differently.
-  assert.deepEqual(digests, ["31d844614feb", "a43463d9bda2", "b5e8eb93919c", "d4fd2985ef8a", "87c822e86656", "1cf5e7a19aeb",
-    "7bb1eb35d31a", "2e370a8380bc", "433c3c40ab8f", "35231a981916", "d30b39e6aad0", "907e0c204a8a"])
+  // A different digest means a session reads differently. First recorded on main at 2c50780b, before this file's timeline changed,
+  // and again when a turn with no recorded start began to be timed from its prompt to its answer, which changes only the work rows.
+  assert.deepEqual(digests, ["31d844614feb", "e37bc5c86e1d", "426907feb6ab", "2f3dbac92cd7", "c0ea09842660", "8e38474c0109",
+    "8cea1d785986", "2e370a8380bc", "376e264cd57f", "c2ed85c177bf", "ec9d49f7f789", "e3d7c964c01a"])
 })

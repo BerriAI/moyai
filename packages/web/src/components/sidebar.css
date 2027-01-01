@@ -98,21 +98,33 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
   color: var(--ui-muted); font-size: 12px; text-align: left;
 }
 .session-children-toggle:hover { color: var(--ui-foreground); background: var(--ui-hover); }
-.session-children .sidebar-session-link { padding-block: 7px; font-size: 13px; line-height: 18px; }
+/* A ready session is one 32px line: title, then the time. Only a state worth reading adds the byline below. */
 .sidebar-session-link {
-  display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; flex: 1; padding: 10px;
-  font-size: 14px; line-height: 20px; font-weight: 500; letter-spacing: -.01em;
+  display: grid; grid-template-columns: minmax(0, 1fr); align-content: center; gap: var(--ui-space-1); flex: 1;
+  min-height: var(--ui-row-height); padding: 10px; padding-block: var(--ui-space-3);
+  font-size: var(--ui-text-md); line-height: 20px; font-weight: var(--ui-weight-medium); letter-spacing: -.01em;
 }
-.sidebar-session-link[aria-current] { font-weight: 500; }
-.sidebar-session-heading, .session-byline, .session-state { display: flex; align-items: center; gap: 4px; }
+.session-children .sidebar-session-link { font-size: var(--ui-text-sm); }
+.sidebar-session-link[aria-current] { font-weight: var(--ui-weight-medium); }
+.sidebar-session-heading, .session-byline { display: flex; align-items: center; gap: var(--ui-space-3); }
 .session-byline {
-  color: var(--ui-muted); gap: 6px; position: relative; white-space: nowrap;
-  font-size: 12px; line-height: 16px; font-weight: 400; letter-spacing: 0;
+  color: var(--ui-muted); position: relative; white-space: nowrap;
+  font-size: var(--ui-text-xs); line-height: 16px; font-weight: var(--ui-weight-regular); letter-spacing: 0;
+}
+.session-time {
+  flex: none; margin-left: auto; color: var(--ui-muted); font-size: var(--ui-text-2xs); line-height: 16px;
+  font-weight: var(--ui-weight-regular); letter-spacing: 0; font-variant-numeric: tabular-nums;
+}
+/* The row's own actions take the time's place while it is pointed at, so the title keeps its width. */
+@media (hover: hover) and (min-width: 721px) {
+  .sidebar-session:is(:hover, :focus-within) .session-time { display: none; }
 }
 .session-unseen {
-  display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%;
-  background: var(--ui-accent); opacity: .75;
+  display: inline-block; flex: none; width: var(--ui-space-3); height: var(--ui-space-3); border-radius: var(--ui-radius-full);
+  background: var(--ui-accent);
 }
+/* On a session row the unread dot stands where the time would. */
+.sidebar-session-heading:not(.automation-heading) > .session-unseen { margin: 0 var(--ui-space-1) 0 auto; }
 /* Forced-colors mode strips backgrounds, which would erase the background-only unread dot. */
 @media (forced-colors: active) {
   .session-unseen { forced-color-adjust: none; background: Highlight; opacity: 1; }
@@ -123,7 +135,7 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .sidebar-session-heading > svg { flex: none; color: var(--ui-muted); }
 .session-byline > * + *::before { content: "·"; margin-right: 6px; color: var(--ui-muted); }
 .session-source { display: inline-flex; align-items: center; }
-/* Color carries the state: blue while working, amber when it needs you, red on failure, green when just finished. */
+/* A 6px dot and a word carry the state: blue while working, amber when it needs you, red on failure. Ready says nothing. */
 /* At narrow widths the state label truncates instead of running under the row's action buttons. */
 .session-byline { overflow: hidden; }
 .session-byline > * { flex: none; }
@@ -133,9 +145,11 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .session-state:is([data-tone="working"], [data-tone="waiting"]) { color: var(--ui-accent); }
 .session-state[data-tone="attention"] { color: var(--ui-warning); }
 .session-state[data-tone="failed"] { color: var(--ui-danger); }
-.session-state[data-tone="finished"] { color: var(--ui-success); }
-.sidebar-session[data-tone="working"] .session-title, .sidebar-session[data-tone="attention"] .session-title { font-weight: 560; }
-.sidebar-session[data-tone="quiet"] .session-title { color: color-mix(in srgb, var(--ui-foreground) 82%, transparent); font-weight: 450; }
+.session-state::before {
+  content: ""; display: inline-block; width: var(--ui-space-3); height: var(--ui-space-3); margin-right: var(--ui-space-3);
+  border-radius: var(--ui-radius-full); background: currentColor; vertical-align: 1px;
+}
+.sidebar-session[data-tone="quiet"] .session-title { color: color-mix(in srgb, var(--ui-foreground) 82%, transparent); }
 /* GitHub's PR state colours: open green, merged purple, closed red. */
 .session-prs { display: inline-flex; align-items: center; gap: 3px; font-variant-numeric: tabular-nums; }
 .session-prs[data-state="open"] { color: #1a7f37; }
@@ -151,11 +165,11 @@ html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
 .automation-heading .session-title { flex: 0 1 auto; }
 .automation-heading small { flex: none; color: var(--ui-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session-actions, .sidebar-session-pin, .sidebar-session-ack { display: grid; place-items: center; width: 0; height: 30px; flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
-.sidebar-session:is(:hover, :focus-within) :is(.session-actions, .sidebar-session-pin, .sidebar-session-ack) { width: 30px; }
+.session-actions, .sidebar-session-pin, .sidebar-session-ack { display: grid; place-items: center; width: 0; height: var(--ui-control-sm); flex: none; color: var(--ui-muted); overflow: hidden; border-radius: var(--ui-radius); }
+.sidebar-session:is(:hover, :focus-within) :is(.session-actions, .sidebar-session-pin, .sidebar-session-ack) { width: var(--ui-control-sm); }
 .session-actions:hover, .new-folder:hover { background: var(--ui-selection); color: var(--ui-foreground); }
 .sidebar-session-pin:hover, .sidebar-session-ack:hover { color: var(--ui-accent); }
-.sidebar-session-pin[aria-pressed="true"] { width: 30px; color: var(--ui-accent); }
+.sidebar-session-pin[aria-pressed="true"] { width: var(--ui-control-sm); color: var(--ui-accent); }
 .new-folder { display: grid; place-items: center; flex: none; width: 32px; min-height: 32px; border-radius: var(--ui-radius); color: var(--ui-muted); }
 .folder-link { flex: 1; min-width: 0; }
 .folder-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

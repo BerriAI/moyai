@@ -22,6 +22,18 @@
 .topbar, .session-heading, .header-controls { display: flex; align-items: center; gap: 12px; }
 .topbar { justify-content: space-between; gap: 6px 14px; min-height: var(--ui-topbar-height); padding: 0 12px 0 20px; }
 .session-heading { min-width: 0; flex: 1 1 180px; }
+/* With nothing docked beside the chat, the title starts on the reading column's left edge. The column sits a gutter in,
+   or centred once there is more room than it needs, less the space the details card reserves. */
+@media (min-width: 721px) {
+  @container conversation (width > 560px) {
+    .conversation:not(:has(> .workspace > :not(.chat, .session-details))) > .topbar {
+      padding-left: max(var(--ui-gutter), calc((100% - var(--topbar-reserve, 0px) - var(--ui-reading-width)) / 2));
+    }
+  }
+  @container conversation (width >= 872px) {
+    .conversation:has(> .workspace.details-open) > .topbar { --topbar-reserve: calc(var(--ui-details-width) + var(--ui-space-5)); }
+  }
+}
 .parent-crumb {
   flex: none; max-width: min(30%, 220px); overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
   font-size: 14px; font-weight: 500; line-height: 1.5; color: var(--ui-muted);
@@ -88,13 +100,16 @@
 /* The name sits in the summary, so its picture is placed from there. */
 .turn-work .moyai-byline { position: static; }
 .turn-work .speaker-avatar { top: calc(50% - 14px); }
-.turn-work { position: relative; min-width: 0; margin-block: -5px; color: var(--ui-muted); font-size: 13px; line-height: 1.55; font-variant-numeric: tabular-nums; }
+.turn-work { position: relative; min-width: 0; margin-block: calc(-1 * var(--ui-space-2)); color: var(--ui-muted); font-size: var(--ui-text-sm); line-height: var(--ui-leading-normal); font-variant-numeric: tabular-nums; }
 .shared-transcript > :is(.turn-work, .moyai-byline) { margin-block: 0 -12px; }
-.turn-work > summary, div.turn-work { display: flex; align-items: center; gap: 7px; width: fit-content; min-height: 30px; }
+.turn-work > summary, div.turn-work { display: flex; align-items: center; gap: var(--ui-space-3); min-height: var(--ui-control-sm); }
+/* The whole line opens the turn, not just its words. */
 .turn-work > summary { position: relative; list-style: none; cursor: pointer; }
 .turn-work > summary::-webkit-details-marker { display: none; }
 .turn-work > summary:hover { color: var(--ui-foreground); }
-.turn-work > summary > svg { flex: none; transition: transform 120ms ease; }
+.turn-work > summary > svg { flex: none; transition: transform var(--ui-duration-fast) var(--ui-ease-out); }
+/* The one moving mark on a running turn is the spinner on its current step. */
+:is(.session-activity, .working) .spinning { color: var(--ui-accent); }
 .turn-work[open] > summary > svg { transform: rotate(90deg); }
 .turn-steps { display: flex; flex-direction: column; gap: 18px; margin: 8px 0 12px; padding-left: 14px; border-left: 1px solid var(--ui-border); color: var(--ui-foreground); }
 .turn-steps > .session-activity { margin-block: -5px; }
@@ -119,13 +134,15 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .generated-image img, .generated-image video { display: block; max-width: 100%; height: auto; border-radius: 8px; max-height: min(40vh, 380px); object-fit: contain; }
 .generated-image figcaption { margin-top: 6px; color: var(--ui-muted); font-size: 13px; }
 .copy-response {
-  display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 6px 8px;
-  margin: 6px 0 0 -8px; color: var(--ui-muted); font-size: 13px; border-radius: 7px;
+  display: inline-flex; align-items: center; gap: var(--ui-space-3); min-width: var(--ui-control-sm); min-height: var(--ui-control-sm); padding: var(--ui-space-2) var(--ui-space-4);
+  margin: var(--ui-space-3) 0 0 calc(-1 * var(--ui-space-4)); color: var(--ui-muted); font-size: var(--ui-text-sm); border-radius: var(--ui-radius-sm);
 }
-.copy-response:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
+.copy-response:hover { background: var(--ui-hover); color: var(--ui-foreground); }
 .assistant-message > small, .response-reasoning { display: block; }
-.response-actions { display: flex; align-items: center; gap: 4px; margin: 4px 0 -6px -8px; }
-.response-actions > .copy-response { margin: 0; justify-content: center; }
+/* One row under every finished answer: copy, then when it was sent. The icon lines up with the text above it. */
+.response-actions { display: flex; align-items: center; gap: var(--ui-space-2); margin: var(--ui-space-4) 0 calc(-1 * var(--ui-space-2)) calc(-1 * var(--ui-space-3)); }
+.response-actions > .copy-response { margin: 0; padding: 0 var(--ui-space-3); justify-content: center; }
+.response-actions > .message-time { font-size: var(--ui-text-xs); line-height: 16px; font-variant-numeric: tabular-nums; opacity: 1; }
 /* Only the latest answer keeps its actions in view. Earlier ones hold the space and show them on hover. */
 @media (hover: hover) {
   .response-actions { transition: opacity 120ms ease; }
@@ -273,12 +290,12 @@ button.task-notice:hover { color: var(--ui-foreground); }
   white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px;
 }
 .composer {
-  --input-min: 44px; --input-size: 14px; --inset: 12px;
+  --input-min: 44px; --input-size: var(--ui-text-md); --inset: var(--ui-space-5);
   position: relative; container: composer / inline-size; background: var(--ui-background);
-  border: 1px solid var(--ui-border); padding: var(--inset); border-radius: 16px;
+  border: 1px solid var(--ui-border); padding: var(--inset); border-radius: var(--ui-radius-xl);
 }
 .composer textarea, .skill-editor, .skill-editor-placeholder {
-  width: 100%; padding: 4px 6px; line-height: 1.55; font-size: var(--input-size); font-weight: 420;
+  width: 100%; padding: var(--ui-space-2) var(--ui-space-3); line-height: var(--ui-leading-normal); font-size: var(--input-size); font-weight: var(--ui-weight-regular);
   background: transparent; letter-spacing: -.016em; color: var(--ui-foreground);
 }
 .composer textarea, .skill-editor { display: block; resize: none; min-height: var(--input-min); max-height: min(240px, 36dvh); overflow-y: auto; overflow-wrap: anywhere; outline: none; }
@@ -289,18 +306,27 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .skill-editor [data-lexical-decorator] { user-select: all; }
 .inline-mention { color: var(--ui-accent); font-weight: 510; }
 .inline-mention svg { display: inline-block; margin-right: .24em; width: 1.03em; height: 1.03em; vertical-align: -.14em; }
-.composer-actions, .composer-tools, .composer-tools button, .composer-selects { display: flex; align-items: center; gap: 4px; }
-.composer-actions { margin-top: 6px; justify-content: flex-end; min-width: 0; }
+.composer-actions, .composer-tools, .composer-tools button, .composer-selects { display: flex; align-items: center; gap: var(--ui-space-2); }
+/* Every control in the bottom row is 28px high, so icons, pickers and send share one centre line. */
+.composer-actions { margin-top: var(--ui-space-3); justify-content: flex-end; min-width: 0; }
 .composer-tools { flex: none; margin-right: auto; }
-.composer-tools button { padding: 6px; min-height: 34px; gap: 6px; border-radius: 7px; font-weight: 460; color: var(--ui-muted); font-size: 13px; }
+.composer-tools button {
+  justify-content: center; min-width: var(--ui-control-sm); min-height: var(--ui-control-sm); padding: 0 var(--ui-space-3); gap: var(--ui-space-3);
+  border-radius: var(--ui-radius-sm); font-weight: var(--ui-weight-medium); color: var(--ui-muted); font-size: var(--ui-text-sm);
+}
+.composer-tools button:not(:has(span)) { padding: 0; }
+.composer-tools button:not(:has(span)) > svg { width: var(--ui-space-6); height: var(--ui-space-6); }
+@media (hover: hover) and (pointer: fine) and (min-width: 721px) {
+  .composer-selects .search-select.compact { min-height: var(--ui-control-sm); padding-block: 0; }
+}
 .composer-tools button:hover { color: var(--ui-foreground); background: var(--ui-hover); }
 .composer-selects { min-width: 0; justify-content: flex-end; }
 .composer-selects .search-select:not(.setup-trigger) { flex-shrink: 0; max-width: min(180px, 46cqi); }
 .composer-selects .setup-trigger { max-width: min(320px, 60cqi); }
 .composer-send, .composer-stop {
-  border-radius: 50%; flex: none;
-  width: 32px; height: 32px; margin-left: 6px; display: grid; place-items: center;
-  transition: transform 120ms, opacity 120ms;
+  border-radius: var(--ui-radius-full); flex: none;
+  width: var(--ui-control-sm); height: var(--ui-control-sm); margin-left: var(--ui-space-3); display: grid; place-items: center;
+  transition: transform var(--ui-duration-fast), opacity var(--ui-duration-fast);
 }
 .composer-send { background: var(--ui-primary); color: var(--ui-primary-foreground); }
 .composer-stop { border: 1px solid var(--ui-border); color: var(--ui-foreground); }
@@ -322,7 +348,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .prompt-menu-connect { flex: none; font-style: normal; font-size: 12.5px; font-weight: 500; color: var(--ui-accent); }
 @container composer (max-width: 560px) {
   .composer-tools span { display: none; }
-  .composer-tools button { min-width: 36px; justify-content: center; }
+  .composer-tools button { min-width: var(--ui-control-sm); }
   .composer-selects, .composer-actions, .composer-tools { gap: 0; }
   .composer-send, .composer-stop { margin-left: 4px; }
 }

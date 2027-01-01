@@ -357,6 +357,9 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
   // The shared clock is the row's only time source, so a held clock keeps labels still through unrelated rerenders.
   const now = useMinuteClock()
   const { tone, label } = rowState(session, sent, now)
+  // Ready rows say nothing: the time on the title line is all a quiet session has to tell.
+  const state = tone === "finished" || label === timeAgo(sent, now) ? undefined : label
+  const unseen = React.useContext(UnseenSessions).has(session.id)
   const prs = session.pullRequests?.length ?? 0
   const prState = pullRequestState(session.pullRequests)
   const PrIcon = prState ? prStates[prState].Icon : GitPullRequest
@@ -377,17 +380,19 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
         {child && tone === "working" && <LoaderCircle className="session-spinner" size={13} aria-hidden />}
         <span className="session-title">{title}</span>{linked}
         <MutedBell kind="session" id={session.id} />
-        <UnseenDot id={session.id} />
+        {/* An unread update takes the time's place, so the right edge holds one thing per row. */}
+        {unseen ? unseenDot : <time className="session-time" dateTime={session.lastUserMessage?.at ?? session.createdAt}
+          aria-label={`${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{shortTime(sent, now)}</time>}
       </span>
-      <span className="session-byline">
-        <time className="session-state" data-tone={tone} data-short={shortTime(sent, now)} dateTime={session.lastUserMessage?.at ?? session.createdAt}
-          aria-label={`${label}. ${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{label}</time>
+      {/* A session that is simply ready is one line. Only a state worth reading, or where it came from, adds a second. */}
+      {(state || session.sharedBy || prState || (session.incognito && !child) || showSlackSource) && <span className="session-byline">
+        {state && <span className="session-state" data-tone={tone}>{state}</span>}
         {session.sharedBy && <span className="session-owner" title={`Started by ${session.sharedBy}`}>Started by {session.sharedBy}</span>}
         {prState && <span className="session-prs" data-state={prState} aria-label={prLabel} title={prLabel} role="img" data-count={prs}>
           <PrIcon size={12} aria-hidden />{prs}</span>}
         {session.incognito && !child && <span className="session-source"><IncognitoIcon size={12} aria-label="Incognito" /></span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
-      </span>
+      </span>}
     </button>
     {!phone && asking.length > 0 && <button className="sidebar-session-ack" aria-label={`Acknowledge: ${title}`} title="Acknowledge"
       onClick={() => onAcknowledge(asking)}><Check size={15} aria-hidden /></button>}

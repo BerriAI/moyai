@@ -125,8 +125,10 @@ function TurnSteps({ items, draw }: { items: WorkRow["items"]; draw: (item: Tran
 function TurnWork({ row, draw }: { row: WorkRow; draw: React.ComponentProps<typeof TurnSteps>["draw"] }) {
   if (!row.items.length) return <div className="turn-work">{row.byline && <MoyaiByline />}<WorkingFor startedAt={row.startedAt!} /></div>
   const duration = row.endedAt && taskDuration(row.startedAt, row.endedAt)
+  const steps = row.items.reduce((count, item) => item.kind === "activity" ? count + item.tools.length + item.omitted : count, 0)
   return <Disclosure className="turn-work"
-    summary={<>{row.byline && <MoyaiByline />}<span>{duration ? `Worked for ${duration}` : "Worked"}</span><ChevronRight size={14} aria-hidden /></>}>
+    summary={<>{row.byline && <MoyaiByline />}<span>{duration ? `Worked for ${duration}` : "Worked"}
+      {steps > 0 && ` · ${steps} ${steps === 1 ? "step" : "steps"}`}</span><ChevronRight size={14} aria-hidden /></>}>
     {() => <TurnSteps items={row.items} draw={draw} />}
   </Disclosure>
 }

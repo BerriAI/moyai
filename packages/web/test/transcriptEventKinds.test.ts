@@ -275,7 +275,7 @@ test("once a turn is answered, its progress and tools fold into one closed 'Work
   const body = draw(events)
   const work = one(body, "details.turn-work")
   assert.equal(work.hasAttribute("open"), false)
-  assert.equal(words(one(work, ":scope > summary")), "Worked for 2m 10s")
+  assert.equal(words(one(work, ":scope > summary")), "Worked for 2m 10s · 1 step")
   // The steps are drawn when the row is opened.
   none(work, ".turn-steps")
   const steps = one(drawOpened(events), "details.turn-work > .turn-steps")

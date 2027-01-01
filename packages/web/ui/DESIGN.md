@@ -97,8 +97,8 @@ One 26px filter icon sits at the right of the search row, shown only when Recent
 
 Each session row:
 
-1. The title, 14/20 medium, one line with ellipsis, and the time right-aligned in 11px muted. Every row starts with this line so titles align regardless of source.
-2. A 12px muted byline below: the source first when there is one (Slack mark, bot, repo), then the status as a 6px dot plus the word (`Running` in accent, `Needs approval` in warning, `Failed` in danger). A sleeping session with a timer set is not finished: it says `Checks back in 10 minutes`, or the clock time or day when that is further off, in accent like working. Omit the line when there is no source and the session is simply ready.
+1. The title, 14/20 medium (never heavier, whatever the state), one line with ellipsis, and a short relative time (`2m`, `3h`, `5d`, then the date) right-aligned in 11px muted tabular numbers. Every row starts with this line so titles align regardless of source. An unread update shows a 6px accent dot where the time would be. While the row is pointed at, its pin and menu buttons take the time's place.
+2. A 12px muted byline below, only when there is something to say: the status as a 6px dot plus the word (`Working` in accent, `Needs approval` in warning, `Failed` in danger), then the source when there is one (who started it, pull requests, Slack mark). A sleeping session with a timer set is not finished: it says `Checks back in 10 minutes`, or the clock time or day when that is further off, in accent like working. A session that is simply ready has no byline and no status word: it is one 32px row. Green is not used here.
 
 The full last message stays in the row tooltip rather than a preview line, so row heights stay uniform.
 
@@ -106,7 +106,7 @@ Child sessions indent under their parent with a hairline guide on the left. Hove
 
 ### Top bar
 
-52px, no bottom border. Left: muted parent crumb, a separator, then the session title in 14px medium. Right: three 28px icon-only toggles with tooltips and `aria-pressed`: details, files and diff, Computer. Pressed is `--ui-selection` with foreground icon. A 6px dot on a toggle flags something needing attention (warning or danger). Nothing else goes in the top bar.
+52px, no bottom border. Left: muted parent crumb, a separator, then the session title in 14px medium. The title runs up to the toggles before it truncates, and with nothing docked beside the chat it starts on the reading column's left edge. A title that was cut short when it was made from the first prompt shows that prompt's first line instead. Right: three 28px icon-only toggles with tooltips and `aria-pressed`: details, files and diff, Computer. Pressed is `--ui-selection` with foreground icon. A 6px dot on a toggle flags something needing attention (warning or danger). Nothing else goes in the top bar.
 
 ### Transcript
 
@@ -114,15 +114,15 @@ One centered 736px column, 20px top padding, 18px between turns.
 
 - **User prompt**: right-aligned bubble, `--ui-secondary`, max 80% of the column, padding `10px 14px`, no border or shadow.
 - **Activity**: 13px muted summary per group of steps ("1 read, 2 commands, 2 edits") with a trailing chevron that opens each command and its output. No box.
-- **Finished turn**: everything before the answer folds into one 13px muted row, "Worked for 2m 14s", with a trailing chevron. Files and images it shared stay in view. While it runs, the steps stay open under "Working for 12s". A turn that failed or stopped without an answer never folds.
+- **Finished turn**: everything before the answer folds into one 13px muted row, 28px high, "Worked for 2m 14s · 6 steps", with the chevron right after the words. The whole width of the row opens it. The step count is the turn's tool calls and is left out when there were none; a turn with no recorded start is timed from its prompt to its answer. Files and images it shared stay in view. While it runs, the steps stay open under "Working for 12s", and the only accent is the spinner on the current step. A turn that failed or stopped without an answer never folds.
 - **Shared thread**: once anyone but the reader speaks, each other speaker gets a 28px picture in a 40px gutter and a 14px name. People are round and use their Slack picture. Moyai is an 8px-radius square, on the same line as its "Worked for" row. The reader's own messages stay on the right.
 - **Slack channel**: `#name` in accent on a 14% accent tint, linked to Slack.
 - **Agent answer**: plain text on the canvas, no bubble. Inline code on `--ui-secondary` with a 4px radius. Lists keep 6px between items.
-- **Response actions**: copy and similar icons, 16px, muted, under the answer.
+- **Response actions**: one row 8px under every finished answer: a 28px copy button, then the time it was sent in 12px muted. Earlier answers show theirs on hover.
 
 ### Composer
 
-On `--ui-background`, 1px `--ui-border`, 16px radius, 12px inset, no shadow in either mode. Placeholder is muted 14px. Bottom row: attach, Skills and Connectors on the left (labels drop to icons when the column is narrow); harness picker with logo, model picker and the send button on the right. Send is a 32px circle in `--ui-primary` with a 16px arrow; disabled it is `--ui-selection` with a muted arrow. Focus tints the border 55% toward the accent and adds a 3px accent ring at 14%.
+On `--ui-background`, 1px `--ui-border`, 16px radius, 12px inset (16px on Home), no shadow in either mode. Text and placeholder are 14px on Home and in a session alike; phones use 16px. Bottom row: attach, Skills and Connectors on the left (labels drop to icons when the column is narrow); harness picker with logo, model picker and the send button on the right. Every control in that row is 28px high. Attach is a 28px icon button with the standard hover fill. Send is a 28px circle in `--ui-primary` with a 16px arrow; disabled it is `--ui-selection` with a muted arrow. Focus tints the border 55% toward the accent and adds a 3px accent ring at 14%.
 
 ### Details card
 
@@ -164,7 +164,7 @@ The brand shows up through restraint, not decoration:
 - Bold chrome text, uppercase labels, or more than one accent hue on a screen.
 - Bordered text buttons in the top bar. Session actions belong in the details card.
 - Shadows on static cards, buttons or list rows.
-- Large type. Nothing in the session view is above 14px except headings inside an agent's answer.
+- Large type. Nothing in the session view is above 14px except headings inside an agent's answer (16px for h1 and h2, 14px below that, all 600, 20px above and 8px below). The Home heading is the one 28px line in the app.
 - Decorating empty space. An empty state is one short muted sentence and one action.
 
 ## Review a change against this doc

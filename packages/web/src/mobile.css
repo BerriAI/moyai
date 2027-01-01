@@ -55,7 +55,13 @@
     .mobile-sidebar .automation-heading small { font-size: 13px; }
     .mobile-sidebar .sidebar-session + .sidebar-session { margin-top: 0; }
     .mobile-sidebar .sidebar-session-link { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 12px; font-size: 16px; line-height: 22px; -webkit-touch-callout: none; user-select: none; }
+    /* The title, the state and the time are laid out as one row, so the time keeps the right edge. */
     .mobile-sidebar .sidebar-session-heading { flex: 1; min-width: 0; }
+    .mobile-sidebar .sidebar-session-link > .sidebar-session-heading:not(.automation-heading) { display: contents; }
+    .mobile-sidebar .sidebar-session-link .session-title { min-width: 0; }
+    .mobile-sidebar .sidebar-session-link :is(.session-time, .session-unseen) { order: 1; margin-left: 0; }
+    .mobile-sidebar .session-time { font-size: 13px; }
+    .mobile-sidebar .sidebar-session:is([data-tone="working"], [data-tone="waiting"], [data-tone="attention"], [data-tone="failed"]) .session-time { display: none; }
     .mobile-sidebar .sidebar-session .session-title { font-weight: 450; color: var(--ui-foreground); }
     .mobile-sidebar .session-byline { flex: none; max-width: 40%; }
     .mobile-sidebar .session-byline > :not(.session-state, .session-prs) { display: none; }
@@ -67,8 +73,8 @@
     /* A lone pull request is just its icon. Two or more keep the count. */
     .mobile-sidebar .session-prs[data-count="1"] { gap: 0; font-size: 0; }
     .mobile-sidebar .session-state { font-size: 13px; }
-    .mobile-sidebar .session-state[data-tone="quiet"] { font-size: 0; }
-    .mobile-sidebar .session-state[data-tone="quiet"]::after { content: attr(data-short); font-size: 13px; }
+    .mobile-sidebar .session-state::before { content: none; }
+    .mobile-sidebar .session-state[data-tone="quiet"] { display: none; }
     .mobile-sidebar .session-state:is([data-tone="working"], [data-tone="waiting"], [data-tone="attention"]) { width: 8px; height: 8px; border-radius: 50%; background: currentColor; font-size: 0; }
     .mobile-sidebar .session-children { margin-left: 20px; }
     .mobile-sidebar .session-children-toggle { padding-inline: 12px; font-size: 14px; }

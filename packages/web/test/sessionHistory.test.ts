@@ -60,7 +60,9 @@ test("nests child sessions under their parent; orphans stay top-level", () => {
   assert.match(markup, /session-children[^>]*>.*Write the API layer/s)
   assert.doesNotMatch(markup, /lucide-(message-square|git-branch)|(?:Commit|Child)</)
   assert.match(markup, /class="session-title">Build the dashboard<\/span>.*?<time[^>]*dateTime="2026-11-22T12:00:00Z"/is)
-  assert.match(markup, /session-spinner.*class="session-title">Write the API layer<\/span>.*?<time[^>]*data-tone="working"[^>]*>Working/is)
+  assert.match(markup, /session-spinner.*class="session-title">Write the API layer<\/span>.*?<span class="session-state" data-tone="working">Working/is)
+  // A session that is simply ready is one line: no status word, only the time beside the title.
+  assert.doesNotMatch(markup.split('class="session-children"')[0], /session-byline|session-state/)
   // Only the parent and the orphan appear as top-level rows (child is newer but must not lead).
   const topLevel = markup.split('class="session-children"')[0]
   assert.match(topLevel, /Build the dashboard/)

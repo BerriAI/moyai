@@ -7,7 +7,7 @@
   transition: transform 120ms, background 120ms;
 }
 :is(.composer-mic, .dictation-cancel, .dictation-stop):is(:active, [data-pressed]) { transform: scale(.93); }
-.composer-mic { color: var(--ui-muted); }
+.composer-mic { width: var(--ui-control-sm); height: var(--ui-control-sm); margin-left: var(--ui-space-2); color: var(--ui-muted); }
 .composer-mic:hover:enabled { background: var(--ui-hover); color: var(--ui-foreground); }
 .composer-mic:disabled { opacity: .5; }
 
