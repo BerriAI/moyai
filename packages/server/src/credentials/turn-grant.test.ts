@@ -153,7 +153,13 @@ test("a worker that resumes a turn with no such hook registered still holds back
     { gatewayApiKey: "", gatewayBaseUrl: "https://gateway.example" }, await next.forTurn(session, run, actor, source, []), undefined)
   assert.deepEqual(bundle.credentials.personalSecrets, {})
   assert.equal(bundle.hasPersonalSecrets, true)
-  next.turnEnded(store, run)
+  // A later resume of the same turn starts with chunks held back as well.
+  const later = broker()
+  assert.equal(later.holdsSealed(run), false)
+  await later.submittedSecrets(run)
+  assert.equal(later.holdsSealed(run), true)
+  // A worker that never read the row, and has no such hook, still drops it when the turn ends.
+  broker().turnEnded(store, run)
   for (let i = 0; i < 100 && (await saved()).length; i++) await delay(5)
   assert.deepEqual(await saved(), [])
   // A turn with no secret of any kind streams as before.

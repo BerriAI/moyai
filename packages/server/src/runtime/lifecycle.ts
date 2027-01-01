@@ -2763,7 +2763,7 @@ export class SessionOrchestrator {
       const settled = (text: string) => text.replace(/&#?\w*$/, "")
       const secrets = recovery?.submitted ? await this.credentials.submittedSecrets(run) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
-      let hasPersonalSecrets = false
+      let hasPersonalSecrets = this.credentials.holdsSealed(run)
       let progressDeadline: number | undefined
       // A resumed turn cannot tell whether the original request carried personal
       // secrets, so it assumes so whenever the principal has any.
