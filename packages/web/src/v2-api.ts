@@ -191,10 +191,33 @@ export class ApiError extends Error {
   }
 }
 
+// The checkouts each session last reported. The details card reads them before Files opens, so Files can ask for
+// the changes at once instead of waiting for the list a second time.
+const knownCheckouts = new Map<string, { asked: number; repositories: SessionGitStatus["repositories"] }>()
+let checkoutReads = 0
+
+/** A workspace that is briefly not ready answers 409. One more try a moment later usually finds it ready. */
+async function onceMoreWhenUnready<T>(load: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  try {
+    return await load()
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 409) throw error
+    signal?.throwIfAborted()
+    await new Promise(resolve => setTimeout(resolve, 250))
+    signal?.throwIfAborted()
+    return load()
+  }
+}
+
 // One key per set of attached files, so resending a message never sends them twice.
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await send(path, init)).json() as Promise<T>
+}
+
+/** `conditional` lets a request that names what the caller already holds come back as a 304. */
+async function send(path: string, init?: RequestInit, conditional = false): Promise<Response> {
   // A read the page already started while this script was downloading is not sent twice.
   const early = init?.method === undefined && init?.body === undefined ? takeBootRequest(path) : undefined
   const res = (early && await early) ?? await fetch(path, {
@@ -205,13 +228,20 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   })
+  if (res.status === 401) heldSessionList = undefined
   if (res.status === 401 && !signingOut) window.dispatchEvent(new Event("moyai-session-ended"))
-  if (!res.ok) {
+  if (!res.ok && !(conditional && res.status === 304)) {
     const body = await res.json().catch(() => ({}))
     throw new ApiError((body as { error?: string }).error ?? `Request failed (${res.status})`, res.status)
   }
-  return res.json() as Promise<T>
+  return res
 }
+
+type SessionList = { sessions: Session[]; folders: SessionFolder[]; sharedPending?: string[] }
+// The last whole list the server sent, with its tag. An unchanged list comes back as a 304, not as the list again.
+// It is dropped when the sign-in ends, so one person's list is not kept for the next.
+let heldSessionList: { etag: string; list: SessionList } | undefined
+let sessionRowsServed = true
 
 function slackChanged<T>(result: T) {
   window.dispatchEvent(new Event("moyai-slack-changed"))
@@ -235,6 +265,8 @@ export const api = {
   changeSecret: (name: string, value: string | null) =>
     req<{ ok: true }>("/api/settings/secrets", { method: "PUT", body: JSON.stringify({ name, value }) }),
   authConfig: (signal?: AbortSignal) => req<AuthOptions>("/api/auth/config", { signal }),
+  /** Who is signed in, read again while the app is open. A login that ended is sent to sign-in, as for any other request. */
+  me: (signal?: AbortSignal) => req<Record<string, unknown> & { user: object }>("/api/me", { signal }),
   setup: (body: { name: string; email: string; password: string }) =>
     req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST", body: JSON.stringify(body) }),
   claimAdmin: () => req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST" }),
@@ -401,25 +433,44 @@ export const api = {
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
     req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
-  listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[]; sharedPending?: string[] }>("/api/sessions"),
-  getSession: (id: string, metadataOnly = false) =>
+  listSessions: async (): Promise<SessionList> => {
+    const held = heldSessionList
+    const res = await send("/api/sessions", held && { headers: { "if-none-match": held.etag } }, true)
+    if (res.status === 304 && held) return held.list
+    const list = await res.json() as SessionList
+    const etag = res.headers.get("etag")
+    heldSessionList = etag ? { etag, list } : undefined
+    return list
+  },
+  /**
+   * Only the named rows of the list. A server that predates this sends the whole list, without `partial`.
+   * Once it has, rows are not asked for again, so that server is not sent two whole-list requests per change.
+   */
+  listSessionRows: async (ids: readonly string[]): Promise<{ sessions: Session[]; partial?: boolean }> => {
+    if (!sessionRowsServed) return { sessions: [] }
+    const rows = await req<{ sessions: Session[]; partial?: boolean }>(`/api/sessions?ids=${ids.map(encodeURIComponent).join(",")}`)
+    sessionRowsServed = rows.partial === true
+    return rows
+  },
+  getSession: (id: string, metadataOnly = false, signal?: AbortSignal) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
-      `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
+      `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`, { signal },
     ),
   sessionGit: async (id: string, signal?: AbortSignal) => {
-    const load = () => req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal })
-    try {
-      return await load()
-    } catch (error) {
-      if (!(error instanceof ApiError) || error.status !== 409) throw error
-      signal?.throwIfAborted()
-      await new Promise(resolve => setTimeout(resolve, 250))
-      signal?.throwIfAborted()
-      return load()
+    const load = async () => {
+      const asked = ++checkoutReads
+      const status = await req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal })
+      // The card and Files can read at the same time. An answer to the earlier question must not replace a later one.
+      if ((knownCheckouts.get(id)?.asked ?? 0) < asked) knownCheckouts.set(id, { asked, repositories: status.repositories })
+      return status
     }
+    return onceMoreWhenUnready(load, signal)
   },
-  sessionGitChanges: (id: string, path: string, signal?: AbortSignal) =>
-    req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }),
+  /** The checkouts from the last Git status read for this session, if there were any. They can be out of date. */
+  knownCheckouts: (id: string) => knownCheckouts.get(id)?.repositories.length ? knownCheckouts.get(id)!.repositories : undefined,
+  // Files asks for the changes beside the checkouts, not after them, so this read meets an unready workspace too.
+  sessionGitChanges: (id: string, path: string, signal?: AbortSignal) => onceMoreWhenUnready(() =>
+    req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }), signal),
   sessionGitPatch: async (id: string, path: string, file: string, from?: string, signal?: AbortSignal) => {
     const res = await fetch(`/api/sessions/${id}/git/patch?${new URLSearchParams({ path, file, ...(from === undefined ? {} : { from }) })}`, { signal })
     if (!res.ok) {
@@ -715,14 +766,18 @@ export const api = {
 
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed"
 
+/**
+ * Follows the session list. Each change names the rows that changed, or null when the whole list has to
+ * be loaded again. A server that predates signals sends the whole list in every frame, which reads as null.
+ */
 export function subscribeSessions(
-  onSessions: (sessions: Session[]) => void,
+  onChanged: (ids: string[] | null) => void,
   onStateChange?: (state: StreamState) => void,
 ): () => void {
   let closedByCaller = false
   let openedOnce = false
   onStateChange?.("connecting")
-  const es = new EventSource("/api/sessions/stream")
+  const es = new EventSource("/api/sessions/stream?signal=1")
   es.onopen = () => {
     if (closedByCaller) return
     openedOnce = true
@@ -739,8 +794,9 @@ export function subscribeSessions(
   es.onmessage = (msg) => {
     if (closedByCaller) return
     try {
-      const data = JSON.parse(msg.data) as { sessions?: unknown }
-      if (Array.isArray(data?.sessions)) onSessions(data.sessions as Session[])
+      const data = JSON.parse(msg.data) as { sessions?: unknown; changed?: unknown }
+      if (Array.isArray(data?.changed) && data.changed.every(id => typeof id === "string")) onChanged(data.changed)
+      else if (data?.changed === "all" || Array.isArray(data?.sessions)) onChanged(null)
     } catch {
       // ignore malformed frames
     }

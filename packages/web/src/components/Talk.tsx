@@ -4,6 +4,7 @@ import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
 import { closeMicrophone, openMicrophone } from "./microphone"
 import type { SessionTimeline } from "./sessionTimeline"
+import { holdSpeech } from "./talkHold"
 import type { TalkTurn } from "@moyai/shared"
 import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, talkBatches, talkSaid, talkSent, talkSettled, talkUnheard, unheardTurns, type Said, type TalkPhase } from "./talkEvents"
 import { talkLive, talkOpening, talkUpdate, type TalkTold } from "./talkEvents"
@@ -14,12 +15,18 @@ interface Call {
   events: RTCDataChannel
   speaker: HTMLAudioElement
   mic?: MediaStream
+  /** Keeps what is said before the line is up, and sends it once it is. */
+  hold?: Awaited<ReturnType<typeof holdSpeech>>
   /** The voice, once the model sends it. */
   voice?: MediaStream
   meter?: AudioContext
   frame?: number
   /** Says so when the line is taking unusually long to open. */
   slow?: number
+  /** What was said before the line was up has not been answered yet, so news waits. */
+  unanswered?: boolean
+  /** Stops waiting for that answer, some time after the last of those words was sent. */
+  due?: number
   /** Muted before the microphone arrived, so it starts muted. */
   muted: boolean
   /** Gives up the request for a line when the call ends first, so a tap taken back does not open one. */
@@ -76,8 +83,10 @@ const speak = { type: "response.create" }
 interface TalkState {
   /** A call is live from the tap. It is "connecting" only when the line is unusually slow to open. */
   phase: "off" | "connecting" | TalkPhase
-  /** The line to the model is up. Nothing said before that reaches it, so only then does it say it is listening. */
+  /** The line to the model is up. */
   up: boolean
+  /** What is said before the line is up is being kept for it, so it is already listening. */
+  kept: boolean
   /** True once the microphone is on the line, false when the browser gave none. The voice still reads answers aloud. */
   mic?: boolean
   muted: boolean
@@ -88,7 +97,7 @@ interface TalkState {
   error: string
 }
 
-const off: TalkState = { phase: "off", up: false, muted: false, sending: 0, silent: false, error: "" }
+const off: TalkState = { phase: "off", up: false, kept: false, muted: false, sending: 0, silent: false, error: "" }
 
 interface TalkOptions {
   /** The session being spoken with. None on Home, where the first request starts one. */
@@ -264,7 +273,9 @@ export function useTalk(options: TalkOptions) {
     call.current = null
     if (current.frame) cancelAnimationFrame(current.frame)
     clearTimeout(current.slow)
+    clearTimeout(current.due)
     current.asking.abort()
+    try { current.hold?.close() } catch {}
     // The microphone comes off the line before it is given back, since the line can stay open a moment for the
     // person's last words and the same microphone may be handed to the next call or to dictation meanwhile.
     if (current.mic) {
@@ -334,7 +345,11 @@ export function useTalk(options: TalkOptions) {
 
   const hear = (current: Call, event: unknown) => {
     const type = (event as { type?: unknown } | null)?.type
-    if (type === "response.created") current.replying = true
+    if (type === "response.created") {
+      current.replying = true
+      current.unanswered = false
+      clearTimeout(current.due)
+    }
     if (type === "response.done") current.replying = false
     const actions = talkActions(event)
     // Counted before any is handled, so a quick answer to one call cannot ask for speech while another is open.
@@ -439,6 +454,12 @@ export function useTalk(options: TalkOptions) {
       // The line is offered with room for the microphone before there is one, so neither the browser's question nor
       // a slow microphone holds up the call. It joins the line when it arrives.
       const line = peer.addTransceiver("audio", { direction: "sendrecv" })
+      // One track after another, so the one asked for last is the one the line ends up sending. A call that has
+      // ended took the microphone off its line, and nothing waiting here puts it back.
+      let sent: Promise<unknown> = Promise.resolve()
+      const send = (track: MediaStreamTrack) => (sent = sent.catch(() => {}).then(() => call.current === current ? line.sender.replaceTrack(track) : undefined))
+      // The microphone is here but the hold for it is still being made.
+      let making = false
       void openMicrophone().catch(() => undefined).then(async mic => {
         if (call.current !== current) return mic && closeMicrophone(mic)
         current.mic = mic
@@ -446,9 +467,46 @@ export function useTalk(options: TalkOptions) {
         if (!track) return setState(now => ({ ...now, mic: false }))
         track.enabled = !current.muted
         try { follow(current) } catch {}
-        await line.sender.replaceTrack(track)
+        // Until the line is up nothing said would reach the model. It is kept, and sent once the line is there.
+        making = true
+        // Nothing is kept for someone who is muted.
+        const hold = meter && !current.muted && current.events.readyState !== "open" ? await holdSpeech(meter, mic!) : undefined
+        making = false
+        if (call.current !== current) return hold?.close()
+        // The line came up meanwhile, or they muted, so there is nothing to keep.
+        if (current.events.readyState === "open" || current.muted) hold?.close()
+        else current.hold = hold
+        const kept = current.hold
+        if (kept) {
+          // The microphone's own track takes over once nothing is kept any more: everything was sent, or the hold
+          // stopped, which can be before the line is up. The hold is only closed once that track is on the line,
+          // since until then the hold's track is what carries the person.
+          void kept.live.then(async () => {
+            if (call.current !== current || current.hold !== kept) return
+            await send(track)
+            // The call may have ended while the track was changing, and another begun.
+            if (call.current !== current || current.hold !== kept) return
+            try { kept.close() } catch {}
+            current.hold = undefined
+            setState(now => ({ ...now, kept: false }))
+          }).catch(() => {
+            // A microphone that cannot be put back on the line is let go with its hold, and the call says so.
+            if (call.current !== current || current.hold !== kept) return
+            current.hold = undefined
+            try { kept.close() } catch {}
+            for (const track of current.mic?.getTracks() ?? []) track.stop()
+            setState(now => ({ ...now, mic: false, kept: false }))
+          })
+          // A hold whose track cannot join the line is dropped for the microphone's own. If that cannot join either,
+          // there is no microphone on the call.
+          await send(kept.track).catch(() => {
+            current.hold = undefined
+            try { kept.close() } catch {}
+            return send(track)
+          })
+        } else await send(track)
         if (call.current !== current) return
-        setState(now => ({ ...now, mic: true }))
+        setState(now => ({ ...now, mic: true, kept: Boolean(current.hold) }))
         // Some browsers only play a voice that arrived before the microphone once there is one.
         if (speaker.srcObject) void speaker.play().then(() => {
           if (call.current === current) setState(now => ({ ...now, silent: false }))
@@ -486,7 +544,37 @@ export function useTalk(options: TalkOptions) {
         // The call carries on where the session is, so there is no greeting: the orb shows it can hear. Only news
         // is spoken, which is whatever happened while the call was connecting.
         inform(true)
-        brief()
+        const hold = current.hold
+        const [track] = current.mic?.getAudioTracks() ?? []
+        // A line that comes up while the hold is being made gets the microphone at once, not when the hold is ready.
+        if (making && track) void send(track).catch(() => {})
+        if (!hold) return brief()
+        // Someone who spoke before the line was up is answered first, not told news over their own words. So no
+        // news is spoken until the hold has said whether they did. A hold that does not say is not waited for.
+        current.replying = true
+        // It lets go once its track is on the line, so the start of what it kept is not played to nobody.
+        // A hold that was closed meanwhile cannot say, and counts as nobody having spoken.
+        void sent.catch(() => {}).then(() => Promise.race([hold.release(), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 250))])).catch(() => false).then(spoke => {
+          if (call.current !== current) return
+          if (spoke) {
+            // The news waits for the answer to what they said, as it does for any reply. The wait is counted from
+            // the last of their words, which the hold is still sending. If no answer starts, it is said anyway.
+            current.unanswered = true
+            void hold.live.then(() => {
+              if (call.current !== current || !current.unanswered) return
+              current.due = window.setTimeout(() => {
+                if (call.current !== current || !current.unanswered) return
+                current.replying = current.unanswered = false
+                flush(current)
+              }, 5000)
+            })
+          } else {
+            // News that arrived while the hold was deciding was held back with the rest, and is said now.
+            current.replying = false
+            flush(current)
+          }
+          brief()
+        })
       }
       await peer.setLocalDescription(await peer.createOffer())
       const { sdp } = await api.talk(sessionId, peer.localDescription?.sdp ?? "", current.asking.signal)
@@ -499,6 +587,16 @@ export function useTalk(options: TalkOptions) {
   const mute = () => setState(now => {
     const muted = !now.muted
     if (call.current) call.current.muted = muted
+    // Muting lets go of what was being kept, so it is not sent later when they unmute. Closing the hold hands the
+    // line back to the microphone's own track, which is now off.
+    if (muted) try { call.current?.hold?.close() } catch {}
+    // Words that were dropped that way get no answer, so news stops waiting for one.
+    const current = call.current
+    if (muted && current?.unanswered) {
+      clearTimeout(current.due)
+      current.replying = current.unanswered = false
+      flush(current)
+    }
     for (const track of call.current?.mic?.getAudioTracks() ?? []) track.enabled = !muted
     return { ...now, muted }
   })
@@ -581,8 +679,9 @@ const words = { connecting: "Connecting…", speaking: "Speaking", working: "Wor
  */
 export function TalkStage({ talk, size }: { talk: Talk; size: "large" | "small" }) {
   if (!talk.on) return talk.error ? <p className="talk-failed" role="alert">{talk.error}</p> : null
-  const word = talk.phase === "connecting" ? words.connecting : talk.phase === "speaking" ? words.speaking
-    : talk.up && talk.working ? words.working : talk.mic === false ? words.noMic : talk.muted ? words.muted : talk.up && talk.mic ? words.listening : "\u00a0"
+  // A slow line is not named while what is said is being kept for it: the call is already listening.
+  const word = talk.phase === "connecting" && !(talk.mic && talk.kept) ? words.connecting : talk.phase === "speaking" ? words.speaking
+    : talk.up && talk.working ? words.working : talk.mic === false ? words.noMic : talk.muted ? words.muted : talk.mic && (talk.up || talk.kept) ? words.listening : "\u00a0"
   const line = talk.error
     || (talk.phase !== "connecting" && talk.mic === false ? "Allow the microphone to speak. Answers are still read aloud." : "")
   return (

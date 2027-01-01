@@ -47,11 +47,15 @@ import {
   openCreatedSession, openSessionTranscript, recordInterruptedRun, applySavedChange, fromSlack, keepSessionChoice, messageModel, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
+import { afterPaint, SessionDetailPrefetch } from "./sessionTranscript"
+import { sessionPress } from "./components/SessionHistory"
 import { defaultRoute, routeTabId, useAppRoute, type AppRoute, type SettingsRoute, type SettingsSection } from "./routing"
 import { NavTabView } from "./builtInTabs"
 import { navTab } from "./navTab"
 import { appRouteUrl, canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { usePageUsage } from "./pageUsage"
+// Listed before any plugin loads, so the built-in sections keep their places in Settings.
+import "./builtInSettingsSections"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { desktop, readDesktopRequest, UnseenSessions, useDesktopApp } from "./desktop"
@@ -61,11 +65,11 @@ import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
 import { afterStartupList, runStartupFetches } from "./startup"
-import { keepPendingSessions, keepUnchanged, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
+import { followSessionList, keepPendingSessions, keepUnchanged, listRequestSettled, ownSessionIds, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, preloadChunk, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
-import { loadMarkdown } from "./components/LazyMarkdown"
+import { loadMarkdown, warmMarkdownIn } from "./components/LazyMarkdown"
 import { lazyChunk } from "./lazyChunk"
 import { installPressFeedback } from "./press"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
@@ -277,6 +281,7 @@ function App({ account, onAccountChange }: {
   }, [])
   const [models, setModels] = React.useState<ModelItem[]>([])
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
+  const gatewayWasConnected = React.useRef(account?.gatewayConnected)
   const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
   const accountId = account?.id
   const onHarnessCatalogLoaded = React.useCallback((result: Awaited<ReturnType<typeof api.harnesses>>) => {
@@ -337,9 +342,6 @@ function App({ account, onAccountChange }: {
         const { gatewayConnected, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl } = await response.json() as Partial<GatewayAccount>
         if (!current || !gatewayConnected) return
         onAccountChange({ gatewayConnected, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl })
-        // What was loaded without a gateway is stale too: models and voices.
-        setGatewayRevision(new Date().toISOString())
-        setSpeechRevision(revision => revision + 1)
       } catch { /* Keep the current state if the check fails. */ }
     }
     void check()
@@ -355,6 +357,20 @@ function App({ account, onAccountChange }: {
     setProfileFailure(undefined)
   }
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
+  // A row about to be opened asks for its session before the click lands. The open session and one kept from a
+  // visit need no full request, and a press on either still ends the request an earlier press left running.
+  const sessionPrefetch = React.useMemo(() => new SessionDetailPrefetch((id: string, signal) => api.getSession(id, false, signal)), [accountId])
+  React.useEffect(() => {
+    const press = {
+      start: (id: string) => id !== activeSessionIdRef.current && !transcriptCache.keep(id) ? sessionPrefetch.start(id) : sessionPrefetch.cancel(),
+      cancel: (id: string) => sessionPrefetch.cancel(id),
+    }
+    sessionPress.current = press
+    return () => {
+      sessionPrefetch.cancel()
+      if (sessionPress.current === press) sessionPress.current = null
+    }
+  }, [transcriptCache, sessionPrefetch])
   const [sessionError, setSessionError] = React.useState("")
   const pinningSessionsRef = React.useRef(new Set<string>())
   const [feedbackNotice, setFeedbackNotice] = React.useState("")
@@ -467,6 +483,8 @@ function App({ account, onAccountChange }: {
 
   const canManageGateway = Boolean(account?.permissions?.includes("gateway.manage"))
   function applyGatewaySettings(settings: GatewaySettingsView) {
+    // The models and voices are asked for again right here, so the account saying it is connected need not do it.
+    gatewayWasConnected.current = Boolean(settings.url)
     setSpeechRevision(revision => revision + 1)
     setGatewayRevision(settings.updatedAt)
     onAccountChange({
@@ -497,13 +515,20 @@ function App({ account, onAccountChange }: {
 
   const lastAppliedSessionsGeneration = React.useRef(0)
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
+  // True while the list stream is open. It reports every change to this person's own sessions, so their
+  // events do not have to reload the list.
+  const sessionListLive = React.useRef(false)
 
   const sharedRetry = React.useRef<number | undefined>(undefined)
   React.useEffect(() => () => window.clearTimeout(sharedRetry.current), [])
 
+  // Settles when the newest whole-list request has, so a row refresh can land after it, on rows that list holds.
+  const sessionListOut = React.useRef<Promise<unknown>>(Promise.resolve())
+  // The rows the list stream speaks for: this person's own. A teammate's shared session is not among them.
+  const ownSessions = React.useRef<ReadonlySet<string>>(new Set())
   const refreshSessions = React.useCallback(
     (accept: () => boolean = () => true) =>
-      refreshRecentSessions(
+      sessionListOut.current = refreshRecentSessions(
         () => api.listSessions(),
         recentSessionsGeneration,
         accept,
@@ -512,6 +537,7 @@ function App({ account, onAccountChange }: {
           setFolders(previous => keepSame(previous, nextFolders))
           setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
+          ownSessions.current = ownSessionIds(nextSessions)
           // A session that comes back unchanged in a list that changed keeps its identity too, so its row is not built again.
           setSessions(previous => keepUnchanged(previous, keepPendingSessions(previous, nextSessions, pending)))
           window.clearTimeout(sharedRetry.current)
@@ -582,24 +608,39 @@ function App({ account, onAccountChange }: {
       if (cancelled) return
       clearRetry()
       const requiredGeneration = recentSessionsGeneration.current + 1
+      // A request that was overtaken retries only if the newer one did not bring the list up to date.
+      const retryIfBehind = async () => {
+        const list = { applied: lastAppliedSessionsGeneration, out: sessionListOut }
+        if (await sessionListBehind(requiredGeneration, list)) scheduleRetry(requiredGeneration)
+      }
       void refreshSessions(() => !cancelled).then(
-        () => {
-          if (lastAppliedSessionsGeneration.current < requiredGeneration) {
-            scheduleRetry(requiredGeneration)
-          }
-        },
+        retryIfBehind,
         (error) => {
           if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return
-          scheduleRetry(requiredGeneration)
+          return retryIfBehind()
         },
       )
     })
+    const listChanged = followSessionList({
+      // A whole-list request that is still out goes first, so this one names its answer and costs a 304
+      // unless the list changed, instead of a second download beside it. The next change waits for this one.
+      refreshAll: async () => {
+        await listRequestSettled(sessionListOut)
+        syncSessionsFromStream()
+        return sessionListOut.current
+      },
+      refreshRows: (ids, wanted) => refreshSessionRows(api.listSessionRows, ids, {
+        issued: recentSessionsGeneration, applied: lastAppliedSessionsGeneration, out: sessionListOut,
+        has: id => ownSessions.current.has(id),
+      }, () => !cancelled && wanted(), rows => setSessions(previous => replaceSessionRows(previous, rows))),
+    })
     const unsubscribeSessions = typeof EventSource === "undefined"
       ? undefined
-      : subscribeSessions(syncSessionsFromStream)
+      : subscribeSessions(ids => void listChanged(ids), state => { sessionListLive.current = state === "open" })
     return () => {
       cancelled = true
       onSessionsAppliedRef.current = null
+      sessionListLive.current = false
       clearRetry()
       unsubscribeSessions?.()
     }
@@ -671,7 +712,9 @@ function App({ account, onAccountChange }: {
           if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
         })
       },
-      () => refreshSessions().catch(() => {}),
+      // The list stream reports this person's own rows. A shared session's changes wake its owner's stream,
+      // not this one, so for those, and without the stream, the whole list is loaded as before.
+      () => sessionListLive.current && ownSessions.current.has(activeSessionId) ? Promise.resolve() : refreshSessions().catch(() => {}),
     ), () => cancelled)
 
     const initial = newSession.current
@@ -682,7 +725,16 @@ function App({ account, onAccountChange }: {
       cache: transcriptCache,
       initial: initial?.session.id === activeSessionId ? initial : undefined,
       revision: { issued: sessionRefreshRef, applied: appliedSessionRevision },
-      getSession: api.getSession,
+      getSession: (id, metadataOnly) => {
+        const asked = !metadataOnly && sessionPrefetch.take(id)
+        if (!asked) return api.getSession(id, metadataOnly)
+        // The request a press started may already have its answer. The tap is drawn first, as on any other open.
+        const painted = afterPaint()
+        return asked.then(async detail => {
+          await painted
+          return detail
+        })
+      },
       subscribe: subscribeSessionEvents,
       requestFrame: frames.request,
       cancelFrame: frames.cancel,
@@ -786,9 +838,11 @@ function App({ account, onAccountChange }: {
       cancelled = true
       clearTimeout(terminalRetryTimer)
       transcriptRef.current = null
+      // However the next session was opened, its kept transcript must not be the one this close pushes out.
+      if (activeSessionIdRef.current) transcriptCache.keep(activeSessionIdRef.current)
       transcript.close()
     }
-  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, changed, accountId])
+  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, sessionPrefetch, changed, accountId])
 
   React.useEffect(() => {
     transcriptRef.current?.present(project)
@@ -1034,6 +1088,15 @@ function App({ account, onAccountChange }: {
   // Asked again after an admin names a model or the gateway connection changes.
   const [speechRevision, setSpeechRevision] = React.useState(0)
   const speech = useSpeech(accountId, speechRevision)
+  // However the account learns that a gateway was connected, what was loaded without one is stale: models and voices.
+  const gatewayConnected = account?.gatewayConnected
+  React.useEffect(() => {
+    if (gatewayWasConnected.current === false && gatewayConnected) {
+      setGatewayRevision(new Date().toISOString())
+      setSpeechRevision(revision => revision + 1)
+    }
+    gatewayWasConnected.current = gatewayConnected
+  }, [gatewayConnected])
   // The call lives here, above the page, so it carries over from Home into the session its first request starts.
   const opened = activeSession?.id === activeSessionId ? activeSession : null
   // A bot speaks for itself and a teammate's session belongs to its owner, so only Home and a person's own session can be spoken with.
@@ -1507,6 +1570,7 @@ const chunkReloadDeps: ChunkReloadDeps = {
   build: import.meta.url,
 }
 installChunkReloadHandlers(window, chunkReloadDeps)
+warmMarkdownIn(window)
 installPressFeedback(window)
 
 // Opening a Slack link over an existing home tab changes only the fragment.

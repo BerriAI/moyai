@@ -709,7 +709,7 @@ it("enables Admin MCP by default and enforces live opt-out and personal grants",
   const paths: string[] = []
   t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
     if (url === issuer + "/token") return Response.json(token)
-    if (url === issuer + "/model/info") return Response.json({ data: [] })
+    if (url === issuer + "/model/info" || url === issuer + "/v1/models") return Response.json({ data: [] })
     paths.push(url)
     const headers = new Headers(init?.headers)
     assert.equal(headers.get("x-mcp-servers"), null)
