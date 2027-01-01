@@ -233,15 +233,19 @@ async function* harnessTurn(
       if (failure) throw failure
     }
   } finally {
-    process.off("exit", onExit)
-    for (const name of PARENT_SIGNALS) process.off(name, onSignal)
     stopped = true
     drained()
     connection.close()
-    // Ask the whole group to stop, give it a moment, then force whatever is left.
-    signal("SIGTERM")
-    await Promise.race([gone, delay(EXIT_GRACE_MS, undefined, { ref: false })])
-    signal("SIGKILL")
-    await gone
+    try {
+      // Ask the whole group to stop, give it a moment, then force whatever is left.
+      signal("SIGTERM")
+      await Promise.race([gone, delay(EXIT_GRACE_MS, undefined, { ref: false })])
+      signal("SIGKILL")
+      await gone
+    } finally {
+      // Kept until here, so an interrupt during the wait above still stops the harness.
+      process.off("exit", onExit)
+      for (const name of PARENT_SIGNALS) process.off(name, onSignal)
+    }
   }
 }
