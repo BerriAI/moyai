@@ -169,6 +169,24 @@ test("a throwing error reporter does not fail runAfter", async () => {
   assert.equal(nextRan, true);
 });
 
+test("an async error reporter that rejects leaves no unhandled rejection", async () => {
+  const runner = new HookRunner<Payloads>({ onAfterError: async () => { throw new Error("reporter down"); } });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (error: unknown) => unhandled.push(error);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let nextRan = false;
+    runner.after("turn", () => { throw new Error("bad"); });
+    runner.after("turn", () => { nextRan = true; });
+    await runner.runAfter("turn", { prompt: "hi" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(nextRan, true);
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
 test("bad registrations are rejected", () => {
   const { runner } = collect();
   assert.throws(() => runner.before("turn", () => {}, { timeoutMs: 0 }), RangeError);

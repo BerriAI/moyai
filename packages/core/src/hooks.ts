@@ -117,11 +117,12 @@ export class HookRunner<P extends HookPayloads = HookPayloads> {
     for (const entry of [...this.afterHooks[checkPoint(point)]]) {
       const outcome = await settle(entry, payload);
       if (outcome.ok) continue;
+      // A broken reporter must not fail the turn either, whether it throws or
+      // returns a promise that rejects.
       try {
-        this.onAfterError({ point, hook: entry.name, reason: outcome.reason, error: outcome.error });
-      } catch {
-        // A broken reporter must not fail the turn either.
-      }
+        const reported: unknown = this.onAfterError({ point, hook: entry.name, reason: outcome.reason, error: outcome.error });
+        void Promise.resolve(reported).catch(() => {});
+      } catch {}
     }
   }
 
