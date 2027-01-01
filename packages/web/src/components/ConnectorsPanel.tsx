@@ -12,6 +12,7 @@ import "./integrations.css"
 import { CatalogDetail, CatalogSection, authLabel, useCatalogInstall } from "./ConnectorCatalog"
 import { connectorKey } from "@moyai/shared"
 import { filterInstalled } from "../connectorCatalog"
+import { canSignInHere, connectorStartPath, useConnectorSignIn } from "./useConnectorSignIn"
 
 const MCP_DOCS = "https://docs.litellm.ai/docs/mcp"
 // Registry URLs can contain credentials. Show their host without echoing secrets.
@@ -77,8 +78,20 @@ export function ConnectorsPanel({
   }, [dialog, toolsLoading, selectedServer])
   const canSaveKey = actions?.includes("disconnect")
   const connectionLink = (server: GatewayMcpServer) => server.authStatus && server.authStatus !== "connected"
-    ? `/api/integrations/connectors/${encodeURIComponent(server.id)}/oauth/start`
+    ? connectorStartPath(server.id)
     : connectUrl
+  // Sign in beside the page. A blocked window leaves the link to open in a tab as before.
+  const signIn = useConnectorSignIn((serverId, connected) => {
+    const name = mcps.find(server => server.id === serverId)?.name
+    if (connected && name) setNotice(`${name} connected. Type @${name} in chat to use it.`)
+    setSelectedId(null)
+    void refreshTools()
+  })
+  const signInHere = (server: GatewayMcpServer) => (event: React.MouseEvent) => {
+    if (canSignInHere(server) && signIn.start(server.id)) event.preventDefault()
+  }
+  const connectLabel = (server: GatewayMcpServer) => signIn.pending === server.id ? "Waiting for sign-in…"
+    : server.userConnection === "needed" ? "Connect" : "Connected"
   const canSetUp = actions?.includes("update")
   const setUp = (server: GatewayMcpServer) => { setSelectedId(server.id); show("setup") }
   const [gatewayGuideOpen, setGatewayGuideOpen] = React.useState(false)
@@ -150,8 +163,9 @@ export function ConnectorsPanel({
             ? <button className="integration-connect" data-state="needed" onClick={() => setUp(server)}>Set up</button>
             : <span className="integration-connect" data-state="needed">Waiting on admin</span>
             : server.byok && canSaveKey ? <button className="integration-connect" onClick={() => setSelectedId(server.id)}>{server.userConnection === "connected" ? "Connected" : "Connect"}</button> : server.userConnection && (connectionLink(server)
-            ? <a className="integration-connect" data-state={server.userConnection} href={connectionLink(server)} target="_blank" rel="noreferrer">
-              {server.userConnection === "needed" ? "Connect" : "Connected"}<ExternalLink size={13} /></a>
+            ? <a className="integration-connect" data-state={server.userConnection} href={connectionLink(server)} target="_blank" rel="noreferrer"
+              aria-busy={signIn.pending === server.id} onClick={signInHere(server)}>
+              {connectLabel(server)}{!canSignInHere(server) && <ExternalLink size={13} />}</a>
             : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
         </div>)}
         {!visibleServers.length && !toolsError && <p className="management-muted" role="status">
@@ -183,8 +197,9 @@ export function ConnectorsPanel({
             {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>}
           {selectedServer?.needsOAuthClient ? canSetUp && <Button onClick={() => setUp(selectedServer)}>Set up</Button>
             : selectedServer?.userConnection && !(canSaveKey && selectedServer.byok) && connectionLink(selectedServer) && <Button asChild>
-            <a href={connectionLink(selectedServer)} target="_blank" rel="noreferrer">
-              {selectedServer.userConnection === "needed" ? "Connect account" : "Manage connection"}<ExternalLink /></a></Button>}
+            <a href={connectionLink(selectedServer)} target="_blank" rel="noreferrer" onClick={signInHere(selectedServer)}>
+              {selectedServer.userConnection === "needed" ? "Connect account" : "Manage connection"}
+              {!canSignInHere(selectedServer) && <ExternalLink />}</a></Button>}
         </>}>
         {selectedServer && <div className="integration-details">
           {selectedServer.needsOAuthClient ? <ErrorNotice>

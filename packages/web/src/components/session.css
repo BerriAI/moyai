@@ -317,6 +317,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .prompt-menu button span { display: flex; gap: 12px; align-items: baseline; flex: 1; min-width: 0; }
 .prompt-menu strong, .prompt-menu small { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .prompt-menu strong { flex: none; max-width: 75%; color: var(--ui-foreground); }
+.prompt-menu-connect { flex: none; font-style: normal; font-size: 12.5px; font-weight: 500; color: var(--ui-accent); }
 @container composer (max-width: 560px) {
   .composer-tools span { display: none; }
   .composer-tools button { min-width: 36px; justify-content: center; }

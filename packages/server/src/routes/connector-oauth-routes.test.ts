@@ -271,6 +271,9 @@ describe("connector OAuth routes", () => {
     assert.equal(callback.statusCode, 200)
     assert.match(callback.body, /Linear connected/)
     assert.match(callback.body, /href="https:\/\/moyai\.example\.test\/connectors">Back to Connectors/)
+    // The sign-in window tells the Moyai tab that opened it, then closes itself.
+    assert.match(callback.body, /new BroadcastChannel\("moyai-connector"\)\.postMessage\(\{serverId:"linear-1"\}\)/)
+    assert.match(callback.body, /window\.close\(\)/)
     assert.equal(state.exchanges[0]?.get("code"), "code-1")
     assert.equal(state.exchanges[0]?.get("grant_type"), "authorization_code")
     assert.ok(state.exchanges[0]?.get("code_verifier"))
@@ -283,6 +286,7 @@ describe("connector OAuth routes", () => {
     const replay = await call("GET",
       `/api/integrations/connectors/oauth/callback?code=code-1&state=${encodeURIComponent(sealedState)}`, admin)
     assert.match(replay.body, /already used/)
+    assert.doesNotMatch(replay.body, /BroadcastChannel/)
     assert.equal(state.exchanges.length, 1)
   })
 

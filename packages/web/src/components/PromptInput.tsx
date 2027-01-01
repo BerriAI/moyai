@@ -17,6 +17,7 @@ import { matchSlashCommands } from "./composerState"
 import { ConnectorIcon, type MessageDraft } from "./Mention"
 import { $appendText, $readDraft, $writeDraft, MentionNode } from "./MentionNode"
 import { useMcpCatalog } from "./useMcpCatalog"
+import { canSignInHere, useConnectorSignIn } from "./useConnectorSignIn"
 import { useSkillCatalog } from "./useSkillCatalog"
 
 function $trigger() {
@@ -110,6 +111,8 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   const items = slash ? page?.skills.filter(s => s.portable && s.name.toLowerCase().includes(query))
     : connectors.data?.mcps.filter(s => s.name.toLowerCase().includes(query))
   const error = slash ? page?.error : connectors.error
+  // Picking a connector that still needs this person's sign-in adds the mention and opens the sign-in beside the chat.
+  const signIn = useConnectorSignIn(() => editor.focus())
   const title = slash ? "Skills" : "Connectors"
   const more = slash ? page?.more : undefined
   const count = commands.length + (items?.length ?? 0) + Number(Boolean(more))
@@ -160,6 +163,7 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
       : { kind: "connector", name: item.name }
     editor.update(() => $insert(ref, match), { tag: HISTORY_PUSH_TAG })
     closeMenu()
+    if (!("portable" in item) && canSignInHere(item) && signIn.start(item.id)) return
     editor.focus()
   }
 
@@ -234,7 +238,8 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
               key={item.id} onMouseMove={() => setActive(i)} onClick={() => choose(i)}>
               {slash ? <BookOpen size={16} aria-hidden /> : <ConnectorIcon name={item.name} />}
               <span><strong>{item.name}</strong>{item.description && <small>{item.description}</small>}</span>
-              {i === index && <CornerDownLeft size={14} aria-hidden />}
+              {!("portable" in item) && canSignInHere(item) ? <em className="prompt-menu-connect">Connect</em>
+                : i === index && <CornerDownLeft size={14} aria-hidden />}
             </button>
           })}
           {more && <button type="button" role="option" tabIndex={-1} aria-selected={index === count - 1}
