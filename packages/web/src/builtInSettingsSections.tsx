@@ -31,22 +31,20 @@ export function settingsGroups(viewer: SettingsViewer): Array<{ label: string; i
 
 function builtIn(id: BuiltInSettingsSection, label: string, icon: LucideIcon, group: string, when?: SettingsSectionEntry["when"]) {
   const component = () => React.useContext(SettingsViews)?.[id]() ?? null
-  return settingsSection.register({ id, label, icon, group, when, component })
+  settingsSection.register({ id, label, icon, group, when, component })
 }
-const removals = [
-  builtIn("profile", "Profile", UserRound, "Personal"),
-  builtIn("session-preferences", "Session preferences", SlidersHorizontal, "Personal"),
-  builtIn("personal-credentials", "Personal credentials", KeyRound, "Personal"),
-  builtIn("notifications", "Notifications", Bell, "Desktop App", viewer => viewer.desktop),
-  builtIn("people-and-access", "People & access", UsersRound, "Workspace", viewer => viewer.directory),
-  builtIn("usage", "Usage", BarChart3, "Workspace"),
-  builtIn("connections", "Connections", Plug, "Workspace"),
-  // Surfaces without a grantable permission (organization instructions, session execution,
-  // telemetry, PostHog) stay Admin-only, matching the server's fail-closed admin routes.
-  builtIn("session-execution", "Session execution", Cpu, "Administration", viewer => viewer.admin),
-  builtIn("harnesses", "Harnesses", Blocks, "Administration", viewer => viewer.can("harnesses.manage") || viewer.can("defaults.manage")),
-  builtIn("gateway", "AI Gateway", Server, "Administration", viewer => viewer.can("gateway.manage")),
-  builtIn("security-privacy", "Security & privacy", Shield, "Administration", viewer => viewer.admin || viewer.can("cloud.manage")),
-]
-// A hot reload runs this module again, and an id can only be registered once.
-import.meta.hot?.dispose(() => removals.forEach(remove => remove()))
+builtIn("profile", "Profile", UserRound, "Personal")
+builtIn("session-preferences", "Session preferences", SlidersHorizontal, "Personal")
+builtIn("personal-credentials", "Personal credentials", KeyRound, "Personal")
+builtIn("notifications", "Notifications", Bell, "Desktop App", viewer => viewer.desktop)
+builtIn("people-and-access", "People & access", UsersRound, "Workspace", viewer => viewer.directory)
+builtIn("usage", "Usage", BarChart3, "Workspace")
+builtIn("connections", "Connections", Plug, "Workspace")
+// Surfaces without a grantable permission (organization instructions, session execution,
+// telemetry, PostHog) stay Admin-only, matching the server's fail-closed admin routes.
+builtIn("session-execution", "Session execution", Cpu, "Administration", viewer => viewer.admin)
+builtIn("harnesses", "Harnesses", Blocks, "Administration", viewer => viewer.can("harnesses.manage") || viewer.can("defaults.manage"))
+builtIn("gateway", "AI Gateway", Server, "Administration", viewer => viewer.can("gateway.manage"))
+builtIn("security-privacy", "Security & privacy", Shield, "Administration", viewer => viewer.admin || viewer.can("cloud.manage"))
+// A hot reload would register these again, after any plugin's sections. Loading the page again keeps their order.
+import.meta.hot?.dispose(() => location.reload())
