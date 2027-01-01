@@ -42,7 +42,7 @@ import { pacedFrames } from "./streamPacing"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
-  openCreatedSession, openSessionTranscript, recordInterruptedRun, fromSlack, keepSessionChoice, messageModel, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache, sessionStatusSettled,
+  openCreatedSession, openSessionTranscript, recordInterruptedRun, applySavedChange, fromSlack, keepSessionChoice, messageModel, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, routeTabId, useAppRoute, type AppRoute, type SettingsRoute, type SettingsSection } from "./routing"
@@ -381,11 +381,12 @@ function App({ account, onAccountChange }: {
     }
     const { session } = await api.setSessionEffort(activeSessionId, reasoningEffort)
     // Saved as the newest revision, so a snapshot requested before the save cannot put the old level back.
-    // Whatever else that snapshot carried is asked for again.
-    applySessionRevision(++sessionRefreshRef.current, appliedSessionRevision, () =>
+    // Whatever else that snapshot carried is asked for again. A save that lands after its session was left
+    // changes nothing here, and the session now open keeps loading undisturbed.
+    const saved = applySavedChange(() => activeSessionIdRef.current === session.id, sessionRefreshRef, appliedSessionRevision, () =>
       setActiveSession(current => current && current.id === session.id
         ? { ...current, reasoningEffort: session.reasoningEffort } : current))
-    void refreshAfterSessionChange(session.id)
+    if (saved) void refreshAfterSessionChange(session.id)
   }
   React.useEffect(() => {
     const desktop = window.matchMedia("(min-width: 721px)")

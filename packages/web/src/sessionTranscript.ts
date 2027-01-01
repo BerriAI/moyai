@@ -428,6 +428,22 @@ export function applySessionRevision(revision: number, applied: { current: numbe
   apply()
 }
 
+/**
+ * Applies a change the server has saved as the newest revision, so a snapshot requested before the save cannot
+ * undo it. A save that lands after its session was left is not applied and leaves the revisions alone, so the
+ * session now open does not see its own load as stale.
+ */
+export function applySavedChange(
+  isCurrent: () => boolean,
+  issued: { current: number },
+  applied: { current: number },
+  apply: () => void,
+): boolean {
+  if (!isCurrent()) return false
+  applySessionRevision(++issued.current, applied, apply)
+  return true
+}
+
 export async function refreshSessionSnapshot<D>(
   load: () => Promise<D>,
   issued: { current: number },

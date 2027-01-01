@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
-import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, fromSlack, initializeSessionChoice, keepSessionChoice, messageModel, openCreatedSession, openSessionTranscript, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache } from "../src/sessionTranscript"
+import { applySavedChange, applySessionRevision, applySubmittedRun, coalesceSessionRefresh, fromSlack, initializeSessionChoice, keepSessionChoice, messageModel, openCreatedSession, openSessionTranscript, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache } from "../src/sessionTranscript"
 import { slackTimeline } from "../src/components/slackTimeline"
 import { selectCompactionStartedAt, type SessionTimeline } from "../src/components/sessionTimeline"
 import { computeFollowUpRuns } from "../src/sessionQueue"
@@ -914,7 +914,15 @@ test("a level saved at a newer revision is not put back by a snapshot requested 
   const issued = { current: 3 }, applied = { current: 2 }
   const load = issued.current
   let effort = "low"
-  applySessionRevision(++issued.current, applied, () => { effort = "high" })
+  assert.equal(applySavedChange(() => true, issued, applied, () => { effort = "high" }), true)
   applySessionRevision(load, applied, () => { effort = "low" })
   assert.equal(effort, "high")
+
+  // A save that lands after its session was left does not make the open session's load stale.
+  const next = { issued: { current: 7 }, applied: { current: 6 } }
+  let loaded = false
+  assert.equal(applySavedChange(() => false, next.issued, next.applied, () => { effort = "other session" }), false)
+  applySessionRevision(7, next.applied, () => { loaded = true })
+  assert.equal(effort, "high")
+  assert.equal(loaded, true)
 })
