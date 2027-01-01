@@ -8,6 +8,10 @@ import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 
+// The watchEvents fallback poll interval while the store's push listener is
+// connected (scheduleEventWatchPoll in lifecycle.ts).
+const CONNECTED_FALLBACK_POLL_MS = 5_000
+
 class PushMemoryStore extends MemoryStore {
   private readonly listeners = new Map<string, Set<() => void>>()
   private readonly disconnectListeners = new Set<() => void>()
@@ -443,6 +447,14 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
       let resolveDone!: () => void
       const done = new Promise<void>(resolve => { resolveDone = resolve })
 
+      // Observe wakes that come from the store's listener, which is the only
+      // path a NOTIFY takes. The fallback poll calls the watch directly.
+      let onPushWake = () => {}
+      const subscribeEvents = reader.subscribeEvents.bind(reader)
+      t.mock.method(reader, "subscribeEvents", (id: string, onNotify: () => void, onDisconnect?: () => void) =>
+        subscribeEvents(id, () => { onPushWake(); onNotify() }, onDisconnect))
+
+      const watchStartedAt = performance.now()
       const unsub = orchestrator.watchEvents(
         session.id,
         0,
@@ -459,15 +471,31 @@ describe("SessionOrchestrator.watchEvents push catch-up", () => {
       }
       assert.equal(reader.isEventPushConnected(), true)
 
-      const t0 = performance.now()
+      const pushWoke = new Promise<true>(resolve => { onPushWake = () => resolve(true) })
       await writer.appendEvent(session.id, "run-pg", "assistant_delta", { text: "fast " })
       await writer.appendEvent(session.id, "run-pg", "assistant_delta", { text: "push" })
       await done
-      const elapsedMs = performance.now() - t0
+      const sinceWatchMs = performance.now() - watchStartedAt
 
       assert.equal(received.length, 2)
       assert.deepEqual(received.map(e => e.seq), [1, 2])
-      assert.ok(elapsedMs < 150, `expected LISTEN/NOTIFY delivery under 150ms, got ${elapsedMs.toFixed(2)}ms`)
+      // Becoming connected re-arms the fallback poll, so no poll can fire
+      // sooner than one connected interval after the watch started. Events
+      // delivered inside that window were not found by the poll, however slow
+      // the runner is.
+      assert.ok(
+        sinceWatchMs < CONNECTED_FALLBACK_POLL_MS,
+        `expected delivery before the ${CONNECTED_FALLBACK_POLL_MS}ms fallback poll could fire, got ${sinceWatchMs.toFixed(2)}ms after the watch started`,
+      )
+      // The catch-up read from connecting can still be in flight and return
+      // the new rows first, so allow the notification to land after delivery.
+      const wakeWait = new AbortController()
+      const woke = await Promise.race([
+        pushWoke,
+        delay(CONNECTED_FALLBACK_POLL_MS, false, { signal: wakeWait.signal }).catch(() => false),
+      ])
+      wakeWait.abort()
+      assert.equal(woke, true, "expected a LISTEN/NOTIFY wake for the cross-instance write")
       unsub()
     } finally {
       await writer.close()
