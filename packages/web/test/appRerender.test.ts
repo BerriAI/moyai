@@ -79,6 +79,7 @@ async function openApp(t: TestContext) {
     sessions: [sessionRow("one"), sessionRow("two")] as Session[],
     detail: sessionRow("one") as Session,
     runs: [] as Run[],
+    gatewayConnected: false,
     profiles: {} as Record<string, { harnessId: string; modelId: string }>,
     slack: { sessions: [] as string[], thread: undefined as object | undefined },
     requests: [] as { method: string; path: string; body?: unknown }[],
@@ -92,7 +93,7 @@ async function openApp(t: TestContext) {
     if (path === "/api/sessions" && method === "POST") return { session: sessionRow("three"), event: null, run: null }
     if (path === "/api/sessions/three") return { session: sessionRow("three"), events: [], runs: [], approvals: [] }
     if (path === "/api/auth/config") return { mode: "accounts", setupRequired: false }
-    if (path === "/api/me") return { user: { id: "alex", name: "Alex", email: "alex@example.com", role: "member" }, skillsEnabled: false }
+    if (path === "/api/me") return { user: { id: "alex", name: "Alex", email: "alex@example.com", role: "member" }, skillsEnabled: false, gatewayConnected: server.gatewayConnected }
     if (path === "/api/sessions") return { sessions: server.sessions, folders: [] }
     if (path === "/api/sessions/one") return { session: server.detail, events, runs: server.runs, approvals: [] }
     if (path === "/api/sessions/two") return { session: sessionRow("two"), events: [], runs: [], approvals: [] }
@@ -121,6 +122,7 @@ async function openApp(t: TestContext) {
     readyState = 1; closed = false
     onmessage?: (message: { data: string }) => void; onopen?: () => void; onerror?: () => void
     constructor(readonly url: string) { streams.push(this) }
+    addEventListener() {}
     close() { this.closed = true; this.readyState = 2 }
   }
   const push = (path: string, data: object) => {
@@ -144,7 +146,10 @@ async function openApp(t: TestContext) {
     IS_REACT_ACT_ENVIRONMENT: true }
   // They stay for the life of this file's process: the app is mounted once and never unmounted.
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
-  const vite = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
+  // Only server-side loading is used here. The browser dependency scan is left off: it can still be running
+  // when the test ends, and closing the server then waits on it.
+  const vite = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom",
+    optimizeDeps: { noDiscovery: true, include: [] } })
   t.after(() => vite.close())
   const { timeoutManager } = await import("@tanstack/react-query")
   // A cached query is dropped by a five-minute timer, which must end with the page too.
@@ -324,6 +329,18 @@ test("the app redraws only what an event changed", async t => {
     })
     assert.ok(server.requests.some(request => request.method === "POST" && request.path === "/api/sessions"), "the session was started")
     assert.equal(window.location.pathname, "/automations")
+  })
+
+  await t.test("an account that comes back saying a gateway was connected loads the models again", async () => {
+    const returned = () => page.dispatchEvent(new window.Event("visibilitychange"))
+    const models = () => server.requests.filter(request => request.path === "/api/models").length
+    server.requests.length = 0
+    await drawn(returned)
+    assert.equal(models(), 0, "nothing changed, so the models are not asked for")
+    server.gatewayConnected = true
+    await drawn(returned)
+    for (let tries = 0; tries < 20 && !models(); tries++) await drawn(() => {})
+    assert.equal(models(), 1)
   })
 
   await t.test("a memoized component handed new handlers is not drawn again, and the one it holds runs the newest on screen", async () => {

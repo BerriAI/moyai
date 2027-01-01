@@ -562,6 +562,7 @@ test("subscribeSessionEvents reports connecting, open, reconnecting, and closed 
     constructor(readonly url: string) {
       FakeEventSource.last = this
     }
+    addEventListener() {}
     close() {
       this.closed = true
       this.readyState = FakeEventSource.CLOSED
@@ -574,7 +575,7 @@ test("subscribeSessionEvents reports connecting, open, reconnecting, and closed 
     const received: SessionEvent[] = []
     const unsub = subscribeSessionEvents("sess-1", 5, evt => received.push(evt), s => states.push(s))
     const es = FakeEventSource.last!
-    assert.equal(es.url, "/api/sessions/sess-1/events?afterSeq=5")
+    assert.equal(es.url, "/api/sessions/sess-1/events?afterSeq=5&ping=1")
 
     es.readyState = FakeEventSource.OPEN
     es.onopen?.()
@@ -599,7 +600,7 @@ test("subscribeSessionEvents reports connecting, open, reconnecting, and closed 
   }
 })
 
-test("subscribeSessions streams session snapshots, ignores malformed frames, and cleans up on unsubscribe", () => {
+test("subscribeSessions reports which rows changed, ignores malformed frames, and cleans up on unsubscribe", () => {
   const originalEventSource = globalThis.EventSource
   class FakeEventSource {
     static readonly CONNECTING = 0
@@ -613,6 +614,7 @@ test("subscribeSessions streams session snapshots, ignores malformed frames, and
     constructor(readonly url: string) {
       FakeEventSource.last = this
     }
+    addEventListener() {}
     close() {
       this.closed = true
       this.readyState = FakeEventSource.CLOSED
@@ -622,31 +624,264 @@ test("subscribeSessions streams session snapshots, ignores malformed frames, and
   ;(globalThis as unknown as { EventSource: typeof FakeEventSource }).EventSource = FakeEventSource
   try {
     const states: StreamState[] = []
-    const snapshots: Array<Array<{ id: string }>> = []
-    const unsub = subscribeSessions(sessions => snapshots.push(sessions), s => states.push(s))
+    const changes: Array<string[] | null> = []
+    const unsub = subscribeSessions(ids => changes.push(ids), s => states.push(s))
     const es = FakeEventSource.last!
-    assert.equal(es.url, "/api/sessions/stream")
+    // The flag asks the server to name changed rows instead of sending the whole list in every frame.
+    assert.equal(es.url, "/api/sessions/stream?signal=1&ping=1")
 
     es.readyState = FakeEventSource.OPEN
     es.onopen?.()
+    es.onmessage?.({ data: JSON.stringify({ changed: "all" }) })
+    es.onmessage?.({ data: JSON.stringify({ changed: ["sess-1", "sess-2"] }) })
+    // A server that predates signals still sends the whole list, which means load it again.
     es.onmessage?.({ data: JSON.stringify({ sessions: [{ id: "sess-1" }, { id: "sess-2" }] }) })
     es.onmessage?.({ data: "not-json" })
     es.onmessage?.({ data: JSON.stringify({ other: true }) })
+    es.onmessage?.({ data: JSON.stringify({ changed: [1, "sess-1"] }) })
     es.readyState = FakeEventSource.CONNECTING
     es.onerror?.()
     es.readyState = FakeEventSource.CLOSED
     es.onerror?.()
 
     assert.deepEqual(states, ["connecting", "open", "reconnecting", "closed"])
-    assert.deepEqual(snapshots, [[{ id: "sess-1" }, { id: "sess-2" }]])
+    assert.deepEqual(changes, [null, ["sess-1", "sess-2"], null])
 
     unsub()
     assert.equal(es.closed, true)
-    es.onmessage?.({ data: JSON.stringify({ sessions: [{ id: "sess-3" }] }) })
-    assert.equal(snapshots.length, 1)
+    es.onmessage?.({ data: JSON.stringify({ changed: ["sess-3"] }) })
+    assert.equal(changes.length, 3)
   } finally {
     ;(globalThis as unknown as { EventSource: typeof originalEventSource }).EventSource = originalEventSource
   }
+})
+
+/** A browser page and its EventSource, enough to drop a stream and bring the page back. */
+function fakeStreams(t: { mock: typeof import("node:test").mock; after(fn: () => void): void }) {
+  class Source {
+    static readonly CONNECTING = 0
+    static readonly OPEN = 1
+    static readonly CLOSED = 2
+    static all: Source[] = []
+    readyState = Source.CONNECTING
+    onopen: (() => void) | null = null
+    onerror: (() => void) | null = null
+    onmessage: ((msg: { data: string }) => void) | null = null
+    closed = false
+    private readonly named = new Map<string, () => void>()
+    constructor(readonly url: string) { Source.all.push(this) }
+    addEventListener(name: string, listener: () => void) { this.named.set(name, listener) }
+    close() { this.closed = true; this.readyState = Source.CLOSED }
+    open() { this.readyState = Source.OPEN; this.onopen?.() }
+    /** The connection dropped: the browser will retry by itself, three seconds later. */
+    drop() { this.readyState = Source.CONNECTING; this.onerror?.() }
+    /** The server refused the stream: the browser never retries. */
+    refuse() { this.readyState = Source.CLOSED; this.onerror?.() }
+    send(evt: Partial<SessionEvent>) { this.onmessage?.({ data: JSON.stringify(evt) }) }
+    ping() { this.named.get("ping")?.() }
+  }
+  const listeners = new Map<string, Set<() => void>>()
+  const target = {
+    addEventListener: (name: string, listener: () => void) => { listeners.set(name, (listeners.get(name) ?? new Set()).add(listener)) },
+    removeEventListener: (name: string, listener: () => void) => { listeners.get(name)?.delete(listener) },
+  }
+  const page = { ...target, document: { ...target, visibilityState: "visible" } }
+  const globals = globalThis as unknown as { EventSource: unknown; window: unknown }
+  const original = { EventSource: globals.EventSource, window: globals.window }
+  globals.EventSource = Source
+  globals.window = page
+  t.after(() => { globals.EventSource = original.EventSource; globals.window = original.window })
+  return {
+    Source, page,
+    latest: () => Source.all.at(-1)!,
+    fire: (name: string) => { for (const listener of [...listeners.get(name) ?? []]) listener() },
+    listening: () => [...listeners.values()].reduce((count, set) => count + set.size, 0),
+  }
+}
+
+test("a dropped session stream reconnects the moment the page is back, after the last event it received", t => {
+  const { Source, page, latest, fire, listening } = fakeStreams(t)
+  const states: StreamState[] = []
+  const seqs: number[] = []
+  const unsub = subscribeSessionEvents("sess-1", 5, evt => seqs.push(evt.seq), s => states.push(s))
+  const first = latest()
+  first.open()
+  first.send({ seq: 6 })
+  first.send({ seq: 7 })
+
+  // Nothing dropped: coming to the front must not churn a healthy connection.
+  fire("visibilitychange")
+  fire("online")
+  assert.equal(Source.all.length, 1)
+
+  // The phone goes to the background mid-turn and the connection dies.
+  first.drop()
+  page.document.visibilityState = "hidden"
+  fire("visibilitychange")
+  assert.equal(Source.all.length, 1, "a hidden page waits until it is shown")
+  page.document.visibilityState = "visible"
+  fire("visibilitychange")
+  const second = latest()
+  assert.notEqual(second, first)
+  assert.equal(first.closed, true)
+  assert.equal(second.url, "/api/sessions/sess-1/events?afterSeq=7&ping=1")
+
+  // The old connection can no longer deliver, so nothing arrives twice or out of order.
+  first.send({ seq: 8 })
+  first.open()
+  second.open()
+  second.send({ seq: 8 })
+  second.send({ seq: 9 })
+  assert.deepEqual(seqs, [6, 7, 8, 9])
+  assert.deepEqual(states, ["connecting", "open", "reconnecting", "reconnecting", "open"])
+
+  // A drop between two events, then the network returns.
+  second.drop()
+  fire("online")
+  assert.equal(latest().url, "/api/sessions/sess-1/events?afterSeq=9&ping=1")
+  // A restored page is a return to the front too.
+  latest().drop()
+  fire("pageshow")
+  assert.equal(Source.all.length, 4)
+  assert.equal(latest().url, "/api/sessions/sess-1/events?afterSeq=9&ping=1")
+
+  unsub()
+  assert.equal(latest().closed, true)
+  assert.equal(listening(), 0)
+  fire("online")
+  assert.equal(Source.all.length, 4)
+})
+
+test("a stream the server refused recovers when the page is back instead of staying disconnected", t => {
+  const { Source, latest, fire } = fakeStreams(t)
+  const states: StreamState[] = []
+  const changes: Array<string[] | null> = []
+  const unsub = subscribeSessions(ids => changes.push(ids), s => states.push(s))
+  latest().open()
+  // A deploy answers the browser's own retry with an error page. The browser gives up for good.
+  latest().refuse()
+  assert.deepEqual(states, ["connecting", "open", "closed"])
+  fire("online")
+  assert.equal(Source.all.length, 2)
+  assert.equal(latest().url, "/api/sessions/stream?signal=1&ping=1")
+  latest().open()
+  latest().send({ changed: "all" } as never)
+  assert.deepEqual(states, ["connecting", "open", "closed", "reconnecting", "open"])
+  assert.deepEqual(changes, [null])
+
+  // A browser that put the page aside can close its stream without reporting an error.
+  latest().readyState = Source.CLOSED
+  fire("pageshow")
+  assert.equal(Source.all.length, 3)
+  latest().open()
+  assert.deepEqual(states.slice(-2), ["reconnecting", "open"])
+  unsub()
+})
+
+test("a connection that goes quiet without an error is replaced, but only when the server sends heartbeats", t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"] })
+  // In small steps, so a timer set by a timer that just ran gets its turn.
+  const advance = (ms: number) => { for (let passed = 0; passed < ms; passed += 250) t.mock.timers.tick(250) }
+  const { Source, latest } = fakeStreams(t)
+  const states: StreamState[] = []
+  const seqs: number[] = []
+  const unsub = subscribeSessionEvents("sess-1", 0, evt => seqs.push(evt.seq), s => states.push(s))
+  const first = latest()
+  first.open()
+  first.send({ seq: 1 })
+
+  // A server that predates heartbeats can be quiet for as long as the session is idle.
+  advance(10 * 60_000)
+  assert.equal(Source.all.length, 1)
+
+  // Heartbeats arrive, then an event, then the phone changes network and nothing more comes.
+  first.ping()
+  advance(15_000)
+  first.ping()
+  advance(10_000)
+  first.send({ seq: 2 })
+  advance(35_000)
+  assert.equal(Source.all.length, 1, "35 seconds of silence are still allowed, and are judged a moment later")
+  // The connection is replaced 35 seconds after the last thing heard plus the moment for late frames, not a beat later.
+  advance(2_000)
+  assert.equal(Source.all.length, 2)
+  assert.equal(first.closed, true)
+  assert.equal(latest().url, "/api/sessions/sess-1/events?afterSeq=2&ping=1")
+  assert.deepEqual(states, ["connecting", "open", "reconnecting"])
+
+  // The replacement dies before its first heartbeat. The server is known to send them, so it is replaced too.
+  latest().open()
+  advance(55_000)
+  assert.equal(Source.all.length, 3)
+  // That one never sends a heartbeat either, as after a rollback to a server that sends none: it is left alone.
+  latest().open()
+  advance(10 * 60_000)
+  assert.equal(Source.all.length, 3)
+  // Once it does send one it is watched again.
+  latest().ping()
+  advance(37_000)
+  assert.equal(Source.all.length, 4)
+
+  unsub()
+  advance(5 * 60_000)
+  assert.equal(Source.all.length, 4)
+})
+
+test("a page back from being put aside keeps a connection that delivers what it missed", t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"] })
+  const { Source, page, latest, fire } = fakeStreams(t)
+  const states: StreamState[] = []
+  const unsub = subscribeSessionEvents("sess-1", 0, () => {}, s => states.push(s))
+  latest().open()
+  latest().ping()
+  // The page is frozen for ten minutes. Its timers do not run and nothing is delivered, but the connection survives.
+  page.document.visibilityState = "hidden"
+  t.mock.timers.setTime(Date.now() + 10 * 60_000)
+  page.document.visibilityState = "visible"
+  fire("visibilitychange")
+  assert.equal(Source.all.length, 1, "the frames that queued up have not been delivered yet")
+  latest().ping()
+  t.mock.timers.tick(1_500)
+  assert.equal(Source.all.length, 1)
+  assert.deepEqual(states, ["connecting", "open"], "no reconnecting notice flashes on a healthy stream")
+
+  // The same return to a connection that died meanwhile: nothing arrives, and it is replaced.
+  page.document.visibilityState = "hidden"
+  t.mock.timers.setTime(Date.now() + 10 * 60_000)
+  page.document.visibilityState = "visible"
+  fire("visibilitychange")
+  t.mock.timers.tick(1_500)
+  assert.equal(Source.all.length, 2)
+  unsub()
+})
+
+test("a connection attempt that hangs is replaced when the network returns, and a caller can leave mid-reconnect", t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"] })
+  const { Source, latest, fire } = fakeStreams(t)
+  let unsub = subscribeSessionEvents("sess-1", 3, () => {})
+  // Still connecting after two seconds: that is a slow link, and restarting would only make it slower.
+  t.mock.timers.tick(2_000)
+  fire("online")
+  assert.equal(Source.all.length, 1)
+  // Still connecting after eleven: the network it started on is not answering.
+  t.mock.timers.tick(9_000)
+  fire("online")
+  assert.equal(Source.all.length, 2)
+  assert.equal(latest().url, "/api/sessions/sess-1/events?afterSeq=3&ping=1")
+  unsub()
+
+  // A caller that unsubscribes when told the stream is reconnecting gets no new connection behind its back.
+  const states: StreamState[] = []
+  unsub = subscribeSessionEvents("sess-2", 0, () => {}, state => {
+    states.push(state)
+    if (state === "reconnecting" && states.filter(seen => seen === "reconnecting").length === 2) unsub()
+  })
+  const opened = Source.all.length
+  latest().open()
+  latest().drop()
+  fire("online")
+  assert.equal(Source.all.length, opened)
+  assert.equal(latest().closed, true)
 })
 
 test("incremental tool_call updates merge live details into the pending card without duplicating it", () => {
@@ -1119,7 +1354,9 @@ test("generated sessions read as they did before activities were built in place,
     let previous = timeline.snapshot()
     const check = () => {
       const snapshot = timeline.snapshot()
-      hash.update(canonical([snapshot, reused(previous, snapshot), transcriptRows(snapshot, { shared: false }),
+      // The digests were recorded before a snapshot said which event it had read up to. That is checked on its own below.
+      const { latestSeq: _latestSeq, ...recorded } = snapshot
+      hash.update(canonical([recorded, reused(previous, snapshot), transcriptRows(snapshot, { shared: false }),
         transcriptRows(snapshot, { shared: true, activeRunId: "r1" }), stoppedReplies(snapshot), hasOtherSpeakers(snapshot.items), lastUserPrompt(snapshot)]))
       if (kept.length < 40) kept.push([snapshot.items, structuredClone(snapshot.items)])
       previous = snapshot
@@ -1132,6 +1369,7 @@ test("generated sessions read as they did before activities were built in place,
     }
     check()
     for (const [items, copy] of kept) assert.deepEqual(items, copy)
+    assert.equal(previous.latestSeq, events.length)
     omitted += previous.items.reduce((sum, item) => sum + (item.kind === "activity" ? item.omitted : 0), 0)
     return hash.digest("hex").slice(0, 12)
   })

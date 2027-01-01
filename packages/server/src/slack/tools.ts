@@ -117,7 +117,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
     }, async () => {
       await access.checkPost(bot, channel, requestTs)
       await publisher.check()
-    })
+    }, publisher.managed)
   })
   if (access.nativeReply) {
     const channel = z.string().regex(/^[CGUW][A-Z0-9]+$/).describe(
@@ -148,7 +148,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
         }))
         if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
         return { channel, ts: sent.ts }
-      }, publisher.check)
+      }, publisher.check, publisher.managed)
       // The update is already posted. Losing the note only lets the generic wait notice through.
       await access.noteUpdate().catch(() => {})
       return receipt

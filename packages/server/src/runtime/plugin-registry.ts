@@ -37,7 +37,12 @@ function errorMessage(error: unknown): string {
 
 /** One repository can be written with or without a trailing slash or `.git`. */
 function repoKey(repoUrl: string): string {
-  return repoUrl.replace(/\/+$/, "").replace(/\.git$/, "")
+  // Walked by hand, not with a pattern: `/\/+$/` backtracks on a long run of slashes that is not at the end, and
+  // the URL comes from an admin's request.
+  let end = repoUrl.length
+  while (end > 0 && repoUrl[end - 1] === "/") end--
+  const trimmed = repoUrl.slice(0, end)
+  return trimmed.endsWith(".git") ? trimmed.slice(0, -".git".length) : trimmed
 }
 
 /**
