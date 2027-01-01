@@ -130,7 +130,7 @@ test("warming up waits for the page to load and be idle, and for a second after 
   const page = (idleCallback: boolean, readyState = "loading") => {
     const listeners = new Map<string, () => void>()
     const timers: Array<{ run: () => void; after: number }> = []
-    const idle: Array<() => void> = []
+    const idle: Array<(period: { timeRemaining(): number }) => void> = []
     const samples: string[] = []
     const state = { now: 5000, listeners, timers, idle, samples }
     warmParserWhenIdle({
@@ -138,21 +138,23 @@ test("warming up waits for the page to load and be idle, and for a second after 
       setTimeout: (run: () => void, after: number) => timers.push({ run, after }),
       performance: { now: () => state.now },
       document: { readyState },
-      ...(idleCallback ? { requestIdleCallback: (step: () => void) => idle.push(step) } : {}),
+      ...(idleCallback ? { requestIdleCallback: (run: (period: { timeRemaining(): number }) => void) => idle.push(run) } : {}),
     } as never, text => samples.push(text))
     return state
   }
+  // An idle period with this many milliseconds left, of which each sample takes ten.
+  const period = (state: ReturnType<typeof page>, left: number) => state.idle.shift()!({ timeRemaining: () => left - state.samples.length * 10 })
   const phone = page(true)
   assert.equal(phone.idle.length + phone.timers.length, 0, "nothing is asked for while the page loads")
   phone.listeners.get("load")!()
   assert.equal(phone.idle.length, 1)
-  phone.idle.shift()!()
+  period(phone, 0)
   assert.equal(phone.samples.length, 1)
   for (const type of ["pointerdown", "touchstart", "touchmove", "keydown", "wheel", "scroll"]) {
     phone.now += 5000
     // The touch lands after the next step was asked for.
     phone.listeners.get(type)!()
-    phone.idle.shift()!()
+    period(phone, 50)
     assert.equal(phone.samples.length, 1, `${type} puts the next sample off`)
     assert.deepEqual([phone.idle.length, phone.timers.map(timer => timer.after)], [0, [1000]], "and the page is left alone for a second")
     phone.now += 999
@@ -162,8 +164,16 @@ test("warming up waits for the page to load and be idle, and for a second after 
     phone.timers.shift()!.run()
     assert.equal(phone.idle.length, 1)
   }
-  phone.idle.shift()!()
-  assert.equal(phone.samples.length, 2)
+  period(phone, 70)
+  assert.deepEqual([phone.samples.length, phone.idle.length], [4, 1], "one idle period takes the samples that fit in it, and the next one the rest")
+  phone.listeners.get("pointerdown")!()
+  const before = phone.samples.length
+  phone.idle.shift()!({ timeRemaining: () => { if (phone.samples.length === before + 1) phone.listeners.get("pointerdown")!(); return 50 } })
+  assert.deepEqual([phone.samples.length - before, phone.idle.length, phone.timers.length], [0, 0, 1], "a period that starts on a touch parses nothing")
+  phone.now += 1000
+  phone.timers.shift()!.run()
+  phone.idle.shift()!({ timeRemaining: () => { if (phone.samples.length === before + 2) phone.listeners.get("pointerdown")!(); return 50 } })
+  assert.deepEqual([phone.samples.length - before, phone.idle.length, phone.timers.length], [2, 0, 1], "a touch during a period ends it")
 
   // A browser without an idle callback, such as Safari, spaces the samples out with timers.
   const safari = page(false, "complete")

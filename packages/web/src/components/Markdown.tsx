@@ -172,6 +172,8 @@ const WARM_SAMPLE = WARM_SAMPLES.join("\n\n")
 const WARM_CHARACTERS = 8_000
 /** How long after a touch, a key or a scroll the page counts as in use, in milliseconds. */
 const WARM_QUIET = 1000
+/** How much of an idle period has to be left for one more sample, in milliseconds. */
+const WARM_ROOM = 30
 
 /**
  * Parses samples one step at a time, so the first conversation opened does not wait for the parser to be compiled.
@@ -193,7 +195,9 @@ export function warmParser(idle: (step: () => void) => void, interacting: () => 
   idle(step)
 }
 
-type Page = Pick<Window, "addEventListener" | "setTimeout" | "performance" | "document"> & { requestIdleCallback?: (step: () => void) => unknown }
+type Page = Pick<Window, "addEventListener" | "setTimeout" | "performance" | "document"> & {
+  requestIdleCallback?: (run: (period: { timeRemaining(): number }) => void) => unknown
+}
 /** Warms the parser up once the page has loaded, in its idle time and never while it is in use. */
 export function warmParserWhenIdle(page: Page, parse?: (text: string) => void) {
   let used = -Infinity
@@ -201,9 +205,25 @@ export function warmParserWhenIdle(page: Page, parse?: (text: string) => void) {
     page.addEventListener(type, () => { used = page.performance.now() }, { capture: true, passive: true })
   }
   const interacting = () => page.performance.now() - used < WARM_QUIET
+  let inPeriod = false
+  let waiting: (() => void) | undefined
   const idle = (step: () => void) => {
     if (interacting()) page.setTimeout(() => idle(step), WARM_QUIET)
-    else if (page.requestIdleCallback) page.requestIdleCallback(step)
+    else if (inPeriod) waiting = step
+    // One idle period takes as many samples as fit in it. The sooner warming up is over, the less often a tap
+    // meets it, or the optimizing the browser does just after it.
+    else if (page.requestIdleCallback) page.requestIdleCallback(period => {
+      inPeriod = true
+      for (let next: (() => void) | undefined = step; next;) {
+        waiting = undefined
+        next()
+        next = period.timeRemaining() > WARM_ROOM ? waiting : undefined
+      }
+      inPeriod = false
+      const rest = waiting
+      waiting = undefined
+      if (rest) idle(rest)
+    })
     // Safari has no idle callback.
     else page.setTimeout(step, 50)
   }
