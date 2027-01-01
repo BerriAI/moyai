@@ -758,7 +758,18 @@ test("a send with files counts from the tap on send, through the upload", () => 
   timing.messageShown()
   paint(5450)
   assert.deepEqual(entries(), [{ kind: "send", at: 1000, ms: 4450 }])
-  // Any other input that old is not what sent a message accepted now, as when one is spoken.
+  // Whatever else the person taps while the files upload, the send still counts from its own tap.
+  at(10_000)
+  timing.input("tap", 10_000, true)
+  at(12_000)
+  timing.input("tap", 12_000)
+  at(12_500)
+  timing.sending()
+  at(12_800)
+  timing.messageShown()
+  paint(12_850)
+  assert.deepEqual(entries()[1], { kind: "send", at: 10_000, ms: 2850 })
+  // Any other input is not what sent a message accepted now, as when one is spoken.
   at(20_000)
   timing.input("tap", 20_000)
   at(24_000)
@@ -766,5 +777,23 @@ test("a send with files counts from the tap on send, through the upload", () => 
   at(24_300)
   timing.messageShown()
   paint(24_350)
-  assert.deepEqual(entries()[1], { kind: "send", at: 24_000, ms: 350 })
+  assert.deepEqual(entries()[2], { kind: "send", at: 24_000, ms: 350 })
+})
+
+test("a message accepted after the person went to another session is not timed there", () => {
+  const { timing, at, paint, entries } = page()
+  at(1000)
+  timing.input("tap", 1000, true)
+  // The files are still uploading when the person opens another session.
+  at(2000)
+  timing.input("tap", 2000)
+  at(2010)
+  timing.sessionOpening("other", false).loaded(40)
+  at(2300)
+  timing.sending()
+  timing.transcriptDrawn("other", 12, true, true)
+  timing.messageShown()
+  paint(2500)
+  // That session's opening is kept, and its own last message is not taken for the one sent.
+  assert.deepEqual(entries().map(entry => [entry.kind, entry.at]), [["session_open", 2000]])
 })

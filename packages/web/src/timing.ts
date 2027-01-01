@@ -17,8 +17,6 @@ export const SLOW_MS = 200
 const INPUT_FRESH_MS = 5_000
 /** A press can start a session's request this long before the tap it becomes. */
 const PRESS_MS = 1_000
-/** A conversation put together this long before it reached the page was waiting behind another tab. */
-const HELD_MS = 2_000
 /** A sent message that has not appeared after this long is no longer waited for. */
 const SEND_WAIT_MS = 30_000
 /**
@@ -102,7 +100,7 @@ export function createTiming(clock: Clock) {
   const load: LoadTimes = {}
   let sessions: number | undefined
   let worstInput = 0, slowInputs = 0, longTasks = 0, worstTask = 0
-  let lastInput: { type: Input; at: number; used: boolean; sends: boolean } | undefined
+  let lastInput: { type: Input; at: number; used: boolean } | undefined
   /** The last few stretches the page spent in the background. The newest has no end while the page is still there. */
   const hiddenSpans: Array<{ from: number; until?: number }> = []
   let usableAt: number | undefined
@@ -111,7 +109,10 @@ export function createTiming(clock: Clock) {
   let drawnId: string | undefined
   let pendingMenu: number | undefined
   let pendingSend: number | undefined
-  let sentBy: typeof lastInput
+  /** The latest tap on send, or Enter in the composer, until a message is accepted for it. */
+  let sendInput: number | undefined
+  let inputs = 0
+  let openedAt = 0
   let othersWrite = false
   let slowest: { id: number; entry: Extract<TimingEntry, { kind: "slow_input" }> } | undefined
 
@@ -186,24 +187,31 @@ export function createTiming(clock: Clock) {
   return {
     /** A tap, a key or a step through history. `sends` for the send button or Enter in the composer. */
     input(type: Input, at: number, sends = false) {
-      lastInput = { type, at, used: false, sends }
+      inputs++
+      lastInput = { type, at, used: false }
+      if (sends) sendInput = at
     },
+
+    /** How many inputs have been handled. None can be while the page is busy putting something on screen. */
+    inputsSeen: () => inputs,
 
     /**
      * A message was accepted for sending. It counts from the tap or the key that sent it. Enter in the composer can
      * also pick a skill or be refused, so the input alone does not say a message is on its way. Files are uploaded
      * between the tap and the acceptance, and the person waits for that too, so a tap on send is looked back for
-     * further than any other input.
+     * for across anything else they do meanwhile.
      */
     sending() {
-      if (othersWrite) return
       const now = clock.now()
-      const age = lastInput && lastInput.at > 0 && lastInput.at <= now ? now - lastInput.at : Infinity
-      // One tap sends one message. The next one accepted with no input behind it, a spoken one, counts from now.
-      const from = lastInput && lastInput !== sentBy && age <= (lastInput.sends ? SEND_WAIT_MS : 1000) ? lastInput : undefined
-      sentBy = from ?? sentBy
-      pendingSend = from ? from.at : now
+      // One tap sends one message. One accepted with no such tap behind it, a spoken one, counts from now.
+      const tapped = sendInput !== undefined && sendInput > 0 && sendInput <= now && now - sendInput <= SEND_WAIT_MS ? sendInput : undefined
+      sendInput = undefined
+      // After the tap the person went to another session. The message shows in one no longer on the page, and
+      // the messages of the one that is are not it.
+      if (othersWrite || (tapped !== undefined && tapped < openedAt)) return
+      pendingSend = tapped ?? now
     },
+
 
     /** The page went to the background, or came back from it. */
     visibilityChanged(hidden: boolean) {
@@ -265,6 +273,7 @@ export function createTiming(clock: Clock) {
       // The first session of a page opened from a link has no input behind it: it has been loading since the page did.
       const started = !opened && !lastInput && (usableAt === undefined || now - usableAt < 1000) ? { at: 0, from: "load" as const } : cause()
       opened = true
+      openedAt = started.at
       const span: Opening = opening = { id, cached, again: id === drawnId, start: started.at, from: started.from, requested: now }
       return {
         loaded(events: number) {
@@ -279,7 +288,8 @@ export function createTiming(clock: Clock) {
     /**
      * A conversation's rows were put on the page: `mounted` the first time it draws, `full` once none are left to add.
      * Switching tabs asks for the open session again without drawing it anew, and only a newly drawn one was opened.
-     * `held` when it was put together long before it reached the page, which is a session loaded behind another tab.
+     * `held` when an input was handled between putting it together and it reaching the page. That cannot happen
+     * while the page is busy drawing it, however slowly, so it was waiting behind another tab.
      */
     transcriptDrawn(id: string, rows: number, full: boolean, mounted: boolean, held = false) {
       if (mounted) drawnId = id
@@ -483,13 +493,14 @@ export function useTranscriptTiming(sessionId: string, rows: number, skipped: nu
   const full = skipped === 0
   // Kept with the conversation on the page, so one that is hidden and shown again is not taken for a new one.
   const told = React.useRef<Told>(undefined)
-  // A conversation behind another tab is put together there and reaches the page only when the tab is shown.
-  const made = React.useRef(0)
-  made.current ||= performance.now()
+  // A conversation behind another tab is put together there and reaches the page only when the tab is shown,
+  // which takes an input. One being drawn in view, however slowly, lets no input through before it is there.
+  const made = React.useRef(-1)
+  if (made.current < 0) made.current = timing.inputsSeen()
   React.useLayoutEffect(() => {
     const next = transcriptStep(told.current, rows, full)
     if (!next) return
-    timing.transcriptDrawn(sessionId, rows, full, !told.current, performance.now() - made.current > HELD_MS)
+    timing.transcriptDrawn(sessionId, rows, full, !told.current, timing.inputsSeen() !== made.current)
     told.current = next
   }, [sessionId, full])
   React.useLayoutEffect(() => () => timing.transcriptLeft(sessionId), [sessionId])
