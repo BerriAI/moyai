@@ -122,17 +122,44 @@ For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_E
 
 ---
 
-## Architecture
+## Packages
+
+Moyai is built in layers. Two packages are the base, and everything else is an app or a plugin on top of them. The layout is part way there: [#2114](https://github.com/BerriAI/moyai/issues/2114) tracks the move, and the "Today" column says what is on `main` now.
+
+| Package | Description | Today |
+|---------|-------------|-------|
+| **[@moyai/core](packages/core)** | Thin. Runs one agent turn: `run()`, the harness registry, the LiteLLM gateway client and hooks | Empty package. The code is moving in ([#2121](https://github.com/BerriAI/moyai/issues/2121)). Hooks are planned ([#2128](https://github.com/BerriAI/moyai/issues/2128) to [#2130](https://github.com/BerriAI/moyai/issues/2130)) |
+| **[@moyai/durable](packages/durable)** | The server side: sessions and queue, sandboxes, credentials, recovery, the event log and the plugin host | Empty package. This code still lives in `packages/server` and is moving here. The plugin host is planned ([#2131](https://github.com/BerriAI/moyai/issues/2131)) |
+| **[server](packages/server)** | The control plane: Fastify API, Temporal session worker, PostgreSQL store, sandboxes, credentials, Slack, Teams and GitHub | In use. Its durable parts are moving to `@moyai/durable`, and its features are becoming plugins ([#2139](https://github.com/BerriAI/moyai/issues/2139)) |
+| **[runner](packages/runner)** | Runs inside each sandbox. Launches the harness over ACP and checkpoints the workspace | In use. The harness switch is moving to the core registry ([#2122](https://github.com/BerriAI/moyai/issues/2122)) |
+| **[shared](packages/shared)** | Zod schemas, the runner protocol, and the harness and blueprint catalogs | In use |
+| **[web](packages/web)** | The web app: React, Vite, Tailwind | In use. Planned to move to `interfaces/web` ([#2169](https://github.com/BerriAI/moyai/issues/2169)) |
+| **[cli](packages/cli)** | `moyai` in a terminal | In use. Planned to move to `interfaces/cli` ([#2169](https://github.com/BerriAI/moyai/issues/2169)) |
+| **[desktop](packages/desktop)** | The macOS desktop app | In use. Planned to move to `interfaces/desktop` ([#2169](https://github.com/BerriAI/moyai/issues/2169)) |
+| **plugins** | Features that build on the two packages: Slack, Teams, GitHub, bots, automations, and your own | Planned. There is no plugins folder yet. These features live in `packages/server` today |
+
+Each layer builds on the one below: `core` stands alone, `durable` builds on `core`, and apps and plugins build on both. Only `@moyai/core` and `@moyai/durable` are packages to build on. The rest are listed by folder.
 
 ```
 packages/
-  shared/   # Zod schemas, ACP/runner protocol, harness & blueprint catalogs
-  runner/   # In-sandbox TypeScript ACP v1 runner, activity probe, workspace checkpointing
-  server/   # Fastify API, Temporal session worker, Drizzle/Postgres, OpenSandbox SDK, LiteLLM, OTel
-  web/      # Moyai React 19 / Vite / Tailwind / shadcn UI
+  core/       # @moyai/core (empty, code moving in)
+  durable/    # @moyai/durable (empty, code moving in)
+  server/     # control plane, in use today
+  runner/     # runs in the sandbox, launches the harness
+  shared/     # schemas, protocol, harness catalog
+  web/        # web app
+  cli/        # terminal app
+  desktop/    # macOS app
 charts/
-  moyai/    # Portable Kubernetes (default) and Fast Sandbox (Firecracker KVM) Helm chart
+  moyai/      # Helm chart: Portable Kubernetes (default) and Fast Sandbox (Firecracker KVM)
+sandboxes/
+  starter-template/   # example sandbox plugin
+docs/         # guides
+e2e/          # tests that launch a built app
+scripts/      # install scripts, local launcher, CI checks
 ```
+
+## Architecture
 
 **Runtime profiles.** *Portable Kubernetes* (default) uses a warm Pod pool via OpenSandbox or namespace-local StatefulSet warm endpoints and works on any standard EKS/GKE/AKS cluster without KVM or privileged host access. *Fast Sandbox* (optional) backs the same control plane with Firecracker microVM slots.
 
@@ -146,7 +173,7 @@ charts/
 
 See [VISION.md](VISION.md) for the design philosophy: let the model and harness do the heavy lifting, add only what they cannot do for themselves.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the target layout: a thin `@moyai/core`, a `@moyai/durable` server, and everything else as an app or plugin. The packages above are what is in the repo today.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the target layout: a thin `@moyai/core`, a `@moyai/durable` server, and everything else as an app or plugin. [Packages](#packages) lists what is in the repo today.
 
 ---
 
