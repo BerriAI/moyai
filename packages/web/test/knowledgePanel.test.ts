@@ -456,17 +456,26 @@ test("an edit made while an always-on save is pending keeps both changes, and a 
   await settle(() => saved.length === 2)
   assert.deepEqual(saved, ["Use tabs.\nLead with the verdict.", "Use spaces.\nLead with the verdict."])
 
-  // The deleted entry's row is gone, so the notice itself offers the retry.
+  // The deleted entry's row is gone, so a notice offers the retry. Other actions don't dismiss it.
   fail = true
   await render({ ...props, alwaysOn: saved[1] })
   await settle(() => !(container.textContent ?? "").includes("Loading knowledge"))
   await press("Edit entry", 0)
   await press("Delete")
   await press("Delete")
-  await settle(() => (container.textContent ?? "").includes("Couldn’t save"))
+  const staleNotice = /Your preferences still have a line from an entry you changed or deleted\./
+  await settle(() => staleNotice.test(container.textContent ?? ""))
+  assert.match(container.textContent ?? "", /Couldn’t save/)
   fail = false
-  await press("Try again")
+  await settle(() => !(container.textContent ?? "").includes("Loading knowledge"))
+  await act(async () => container.querySelector<HTMLInputElement>('input[aria-label="Always on: Use tabs."]')!.click())
   await settle(() => saved.length === 3)
-  assert.equal(saved[2], "Use spaces.")
+  assert.equal(saved[2], "Use spaces.\nLead with the verdict.\nUse tabs.")
+  assert.match(container.textContent ?? "", staleNotice)
+  await render({ ...props, alwaysOn: saved[2] })
+  await press("Try again")
+  await settle(() => saved.length === 4)
+  assert.equal(saved[3], "Use spaces.\nUse tabs.")
+  assert.doesNotMatch(container.textContent ?? "", staleNotice)
   assert.doesNotMatch(container.textContent ?? "", /Couldn’t save/)
 })

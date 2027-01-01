@@ -315,11 +315,11 @@ export function KnowledgePanel({
 
   function select(next: Tab, destination = "") {
     if (scopedBot) return
-    setTab(next); setId(destination); setQuery(""); setPage(1); setShared(false); setResult(undefined); setSkipError(""); setFailed(undefined)
+    setTab(next); setId(destination); setQuery(""); setPage(1); setShared(false); setResult(undefined); setSkipError("")
   }
 
   async function skip(change: KnowledgeSkip) {
-    setSkipping(true); setSkipError(""); setFailed(undefined)
+    setSkipping(true); setSkipError("")
     try { await onSkip?.(change) } catch (err) { setSkipError(errorMessage(err)) } finally { setSkipping(false) }
   }
   const use = onSkip && { skips, busy: skipping, onSkip: (change: KnowledgeSkip) => void skip(change) }
@@ -327,13 +327,15 @@ export function KnowledgePanel({
   const preference = alwaysOn ?? ""
   // Preference saves run one at a time, each from the text the last one left, so none undoes another.
   const known = React.useRef(preference)
-  const queue = React.useRef(Promise.resolve())
+  const queue = React.useRef<Promise<unknown>>(Promise.resolve())
   const [saves, setSaves] = React.useState(0)
-  const [failed, setFailed] = React.useState<PreferenceChange>()
+  // Lines a failed save left in the preference after their entry was edited, deleted or shared.
+  const [stale, setStale] = React.useState<string[]>([])
   if (!saves) known.current = preference
+  /** Resolves to whether the preference now holds the change. */
   function change(next: PreferenceChange) {
-    setSaves(n => n + 1); setSkipError(""); setFailed(undefined)
-    queue.current = queue.current.then(async () => {
+    setSaves(n => n + 1); setSkipError("")
+    const saved = queue.current.then(async () => {
       try {
         const { text, full } = next(known.current)
         if (text !== known.current) {
@@ -341,18 +343,26 @@ export function KnowledgePanel({
           known.current = text.trim()
         }
         if (full) setSkipError(alwaysOnFull)
-      } catch (err) { setSkipError(errorMessage(err)); setFailed(() => next) } finally { setSaves(n => n - 1) }
+        return true
+      } catch (err) { setSkipError(errorMessage(err)); return false } finally { setSaves(n => n - 1) }
     })
+    queue.current = saved
+    return saved
   }
   const always = onAlwaysOn && !scopedBot ? {
     preference, busy: saves > 0,
-    onToggle: (value: string, on: boolean) => change(current =>
+    onToggle: (value: string, on: boolean) => void change(current =>
       on ? fit(addAlwaysOn(current, value), current) : { text: removeAlwaysOn(current, value) }),
   } : undefined
   // An always-on entry that was edited keeps its line; one that was deleted or shared loses it.
+  // If that save fails the old line is still followed and may have no row left to turn it off, so it is kept for a retry.
   const follow = ({ from, to }: PersonalChange) => {
-    if (always) change(current => fit(replaceAlwaysOn(current, from, to), removeAlwaysOn(current, from)))
+    if (always) void change(current => fit(replaceAlwaysOn(current, from, to), removeAlwaysOn(current, from)))
+      .then(saved => { if (!saved) setStale(lines => [...lines, from]) })
   }
+  // A retry only removes the old lines, so it can never bring back text from before a later edit.
+  const dropStale = () => void change(current => ({ text: stale.reduce(removeAlwaysOn, current) }))
+    .then(saved => { if (saved) setStale(lines => lines.filter(line => !stale.includes(line))) })
 
   const wrap = (content: React.ReactNode) => scopedBot
     ? <div className="knowledge knowledge-embedded">{content}</div>
@@ -412,7 +422,8 @@ export function KnowledgePanel({
           ? "Your sessions skip entries from all your teams. New knowledge saves as personal, or to the bot in bot chats. Your teammates’ sessions don’t change."
           : "Turn this off to skip entries from all your teams, or turn off single entries below. Your teammates’ sessions don’t change."}</p>
       </div>}
-      {skipError && <ErrorNotice>{skipError}{failed && <> <Button variant="link" onClick={() => change(failed)}>Try again</Button></>}</ErrorNotice>}
+      {skipError && <ErrorNotice>{skipError}</ErrorNotice>}
+      {stale.length > 0 && <ErrorNotice>Your preferences still have a line from an entry you changed or deleted. <Button variant="link" disabled={saves > 0} onClick={dropStale}>Try again</Button></ErrorNotice>}
       {error ? <ErrorNotice>{error} <Button variant="link" onClick={refresh}>Check again</Button></ErrorNotice>
         : loading ? <p role="status" className="management-muted">Loading knowledge…</p>
         : data?.memories.length ? (
