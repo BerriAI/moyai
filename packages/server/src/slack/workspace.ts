@@ -790,6 +790,17 @@ export class SlackWorkspace extends AgentChatSurface {
     return token ? (await lookupSlackUser(token, slackUserId)).displayName : undefined
   }
 
+  /** The viewer's own Slack profile picture, when they have linked their Slack profile. */
+  async viewerAvatar(viewer: Pick<AuthUser, "id" | "teamId">) {
+    const settings = await this.current()
+    if (!settings?.botToken) return undefined
+    const { installation } = settings
+    const sender = await this.messages.storedLinkedSender(installation, { userId: viewer.id, teamId: viewer.teamId })
+    if (!sender) return undefined
+    const token = await this.activeBotToken(installation)
+    return token ? (await lookupSlackUser(token, sender.senderId)).avatarUrl : undefined
+  }
+
   async attachmentSource(viewer: Pick<AuthUser, "id" | "teamId">, sessionId: string, messageId: string, fileId: string) {
     const missing = () => new WorkspaceError("Slack attachment not found.", 404)
     const binding = async () => {
