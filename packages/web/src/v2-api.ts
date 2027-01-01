@@ -10,7 +10,7 @@ import type {
   Bot,
   BotChatAccessChange,
   BotReach,
-  WorkspacePerson, SharingGroups,
+  WorkspacePerson, SharingGroups, CatalogScopes,
   BotSlackAccess,
   BotSlackDirectory,
   BotSlackOption,
@@ -92,6 +92,7 @@ import type {
   SkillDraft,
   SkillPage,
   SkillPublication,
+  TalkTurn,
 } from "@moyai/shared"
 import { takeBootRequest } from "./bootRequests"
 
@@ -187,6 +188,24 @@ export class ApiError extends Error {
   constructor(message: string, status: number) {
     super(message)
     this.status = status
+  }
+}
+
+// The checkouts each session last reported. The details card reads them before Files opens, so Files can ask for
+// the changes at once instead of waiting for the list a second time.
+const knownCheckouts = new Map<string, { asked: number; repositories: SessionGitStatus["repositories"] }>()
+let checkoutReads = 0
+
+/** A workspace that is briefly not ready answers 409. One more try a moment later usually finds it ready. */
+async function onceMoreWhenUnready<T>(load: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  try {
+    return await load()
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 409) throw error
+    signal?.throwIfAborted()
+    await new Promise(resolve => setTimeout(resolve, 250))
+    signal?.throwIfAborted()
+    return load()
   }
 }
 
@@ -406,19 +425,20 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
     ),
   sessionGit: async (id: string, signal?: AbortSignal) => {
-    const load = () => req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal })
-    try {
-      return await load()
-    } catch (error) {
-      if (!(error instanceof ApiError) || error.status !== 409) throw error
-      signal?.throwIfAborted()
-      await new Promise(resolve => setTimeout(resolve, 250))
-      signal?.throwIfAborted()
-      return load()
+    const load = async () => {
+      const asked = ++checkoutReads
+      const status = await req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal })
+      // The card and Files can read at the same time. An answer to the earlier question must not replace a later one.
+      if ((knownCheckouts.get(id)?.asked ?? 0) < asked) knownCheckouts.set(id, { asked, repositories: status.repositories })
+      return status
     }
+    return onceMoreWhenUnready(load, signal)
   },
-  sessionGitChanges: (id: string, path: string, signal?: AbortSignal) =>
-    req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }),
+  /** The checkouts from the last Git status read for this session, if there were any. They can be out of date. */
+  knownCheckouts: (id: string) => knownCheckouts.get(id)?.repositories.length ? knownCheckouts.get(id)!.repositories : undefined,
+  // Files asks for the changes beside the checkouts, not after them, so this read meets an unready workspace too.
+  sessionGitChanges: (id: string, path: string, signal?: AbortSignal) => onceMoreWhenUnready(() =>
+    req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }), signal),
   sessionGitPatch: async (id: string, path: string, file: string, from?: string, signal?: AbortSignal) => {
     const res = await fetch(`/api/sessions/${id}/git/patch?${new URLSearchParams({ path, file, ...(from === undefined ? {} : { from }) })}`, { signal })
     if (!res.ok) {
@@ -454,6 +474,7 @@ export const api = {
     operationKey?: string
     incognito?: boolean
     unpersonalized?: boolean
+    talk?: TalkTurn[]
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
@@ -488,6 +509,9 @@ export const api = {
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
   /** Trades a WebRTC offer for the voice model's answer. Without a session the call starts one. */
+  talkTurns: (id: string, turns: TalkTurn[], keepalive = false) =>
+    // Sent as the call ends, which can be as the page closes.
+    req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}/talk/turns`, { method: "POST", body: JSON.stringify({ turns }), keepalive }),
   talk: (id: string | undefined, sdp: string, signal?: AbortSignal) =>
     req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }), signal }),
   sendNow: async (sessionId: string, activeRunId: string, queuedRunId: string) => {
@@ -545,6 +569,7 @@ export const api = {
     `/api/bots/${encodeURIComponent(id)}/slack/channels`, { method: "POST", body: JSON.stringify({ channel }) }),
   listBots: (scope?: "mine") => req<{ bots: Bot[] }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
   sharingGroups: (signal?: AbortSignal) => req<SharingGroups>("/api/sharing-groups", { signal }),
+  catalogScopes: (signal?: AbortSignal) => req<CatalogScopes>("/api/catalog/scopes", { signal }),
   people: (q: string) => req<{ people: WorkspacePerson[] }>(`/api/people?q=${encodeURIComponent(q)}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
