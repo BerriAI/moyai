@@ -357,6 +357,8 @@ export function createTiming(clock: Clock) {
       pendingSend = undefined
       if (start !== undefined) {
         if (clock.now() - acceptedAt > SEND_WAIT_MS) return
+        // The server can be asked before the page has drawn the message it shows at the tap. That drawing is this.
+        if (start === submitAt) submitShown = true
       } else if (submitAt !== undefined && !submitShown && !othersWrite && submitAt >= openedAt) {
         // A person's own session shows the message as it is submitted, ahead of the server.
         start = submitAt
