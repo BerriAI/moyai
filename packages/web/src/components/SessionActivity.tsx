@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useRef } from "react"
+import { memo, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { Check, ChevronRight, Circle, FileCode, LoaderCircle, Terminal } from "lucide-react"
 import type { PlanEntry } from "@moyai/shared"
 import type { ToolStep } from "./sessionTimeline"
@@ -8,6 +8,19 @@ import { toolSlot, transcriptTool, type OpenFile, type ToolProps, type ToolSlot 
 export type { OpenFile }
 
 const number = new Intl.NumberFormat()
+
+/**
+ * A closed row that draws what is inside it when first opened, and keeps it after that so it stays as the reader left it.
+ * A conversation is mostly steps nobody opens, and building every one of them is what made a long one slow to open.
+ */
+export function Disclosure({ className, summary, children }: { className: string; summary: ReactNode; children: () => ReactNode }) {
+  const [drawn, setDrawn] = useState(false)
+  // A click draws the content before the row opens, so both show in the same frame. The toggle covers every other way to open it.
+  return <details className={className} onToggle={event => { if (event.currentTarget.open) setDrawn(true) }}>
+    <summary onClick={() => setDrawn(true)}>{summary}</summary>
+    {drawn && children()}
+  </details>
+}
 
 function LiveOutputPre({ output, live, label = "Output" }: { output: string; live: boolean; label?: string }) {
   const ref = useRef<HTMLPreElement>(null)
@@ -157,10 +170,9 @@ function ToolBody(props: ToolProps) {
 const ToolCard = memo(function ToolCard({ step, running, onOpenFile }: ToolProps) {
   const title = <ToolTitle step={step} running={running} />
   if (!toolSlot(step).hasBody(step)) return <div className="tool-heading">{title}</div>
-  return <details className="tool-card">
-    <summary>{title}<ChevronRight size={14} aria-hidden /></summary>
-    <ToolBody step={step} running={running} onOpenFile={onOpenFile} />
-  </details>
+  return <Disclosure className="tool-card" summary={<>{title}<ChevronRight size={14} aria-hidden /></>}>
+    {() => <ToolBody step={step} running={running} onOpenFile={onOpenFile} />}
+  </Disclosure>
 })
 
 function PlanList({ entries }: { entries: PlanEntry[] }) {
@@ -204,15 +216,15 @@ export const SessionActivity = memo(function SessionActivity({ tools, omitted, t
     return <div className="session-activity tool-heading" role={active ? "status" : undefined}>{summary}</div>
   }
   if (!total && !plan && !thought && !reasoningTokens) return null
-  return <details className="session-activity">
-    <summary><span className="activity-label" role={active ? "status" : undefined}>{summary}</span><ChevronRight size={14} aria-hidden /></summary>
-    <div className="activity-body">
+  return <Disclosure className="session-activity"
+    summary={<><span className="activity-label" role={active ? "status" : undefined}>{summary}</span><ChevronRight size={14} aria-hidden /></>}>
+    {() => <div className="activity-body">
       {plan && <PlanList entries={plan} />}
       {thought && <pre className="thought-body" tabIndex={0} aria-label="Reasoning">{thought}</pre>}
       {omitted > 0 && <p>{omitted} earlier tool {omitted === 1 ? "call" : "calls"} omitted.</p>}
       {single ? toolSlot(single).hasBody(single) && <ToolBody step={single} running={running} onOpenFile={onOpenFile} /> : tools.length > 0 &&
         <ol>{tools.map(step => <li key={step.id}><ToolCard step={step} running={running} onOpenFile={onOpenFile} /></li>)}</ol>}
       {reasoningTokens && <p>{number.format(reasoningTokens)} reasoning token{reasoningTokens === 1 ? "" : "s"}</p>}
-    </div>
-  </details>
+    </div>}
+  </Disclosure>
 })

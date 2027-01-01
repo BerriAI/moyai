@@ -296,7 +296,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-.an-legend-cumulative {
+.an-legend-merged {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -338,14 +338,14 @@
   fill: var(--ui-foreground);
 }
 
-.an-cumulative-line {
+.an-merged-line {
   stroke: var(--ui-foreground);
   stroke-width: 1.75;
   stroke-linejoin: round;
   stroke-linecap: round;
 }
 
-.an-cumulative-dot {
+.an-merged-dot {
   fill: var(--ui-foreground);
 }
 
@@ -400,6 +400,7 @@
 .an-tabs {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
@@ -747,8 +748,211 @@
   color: var(--ui-muted);
 }
 
+/* Series colours for the MCP and skill charts: one fixed order, stepped for each theme's surface. */
+.an-tools-charts {
+  --an-series-1: #338ced;
+  --an-series-2: #e76624;
+  --an-series-3: #00a888;
+  --an-series-4: #d28e05;
+  --an-series-5: #e24d8b;
+  --an-series-6: #0aac23;
+  --an-series-other: #7a7a7a;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+html[data-theme="light"] .an-tools-charts {
+  --an-series-1: #257de0;
+  --an-series-2: #f47230;
+  --an-series-3: #00b894;
+  --an-series-4: #f2a600;
+  --an-series-5: #ee7fac;
+  --an-series-6: #008a17;
+  --an-series-other: #9a9a9a;
+}
+
+.an-tools-chart-row {
+  display: grid;
+  grid-template-columns: minmax(0, 9fr) minmax(0, 16fr);
+  gap: 24px;
+}
+
+.an-tools-chart {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.an-tools-chart figcaption {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ui-muted);
+}
+
+.an-tools-chart figcaption strong {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ui-foreground);
+  font-variant-numeric: tabular-nums;
+}
+
+.an-tools-growth-line {
+  fill: none;
+  stroke: var(--an-series-1);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.an-tools-growth-area {
+  fill: var(--an-series-1);
+  fill-opacity: 0.1;
+  pointer-events: none;
+}
+
+.an-tools-growth-dot {
+  fill: var(--an-series-1);
+  stroke: var(--ui-surface);
+  stroke-width: 2;
+  pointer-events: none;
+}
+
+.an-tools-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  font-size: 12px;
+  color: var(--ui-foreground);
+}
+
+.an-tools-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.an-tools-legend-item i {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  display: inline-block;
+}
+
+.an-tools-legend-logo {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ui-muted);
+}
+
+.an-tools-legend-logo img,
+.an-tools-legend-logo .connector-logo {
+  width: 13px;
+  height: 13px;
+  object-fit: contain;
+}
+
+.an-tools-legend-logo img.an-tool-logo-mark {
+  object-fit: cover;
+  object-position: left;
+  border-radius: 3px;
+}
+
+.an-tools-legend-logo .an-tool-monogram {
+  font-size: 9px;
+}
+
+.an-tool-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.an-tool-rank {
+  width: 18px;
+  font-size: 11px;
+  color: var(--ui-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.an-tool-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-background);
+  color: var(--ui-foreground);
+}
+
+.an-tool-logo img,
+.an-tool-logo .connector-logo {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+}
+
+.an-tool-logo img.an-tool-logo-mark {
+  object-fit: cover;
+  object-position: left;
+  border-radius: 4px;
+}
+
+.an-tool-monogram {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ui-muted);
+}
+
+.an-tool-name {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.an-tool-bar-col {
+  width: 24%;
+  min-width: 120px;
+}
+
+/* A hovered row takes the default track colour, so the track needs its own. */
+.an-tools-table .an-size-bar {
+  background: var(--ui-border);
+}
+
+.an-tool-bar-fill {
+  background: #2563eb;
+  border-radius: 999px;
+}
+
+.an-tool-note {
+  padding: 10px 18px 14px;
+  font-size: 12px;
+  border-top: 1px solid var(--ui-border);
+}
+
 @media (max-width: 960px) {
   .an-models-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .an-tools-chart-row {
     grid-template-columns: 1fr;
   }
 }

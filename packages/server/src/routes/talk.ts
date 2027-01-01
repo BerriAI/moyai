@@ -88,7 +88,7 @@ export function registerTalkRoutes(
     reply.header("cache-control", "private, no-store")
     // Looked up while the gateway is asked, so remembering the call adds one write to starting it.
     const key = usedKey(user).catch(() => undefined)
-    const answer = await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title))
+    const answer = await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title, config.voiceEnv))
     // The gateway answered, so the call has started. Only the first one is written, and a call is never lost to it
     // or held up by it: a slow database gets half a second before the answer goes out, and finishes the write after.
     const written = key.then(found => found ? store.initSetting(found, { at: new Date().toISOString() }) : undefined).catch(() => {})
