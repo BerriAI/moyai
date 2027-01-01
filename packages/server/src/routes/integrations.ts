@@ -118,7 +118,6 @@ export function registerIntegrationRoutes(
   app: FastifyInstance,
   config: AppConfig,
   store: Store,
-  scheduler: AutomationScheduler,
   gateway: LiteLLMGateway,
   connectorFlow?: ConnectorOAuth,
   a2aGateway?: A2AGatewayOptions,
@@ -296,12 +295,19 @@ export function registerIntegrationRoutes(
     const ok = await store.deleteConnection(id)
     return reply.status(ok ? 200 : 404).send({ ok })
   })
+}
 
-  /**
-   * Deduplicated trigger hooks for agents:
-   * - POST /hooks/slack   (Slack URL verification + app_mention events)
-   * - POST /hooks/webhook (generic webhook trigger)
-   */
+/**
+ * Deduplicated trigger hooks for agents:
+ * - POST /hooks/slack   (Slack URL verification + app_mention events)
+ * - POST /hooks/webhook (generic webhook trigger)
+ */
+export function registerWebhookTrigger(
+  app: FastifyInstance,
+  config: AppConfig,
+  store: Store,
+  scheduler: AutomationScheduler,
+): void {
   // Keep raw-body parsing local to hooks; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
     const rawBodies = captureWebhookBodies(hooks)
