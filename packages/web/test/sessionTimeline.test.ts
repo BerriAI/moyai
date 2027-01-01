@@ -6,7 +6,7 @@ import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { EditPreview } from "../src/components/SessionActivity"
 import { TaskNotice, taskDuration } from "../src/components/TaskNotice"
-import { createSessionTimeline, lastUserPrompt, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
+import { createSessionTimeline, lastSentSeq, lastUserPrompt, MAX_TOOL_CARDS, recordedSends, sessionTimeline, toolLabel, unrecordedSends, withPendingSends } from "../src/components/sessionTimeline"
 import { subscribeSessionEvents, subscribeSessions, type StreamState } from "../src/v2-api"
 import { previewAddress, relativeDocumentPath, tabFromHash, tabHref } from "../src/components/artifactTabs"
 import { hasOtherSpeakers, stoppedReplies, transcriptRows } from "../src/components/transcriptRows"
@@ -625,10 +625,12 @@ test("subscribeSessions reports which rows changed, ignores malformed frames, an
   try {
     const states: StreamState[] = []
     const changes: Array<string[] | null> = []
-    const unsub = subscribeSessions(ids => changes.push(ids), s => states.push(s))
+    const placed: Array<{ added: string[]; removed: string[] } | undefined> = []
+    const unsub = subscribeSessions((ids, also) => { changes.push(ids); placed.push(also) }, s => states.push(s))
     const es = FakeEventSource.last!
-    // The flag asks the server to name changed rows instead of sending the whole list in every frame.
-    assert.equal(es.url, "/api/sessions/stream?signal=1&ping=1")
+    // The first flag asks the server to name changed rows instead of sending the whole list in every frame,
+    // and the last to name a new or removed session too, which this page can place itself.
+    assert.equal(es.url, "/api/sessions/stream?signal=1&ping=1&rows=1")
 
     es.readyState = FakeEventSource.OPEN
     es.onopen?.()
@@ -646,11 +648,18 @@ test("subscribeSessions reports which rows changed, ignores malformed frames, an
 
     assert.deepEqual(states, ["connecting", "open", "reconnecting", "closed"])
     assert.deepEqual(changes, [null, ["sess-1", "sess-2"], null])
+    assert.deepEqual(placed, [undefined, { added: [], removed: [] }, undefined])
+
+    // A session that appeared and one that went away are named beside the rows that changed.
+    es.onmessage?.({ data: JSON.stringify({ changed: [], added: ["sess-new"], removed: ["sess-gone"] }) })
+    es.onmessage?.({ data: JSON.stringify({ changed: ["sess-1"], added: "sess-new", removed: [7] }) })
+    assert.deepEqual(changes.slice(3), [[], ["sess-1"]])
+    assert.deepEqual(placed.slice(3), [{ added: ["sess-new"], removed: ["sess-gone"] }, { added: [], removed: [] }])
 
     unsub()
     assert.equal(es.closed, true)
     es.onmessage?.({ data: JSON.stringify({ changed: ["sess-3"] }) })
-    assert.equal(changes.length, 3)
+    assert.equal(changes.length, 5)
   } finally {
     ;(globalThis as unknown as { EventSource: typeof originalEventSource }).EventSource = originalEventSource
   }
@@ -763,7 +772,7 @@ test("a stream the server refused recovers when the page is back instead of stay
   assert.deepEqual(states, ["connecting", "open", "closed"])
   fire("online")
   assert.equal(Source.all.length, 2)
-  assert.equal(latest().url, "/api/sessions/stream?signal=1&ping=1")
+  assert.equal(latest().url, "/api/sessions/stream?signal=1&ping=1&rows=1")
   latest().open()
   latest().send({ changed: "all" } as never)
   assert.deepEqual(states, ["connecting", "open", "closed", "reconnecting", "open"])
@@ -1377,4 +1386,37 @@ test("generated sessions read as they did before activities were built in place,
   // Recorded on main at 2c50780b, before this file's timeline changed. A different digest means a session reads differently.
   assert.deepEqual(digests, ["31d844614feb", "a43463d9bda2", "b5e8eb93919c", "d4fd2985ef8a", "87c822e86656", "1cf5e7a19aeb",
     "7bb1eb35d31a", "2e370a8380bc", "433c3c40ab8f", "35231a981916", "d30b39e6aad0", "907e0c204a8a"])
+})
+
+test("a sent message is known in the conversation by its run and its place, never by its words", () => {
+  const said = (seq: number, runId: string, payload: SessionEvent["payload"] = {}): SessionEvent =>
+    ({ ...event("user_message", { text: "same words", userAuthored: true, ...payload }, runId), id: `event-${seq}`, seq })
+  const timeline = (...events: SessionEvent[]) => createSessionTimeline(events).snapshot()
+  const send = (key: string, after: number, runId?: string) => ({ key, after, runId, text: "same words", mentions: [], at: new Date(0).toISOString() })
+  // Before the server answers, the first message written in this UI after the tap is the one. Slack's and the server's own are not.
+  const early = timeline(said(1, "run-0"), said(2, "run-s", { source: { kind: "slack" } }), said(3, "run-w", { automatic: true }), said(4, "run-1"))
+  assert.deepEqual([...recordedSends(early, [send("a", 1)])], [["a", 4]])
+  assert.deepEqual([...recordedSends(timeline(said(1, "run-0")), [send("a", 1)])], [])
+  // Once it has, only a message of that run will do, and a steered one shares its run with an earlier message.
+  assert.deepEqual([...recordedSends(early, [send("a", 1, "run-2")])], [])
+  const steered = timeline(said(1, "run-0"), said(2, "run-0", { steered: true }))
+  assert.deepEqual([...recordedSends(steered, [send("a", 1, "run-0")])], [["a", 2]])
+  assert.deepEqual([...recordedSends(steered, [send("a", 2, "run-0")])], [])
+  // Two sends from before the same message: the first takes it, and once it is done with, the second cannot.
+  const two = [send("a", 1, "run-1"), send("b", 1)]
+  assert.deepEqual([...recordedSends(early, two)], [["a", 4]])
+  assert.deepEqual(unrecordedSends(early, two), [{ ...send("b", 1), after: 4 }])
+  assert.equal(unrecordedSends(early, [send("b", 4)]).length, 1)
+  // A send from before the recorded one keeps its place: its own message may only not have arrived yet.
+  assert.deepEqual(unrecordedSends(early, [send("z", 1, "run-late"), send("a", 1, "run-1"), send("b", 1)]),
+    [send("z", 1, "run-late"), { ...send("b", 1), after: 4 }])
+  // A message read from a Slack thread has no place of its own and can be drawn last.
+  const thread = timeline(said(5, "run-0"))
+  const fromSlack = { ...thread, items: [...thread.items, { kind: "message" as const, text: "from Slack", event: { ...said(0, "run-s"), id: "slack" } }] }
+  assert.equal(lastSentSeq(fromSlack), 5)
+  // What is still on its way is drawn last, as the person's newest message.
+  const shown = withPendingSends(early, "sample", [send("a", 1, "run-1"), send("b", 4)])
+  assert.deepEqual(shown.items.slice(-1).map(item => item.kind === "message" && item.event.id), ["pending-b"])
+  assert.equal(shown.lastUserMessageId, "pending-b")
+  assert.equal(withPendingSends(early, "sample", [send("a", 1, "run-1")]), early)
 })

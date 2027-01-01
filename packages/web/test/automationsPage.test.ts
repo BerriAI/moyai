@@ -4,7 +4,7 @@ import test, { type TestContext } from "node:test"
 import React, { act } from "react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { AutomationSchema, BotSchema, SessionSchema, type Automation, type HarnessEntry, type Session } from "@moyai/shared"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import type { AutomationRoute } from "../src/appRoute"
 import type { ModelItem } from "../src/v2-api"
 

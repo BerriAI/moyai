@@ -1,6 +1,7 @@
 import React from "react"
 import { useQuery } from "@tanstack/react-query"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
+import { MenuTrigger } from "./MenuTrigger"
 import {
   FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SquarePen, Sun,
 } from "lucide-react"
@@ -18,6 +19,7 @@ import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows
 import { useSessionFilter } from "./SessionFilter"
 import { usePhone } from "../phone"
 import { closeMobileMenu, useMobileMenu } from "../mobileMenu"
+import { PageBehind } from "./PageBehind"
 import { BotSidebar } from "./BotsPanel"
 import { anyBotNeedsYou } from "./botWorkState"
 import { SlackSessions } from "./SlackThread"
@@ -35,16 +37,6 @@ function SessionList({ scrollKey, children }: { scrollKey?: string; children: Re
     onPointerLeave={() => { release.current?.(); release.current = null }}>
     {children}
   </div>
-}
-
-/* A modal turns pointer events off on body, and every element inherits that, so opening the phone menu over a long
-   transcript restyled all of it, and closing the menu did so again. The page keeps its own value while the menu is
-   open. The scrim covers the page, so nothing behind the menu can be tapped. */
-function PageBehindMenu() {
-  React.useLayoutEffect(() => { document.getElementById("root")?.classList.add("behind-menu") }, [])
-  // A passive cleanup runs after the dialog's own, which puts body back first, so the page does not inherit the change on the way out.
-  React.useEffect(() => () => document.getElementById("root")?.classList.remove("behind-menu"), [])
-  return null
 }
 
 /* The full-screen sessions view is the docked list expanded; its Dock button comes back. The docked list keeps a single labeled action (New session), so Expand is icon-only. */
@@ -100,9 +92,9 @@ function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onO
   return <>
     {failed && <p role="alert">Couldn’t sign out. Try again.</p>}
     <DropdownMenu.Root>
-      <DropdownMenu.Trigger className="account-menu" aria-label={`Account, ${account.name}`}>
+      <MenuTrigger className="account-menu" aria-label={`Account, ${account.name}`}>
         <AccountAvatar name={account.name} />
-      </DropdownMenu.Trigger>
+      </MenuTrigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content className="menu account-actions" side="top" sideOffset={6} align="start" collisionPadding={10}>
           <DropdownMenu.Label className="account-name">
@@ -110,6 +102,7 @@ function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onO
           </DropdownMenu.Label>
           <DropdownMenu.Item onSelect={onOpenSettings}><SettingsIcon size={16} />Settings</DropdownMenu.Item>
           {account.canSignOut && <DropdownMenu.Item onSelect={() => void signOut()}><LogOut size={16} />Sign out</DropdownMenu.Item>}
+          <PageBehind scrim />
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
@@ -449,7 +442,8 @@ export function Sidebar({
           if (scroll && group) scroll.scrollTop = group.getBoundingClientRect().top - scroll.getBoundingClientRect().top
         }}
         onEscapeKeyDown={event => { if (search) { event.preventDefault(); setSearch("") } }}>
-        <PageBehindMenu />
+        {/* The scrim above covers the page, so nothing behind the menu can be tapped. */}
+        <PageBehind />
         <Dialog.Title className="sr-only">Navigation</Dialog.Title>
         <div className="mobile-sidebar-head"><SidebarLogo expanded onToggle={closeMobileMenu} /></div>
         <div className="mobile-sidebar-scroll" tabIndex={-1} ref={mobileScrollRef}>

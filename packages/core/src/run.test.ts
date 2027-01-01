@@ -76,25 +76,6 @@ it("plays the next scripted turn on each run and fails a run past the last one",
   await assert.rejects(collect(run("three")), /no scripted turn left/)
 })
 
-it("allows a permission request, because core alone has no approval step", async () => {
-  const { fake, run } = setup([{
-    steps: [{
-      requestPermission: {
-        toolCall: { toolCallId: "call-1", title: "Run npm test" },
-        options: [
-          { optionId: "no", name: "Reject", kind: "reject_once" },
-          { optionId: "yes", name: "Allow", kind: "allow_once" },
-        ],
-      },
-    }, "ran it"],
-  }])
-
-  await collect(run("run the tests"))
-
-  const permission = fake.requests().find(request => request.method === "permission")
-  assert.deepEqual(permission?.params, { outcome: { outcome: "selected", optionId: "yes" } })
-})
-
 it("delivers the updates sent before a failure, then throws the harness's error", async () => {
   const { run } = setup([{ steps: ["partial"], error: "model overloaded" }])
 

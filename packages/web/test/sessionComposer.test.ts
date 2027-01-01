@@ -8,7 +8,7 @@ import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import { ComposerDraft, useComposerDrafts } from "../src/components/composerDraft"
 import type { KanbanBoard } from "../src/components/KanbanBoard"
 import type { PersonalSessionDefaults } from "../src/components/PersonalSessionDefaults"
@@ -329,7 +329,7 @@ test("opening and closing the phone menu leaves the page behind it alone", async
   assert.ok(drawer())
   // The dialog turns pointer events off on body, which everything inherits. The page is marked to keep its own value.
   assert.equal(window.document.body.style.pointerEvents, "none")
-  assert.ok(page.classList.contains("behind-menu"))
+  assert.ok(page.classList.contains("behind-modal"))
   // The mark must outlast body's change on the way out, or the whole page would be restyled once more.
   const bodyWhenUnmarked: string[] = []
   const remove = page.classList.remove.bind(page.classList)
@@ -337,11 +337,12 @@ test("opening and closing the phone menu leaves the page behind it alone", async
   await act(() => menu.closeMobileMenu())
   assert.equal(drawer(), null)
   assert.deepEqual(bodyWhenUnmarked, [""])
-  assert.equal(page.classList.contains("behind-menu"), false)
+  assert.equal(page.classList.contains("behind-modal"), false)
 
+  const shared = readFileSync(new URL("../src/components/management.css", import.meta.url), "utf8")
+  assert.match(shared, /^#root\.behind-modal \{ pointer-events: auto; \}$/m, "the marked page keeps its pointer events")
+  assert.match(shared, /^#root\.behind-modal :is\(\.app-alerts, \.action-toast\) \{ pointer-events: none; \}$/m, "alerts stack above the scrim, so they are turned off by name")
   const css = readFileSync(new URL("../src/components/sidebar.css", import.meta.url), "utf8")
-  assert.match(css, /#root\.behind-menu \{ pointer-events: auto; \}/, "the marked page keeps its pointer events")
-  assert.match(css, /#root\.behind-menu :is\(\.app-alerts, \.action-toast\) \{ pointer-events: none; \}/, "alerts stack above the scrim, so they are turned off by name")
   assert.match(css, /\.mobile-sidebar \{[^}]*pointer-events: auto;/, "the menu does not inherit body's value either")
 })
 
@@ -951,16 +952,23 @@ test("history that loads above a reader who scrolled up joins the conversation w
   // The conversation opens on its last event, an answer, before the reader's own messages have loaded.
   await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events.slice(39)).snapshot() })
   assert.deepEqual(shown(), ["Message 40."])
-  // The reader scrolls up. From here only a message they send may bring the view back down.
+  // The view gets a size and rests on the latest message, 600 tall at the end of 2000.
   const viewport = container.querySelector<HTMLElement>(".transcript")!
+  const scrolled = () => act(async () => { viewport.dispatchEvent(new (viewport.ownerDocument.defaultView!.Event)("scroll")) })
   let jumps = 0
+  let top = 1400
   Object.defineProperties(viewport, {
     scrollHeight: { value: 2000 }, clientHeight: { value: 600 },
     // Going to the latest message sets the full height. Holding the reader's place adds how far their row moved.
-    scrollTop: { get: () => 0, set: (top: number) => { if (top === 2000) jumps++ } },
+    scrollTop: { get: () => top, set: (next: number) => { if (next === 2000) jumps++ } },
   })
-  await act(async () => { viewport.dispatchEvent(new (viewport.ownerDocument.defaultView!.Event)("scroll")) })
+  await scrolled()
+  assert.equal(container.querySelector(".jump-to-latest"), null, "a view resting on the latest message is following it")
+  // The reader scrolls up. From here only a message they send may bring the view back down.
+  top = 0
+  await scrolled()
   assert.ok(container.querySelector(".jump-to-latest"), "the reader is away from the latest message")
+  assert.equal(jumps, 0, "scrolling up is not undone")
   await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot() })
   assert.deepEqual(shown(), events.map(event => event.payload.text))
   assert.equal(jumps, 0, "an earlier message of theirs is not one they just sent")
@@ -2396,6 +2404,259 @@ async function draftScenario(t: TestContext) {
   }
 }
 
+/** A session's composer whose send answers when the test says, and a conversation the test can add recorded messages to. */
+async function sendScenario(t: TestContext) {
+  const v = await draftScenario(t)
+  const recorded: SessionEvent[] = []
+  let answer!: (result?: { runId?: string }) => void, refuse!: (error: Error) => void
+  const submit = t.mock.fn<React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["onSubmitPrompt"]>(
+    () => new Promise((resolve, reject) => { answer = resolve; refuse = reject }))
+  const draft = new ComposerDraft()
+  let session: Session = v.a, extra: Partial<React.ComponentProps<typeof import("../src/components/SessionView").SessionView>> = {}
+  const draw = () => v.render(false, session, [], undefined, [], {
+    composerDraft: draft, onSubmitPrompt: submit, timeline: v.createSessionTimeline(recorded).snapshot(), ...extra })
+  return {
+    ...v, draft, submit,
+    open: (next: Session, overrides: typeof extra = {}) => {
+      if (next.id !== session.id) recorded.length = 0
+      session = next
+      extra = overrides
+      return draw()
+    },
+    /** The server's event for a message reaches the conversation. */
+    record: (seq: number, text: string, runId: string | null, payload: SessionEvent["payload"] = { userAuthored: true }) => {
+      recorded.push({ id: `event-${seq}`, sessionId: session.id, runId, seq, createdAt: new Date(0).toISOString(), kind: "user_message", payload: { text, ...payload } })
+      return draw()
+    },
+    answer: (result?: { runId?: string }) => act(async () => answer(result)),
+    refuse: (message: string) => act(async () => refuse(new Error(message))),
+    messages: () => [...v.container.querySelectorAll(".transcript .user-message")].map(message => message.querySelector("p, div")?.textContent ?? message.textContent),
+  }
+}
+
+test("a sent message shows in the conversation and leaves the composer at the tap, and is not shown twice when the server records it", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.type("hello")
+  await v.send()
+  // Nothing has come back from the server yet.
+  assert.equal(v.submit.mock.callCount(), 1)
+  assert.equal(v.messages().length, 1)
+  assert.match(v.messages()[0]!, /hello/)
+  assert.equal(v.text(), "")
+  await v.answer({ runId: "run-1" })
+  assert.equal(v.messages().length, 1)
+  await v.record(1, "hello", "run-1")
+  assert.equal(v.messages().length, 1)
+  assert.deepEqual(v.draft.get().sends, [])
+  // The same words again are a second message: nothing is matched by its text.
+  await v.type("hello")
+  await v.send()
+  assert.equal(v.messages().length, 2)
+  await v.answer({ runId: "run-2" })
+  await v.record(2, "hello", "run-2")
+  assert.equal(v.messages().length, 2)
+})
+
+test("the recorded message takes the shown one's place without pulling a reader who scrolled up back down", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.record(1, "earlier", "run-0")
+  const conversation = v.container.querySelector<HTMLElement>(".transcript")!
+  // jsdom lays nothing out, so the conversation is given a height to scroll in.
+  Object.defineProperties(conversation, { scrollHeight: { value: 2000 }, clientHeight: { value: 500 } })
+  await v.type("hello")
+  await v.send()
+  assert.equal(conversation.scrollTop, 2000, "a message just sent is gone to")
+  await act(() => {
+    conversation.scrollTop = 300
+    conversation.dispatchEvent(new v.window.Event("scroll", { bubbles: true }))
+  })
+  await v.answer({ runId: "run-1" })
+  await v.record(2, "hello", "run-1")
+  assert.equal(v.messages().length, 2)
+  assert.equal(conversation.scrollTop, 300)
+  // A second message sent while the first is still only shown is new too, and is gone to.
+  await v.type("one")
+  await v.send()
+  await v.answer({ runId: "run-2" })
+  await act(async () => {
+    conversation.scrollTop = 300
+    conversation.dispatchEvent(new v.window.Event("scroll", { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 5))
+  })
+  await v.type("two")
+  await v.send()
+  assert.equal(v.messages().length, 4)
+  assert.equal(conversation.scrollTop, 2000)
+})
+
+test("a recorded message that arrives before the server's answer takes the shown one's place at once", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.record(1, "earlier", "run-0")
+  await v.type("hello")
+  await v.send()
+  assert.equal(v.messages().length, 2)
+  // A message from Slack in the same moment is someone else's and leaves the shown one where it is.
+  await v.record(2, "from Slack", "run-s", { source: { kind: "slack" } })
+  assert.equal(v.messages().length, 3)
+  await v.record(3, "hello", "run-1")
+  assert.equal(v.messages().length, 3)
+  await v.answer({ runId: "run-1" })
+  assert.equal(v.messages().length, 3)
+  assert.deepEqual(v.draft.get().sends, [])
+})
+
+test("a send that fails takes its message out of the conversation and puts the words and files back, with the error", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.type("with file")
+  await v.attach()
+  await v.send()
+  await v.finishUpload()
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [1, "", 0])
+  // Words written while it was on its way stay, after the ones that come back.
+  await v.type("and more")
+  await v.refuse("The server is busy.")
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [0, "with file\nand more", 1])
+  assert.equal(v.alert(), "The server is busy.")
+  // Sending again uses the file that is already uploaded.
+  await v.send()
+  assert.deepEqual(v.submit.mock.calls[1].arguments[2]?.uploadIds, ["file-a"])
+  await v.answer({ runId: "run-1" })
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [1, "", 0])
+})
+
+test("words written while a message's files upload stay in the composer when it is sent", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.type("with file")
+  await v.attach()
+  await v.send()
+  await v.type("with file and one more thing")
+  await v.finishUpload()
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [1, "with file and one more thing", 0])
+  assert.equal(v.submit.mock.calls[0].arguments[0], "with file")
+  await v.refuse("The server is busy.")
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [0, "with file and one more thing", 1])
+})
+
+test("an answer that names no run leaves nothing to wait for, so the shown message goes", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.type("hello")
+  await v.send()
+  assert.equal(v.messages().length, 1)
+  await v.answer()
+  assert.deepEqual([v.messages().length, v.text(), v.draft.get().sends.length], [0, "", 0])
+})
+
+test("a message sent while a turn is running shows at once, and gives way to the recorded one whether it was queued or steered in", async t => {
+  const v = await sendScenario(t)
+  const queued = [{ id: "run-q" }]
+  await v.open({ ...v.a, status: "running" }, { queuesFollowUps: true, activeRunId: "run-a", followUpRuns: queued, runningRunId: "run-a" })
+  await v.record(1, "first", "run-a")
+  await v.type("second")
+  await v.send()
+  assert.equal(v.messages().length, 2)
+  await v.answer({ runId: "run-q" })
+  await v.record(2, "second", "run-q")
+  assert.equal(v.messages().length, 2)
+  assert.match(v.container.querySelector(".transcript .queue-badge")?.textContent ?? "", /Queued · 1 of 1/)
+  // A steered message is recorded under the run that was already going, so it is known by coming after the tap.
+  await v.type("third")
+  await v.send()
+  assert.equal(v.messages().length, 3)
+  await v.answer({ runId: "run-a" })
+  assert.equal(v.messages().length, 3)
+  await v.record(3, "third", "run-a", { steered: true })
+  assert.equal(v.messages().length, 3)
+  assert.deepEqual(v.draft.get().sends, [])
+})
+
+test("Home, a command and a teammate's session keep their words until the server has answered", async t => {
+  const v = await sendScenario(t)
+  await v.render(false, null, [], undefined, [], { composerDraft: v.draft, onSubmitPrompt: v.submit })
+  await v.type("start something")
+  await v.send()
+  assert.equal(v.text(), "start something")
+  assert.deepEqual(v.draft.get().sends, [])
+  await v.answer()
+  assert.equal(v.text(), "")
+  await v.open({ ...v.a, sharedBy: "Sam" })
+  await v.type("for Sam")
+  await v.send()
+  assert.deepEqual([v.text(), v.messages().length], ["for Sam", 0])
+  await v.answer()
+  assert.equal(v.text(), "")
+  await v.open(v.b)
+  await v.type("!help")
+  await v.send()
+  assert.deepEqual([v.text(), v.messages().length], ["!help", 0])
+  await v.answer()
+})
+
+test("a bot chat and a session started in Slack show a sent message at the tap like any other", async t => {
+  const { bot, chat } = botChat()
+  const v = await sendScenario(t)
+  await v.open(chat(bot.ownerId))
+  await v.type("to the bot")
+  await v.send()
+  assert.deepEqual([v.text(), v.messages().length], ["", 1])
+  await v.answer({ runId: "run-1" })
+  await v.record(1, "to the bot", "run-1")
+  assert.equal(v.messages().length, 1)
+  await v.open(v.b, { slackDestination: "#general" })
+  await v.record(2, "from the thread", "run-s", { source: { kind: "slack" } })
+  await v.type("from the web")
+  await v.send()
+  assert.deepEqual([v.text(), v.messages().length], ["", 2])
+  await v.answer({ runId: "run-2" })
+  await v.record(3, "from the web", "run-2")
+  assert.equal(v.messages().length, 2)
+})
+
+test("a send that fails while its page is hidden has its words back in the mention editor when the page is shown", async t => {
+  const v = await mentionScenario(t)
+  const draft = new ComposerDraft()
+  draft.setMessage({ text: "keep this", mentions: [] })
+  let refuse!: (error: Error) => void
+  const submit = t.mock.fn(() => new Promise<void>((_resolve, reject) => { refuse = reject }))
+  await act(() => v.preloadPromptInput())
+  const draw = () => v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft, onSubmitPrompt: submit })
+  await draw()
+  await v.send()
+  v.show("hidden")
+  await draw()
+  await act(async () => refuse(new Error("No connection.")))
+  v.show("visible")
+  await draw()
+  assert.equal(v.form().querySelector<HTMLElement>("[contenteditable]")?.textContent, "keep this")
+  assert.equal(draft.get().message.text, "keep this")
+})
+
+test("a failed send puts its words back in the mention editor", async t => {
+  const v = await mentionScenario(t)
+  const draft = new ComposerDraft()
+  draft.setMessage({ text: "ask @github now", mentions: [{ kind: "connector", name: "github", start: 4 }] })
+  let refuse!: (error: Error) => void
+  const submit = t.mock.fn(() => new Promise<void>((_resolve, reject) => { refuse = reject }))
+  await act(() => v.preloadPromptInput())
+  await v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft, onSubmitPrompt: submit })
+  const editor = v.form().querySelector<HTMLElement>("[contenteditable]")!
+  // The editor draws a mention as its name beside an icon.
+  assert.equal(editor.textContent, "ask github now")
+  await v.send()
+  assert.equal(editor.textContent, "")
+  assert.equal(v.container.querySelectorAll(".transcript .user-message").length, 1)
+  await act(async () => refuse(new Error("No connection.")))
+  assert.equal(editor.textContent, "ask github now")
+  assert.deepEqual(draft.get().message, { text: "ask @github now", mentions: [{ kind: "connector", name: "github", start: 4 }] })
+  assert.equal(v.container.querySelectorAll(".transcript .user-message").length, 0)
+  assert.equal(v.alert(), "No connection.")
+})
+
 test("each session keeps its own unsent text and files while another is open", async t => {
   const v = await draftScenario(t)
   await v.render(false, v.a)
@@ -2478,6 +2739,106 @@ test("the composer takes words while the mention editor loads, then hands them a
   assert.equal(editor?.textContent, "half typed")
   assert.equal(v.form().querySelector("textarea"), null)
   assert.equal(v.editorFocused(), true)
+})
+
+/** jsdom cannot focus an editable element, and an editor asked to try reads its selection back from a page that never
+    moved it. So the request is answered here: where the editor's selection was when it was asked is kept, and it is
+    told it has focus. */
+async function editorFocusRequests(t: TestContext) {
+  const { createEditor, $getSelection, $isRangeSelection } = await import("lexical")
+  type Editor = ReturnType<typeof createEditor>
+  const selections: unknown[] = []
+  t.mock.method(Object.getPrototypeOf(createEditor()) as Editor, "focus", function (this: Editor, done?: () => void) {
+    selections.push(this.read(() => {
+      const selection = $getSelection()
+      return $isRangeSelection(selection) ? { from: selection.anchor.offset, to: selection.focus.offset, text: selection.getTextContent() } : null
+    }))
+    done?.()
+  })
+  return selections
+}
+
+test("typing carries on in the mention editor at the caret or selection the plain box held", async t => {
+  const v = await mentionScenario(t)
+  const selections = await editorFocusRequests(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await v.type("half typed")
+  plain.setSelectionRange(2, 7)
+  assert.ok(await v.editor())
+  assert.deepEqual(selections, [{ from: 2, to: 7, text: "lf ty" }])
+  // A selection made right to left is handed over that way round, so extending it goes on leftward.
+  await v.render(false, v.b, [], undefined, [], { ...v.mentions, mentionsEnabled: false })
+  const second = v.form().querySelector("textarea")!
+  second.focus()
+  await v.type("half typed")
+  second.setSelectionRange(2, 7, "backward")
+  await v.render(false, v.b, [], undefined, [], v.mentions)
+  assert.deepEqual(selections.at(-1), { from: 7, to: 2, text: "lf ty" })
+})
+
+test("a / written in the plain box opens the editor's picker when the editor arrives", async t => {
+  const v = await mentionScenario(t)
+  await editorFocusRequests(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await v.type("/")
+  plain.setSelectionRange(1, 1)
+  const editor = (await v.editor())!
+  await act(async () => {
+    editor.dispatchEvent(new v.window.FocusEvent("focusin", { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.ok(editor.getAttribute("aria-controls"), "the picker is open")
+  assert.ok([...v.window.document.querySelectorAll('[role="option"]')].some(option => option.textContent?.startsWith("/goal")))
+})
+
+test("an IME composition in the plain box is finished there before the mention editor takes its place", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionstart", { bubbles: true })) })
+  await v.type("say にほ")
+  assert.ok(!await v.editor(), "the editor waits")
+  assert.ok(v.form().querySelector("textarea") === plain, "the box being composed in stays")
+  // Some browsers report the composed words only after the composition ends, so they are read from the box then.
+  Object.getOwnPropertyDescriptor(v.window.HTMLTextAreaElement.prototype, "value")!.set!.call(plain, "say 日本")
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionend", { bubbles: true, data: "日本" })) })
+  const editor = v.form().querySelector<HTMLElement>("[contenteditable]")
+  assert.equal(editor?.textContent, "say 日本")
+  assert.equal(v.form().querySelector("textarea"), null)
+  assert.equal(v.editorFocused(), true)
+})
+
+test("a composition still under way when its box is left is not cut by the mention editor", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionstart", { bubbles: true })) })
+  await v.type("say にほ")
+  // A tap elsewhere can take focus before the keyboard has handed over the words.
+  await act(() => { plain.blur() })
+  assert.ok(!await v.editor(), "the editor waits")
+  Object.getOwnPropertyDescriptor(v.window.HTMLTextAreaElement.prototype, "value")!.set!.call(plain, "say 日本")
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionend", { bubbles: true, data: "日本" })) })
+  assert.equal(v.form().querySelector<HTMLElement>("[contenteditable]")?.textContent, "say 日本")
+})
+
+test("a composition that changes nothing in the plain box leaves the draft's mentions alone", async t => {
+  const v = await mentionScenario(t)
+  const draft = new ComposerDraft()
+  const held = { text: "ask @github now", mentions: [{ kind: "connector" as const, name: "github", start: 4 }] }
+  draft.setMessage(held)
+  await v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft })
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionstart", { bubbles: true })) })
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionend", { bubbles: true, data: "" })) })
+  assert.deepEqual(draft.get().message, held)
 })
 
 test("a mention editor does not take focus from a box that was left before it arrived", async t => {
