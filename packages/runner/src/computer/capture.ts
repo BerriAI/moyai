@@ -19,6 +19,7 @@ const mp4 = ["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]
 type Part = Awaited<ReturnType<CaptureFiles["prepare"]>>
 // One spoken line: where it starts in the video, how long it takes to say, and its audio file.
 type Line = { at: number; seconds: number; path: string }
+type Clip = { source: "agent" | "user"; parts: Part[]; lines: Line[] }
 // A line is at most a few sentences, so a stop never waits long for the last one.
 const LAST_LINE_WAIT_MS = 60_000
 
@@ -32,7 +33,8 @@ type RecordingStatus =
 
 export class RecordingError extends Error {
   constructor(message: RecordingStatus | "Already recording" | "No recording in progress"
-    | "Could not start the screen recorder" | "Recording contained no frames" | "Could not read the narration audio", savedClip?: Part) {
+    | "Could not start the screen recorder" | "Recording contained no frames" | "Could not read the narration audio"
+    | "A person started this recording, so it stays silent. Narrate only a recording you started.", savedClip?: Part) {
     super(message + (savedClip ? " Saved in the sandbox at " + savedClip.publish() : ""))
   }
 }
@@ -43,8 +45,8 @@ export class Capture {
   // Whether the last finished recording carries its narration. Never report narration without it.
   narrated = false
   private recorder?: { stop: () => Promise<void> }
-  private clip?: { source: "agent" | "user"; parts: Part[]; lines: Line[] }
-  // Video time recorded so far, so a line lands where it was said even after a handoff pause.
+  private clip?: Clip
+  // Length of the finished parts, so a line lands where it was said even after a handoff pause.
   private recordedMs = 0
   private rolling?: number
 
@@ -91,35 +93,55 @@ export class Capture {
   async pause() {
     const active = this.recorder
     this.recorder = undefined
-    if (this.rolling !== undefined) this.recordedMs += performance.now() - this.rolling
+    const started = this.rolling
     this.rolling = undefined
-    await active?.stop()
+    if (!active) return
+    const stopped = performance.now()
+    const saved = this.clip?.parts.length
+    await active.stop()
+    // The joined video places the next part after this one's real length, which includes
+    // frames written while the encoder shut down. Fall back to the clock if it saved nothing.
+    const part = this.clip && this.clip.parts.length !== saved ? this.clip.parts.at(-1) : undefined
+    const seconds = part ? await this.seconds(part.path) : 0
+    this.recordedMs += seconds ? seconds * 1000 : stopped - (started ?? stopped)
   }
 
   private elapsed() {
     return (this.recordedMs + (this.rolling === undefined ? 0 : performance.now() - this.rolling)) / 1000
   }
 
-  // Timing is when the agent speaks: a line starts at the moment of this call, or right
-  // after the previous line if that one is still being said. The audio stays private to the
-  // runner until stop() puts it on the video, so the agent never needs to read a capture.
-  async narrate(speak: () => Promise<Buffer>) {
-    const clip = this.clip
-    if (!clip || !this.recorder) throw new RecordingError("No recording in progress")
-    const called = this.elapsed()
-    const audio = await speak()
-    const path = join(this.display.dir, "narration-" + randomUUID())
-    await writeFile(path, audio, { mode: 0o600 })
+  private async seconds(path: string) {
     const probe = await run("ffprobe", [
       "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path,
     ], { env: this.display.env, timeout: 5000 }).catch(() => null)
-    const seconds = Number(probe?.stdout)
-    if (!(seconds > 0)) {
+    return Number(probe?.stdout) || 0
+  }
+
+  // Timing is when the agent speaks: a line starts at the moment it marks, or right after
+  // the previous line if that one is still being said. Speech is made between mark() and
+  // narrate(), outside the desktop queue, so a slow gateway never blocks the desktop.
+  mark() {
+    if (!this.clip || !this.recorder) throw new RecordingError("No recording in progress")
+    if (this.clip.source !== "agent") {
+      throw new RecordingError("A person started this recording, so it stays silent. Narrate only a recording you started.")
+    }
+    return { clip: this.clip, at: this.elapsed() }
+  }
+
+  // The audio stays private to the runner until stop() puts it on the video, so the agent
+  // never needs to read a capture.
+  async narrate(mark: { clip: Clip; at: number }, audio: Buffer) {
+    const { clip } = mark
+    if (this.clip !== clip) throw new RecordingError("No recording in progress")
+    const path = join(this.display.dir, "narration-" + randomUUID())
+    await writeFile(path, audio, { mode: 0o600 })
+    const seconds = await this.seconds(path)
+    if (!seconds) {
       await rm(path, { force: true })
       throw new RecordingError("Could not read the narration audio")
     }
     const last = clip.lines.at(-1)
-    const at = Math.max(called, last ? last.at + last.seconds + 0.25 : 0)
+    const at = Math.max(mark.at, last ? last.at + last.seconds + 0.25 : 0)
     clip.lines.push({ at, seconds, path })
     return { at, seconds }
   }
@@ -193,14 +215,15 @@ export class Capture {
     return Number(probe?.stdout) > 0
   }
 
-  // settle: an agent's stop lets the last line finish, so the video never ends mid-sentence.
-  async stop(settle = false) {
+  // An agent's stop passes its signal and lets the last line finish, so the video never ends
+  // mid-sentence. Stop task aborts the wait and the mix: the recording ends at once.
+  async stop(settle?: AbortSignal) {
     if (!this.clip) throw new RecordingError(this.recordingError ?? "No recording in progress")
     const { parts, lines } = this.clip
     const last = lines.at(-1)
     if (settle && last && this.recorder) {
       const left = (last.at + last.seconds + 0.25 - this.elapsed()) * 1000
-      if (left > 0) await sleep(Math.min(left, LAST_LINE_WAIT_MS))
+      if (left > 0) await sleep(Math.min(left, LAST_LINE_WAIT_MS), undefined, { signal: settle }).catch(() => {})
     }
     await this.pause()
     this.clip = undefined
@@ -219,7 +242,7 @@ export class Capture {
       const silent = joined ?? parts[0].path
       if (lines.length) {
         // A failed mix still leaves the silent video to deliver.
-        const path = await this.files.save("recording", output => this.mix(silent, lines, output)).catch(() => undefined)
+        const path = await this.files.save("recording", output => this.mix(silent, lines, output, settle)).catch(() => undefined)
         if (path) {
           await rm(silent, { force: true })
           this.narrated = true
@@ -233,14 +256,14 @@ export class Capture {
   }
 
   // Copy the video untouched and lay each line on one audio track at its start time.
-  private async mix(video: string, lines: Line[], output: string) {
+  private async mix(video: string, lines: Line[], output: string, signal?: AbortSignal) {
     const delayed = lines.map((line, i) => `[${i + 1}:a]adelay=${Math.round(line.at * 1000)}:all=1[a${i}]`)
     const mixed = lines.map((_, i) => `[a${i}]`).join("") + `amix=inputs=${lines.length}:normalize=0[a]`
     await run("ffmpeg", [
       ...flags, "-i", video, ...lines.flatMap(line => ["-i", line.path]),
       "-filter_complex", [...delayed, mixed].join(";"), "-map", "0:v", "-map", "[a]",
       "-c:v", "copy", "-c:a", "aac", ...mp4, output,
-    ], { env: this.display.env, cwd: this.display.dir, timeout: 120_000 })
+    ], { env: this.display.env, cwd: this.display.dir, timeout: 120_000, signal })
   }
 
   private async combine(parts: Part[], output: string) {

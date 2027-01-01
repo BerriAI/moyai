@@ -8,7 +8,7 @@ import { isNetworkError, isNetworkStatus, NetworkHttpError, retryNetworkRead } f
 import { getRunnerTracer } from "../telemetry.js"
 import { noVoice, SpeechUnavailable, spokenText, type Speak } from "../voice.js"
 import { failedTool, isBrowserFailureCause, type BrowserErrorClass, type BrowserOperation, type ComputerErrorClass } from "../tool-errors.js"
-import { RecordingError } from "./capture.js"
+import { RecordingError, type Capture } from "./capture.js"
 import { DesktopConflict, type Computer } from "./computer.js"
 import type { Display } from "./display.js"
 
@@ -537,26 +537,42 @@ export function computerMcp(computer: Computer, signal: AbortSignal, passwords?:
       action: z.enum(["inspect", "screenshot", "start_recording", "narrate", "stop_recording"]),
       text: z.string().optional().describe("For narrate: one or two short spoken sentences, up to 600 characters."),
     },
-  }, ({ action, text: words }, extra) => callDesktop(computer, action === "inspect" || action === "screenshot", active(extra.signal), async (_, capture) => {
+  }, async ({ action, text: words }, extra) => {
+    const signal = active(extra.signal)
+    const call = (run: (capture: Capture) => Promise<CallToolResult>) => callDesktop(computer, action === "inspect" || action === "screenshot",
+      signal, (_, capture) => run(capture), "computer.capture_failed", "Could not capture the desktop.", action)
+    if (action !== "narrate") return call(capture => captured(capture, action, signal))
+    const line = spokenText.safeParse(words)
+    if (!line.success) return failedTool("computer.capture_failed", "Pass the words to speak in text, up to 600 characters.")
+    // Hold the desktop only to mark the moment and to add the line, never while the gateway speaks.
+    let mark: ReturnType<Capture["mark"]> | undefined
+    const marked = await call(async capture => {
+      mark = capture.mark()
+      return text("")
+    })
+    if (!mark) return marked
+    if (!speak) return failedTool("computer.narration_unavailable", noVoice + " Keep recording: this video will have no narration." + silentVideo)
+    let audio: Buffer
+    try {
+      audio = await speak(line.data, signal)
+    } catch (error) {
+      if (signal.aborted) return failedTool("computer.cancelled", "Computer call cancelled.")
+      return failedTool("computer.narration_unavailable", (error instanceof SpeechUnavailable ? error.message : "Moyai could not speak this line.") +
+        " Keep recording: this line has no narration." + silentVideo)
+    }
+    return call(async capture => {
+      const { at, seconds } = await capture.narrate(mark!, audio)
+      return text(`Narration starts at ${at.toFixed(1)}s and takes ${seconds.toFixed(1)}s to say. Do the step it describes now.`)
+    })
+  })
+
+  async function captured(capture: Capture, action: "inspect" | "screenshot" | "start_recording" | "stop_recording", signal: AbortSignal) {
     if (action === "start_recording") {
       await capture.start("agent")
       return text("Recording the visible desktop. Call narrate with a spoken line before each step.")
     }
-    if (action === "narrate") {
-      const line = spokenText.safeParse(words)
-      if (!line.success) return failedTool("computer.capture_failed", "Pass the words to speak in text, up to 600 characters.")
-      if (!capture.recording) throw new RecordingError("No recording in progress")
-      if (!speak) return failedTool("computer.narration_unavailable", noVoice + " Keep recording: this video will have no narration." + silentVideo)
-      try {
-        const { at, seconds } = await capture.narrate(() => speak(line.data, active(extra.signal)))
-        return text(`Narration starts at ${at.toFixed(1)}s and takes ${seconds.toFixed(1)}s to say. Do the step it describes now.`)
-      } catch (error) {
-        if (!(error instanceof SpeechUnavailable)) throw error
-        return failedTool("computer.narration_unavailable", error.message + " Keep recording: this line has no narration." + silentVideo)
-      }
-    }
     if (action === "stop_recording") {
-      const paths = await capture.stop(true)
+      const paths = await capture.stop(signal)
       const message = capture.recordingError ?? (capture.narrated ? "Video with narration ready in Computer." : "Video ready in Computer.")
       return text(message + (paths.length === 1 ? " Saved in the sandbox at " + paths[0] : "\nClips in order:\n" + paths.join("\n")) + captureLifetime +
         (capture.narrated ? "" : "\nThis video has no narration or audio." + silentVideo))
@@ -565,7 +581,7 @@ export function computerMcp(computer: Computer, signal: AbortSignal, passwords?:
     const result: CallToolResult = { content: [{ type: "image", data: data.toString("base64"), mimeType: "image/png" }] }
     if (path) result.content.push({ type: "text", text: "Screenshot ready in Computer. Saved in the sandbox at " + path + captureLifetime })
     return result
-  }, "computer.capture_failed", "Could not capture the desktop.", action))
+  }
 
   server.registerTool("request_handoff", {
     description: "Pause for private sign-in or another necessary step that only the user can perform. Explain what they should do in reason. For login, set signIn to true. " +

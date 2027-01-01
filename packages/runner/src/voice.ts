@@ -55,9 +55,21 @@ export function speaker(req: Pick<RunnerTurnRequest, "gatewayBaseUrl" | "gateway
       await response.body?.cancel()
       throw new SpeechUnavailable(`The gateway refused the speech model ${voice.model} (HTTP ${response.status}).`)
     }
-    const audio = Buffer.from(await response.arrayBuffer())
-    if (!audio.length || audio.length > SPEECH_BYTES) throw new SpeechUnavailable(`The speech model ${voice.model} returned no usable audio.`)
-    return audio
+    // Stop reading as soon as the reply is too large to be a few spoken sentences.
+    const chunks: Uint8Array[] = []
+    let size = 0
+    try {
+      for await (const chunk of response.body ?? []) {
+        size += chunk.length
+        if (size > SPEECH_BYTES) break
+        chunks.push(chunk)
+      }
+    } catch (error) {
+      signal.throwIfAborted()
+      throw new SpeechUnavailable(`The gateway did not finish the speech reply for ${voice.model}.`, { cause: error })
+    }
+    if (!size || size > SPEECH_BYTES) throw new SpeechUnavailable(`The speech model ${voice.model} returned no usable audio.`)
+    return Buffer.concat(chunks)
   }
 }
 

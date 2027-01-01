@@ -26,6 +26,13 @@ Set these on the Moyai server. It hands them to every sandbox it creates, so new
 
 The model must be one the signed-in user can call on the LiteLLM gateway. Any model that serves `/v1/audio/speech` works.
 
+### What the gateway must allow
+
+Speech uses the same access as [calling other models from scripts](using-moyai.md#calling-other-models-from-scripts), so the same two conditions apply. If either is missing, videos are silent and the agent says so.
+
+- The session needs delegated LiteLLM access. A shared service account or a password login has none.
+- When people sign in through your own identity provider, Moyai calls `/audio/speech` with a one-hour LiteLLM key limited to inference. Those users must be allowed to create keys. LiteLLM denies this to team members by default, so grant the team the `/key/generate` member permission.
+
 ## How speech is made
 
 Speech is one more model call on the signed-in user's gateway access. It is the same access scripts in the sandbox already have, so there is no new credential, server route or setting. The runner posts the words and the voice to `/v1/audio/speech` through Moyai's gateway relay and gets MP3 audio back. Usage is attributed to the user like any other model call.
@@ -48,7 +55,9 @@ The agent supplies the words. The platform turns them into speech and puts them 
 3. It does the step, then narrates the next one.
 4. It calls `stop_recording`. The result says whether the video has narration.
 
-**Timing is when the agent speaks.** A line starts at the point in the video where `narrate` was called. If the previous line is still being said, it starts right after that one, so lines never overlap. The result tells the agent when the line starts and how long it takes to say. `stop_recording` waits for the last line to finish, so a video never ends mid-sentence. Time spent in a handoff is not recorded and does not count.
+**Timing is when the agent speaks.** A line starts at the point in the video where `narrate` was called. If the previous line is still being said, it starts right after that one, so lines never overlap. The result tells the agent when the line starts and how long it takes to say. `stop_recording` waits for the last line to finish, so a video never ends mid-sentence. **Stop task** ends that wait at once. Time spent in a handoff is not recorded and does not count.
+
+The desktop is not held while the gateway makes the speech, so a person can still take control during a slow speech call.
 
 When the recording stops, the runner copies the video unchanged and adds one AAC audio track with every line at its start time. Only the narrated video is published to **Computer**.
 
@@ -67,7 +76,7 @@ A video is reported as narrated only when the narrated file was written. `speak`
 
 ## Not covered
 
-- Recordings a person starts with **Record** in the Computer panel are silent. Only the agent narrates.
+- Recordings a person starts with **Record** in the Computer panel are silent. The agent can narrate only a recording it started.
 - Local Moyai on macOS does not record video, so it does not narrate.
 - The web chat shows images and videos inline, not audio. A `speak` file plays inline in Slack and is a downloadable attachment in the web chat.
 - Under agent isolation the agent still cannot copy a saved capture into the workspace with shell tools. `send_file` and the Computer panel are the ways to get one out.

@@ -12,7 +12,7 @@ import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
-import { Capture } from "./computer/capture.js"
+import { Capture, RecordingError } from "./computer/capture.js"
 import { Computer } from "./computer/computer.js"
 import { Display } from "./computer/display.js"
 import { computerMcp } from "./computer/mcp.js"
@@ -48,24 +48,55 @@ it("puts narration on the audio track of a recording, and leaves an un-narrated 
   const display = { dir, env: { DISPLAY: screen, PATH: process.env.PATH!, HOME: dir } } as unknown as Display
   const capture = new Capture(display, () => {})
 
+  const turn = new AbortController()
+  const length = async (path: string) =>
+    Number((await run("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path])).stdout)
+  const audio = await tone()
+
   await capture.start("agent")
   await sleep(1000)
-  const [silent] = await capture.stop(true)
+  const [silent] = await capture.stop(turn.signal)
   assert.deepEqual(await streams(silent), ["video"], "a recording nobody narrated has no audio stream")
   assert.equal(capture.narrated, false)
 
   await capture.start("agent")
-  const audio = await tone()
-  const first = await capture.narrate(async () => audio)
-  const second = await capture.narrate(async () => audio)
+  const first = await capture.narrate(capture.mark(), audio)
+  const second = await capture.narrate(capture.mark(), audio)
   assert.ok(Math.abs(first.seconds - 1) < 0.2, "reports how long the line takes to say")
   assert.ok(second.at >= first.at + first.seconds, "a line waits for the one before it")
-  const [narrated] = await capture.stop(true)
+  const [narrated] = await capture.stop(turn.signal)
   assert.deepEqual(await streams(narrated), ["audio", "video"])
   assert.equal(capture.narrated, true)
-  const { stdout } = await run("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", narrated])
-  assert.ok(Number(stdout) >= second.at + second.seconds - 0.2, "stopping waits for the last line to finish")
+  assert.ok(await length(narrated) >= second.at + second.seconds - 0.2, "stopping waits for the last line to finish")
   assert.deepEqual((await capture.files.list()).map(file => file.kind), ["recording", "recording"], "only the narrated copy is published")
+
+  // A handoff pause: the next line lands after the real length of the part already saved.
+  await capture.start("agent")
+  await sleep(1000)
+  await capture.pause()
+  await capture.endPause("resume")
+  const resumed = capture.mark()
+  assert.ok(resumed.at >= 0.8 && resumed.at < 3, `time before the pause counts once (${resumed.at})`)
+  await capture.narrate(resumed, audio)
+  assert.deepEqual(await streams((await capture.stop(turn.signal))[0]), ["audio", "video"])
+
+  // A recording a person started stays silent.
+  await capture.start("user")
+  assert.throws(() => capture.mark(), /A person started this recording/)
+  await capture.stop()
+
+  // Stop task ends the wait for the last line instead of recording on.
+  await capture.start("agent")
+  const late = await capture.narrate(capture.mark(), audio)
+  await capture.narrate(capture.mark(), audio)
+  await capture.narrate(capture.mark(), audio)
+  const stopping = performance.now()
+  setTimeout(() => turn.abort(), 200)
+  const [cut] = await capture.stop(turn.signal)
+  assert.ok(performance.now() - stopping < 2500, "an aborted stop does not wait out the narration")
+  assert.ok(await length(cut) < late.at + 3 * late.seconds, "the recording ended early")
+  assert.deepEqual(await streams(cut), ["video"], "an aborted mix still delivers the silent video")
+  assert.equal(capture.narrated, false)
 })
 
 it("defines one default voice that a deployment can change", () => {
@@ -96,7 +127,7 @@ async function gateway(t: TestContext, reply: (body: Record<string, unknown>) =>
 it("speaks through the turn's gateway access in the Moyai voice", async t => {
   const { url, requests } = await gateway(t, body => body.input === "down"
     ? { status: 403, type: "application/json", body: '{"error":"Model unavailable for this user."}' }
-    : { status: 200, type: "audio/mpeg", body: Buffer.from("speech") })
+    : { status: 200, type: "audio/mpeg", body: body.input === "huge" ? Buffer.alloc(9 * 1024 * 1024) : Buffer.from("speech") })
   const turn = { gatewayBaseUrl: url + "/api/internal/gateway/v1", gatewayScriptToken: "script-token" }
   const signal = new AbortController().signal
 
@@ -105,10 +136,11 @@ it("speaks through the turn's gateway access in the Moyai voice", async t => {
 
   const speak = speaker(turn, url)!
   assert.equal((await speak("Here is the fix.", signal)).toString(), "speech")
-  assert.deepEqual(requests, [{
+  assert.deepEqual(requests.slice(0, 1), [{
     url: "/api/internal/gateway/scripts/v1/audio/speech", authorization: "Bearer script-token",
     body: { ...moyaiVoice(), input: "Here is the fix.", response_format: "mp3" },
   }])
+  await assert.rejects(speak("huge", signal), /returned no usable audio/)
   await assert.rejects(speak("down", signal), (error: Error) => {
     assert.ok(error instanceof SpeechUnavailable)
     assert.match(error.message, /HTTP 403/)
@@ -127,12 +159,12 @@ async function captureTool(t: TestContext, speak?: Speak) {
   await server.connect(serverTransport)
   await client.connect(clientTransport)
   t.after(async () => { await client.close(); await server.close(); await computer.close() })
-  t.mock.getter(Capture.prototype, "recording", () => true)
+  const mark = t.mock.method(Capture.prototype, "mark", () => ({ clip: {}, at: 0 }))
   const call = async (action: string, text?: string) => {
     const result = await client.callTool({ name: "capture", arguments: { action, text } })
     return { isError: !!result.isError, text: (result.content as { text: string }[])[0].text }
   }
-  return { client, call }
+  return { client, call, mark }
 }
 
 it("tells the agent to narrate demo videos and says plainly when a video has no narration", async t => {
@@ -161,16 +193,15 @@ it("tells the agent to narrate demo videos and says plainly when a video has no 
 it("narrates in the Moyai voice and reports a speech failure without losing the video", async t => {
   let fail = false
   const spoken: string[] = []
-  const { call } = await captureTool(t, async text => {
+  let speaking: (() => void) | undefined
+  const { client, call, mark } = await captureTool(t, async text => {
     if (fail) throw new SpeechUnavailable("The gateway refused the speech model openai/gpt-4o-mini-tts (HTTP 403).")
     spoken.push(text)
+    if (text === "slow") await new Promise<void>(resolve => { speaking = resolve })
     return Buffer.from("speech")
   })
   let narrated = true
-  t.mock.method(Capture.prototype, "narrate", async function (speak: () => Promise<Buffer>) {
-    await speak()
-    return { at: 2, seconds: 3.5 }
-  })
+  t.mock.method(Capture.prototype, "narrate", async () => ({ at: 2, seconds: 3.5 }))
   t.mock.method(Capture.prototype, "stop", async function (this: Capture) {
     this.narrated = narrated
     return ["/tmp/video.mp4"]
@@ -182,6 +213,19 @@ it("narrates in the Moyai voice and reports a speech failure without losing the 
   assert.match(line.text, /2\.0s.*3\.5s/)
   assert.deepEqual(spoken, ["Here is the fix."])
   assert.match((await call("stop_recording")).text, /^Video with narration ready in Computer\./)
+
+  // The desktop is free while the gateway speaks: another call runs before the line is added.
+  t.mock.method(Capture.prototype, "screenshot", async () => ({ data: Buffer.from("screen") }))
+  const slow = call("narrate", "slow")
+  while (!speaking) await sleep(10)
+  await client.callTool({ name: "capture", arguments: { action: "inspect" } })
+  speaking()
+  assert.equal((await slow).isError, false)
+
+  // Only a recording the agent started can be narrated, and the gateway is never asked.
+  mark.mock.mockImplementationOnce(() => { throw new RecordingError("A person started this recording, so it stays silent. Narrate only a recording you started.") })
+  assert.match((await call("narrate", "Not mine.")).text, /computer\.capture_failed\nA person started this recording/)
+  assert.deepEqual(spoken, ["Here is the fix.", "slow"])
 
   fail = true
   narrated = false
