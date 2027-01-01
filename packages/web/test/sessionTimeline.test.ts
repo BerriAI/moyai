@@ -772,7 +772,7 @@ test("a stream the server refused recovers when the page is back instead of stay
   assert.deepEqual(states, ["connecting", "open", "closed"])
   fire("online")
   assert.equal(Source.all.length, 2)
-  assert.equal(latest().url, "/api/sessions/stream?signal=1&ping=1")
+  assert.equal(latest().url, "/api/sessions/stream?signal=1&ping=1&rows=1")
   latest().open()
   latest().send({ changed: "all" } as never)
   assert.deepEqual(states, ["connecting", "open", "closed", "reconnecting", "open"])
