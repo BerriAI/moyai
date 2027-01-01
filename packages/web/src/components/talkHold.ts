@@ -27,10 +27,13 @@ export function talkHoldProcessor() {
     }
     port.onmessage = () => {
       if (phase !== "holding") return
-      port.postMessage({ spoke: loud >= enough })
-      phase = loud ? "draining" : "live"
-      // A sound too short to count as speech is still sent, in case it is a first word cut off by the release.
-      if (loud) read = Math.max(read, onset - preroll), quiet = sum / loud / 3
+      // What was said only counts while it is still held. A line that took longer than the ring is long has lost it.
+      const kept = loud > 0 && last > write - cap
+      // A sound too short to count as speech is still sent, in case it is a first word cut off by the release. It
+      // counts as spoken too, so a greeting is not said over the rest of the word.
+      port.postMessage({ spoke: kept })
+      phase = kept ? "draining" : "live"
+      if (kept) read = Math.max(read, onset - preroll), quiet = sum / loud / 3
       else port.postMessage({ live: true })
     }
     return (input: Float32Array | undefined, output: Float32Array) => {

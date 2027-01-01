@@ -95,12 +95,12 @@ it("sends what is said while it is catching up after what was held, none of it t
   assert.ok(call.live)
 })
 
-it("sends a first word that the release cut short, though it is too brief to count as spoken", () => {
+it("sends a first word that the release cut short, and counts it as spoken so it is not greeted over", () => {
   const call = hold()
   call.feed(1, silence)
   call.feed(0.05, speech)
   call.release()
-  assert.deepEqual(call.posted, [{ spoke: false }])
+  assert.deepEqual(call.posted, [{ spoke: true }])
   assert.deepEqual(spoken(call.feed(0.5, speech).concat(call.feed(1, silence))), range(48000, 48000 + 0.55 * 48000))
   assert.ok(call.live)
 })
@@ -156,6 +156,16 @@ it("keeps the newest 15 seconds when more than that is held", () => {
   const out = spoken(call.feed(1, speech))
   assert.equal(out[0], 5 * call.rate + 128)
   assert.deepEqual(out, range(out[0], out[0] + call.rate))
+})
+
+it("does not count words it no longer holds, when the line took longer than it keeps", () => {
+  const call = hold()
+  call.feed(1, speech)
+  call.feed(16, silence)
+  call.release()
+  // Nothing of what was said is left to send, so the person is greeted as if they had not spoken.
+  assert.deepEqual(call.posted, [{ spoke: false }, { live: true }])
+  assert.deepEqual(spoken(call.feed(0.1, speech)), range(call.fed - 4800, call.fed))
 })
 
 it("works with blocks of any size, at any rate, and with no input", () => {

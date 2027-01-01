@@ -257,6 +257,8 @@ export function useTalk(options: TalkOptions) {
       // One track after another, so the one asked for last is the one the line ends up sending.
       let sent: Promise<unknown> = Promise.resolve()
       const send = (track: MediaStreamTrack) => (sent = sent.catch(() => {}).then(() => line.sender.replaceTrack(track)))
+      // The microphone is here but the hold for it is still being made.
+      let making = false
       void Promise.resolve(navigator.mediaDevices?.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })).catch(() => undefined).then(async mic => {
         if (call.current !== current) return mic?.getTracks().forEach(track => track.stop())
         current.mic = mic
@@ -265,7 +267,9 @@ export function useTalk(options: TalkOptions) {
         track.enabled = !current.muted
         try { follow(current) } catch {}
         // Until the line is up nothing said would reach the model. It is kept, and sent once the line is there.
+        making = true
         const hold = meter && current.events.readyState !== "open" ? await holdSpeech(meter, mic!) : undefined
+        making = false
         if (call.current !== current) return hold?.close()
         // The line came up meanwhile, so there is nothing to keep.
         if (current.events.readyState === "open") hold?.close()
@@ -322,16 +326,22 @@ export function useTalk(options: TalkOptions) {
           current.events.send(JSON.stringify({ ...speak, response: { instructions: "Greet the person in three or four words so they know you can hear them." } }))
         }
         const hold = current.hold
+        const [track] = current.mic?.getAudioTracks() ?? []
+        // A line that comes up while the hold is being made gets the microphone at once, not when the hold is ready.
+        if (making && track) void send(track).catch(() => {})
         if (!hold) return greet()
-        // The microphone's own track takes over once everything kept has been sent.
-        void hold.live.then(() => {
-          const [track] = current.mic?.getAudioTracks() ?? []
-          if (call.current === current && track) void send(track).catch(() => {})
+        // The microphone's own track takes over once everything kept has been sent. The hold is only closed when it
+        // has, since until then the hold's track is what carries the person.
+        void hold.live.then(async () => {
+          if (call.current !== current) return
+          if (track) await send(track)
           try { hold.close() } catch {}
-          current.hold = undefined
-        })
-        // Someone who has already spoken is answered, not greeted over. A hold that does not say is not waited for.
-        void Promise.race([hold.release(), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 250))]).then(spoke => { if (!spoke) greet() })
+          if (current.hold === hold) current.hold = undefined
+        }).catch(() => {})
+        // It lets go once its track is on the line, so the start of what it kept is not played to nobody. Someone
+        // who has already spoken is answered, not greeted over. A hold that does not say is not waited for.
+        void sent.catch(() => {}).then(() => Promise.race([hold.release(), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 250))]))
+          .then(spoke => { if (!spoke) greet() })
       }
       await peer.setLocalDescription(await peer.createOffer())
       const { sdp } = await api.talk(sessionId, peer.localDescription?.sdp ?? "", current.asking.signal)
