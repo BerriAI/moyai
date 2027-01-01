@@ -91,7 +91,9 @@ export function finishedTurns(items: SessionTimeline["items"]): FinishedTurn[] {
   return items.flatMap((item): FinishedTurn[] => {
     if (item.kind !== "message") return []
     const { id, kind, payload } = item.event
-    if (kind === "assistant_message" || kind === "error") return [{ id, text: item.text }]
+    // A long answer is shown as several rows. The finished event still carries it whole.
+    const whole = kind === "assistant_message" && typeof payload.text === "string" && payload.text.trim() ? payload.text : item.text
+    if (kind === "assistant_message" || kind === "error") return [{ id, text: whole }]
     return kind === "status" && payload.status === "interrupted" ? [{ id, text: item.text, stopped: true }] : []
   })
 }

@@ -82,3 +82,14 @@ it("counts a stopped turn as ended without reading it out", () => {
   assert.deepEqual(finishedTurns(items).map(turn => [turn.id, Boolean(turn.stopped)]), [["event-2", false], ["event-4", true]])
   assert.equal(latestAnswer(items)?.text, "All pass.")
 })
+
+it("reads out the whole of an answer that is shown in several rows", () => {
+  const event = (seq: number, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent => ({
+    id: `event-${seq}`, sessionId: "session", runId: "run", seq, kind, payload, createdAt: new Date(seq * 1000).toISOString(),
+  })
+  const items = sessionTimeline([
+    event(1, "user_message", { text: "fix the test and run it" }),
+    event(2, "assistant_message", { text: "I fixed the test.\n\nIt passes now.", segments: ["I fixed the test.", "It passes now."] }),
+  ])
+  assert.equal(latestAnswer(items)?.text, "I fixed the test.\n\nIt passes now.")
+})
