@@ -25,7 +25,7 @@ const state = {
     appendFileSync(join(dir, "requests.jsonl"), `${JSON.stringify({ method, params })}\n`)
   },
 }
-state.record("launch", { pid: process.pid, cwd: process.cwd(), gateway: process.env.MOYAI_LITELLM_BASE_URL ?? null })
+state.record("launch", { pid: process.pid, cwd: process.cwd(), gateway: process.env.OPENAI_BASE_URL ?? null, model: process.env.MOYAI_MODEL_ID ?? null })
 
 const connection = agent({ name: "moyai-fake-harness" })
   .onRequest(methods.agent.initialize, ({ params }) => {
