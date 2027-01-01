@@ -43,17 +43,3 @@ export function pluginSourceAllowed(sources: readonly PluginSource[], repoUrl: s
   if (!repo) return false
   return sources.some(source => source.host === repo.host && (repo.path === source.path || repo.path.startsWith(`${source.path}/`)))
 }
-
-/**
- * Git settings for fetching plugin code: a source that redirects is refused, not followed. The
- * setting is added after any `GIT_CONFIG_*` entries the server already runs with, so those are kept.
- */
-export function pluginGitEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const existing = Number.parseInt(env.GIT_CONFIG_COUNT ?? "", 10)
-  const index = Number.isInteger(existing) && existing > 0 ? existing : 0
-  return {
-    GIT_CONFIG_COUNT: String(index + 1),
-    [`GIT_CONFIG_KEY_${index}`]: "http.followRedirects",
-    [`GIT_CONFIG_VALUE_${index}`]: "false",
-  }
-}
