@@ -208,7 +208,7 @@ for (const backend of ["memory", "postgres"]) {
     assert.equal(summaries.get("sess-first")?.[0]?.prNumber, 7)
   })
 
-  it(`finds a large sidebar's pull requests without unpacking its session list for every row (${backend})`, { skip: backend !== "postgres" || !databaseUrl }, async t => {
+  it(`finds a sidebar's pull requests without overlapping its whole session list against every row (${backend})`, { skip: backend !== "postgres" || !databaseUrl }, async t => {
     const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 })
     const store = new PostgresStore(pool)
     const repository = `example/sidebar-${randomUUID()}`
@@ -221,26 +221,27 @@ for (const backend of ["memory", "postgres"]) {
     })
     await store.init()
     await pool.query(`INSERT INTO session_pull_requests (repository, pr_number, session_id, session_ids, branch, head_sha)
-      SELECT $1, n, 'sess-other-' || n, ARRAY['sess-other-' || n], 'feature', 'a' FROM generate_series(1, 3000) n`, [repository])
-    const listed = Array.from({ length: 3000 }, (_, n) => `sess-${repository}-${n}`)
+      SELECT $1, n, 'sess-other-' || n, ARRAY['sess-other-' || n], 'feature', 'a' FROM generate_series(1, 50) n`, [repository])
+    const listed = Array.from({ length: 50 }, (_, n) => `sess-${repository}-${n}`)
     // One pull request came from a listed session, and one was taken over from a listed session.
     await pool.query(`UPDATE session_pull_requests SET session_id = $2, session_ids = ARRAY[$2] WHERE repository = $1 AND pr_number = 7`, [repository, listed[7]])
     await pool.query(`UPDATE session_pull_requests SET session_ids = ARRAY[$2, session_id] WHERE repository = $1 AND pr_number = 9`, [repository, listed[9]])
-    const fastest = async (lookup: () => Promise<number[]>) => {
-      let best = Infinity
-      for (let round = 0; round < 5; round++) {
-        const started = performance.now()
-        assert.deepEqual((await lookup()).sort((a, b) => a - b), [7, 9])
-        best = Math.min(best, performance.now() - started)
-      }
-      return best
-    }
-    // Both read the whole table, so rows other tests left behind cost each side the same.
-    const overlap = await fastest(async () => (await pool.query<{ pr_number: number }>(`SELECT pr_number FROM session_pull_requests
-      WHERE session_id = ANY($1::text[]) OR session_ids && $1::text[]`, [listed])).rows.map(row => row.pr_number))
-    const lookup = await fastest(async () => (await store.listSessionPullRequests(listed)).map(row => row.prNumber))
-    // The array overlap costs rows times sessions. Measured on the same machine, it is tens of times slower.
-    assert.ok(lookup * 5 < overlap, `lookup took ${lookup.toFixed(1)} ms, the array overlap ${overlap.toFixed(1)} ms`)
+    const query = pool.query
+    const statements: { text: string; values?: unknown[] }[] = []
+    pool.query = ((...args: Parameters<typeof query>) => {
+      const statement = args[0] as string | { text: string; values?: unknown[] }
+      statements.push(typeof statement === "string" ? { text: statement, values: args[1] as unknown[] } : { text: statement.text, values: statement.values ?? args[1] as unknown[] })
+      return query.apply(pool, args)
+    }) as typeof query
+    const found = await store.listSessionPullRequests(listed).finally(() => { pool.query = query })
+    assert.deepEqual(found.map(row => row.prNumber).sort((a, b) => a - b), [7, 9])
+    // `session_ids && list` unpacks the whole list again for every row, so its cost is rows times sessions.
+    // Each row's publishers are instead looked up in the list, which Postgres hashes once.
+    const [lookup] = statements.filter(statement => statement.text.includes("session_pull_requests"))
+    const { rows } = await pool.query<{ "QUERY PLAN": string }>(`EXPLAIN ${lookup.text}`, lookup.values)
+    const plan = rows.map(row => row["QUERY PLAN"]).join("\n")
+    assert.match(plan, /publisher = ANY/)
+    assert.doesNotMatch(plan, /&&/)
   })
 
   it(`verifies individual watches after a close races a delayed reopen (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
