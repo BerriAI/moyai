@@ -4562,6 +4562,50 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.deepEqual((await server.app.inject({ method: "GET", url: `/api/sessions?ids=${theirs.id}` })).json().sessions, [])
   })
 
+  it("sends a heartbeat the page can see to stream clients that ask with ?ping=1", async t => {
+    const server = await createServer({
+      config: loadConfig({
+        MOYAI_AUTH_MODE: "dev",
+        MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_TEMPORAL_ENABLED: "false",
+      }),
+    })
+    t.after(() => server.close())
+    const session = await server.orchestrator.createSession({ userId: "user-dev", title: "Quiet" })
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    // The streams start their heartbeat timers when they open.
+    t.mock.timers.enable({ apis: ["setInterval"] })
+    const open = async (path: string) => {
+      const controller = new AbortController()
+      t.after(() => controller.abort())
+      const response = await fetch(`${address}${path}`, { signal: controller.signal })
+      assert.equal(response.status, 200)
+      const reader = response.body!.getReader()
+      const decoder = new TextDecoder()
+      let text = ""
+      return async (frame: string) => {
+        while (!text.includes(frame)) {
+          const { value, done } = await reader.read()
+          if (done) throw new Error(`Stream ended before ${JSON.stringify(frame)} arrived`)
+          text += decoder.decode(value, { stream: true })
+        }
+        return text
+      }
+    }
+    const streams = await Promise.all([
+      `/api/sessions/${session.id}/events?afterSeq=0&ping=1`, "/api/sessions/stream?signal=1&ping=1",
+      `/api/sessions/${session.id}/events?afterSeq=0`, "/api/sessions/stream",
+    ].map(open))
+    t.mock.timers.tick(15_000)
+    const [events, list, legacyEvents, legacyList] = await Promise.all([
+      streams[0]("event: ping\ndata: {}\n\n"), streams[1]("event: ping\ndata: {}\n\n"),
+      streams[2](": ping\n\n"), streams[3](": ping\n\n"),
+    ])
+    // A comment is enough for a client that did not ask, and all an older client can parse.
+    assert.doesNotMatch(events + list, /^: ping$/m)
+    assert.doesNotMatch(legacyEvents + legacyList, /event: ping/)
+  })
+
   it("rejects unauthenticated GET /api/sessions/stream with 401", async t => {
     const server = await createServer({
       config: loadConfig({
