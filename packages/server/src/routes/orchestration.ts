@@ -1060,7 +1060,7 @@ export function registerOrchestration(
 
     registerTool("read_attached_file", {
       title: "Read attached file",
-      description: "List the files a session in your scope attached with attach_file, or read one by fileId. Attached files outlive the session's sandbox, so this works while it is paused. Use it to pick up a child's unpushed commits from an attached git format-patch file and apply them with git am instead of redoing the work (an attached git bundle, used when the commits include a merge, comes back base64: decode it to a file, git fetch from it, then git merge --ff-only FETCH_HEAD on the branch, since the fetch alone does not move it). Large files come back in chunks: when nextOffset is set, call again with that offset and concatenate the content.",
+      description: "List the files a session in your scope attached with attach_file, or read one by fileId. Attached files outlive the session's sandbox, so this works while it is paused. Use it to pick up a child's unpushed commits from an attached git format-patch file and apply them with git am instead of redoing the work (an attached git bundle, used when the commits include a merge, comes back base64: decode it to a file, git fetch from it, then check out the branch those commits belong to and git merge --ff-only FETCH_HEAD, since the fetch alone does not move any branch). Large files come back in chunks: when nextOffset is set, call again with that offset and concatenate the content.",
       inputSchema: {
         sessionId: z.string().trim().min(1).describe("Target session id."),
         fileId: z.string().uuid().optional().describe("Attached file id from the listing. Omit to list the session's attached files."),
