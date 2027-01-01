@@ -257,7 +257,8 @@ function StackedSpendChart({
   const width = phone ? 360 : 920
   const height = phone ? 220 : 248
   const padLeft = phone ? 52 : 56
-  const padRight = phone ? 24 : 60
+  // Room for a three-digit count on the right axis.
+  const padRight = phone ? 40 : 60
   const padTop = 16
   const padBottom = 34
   const plotW = width - padLeft - padRight
@@ -285,7 +286,7 @@ function StackedSpendChart({
   return (
     <div className="an-chart-wrap">
       <svg
-        className="an-chart-svg"
+        className="an-chart-svg an-spend-chart"
         viewBox={`0 0 ${width} ${height}`}
         role="img"
         aria-label="Daily spend by software factory area with a line for pull requests merged each day"
