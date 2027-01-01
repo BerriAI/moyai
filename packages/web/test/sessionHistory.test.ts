@@ -6,7 +6,7 @@ import { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema, type Session, type SessionFolder } from "@moyai/shared"
-import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, shortTime, timeAgo } from "../src/components/SessionHistory"
+import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, SessionPress, shortTime, timeAgo } from "../src/components/SessionHistory"
 import { HomeActivity } from "../src/components/HomeActivity"
 import { boardTasks } from "../src/components/kanbanState"
 import { UnseenSessions } from "../src/desktop"
@@ -655,6 +655,35 @@ test("a checkmark acknowledges anything in Needs you, whatever its state, and a 
   assert.deepEqual(checks(), [])
   assert.deepEqual(groups(), ["Pinned1", "Working1", "Recent5"])
   assert.ok(boardTasks(sessions, [], new Set()).every(task => task.column !== "needs_input"))
+})
+
+test("pressing a row announces the session before the click, and a press that becomes a scroll takes it back", async t => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom")
+  const { window } = new JSDOM("<main></main>", { url: "https://moyai.example" })
+  t.mock.property(globalThis, "window", window)
+  t.mock.property(globalThis, "document", window.document)
+  t.mock.property(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }, "IS_REACT_ACT_ENVIRONMENT", true)
+  const container: HTMLElement = window.document.querySelector("main")!
+  const root = createRoot(container)
+  t.after(async () => { await act(() => root.unmount()); window.close() })
+  const calls: string[] = []
+  const press = { start: (id: string) => { calls.push(`start:${id}`) }, cancel: (id: string) => { calls.push(`cancel:${id}`) } }
+  await act(() => root.render(createElement(SessionPress.Provider, { value: press }, createElement(SessionHistory, {
+    rows: historyRows([first], new Set()), selected: null, onOpen(id: string) { calls.push(`open:${id}`) },
+    onDelete() {}, onTogglePin() {}, onAction() {}, onAcknowledge() {},
+  }))))
+  const row = container.querySelector<HTMLButtonElement>(".sidebar-session-link")!
+  const pointer = (type: string, button = 0) => act(async () => { row.dispatchEvent(new window.MouseEvent(type, { bubbles: true, button })) })
+  await pointer("pointerdown")
+  await act(async () => row.click())
+  assert.deepEqual(calls, ["start:first", "open:first"])
+  calls.length = 0
+  await pointer("pointerdown")
+  await pointer("pointercancel")
+  assert.deepEqual(calls, ["start:first", "cancel:first"])
+  calls.length = 0
+  await pointer("pointerdown", 2)
+  assert.deepEqual(calls, [], "a right-click asks for the menu, not the session")
 })
 
 test("phone rows say how long ago in a few characters", () => {

@@ -327,6 +327,9 @@ function useHold(open: () => void) {
   }
 }
 
+/** Told when a press on a session's row begins, and when it turns out to be a scroll, so the session can load ahead of the click. */
+export const SessionPress = React.createContext<{ start: (id: string) => void; cancel: (id: string) => void } | null>(null)
+
 const unseenDot = <span className="session-unseen" role="img" aria-label="Unread update" />
 
 export function UnseenDot({ id }: { id: string }) {
@@ -369,8 +372,11 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
   const phone = usePhone()
   const [menuOpen, setMenuOpen] = React.useState(false)
   const { held, ...touch } = useHold(() => setMenuOpen(true))
+  // The browser cancels the pointer when a touch becomes a scroll.
+  const press = React.useContext(SessionPress)
   return <div className="sidebar-session" data-tone={tone}>
     <button className="sidebar-session-link" {...(phone && touch)} onClick={() => { if (!held()) onOpen(session.id) }}
+      onPointerDown={event => { if (event.button === 0) press?.start(session.id) }} onPointerCancel={() => press?.cancel(session.id)}
       aria-current={selected === session.id ? "page" : undefined}
       title={[session.title, needsYou(session) && session.needsYou, preview, sessionStatus[session.status], day, clock].filter(Boolean).join(" · ")}>
       <span className="sidebar-session-heading">

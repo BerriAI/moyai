@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
 import {
-  appendSessionEvent, interruptedRunSettlement, recordInterruptedRun, SessionTranscriptCache,
+  appendSessionEvent, interruptedRunSettlement, listedSessionToShow, recordInterruptedRun, sessionAgrees, SessionDetailPrefetch, SessionTranscriptCache,
   sessionStatusSettled, settleFinishedRun, settleSessionSnapshot, settleSessionStatus, transcriptCursor,
   type FinishedRunSettlement,
 } from "../src/sessionTranscript"
@@ -359,7 +359,123 @@ test("inactive transcripts are bounded without keeping a partial history", () =>
   cache.remember("recent", [event(1)])
   assert.equal(cache.take("oldest"), undefined)
   assert.deepEqual(cache.take("previous"), [event(1)])
-  cache.remember("oversized", [event(1), { ...event(2), payload: { text: "x".repeat(1_000_000) } }])
+  // A long agent session of a few megabytes is kept, so going back to it does not fetch it again.
+  const long = [event(1), { ...event(2), payload: { text: "x".repeat(4_000_000) } }]
+  cache.remember("recent", long)
+  assert.equal(cache.take("recent"), long)
+  cache.remember("recent", [event(1)])
+  cache.remember("oversized", [event(1), { ...event(2), payload: { text: "x".repeat(8_000_000) } }])
   assert.equal(cache.take("oversized"), undefined)
   assert.deepEqual(cache.take("recent"), [event(1)])
+})
+
+test("the cache says whether a transcript is kept without taking it", () => {
+  const cache = new SessionTranscriptCache()
+  cache.remember("kept", [event(1)])
+  assert.equal(cache.has("kept"), true)
+  assert.equal(cache.has("unknown"), false)
+  assert.deepEqual(cache.take("kept"), [event(1)])
+  assert.equal(cache.has("kept"), false)
+})
+
+// Each request stays open until the test answers it, and records whether it was aborted.
+function detailRequests() {
+  const made: { id: string; signal: AbortSignal; answer: (detail: string) => void; fail: (error: Error) => void }[] = []
+  const load = (id: string, signal: AbortSignal) => new Promise<string>((answer, fail) => {
+    made.push({ id, signal, answer, fail })
+    signal.addEventListener("abort", () => fail(new Error("aborted")))
+  })
+  return { made, load }
+}
+const tick = (ms = 0) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+test("a press requests the session once and the click that follows takes that request", async () => {
+  const { made, load } = detailRequests()
+  const prefetch = new SessionDetailPrefetch(load)
+  prefetch.start("a")
+  prefetch.start("a")
+  assert.deepEqual(made.map(request => request.id), ["a"])
+  assert.equal(prefetch.take("other"), undefined)
+  const taken = prefetch.take("a")
+  assert.ok(taken)
+  assert.equal(prefetch.take("a"), undefined, "a request opens one view")
+  // Once taken it belongs to the view: neither a cancel nor a press elsewhere aborts it.
+  prefetch.cancel("a")
+  prefetch.start("b")
+  assert.equal(made[0].signal.aborted, false)
+  made[0].answer("detail-a")
+  assert.equal(await taken, "detail-a")
+  prefetch.cancel("b")
+})
+
+test("a press that becomes a scroll, or moves to another row, aborts its request", async () => {
+  const { made, load } = detailRequests()
+  const prefetch = new SessionDetailPrefetch(load)
+  prefetch.start("a")
+  prefetch.cancel("b")
+  assert.equal(made[0].signal.aborted, false, "only the pressed row's own cancel counts")
+  prefetch.cancel("a")
+  assert.equal(made[0].signal.aborted, true)
+  assert.equal(prefetch.take("a"), undefined)
+
+  prefetch.start("a")
+  prefetch.start("b")
+  assert.deepEqual(made.map(request => request.signal.aborted), [true, true, false])
+  assert.equal(prefetch.take("a"), undefined)
+  assert.ok(prefetch.take("b"))
+  await tick()
+})
+
+test("a press no click follows stops its request, and a taken one outlives the wait", async () => {
+  const { made, load } = detailRequests()
+  const prefetch = new SessionDetailPrefetch(load, 10)
+  prefetch.start("a")
+  await tick(30)
+  assert.equal(made[0].signal.aborted, true)
+  assert.equal(prefetch.take("a"), undefined)
+
+  prefetch.start("a")
+  const taken = prefetch.take("a")
+  // A second press on the same row must not be cancelled by the first press's wait.
+  prefetch.start("a")
+  const second = prefetch.take("a")
+  await tick(30)
+  assert.deepEqual(made.map(request => request.signal.aborted), [true, false, false])
+  made[1].answer("first")
+  made[2].answer("second")
+  assert.deepEqual([await taken, await second], ["first", "second"])
+})
+
+test("a press whose request failed leaves opening to ask again", async () => {
+  const { made, load } = detailRequests()
+  const prefetch = new SessionDetailPrefetch(load)
+  prefetch.start("a")
+  made[0].fail(new Error("offline"))
+  await tick()
+  assert.equal(prefetch.take("a"), undefined)
+  prefetch.start("a")
+  assert.equal(made.length, 2)
+  prefetch.cancel("a")
+  await tick()
+})
+
+test("only a person's own plain session is shown from its list row", () => {
+  const sessions = [
+    { id: "own" },
+    { id: "bot", botId: "bot-1" },
+    { id: "bot-chat", isBotChat: true },
+    { id: "shared", sharedBy: "Ada" },
+  ]
+  assert.equal(listedSessionToShow(sessions, "own"), sessions[0])
+  for (const id of ["bot", "bot-chat", "shared", "unlisted"]) assert.equal(listedSessionToShow(sessions, id), undefined)
+})
+
+test("a list row agrees with an answer that says nothing new, and not with one that does", () => {
+  const row = { id: "a", status: "idle", title: "Fix it", goal: undefined, lastUserMessage: { at: "now", text: "Go" }, pullRequests: [] }
+  // The answer leaves out the list's own fields and spells a missing goal as null.
+  assert.equal(sessionAgrees(row, { id: "a", status: "idle", title: "Fix it", goal: null, sandboxEndpoint: null }), true)
+  assert.equal(sessionAgrees(row, { id: "a", status: "running", title: "Fix it" }), false)
+  assert.equal(sessionAgrees(row, { id: "a", status: "idle", title: "Fix it", goal: { state: "active" } }), false)
+  assert.equal(sessionAgrees(row, { id: "a", status: "idle", title: "Fix it", botPersonalTools: true }), false)
+  assert.equal(sessionAgrees({ ...row, goal: { state: "active" } }, { id: "a", goal: null }), false)
 })

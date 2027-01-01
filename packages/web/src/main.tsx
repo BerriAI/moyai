@@ -14,7 +14,7 @@ import { DesktopSignIn } from "./components/DesktopSignIn"
 import { McpConsentPage } from "./components/McpConsent"
 import { readMcpRequest } from "./mcpRequest"
 import { Sidebar } from "./components/Sidebar"
-import { botSession, personalSessions } from "./components/SessionHistory"
+import { botSession, personalSessions, SessionPress } from "./components/SessionHistory"
 import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, needsYou, type OrganizationAction } from "./components/SessionHistory"
@@ -39,7 +39,7 @@ import {
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
-  openCreatedSession, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionTranscriptCache, sessionStatusSettled,
+  listedSessionToShow, openCreatedSession, sessionAgrees, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionDetailPrefetch, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
@@ -272,6 +272,19 @@ function App({ account, onAccountChange }: {
     setProfileFailure(undefined)
   }
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
+  // A press on a row asks for its session before the click that opens it. The open session and one kept from a visit need no full request.
+  const sessionPress = React.useMemo(() => {
+    const prefetch = new SessionDetailPrefetch((id: string, signal) => api.getSession(id, false, signal))
+    return {
+      start: (id: string) => { if (id !== activeSessionIdRef.current && !transcriptCache.has(id)) prefetch.start(id) },
+      cancel: (id: string) => prefetch.cancel(id),
+      take: (id: string) => prefetch.take(id),
+    }
+  }, [transcriptCache])
+  const sessionsRef = React.useRef(sessions)
+  sessionsRef.current = sessions
+  // A session whose last load failed shows the error and Retry, not its kept transcript.
+  const failedSessionLoad = React.useRef<string | null>(null)
   const [sessionError, setSessionError] = React.useState("")
   const pinningSessionsRef = React.useRef(new Set<string>())
   const [feedbackNotice, setFeedbackNotice] = React.useState("")
@@ -338,12 +351,16 @@ function App({ account, onAccountChange }: {
   // acknowledges them or the session view resets. Every snapshot funnels
   // through here so no fetch path can apply one unsettled.
   const settledRuns = React.useRef(new Map<string, FinishedRunSettlement>())
+  // The list row shown for a kept transcript until its request answers.
+  const shownFromList = React.useRef<Session | null>(null)
   const applySessionState = React.useCallback((fresh: { session: Session; runs: Run[]; approvals: Approval[] }, revision = 0) => {
     const detail = settleSessionSnapshot(fresh, settledRuns.current, revision)
-    setActiveSession(detail.session)
+    // An answer that agrees with the list row already on screen, with nothing running or pending, changes no state and draws nothing again.
+    setActiveSession(current => current && current === shownFromList.current && sessionAgrees(current, detail.session) ? current : detail.session)
     initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
-    setRuns(detail.runs)
-    setApprovals(detail.approvals.filter(a => !decidedApprovals.current.has(a.id)))
+    setRuns(current => current.length === 0 && detail.runs.length === 0 ? current : detail.runs)
+    const pending = detail.approvals.filter(a => !decidedApprovals.current.has(a.id))
+    setApprovals(current => current.length === 0 && pending.length === 0 ? current : pending)
     return detail
   }, [])
 
@@ -572,11 +589,23 @@ function App({ account, onAccountChange }: {
       cache: transcriptCache,
       initial: initial?.session.id === activeSessionId ? initial : undefined,
       revision: { issued: sessionRefreshRef, applied: appliedSessionRevision },
-      getSession: api.getSession,
+      getSession: (id, metadataOnly) => (!metadataOnly && sessionPress.take(id)) || api.getSession(id, metadataOnly),
       subscribe: subscribeSessionEvents,
       requestFrame: (callback) => requestAnimationFrame(callback),
       cancelFrame: (handle) => cancelAnimationFrame(handle),
+      onRemembered: () => {
+        const listed = failedSessionLoad.current === activeSessionId ? undefined : listedSessionToShow(sessionsRef.current, activeSessionId)
+        if (!listed) return false
+        // The list's row shows the session at once. Runs and approvals are never kept, so they arrive with the request.
+        shownFromList.current = listed
+        setActiveSession(listed)
+        initializeSessionChoice(initializedSessionSelection, listed, setSessionChoice)
+        setRuns([])
+        setApprovals([])
+        return true
+      },
       onLoaded: (detail) => {
+        failedSessionLoad.current = null
         setSessionLoadError("")
         applySessionState(detail)
       },
@@ -638,6 +667,8 @@ function App({ account, onAccountChange }: {
           setSessionError(error.message)
           navigateSession(null, { replace: true, pendingSkill: pendingSkillRef.current })
         } else {
+          failedSessionLoad.current = activeSessionId
+          setActiveSession(current => current?.id === activeSessionId ? null : current)
           setSessionLoadError(error.message)
         }
         void refreshSessions().catch(() => {})
@@ -651,7 +682,7 @@ function App({ account, onAccountChange }: {
       transcriptRef.current = null
       transcript.close()
     }
-  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, changed])
+  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, sessionPress, changed])
 
   React.useEffect(() => {
     transcriptRef.current?.present(project)
@@ -939,7 +970,7 @@ function App({ account, onAccountChange }: {
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
-    <SlackSessions.Provider value={slackSessions}><UnseenSessions.Provider value={unseen}><div className="app">
+    <SlackSessions.Provider value={slackSessions}><UnseenSessions.Provider value={unseen}><SessionPress.Provider value={sessionPress}><div className="app">
       <Sidebar
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
@@ -1272,7 +1303,7 @@ function App({ account, onAccountChange }: {
           </React.Suspense>
         )}
       </main>
-    </div></UnseenSessions.Provider></SlackSessions.Provider>
+    </div></SessionPress.Provider></UnseenSessions.Provider></SlackSessions.Provider>
   )
 }
 

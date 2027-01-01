@@ -40,8 +40,9 @@ function harness(server: Record<string, SessionEvent[]>, onEvent?: (event: Sessi
   let nextFrame = 1
   let gate: Promise<void> | undefined
 
-  const open = (id: string, cache: SessionTranscriptCache, initial?: Detail, onLoaded?: (detail: Detail) => void) => openSessionTranscript<Detail>({
+  const open = (id: string, cache: SessionTranscriptCache, initial?: Detail, onLoaded?: (detail: Detail) => void, onRemembered?: () => boolean) => openSessionTranscript<Detail>({
     id, cache, initial, revision,
+    onRemembered: onRemembered && (() => { log.push("remembered"); return onRemembered() }),
     getSession: async (sessionId, metadataOnly) => {
       requests.push({ id: sessionId, metadataOnly })
       await gate
@@ -669,6 +670,89 @@ test("reopening A after B resumes from A's last sequence without reloading its t
   assert.deepEqual(h.requests, [{ id: "A", metadataOnly: true }])
   reopened.close()
   assert.equal(resumed.closed, true)
+})
+
+test("a kept transcript draws before the request answers when the session is already shown", async () => {
+  const server = { A: [message("A", 1), message("A", 2)] }
+  const h = harness(server)
+  const cache = new SessionTranscriptCache()
+  cache.remember("A", [...server.A])
+  const release = h.hold()
+  const view = h.open("A", cache, undefined, undefined, () => true)
+  // The tap paints first: nothing is drawn until the next frame.
+  assert.deepEqual(h.log, [])
+  h.flushFrames()
+  // The request is out and unanswered, and the two kept messages are already drawn.
+  assert.deepEqual(h.requests, [{ id: "A", metadataOnly: true }])
+  assert.deepEqual(h.log, ["remembered", "timeline:2"])
+  assert.deepEqual(texts(h.timelines[0]), ["A-1", "A-2"])
+  assert.equal(h.subscriptions.length, 0)
+
+  release()
+  await settle()
+  // The answer applies its metadata and opens the stream after the kept events, without drawing them again.
+  assert.deepEqual(h.log, ["remembered", "timeline:2", "loaded:A", "subscribe:A:2"])
+  assert.equal(h.timelines.length, 1)
+  server.A.push(message("A", 3))
+  h.replay(h.subscriptions[0], message("A", 2))
+  h.flushFrames()
+  assert.deepEqual(h.accepted, [3])
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-1", "A-2", "A-3"])
+  view.close()
+  assert.deepEqual(cache.take("A")?.map(e => e.seq), [1, 2, 3])
+})
+
+test("a kept transcript waits for the request when the caller cannot show the session yet", async () => {
+  const server = { A: [message("A", 1)], B: [message("B", 1)] }
+  const h = harness(server)
+  const cache = new SessionTranscriptCache()
+  cache.remember("A", [...server.A])
+  const release = h.hold()
+  const view = h.open("A", cache, undefined, undefined, () => false)
+  h.flushFrames()
+  assert.deepEqual(h.log, ["remembered"])
+  release()
+  await settle()
+  assert.deepEqual(h.log, ["remembered", "loaded:A", "timeline:1", "subscribe:A:1"])
+  view.close()
+
+  // An answer that beats the frame draws as before, and the frame is withdrawn.
+  h.log.length = 0
+  const fast = h.open("A", cache, undefined, undefined, () => true)
+  await settle()
+  assert.equal(h.frames.size, 0)
+  assert.deepEqual(h.log, ["loaded:A", "timeline:1", "subscribe:A:1"])
+  fast.close()
+
+  // So is the frame of a view that closes first.
+  h.log.length = 0
+  h.open("A", cache, undefined, undefined, () => true).close()
+  assert.equal(h.frames.size, 0)
+  await settle()
+  assert.deepEqual(h.log, [])
+
+  // Nothing is kept for B, and a created session brings its own detail, so neither asks.
+  h.log.length = 0
+  h.open("B", cache, undefined, undefined, () => true)
+  h.open("A", cache, { session: { id: "A" }, events: [message("A", 1)], runs: [], approvals: [] }, undefined, () => true)
+  assert.equal(h.frames.size, 0)
+})
+
+test("a kept transcript drawn early is redrawn when shared history is presented", async () => {
+  const server = { A: [message("A", 1), message("A", 2)] }
+  const h = harness(server)
+  const cache = new SessionTranscriptCache()
+  cache.remember("A", [...server.A])
+  const release = h.hold()
+  const view = h.open("A", cache, undefined, undefined, () => true)
+  h.flushFrames()
+  view.present(events => events.slice(1))
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-2"])
+  release()
+  await settle()
+  assert.equal(h.timelines.length, 2)
+  assert.equal(h.subscriptions[0].afterSeq, 2, "the cursor stays on the kept event log")
+  view.close()
 })
 
 test("closing before the load finishes keeps the cached transcript and never subscribes", async () => {

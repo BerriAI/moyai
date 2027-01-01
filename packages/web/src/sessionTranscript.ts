@@ -180,10 +180,15 @@ export async function openCreatedSession<S extends { id: string }>(
 }
 
 const MAX_CACHED_TRANSCRIPTS = 2
-const MAX_CACHED_TRANSCRIPT_CHARS = 1_000_000
+// Long agent sessions run to several megabytes of tool output, and they are the ones that cost most to fetch again.
+const MAX_CACHED_TRANSCRIPT_CHARS = 8_000_000
 
 export class SessionTranscriptCache {
   private readonly entries = new Map<string, SessionEvent[]>()
+
+  has(id: string): boolean {
+    return this.entries.has(id)
+  }
 
   take(id: string): SessionEvent[] | undefined {
     const events = this.entries.get(id)
@@ -204,6 +209,79 @@ export class SessionTranscriptCache {
       if (!oldest.done) this.entries.delete(oldest.value)
     }
   }
+}
+
+/** How long a detail requested on a press waits for the click that opens the session. */
+const MAX_PREFETCH_AGE_MS = 2_000
+
+/**
+ * Requests a session's detail when a press on its row begins, so the answer is
+ * on its way before the click that opens it. It holds one request at a time and
+ * never lets one run unclaimed: a press on another row, one that turns into a
+ * scroll, or one no click follows aborts the request and its download.
+ */
+export class SessionDetailPrefetch<D> {
+  private pending?: { id: string; detail: Promise<D>; expiry: ReturnType<typeof setTimeout>; abort: () => void }
+
+  constructor(
+    private readonly load: (id: string, signal: AbortSignal) => Promise<D>,
+    private readonly maxAgeMs = MAX_PREFETCH_AGE_MS,
+  ) {}
+
+  start(id: string) {
+    if (this.pending?.id === id) return
+    this.drop(true)
+    const controller = new AbortController()
+    const detail = this.load(id, controller.signal)
+    const entry = { id, detail, expiry: setTimeout(() => this.cancel(id), this.maxAgeMs), abort: () => controller.abort() }
+    this.pending = entry
+    // A failed request is dropped, so opening the session asks again and reports its own error.
+    detail.catch(() => {
+      if (this.pending === entry) this.drop(false)
+    })
+  }
+
+  cancel(id: string) {
+    if (this.pending?.id === id) this.drop(true)
+  }
+
+  /** Hands over the request made for this session, once. From here it is the caller's and is never aborted. */
+  take(id: string): Promise<D> | undefined {
+    if (this.pending?.id !== id) return
+    const { detail } = this.pending
+    this.drop(false)
+    return detail
+  }
+
+  private drop(abort: boolean) {
+    if (!this.pending) return
+    clearTimeout(this.pending.expiry)
+    if (abort) this.pending.abort()
+    this.pending = undefined
+  }
+}
+
+/**
+ * The list's row for a session, when it can stand in for the session until its
+ * detail arrives. A bot chat or a teammate's session needs fields that only the
+ * detail carries.
+ */
+export function listedSessionToShow<S extends { id: string; botId?: string | null; isBotChat?: boolean; sharedBy?: string | null }>(
+  sessions: readonly S[],
+  id: string,
+): S | undefined {
+  const listed = sessions.find(session => session.id === id)
+  return listed && !listed.botId && !listed.isBotChat && !listed.sharedBy ? listed : undefined
+}
+
+/**
+ * Whether a session already on screen says everything a fresh snapshot does, so
+ * applying the snapshot would change nothing. Fields only the shown one has,
+ * such as the list row's last message, are left alone.
+ */
+export function sessionAgrees(shown: object, fresh: object): boolean {
+  const known = shown as Record<string, unknown>
+  return Object.entries(fresh).every(([key, value]) => JSON.stringify(known[key] ?? null) === JSON.stringify(value ?? null))
 }
 
 export function transcriptCursor(events: readonly SessionEvent[]): number {
@@ -231,7 +309,13 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
   ) => () => void
   requestFrame: (callback: () => void) => number
   cancelFrame: (handle: number) => void
-  /** Applies current session metadata, runs and approvals before the first timeline and stream. */
+  /**
+   * Called on the next frame when a transcript kept from the last visit is still
+   * waiting for its request. Returning true says the caller is now showing the
+   * session, so the kept transcript draws at once instead of after the request.
+   */
+  onRemembered?: () => boolean
+  /** Applies current session metadata, runs and approvals before the stream, and before the first timeline unless it already drew. */
   onLoaded: (detail: D) => void
   /**
    * Requests a coalesced authoritative metadata refresh: the load either omitted
@@ -264,6 +348,30 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
   let redraw: (() => void) | undefined
 
   const remembered = transcript
+  const draw = (events: SessionEvent[]) => {
+    // Keep the cursor and cache on the original event log. Shared history
+    // can change independently, without reopening SSE or replaying callbacks.
+    const index = () => createSessionTimeline(project?.(events) ?? events)
+    const view = { index, timeline: index() }
+    redraw = () => {
+      view.timeline = index()
+      options.onTimeline(view.timeline.snapshot())
+    }
+    options.onTimeline(view.timeline.snapshot())
+    return view
+  }
+  let early: ReturnType<typeof draw> | undefined
+  // The kept transcript draws on the next frame, so the tap that opened the session paints before the work of drawing it.
+  let earlyFrame = remembered && !options.initial && options.onRemembered
+    ? options.requestFrame(() => {
+        earlyFrame = undefined
+        if (options.onRemembered?.()) early = draw(remembered)
+      })
+    : undefined
+  const cancelEarlyFrame = () => {
+    if (earlyFrame !== undefined) options.cancelFrame(earlyFrame)
+    earlyFrame = undefined
+  }
   const loadRevision = ++revision.issued.current
   const load: Promise<D> = options.initial
     ? Promise.resolve(options.initial)
@@ -272,6 +380,7 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
     : options.getSession(id, false)
   void load.then(detail => {
     if (closed) return
+    cancelEarlyFrame()
     let stale = true
     applySessionRevision(loadRevision, revision.applied, () => {
       stale = false
@@ -290,15 +399,7 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
       }
     }
     transcript = detail.events
-    // Keep the cursor and cache on the original event log. Shared history
-    // can change independently, without reopening SSE or replaying callbacks.
-    const index = () => createSessionTimeline(project?.(detail.events) ?? detail.events)
-    let timeline = index()
-    redraw = () => {
-      timeline = index()
-      options.onTimeline(timeline.snapshot())
-    }
-    options.onTimeline(timeline.snapshot())
+    const view = early ?? draw(detail.events)
     const open = () => {
       unsubscribe?.()
       unsubscribe = options.subscribe(
@@ -307,11 +408,11 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
         evt => {
           if (closed || !appendSessionEvent(detail.events, evt)) return
           const reindex = project && (evt.kind === "conversation_changed" || (evt.kind === "user_message" && evt.payload.source))
-          if (reindex) timeline = index()
-          if ((reindex || timeline.append(evt)) && frame === undefined) {
+          if (reindex) view.timeline = view.index()
+          if ((reindex || view.timeline.append(evt)) && frame === undefined) {
             frame = options.requestFrame(() => {
               frame = undefined
-              options.onTimeline(timeline.snapshot())
+              options.onTimeline(view.timeline.snapshot())
             })
           }
           options.onEvent(evt)
@@ -342,6 +443,7 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
     close() {
       closed = true
       reopen = null
+      cancelEarlyFrame()
       if (frame !== undefined) options.cancelFrame(frame)
       unsubscribe?.()
       if (transcript) cache.remember(id, transcript)
