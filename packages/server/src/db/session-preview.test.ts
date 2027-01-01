@@ -121,6 +121,41 @@ for (const backend of ["memory", "postgres"]) {
   })
 }
 
+for (const backend of ["memory", "postgres"]) {
+  it(`${backend} keeps the last picture or video a session showed for its sidebar row`, {
+    skip: backend === "postgres" && !databaseUrl,
+  }, async t => {
+    const store = backend === "memory" ? new MemoryStore() : new PostgresStore(new pg.Pool({ connectionString: databaseUrl }))
+    const id = randomUUID(), userId = randomUUID()
+    const now = new Date().toISOString()
+    await store.init()
+    t.after(async () => {
+      try { await store.deleteSession(id) } finally { await store.close() }
+    })
+    await store.createSession(SessionSchema.parse({
+      id, userId, title: "Test", harnessId: "test", modelId: "test", blueprintId: "test",
+      lastActiveAt: now, createdAt: now, updatedAt: now,
+    }))
+    let notified = 0
+    const unsubscribe = store.subscribeSessions(userId, () => { notified += 1 })
+    t.after(unsubscribe)
+    const proof = async () => (await store.listSessions(userId, { sidebar: true }))[0].proof ?? null
+    assert.equal(await proof(), null)
+    notified = 0
+
+    const image = `image-${randomUUID()}.png`, video = `${randomUUID()}.mp4`
+    await store.appendEvent(id, null, "generated_image", { name: image })
+    assert.equal(await proof(), `images/${image}`)
+    if (backend === "memory") assert.equal(notified, 1)
+    await store.appendEvent(id, null, "shared_file", { name: video, kind: "video", mimeType: "video/mp4", size: 1, filename: "demo.mp4" })
+    assert.equal(await proof(), `media/${video}`)
+    // A name that is not one the server gave out never reaches the row, and a new message keeps what was shown.
+    await store.appendEvent(id, null, "shared_file", { name: "../secret.png" })
+    await store.appendEvent(id, null, "user_message", { text: "Thanks" }, { userAuthored: true })
+    assert.equal(await proof(), `media/${video}`)
+  })
+}
+
 it("postgres clears the sidebar step of a run that a restart abandoned", { skip: !databaseUrl }, async t => {
   const pool = new pg.Pool({ connectionString: databaseUrl })
   const store = new PostgresStore(pool)
