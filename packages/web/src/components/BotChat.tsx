@@ -30,13 +30,25 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
   const bot = botId ? list.data?.bots.find(item => item.id === botId) : undefined
   // A list still being read may be about to name this bot. Its read time draws again when that read ends, even with the same list.
   const settled = list.dataUpdatedAt > 0 && queryClient.getQueryState(botsKey)?.fetchStatus !== "fetching"
-  // A list read before this chat opened may be older than its bot, so one that leaves the bot out is read again before its word is taken.
+  // A list read before this chat opened, or already on its way then, may be older than its bot. The chat calls its bot gone
+  // only on the word of a read it started itself, and a read that failed is nobody's word.
   const missing = Boolean(botId) && settled && !bot
-  const confirmed = missing && list.isFetchedAfterMount
+  const [read, setRead] = React.useState<string>()
+  const confirmed = missing && read === botId
   const botError = !botId ? "" : list.error ? errorMessage(list.error) : confirmed ? "Bot not found." : ""
   const { refetch } = list
-  React.useEffect(() => { if (missing && !confirmed) void refetch() }, [missing, confirmed, refetch])
-  const loadBot = React.useCallback(async () => { if (botId) await refetch() }, [botId, refetch])
+  const loadBot = React.useCallback(async () => {
+    if (!botId) return
+    // Starting a read drops one already on its way, so this is the list as it is now.
+    if ((await refetch()).isSuccess) setRead(botId)
+  }, [botId, refetch])
+  const asked = React.useRef<string>(undefined)
+  React.useEffect(() => {
+    // Once for each bot: after a failed read, Retry and opening the bot's settings read again.
+    if (!missing || confirmed || asked.current === botId) return
+    asked.current = botId
+    void loadBot()
+  }, [missing, confirmed, botId, loadBot])
   const setBot = React.useCallback((saved: Bot) => {
     queryClient.setQueryData<Awaited<ReturnType<typeof api.listBots>>>(botsKey, current => current && { ...current, bots: current.bots.map(item => item.id === saved.id ? saved : item) })
   }, [queryClient])

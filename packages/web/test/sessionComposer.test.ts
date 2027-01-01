@@ -3397,28 +3397,35 @@ test("a chat opened without asking for it asks once when its bot was renamed, an
   assert.deepEqual(requests, ["POST /api/bots/scout/chat"])
 })
 
-test("Bots stops opening a bot once its old chat shows a list, read since the chat opened, that has it archived or gone", async t => {
+test("Bots stops opening a bot once its old chat has itself read a list that has it archived or gone", async t => {
   const { bot, chat } = botChat()
   let bots: object[] = [{ ...bot, enabled: false }]
   let reads = 0
+  let failing = false
+  let held: Promise<void> | undefined
   t.mock.method(globalThis, "fetch", async (path: string) => {
     if (path !== "/api/bots") return Response.json({ outcomes: [], available: false })
     reads++
-    return Response.json({ bots })
+    const answer = failing ? Response.json({ error: "List unavailable" }, { status: 500 }) : Response.json({ bots })
+    await held
+    return answer
   })
   const { window, container, render, renderBotSidebar } = await sessionView(t)
+  const stored = () => window.localStorage.getItem("moyai.last-bot")
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   window.localStorage.setItem("moyai.last-bot", "scout")
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: window.localStorage })
   t.after(() => { Reflect.deleteProperty(globalThis, "localStorage") })
   await render(false, chat("alex"))
-  assert.equal(window.localStorage.getItem("moyai.last-bot"), null)
+  assert.equal(stored(), null)
 
   bots = [bot]
   await act(async () => { window.dispatchEvent(new window.Event("moyai:bots-updated")) })
-  assert.equal(window.localStorage.getItem("moyai.last-bot"), "scout", "a restored bot is where Bots opens again")
+  assert.equal(stored(), "scout", "a restored bot is where Bots opens again")
   bots = []
   await act(async () => { window.dispatchEvent(new window.Event("moyai:bots-updated")) })
-  assert.equal(window.localStorage.getItem("moyai.last-bot"), null)
+  await settle()
+  assert.equal(stored(), null)
 
   // A list read before the chat opened may be older than its bot: here the bot comes back moments after the left bar's read.
   await renderBotSidebar()
@@ -3426,10 +3433,37 @@ test("Bots stops opening a bot once its old chat shows a list, read since the ch
   bots = [bot]
   reads = 0
   await render(false, chat("alex"))
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  await settle()
   assert.equal(reads, 1, "read again before the chat calls its bot gone")
   assert.match(container.textContent, /What should Scout do\?/)
-  assert.equal(window.localStorage.getItem("moyai.last-bot"), "scout")
+  assert.equal(stored(), "scout")
+
+  // A read that fails says nothing about the bot.
+  await renderBotSidebar()
+  bots = []
+  await act(async () => { window.dispatchEvent(new window.Event("moyai:bots-updated")) })
+  window.localStorage.setItem("moyai.last-bot", "scout")
+  failing = true
+  reads = 0
+  await render(false, { ...chat("alex"), id: "later" })
+  await settle()
+  assert.equal(reads, 1)
+  assert.equal(stored(), "scout")
+  failing = false
+
+  // Nor does a read that was already on its way when the chat opened: it left before the bot came back.
+  await renderBotSidebar()
+  let arrive!: () => void
+  held = new Promise(resolve => { arrive = resolve })
+  await act(async () => { window.dispatchEvent(new window.Event("moyai:bots-updated")) })
+  bots = [bot]
+  reads = 0
+  await render(false, { ...chat("alex"), id: "latest" })
+  held = undefined
+  arrive()
+  await settle()
+  assert.match(container.textContent, /What should Scout do\?/)
+  assert.equal(stored(), "scout")
 })
 
 test("an outcome's page shows what was last read while it reads again, but never a deleted outcome", async t => {
