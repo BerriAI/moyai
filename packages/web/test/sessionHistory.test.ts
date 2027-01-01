@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
-import test from "node:test"
+import test, { afterEach } from "node:test"
 import { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -10,6 +10,10 @@ import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, go
 import { HomeActivity } from "../src/components/HomeActivity"
 import { boardTasks } from "../src/components/kanbanState"
 import { UnseenSessions } from "../src/desktop"
+import { forgetSidebarOpen } from "../src/sidebarOpenState"
+
+// Open and closed choices are remembered across mounts, so each test starts without any.
+afterEach(forgetSidebarOpen)
 
 const original = "2026-11-22T12:00:00Z"
 const later = "2026-11-24T12:00:00Z"
@@ -736,4 +740,132 @@ test("bots and their work stay off the personal list and open beside their bot i
   assert.deepEqual(botSessions("bot", sessions).map(session => session.id), ["task", "follow-up", "thread", "orphan"])
   assert.equal(botChat("bot", [task, { ...chat, id: "theirs", sharedBy: "Olivia Owner" }, chat])?.id, "chat")
   assert.equal(botChat("other", sessions), undefined)
+})
+
+test("sections, projects, child groups and automation groups keep the user's open or closed choice when the list remounts", async () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const sessions = [
+    { ...first, id: "asking", title: "Pick a region", needsYou: "Pick a region" },
+    { ...first, id: "fan-out", title: "Fan out" },
+    { ...first, id: "fan-kid", title: "The kid", parentSessionId: "fan-out" },
+    { ...first, id: "filed", title: "Filed away", folderId: "work" },
+    { ...first, id: "nightly-1", title: "[Auto] Nightly sweep", automationId: "sweep" },
+    { ...first, id: "nightly-2", title: "[Auto] Nightly sweep", automationId: "sweep" },
+  ]
+  // The phone sidebar unmounts on close, so each open is a fresh mount of the same list.
+  const mount = () => {
+    const root = createRoot(container)
+    act(() => root.render(createElement(SessionHistory, {
+      rows: historyRows(sessions, new Set()), folders: [{ id: "work", name: "Work" }],
+      selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+    })))
+    return root
+  }
+  const section = (label: string) => container.querySelector<HTMLDetailsElement>(`details[data-group="${label}"]`)!
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+    .find(item => item.textContent?.includes(text))!
+  const state = () => ({
+    needsYou: section("Needs you").open, recent: section("Recent").open,
+    project: button("Work").getAttribute("aria-expanded"), family: button("1 child session").getAttribute("aria-expanded"),
+    automation: button("Nightly sweep").getAttribute("aria-expanded"),
+  })
+  // The browser reports a section's toggle after the click, as an event of its own.
+  const toggleSection = async (label: string) => {
+    act(() => section(label).querySelector("summary")!.click())
+    await act(() => new Promise<void>(resolve => setTimeout(resolve)))
+  }
+  let root = mount()
+  try {
+    assert.deepEqual(state(), { needsYou: true, recent: true, project: "false", family: "false", automation: "false" })
+    // Every kind of collapsible leaves its default.
+    await toggleSection("Needs you")
+    for (const text of ["Work", "1 child session", "Nightly sweep"]) act(() => button(text).click())
+    const chosen = { needsYou: false, recent: true, project: "true", family: "true", automation: "true" }
+    assert.deepEqual(state(), chosen)
+    act(() => root.unmount())
+    root = mount()
+    assert.deepEqual(state(), chosen)
+    // Putting one back is remembered just the same.
+    await toggleSection("Needs you")
+    act(() => button("Work").click())
+    act(() => root.unmount())
+    root = mount()
+    assert.deepEqual(state(), { ...chosen, needsYou: true, project: "false" })
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
+})
+
+test("a group closed around the open session stays closed on remount, and opens for another session inside", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const sessions = [
+    { ...first, id: "fan-out", title: "Fan out", folderId: "work" },
+    { ...first, id: "kid", title: "The kid", parentSessionId: "fan-out", folderId: "work" },
+    { ...first, id: "other-kid", title: "The other kid", parentSessionId: "fan-out", folderId: "work" },
+  ]
+  const mount = (selected: string | null) => {
+    const root = createRoot(container)
+    act(() => root.render(createElement(SessionHistory, {
+      rows: historyRows(sessions, new Set()), folders: [{ id: "work", name: "Work" }],
+      selected, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+    })))
+    return root
+  }
+  const expanded = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+    .find(item => item.textContent?.includes(text))?.getAttribute("aria-expanded")
+  const click = (text: string) => act(() => [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+    .find(item => item.textContent?.includes(text))!.click())
+  let root = mount("kid")
+  try {
+    // The open session reveals its project and its family.
+    assert.deepEqual([expanded("Work"), expanded("2 child sessions")], ["true", "true"])
+    click("2 child sessions")
+    act(() => root.unmount())
+    root = mount("kid")
+    assert.deepEqual([expanded("Work"), expanded("2 child sessions")], ["true", "false"])
+    click("Work")
+    act(() => root.unmount())
+    root = mount("kid")
+    assert.equal(expanded("Work"), "false")
+    // Opening a different session inside reveals both again.
+    act(() => root.unmount())
+    root = mount("other-kid")
+    assert.deepEqual([expanded("Work"), expanded("2 child sessions")], ["true", "true"])
+    // Revealed groups stay open once the open session is elsewhere.
+    act(() => root.unmount())
+    root = mount(null)
+    assert.deepEqual([expanded("Work"), expanded("2 child sessions")], ["true", "true"])
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
 })
