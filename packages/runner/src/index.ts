@@ -138,12 +138,6 @@ function isEnvironmentSecret(key: string, value: string | undefined): value is s
 
 const WORKSPACE_PREPARATION_CLOCK_SKEW_MS = 5_000
 
-// Events that can arrive in the middle of a text segment. Any other event ends
-// the segment, so text held back as a possible secret is sent before it.
-const KEEPS_HELD_TEXT = new Set<RunnerStreamEvent["type"]>([
-  "delta", "thought_delta", "status", "native_session", "plan", "tool_result", "approval_expired", "prepared_mcp_prompt",
-])
-
 // Also catches a password copied out of a larger secret, such as a database URL or JSON credentials.
 // Short values are skipped because they turn up inside unrelated secrets by chance.
 function matchesSecret(value: string, secrets: readonly string[]) {
@@ -1149,6 +1143,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     // A secret can be split across deltas, where redacting each event on its
     // own would miss it. Personal-secret turns stream through this instead.
     const heldText = new DeltaRedactor(secrets)
+    const startedTools = new Set<string>()
+    const flushHeldText = () => {
+      const text = heldText.flush()
+      if (text) forward({ type: "delta", text })
+    }
     const emit = (event: RunnerStreamEvent) => {
       if (hasPersonalSecrets && event.type === "thought_delta") return
       if (hasPersonalSecrets && event.type === "delta") {
@@ -1156,10 +1155,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         if (text) forward({ ...event, text })
         return
       }
-      if (!KEEPS_HELD_TEXT.has(event.type)) {
-        const text = heldText.flush()
-        if (text) forward({ type: "delta", text })
-      }
+      // Held text is sent only where the text segment ends: at its complete message or a new
+      // tool call. A progress update for a running tool can arrive between two pieces of a secret.
+      if (event.type === "message" || (event.type === "tool_call" && !startedTools.has(event.callId))) flushHeldText()
+      if (event.type === "tool_call") startedTools.add(event.callId)
       // Chat replies need every complete message. Elsewhere the deltas are the transcript.
       if (event.type !== "message" || parsed.streamMessages) forward(event)
     }
@@ -1475,6 +1474,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           terminal = { type: "interrupted", ...(controller.signal.reason === sandboxShutdown ? { reason: "sandbox_shutdown" } : {}) }
         }
         try {
+          // However the turn ended, the reply keeps the text it was still holding.
+          const held = heldText.flush()
+          if (held) stream.emit({ type: "delta", text: held }, secrets)
           stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
           stream.finish()
         } finally {

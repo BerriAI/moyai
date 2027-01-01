@@ -1,6 +1,13 @@
 import assert from "node:assert/strict"
-import { it } from "node:test"
+import { randomUUID } from "node:crypto"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { it, type TestContext } from "node:test"
+import { DEFAULT_HARNESSES, RunnerStreamEventSchema, type RunnerStreamEvent } from "@moyai/shared"
+import { AcpBridge } from "./acp-bridge.js"
 import { DeltaRedactor } from "./delta-redactor.js"
+import { createRunnerApp } from "./index.js"
 
 const secret = "sk-4f9a1c7e2b"
 
@@ -52,4 +59,79 @@ it("flushes a held tail when the segment ends", () => {
   assert.equal(redactor.push("ends with sk-"), "ends with ")
   assert.equal(redactor.flush(), "sk-")
   assert.equal(redactor.flush(), "")
+})
+
+/** Runs one personal-secret turn whose harness is `runTurn`, and returns what the runner streamed. */
+async function personalTurn(t: TestContext, personal: string, runTurn: AcpBridge["runTurn"], stop = false) {
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-delta-redactor-test-"))
+  const runner = createRunnerApp({ workspaceDir })
+  t.after(async () => {
+    await runner.close()
+    await rm(workspaceDir, { recursive: true, force: true })
+  })
+  t.mock.method(AcpBridge.prototype, "runTurn", async (...args: Parameters<AcpBridge["runTurn"]>) => {
+    await runTurn(...args)
+    if (!stop) return
+    // Stop the turn the way the server does, then wait for the runner to notice.
+    void runner.inject({ method: "POST", url: "/turns/run/interrupt" })
+    await new Promise<void>(resolve => args[2].addEventListener("abort", () => resolve(), { once: true }))
+  })
+  const response = await runner.inject({ method: "POST", url: "/turns", payload: {
+    sessionId: "session", runId: "run", writerEpoch: 1, prompt: "test", modelId: "model",
+    harness: DEFAULT_HARNESSES[0], gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+    personalSecrets: { EXAMPLE: personal },
+    attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
+  } })
+  assert.ok(!response.body.includes(personal))
+  const events: RunnerStreamEvent[] = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+  return { events: events.filter(event => event.type !== "native_session") }
+}
+
+it("keeps holding a possible secret across a progress update for a running tool", async t => {
+  const personal = `sk-${randomUUID()}`
+  const tool = { type: "tool_call", callId: "build", name: "Build", input: {} } as const
+  const { events } = await personalTurn(t, personal, async (_req, _dir, _signal, emit) => {
+    emit(tool)
+    emit({ type: "delta", text: `The key is ${personal.slice(0, 12)}` })
+    emit(tool)
+    emit({ type: "delta", text: `${personal.slice(12)}, done.` })
+    emit({ type: "complete", text: "ok" })
+  })
+  assert.deepEqual(events, [
+    tool, { type: "delta", text: "The key is " }, tool, { type: "delta", text: "[REDACTED], done." }, { type: "complete", text: "ok" },
+  ])
+})
+
+it("sends the held end of a reply before a new tool call and at the end of the turn", async t => {
+  const personal = `sk-${randomUUID()}`
+  const tool = { type: "tool_call", callId: "build", name: "Build", input: {} } as const
+  const { events } = await personalTurn(t, personal, async (_req, _dir, _signal, emit) => {
+    emit({ type: "delta", text: "Keys start with sk-" })
+    emit(tool)
+    emit({ type: "delta", text: "Yours starts with sk-" })
+    emit({ type: "complete", text: "ok" })
+  })
+  assert.deepEqual(events, [
+    { type: "delta", text: "Keys start with " }, { type: "delta", text: "sk-" }, tool,
+    { type: "delta", text: "Yours starts with " }, { type: "delta", text: "sk-" }, { type: "complete", text: "ok" },
+  ])
+})
+
+it("keeps the held end of a reply when the harness fails", async t => {
+  const { events } = await personalTurn(t, `sk-${randomUUID()}`, async (_req, _dir, _signal, emit) => {
+    emit({ type: "delta", text: "Keys start with sk-" })
+    throw new Error("Adapter crashed")
+  })
+  assert.deepEqual(events, [
+    { type: "delta", text: "Keys start with " }, { type: "delta", text: "sk-" }, { type: "error", message: "Adapter crashed" },
+  ])
+})
+
+it("keeps the held end of a reply when the turn is stopped", async t => {
+  const { events } = await personalTurn(t, `sk-${randomUUID()}`, async (_req, _dir, _signal, emit) => {
+    emit({ type: "delta", text: "Keys start with sk-" })
+  }, true)
+  assert.deepEqual(events, [
+    { type: "delta", text: "Keys start with " }, { type: "delta", text: "sk-" }, { type: "interrupted" },
+  ])
 })
