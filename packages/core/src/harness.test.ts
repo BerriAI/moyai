@@ -49,6 +49,20 @@ it("registers one harness for every catalog entry, launching its command with it
   ])
 })
 
+it("reads a harness's other command names and process flags from its catalog entry", () => {
+  const aliases = ["one-upstream"]
+  const registry = builtinHarnesses([
+    { id: "one", command: "one-acp", args: [], commandAliases: aliases, reusable: true, prewarm: true },
+    { id: "two", command: "two", args: ["acp"], commandAliases: [], reusable: false, prewarm: false },
+  ])
+  aliases.push("changed")
+
+  assert.deepEqual(registry.list(), [
+    { id: "one", launch: { executable: "one-acp", args: [], aliases: ["one-upstream"] }, reusable: true, prewarm: true },
+    { id: "two", launch: { executable: "two", args: ["acp"] } },
+  ])
+})
+
 it("takes more harnesses on top of the catalog and hands each caller its own registry", () => {
   const catalog = [{ id: "one", command: "one-acp", args: [] }]
   const first = builtinHarnesses(catalog)
