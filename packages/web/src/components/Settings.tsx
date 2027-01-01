@@ -8,7 +8,6 @@ import { modelAfterHarnessChange, modelLabel, modelsForHarness } from "../modelS
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, Select, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
-import { AccountAvatar } from "./AccountAvatar"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
 import { HarnessSettings } from "./HarnessSettings"
@@ -24,6 +23,7 @@ import { A2AGatewayCard } from "./A2AGatewayCard"
 import { SsoSettings } from "./SsoSettings"
 import { McpCallbackSettings } from "./McpCallbackSettings"
 import { PostHogSettings } from "./PostHogSettings"
+import { SpeechSettings } from "./SpeechSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { resolveSettingsSection, type PeopleAccessTab, type SettingsSection } from "../appRoute"
@@ -227,8 +227,8 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
               onOpenUsersForRole={openUsersForRole} onPermissionsChanged={refreshSignedInAccount} />}
           </Tabs.Content>)}
         </Tabs.Root>}
-        {active === "gateway" && canDo("gateway.manage") && (
-          account?.mode === "accounts"
+        {active === "gateway" && canDo("gateway.manage") && <>
+          {account?.mode === "accounts"
             ? <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />
             : <section className="settings-section">
                 <PanelHeader title="AI Gateway"
@@ -237,8 +237,9 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
                     : "Configure LiteLLM Admin MCP and request tags for this deployment."} />
                 <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
                 <A2AGatewayCard />
-              </section>
-        )}
+              </section>}
+          <SpeechSettings onSave={onCatalogChange} />
+        </>}
         {active === "harnesses" && <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
           defaults={<>
             {canDo("defaults.manage") && <SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />}
@@ -319,7 +320,7 @@ function ProfileSettings({ account, onAccountChange }: { account?: GatewayAccoun
     <PanelHeader title="Profile" />
     <form className="profile-form" onSubmit={save}>
       <div className="profile-summary">
-        <AccountAvatar name={account?.name || ""} />
+        <Initials name={account?.name || ""} />
         <div><h2>{account?.name}</h2><p className="management-muted">{account?.email}</p></div>
       </div>
       {password && <Field label="Full name"><input value={name} onChange={event => setName(event.target.value)}
