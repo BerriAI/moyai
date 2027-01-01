@@ -497,6 +497,37 @@ for (const backend of backends) {
         assert.equal(await store.findRunByOperationKey(randomUUID(), "op-1"), null)
       })
 
+      it("refuses a second run with the same operation key in one session", async t => {
+        const session = await newSession()
+        const initiator = { initiatorUserId: session.userId, initiatorSource: "web" } as const
+        let notified = 0
+        t.after(store.subscribeSessions?.(session.userId, () => { notified += 1 }) ?? (() => {}))
+        // Postgres delivers its notifications later and on another connection, so the count is checked in memory.
+        const told = (times: number) => { if (backend.name === "memory") assert.equal(notified, times) }
+
+        const first = await newRun(session.id, { ...initiator, operationKey: "same", prompt: "first" })
+        const stored = await store.getRun(first.id)
+        told(1)
+        const second = runInput(session.id, { ...initiator, operationKey: "same", prompt: "second" })
+        await assert.rejects(store.createRun(second), (error: unknown) => backend.name === "postgres"
+          ? (error as { cause?: { code?: string } }).cause?.code === "23505" || (error as { code?: string }).code === "23505"
+          : /run with this operation key already exists/.test(String(error)))
+
+        told(1)
+        assert.equal(await store.getRun(second.id), null)
+        assert.deepEqual(await store.listRuns(session.id), [stored])
+        assert.deepEqual(await store.findRunByOperationKey(session.id, "same"), stored)
+      })
+
+      it("stores exactly one of several concurrent runs with the same operation key", async () => {
+        const session = await newSession()
+        const attempts = Array.from({ length: 6 }, (_, index) => runInput(session.id, { operationKey: "same", prompt: `attempt ${index}` }))
+        const results = await Promise.allSettled(attempts.map(attempt => store.createRun(attempt)))
+        const accepted = results.flatMap(result => result.status === "fulfilled" ? [result.value] : [])
+        assert.equal(accepted.length, 1)
+        assert.deepEqual((await store.listRuns(session.id)).map(run => [run.id, run.prompt]), [[accepted[0].id, accepted[0].prompt]])
+      })
+
       it("applies a patch to a run and returns null for an unknown run", async () => {
         const session = await newSession()
         const run = await newRun(session.id, { status: "queued" })
@@ -1123,21 +1154,6 @@ for (const backend of backends) {
         assert.deepEqual(Object.keys(entry).sort(), differs({ memory: ["kind", "payload"], postgres: ["kind", "payload", "truncated"] }))
         assert.deepEqual(Object.keys(entry.payload).sort(), differs({ memory: ["isError", "text"], postgres: ["text"] }))
         assert.equal(entry.payload.isError, undefined)
-      })
-
-      it("refuses a second run with the same operation key in one session", async () => {
-        const session = await newSession()
-        const first = await newRun(session.id, { operationKey: "same" })
-        const second = store.createRun(runInput(session.id, { operationKey: "same" }))
-        if (backend.name === "postgres") {
-          await assert.rejects(second, (error: unknown) => (error as { cause?: { code?: string } }).cause?.code === "23505"
-            || (error as { code?: string }).code === "23505")
-          assert.deepEqual((await store.listRuns(session.id)).map(run => run.id), [first.id])
-        } else {
-          await second
-          assert.equal((await store.listRuns(session.id)).length, 2)
-          assert.equal((await store.findRunByOperationKey(session.id, "same"))?.id, first.id, "the first one is the one found")
-        }
       })
 
       it("undoes a session callback's writes when the callback fails", async () => {

@@ -200,6 +200,7 @@ describe("whose credentials a run may use", () => {
     const other = await session({ automationId: automation.id, taskKey: "task-2" })
     const plain = await session()
     const bobs = await session({ automationId: automation.id, taskKey: "task-3", userId: "bob" })
+    const bobsOther = await session({ automationId: automation.id, taskKey: "task-5", userId: "bob" })
     const botTask = await session({ automationId: automation.id, taskKey: "task-4", botId: bot.id })
     const refused: [string, Run, Session][] = [
       ["a later turn in the task session", await run(task, { initiatorSource: "automation" }), task],
@@ -208,7 +209,7 @@ describe("whose credentials a run may use", () => {
       ["an automation-marked run with nobody behind it", await run(other, { operationKey: "task-2", initiatorSource: "automation", initiatorUserId: null }), other],
       ["an automation-marked run in an ordinary session", await run(plain, { initiatorSource: "automation" }), plain],
       ["a task session owned by someone other than the automation's owner", await run(bobs, { operationKey: "task-3", initiatorSource: "automation", initiatorUserId: "alice" }), bobs],
-      ["a run claiming a creator who does not own the automation", await run(bobs, { operationKey: "task-3", initiatorSource: "automation", initiatorUserId: "bob" }), bobs],
+      ["a run claiming a creator who does not own the automation", await run(bobsOther, { operationKey: "task-5", initiatorSource: "automation", initiatorUserId: "bob" }), bobsOther],
     ]
     for (const [name, turn, on] of refused) assert.equal(await automationCreator(store, turn, on), undefined, name)
     for (const [name, turn] of refused.filter(([, turn]) => turn.initiatorSource === "automation" && turn !== admitted)) {
