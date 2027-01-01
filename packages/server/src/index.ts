@@ -69,12 +69,13 @@ import { registerBotRoutes } from "./routes/bots.js"
 import { registerIncognitoGuard } from "./runtime/incognito.js"
 import { registerOutcomeRoutes } from "./routes/outcomes.js"
 import { OutcomeService } from "./runtime/outcomes.js"
-import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
+import { registerAutomationRoutes, type AutomationScheduler } from "./routes/automations.js"
 import { registerA2ARoutes } from "./routes/a2a.js"
-import { AutomationService } from "./runtime/automation-service.js"
+import { automationsPlugin } from "./plugins/automations.js"
+import { createPluginHost, type PluginHost } from "./plugins/host.js"
 import { registerPlatformToolCatalogRoutes } from "./runtime/platform-tools.js"
 import { gatewayGroupSource, useGroupSource } from "./runtime/sharing-groups.js"
-import { registerIntegrationRoutes, registerWebhookTrigger } from "./routes/integrations.js"
+import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
 import { registerSlackFiles } from "./slack/files.js"
@@ -120,6 +121,7 @@ export interface MoyaiServer {
   sandboxes: SandboxProvider
   orchestrator: SessionOrchestrator
   scheduler: AutomationScheduler
+  plugins: PluginHost
   close(): Promise<void>
 }
 
@@ -263,7 +265,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       }
     })
   }
-  const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
+  const automations = automationsPlugin(config, store, orchestrator)
+  const scheduler = automations.scheduler
   const checkpointPool = checkpointBackend === "postgres" ? createCheckpointPool(config.databaseUrl!) : undefined
   const checkpoints = checkpointPool
     ? new PostgresCheckpointStore(checkpointPool, { maxBytes: () => runtimeSettings.snapshot().checkpointMaxBytes })
@@ -391,7 +394,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       const shown = new Set(sessions.map(session => session.id))
       const joined = (await store.participatedSessions(viewer.id, PARTICIPATED_LIMIT)).filter(session => shown.has(session.id))
       return new Set((await slack.participating(viewer, joined)).sessions.map(session => session.id))
-    } : undefined)
+    } : undefined,
+    userId => gateway.listMcpServers(userId))
   registerAnalyticsRoutes(app, config, analytics)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerTalkRoutes(app, config, store, gateway)
@@ -418,7 +422,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (groupSource) useGroupSource(store, groupSource)
   registerIncognitoGuard(app, store)
   registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
-  const automationService = new AutomationService(config, store, scheduler)
+  const automationService = automations.service
   registerDelegation(app, config, store, orchestrator, github)
   const outcomeService = new OutcomeService(store, automationService)
   registerOrchestration(app, config, store, orchestrator, automationService, outcomeService,
@@ -434,7 +438,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPlatformToolCatalogRoutes(app, config, orchestrator.git)
   registerA2ARoutes(app, config, store, orchestrator, authenticate)
   registerIntegrationRoutes(app, config, store, gateway, connectorFlow, a2aGateway)
-  registerWebhookTrigger(app, config, store, scheduler)
+  // Features register through the plugin host. Automations ship with the server and load by default.
+  const plugins = createPluginHost(app)
+  plugins.load(automations)
   registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {
@@ -540,7 +546,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     clearInterval(abandonedTimer)
     stopHeartbeat?.()
     orchestrator.stopIdleReaper()
-    scheduler.stopAll()
+    plugins.stop()
     await orchestrator.wakes.stop()
     await orchestrator.goals.stop()
     const timeout = setTimeout(() => {
@@ -567,6 +573,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     sandboxes,
     orchestrator,
     scheduler,
+    plugins,
     close() {
       return closing ??= close()
     },
@@ -577,7 +584,7 @@ const isMain = import.meta.url === `file://${process.argv[1]}`
 if (isMain) {
   createServer().then(async (server) => {
     server.orchestrator.startIdleReaper()
-    await server.scheduler.syncAll()
+    await server.plugins.start()
     await server.previews?.listen({ port: 8789, host: server.config.host })
     await server.app.listen({ port: server.config.port, host: server.config.host })
     console.log(
