@@ -60,7 +60,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
 - A video shared in the conversation downloads nothing until it is within a screen of the view, so videos far up in the history do not load when the session opens.
-- A video that takes its real height once it loads does not move a view resting on the latest message, nor the place of a reader who has scrolled up.
+- A video that takes its real height once it loads does not move a view resting on the latest message, nor the place of a reader who has scrolled up, including when its size arrived while the conversation was hidden.
 - A finished reply or Slack message is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer ones have taken its place.
 - A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
 - A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.

@@ -119,22 +119,23 @@ function TurnWork({ row, children }: { row: WorkRow; children: React.ReactNode }
   </details>
 }
 
-/** Whether the conversation a row is drawn in is resting on its latest message. */
-const Following = React.createContext<React.RefObject<boolean> | undefined>(undefined)
+/** How a row tells the conversation it changed height after it was drawn, and by how much. */
+type KeepPlace = (row: Element, grew: number) => void
+const Place = React.createContext<React.RefObject<KeepPlace> | undefined>(undefined)
 
 /** A shared video fetches nothing until it is within a screen of the view. One far up in history would
  * otherwise start downloading as soon as it is drawn, alongside the conversation being opened. */
 function SharedVideo({ url, label, onError }: { url: string; label: string; onError: () => void }) {
-  const following = React.useContext(Following)
+  const place = React.useContext(Place)
   const video = React.useRef<HTMLVideoElement>(null)
   const [near, setNear] = React.useState(false)
-  // How tall the video was drawn before its own size was known.
-  const height = React.useRef(0)
+  // How tall the video is drawn while its own size is not known yet. Unset once that size has been accounted for.
+  const drawn = React.useRef<number>(undefined)
   React.useEffect(() => {
     const node = video.current
     if (near || !node) return
     const load = () => {
-      height.current = node.getBoundingClientRect().height
+      drawn.current = node.getBoundingClientRect().height
       setNear(true)
     }
     if (typeof IntersectionObserver === "undefined") return load()
@@ -143,16 +144,23 @@ function SharedVideo({ url, label, onError }: { url: string; label: string; onEr
     observer.observe(node)
     return () => observer.disconnect()
   }, [near])
-  return <video ref={video} src={url} controls preload={near ? "metadata" : "none"} playsInline aria-label={label} onError={onError}
-    onLoadedMetadata={event => {
-      // The video takes its real height now. Above a reader who has scrolled up, that moves what they are reading
-      // unless the browser holds the place itself, so the view follows by as much as the video grew.
-      const node = event.currentTarget, region = node.closest<HTMLElement>(".transcript")
-      // A view following the latest message has just been put back there, and stays.
-      if (!region || !height.current || following?.current || getComputedStyle(region).overflowAnchor === "auto") return
-      const box = node.getBoundingClientRect()
-      if (box.top < region.getBoundingClientRect().top) region.scrollTop += box.height - height.current
-    }} />
+  // The video takes its real height once its size arrives, and the conversation has to hear of it once.
+  React.useEffect(() => {
+    const node = video.current
+    if (!near || !node || drawn.current === undefined || typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(() => {
+      const height = node.getBoundingClientRect().height
+      // Hidden along with the conversation: the change is accounted for when it is drawn again.
+      if (!height) return
+      if (node.readyState < node.HAVE_METADATA) { drawn.current = height; return }
+      if (drawn.current && height !== drawn.current) place?.current(node, height - drawn.current)
+      drawn.current = undefined
+      observer.disconnect()
+    })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [near, place])
+  return <video ref={video} src={url} controls preload={near ? "metadata" : "none"} playsInline aria-label={label} onError={onError} />
 }
 
 // An image or video the agent showed in chat: a relay-generated image, or a file shared with send_file.
@@ -364,6 +372,21 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
 
   React.useLayoutEffect(mark)
 
+  // A row that changes height after it is drawn, such as a video whose size has just arrived, would push the latest
+  // message out of view, or move what a reader further up is reading where the browser does not hold their place.
+  const keepPlace = React.useRef<KeepPlace>(() => {})
+  React.useLayoutEffect(() => {
+    keepPlace.current = (row, grew) => {
+      const node = viewport.current
+      if (!node) return
+      if (follow.current) return jump()
+      if (getComputedStyle(node).overflowAnchor === "auto" || row.getBoundingClientRect().top >= node.getBoundingClientRect().top) return
+      node.scrollTop += grew
+      // The first row drawn moved with the view, and history arriving above is measured from where it sits.
+      mark()
+    }
+  })
+
   // Modified clicks keep the browser's own behavior, such as opening a new tab.
   function followArtifact(event: React.MouseEvent<HTMLElement>) {
     if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
@@ -394,11 +417,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       }}>
       <div ref={body} className={shared ? "transcript-body shared-transcript" : headings ? "transcript-body bot-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
-      }} onLoadedMetadataCapture={() => {
-        // A video takes its real height once its size is known, which would push the latest message out of view.
-        if (follow.current) jump()
       }}>
-        <Following value={follow}>{shown.map(renderRow)}</Following>
+        <Place value={keepPlace}>{shown.map(renderRow)}</Place>
         {waiting && shared && last?.kind === "message" && last.event.kind === "user_message" && <MoyaiByline />}
         {waiting &&
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />

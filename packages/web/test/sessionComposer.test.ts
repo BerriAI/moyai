@@ -632,14 +632,20 @@ test("a long conversation ends up with its whole history in order, after drawing
   assert.deepEqual(shown, events.map(event => event.payload.text))
 })
 
-test("a shared video fetches nothing until it is within a screen of the view", async t => {
+test("a shared video fetches nothing until it is within a screen of the view, and taking its size moves no one's place", async t => {
   const { container, render, createSessionTimeline } = await sessionView(t)
-  const watched: { node: Element; options?: IntersectionObserverInit; notify: (entries: object[]) => void }[] = []
+  const near: { node: Element; options?: IntersectionObserverInit; notify: (entries: object[]) => void }[] = []
+  const sized: { node: Element; notify: () => void; watching: boolean }[] = []
   Object.assign(globalThis, {
-    ResizeObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class {
+      private entries: typeof sized = []
+      constructor(private notify: () => void) {}
+      observe(node: Element) { const entry = { node, notify: this.notify, watching: true }; this.entries.push(entry); sized.push(entry) }
+      disconnect() { for (const entry of this.entries) entry.watching = false }
+    },
     IntersectionObserver: class {
       constructor(private notify: (entries: object[]) => void, private options?: IntersectionObserverInit) {}
-      observe(node: Element) { watched.push({ node, options: this.options, notify: this.notify }) }
+      observe(node: Element) { near.push({ node, options: this.options, notify: this.notify }) }
       disconnect() {}
     },
   })
@@ -649,57 +655,70 @@ test("a shared video fetches nothing until it is within a screen of the view", a
     id: "shared-video", userId: "alex", title: "Demo", harnessId: "claude-code", modelId: "test-model",
     blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
   })
-  const file = { name: `${crypto.randomUUID()}.mp4`, kind: "video", mimeType: "video/mp4", size: 2048, filename: "demo.mp4" }
+  const files = Array.from({ length: 5 }, () => ({ name: `${crypto.randomUUID()}.mp4`, kind: "video", mimeType: "video/mp4", size: 2048, filename: "demo.mp4" }))
   const events: SessionEvent[] = [
-    { id: "shown", sessionId: session.id, runId: "run", seq: 1, createdAt: now, kind: "shared_file", payload: file },
-    { id: "answer", sessionId: session.id, runId: "run", seq: 2, createdAt: now, kind: "assistant_message", payload: { text: "Here it is." } },
+    ...files.map((file, index): SessionEvent => ({ id: `shown-${index}`, sessionId: session.id, runId: "run", seq: index + 1, createdAt: now, kind: "shared_file", payload: file })),
+    { id: "answer", sessionId: session.id, runId: "run", seq: 9, createdAt: now, kind: "assistant_message", payload: { text: "Here they are." } },
   ]
   await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot() })
-  const video = container.querySelector<HTMLVideoElement>(".transcript video")!
-  assert.equal(video.getAttribute("src"), `/api/sessions/shared-video/media/${file.name}`)
-  assert.equal(video.getAttribute("preload"), "none")
-  // The conversation scrolls inside its own region, so nearness is judged against that region, a screen either way.
-  const watch = watched.find(entry => entry.node === video)!
-  assert.equal(watch.options?.root, container.querySelector(".transcript"))
-  assert.equal(watch.options?.rootMargin, "100% 0px")
-  await act(async () => watch.notify([{ isIntersecting: false }]))
-  assert.equal(video.getAttribute("preload"), "none")
+  const videos = [...container.querySelectorAll<HTMLVideoElement>(".transcript video")]
+  assert.deepEqual(videos.map(video => video.getAttribute("src")), files.map(file => `/api/sessions/shared-video/media/${file.name}`))
+  assert.deepEqual(videos.map(video => video.getAttribute("preload")), files.map(() => "none"))
   const region = container.querySelector<HTMLElement>(".transcript")!
-  let box = { top: -300, height: 150 }
-  video.getBoundingClientRect = () => box as DOMRect
   region.getBoundingClientRect = () => ({ top: 0 }) as DOMRect
-  await act(async () => watch.notify([{ isIntersecting: true }]))
-  assert.equal(video.getAttribute("preload"), "metadata")
-
-  // The video takes its real height once its size is known. Above a reader who has scrolled up, the view follows by
-  // as much as it grew, since this page has no scroll anchoring of its own.
   Object.defineProperty(region, "scrollHeight", { configurable: true, value: 900 })
-  Object.defineProperty(region, "scrollTop", { configurable: true, writable: true, value: 100 })
-  await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
-  box = { top: -300, height: 205 }
-  await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })
+  Object.defineProperty(region, "scrollTop", { configurable: true, writable: true, value: 0 })
+  const scrollTo = async (top: number) => {
+    region.scrollTop = top
+    await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
+  }
+  /** Brings a video near at one height, then gives it its real size at another. */
+  const load = async (video: HTMLVideoElement, top: number, before: number, after: number, arrive = async () => {}) => {
+    let box = { top, height: before }
+    video.getBoundingClientRect = () => box as DOMRect
+    // The conversation scrolls inside its own region, so nearness is judged against that region, a screen either way.
+    const watch = near.find(entry => entry.node === video)!
+    assert.equal(watch.options?.root, region)
+    assert.equal(watch.options?.rootMargin, "100% 0px")
+    await act(async () => watch.notify([{ isIntersecting: false }]))
+    assert.equal(video.getAttribute("preload"), "none")
+    await act(async () => watch.notify([{ isIntersecting: true }]))
+    assert.equal(video.getAttribute("preload"), "metadata")
+    const size = sized.find(entry => entry.node === video)!
+    await act(async () => size.notify())
+    await arrive()
+    Object.defineProperty(video, "readyState", { configurable: true, value: 1 })
+    box = { top, height: after }
+    await act(async () => size.notify())
+    return size
+  }
+
+  // Above a reader who has scrolled up, the view follows by as much as the video grew, since this page has no
+  // scroll anchoring of its own. It is told once.
+  await scrollTo(100)
+  const first = await load(videos[0], -300, 150, 205)
   assert.equal(region.scrollTop, 155)
+  assert.equal(first.watching, false)
   // A reader a little above the end is still reading, even when a shorter video brings the end within reach.
-  region.scrollTop = 800
-  await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
-  box = { top: -300, height: 115 }
-  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 810 })
-  await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })
+  await scrollTo(800)
+  await load(videos[1], -300, 150, 115, async () => { Object.defineProperty(region, "scrollHeight", { configurable: true, value: 810 }) })
   assert.equal(region.scrollTop, 765)
   Object.defineProperty(region, "scrollHeight", { configurable: true, value: 900 })
-  region.scrollTop = 155
-  // On screen it moves nothing above the reader, and a view resting on the latest message stays there.
-  box = { top: 40, height: 260 }
-  await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })
-  assert.equal(region.scrollTop, 155)
-  region.scrollTop = 900
-  await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
+  // On screen it moves nothing above the reader.
+  await load(videos[2], 40, 150, 260)
+  assert.equal(region.scrollTop, 765)
+  // Its size can arrive while the conversation is hidden. The place is kept when it is drawn again.
+  await scrollTo(300)
+  const hidden = await load(videos[3], -300, 150, 0)
+  assert.equal(region.scrollTop, 300)
+  assert.equal(hidden.watching, true)
+  videos[3].getBoundingClientRect = () => ({ top: -300, height: 205 }) as DOMRect
+  await act(async () => hidden.notify())
+  assert.equal(region.scrollTop, 355)
+  // A view resting on the latest message stays there, whichever way the video changed.
+  await scrollTo(900)
   region.scrollTop = 700
-  await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })
-  assert.equal(region.scrollTop, 900)
-  // That holds for a video above the view that ends up shorter than it was drawn.
-  box = { top: -300, height: 60 }
-  await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })
+  await load(videos[4], -300, 150, 60)
   assert.equal(region.scrollTop, 900)
 })
 
