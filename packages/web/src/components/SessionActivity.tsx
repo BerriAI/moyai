@@ -94,10 +94,7 @@ function hasDetails({ details }: ToolStep) {
     details.exitCode !== undefined || details.edits?.length || details.editsTruncated))
 }
 
-const ToolContent = memo(function ToolContent({ step, running, onOpenFile, opensPath = false }: ToolProps & {
-  /** A search or an unnamed tool can point at a folder, which has no preview. */
-  opensPath?: boolean
-}) {
+const ToolContent = memo(function ToolContent({ step, running, onOpenFile }: ToolProps) {
   const { state, details } = step
   if (!details) return null
   const live = running && state === "pending"
@@ -110,7 +107,8 @@ const ToolContent = memo(function ToolContent({ step, running, onOpenFile, opens
       <pre tabIndex={0} aria-label="Command">{details.command}</pre>
     </div>}
     {details.path && !details.command && !details.edits?.length &&
-      <FileCaption path={details.path} onOpenFile={opensPath ? onOpenFile : undefined} />}
+      // A search or an unnamed tool can point at a folder, which has no preview.
+      <FileCaption path={details.path} onOpenFile={["read", "edit"].includes(toolSlot(step).id) ? onOpenFile : undefined} />}
     {!details.command && details.exitCode !== undefined && <div className="tool-caption">Exit code {details.exitCode}</div>}
     {details.output && details.output !== details.stderr && <div className="tool-preview">
       <LiveOutputPre output={details.output} live={live} label={outputLabel} />
@@ -123,26 +121,22 @@ const ToolContent = memo(function ToolContent({ step, running, onOpenFile, opens
   </>
 })
 
-function FileToolContent(props: ToolProps) {
-  return <ToolContent {...props} opensPath />
-}
-
 // The built-in tool cards, from the least specific to the most: the newest renderer that matches a call draws it.
 const anyTool: ToolSlot = {
-  id: "tool", noun: ["tool", "tools"], match: () => true, component: ToolContent,
+  id: "tool", noun: ["tool", "tools"], match: () => true, hasBody: hasDetails, component: ToolContent,
   title: step => ({ label: step.name, subject: fileName(step) }),
 }
 transcriptTool.register(anyTool)
 transcriptTool.register({
-  id: "search", noun: ["search", "searches"], match: ({ name }) => /^Search( files)?$/i.test(name), component: ToolContent,
+  id: "search", noun: ["search", "searches"], match: ({ name }) => /^Search( files)?$/i.test(name), hasBody: hasDetails, component: ToolContent,
   title: (step, live) => ({ label: live ? "Searching" : "Searched", subject: fileName(step) }),
 })
 transcriptTool.register({
-  id: "read", noun: ["read", "reads"], match: ({ name }) => /^Read( file)?$/i.test(name), component: FileToolContent,
+  id: "read", noun: ["read", "reads"], match: ({ name }) => /^Read( file)?$/i.test(name), hasBody: hasDetails, component: ToolContent,
   title: (step, live) => ({ label: live ? "Reading" : "Read", subject: fileName(step) || "file" }),
 })
 transcriptTool.register({
-  id: "edit", noun: ["edit", "edits"], component: FileToolContent,
+  id: "edit", noun: ["edit", "edits"], hasBody: hasDetails, component: ToolContent,
   match: ({ name, details }) => details?.kind === "edit" || Boolean(details?.edits?.length) || /^Edit( file)?$/i.test(name),
   title: (step, live) => ({
     label: live ? "Editing" : step.state === "done" ? "Edited" : "Edit",
@@ -150,7 +144,7 @@ transcriptTool.register({
   }),
 })
 transcriptTool.register({
-  id: "command", noun: ["command", "commands"], component: ToolContent,
+  id: "command", noun: ["command", "commands"], hasBody: hasDetails, component: ToolContent,
   match: ({ name, details }) => Boolean(details?.command) || name === "Run command",
   title: ({ details }, live) => ({ label: live ? "Running" : "Ran", subject: details?.command?.split("\n", 1)[0] || "command" }),
 })
@@ -162,7 +156,7 @@ function ToolBody(props: ToolProps) {
 
 const ToolCard = memo(function ToolCard({ step, running, onOpenFile }: ToolProps) {
   const title = <ToolTitle step={step} running={running} />
-  if (!hasDetails(step)) return <div className="tool-heading">{title}</div>
+  if (!toolSlot(step).hasBody(step)) return <div className="tool-heading">{title}</div>
   return <details className="tool-card">
     <summary>{title}<ChevronRight size={14} aria-hidden /></summary>
     <ToolBody step={step} running={running} onOpenFile={onOpenFile} />
@@ -206,7 +200,7 @@ export const SessionActivity = memo(function SessionActivity({ tools, omitted, t
     {title}
     {!single && failed > 0 && <span className="tool-failure">{failed} failed</span>}
   </>
-  if (single && !hasDetails(single) && !plan && !thought && !reasoningTokens) {
+  if (single && !toolSlot(single).hasBody(single) && !plan && !thought && !reasoningTokens) {
     return <div className="session-activity tool-heading" role={active ? "status" : undefined}>{summary}</div>
   }
   if (!total && !plan && !thought && !reasoningTokens) return null

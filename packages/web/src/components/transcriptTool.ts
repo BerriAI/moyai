@@ -14,6 +14,8 @@ export interface ToolSlot {
   noun: [one: string, many: string]
   /** `live` while the call is still running. */
   title: (step: ToolStep, live: boolean) => { label: string; subject?: string }
+  /** Whether the call's line opens to anything. A call with nothing to show is drawn as the line alone. */
+  hasBody: (step: ToolStep) => boolean
   component: ComponentType<ToolProps>
 }
 

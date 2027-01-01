@@ -86,13 +86,18 @@ test("every built-in tool card is registered, and a renderer added later draws t
   const render = () => renderToStaticMarkup(createElement(SessionActivity, { tools: [deploy, read], omitted: 0, running: false }))
   assert.match(render(), /1 tool, 1 read/)
   t.after(transcriptTool.register({
-    id: "deploy", noun: ["deploy", "deploys"], match: step => step.name === "Deploy",
+    id: "deploy", noun: ["deploy", "deploys"], match: step => step.name === "Deploy", hasBody: () => true,
     title: () => ({ label: "Deployed", subject: "web" }),
-    component: ({ step }) => createElement("p", null, `Rolled out ${step.details?.output}`),
+    component: ({ step }) => createElement("p", null, `Rolled out ${step.details?.output ?? "nothing"}`),
   }))
   const html = render()
   assert.match(html, /1 deploy, 1 read/)
   assert.match(html, /Deployed <code>web<\/code>/)
   assert.match(html, /<p>Rolled out 3 pods<\/p>/)
   assert.match(html, /Read <code>app.ts/)
+  // A renderer decides for itself whether a call opens to anything, so one with no details still shows its body.
+  const bare: ToolStep = { id: "n", name: "Deploy", state: "done" }
+  for (const tools of [[bare], [bare, read]]) {
+    assert.match(renderToStaticMarkup(createElement(SessionActivity, { tools, omitted: 0, running: false })), /<p>Rolled out nothing<\/p>/)
+  }
 })
