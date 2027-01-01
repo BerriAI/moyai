@@ -999,6 +999,111 @@ test("a long conversation's history arrives in a few growing steps, and so does 
   await act(async () => slow.unmount())
 })
 
+test("a reader who scrolls up between two steps of history keeps their place, and one at the latest message stays there when the view loses room", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  const { createRoot } = await import("react-dom/client")
+  // A page with sizes: every row is 1000 tall, the conversation shows 800 of them, and scrolling stops at the end.
+  const element = HTMLElement.prototype
+  const scrolled = new WeakMap<Element, number>()
+  let room = 800
+  const sized = (node: Element) => node.classList.contains("transcript")
+  const tall = (node: Element) => node.querySelector(".transcript-body")!.children.length * 1000
+  const box = element.getBoundingClientRect
+  Object.defineProperties(element, {
+    clientHeight: { configurable: true, get(this: Element) { return sized(this) ? room : 0 } },
+    scrollHeight: { configurable: true, get(this: Element) { return sized(this) ? tall(this) : 0 } },
+    scrollTop: { configurable: true,
+      get(this: Element) { return scrolled.get(this) ?? 0 },
+      set(this: Element, top: number) { scrolled.set(this, sized(this) ? Math.max(0, Math.min(top, tall(this) - room)) : top) } },
+  })
+  element.getBoundingClientRect = function (this: HTMLElement) {
+    const rows = this.parentElement?.classList.contains("transcript-body") ? this.parentElement : undefined
+    if (!rows) return box.call(this)
+    return { ...box.call(this), top: [...rows.children].indexOf(this) * 1000 - (scrolled.get(rows.parentElement!) ?? 0) }
+  }
+  const observers: Array<() => void> = []
+  Object.assign(globalThis, { ResizeObserver: class { constructor(notify: () => void) { observers.push(notify) } observe() {} disconnect() {} } })
+  t.after(() => {
+    for (const name of ["clientHeight", "scrollHeight", "scrollTop"]) Reflect.deleteProperty(element, name)
+    element.getBoundingClientRect = box
+    Reflect.deleteProperty(globalThis, "ResizeObserver")
+  })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "scroll-between-steps", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 60 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  const view = () => host.querySelector<HTMLElement>(".transcript")!
+  const fromEnd = () => view().scrollHeight - view().scrollTop - view().clientHeight
+  // Where the row that was drawn first sits in the view, before and after each draw.
+  let marked: HTMLElement | undefined
+  const seen: Array<{ top: number; fromEnd: number }> = []
+  let draws = 0
+  const show = (shown: SessionEvent[], onDraw?: () => void) => act(async () => root.render(React.createElement(React.Profiler, {
+    id: "transcript", onRender: () => { draws++; onDraw?.(); if (marked) seen.push({ top: marked.getBoundingClientRect().top, fromEnd: fromEnd() }) },
+  }, React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(shown).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))))
+  await show(events, () => {
+    if (draws !== 1) return
+    // The latest three rows are drawn and the view is on the latest message. The reader scrolls up 400 now, and
+    // the browser has not reported it by the time the next step of history is drawn.
+    assert.equal(fromEnd(), 0)
+    view().scrollTop -= 400
+    marked = host.querySelector<HTMLElement>(".transcript-body > .message")!
+  })
+  assert.equal(host.querySelectorAll(".transcript .message").length, 60)
+  assert.ok(seen.length > 3, "history arrived in several steps after the scroll")
+  // The row stays where it was to the pixel through every step, and the view is never thrown to the latest message.
+  assert.deepEqual([...new Set(seen.map(draw => draw.top))], [seen[0].top])
+  assert.deepEqual([...new Set(seen.map(draw => draw.fromEnd))], [400])
+  // When the browser does report the scroll, the way back to the latest message is offered.
+  await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
+  assert.ok(host.querySelector(".jump-to-latest"))
+  await act(async () => host.querySelector<HTMLElement>(".jump-to-latest")!.click())
+  assert.equal(fromEnd(), 0)
+  // A picture that finishes loading keeps a reader at the latest message there, but not one who has just scrolled
+  // up and whose scroll the browser has not reported yet.
+  Object.assign(globalThis, { HTMLImageElement: window.HTMLImageElement })
+  t.after(() => { Reflect.deleteProperty(globalThis, "HTMLImageElement") })
+  const picture = host.querySelector(".transcript-body > .message")!.appendChild(window.document.createElement("img"))
+  view().scrollTop -= 10
+  await act(async () => { picture.dispatchEvent(new window.Event("load")) })
+  assert.equal(fromEnd(), 0)
+  view().scrollTop -= 300
+  await act(async () => { picture.dispatchEvent(new window.Event("load")) })
+  assert.equal(fromEnd(), 300)
+  picture.remove()
+  await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
+  await act(async () => host.querySelector<HTMLElement>(".jump-to-latest")!.click())
+  assert.equal(fromEnd(), 0)
+  // The composer grows and takes 92 from the view. Nobody scrolled, so the view stays on the latest message and
+  // offers no way back to it, whether the browser reports the new size or a scroll first.
+  room = 708
+  assert.equal(fromEnd(), 92)
+  await act(async () => { for (const notify of observers) notify() })
+  assert.equal(fromEnd(), 0)
+  assert.equal(host.querySelector(".jump-to-latest"), null)
+  room = 616
+  await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
+  assert.equal(fromEnd(), 0)
+  assert.equal(host.querySelector(".jump-to-latest"), null)
+  // A reader who has scrolled up is left where they are when the view loses room.
+  view().scrollTop -= 500
+  await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
+  room = 560
+  await act(async () => { for (const notify of observers) notify() })
+  assert.equal(fromEnd(), 556)
+  assert.ok(host.querySelector(".jump-to-latest"))
+  await act(async () => root.unmount())
+})
+
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {
   const artifactId = crypto.randomUUID()
   t.mock.method(globalThis, "fetch", async (input: string) => input.endsWith("/api/artifacts/" + artifactId)

@@ -260,6 +260,16 @@ function rowKey(item: TranscriptRow) {
   return item.kind === "heading" || item.kind === "byline" || item.kind === "work" || item.kind === "activity" ? `${item.kind}-${item.id}` : item.id
 }
 
+/** Runs `read` just before React changes the page, while it still shows what the reader sees. No hook runs then. */
+class BeforeDraw extends React.Component<{ read: () => void }> {
+  getSnapshotBeforeUpdate() {
+    this.props.read()
+    return null
+  }
+  componentDidUpdate() {}
+  render() { return null }
+}
+
 interface TranscriptProps {
   session: Session
   sessions: Session[]
@@ -358,9 +368,15 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // Held by this render's rows, so a turn that draws its steps later still files them with the view they were drawn from.
   const keptRows = drawn.current.rows
 
+  // Where the view was last put or found, and how tall it was. Anything else means the reader has scrolled since,
+  // or the room for the conversation changed, even if the browser has not said so yet.
+  const seen = React.useRef({ top: 0, height: 0 })
   function jump() {
     const node = viewport.current
-    if (node) node.scrollTop = node.scrollHeight
+    if (node) {
+      node.scrollTop = node.scrollHeight
+      seen.current = { top: node.scrollTop, height: node.clientHeight }
+    }
     follow.current = true
     setShowJump(false)
   }
@@ -374,14 +390,34 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // Measured from the conversation's own box. The page around it can move it without drawing it again, as a notice
   // closing above it does, and that must not be taken for history arriving.
   const offset = (row: Element) => row.getBoundingClientRect().top - (viewport.current?.getBoundingClientRect().top ?? 0)
+  const loading = React.useRef(false)
   const mark = () => {
-    const row = skipped ? body.current?.firstElementChild : undefined
+    const row = loading.current ? body.current?.firstElementChild : undefined
     place.current = row ? { row, top: offset(row) } : undefined
+  }
+  // The browser reports a scroll some time after it happened, and a step of history or a streamed word can be drawn
+  // in between. So the view is also looked at just before every draw: a reader who has moved is no longer following
+  // and is held where they are now, and a view that only lost room to the composer stays on the latest message.
+  // It returns whether the reader scrolled. Moves the transcript made itself do not count.
+  function moved(node: HTMLDivElement) {
+    const { top, height } = seen.current
+    if (node.scrollTop === top && node.clientHeight === height) return false
+    if (follow.current && node.clientHeight !== height && node.scrollTop >= top) {
+      jump()
+      return false
+    }
+    seen.current = { top: node.scrollTop, height: node.clientHeight }
+    mark()
+    follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
+    return true
   }
   React.useLayoutEffect(() => {
     const node = viewport.current
     const held = place.current
-    if (node && held?.row.isConnected && !follow.current) node.scrollTop += offset(held.row) - held.top
+    if (node && held?.row.isConnected && !follow.current) {
+      node.scrollTop += offset(held.row) - held.top
+      seen.current = { top: node.scrollTop, height: node.clientHeight }
+    }
   }, [skipped])
 
   React.useLayoutEffect(() => {
@@ -390,11 +426,27 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     if (follow.current || sent) jump()
   }, [items, lastUserMessageId, approvals, running, skipped])
 
-  React.useLayoutEffect(mark)
+  // The place is marked once and kept while history arrives. Marking it again after every step would add each
+  // step's rounding to the last, and the line being read would creep.
+  React.useLayoutEffect(() => {
+    loading.current = skipped > 0
+    if (!skipped || !place.current?.row.isConnected) mark()
+  })
   // By now the step's rows are laid out: keeping the view in place just read where they ended up.
   React.useLayoutEffect(() => {
     step.current.rows = nextStep(step.current.rows, performance.now() - step.current.began)
   }, [skipped])
+  // The composer growing or the keyboard opening takes room from the conversation without any scroll.
+  React.useEffect(() => {
+    const node = viewport.current
+    if (!node || typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(() => {
+      moved(node)
+      setShowJump(!follow.current)
+    })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
 
   // Modified clicks keep the browser's own behavior, such as opening a new tab.
   function followArtifact(event: React.MouseEvent<HTMLElement>) {
@@ -430,14 +482,16 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   return <div className="transcript-wrap">
     <div className="transcript" role="region" aria-label="Conversation" tabIndex={0} ref={viewport}
       onScroll={event => {
-        const node = event.currentTarget
-        mark()
-        follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
+        moved(event.currentTarget)
         setShowJump(!follow.current)
       }}>
       <div ref={body} className={shared ? "transcript-body shared-transcript" : headings ? "transcript-body bot-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
-        if (follow.current && event.target instanceof HTMLImageElement) jump()
+        if (!(event.target instanceof HTMLImageElement) || !viewport.current) return
+        // A picture can finish loading between a scroll and the browser reporting it.
+        moved(viewport.current)
+        if (follow.current) jump()
       }}>
+        <BeforeDraw read={() => { if (viewport.current) moved(viewport.current) }} />
         {shown.map(renderRow)}
         {waiting && shared && last?.kind === "message" && last.event.kind === "user_message" && <MoyaiByline />}
         {waiting &&
