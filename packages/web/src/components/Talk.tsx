@@ -6,7 +6,7 @@ import { closeMicrophone, openMicrophone } from "./microphone"
 import type { SessionTimeline } from "./sessionTimeline"
 import { holdSpeech } from "./talkHold"
 import type { TalkTurn } from "@moyai/shared"
-import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, talkBatches, talkSaid, talkSent, talkSettled, talkUnheard, unheardTurns, type Said, type TalkPhase } from "./talkEvents"
+import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, talkBatches, talkSaid, talkSent, talkSettled, talkUnheard, turnsSince, type Said, type TalkPhase } from "./talkEvents"
 import { talkLive, talkOpening, talkUpdate, type TalkTold } from "./talkEvents"
 import "./talk.css"
 
@@ -33,10 +33,10 @@ interface Call {
   asking: AbortController
   /** Tool calls the model is still waiting on. It is not asked to speak until they are answered. */
   open: number
-  /** The newest finished turn already handed to the voice. */
-  heard?: string
   /** What the voice has been told, in silence, of the turn under way. */
   told: TalkTold
+  /** The newest event of the session when the call began, then the one that ended the last turn told. Turns up to it are not news, whenever they load. */
+  since: number
   /** Requests said on Home that were not refused. The call carries over only into a session one of them starts. */
   starting: Array<{ callId: string; message: string }>
   /** Those words, while the call waits to see that the session it moved into opens with them. */
@@ -181,8 +181,8 @@ export function useTalk(options: TalkOptions) {
   const report = () => {
     const current = call.current
     if (current?.events.readyState !== "open" || current.claim !== undefined) return
-    for (const turn of unheardTurns(finishedTurns(latest.current.timeline.items), current.heard)) {
-      current.heard = turn.id
+    for (const turn of turnsSince(latest.current.timeline.items, current.since)) {
+      current.since = Math.max(current.since, turn.seq)
       // A stop is news like an answer, whether it was asked for by voice or pressed on screen.
       tell(turn.stopped ? talkNote("The agent was stopped before it finished.", true) : talkAnswer(turn.text))
     }
@@ -441,7 +441,7 @@ export function useTalk(options: TalkOptions) {
     // Made here, on the click, so the browser lets the orb's meter run.
     let meter: AudioContext | undefined
     try { meter = new AudioContext() } catch {}
-    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, starting: [], asked: false, replying: false, owed: false, muted: false, asking: new AbortController(), heard: finishedTurns(timeline.items).at(-1)?.id,
+    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, starting: [], asked: false, replying: false, owed: false, muted: false, asking: new AbortController(), since: timeline.latestSeq,
       session: sessionId, said: [], ready: [], spoke: false, saving: Promise.resolve(), requests: Promise.resolve(), flying: 0, unsaved: [], told: { at: 0, notes: 0 } }
     call.current = current
     said.current = new Set()

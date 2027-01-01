@@ -215,7 +215,7 @@ test("a read the page already started is not sent again", async t => {
 test("an early answer is only reused for the same read, and never one from before sign-in", async t => {
   const events = bootRequests(t, {
     "/api/sessions": { at: Date.now(), response: Promise.resolve(Response.json({ error: "Not authenticated" }, { status: 401 })) },
-    "/api/sessions/sess-1": { at: Date.now(), response: Promise.resolve(Response.json({ session: { id: "early" } })) },
+    "/api/sessions/sess-1?tail=100": { at: Date.now(), response: Promise.resolve(Response.json({ session: { id: "early" } })) },
   })
   const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) => Response.json({ sessions: [], folders: [], ok: true }))
   assert.deepEqual(await api.listSessions(), { sessions: [], folders: [], ok: true })
@@ -226,4 +226,15 @@ test("an early answer is only reused for the same read, and never one from befor
   assert.deepEqual(fetch.mock.calls.map(call => [call.arguments[0], call.arguments[1]?.method]), [
     ["/api/sessions", undefined], ["/api/sessions/sess-1", "PATCH"], ["/api/sessions/sess-1?metadataOnly=true", undefined],
   ])
+})
+
+test("opening a session asks for its latest events, and history and refreshes never ask for all of them", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) => Response.json({}))
+  const controller = new AbortController()
+  await api.getSession("a/b")
+  await api.getSession("a/b", true)
+  await api.getSessionHistory("a/b", 901, 500, controller.signal)
+  assert.deepEqual(fetch.mock.calls.map(call => call.arguments[0]),
+    ["/api/sessions/a%2Fb?tail=100", "/api/sessions/a%2Fb?metadataOnly=true", "/api/sessions/a%2Fb/history?before=901&limit=500"])
+  assert.equal(fetch.mock.calls[2].arguments[1]?.signal, controller.signal)
 })

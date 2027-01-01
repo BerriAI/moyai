@@ -2,6 +2,7 @@ import type { Bot, Session } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { actingUser } from "../auth/auth.js"
 import type { Store } from "../db/store.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
 
 /**
  * The user's sessions that `caller` may find, read or message.
@@ -65,7 +66,7 @@ export function registerIncognitoGuard(app: FastifyInstance, store: Store) {
     const bots = named.map(input => input.botId)
     if (id && url.startsWith("/api/bots/:id")) bots.push(id)
     if (id && url.startsWith("/api/automations/:id")) bots.push((await store.getAutomation(id))?.botId)
-    if (id && url.startsWith("/api/outcomes/:id")) bots.push((await store.getOutcome(id))?.botId)
+    if (id && url.startsWith("/api/outcomes/:id")) bots.push((await outcomeStore(store).getOutcome(id))?.botId)
     for (const bot of bots) {
       if (typeof bot === "string" && (await store.getBot(bot))?.incognito) return reply.status(404).send({ error: "Not found" })
     }
