@@ -165,7 +165,8 @@ function SharedVideo({ url, label, onError }: { url: string; label: string; onEr
       // Hidden along with the conversation: the change is accounted for when it is drawn again.
       if (!height) return
       if (node.readyState < node.HAVE_METADATA) { drawn.current = height; return }
-      if (drawn.current && height !== drawn.current) place?.current(node, height - drawn.current)
+      // Drawn while hidden, its earlier height is not known. The conversation still hears that it changed.
+      if (height !== drawn.current) place?.current(node, drawn.current ? height - drawn.current : 0)
       drawn.current = undefined
       observer.disconnect()
     })
@@ -392,9 +393,9 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       const node = viewport.current
       if (!node) return
       if (follow.current) return jump()
-      if (getComputedStyle(node).overflowAnchor === "auto" || row.getBoundingClientRect().top >= node.getBoundingClientRect().top) return
-      node.scrollTop += grew
-      // The first row drawn moved with the view, and history arriving above is measured from where it sits.
+      const held = getComputedStyle(node).overflowAnchor === "auto"
+      if (!held && row.getBoundingClientRect().top < node.getBoundingClientRect().top) node.scrollTop += grew
+      // Whoever moved the view, the first row drawn moved with it, and history arriving above is measured from where it sits.
       mark()
     }
   })

@@ -656,7 +656,7 @@ test("a shared video fetches nothing until it is within a screen of the view, an
     id: "shared-video", userId: "alex", title: "Demo", harnessId: "claude-code", modelId: "test-model",
     blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
   })
-  const files = Array.from({ length: 5 }, () => ({ name: `${crypto.randomUUID()}.mp4`, kind: "video", mimeType: "video/mp4", size: 2048, filename: "demo.mp4" }))
+  const files = Array.from({ length: 6 }, () => ({ name: `${crypto.randomUUID()}.mp4`, kind: "video", mimeType: "video/mp4", size: 2048, filename: "demo.mp4" }))
   const events: SessionEvent[] = [
     ...files.map((file, index): SessionEvent => ({ id: `shown-${index}`, sessionId: session.id, runId: "run", seq: index + 1, createdAt: now, kind: "shared_file", payload: file })),
     { id: "answer", sessionId: session.id, runId: "run", seq: 9, createdAt: now, kind: "assistant_message", payload: { text: "Here they are." } },
@@ -720,6 +720,10 @@ test("a shared video fetches nothing until it is within a screen of the view, an
   await scrollTo(900)
   region.scrollTop = 700
   await load(videos[4], -300, 150, 60)
+  assert.equal(region.scrollTop, 900)
+  // That holds for a video first measured while hidden, whose earlier height is not known.
+  region.scrollTop = 700
+  await load(videos[5], -300, 0, 205)
   assert.equal(region.scrollTop, 900)
 })
 
