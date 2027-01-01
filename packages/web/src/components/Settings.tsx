@@ -25,6 +25,7 @@ import { A2AGatewayCard } from "./A2AGatewayCard"
 import { SsoSettings } from "./SsoSettings"
 import { McpCallbackSettings } from "./McpCallbackSettings"
 import { PostHogSettings } from "./PostHogSettings"
+import { SpeechSettings } from "./SpeechSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { resolveSettingsSection, type PeopleAccessTab, type SettingsSection } from "../appRoute"
@@ -103,6 +104,8 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   connections?: React.ReactNode
 }) {
   const admin = account?.role === "admin"
+  // A different gateway serves different models, so the voice card reads them again after a save.
+  const [gatewaySaves, setGatewaySaves] = React.useState(0)
   const held = account?.permissions ?? (admin ? PERMISSIONS.map(({ id }) => id) : [...BASELINE_PERMISSIONS])
   const canDo = (permission: Permission) => held.includes(permission)
   // Mirrors the server's usesDirectory: only these modes serve the directory APIs (users, teams, roles).
@@ -228,9 +231,9 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
               onOpenUsersForRole={openUsersForRole} onPermissionsChanged={refreshSignedInAccount} />}
           </Tabs.Content>)}
         </Tabs.Root>}
-        {active === "gateway" && canDo("gateway.manage") && (
-          account?.mode === "accounts"
-            ? <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />
+        {active === "gateway" && canDo("gateway.manage") && <>
+          {account?.mode === "accounts"
+            ? <GatewaySettings onSave={settings => { setGatewaySaves(saves => saves + 1); onGatewayChange(settings) }} signedInWithSso={account.signIn === "sso"} />
             : <section className="settings-section">
                 <PanelHeader title="AI Gateway"
                   description={account?.mode === "litellm"
@@ -238,8 +241,9 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
                     : "Configure LiteLLM Admin MCP and request tags for this deployment."} />
                 <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
                 <A2AGatewayCard />
-              </section>
-        )}
+              </section>}
+          <SpeechSettings revision={gatewaySaves} />
+        </>}
         {active === "harnesses" && <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
           defaults={<>
             {canDo("defaults.manage") && <SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />}

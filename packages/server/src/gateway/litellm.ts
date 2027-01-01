@@ -388,7 +388,10 @@ export class LiteLLMGateway {
     // A changed gateway, sign-in or personal key must not answer with the old one's models.
     const account = this.login && userId ? await this.login.account(userId).catch(() => undefined) : undefined
     if (this.login && !account) return {}
-    const key = JSON.stringify([userId, account?.revision, connection?.url ?? this.baseUrl, connection?.revision])
+    // A replaced gateway key keeps the connection's revision, so the key itself is part of what is remembered.
+    const credential = connection?.token ?? this.config.litellmApiKey
+    const fingerprint = credential ? createHash("sha256").update(credential).digest("hex") : undefined
+    const key = JSON.stringify([userId, account?.revision, connection?.url ?? this.baseUrl, connection?.revision, fingerprint])
     const now = Date.now()
     for (const [id, entry] of this.speech) if (entry.until <= now) this.speech.delete(id)
     const saved = this.speech.get(key)
