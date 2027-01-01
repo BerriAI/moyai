@@ -270,7 +270,7 @@ it("keeps goals under the field name the local store file already uses, and drop
   await goalStore(store).saveGoal({ sessionId: "chat", state: "active" } as Goal)
   assert.deepEqual(Object.keys(store.snapshot()).filter(key => !before.includes(key)), ["goals"])
   const copy = new MemoryStore()
-  copy.restore(store.snapshot())
+  copy.restore(structuredClone(store.snapshot()))
   await copy.deleteSession("chat")
   assert.equal(await goalStore(copy).sessionGoal("chat"), null)
   assert.equal((await goalStore(store).sessionGoal("chat"))?.state, "active")
