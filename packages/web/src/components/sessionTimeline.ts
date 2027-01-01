@@ -1,5 +1,5 @@
 import {
-  ArtifactPublication, PreviewPublication, GeneratedImageName, SharedFile, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
+  ArtifactPublication, PreviewPublication, GeneratedImageName, SharedFile, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, TalkTurnSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
   type PlanEntry, type SessionEvent, type ToolActivityDetails,
 } from "@moyai/shared"
 
@@ -248,6 +248,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   const finishedTasks = new Set<unknown>()
   // A retried send_file can write the same file twice. Show it once.
   const sharedFiles = new Set<string>()
+  // A spoken turn that was saved again after a failed request is the same turn.
+  const spoken = new Set<string>()
   let lastUserMessageId: string | undefined
   let completedTurn: string | undefined
   let tail: string | undefined
@@ -375,6 +377,15 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const preview = PreviewPublication.safeParse(payload)
       if (!preview.success) return false
       insert(messageKey(event.id), { kind: "preview", id: event.id, preview: preview.data })
+      return true
+    }
+    // Said aloud in a call. It is part of the conversation but of no run, so it never opens or ends a turn.
+    if (kind === "talk_turn") {
+      const turn = TalkTurnSchema.safeParse(payload)
+      if (!turn.success || spoken.has(turn.data.id)) return false
+      spoken.add(turn.data.id)
+      // Placed without becoming the tail: the agent can be mid-answer, and its next words still join that answer.
+      items.set(messageKey(event.id), { kind: "message", event, text: turn.data.text })
       return true
     }
     if (kind === "task_result") {

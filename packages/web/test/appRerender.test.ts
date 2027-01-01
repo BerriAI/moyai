@@ -275,6 +275,25 @@ test("the app redraws only what an event changed", async t => {
     assert.doesNotMatch(page.querySelector(".composer-wrap")?.textContent ?? "", /Ship the fix/)
   })
 
+  await t.test("a list that changed elsewhere does not bring back a goal the open session dropped", async () => {
+    const ended = goal("Write the notes", "2027-01-01T10:09:00.000Z")
+    server.sessions = [sessionRow("one", { ...open, status: "paused", goal: ended }), sessionRow("two")]
+    server.detail = sessionRow("one", { status: "paused", goal: ended })
+    await drawn(refreshList)
+    assert.match(page.querySelector(".composer-wrap")?.textContent ?? "", /Write the notes/)
+    // The goal ends and the session is read again before the list catches up.
+    server.detail = sessionRow("one", { status: "paused" })
+    await drawn(readAgain)
+    assert.doesNotMatch(page.querySelector(".composer-wrap")?.textContent ?? "", /Write the notes/)
+    // Another session changes. The open session's row says what it said before, so it is not news.
+    server.sessions = [sessionRow("one", { ...open, status: "paused", goal: ended }), sessionRow("two", { title: "Another session, renamed" })]
+    await drawn(refreshList)
+    assert.doesNotMatch(page.querySelector(".composer-wrap")?.textContent ?? "", /Write the notes/)
+    server.sessions = [sessionRow("one", { ...open, status: "paused" }), sessionRow("two", { title: "Another session, renamed" })]
+    await drawn(refreshList)
+    assert.doesNotMatch(page.querySelector(".composer-wrap")?.textContent ?? "", /Write the notes/)
+  })
+
   await t.test("an unchanged Slack thread does not rebuild the conversation on return to the tab", async () => {
     server.slack = { sessions: ["one"], thread: { channel: "C1", channelName: "eng", threadTs: "1.1", senderId: "U1", botUserId: "B1", users: {}, avatars: {},
       messages: [{ ts: "1.1", author: "Sam", senderId: "U2", text: "Can someone look at the failing check?" }] } }

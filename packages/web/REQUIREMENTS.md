@@ -14,6 +14,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Opening or closing a section (Pinned, Needs you, Working, Recent, Archive), a project, a child or related group, or an automation group by hand is remembered per browser: it holds when the sidebar closes and reopens, when the list remounts, after a reload, and in other tabs. Only choices made by hand are saved, the most recent 300 of them; anything never toggled keeps its default.
 - Opening a session inside a closed project or group reveals it, and a project chosen by the filter reveals its section, for as long as the page stays open. One closed by hand around the open session stays closed until a different session opens inside it. Search results keep their own choice, so a closed Recent cannot hide them.
 - The list stays current from a stream of changes: when a session changes, only that session is sent and put into the list, and changes that land within a moment of each other redraw it once. The whole list is read when the page opens, when the stream comes back to a list that changed while it was away, and when a session the person joined changes.
+- A list update costs time in proportion to the number of sessions, not to its square, and a row's title and times are worked out again only for a session that changed. With no filter applied, the list regroups for a new list, minute, open session or unread update, not each time the page around it renders, such as while a reply streams or a key is typed on Home. A relative time ("4 days ago") is formatted only for a row that is drawn.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
 
@@ -57,6 +58,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Nothing behind the open menu can be tapped, including alerts that float over the page. A tap outside the menu closes it.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - A button, link, summary, menu item or board card shows a pressed tint on the frame after a finger lands on it, without waiting for the finger to lift or for the result. Inside a list that can scroll it waits 40 ms, a touch that becomes a scroll in that time never shows it, and one that becomes a scroll later clears it at once. A quick tap keeps the tint for at least 100 ms. A mouse keeps hover.
+- Opening or closing the details card over a long conversation changes only the card: the workspace around it keeps its own position, so the conversation under it is not painted again from scratch.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
 
 ## Loading the app
@@ -66,14 +68,22 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - An answer fetched this early is used once, only if it succeeded and was requested under 30 seconds ago. A refusal or failure is asked again by the app, so sign-in, SSO redirects and session expiry behave as they do for a request made late. Showing the sign-in, setup or error screen, or leaving the page, discards the rest.
 - The first session list to arrive is shown. A refresh the session stream asks for while that list is still loading runs after it, not alongside it, or after 10 seconds if the list has not arrived.
 
+## Videos in a conversation
+
+- A video shared in the conversation downloads nothing until it is within a screen of the view, so videos far up in the history do not load when the session opens.
+- A video that takes its real height once it loads does not move a view resting on the latest message, nor the place of a reader who has scrolled up, including when its size arrived while the conversation was hidden.
+- A view resting on the latest message keeps following it when the page grows under it. The reader counts as having scrolled up only once the view has moved up from where it rested.
+
 ## Opening a session
 
 - The composer can be written in as soon as it is drawn. Where skills are on, the mention editor is fetched while the session loads. If it is still on its way, a plain box of the same height takes the words, and the editor takes them over when it arrives, with the caret at their end if the box was being typed in. Drawing a long history does not hold the editor back.
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
+- Those steps start small and double while the page lays each one out in time, up to 24 rows, and shrink after a slow one, so a long conversation is not drawn again once for every six rows. History that lands above what is drawn while the conversation is open, such as a Slack thread once it is read, arrives in the same steps.
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up. The place is kept when the page around the conversation moves it in the meantime.
 - A finished turn's steps, a group of tool calls and a tool call's output are each drawn when their row is first opened, and stay as they were left after that. Until then they are not in the page, so the browser's find does not reach them. A long turn shows its first steps with the tap and the rest right after.
 - A running turn keeps its steps in view, its current step says what it is doing, and an opened step follows its live output.
 - A finished reply or Slack message is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer ones have taken its place.
+- Going back to one of a person's own conversations that is still remembered draws it at once, from the transcript kept and the state its menu row shows, and the server's answer then corrects it. A session waiting on an approval, a Slack conversation, a bot chat and a session someone else shared wait for that answer.
 - A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
 - A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.
 
@@ -82,6 +92,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Only the unfinished end of a reply is parsed when more of it arrives. Blocks that are complete keep their drawn form.
 - What is on screen always equals the text so far parsed once: across open code fences, tables and lists, and once a link or footnote definition arrives. The finished reply is one parsed text.
 - Rows above the reply are not drawn again as it grows.
+- Typing in the message box and a reply arriving do not restyle the conversation already on screen, however long it is.
 - Draws are spaced by what the last one cost, a quarter of a second at most, so a long reply on a slow phone leaves about half of the main thread to touches and typing.
 
 ## Redrawing
@@ -89,13 +100,22 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Typing does not redraw the conversation, and a streamed reply does not redraw the session list.
 - Reading the session list, the open session, profiles, speech availability or a Slack thread again and getting the same answer redraws nothing. This covers a return to the tab and a window focus.
 - A handler given to the session list, the conversation or the composer acts on the page as it is on screen when it is called, even if that part has not been redrawn since. One held by a page that is hidden acts as when that page was last shown, so a send still waiting there cannot open its session over the page the person moved to.
-- When the open session and its list row both carry a goal, the newer one shows, whichever arrived last. A goal that only the list row carries is taken when the list changes.
+- When the open session and its list row both carry a goal, the newer one shows, whichever arrived last. A goal that only the list row carries is taken when that row changes, not when the list changes elsewhere.
+
+## First load
+
+- Home loads without the code for the transcript, the Markdown parser, or the pages behind other tabs (Board, Automations, Artifacts, Skills, MCPs, Agents, Settings and Connections). Each loads when it is first needed.
+- The transcript's code is requested when a session is chosen, alongside its events, and ahead of that once Home is idle. A session keeps its loading sketch until both have arrived, so a linked approval or message is there when the session first draws.
+- A page that is still loading shows a status line in its place. The open session stays mounted behind it, and the list of sections in Customizations and Settings stays on screen.
+- Code fetched ahead of need never reloads the page when its download fails. The reload is left to the moment the code is needed.
+- The styles of pages that load later stay in the first stylesheet, in their original order, because pages share rules.
 
 ## Navigation
 
 - The URL is the single source of truth for navigation (active tab, session, and settings section); never mirror route state in React `useState` or hand-roll `window.history` sync.
 - Refreshing any page, reloading after a chunk error, or using browser back/forward restores the exact tab, session, or settings section.
 - Switching from a session to another tab (such as Skills or Settings) keeps the active session mounted via `React.Activity` so drafts and undo history survive until the user opens a different session.
+- Moving between sessions and pages does not check the sign-in again.
 - SSO redirects and session-expiry bounces save the full in-app route and restore it after sign-in instead of landing on Home.
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.
