@@ -97,6 +97,10 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - The device keeps the five most recently used transcripts, up to 8 million characters each and 20 million together, and nothing older than seven days. The oldest goes first.
 - A browser that cannot store (private browsing, a full disk, a store that does not answer) works as it did without the copy. The copy stays in the browser profile.
 
+## Scrolling a conversation
+
+- Scrolling up from the latest message stops the view following new output at once and shows a "Jump to latest message" button, so a reply that is still arriving does not pull the reader back. Following resumes, and the button goes, when the reader reaches the end again, taps the button or sends a message.
+
 ## A reply that is streaming
 
 - Only the unfinished end of a reply is parsed when more of it arrives. Blocks that are complete keep their drawn form.
@@ -119,6 +123,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A page that is still loading shows a status line in its place. The open session stays mounted behind it, and the list of sections in Customizations and Settings stays on screen.
 - Code fetched ahead of need never reloads the page when its download fails. The reload is left to the moment the code is needed.
 - The styles of pages that load later stay in the first stylesheet, in their original order, because pages share rules.
+
+## Session panels
+
+- On a narrow screen a panel (Files, a pull request, an artifact or Computer) covers the chat instead of removing it. Closing the panel shows the transcript where the reader left it, without drawing it again.
+- A long diff draws the lines near the screen first and lays the rest out in quiet moments. Its scrollbars do not move as more of it is drawn, and every line can be found, selected and scrolled to sideways.
+- A pull request’s overview is drawn before its description. The description follows a moment later, or at once when it is opened first.
+- Files asks for a checkout's changes at once when the details card has already read the checkouts, and reads the checkouts again beside it.
+- A Computer poll that finds nothing new does not draw the session again.
 
 ## Navigation
 

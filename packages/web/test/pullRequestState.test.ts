@@ -118,3 +118,53 @@ test("a GitLab repository on a single-label host is still GitLab", () => {
   assert.equal(changeNumber("localhost/group/project", 4), "!4")
   assert.equal(pullRequestUrl({ repository: "localhost/group/project", number: 4 }), "https://localhost/group/project/-/merge_requests/4")
 })
+
+test("a pull request's overview does not wait for its description", async t => {
+  const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
+  const cleanup: (() => unknown)[] = [() => window.close()]
+  t.after(async () => { for (const close of cleanup.reverse()) await close() })
+  const globals = {
+    window, document: window.document, Event: window.Event, Element: window.Element, HTMLElement: window.HTMLElement,
+    Node: window.Node, MutationObserver: window.MutationObserver, DOMParser: window.DOMParser, IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  for (const [key, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+    cleanup.push(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key))
+  }
+  const { createServer } = await import("vite")
+  const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true, hmr: false }, appType: "custom" })
+  cleanup.push(() => server.close())
+  const { Overview } = await server.ssrLoadModule("/components/PullRequestPanel.tsx") as typeof import("../src/components/PullRequestPanel")
+  const { act } = await import("react")
+  const { createRoot } = await import("react-dom/client")
+  const details = {
+    provider: "GitHub", noun: "pull request", repository: "acme/widgets", number: 7, url: "https://github.com/acme/widgets/pull/7",
+    title: "Bound the retries", bodyHtml: "<h2>Why</h2><p>The export retried forever.</p>", author: "ana", state: "open" as const, draft: false,
+    branch: "retries", baseBranch: "main", headSha: "abc", additions: 1, deletions: 0, changedFiles: 1, files: [file("src/export.ts")],
+    checks: [], bots: [], reviews: [], mergeState: "ready" as const, mergeMethods: null, access: "read" as const,
+  }
+  const root = createRoot(window.document.querySelector("#root")!)
+  cleanup.push(() => act(async () => root.unmount()))
+  await act(async () => root.render(createElement(Overview, { details })))
+  const description = window.document.querySelector(".pull-request-description") as HTMLDetailsElement
+  assert.equal(description.open, false)
+  assert.equal(description.querySelector("summary")?.textContent?.trim(), "Description")
+  assert.equal(description.querySelector(".markdown"), null, "the overview is drawn without the collapsed description")
+  await act(async () => {
+    description.open = true
+    description.dispatchEvent(new window.Event("toggle"))
+  })
+  assert.equal(description.querySelector(".markdown h2")?.textContent, "Why", "opening it draws it at once")
+  await act(async () => root.render(createElement(Overview, { details: { ...details, bodyHtml: "" } })))
+  assert.equal(description.querySelector("p")?.textContent, "No description.")
+
+  // Left closed, it is drawn a moment later, so it opens at once and find in page reaches it.
+  const later = createRoot(window.document.body.appendChild(window.document.createElement("div")))
+  cleanup.push(() => act(async () => later.unmount()))
+  await act(async () => later.render(createElement(Overview, { details })))
+  const closed = window.document.querySelectorAll(".pull-request-description")[1]
+  assert.equal(closed.querySelector(".markdown"), null)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
+  assert.equal(closed.querySelector(".markdown h2")?.textContent, "Why")
+})

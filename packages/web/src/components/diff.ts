@@ -67,6 +67,59 @@ export function parseUnifiedDiff(patch: string): FileDiff {
   return { hunks, binary, additions, deletions }
 }
 
+/**
+ * Lines drawn as one block, about two phone screens. The browser watches every block while the file scrolls, so
+ * smaller blocks cost more on each frame, and larger ones take too long to lay out in one step.
+ */
+export const DIFF_BLOCK_LINES = 100
+
+/** Splits a hunk's lines into blocks, so a view can lay out only the blocks near the screen. */
+export function diffBlocks(lines: DiffLine[], size = DIFF_BLOCK_LINES): DiffLine[][] {
+  const blocks: DiffLine[][] = []
+  for (let start = 0; start < lines.length; start += size) blocks.push(lines.slice(start, start + size))
+  return blocks
+}
+
+/**
+ * The browser lays a block out when it comes near the screen, which a fast scroll through a long file has to wait
+ * for. Asking for a line's box lays its block out without painting it, and the browser keeps the result, so this
+ * works through the blocks one at a time in quiet moments. Returns a function that stops.
+ */
+export function layOutBlocksWhenIdle(
+  blocks: ArrayLike<{ firstElementChild: { getBoundingClientRect(): unknown } | null }>,
+  schedule: (step: () => void) => void = step => { window.requestIdleCallback ? window.requestIdleCallback(step) : window.setTimeout(step, 50) },
+): () => void {
+  let next = 0
+  let stopped = false
+  const step = () => {
+    if (stopped) return
+    blocks[next++].firstElementChild?.getBoundingClientRect()
+    if (next < blocks.length) schedule(step)
+  }
+  if (blocks.length) schedule(step)
+  return () => { stopped = true }
+}
+
+/**
+ * The widest line of a diff in monospace columns, so every block can be as wide as the widest one before it is drawn.
+ * A tab runs to the next multiple of eight and any other character outside ASCII counts as two, which is never too few
+ * for the usual wide scripts.
+ */
+export function diffColumns(diff: FileDiff): number {
+  let widest = 0
+  for (const hunk of diff.hunks) {
+    for (const { text } of hunk.lines) {
+      let columns = 0
+      for (let at = 0; at < text.length; at++) {
+        const code = text.charCodeAt(at)
+        columns = code === 9 ? (Math.floor(columns / 8) + 1) * 8 : columns + (code > 126 ? 2 : 1)
+      }
+      if (columns > widest) widest = columns
+    }
+  }
+  return widest
+}
+
 export function formatByteSize(size: number): string {
   if (size < 1024) return `${size} B`
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`

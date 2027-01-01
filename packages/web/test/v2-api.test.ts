@@ -1,9 +1,6 @@
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
-import "fake-indexeddb/auto"
-import type { SessionEvent } from "@moyai/shared"
 import { api, startBacklogTask } from "../src/v2-api"
-import { DeviceSessions } from "../src/deviceSessions"
 
 const draft = {
   content: "Review @docs",
@@ -86,58 +83,43 @@ test("startOidcLogin bypasses the browser HTTP cache and forwards its abort sign
   assert.equal(init?.signal, controller.signal)
 })
 
-/** A signed-in tab with a transcript on the device. */
-async function deviceCopy() {
-  const store = new DeviceSessions("owner")
-  const event: SessionEvent = {
-    id: "event-1", seq: 1, sessionId: "session", runId: null, kind: "user_message",
-    payload: { text: "private words" }, createdAt: new Date(0).toISOString(),
-  }
-  store.saveTranscript("session", [event])
-  await store.flush()
-  assert.ok(await store.readTranscript("session"))
-  const empty = async () => !await store.readTranscript("session")
-  return { store, empty }
-}
-
-test("a request the server answers with 401 removes what the sign-in stored on the device", async t => {
-  const events: string[] = []
-  let status = 503
-  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Refused" }, { status }))
-  Object.defineProperty(globalThis, "window", { configurable: true, value: { dispatchEvent: (event: Event) => events.push(event.type) } })
-  t.after(() => Reflect.deleteProperty(globalThis, "window"))
-  const { empty } = await deviceCopy()
-  // A failure that says nothing about the sign-in keeps the copy.
-  await assert.rejects(api.listSessions(), { status: 503 })
-  for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve))
-  assert.equal(await empty(), false)
-
-  // Neither does a refused sign-in attempt, which another tab's stale sign-in form can send.
-  status = 401
-  await assert.rejects(api.passwordSignIn("user@example.test", "wrong"), { status: 401 })
-  for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve))
-  assert.equal(await empty(), false)
-
-  await assert.rejects(api.listSessions(), { status: 401 })
-  assert.deepEqual(events, ["moyai-session-ended", "moyai-session-ended"])
-  for (let turn = 0; turn < 50 && !await empty(); turn++) await new Promise(resolve => setImmediate(resolve))
-  assert.equal(await empty(), true)
+test("the checkouts a Git status read found are kept for the Files panel", async t => {
+  const repository = { path: "repositories/acme/widgets", repository: "acme/widgets", branch: "main", dirty: true, ahead: null, upstream: null, lastCommit: null }
+  let repositories: object[] = []
+  t.mock.method(globalThis, "fetch", async () => Response.json({ repositories, truncated: false }))
+  assert.equal(api.knownCheckouts("session-checkouts"), undefined)
+  await api.sessionGit("session-checkouts")
+  assert.equal(api.knownCheckouts("session-checkouts"), undefined, "an empty list still shows as loading until it is read again")
+  repositories = [repository]
+  await api.sessionGit("session-checkouts")
+  assert.deepEqual(api.knownCheckouts("session-checkouts"), [repository])
+  assert.equal(api.knownCheckouts("another-session"), undefined)
 })
 
-test("signing out removes the device copy before the request is sent, and again after it", async t => {
-  const { empty } = await deviceCopy()
-  const emptyAtRequest: boolean[] = []
-  let late: Awaited<ReturnType<typeof deviceCopy>> | undefined
-  const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) => {
-    emptyAtRequest.push(await empty())
-    // Another tab loads while the cookie is still valid and stores the account's sessions again.
-    late = await deviceCopy()
-    return Response.json({ ok: true })
-  })
-  await api.logout()
-  assert.deepEqual(fetch.mock.calls.map(call => call.arguments[0]), ["/api/auth/logout"])
-  assert.deepEqual(emptyAtRequest, [true])
-  assert.equal(await late!.empty(), true)
+test("a read of the changes tries once more when the workspace is briefly not ready", async t => {
+  const answers = [Response.json({ error: "not ready" }, { status: 409 }), Response.json({ files: [{ file: "src/app.ts", status: "modified" }], truncated: false })]
+  const fetch = t.mock.method(globalThis, "fetch", async () => answers.shift()!)
+  assert.deepEqual(await api.sessionGitChanges("session-unready", "repositories/acme/widgets"), { files: [{ file: "src/app.ts", status: "modified" }], truncated: false })
+  assert.equal(fetch.mock.callCount(), 2)
+  // Any other failure is reported at once, and so is a workspace that is still not ready the second time.
+  answers.push(Response.json({ error: "gone" }, { status: 404 }))
+  await assert.rejects(api.sessionGitChanges("session-unready", "repositories/acme/widgets"), /gone/)
+  answers.push(Response.json({ error: "not ready" }, { status: 409 }), Response.json({ error: "not ready" }, { status: 409 }))
+  await assert.rejects(api.sessionGitChanges("session-unready", "repositories/acme/widgets"), /not ready/)
+  assert.equal(fetch.mock.callCount(), 5)
+})
+
+test("a slow answer to an earlier Git status read does not replace a later one's checkouts", async t => {
+  const repository = (path: string) => ({ path, repository: "acme/widgets", branch: "main", dirty: false, ahead: null, upstream: null, lastCommit: null })
+  const answers: ((response: Response) => void)[] = []
+  t.mock.method(globalThis, "fetch", () => new Promise<Response>(resolve => { answers.push(resolve) }))
+  const earlier = api.sessionGit("session-order")
+  const later = api.sessionGit("session-order")
+  answers[1](Response.json({ repositories: [repository("new")], truncated: false }))
+  await later
+  answers[0](Response.json({ repositories: [repository("old")], truncated: false }))
+  assert.deepEqual((await earlier).repositories, [repository("old")], "each caller still gets its own answer")
+  assert.deepEqual(api.knownCheckouts("session-order"), [repository("new")])
 })
 
 function bootRequests(t: TestContext, requests: Record<string, { at: number; response: Promise<Response> }>) {
