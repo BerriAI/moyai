@@ -20,11 +20,11 @@ flowchart TB
   subgraph DURABLE["@moyai/durable (server side)"]
     direction LR
     SESS["Sessions and queue"] ~~~ SBX["Sandbox"] ~~~ CRED["Credentials"]
-    REC["Recovery"] ~~~ LOG["Event log"] ~~~ HOST["Plugin host<br/>(planned #2131)"]
+    REC["Recovery"] ~~~ LOG["Event log"] ~~~ HOST["Plugin host<br/>(repo loader planned #2131)"]
   end
   subgraph CORE["@moyai/core (thin, no server needed)"]
     direction LR
-    RUN["run()"] ~~~ REG["Harness registry"] ~~~ GW["Gateway client"] ~~~ HOOKS["Hooks (planned<br/>#2128 to #2130)"]
+    RUN["run()"] ~~~ REG["Harness registry"] ~~~ GW["Gateway client"] ~~~ HOOKS["Hooks (before runner on main,<br/>rest planned #2128 to #2130)"]
   end
   HARN["Harnesses<br/>built-ins from<br/>packages/shared/src/harnesses.json"]
   LLM["LiteLLM gateway"]
@@ -41,7 +41,8 @@ How to read it:
 - Each layer builds on the one below. Arrows marked "imports" only point down, never the other way.
 - `core` launches a harness and calls the LiteLLM gateway. The harness sends its model calls to the same gateway. The built-in harnesses are listed in `packages/shared/src/harnesses.json`.
 - Web plugins are secure by default. A third-party UI plugin runs in a sandboxed frame on a separate origin. It gets no session token and no cookies, and it talks to the app by messages only. Running a plugin inside the app as trusted code is an admin opt-in, per plugin. See the [plugin security model](docs/plugin-security.md).
-- "Planned" marks a part that is not on `main` yet, with its issue number. Today `packages/core` and `packages/durable` are empty, and the code for the other boxes still lives in `packages/server`, `packages/runner` and `packages/shared`.
+- "Planned" marks a part that is not on `main` yet, with its issue number. Today `packages/core` holds the hook runner with `before` hooks, and `packages/durable` is empty. The code for the other boxes still lives in `packages/server`, `packages/runner` and `packages/shared`.
+- Plugins live in `packages/server/src/plugins` today. The plugin host there (`host.ts`) loads the automations plugin in the server process. Loading a plugin from its own repo is planned.
 
 ## One turn
 
@@ -75,7 +76,7 @@ sequenceDiagram
   App-->>User: reply
 ```
 
-The hook steps are planned: the hook runner is [#2128](https://github.com/BerriAI/moyai/issues/2128), the turn hooks are [#2129](https://github.com/BerriAI/moyai/issues/2129) and the tool hooks are [#2130](https://github.com/BerriAI/moyai/issues/2130). Plugins will register hooks through the plugin host, which is also planned ([#2131](https://github.com/BerriAI/moyai/issues/2131)). `run()` in `core` is planned too ([#2126](https://github.com/BerriAI/moyai/issues/2126)). Today the same turn runs without hooks: the turn loop in `packages/server` queues it, and `packages/runner` launches the harness in the sandbox.
+The hook runner with `before` hooks is in `packages/core`. Not on `main` yet: `after` hooks in the runner ([#2128](https://github.com/BerriAI/moyai/issues/2128)), the turn hooks in the turn loop ([#2129](https://github.com/BerriAI/moyai/issues/2129)) and the tool hooks ([#2130](https://github.com/BerriAI/moyai/issues/2130)). Plugins will register hooks through the plugin host. Today that host only registers triggers, and loading a plugin from its own repo is planned ([#2131](https://github.com/BerriAI/moyai/issues/2131)). `run()` in `core` is planned too ([#2126](https://github.com/BerriAI/moyai/issues/2126)). Today the same turn runs without hooks: the turn loop in `packages/server` queues it, and `packages/runner` launches the harness in the sandbox.
 
 ## Import rules
 
@@ -84,7 +85,7 @@ The hook steps are planned: the hook runner is [#2128](https://github.com/BerriA
 3. Apps and plugins import `durable` or `core`.
 4. Nothing in `core` or `durable` imports an app or a plugin.
 
-CI enforces these: a PR that breaks one fails. The check is `scripts/package-boundaries.mjs`, and `npm test` runs it. While code is still moving, the check also lets `core` import `@moyai/shared`, and lets `durable` import `@moyai/shared` and `@moyai/runner`.
+CI enforces these: a PR that breaks one fails. The check is `scripts/package-boundaries.mjs`, and `npm test` runs it. That file is the source of truth for exactly which imports each package may use today.
 
 ## Where things go
 
