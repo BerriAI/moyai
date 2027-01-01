@@ -10,6 +10,7 @@ import liteLLMWhite from "../assets/litellm-logo-white.png"
 import { consumePendingRoute, savePendingRoute } from "../appRoute"
 import { createSessionLoader, createSessionRecovery, shouldRetrySessionLoadOnPageShow, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
+import { dropBootRequests, takeBootRequest } from "../bootRequests"
 import { desktop } from "../desktop"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
@@ -35,6 +36,8 @@ export interface GatewayAccount {
   gatewaySignIn?: boolean
   skillsEnabled?: boolean
   skillsHubUrl?: string
+  /** Whether a LiteLLM gateway is connected. Unset where the deployment cannot say. */
+  gatewayConnected?: boolean
   /** Gateway usage dashboard pre-filtered to Moyai's request tag. */
   usageUrl?: string
   canSignOut?: boolean
@@ -88,7 +91,7 @@ export function GatewaySignIn({ children }: {
       if (!isCurrent()) return
       setOptions(config)
       const signedIn = config.mode === "accounts" || config.mode === "litellm" || config.mode === "proxy"
-      const response = await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
+      const response = (await takeBootRequest("/api/me")) ?? await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
       if (!isCurrent()) return
       if (signedIn && response?.status === 401) {
         if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
@@ -107,10 +110,10 @@ export function GatewaySignIn({ children }: {
       }
       if (signedIn && !response?.ok) throw new Error()
       if (response?.ok) {
-        const { user, directoryId, teamAlias, sessionPreference, responsePreference, knowledgeSkips, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl } = await response.json()
+        const { user, directoryId, teamAlias, sessionPreference, responsePreference, knowledgeSkips, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, gatewayConnected, usageUrl } = await response.json()
         if (!isCurrent()) return
         setAccount({
-          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, knowledgeSkips, signIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl, mode: config.mode,
+          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, knowledgeSkips, signIn, personalGateway, skillsEnabled, skillsHubUrl, gatewayConnected, usageUrl, mode: config.mode,
           gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
           canSignOut: config.mode === "accounts" || config.mode === "litellm",
         })
@@ -131,7 +134,11 @@ export function GatewaySignIn({ children }: {
       void load().catch(() => setStatus("error"))
     }
     runLoad()
-    const onPageHide = () => loader.abort()
+    const onPageHide = () => {
+      loader.abort()
+      // A page restored later asks again, as it did before the page fetched anything early.
+      dropBootRequests()
+    }
     const onPageShow = (event: PageTransitionEvent) => {
       if (!shouldRetrySessionLoadOnPageShow(event.persisted, statusRef.current, loader.wasInterrupted())) return
       setStatus("loading")
@@ -145,6 +152,10 @@ export function GatewaySignIn({ children }: {
       window.removeEventListener("pageshow", onPageShow)
     }
   }, [load])
+
+  React.useEffect(() => {
+    if (status !== "loading" && status !== "ready") dropBootRequests()
+  }, [status])
 
   React.useEffect(() => {
     // Login attempts can also return 401. Only an active session can expire.

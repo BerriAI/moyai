@@ -7,6 +7,10 @@ import { Markdown } from "../src/components/Markdown"
 import type { SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { slackTimeline } from "../src/components/slackTimeline"
 import { slackHistory } from "../src/components/slackHistory"
+import { createRequire } from "node:module"
+import React, { act } from "react"
+import { createServer } from "vite"
+import type { SlackMessageView } from "../src/components/slackTimeline"
 
 function event(ts: number, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent {
   return { kind, id: String(ts), sessionId: "session", runId: String(ts), seq: ts, payload, createdAt: new Date(ts * 1000).toISOString() }
@@ -338,4 +342,144 @@ test("the Slack copy of a web message's files is hidden, and files someone else 
     const shown = slackTimeline([web, event(16, "conversation_changed", { fileId: "F1", mirrored: true })], thread)
     assert.deepEqual(shown.map(e => (e.payload.slack as { ts: string } | undefined)?.ts), [undefined, "15", "17"])
   }
+})
+
+test("a refresh that finds nothing new keeps the page it showed, and a change replaces it", async () => {
+  let next = page
+  const shown: Array<SlackThreadPage | undefined> = []
+  const refresh = slackHistory(async () => structuredClone(next), result => shown.push(result), new AbortController().signal)
+  await refresh()
+  await refresh()
+  assert.equal(shown.length, 2)
+  assert.equal(shown[1], shown[0])
+  next = { ...page, messages: page.messages.slice(0, 2) }
+  await refresh()
+  assert.notEqual(shown[2], shown[0])
+  assert.equal(shown[2]!.messages.length, 2)
+})
+
+test("a thread read on an earlier visit stays until every page of the next read has arrived", async () => {
+  const known = { ...page, messages: page.messages.slice(0, 3), turns: { 10: "earlier" } }
+  const shown: Array<[number, boolean]> = []
+  let latest: SlackThreadPage | undefined
+  const show = (result: SlackThreadPage | undefined, failed: boolean) => { latest = result; shown.push([result?.messages.length ?? 0, failed]) }
+  const { signal } = new AbortController()
+  await slackHistory(async cursor => cursor ? { ...page, messages: page.messages.slice(2) }
+    : { ...page, messages: page.messages.slice(0, 2), nextCursor: "next", turns: { 12: "later" } }, show, signal, known)()
+  // Without an earlier read the first page would show by itself.
+  assert.deepEqual(shown, [[6, false]])
+  // The turns come from this read's first page, not from the earlier visit.
+  assert.deepEqual(latest?.turns, { 12: "later" })
+  await slackHistory(async () => { throw new Error("offline") }, show, signal, known)()
+  await slackHistory(async () => { throw Object.assign(new Error("removed"), { status: 403 }) }, show, signal, known)()
+  assert.deepEqual(shown.slice(1), [[3, true], [0, true]])
+})
+
+test("opening a Slack session again draws its thread at once and asks only for people the thread did not name", async t => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string, options: object) => { window: Window & typeof globalThis }
+  }
+  const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/", pretendToBeVisual: true })
+  const cleanup: (() => unknown)[] = [() => window.close()]
+  t.after(async () => { for (const close of cleanup.reverse()) await close() })
+  const asked: string[] = []
+  let answer: SlackThreadPage = { ...page, users: { U3: "Jo" } }
+  let release: (() => void) | undefined
+  let hold = true
+  const globals = {
+    window, document: window.document, Event: window.Event, Element: window.Element, HTMLElement: window.HTMLElement, Node: window.Node,
+    fetch: async (url: string) => {
+      const { pathname } = new URL(url, "http://localhost")
+      asked.push(pathname.split("/").slice(4).join("/"))
+      if (pathname.includes("/users/")) return Response.json({ name: "Riley" })
+      if (hold) await new Promise<void>(resolve => { release = resolve })
+      return Response.json(answer)
+    },
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  for (const [key, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+    cleanup.push(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key))
+  }
+  // The message draws an attachment, whose styles only the bundler can load.
+  const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true, hmr: false }, appType: "custom" })
+  cleanup.push(() => server.close())
+  const { forgetSlackThreads, SlackMessage, useSlackThread } = await server.ssrLoadModule("/components/SlackThread.tsx") as typeof import("../src/components/SlackThread")
+  const { SlackNames } = await server.ssrLoadModule("/components/slackNames.ts") as typeof import("../src/components/slackNames")
+  const { Markdown } = await server.ssrLoadModule("/components/Markdown.tsx") as typeof import("../src/components/Markdown")
+  cleanup.push(forgetSlackThreads)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  cleanup.push(() => client.clear())
+  const { createRoot } = await import("react-dom/client")
+  const container = window.document.querySelector<HTMLElement>("#root")!
+  const projections: unknown[] = []
+  let drawn = 0
+  const Counted = React.memo(function Counted() { drawn++; return null })
+  function View({ account }: { account: string }) {
+    const { project, names } = useSlackThread("session", true, account)
+    if (projections.at(-1) !== project) projections.push(project)
+    const events = React.useMemo(() => project([event(13, "user_message", { text: "check", source })]), [project])
+    return createElement(SlackNames.Provider, { value: names },
+      createElement(Markdown, { text: "cc <@U3> and <@U8>", mentions: true }),
+      createElement(Counted, { events } as object),
+      events.map(({ id, payload }) => createElement(SlackMessage, { key: id, sessionId: "session", message: payload.slack as SlackMessageView })))
+  }
+  const open = async (account = "ana") => {
+    const root = createRoot(container)
+    await act(async () => root.render(createElement(QueryClientProvider, { client }, createElement(View, { account }))))
+    return () => act(async () => root.unmount())
+  }
+  const wait = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  const answered = async () => { release?.(); release = undefined; await wait() }
+  const people = () => asked.filter(path => path.startsWith("users/"))
+  const messages = () => container.querySelectorAll("article.slack-message").length
+
+  let close = await open()
+  await wait()
+  // The thread is still being read, and it may name these people.
+  assert.deepEqual(people(), [])
+  assert.match(container.textContent!, /cc Slack user and Slack user/)
+  await answered()
+  for (let i = 0; i < 100 && !container.textContent!.includes("@Riley"); i++) await wait()
+  assert.match(container.textContent!, /cc @Jo and @Riley/)
+  assert.deepEqual(people(), ["users/U8"])
+  assert.equal(messages(), 6)
+
+  await close()
+  close = await open()
+  // The read for this visit has not answered yet.
+  assert.equal(messages(), 6)
+  assert.match(container.textContent!, /cc @Jo and @Riley/)
+  const before = { projections: projections.length, drawn }
+  await answered()
+  // The same thread came back, so the conversation is not put together or drawn again.
+  assert.equal(asked.filter(path => path.startsWith("threads/")).length, 2)
+  assert.equal(projections.length, before.projections)
+  assert.equal(drawn, before.drawn)
+  await act(async () => { window.document.dispatchEvent(new window.Event("visibilitychange")) })
+  await answered()
+  assert.equal(asked.filter(path => path.startsWith("threads/")).length, 3)
+  assert.equal(drawn, before.drawn)
+
+  answer = { ...answer, messages: answer.messages.slice(0, 5) }
+  await act(async () => { window.document.dispatchEvent(new window.Event("visibilitychange")) })
+  await answered()
+  assert.equal(messages(), 4)
+
+  await close()
+  close = await open()
+  assert.equal(messages(), 4)
+  await close()
+  // What one account read is not drawn for the next one to sign in.
+  close = await open("ben")
+  assert.equal(messages(), 1)
+  await answered()
+  assert.equal(messages(), 4)
+  await close()
+  // Linking or unlinking Slack forgets what was kept, so the next visit starts from the session's own messages.
+  forgetSlackThreads()
+  close = await open()
+  assert.equal(messages(), 1)
+  await close()
 })
