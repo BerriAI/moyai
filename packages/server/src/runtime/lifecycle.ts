@@ -2337,9 +2337,8 @@ export class SessionOrchestrator {
     return this.runtime().blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
   }
 
-  // Early tool-first progress belongs to turns a person is watching: the web
-  // composer, or a chat conversation that streams messages (Slack and other
-  // agentchat DMs and threads). Wakes and task follow-ups stay silent.
+  // Early tool-first progress belongs to turns a person is watching: the web composer, or a chat
+  // conversation that streams messages (agentchat DMs and threads). Wakes and task follow-ups stay silent.
   private turnProgressDeadline(run: Run, reply: { streamMessages?: boolean } | undefined) {
     return (run.initiatorSource === "web" || reply?.streamMessages)
       && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
