@@ -7,7 +7,7 @@ import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { AutomationScheduler } from "./automations.js"
-import { matchesAutomationTrigger, registerIntegrationRoutes } from "./integrations.js"
+import { matchesAutomationTrigger, registerIntegrationRoutes, registerWebhookTrigger } from "./integrations.js"
 import { AutomationService } from "../runtime/automation-service.js"
 
 const slackSecret = "slack-test-signing-secret"
@@ -31,7 +31,8 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
     },
   } as unknown as AutomationScheduler
   const app = Fastify()
-  registerIntegrationRoutes(app, config, store, scheduler, {} as LiteLLMGateway)
+  registerIntegrationRoutes(app, config, store, {} as LiteLLMGateway)
+  registerWebhookTrigger(app, config, store, scheduler)
   // A sibling route must retain normal JSON parsing after the hook parser is installed.
   app.post("/api/parser-check", async (request, reply) => {
     const parsed = request.body as { ordinary?: unknown } | null
@@ -361,7 +362,8 @@ describe("inbound trigger verification", () => {
       },
     } as unknown as AutomationScheduler
     const app = Fastify()
-    registerIntegrationRoutes(app, config, store, scheduler, {} as LiteLLMGateway)
+    registerIntegrationRoutes(app, config, store, {} as LiteLLMGateway)
+    registerWebhookTrigger(app, config, store, scheduler)
     await app.ready()
     try {
       const first = await app.inject({
@@ -443,7 +445,8 @@ describe("inbound trigger verification", () => {
       updatedAt: timestamp,
     }))
     const app = Fastify()
-    registerIntegrationRoutes(app, config, store, scheduler, {} as LiteLLMGateway)
+    registerIntegrationRoutes(app, config, store, {} as LiteLLMGateway)
+    registerWebhookTrigger(app, config, store, scheduler)
     await app.ready()
     try {
       const pending = "pending:\nhook:automation:auto-null-retry\nnull-retry-1"

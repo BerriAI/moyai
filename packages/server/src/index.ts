@@ -71,7 +71,7 @@ import { registerA2ARoutes } from "./routes/a2a.js"
 import { AutomationService } from "./runtime/automation-service.js"
 import { registerPlatformToolCatalogRoutes } from "./runtime/platform-tools.js"
 import { gatewayGroupSource, useGroupSource } from "./runtime/sharing-groups.js"
-import { registerIntegrationRoutes } from "./routes/integrations.js"
+import { registerIntegrationRoutes, registerWebhookTrigger } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
 import { registerSlackFiles } from "./slack/files.js"
@@ -421,7 +421,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAutomationRoutes(app, config, store, scheduler, automationService)
   registerPlatformToolCatalogRoutes(app, config, orchestrator.git)
   registerA2ARoutes(app, config, store, orchestrator, authenticate)
-  registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow, a2aGateway)
+  registerIntegrationRoutes(app, config, store, gateway, connectorFlow, a2aGateway)
+  registerWebhookTrigger(app, config, store, scheduler)
   registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {
