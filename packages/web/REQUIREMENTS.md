@@ -31,6 +31,12 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - It clears only the ask on screen, so one the agent has since replaced stays in Needs you.
 - The next time the agent asks, the session returns to Needs you.
 
+## Board
+
+- A column draws its first 16 cards and adds more as the reader scrolls toward the last one drawn. Its count is of every card, drawn or not, and a screen reader is told how many are still to come. Search looks through every card. A browser without IntersectionObserver draws them all.
+- A card's actions menu is built the first time it is opened. Enter, Space and the down arrow open it on its first item, and closing it returns focus to its button.
+- A list update redraws only the cards whose session changed.
+
 ## Search
 
 - Search matches the session title and last user message; Enter opens the first result.
