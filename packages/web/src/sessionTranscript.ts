@@ -189,7 +189,8 @@ const CATCH_UP_DEADLINE_MS = 5_000
 /** Where transcripts outlive the page. `DeviceSessions` is the real one; the default keeps nothing. */
 export interface TranscriptDevice {
   hasTranscript(id: string): boolean
-  readTranscript(id: string): Promise<SessionEvent[] | undefined>
+  /** "slow" means the device did not answer in time, which says nothing about the copy. */
+  readTranscript(id: string): Promise<SessionEvent[] | "slow" | undefined>
   saveTranscript(id: string, events: readonly SessionEvent[]): void
   removeTranscript(id: string): Promise<void>
   forgetTranscript(id: string): Promise<void>
@@ -345,6 +346,8 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
   })
   const restore = async (keep: (detail: D) => boolean): Promise<D> => {
     const [state, events] = await Promise.all([options.getSession(id, true), cache.device.readTranscript(id)])
+    // The device was only slow to answer. The transcript downloads this once and the copy stays for next time.
+    if (events === "slow") return options.getSession(id, false)
     const latest = latestServerSeq(state)
     // A copy that cannot be read, or that runs past the server's own log, is not this session's history.
     if (!events || !keep(state) || (latest !== undefined && transcriptCursor(events) > latest)) {

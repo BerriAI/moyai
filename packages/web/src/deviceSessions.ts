@@ -191,6 +191,13 @@ export function clearDeviceSessions(
   const forgetHint = () => {
     try { hints?.removeItem(HINT) } catch { /* Storage is refused, so no hint was written either. */ }
   }
+  // The sign-in that is ending, read before its note goes.
+  let ended: unknown
+  try {
+    ended = (JSON.parse(hints?.getItem(HINT) ?? "null") as { signIn?: unknown } | null)?.signIn
+  } catch {
+    // An unreadable note names no sign-in.
+  }
   forgetHint()
   if (!factory) return Promise.resolve()
   let overdue = false
@@ -201,8 +208,12 @@ export function clearDeviceSessions(
       try {
         await transact(db, "readwrite", async tx => {
           // The caller stopped waiting, and someone may have signed in since. A clear that arrives this late
-          // removes nothing: the sign-in screen, which loads next, clears again.
-          if (overdue) return
+          // still removes what the ended sign-in stored, and nothing a later one has. With no note to say
+          // which sign-in ended it removes nothing: the next page to open the store finds no note and empties it.
+          if (overdue) {
+            const record = await request(tx.objectStore(STATE).get("owner")) as OwnerRecord | undefined
+            if (!ended || record?.signIn !== ended) return
+          }
           for (const store of STORES) tx.objectStore(store).clear()
           cleared = true
         })
@@ -331,19 +342,22 @@ export class DeviceSessions {
     if (this.stored.delete(id)) this.hintStale = true
   }
 
-  /** Opens the store for this owner. Whatever another account left behind is removed first. */
+  /** Opens the store for this owner. Whatever another account or an ended sign-in left behind is removed first. */
   private async claim(factory: IDBFactory, owner: string): Promise<IDBDatabase> {
     const db = await openDatabase(factory)
     await transact(db, "readwrite", async tx => {
       const state = tx.objectStore(STATE)
       const record = await request(state.get("owner")) as OwnerRecord | undefined
-      if (record?.owner !== owner) {
+      // A store is only taken over as it is when the note says it is this page's own sign-in. A sign-out
+      // removes the note at once, even when the store itself could not be emptied in time, so whatever an
+      // ended sign-in left behind is removed here, by the next page that opens the store.
+      if (record?.owner !== owner || !this.startedUnder) {
         for (const store of STORES) tx.objectStore(store).clear()
         this.signIn = `${this.now().toString(36)}-${Math.random().toString(36).slice(2)}`
         state.put({ owner, signIn: this.signIn } satisfies OwnerRecord, "owner")
         return
       }
-      if (this.startedUnder && this.startedUnder !== record.signIn) {
+      if (this.startedUnder !== record.signIn) {
         // The account signed out and in again while this page was still opening its store.
         this.superseded = true
         return
@@ -402,7 +416,8 @@ export class DeviceSessions {
     return this.opened ? this.stored.has(id) : this.hinted.has(id)
   }
 
-  async readTranscript(id: string): Promise<SessionEvent[] | undefined> {
+  /** Resolves to "slow" when the store did not answer in time, which says nothing about what it holds. */
+  async readTranscript(id: string): Promise<SessionEvent[] | "slow" | undefined> {
     const events = await within(this.run("readonly", async tx => {
       const record = await request(tx.objectStore(TRANSCRIPTS).get(id)) as TranscriptRecord | undefined
       if (!record || this.expired(record.savedAt)) return undefined
@@ -421,7 +436,7 @@ export class DeviceSessions {
     }), this.readDeadlineMs, late)
     // A read that is only slow (a cold database, a long transcript) sends its session to the server this once.
     // The copy and the store stay as they are.
-    if (events === late) return undefined
+    if (events === late) return "slow"
     if (events?.length) return events
     this.unremember(id)
     return undefined

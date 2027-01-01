@@ -731,7 +731,10 @@ function profile(indexedDB: IDBFactory) {
 }
 // A reload: a new page has an empty cache and only what the device kept.
 const reloaded = (indexedDB: IDBFactory, owner = "owner") => new SessionTranscriptCache(new DeviceSessions(owner, profile(indexedDB)))
-const kept = (indexedDB: IDBFactory, id: string, owner = "owner") => new DeviceSessions(owner, profile(indexedDB)).readTranscript(id)
+const kept = async (indexedDB: IDBFactory, id: string, owner = "owner") => {
+  const events = await new DeviceSessions(owner, profile(indexedDB)).readTranscript(id)
+  return Array.isArray(events) ? events : undefined
+}
 const storedSeqs = async (indexedDB: IDBFactory, id: string) => (await kept(indexedDB, id))?.map(event => event.seq)
 // Waits for the device reads and writes the page has asked for, and writes what is pending as a hidden tab does.
 async function drain(cache: SessionTranscriptCache) {
@@ -902,6 +905,35 @@ test("a copy that cannot be read is removed and the transcript downloaded", asyn
   view.close()
   await drain(cache)
   // The full download stands in for the unreadable copy, so the next reload is spared again.
+  const next = harness(server)
+  await visit(next, indexedDB, "A")
+  assert.deepEqual(next.requests, [{ id: "A", metadataOnly: true }])
+})
+
+test("a device that is only slow to answer keeps its copy for the next reload", async () => {
+  const indexedDB = new IDBFactory()
+  const server = { A: [message("A", 1), message("A", 2)] }
+  await visit(harness(server), indexedDB, "A")
+  const h = harness(server)
+  const cache = reloaded(indexedDB)
+  const device = cache.device as DeviceSessions
+  const read = device.readTranscript.bind(device)
+  device.readTranscript = async () => "slow"
+  const removed: string[] = []
+  const remove = device.removeTranscript.bind(device)
+  device.removeTranscript = id => {
+    removed.push(id)
+    return remove(id)
+  }
+  const view = h.open("A", cache)
+  await drain(cache)
+  assert.deepEqual(h.requests, [{ id: "A", metadataOnly: true }, { id: "A", metadataOnly: false }], "this once it downloads")
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-1", "A-2"])
+  assert.deepEqual(removed, [])
+  view.close()
+  await drain(cache)
+  device.readTranscript = read
+  assert.deepEqual(await storedSeqs(indexedDB, "A"), [1, 2])
   const next = harness(server)
   await visit(next, indexedDB, "A")
   assert.deepEqual(next.requests, [{ id: "A", metadataOnly: true }])
