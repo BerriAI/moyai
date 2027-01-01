@@ -131,6 +131,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Switching from a session to another tab (such as Skills or Settings) keeps the active session mounted via `React.Activity` so drafts and undo history survive until the user opens a different session.
 - Moving between sessions and pages does not check the sign-in again.
 - SSO redirects and session-expiry bounces save the full in-app route and restore it after sign-in instead of landing on Home.
+- The account is read again on return to the tab, so a role, a team or a saved default changed elsewhere shows without a reload. The same answer draws nothing, an answer asked for before the person saved a change of their own is dropped, and a page with no account asks for none. A login that has ended is noticed then and by any request the server refuses. Signing out is not taken for one.
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.
 
