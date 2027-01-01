@@ -64,15 +64,19 @@ function importProblem(name, allowed, packageDir, file, specifier) {
 }
 
 // A dependency is judged by its name and by what it installs, so an alias such
-// as "client": "npm:@slack/web-api@^8" or a path into another package cannot hide it.
+// as "client": "npm:@slack/web-api@^8" or a path into another package cannot hide
+// it. Only registry versions and npm aliases say what they install; a path, git
+// or URL spec ("../server", "file:../server", "github:org/repo") does not.
 function dependencyProblem(name, allowed, packageDir, manifestPath, dependency, spec) {
   const byName = importProblem(name, allowed, packageDir, manifestPath, dependency)
   if (byName) return byName
-  if (/^(file|link):/.test(spec)) return `"${spec}" installs from a local path; depend on a package by name instead`
-  if (!spec.startsWith("npm:")) return undefined
-  const target = spec.slice("npm:".length).replace(/(?!^)@[^/]*$/, "")
-  const byTarget = importProblem(name, allowed, packageDir, manifestPath, target)
-  return byTarget ? `it is an alias for ${target}; ${byTarget}` : undefined
+  if (spec.startsWith("npm:")) {
+    const target = spec.slice("npm:".length).replace(/(?!^)@[^/]*$/, "")
+    const byTarget = importProblem(name, allowed, packageDir, manifestPath, target)
+    return byTarget ? `it is an alias for ${target}; ${byTarget}` : undefined
+  }
+  const fromRegistry = !/[/\\:]/.test(spec) && !spec.startsWith(".")
+  return fromRegistry ? undefined : `"${spec}" is not a registry version; depend on a package by name and version`
 }
 
 /** Returns one line per forbidden import under `<root>/packages/{core,durable}`. */
