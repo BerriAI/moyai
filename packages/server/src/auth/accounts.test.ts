@@ -1646,3 +1646,31 @@ describe("accounts, roles and settings", () => {
     assert.equal((await sso.view()).issuer, otherIssuer)
   })
 })
+
+describe("the first voice call", () => {
+  it("is remembered for the person on every device they sign in from, and for nobody else", async t => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+      if (url === `${gatewayUrl}/v1/models`) return Response.json({ data: [{ id: "openai/gpt-realtime" }] })
+      if (url === `${gatewayUrl}/v1/realtime/client_secrets`) return Response.json({ value: "one-call-secret" })
+      if (url === `${gatewayUrl}/v1/realtime/calls`) return new Response("v=0 answer", { status: 201 })
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+    const { call, cookieFrom } = await moyai(t)
+    const cookie = "__Host-moyai_account"
+    const laptop = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), cookie)
+    await call("POST", "/api/admin/users", laptop, { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    const signIn = async (email: string, password: string) => cookieFrom(await call("POST", "/api/auth/password", {}, { email, password }), cookie)
+    const grace = await signIn("grace@example.test", memberPassword)
+    const used = async (cookies: Record<string, string>) => (await call("GET", "/api/speech", cookies)).json().talkUsed
+    assert.deepEqual([await used(laptop), await used(grace)], [false, false])
+    assert.equal((await call("GET", "/api/speech")).statusCode, 401)
+
+    const answered = await call("POST", "/api/talk", laptop, { sdp: "v=0 offer" })
+    assert.equal(answered.statusCode, 200)
+    assert.deepEqual(answered.json(), { sdp: "v=0 answer" })
+    const phone = await signIn("ada@example.test", adminPassword)
+    assert.notDeepEqual(phone, laptop)
+    assert.deepEqual([await used(laptop), await used(phone), await used(grace)], [true, true, false])
+  })
+})
