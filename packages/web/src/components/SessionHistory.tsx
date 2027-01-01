@@ -115,11 +115,18 @@ export function settledStatus({ status, checkpointAfterFailure }: Pick<Session, 
 
 /** The picture or video a session last showed, small enough to sit in its row. A video has no still, so it shows a play mark. */
 function SessionProof({ sessionId, proof }: { sessionId: string; proof: string }) {
+  // A still that fails to load is tried twice more, so a dropped request does not hide it for good.
+  const [attempt, setAttempt] = React.useState(0)
   const [missing, setMissing] = React.useState(false)
+  React.useEffect(() => {
+    if (!missing || attempt >= 2) return
+    const timer = setTimeout(() => { setAttempt(attempt + 1); setMissing(false) }, 5000 * (attempt + 1))
+    return () => clearTimeout(timer)
+  }, [missing, attempt])
   if (missing) return null
   if (/\.(mp4|webm)$/.test(proof)) return <span className="session-proof" aria-hidden><Play size={14} /></span>
   return <span className="session-proof" aria-hidden>
-    <img src={`/api/sessions/${encodeURIComponent(sessionId)}/thumbnails/${proof}`} alt="" loading="lazy" decoding="async"
+    <img src={`/api/sessions/${encodeURIComponent(sessionId)}/thumbnails/${proof}`} alt="" loading="lazy" decoding="async" key={attempt}
       onError={() => setMissing(true)} />
   </span>
 }

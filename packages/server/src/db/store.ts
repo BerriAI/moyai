@@ -1949,6 +1949,16 @@ export class PostgresStore implements Store {
       `)
     }
     if (copied.rowCount && kinds.includes("shared_file")) await this.media.copy(this.db, source.id, targetId)
+    // The copy does not go through appendEvent, so the linked session's sidebar row gets its still here.
+    if (copied.rowCount && (kinds.includes("generated_image") || kinds.includes("shared_file"))) {
+      await this.db.execute(sql`
+        UPDATE sessions SET proof = (
+          SELECT CASE kind WHEN 'generated_image' THEN 'images/' ELSE 'media/' END || (payload->>'name') FROM session_events
+          WHERE session_id = ${targetId} AND kind IN ('generated_image', 'shared_file') AND payload->>'name' IS NOT NULL
+          ORDER BY seq DESC LIMIT 1
+        ) WHERE id = ${targetId}
+      `)
+    }
     if (copied.rowCount) await this.updateSession(targetId, { latestEventSeq: copied.rowCount })
   }
 
@@ -3423,6 +3433,7 @@ export class MemoryStore implements Store {
         payload = { ...payload, handoffCompleted: true }
       }
       transcript.push({ ...event, id: `${targetId}:${event.seq}`, sessionId: targetId, runId: null, seq, payload })
+      target.proof = sidebarProof(event.kind, payload) ?? target.proof
     }
   }
 
