@@ -23,6 +23,19 @@ function browser(stored = new Map<string, string>(), options = { fail: false }) 
   }
 }
 
+/** The browser's observers of changing rows, so a test can grow a list the way arriving sessions do. */
+const observers = new Set<{ target: unknown; changed(): void }>()
+function observing() {
+  const globals = globalThis as Record<string, unknown>
+  globals.MutationObserver = class {
+    private entry: { target: unknown; changed(): void } | undefined
+    constructor(private changed: () => void) {}
+    observe(target: unknown) { this.entry = { target, changed: this.changed }; observers.add(this.entry) }
+    disconnect() { if (this.entry) observers.delete(this.entry) }
+  }
+  return () => { delete globals.MutationObserver; observers.clear() }
+}
+
 /** A scrolling list `height` tall past its own box. It cannot scroll further than that, as in a browser. */
 function list(height: number) {
   const listeners = new Map<string, Set<() => void>>()
@@ -31,17 +44,21 @@ function list(height: number) {
   const node = {
     get scrollTop() { return top },
     set scrollTop(value: number) { top = Math.max(0, Math.min(value, height)) },
+    /** Rows arrive or leave, which the browser tells whoever observes the list. */
+    resize(next: number) { height = next; top = Math.min(top, height); observers.forEach(observer => observer.target === node && observer.changed()) },
     addEventListener(type: string, listener: () => void) { listeners.set(type, (listeners.get(type) ?? new Set()).add(listener)) },
     removeEventListener(type: string, listener: () => void) { listeners.get(type)?.delete(listener) },
     listening: () => [...listeners.values()].reduce((count, set) => count + set.size, 0),
     /** The user scrolls the list to `value`. */
-    scrollTo(value: number) { fire("touchstart"); node.scrollTop = value; fire("scroll") },
+    scrollTo(value: number) { fire("pointerdown"); fire("touchstart"); fire("touchmove"); node.scrollTop = value; fire("scroll") },
     /** The browser reports a scroll the user did not make. */
     scrolled: () => fire("scroll"),
-    /** The user puts a finger on the list. */
-    touch: () => fire("touchstart"),
+    /** The user puts a finger on the list, as a tap does: both events arrive. */
+    touch: () => { fire("pointerdown"); fire("touchstart") },
+    /** The user drags the list by its scrollbar, which sends no touch or wheel. */
+    dragTo(value: number) { node.scrollTop = value; fire("scroll") },
   }
-  return node as unknown as HTMLElement & Pick<typeof node, "listening" | "scrolled" | "touch"> & { scrollTo(value: number): void }
+  return node as unknown as HTMLElement & Pick<typeof node, "listening" | "scrolled" | "touch" | "resize" | "dragTo"> & { scrollTo(value: number): void }
 }
 
 test("a list that was closed comes back where it was left, and a list never scrolled starts at the top", async () => {
@@ -129,6 +146,68 @@ test("a list whose rows have not arrived yet keeps the place it is heading for",
     short.scrollTo(120)
     closeShort()
     assert.equal(sidebarScroll("menu"), 120)
+  } finally { page.restore() }
+})
+
+test("a place further down is reached as the rows arrive, and a tap on the way does not give it up", async () => {
+  const page = browser()
+  const stop = observing()
+  try {
+    const { rememberSidebarScroll, setSidebarScroll, sidebarScroll } = await page.load()
+    setSidebarScroll("menu", 800)
+    const open = list(0)
+    const close = rememberSidebarScroll(open, "menu")
+    open.resize(500)
+    assert.equal(open.scrollTop, 500)
+    open.scrolled()
+    // A tap on a control in the list, such as Show all, is not the user scrolling away.
+    open.touch()
+    assert.equal(sidebarScroll("menu"), 800)
+    open.resize(2000)
+    assert.equal(open.scrollTop, 800)
+    assert.equal(observers.size, 0)
+    // Once there, the list is followed again.
+    open.scrollTo(900)
+    close()
+    assert.equal(sidebarScroll("menu"), 900)
+  } finally { stop(); page.restore() }
+})
+
+test("scrolling a list that is still on its way makes it the user's, and later rows no longer move it", async () => {
+  const page = browser()
+  const stop = observing()
+  try {
+    const { rememberSidebarScroll, setSidebarScroll, sidebarScroll } = await page.load()
+    setSidebarScroll("menu", 800)
+    const dragged = list(500)
+    rememberSidebarScroll(dragged, "menu")
+    assert.equal(dragged.scrollTop, 500)
+    dragged.dragTo(100)
+    assert.equal(sidebarScroll("menu"), 100)
+    dragged.resize(2000)
+    assert.equal(dragged.scrollTop, 100)
+
+    setSidebarScroll("sessions", 800)
+    const flicked = list(500)
+    rememberSidebarScroll(flicked, "sessions")
+    flicked.scrollTo(200)
+    flicked.resize(2000)
+    assert.equal(flicked.scrollTop, 200)
+    assert.equal(sidebarScroll("sessions"), 200)
+    assert.equal(observers.size, 0)
+  } finally { stop(); page.restore() }
+})
+
+test("a list that was left at the top goes back to the top when its element showed another list meanwhile", async () => {
+  const page = browser()
+  try {
+    const { rememberSidebarScroll, sidebarScroll } = await page.load()
+    // Search results were scrolled in the same element, and then the search was cleared.
+    const reused = list(2000)
+    reused.scrollTop = 400
+    rememberSidebarScroll(reused, "sessions")()
+    assert.equal(reused.scrollTop, 0)
+    assert.equal(sidebarScroll("sessions"), 0)
   } finally { page.restore() }
 })
 

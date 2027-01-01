@@ -174,9 +174,11 @@ export function HomeBots({ sessions, onCreate, onOpenSession }: { sessions: Sess
 }
 
 /** Bots on top, and the selected bot's sessions under them. */
-export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, toolsEnabled, children }: {
+export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, onSearching, toolsEnabled, children }: {
   botId: string | undefined; inChat: boolean; sessions: Session[]; accountId?: string
   onOpenSession: OpenSession; toolsEnabled?: boolean
+  /** Told while a search narrows the bots, for the phone menu, which scrolls this pane as part of itself. */
+  onSearching?: (searching: boolean) => void
   /** The selected bot's sessions. */
   children: React.ReactNode
 }) {
@@ -189,6 +191,11 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
   const phone = usePhone()
   // On a phone the menu scrolls as a whole and keeps its own place. A search is another list.
   const botsScroll = useSidebarScroll(phone || term ? undefined : "bots")
+  const searching = Boolean(term)
+  React.useEffect(() => {
+    onSearching?.(searching)
+    return () => onSearching?.(false)
+  }, [searching, onSearching])
   const found = bots?.filter(bot => bot.enabled && `${bot.name} ${bot.description}`.toLowerCase().includes(term)) ?? []
   const mine = found.filter(bot => !accountId || bot.ownerId === accountId)
   const shared = found.filter(bot => accountId && bot.ownerId !== accountId)

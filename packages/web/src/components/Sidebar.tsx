@@ -293,8 +293,9 @@ export function Sidebar({
   const selected = sessions.find(item => item.id === activeSessionId)
   const botChat = activeTab === "sessions" ? botSession(selected, personal) : null
   // On a phone the whole menu scrolls as one. It comes back where it was left, unless this opening asks for a group.
-  // Search results and the running-only list are other lists, so they neither move that place nor start from it.
-  const rememberMobileScroll = useSidebarScroll(term || onlyWorking ? undefined : botChat ? "menu:bots" : "menu", !mobileGroup)
+  // Search results (sessions or bots) and the running-only list are other lists, so they neither move that place nor start from it.
+  const [botSearching, setBotSearching] = React.useState(false)
+  const rememberMobileScroll = useSidebarScroll(term || onlyWorking || botSearching ? undefined : botChat ? "menu:bots" : "menu", !mobileGroup)
   const mobileScrollRef = React.useCallback((node: HTMLDivElement | null) => {
     mobileScroll.current = node
     const forget = rememberMobileScroll(node)
@@ -348,7 +349,7 @@ export function Sidebar({
   </>
   const shownBotRows = allBotSessions ? botRows : botRows.slice(0, Math.max(botSessionsShown, openRow + 1))
   const botPane = botChat && <BotSidebar botId={botId} inChat={botChat.isBotChat === true} sessions={sessions} accountId={account?.id}
-    toolsEnabled={account?.skillsEnabled} onOpenSession={onOpenBotSession}>
+    toolsEnabled={account?.skillsEnabled} onOpenSession={onOpenBotSession} onSearching={setBotSearching}>
     {!botRows.length ? <p role="status">None yet. Work this bot starts shows up here.</p> : <SessionList scrollKey={phone ? undefined : `bot:${botId}`}>
       <SessionHistory flat unlabeled folders={folders} rows={shownBotRows} selected={activeSessionId} onAction={setAction} onOpen={open} onDelete={setDeleting}
         onTogglePin={session => void onTogglePinSession(session)} onAcknowledge={sessions => void onAcknowledgeSessions(sessions)}
