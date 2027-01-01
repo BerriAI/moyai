@@ -4,7 +4,7 @@ import test, { type TestContext } from "node:test"
 import { BOOT_REQUEST_MAX_AGE_MS, dropBootRequests, takeBootRequest } from "../src/bootRequests"
 import { afterStartupList, runStartupFetches, STARTUP_LIST_WAIT_MS } from "../src/startup"
 import { api } from "../src/v2-api"
-import { keepPendingSessions, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "../src/sessionAlerts"
+import { keepPendingSessions, keepUnchanged, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "../src/sessionAlerts"
 
 test("sessions failure preserves models and selection", async () => {
   let onModelErrorCalled = false
@@ -218,6 +218,32 @@ test("only rows Slack has not answered about yet outlive the next list", () => {
   const mine = { id: "mine" }, deleted = { id: "deleted" }, slow = { id: "slow" }
   assert.deepEqual(keepPendingSessions([mine, deleted, slow], [mine], ["slow", "never-shown"]), [mine, slow])
   assert.deepEqual(keepPendingSessions([mine, slow], [mine], []), [mine])
+})
+
+test("a new list keeps the object of every session that did not change, and the list itself when none did", () => {
+  const session = (id: string, change: object = {}) => ({
+    id, title: `Session ${id}`, pinned: false, needsYou: null as string | null,
+    lastUserMessage: { at: "2026-12-01T12:00:00Z", text: "Go" }, pullRequests: [{ repository: "acme/app", prNumber: 7, status: "open" }], ...change,
+  })
+  const previous = [session("a"), session("b"), session("c")]
+  // The same data read again from a new response: nothing on the page has to be worked out again.
+  assert.equal(keepUnchanged(previous, [session("a"), session("b"), session("c")]), previous)
+  const changed = session("b", { pullRequests: [{ repository: "acme/app", prNumber: 7, status: "merged" }] })
+  const next = keepUnchanged(previous, [session("a"), changed, session("c")])
+  assert.deepEqual([next[0] === previous[0], next[1] === changed, next[2] === previous[2]], [true, true, true])
+  // A field that appears, goes away or turns null is a change, and so is one more or one fewer pull request.
+  for (const other of [session("b", { goal: undefined }), session("b", { needsYou: "Pick" }), session("b", { lastUserMessage: null }),
+    session("b", { pullRequests: [] }), session("b", { pullRequests: [...previous[1].pullRequests, { repository: "acme/app", prNumber: 8, status: "open" }] }),
+    (({ pinned: _pinned, ...rest }) => rest)(session("b"))]) {
+    assert.equal(keepUnchanged(previous, [session("a"), other as typeof changed, session("c")])[1], other)
+  }
+  // The new list decides what is listed and in which order.
+  const reordered = keepUnchanged(previous, [session("c"), session("d"), session("a")])
+  assert.deepEqual(reordered.map(item => item.id), ["c", "d", "a"])
+  assert.deepEqual([reordered[0] === previous[2], reordered[2] === previous[0]], [true, true])
+  assert.deepEqual(keepUnchanged(previous, [session("a"), session("b")]), [previous[0], previous[1]])
+  assert.deepEqual(keepUnchanged(previous, []), [])
+  assert.deepEqual(keepUnchanged([], [changed]), [changed])
 })
 
 test("a superseded list never reports its pending sessions", async () => {

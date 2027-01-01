@@ -13,6 +13,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A closed section shows its count and draws none of its rows. The Archive starts closed, so its rows are first drawn when it is opened.
 - Opening or closing a section (Pinned, Needs you, Working, Recent, Archive), a project, a child or related group, or an automation group by hand is remembered per browser: it holds when the sidebar closes and reopens, when the list remounts, after a reload, and in other tabs. Only choices made by hand are saved, the most recent 300 of them; anything never toggled keeps its default.
 - Opening a session inside a closed project or group reveals it, and a project chosen by the filter reveals its section, for as long as the page stays open. One closed by hand around the open session stays closed until a different session opens inside it. Search results keep their own choice, so a closed Recent cannot hide them.
+- A list update costs time in proportion to the number of sessions, not to its square, and a row's title and times are worked out again only for a session that changed. With no filter applied, the list regroups for a new list, minute, open session or unread update, not each time the page around it renders, such as while a reply streams or a key is typed on Home. A relative time ("4 days ago") is formatted only for a row that is drawn.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
 
@@ -66,6 +67,12 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - An answer fetched this early is used once, only if it succeeded and was requested under 30 seconds ago. A refusal or failure is asked again by the app, so sign-in, SSO redirects and session expiry behave as they do for a request made late. Showing the sign-in, setup or error screen, or leaving the page, discards the rest.
 - The first session list to arrive is shown. A refresh the session stream asks for while that list is still loading runs after it, not alongside it, or after 10 seconds if the list has not arrived.
 
+## Videos in a conversation
+
+- A video shared in the conversation downloads nothing until it is within a screen of the view, so videos far up in the history do not load when the session opens.
+- A video that takes its real height once it loads does not move a view resting on the latest message, nor the place of a reader who has scrolled up, including when its size arrived while the conversation was hidden.
+- A view resting on the latest message keeps following it when the page grows under it. The reader counts as having scrolled up only once the view has moved up from where it rested.
+
 ## Opening a session
 
 - The composer can be written in as soon as it is drawn. Where skills are on, the mention editor is fetched while the session loads. If it is still on its way, a plain box of the same height takes the words, and the editor takes them over when it arrives, with the caret at their end if the box was being typed in. Drawing a long history does not hold the editor back.
@@ -103,7 +110,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Typing does not redraw the conversation, and a streamed reply does not redraw the session list.
 - Reading the session list, the open session, profiles, speech availability or a Slack thread again and getting the same answer redraws nothing. This covers a return to the tab and a window focus.
 - A handler given to the session list, the conversation or the composer acts on the page as it is on screen when it is called, even if that part has not been redrawn since. One held by a page that is hidden acts as when that page was last shown, so a send still waiting there cannot open its session over the page the person moved to.
-- When the open session and its list row both carry a goal, the newer one shows, whichever arrived last. A goal that only the list row carries is taken when the list changes.
+- When the open session and its list row both carry a goal, the newer one shows, whichever arrived last. A goal that only the list row carries is taken when that row changes, not when the list changes elsewhere.
 
 ## First load
 
