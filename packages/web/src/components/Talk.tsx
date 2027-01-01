@@ -17,8 +17,8 @@ interface Call {
   waiting: string[]
   /** The newest finished turn already handed to the voice. */
   heard?: string
-  /** A request said on Home is starting a session, which this call then belongs to. */
-  starting: boolean
+  /** The request said on Home that is starting a session. The call carries over into that session only. */
+  starting?: string
   /** The model is composing a reply. It refuses a second one until this one is done. */
   replying: boolean
   /** Something arrived mid-reply that still has to be spoken. */
@@ -150,9 +150,10 @@ export function useTalk(options: TalkOptions) {
       else if (action.type === "reply") tell(talkReplies([action]))
       else if (action.type === "send") {
         current.waiting.push(action.callId)
-        if (!latest.current.sessionId) current.starting = true
+        if (!latest.current.sessionId) current.starting = action.message
         setState(now => ({ ...now, working: true }))
         latest.current.onSend(action.message).catch(error => {
+          if (current.starting === action.message) current.starting = undefined
           current.waiting = current.waiting.filter(id => id !== action.callId)
           setState(now => ({ ...now, working: current.waiting.length > 0 }))
           if (call.current === current) tell(talkReplies([{ callId: action.callId, output: `It was not sent: ${errorMessage(error)}` }]))
@@ -178,7 +179,7 @@ export function useTalk(options: TalkOptions) {
     const peer = new RTCPeerConnection()
     const speaker = new Audio()
     speaker.autoplay = true
-    const current: Call = { peer, speaker, events: peer.createDataChannel("oai-events"), waiting: [], starting: false, replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id }
+    const current: Call = { peer, speaker, events: peer.createDataChannel("oai-events"), waiting: [], replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id }
     call.current = current
     setState({ ...off, phase: "connecting" })
     try {
@@ -242,8 +243,12 @@ export function useTalk(options: TalkOptions) {
     const previous = spokenWith.current
     spokenWith.current = options.sessionId
     if (!current || previous === options.sessionId) return
-    if (!previous && options.sessionId && current.starting) current.starting = false
-    else end()
+    // The session this call started opens with the very words that were said. Any other session is not this call's.
+    const said = current.starting
+    current.starting = undefined
+    const started = !previous && said !== undefined && options.timeline.items.some(item =>
+      item.kind === "message" && item.event.kind === "user_message" && item.text === said)
+    if (!started) end()
   }, [end, options.sessionId])
   React.useEffect(() => {
     if (!options.allowed) end()
@@ -256,9 +261,13 @@ export function useTalk(options: TalkOptions) {
 /** Whether this person's gateway has a voice to talk with and a model to take dictation. */
 export function useSpeech(accountId?: string, revision = 0) {
   const [speech, setSpeech] = React.useState<{ talk?: boolean; dictation?: boolean }>({})
+  const known = React.useRef(accountId)
   React.useEffect(() => {
     let current = true
-    const load = () => api.speech().then(found => { if (current) setSpeech(found) }, () => { if (current) setSpeech({}) })
+    // A failed check keeps what was known, so a call that is up never loses its controls to a network blip.
+    const load = () => api.speech().then(found => { if (current) setSpeech(found) }, () => {})
+    if (known.current !== accountId) setSpeech({})
+    known.current = accountId
     void load()
     // A lookup that failed, or a gateway that gained a model since, is asked again when the person comes back to the tab.
     const retry = () => { if (document.visibilityState === "visible") void load() }

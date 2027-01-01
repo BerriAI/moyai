@@ -121,6 +121,8 @@ interface SessionViewProps {
   allowToolChoice?: boolean
   onOpenSlackSettings?: () => void
   isAdmin?: boolean
+  /** This person may change the gateway's settings, including the speech models. */
+  canManageGateway?: boolean
   onOpenGatewaySettings?: () => void
   onSkillInserted: () => void
   onManageRepositories: () => void
@@ -176,7 +178,7 @@ export function SessionView({
   onViewBots, onOpenAutomations, onOpenMenu,
   onOpenOutcome,
   pendingSkill,
-  mentionsEnabled, allowToolChoice, onOpenSlackSettings, isAdmin, onOpenGatewaySettings,
+  mentionsEnabled, allowToolChoice, onOpenSlackSettings, isAdmin, canManageGateway, onOpenGatewaySettings,
   onSkillInserted,
   onManageRepositories,
   onChangeHarness,
@@ -407,15 +409,18 @@ export function SessionView({
   }
 
   // The controls show as soon as the gateway has answered. Without a model they say who can add one instead of starting.
-  const talk = speech.talk === undefined ? undefined : call
+  // A call that is up keeps its controls even if a later availability check fails.
+  const talk = speech.talk === undefined && !call?.on ? undefined : call
   const [missing, setMissing] = React.useState<"talk" | "dictation" | null>(null)
-  const talkButton = talk && <TalkButton talk={talk} onUnavailable={speech.talk ? undefined : () => setMissing("talk")} />
+  const talkButton = talk && <TalkButton talk={talk} onUnavailable={speech.talk || talk.on ? undefined : () => setMissing("talk")} />
 
   // Stop leaves the words in the composer to edit. Send sends them, unless a draft is already being written.
-  const dictation = useDictation(async (text, send) => {
+  const dictation = useDictation(async (text, send, wanted) => {
     setSubmissionError("")
+    // Added after whatever is in the composer right now, which may be newer than this recording.
     const keep = () => {
-      composerDraft.setMessage({ text: prompt.trim() ? `${prompt.trimEnd()} ${text}` : text, mentions: draft.mentions })
+      const { message: held } = composerDraft.get()
+      composerDraft.setMessage({ text: held.text.trim() ? `${held.text.trimEnd()} ${text}` : text, mentions: held.mentions })
       requestAnimationFrame(() => (editor.current ?? promptRef.current)?.focus())
     }
     // Sent only when typing the same words and pressing Send would have sent them. Otherwise they wait in the composer.
@@ -424,7 +429,8 @@ export function SessionView({
       await onSubmitPrompt(text)
       sent.current = { sessionId: session?.id, text }
     } catch (error) {
-      // The words are not lost with the failed send.
+      // The words are not lost with the failed send, unless the person has discarded them since.
+      if (!wanted()) return
       keep()
       throw error
     }
@@ -472,7 +478,7 @@ export function SessionView({
     {chatDestination && <p className="composer-hint">Your new messages here{(slackDestination ? slackReplies : sharedInTeams) ? " and Moyai’s replies" : ""} also appear in {chatDestination}.</p>}
     {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
     {dictation.error && <ErrorNotice>{dictation.error}</ErrorNotice>}
-    {missing && !speech[missing] && <SpeechMissing kind={missing} admin={isAdmin} onOpenSettings={onOpenGatewaySettings} onDismiss={() => setMissing(null)} />}
+    {missing && !speech[missing] && <SpeechMissing kind={missing} admin={canManageGateway} onOpenSettings={onOpenGatewaySettings} onDismiss={() => setMissing(null)} />}
     {/* In a session the orb sits above the composer. On Home it is the page, and only a failed call is told here. */}
     {talk && (session || !talk.on) && <TalkStage talk={talk} size="small" />}
     {session?.goal && !shared && <SessionGoal key={session.id} goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}

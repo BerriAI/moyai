@@ -1074,6 +1074,7 @@ function App({ account, onAccountChange }: {
             mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.sharedBy && (activeSession ? takesSkills(activeSession) : Boolean(activeSessionId) || incognito !== "unpersonalized"))}
             onOpenSlackSettings={openSlackSettings}
             isAdmin={account?.role === "admin"}
+            canManageGateway={account?.permissions ? account.permissions.includes("gateway.manage") : account?.role === "admin"}
             onOpenGatewaySettings={() => openSettings("gateway")}
             allowToolChoice={account?.gatewaySignIn}
             onManageRepositories={openGitHubSettings}

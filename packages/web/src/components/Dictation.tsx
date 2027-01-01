@@ -22,7 +22,7 @@ export type Dictation = ReturnType<typeof useDictation>
  * Speak a message instead of typing it. The recording is turned into text once, when it ends:
  * Stop puts the words in the composer to edit, Send sends them as they are.
  */
-export function useDictation(onText: (text: string, send: boolean) => Promise<void> | void) {
+export function useDictation(onText: (text: string, send: boolean, wanted: () => boolean) => Promise<void> | void) {
   const [state, setState] = React.useState<{ phase: "off" | "recording" | "writing"; error: string }>({ phase: "off", error: "" })
   const recording = React.useRef<Recording | null>(null)
   const wave = React.useRef<HTMLDivElement>(null)
@@ -103,7 +103,8 @@ export function useDictation(onText: (text: string, send: boolean) => Promise<vo
         const { text } = await api.dictate(new Blob(current.chunks, { type: current.recorder.mimeType }))
         if (turn.current !== mine) return
         if (!text) throw new Error("Nothing was heard. Try again a little closer to the microphone.")
-        await done.current(text, send)
+        // `wanted` turns false once the person discards, so a slow send cannot put the words back afterwards.
+        await done.current(text, send, () => turn.current === mine)
         if (turn.current !== mine) return
         turn.current++
         setState({ phase: "off", error: "" })
