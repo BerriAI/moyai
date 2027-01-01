@@ -140,7 +140,7 @@ export declare class HookRunner<P extends HookPayloads = HookPayloads> {
     constructor(options?: HookRunnerOptions);
     before<K extends HookPoint>(point: K, fn: BeforeHook<P[K]>, options?: HookOptions): () => void;
     after<K extends HookPoint>(point: K, fn: AfterHook<P[K]>, options?: HookOptions): () => void;
-    runBefore<K extends HookPoint>(point: K, payload: P[K]): Promise<BeforeResult<P[K]>>;
+    runBefore<K extends HookPoint>(point: K, payload: P[K], signal?: AbortSignal): Promise<BeforeResult<P[K]>>;
     runAfter<K extends HookPoint>(point: K, payload: P[K]): Promise<void>;
 }
 
@@ -149,9 +149,12 @@ export * from "./gateway/index.js";
 export * from "./harness.js";
 export * from "./hooks.js";
 export * from "./moyai.js";
+export type { Run, RunEvent, RunOptions, RunPayloads, ToolPayload, TurnPayload } from "./run.js";
 
 // ---- dist/moyai.d.ts
 import { HarnessRegistry, type HarnessDefinition } from "./harness.js";
+import { type AfterHook, type BeforeHook, type HookOptions, type HookPoint } from "./hooks.js";
+import { type Run, type RunOptions, type RunPayloads } from "./run.js";
 export type MoyaiOptions = {
     gateway: string;
     apiKey: string;
@@ -160,6 +163,53 @@ export type MoyaiOptions = {
 };
 export declare class Moyai {
     readonly harnesses: HarnessRegistry;
-    constructor(_options: MoyaiOptions);
+    constructor(options: MoyaiOptions);
     harness(definition: HarnessDefinition): this;
+    before<K extends HookPoint>(point: K, fn: BeforeHook<RunPayloads[K]>, options?: HookOptions): () => void;
+    after<K extends HookPoint>(point: K, fn: AfterHook<RunPayloads[K]>, options?: HookOptions): () => void;
+    run(options: RunOptions): Run;
 }
+
+// ---- dist/run.d.ts
+import { type SessionUpdate, type StopReason } from "@agentclientprotocol/sdk";
+import type { HarnessDefinition } from "./harness.js";
+import type { HookRunner } from "./hooks.js";
+export type RunOptions = {
+    harness: string;
+    model: string;
+    prompt: string;
+    workspace: string;
+};
+export type RunEvent = {
+    type: "update";
+    update: SessionUpdate;
+} | {
+    type: "done";
+    stopReason: StopReason;
+};
+export type Run = {
+    events: AsyncIterable<RunEvent>;
+};
+export type TurnPayload = {
+    harness: string;
+    model: string;
+    workspace: string;
+    prompt: string;
+    instructions?: string[];
+    result?: {
+        status: "completed" | "failed" | "interrupted";
+        text: string;
+    };
+};
+export type ToolPayload = {
+    toolCallId: string;
+    title?: string;
+    kind?: string;
+    input?: unknown;
+};
+export type RunPayloads = {
+    turn: TurnPayload;
+    tool: ToolPayload;
+};
+export type RunHooks = HookRunner<RunPayloads>;
+export declare function runTurn(harness: HarnessDefinition, options: RunOptions, gateway: Record<string, string>, hooks: RunHooks, hasToolPolicy: () => boolean): AsyncGenerator<RunEvent>;

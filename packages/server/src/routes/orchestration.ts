@@ -30,6 +30,7 @@ import { findDirectoryUser, isActiveDirectoryUser } from "../auth/accounts.js"
 import { getActiveRecordingSpan } from "../telemetry.js"
 import { createAutomationInput, updateAutomationInput } from "./automation-inputs.js"
 import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
 
 const MAX_LIST_LIMIT = 50
 const DEFAULT_LIST_LIMIT = 20
@@ -1254,7 +1255,15 @@ export function registerOrchestration(
       }
       const bot = await store.getBot(botId)
       if (!bot?.enabled || bot.ownerId !== caller.userId || !canReachBot(caller, bot)) {
-        return textResult({ error: "Bot not found or disabled." }, "orchestration.not_found_or_inaccessible")
+        // One answer for a missing, disabled, unreachable or someone else's
+        // bot, so the reply does not reveal which bots exist. It still names
+        // the way out: a repeat of the same id can never succeed.
+        const error = "Bot not found or disabled."
+        return textResult({
+          error,
+          retryable: false,
+          message: "Do not retry this botId. Call list_bots and pass an id from its result. You can only delegate to enabled bots you own; if the bot you want is not listed, tell the user instead of retrying.",
+        }, "orchestration.not_found_or_inaccessible", error)
       }
       // When an admin configured an A2A gateway, bot-to-bot delegation goes
       // through it as an A2A message/send so gateway policy applies. The
@@ -1382,7 +1391,7 @@ export function registerOrchestration(
         }
         let outcome: Outcome
         try {
-          const target = id ? await store.getOutcome(id) : await service.forSession(caller)
+          const target = id ? await outcomeStore(store).getOutcome(id) : await service.forSession(caller)
           if (!target) return reject(id ? "orchestration.target_not_found" : "orchestration.no_session_outcome")
           if (id && (target.ownerId !== caller.userId || !seesBot(target.botId) || (await hiddenBots(store, caller)).has(target.botId))) {
             return reject("orchestration.target_access_denied")
@@ -1419,7 +1428,7 @@ export function registerOrchestration(
           before: z.string().optional().describe("Only posts created before this ISO timestamp, for paging."),
         },
       }, async ({ outcomeId: id, limit, before }) => readOutcome("read_feed", id, async outcome => ({
-        posts: await store.listOutcomePosts(outcome.id, limit ?? 20, before),
+        posts: await outcomeStore(store).listOutcomePosts(outcome.id, limit ?? 20, before),
       })))
 
       const metricKind = OutcomeMetricSchema.shape.kind.removeDefault()

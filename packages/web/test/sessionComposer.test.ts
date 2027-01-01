@@ -8,7 +8,7 @@ import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import { ComposerDraft, useComposerDrafts } from "../src/components/composerDraft"
 import type { KanbanBoard } from "../src/components/KanbanBoard"
 import type { PersonalSessionDefaults } from "../src/components/PersonalSessionDefaults"
@@ -329,7 +329,7 @@ test("opening and closing the phone menu leaves the page behind it alone", async
   assert.ok(drawer())
   // The dialog turns pointer events off on body, which everything inherits. The page is marked to keep its own value.
   assert.equal(window.document.body.style.pointerEvents, "none")
-  assert.ok(page.classList.contains("behind-menu"))
+  assert.ok(page.classList.contains("behind-modal"))
   // The mark must outlast body's change on the way out, or the whole page would be restyled once more.
   const bodyWhenUnmarked: string[] = []
   const remove = page.classList.remove.bind(page.classList)
@@ -337,11 +337,12 @@ test("opening and closing the phone menu leaves the page behind it alone", async
   await act(() => menu.closeMobileMenu())
   assert.equal(drawer(), null)
   assert.deepEqual(bodyWhenUnmarked, [""])
-  assert.equal(page.classList.contains("behind-menu"), false)
+  assert.equal(page.classList.contains("behind-modal"), false)
 
+  const shared = readFileSync(new URL("../src/components/management.css", import.meta.url), "utf8")
+  assert.match(shared, /^#root\.behind-modal \{ pointer-events: auto; \}$/m, "the marked page keeps its pointer events")
+  assert.match(shared, /^#root\.behind-modal :is\(\.app-alerts, \.action-toast\) \{ pointer-events: none; \}$/m, "alerts stack above the scrim, so they are turned off by name")
   const css = readFileSync(new URL("../src/components/sidebar.css", import.meta.url), "utf8")
-  assert.match(css, /#root\.behind-menu \{ pointer-events: auto; \}/, "the marked page keeps its pointer events")
-  assert.match(css, /#root\.behind-menu :is\(\.app-alerts, \.action-toast\) \{ pointer-events: none; \}/, "alerts stack above the scrim, so they are turned off by name")
   assert.match(css, /\.mobile-sidebar \{[^}]*pointer-events: auto;/, "the menu does not inherit body's value either")
 })
 
@@ -897,9 +898,83 @@ test("a long conversation ends up with its whole history in order, after drawing
     onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
   }))
   assert.deepEqual(first.match(/Message \d+\./g), ["Message 38.", "Message 39.", "Message 40."])
-  await render(false, session, [], undefined, [], { timeline })
+  // Earlier history is asked for once everything loaded is on screen, never while steps are still to be drawn.
+  const drawn: number[] = []
+  await render(false, session, [], undefined, [], { timeline, onTranscriptDrawn: id => {
+    assert.equal(id, session.id)
+    drawn.push(container.querySelectorAll(".transcript .message").length)
+  } })
   const shown = [...container.querySelectorAll(".transcript .message")].map(message => message.textContent!.match(/Message \d+\./)![0])
   assert.deepEqual(shown, events.map(event => event.payload.text))
+  assert.deepEqual(drawn, [40])
+})
+
+test("pages that load above a run of pages still say when everything is drawn", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Not found" }, { status: 404 }))
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const observer = (entry: object) => class {
+    constructor(private notify: (entries: object[]) => void) {}
+    observe() { this.notify([entry]) }
+    disconnect() {}
+  }
+  Object.assign(globalThis, { ResizeObserver: observer({ contentRect: { width: 480 } }), IntersectionObserver: observer({ isIntersecting: false }) })
+  t.after(() => { Reflect.deleteProperty(globalThis, "ResizeObserver"); Reflect.deleteProperty(globalThis, "IntersectionObserver") })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "page-history", userId: "alex", title: "Pages", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 12 }, (_, index): SessionEvent => ({
+    id: `page-${index}`, sessionId: session.id, runId: "run", seq: index + 1, createdAt: now,
+    kind: "gateway_artifact", payload: { artifactId: crypto.randomUUID() } }))
+  let drawn = 0
+  const show = (from: number) => render(false, session, [], undefined, [], {
+    timeline: createSessionTimeline(events.slice(from)).snapshot(), onTranscriptDrawn: () => { drawn++ } })
+  await show(10)
+  assert.equal(drawn, 1)
+  // Pages next to each other share one grid, so the earlier ones are drawn with it at once and no step follows.
+  await show(0)
+  assert.equal(container.querySelectorAll(".inline-artifacts").length, 1)
+  assert.equal(drawn, 2, "the next page of history is not left waiting")
+})
+
+test("history that loads above a reader who scrolled up joins the conversation without moving them", async t => {
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "late-history", userId: "alex", title: "Late", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 40 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: `run-${index >> 1}`, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  const shown = () => [...container.querySelectorAll(".transcript .message")].map(message => message.textContent!.match(/Message \d+\./)![0])
+  // The conversation opens on its last event, an answer, before the reader's own messages have loaded.
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events.slice(39)).snapshot() })
+  assert.deepEqual(shown(), ["Message 40."])
+  // The view gets a size and rests on the latest message, 600 tall at the end of 2000.
+  const viewport = container.querySelector<HTMLElement>(".transcript")!
+  const scrolled = () => act(async () => { viewport.dispatchEvent(new (viewport.ownerDocument.defaultView!.Event)("scroll")) })
+  let jumps = 0
+  let top = 1400
+  Object.defineProperties(viewport, {
+    scrollHeight: { value: 2000 }, clientHeight: { value: 600 },
+    // Going to the latest message sets the full height. Holding the reader's place adds how far their row moved.
+    scrollTop: { get: () => top, set: (next: number) => { if (next === 2000) jumps++ } },
+  })
+  await scrolled()
+  assert.equal(container.querySelector(".jump-to-latest"), null, "a view resting on the latest message is following it")
+  // The reader scrolls up. From here only a message they send may bring the view back down.
+  top = 0
+  await scrolled()
+  assert.ok(container.querySelector(".jump-to-latest"), "the reader is away from the latest message")
+  assert.equal(jumps, 0, "scrolling up is not undone")
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot() })
+  assert.deepEqual(shown(), events.map(event => event.payload.text))
+  assert.equal(jumps, 0, "an earlier message of theirs is not one they just sent")
+  const sent: SessionEvent = { ...events[0], id: "event-sent", seq: 41, runId: "run-sent", payload: { text: "Message 41." } }
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline([...events, sent]).snapshot() })
+  assert.equal(jumps, 1, "sending a message still returns to the latest one")
 })
 
 test("history arriving above keeps the reader's place when the page has moved the conversation in the meantime", async t => {
@@ -1218,6 +1293,116 @@ test("a long conversation's history arrives in a few growing steps, and so does 
   }))))
   assert.deepEqual(steps(), [3, 6, 6, 6, 6, 6, 6, 1])
   await act(async () => slow.unmount())
+})
+
+test("a reader who scrolls up between two steps of history keeps their place, and one at the latest message stays there when the view loses room", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  const { createRoot } = await import("react-dom/client")
+  // A page with sizes: every row is 1000 tall, the conversation shows 800 of them, and scrolling stops at the end.
+  const element = HTMLElement.prototype
+  const scrolled = new WeakMap<Element, number>()
+  let room = 800
+  const sized = (node: Element) => node.classList.contains("transcript")
+  const tall = (node: Element) => node.querySelector(".transcript-body")!.children.length * 1000
+  const box = element.getBoundingClientRect
+  Object.defineProperties(element, {
+    clientHeight: { configurable: true, get(this: Element) { return sized(this) ? room : 0 } },
+    scrollHeight: { configurable: true, get(this: Element) { return sized(this) ? tall(this) : 0 } },
+    scrollTop: { configurable: true,
+      get(this: Element) { return scrolled.get(this) ?? 0 },
+      set(this: Element, top: number) { scrolled.set(this, sized(this) ? Math.max(0, Math.min(top, tall(this) - room)) : top) } },
+  })
+  element.getBoundingClientRect = function (this: HTMLElement) {
+    const rows = this.parentElement?.classList.contains("transcript-body") ? this.parentElement : undefined
+    if (!rows) return box.call(this)
+    return { ...box.call(this), top: [...rows.children].indexOf(this) * 1000 - (scrolled.get(rows.parentElement!) ?? 0) }
+  }
+  const observers: Array<() => void> = []
+  Object.assign(globalThis, { ResizeObserver: class { constructor(notify: () => void) { observers.push(notify) } observe() {} disconnect() {} } })
+  t.after(() => {
+    for (const name of ["clientHeight", "scrollHeight", "scrollTop"]) Reflect.deleteProperty(element, name)
+    element.getBoundingClientRect = box
+    Reflect.deleteProperty(globalThis, "ResizeObserver")
+  })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "scroll-between-steps", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 60 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  const view = () => host.querySelector<HTMLElement>(".transcript")!
+  const fromEnd = () => view().scrollHeight - view().scrollTop - view().clientHeight
+  // Where the row that was drawn first sits in the view, before and after each draw.
+  let marked: HTMLElement | undefined
+  const seen: Array<{ top: number; fromEnd: number }> = []
+  let draws = 0
+  const show = (shown: SessionEvent[], onDraw?: () => void) => act(async () => root.render(React.createElement(React.Profiler, {
+    id: "transcript", onRender: () => { draws++; onDraw?.(); if (marked) seen.push({ top: marked.getBoundingClientRect().top, fromEnd: fromEnd() }) },
+  }, React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(shown).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))))
+  await show(events, () => {
+    if (draws !== 1) return
+    // The latest three rows are drawn and the view is on the latest message. The reader scrolls up 400 now, and
+    // the browser has not reported it by the time the next step of history is drawn.
+    assert.equal(fromEnd(), 0)
+    view().scrollTop -= 400
+    marked = host.querySelector<HTMLElement>(".transcript-body > .message")!
+  })
+  assert.equal(host.querySelectorAll(".transcript .message").length, 60)
+  assert.ok(seen.length > 3, "history arrived in several steps after the scroll")
+  // The row stays where it was to the pixel through every step, and the view is never thrown to the latest message.
+  assert.deepEqual([...new Set(seen.map(draw => draw.top))], [seen[0].top])
+  assert.deepEqual([...new Set(seen.map(draw => draw.fromEnd))], [400])
+  // When the browser does report the scroll, the way back to the latest message is offered.
+  await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
+  assert.ok(host.querySelector(".jump-to-latest"))
+  await act(async () => host.querySelector<HTMLElement>(".jump-to-latest")!.click())
+  assert.equal(fromEnd(), 0)
+  // A picture that finishes loading keeps a reader at the latest message there, but not one who has just scrolled
+  // up and whose scroll the browser has not reported yet.
+  Object.assign(globalThis, { HTMLImageElement: window.HTMLImageElement })
+  t.after(() => { Reflect.deleteProperty(globalThis, "HTMLImageElement") })
+  const picture = host.querySelector(".transcript-body > .message")!.appendChild(window.document.createElement("img"))
+  await act(async () => { picture.dispatchEvent(new window.Event("load")) })
+  assert.equal(fromEnd(), 0)
+  view().scrollTop -= 300
+  await act(async () => { picture.dispatchEvent(new window.Event("load")) })
+  assert.equal(fromEnd(), 300)
+  picture.remove()
+  await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
+  await act(async () => host.querySelector<HTMLElement>(".jump-to-latest")!.click())
+  assert.equal(fromEnd(), 0)
+  // The composer grows and takes 92 from the view. Nobody scrolled, so the view stays on the latest message and
+  // offers no way back to it, whether the browser reports the new size or a scroll first.
+  room = 708
+  assert.equal(fromEnd(), 92)
+  await act(async () => { for (const notify of observers) notify() })
+  assert.equal(fromEnd(), 0)
+  assert.equal(host.querySelector(".jump-to-latest"), null)
+  room = 616
+  await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
+  assert.equal(fromEnd(), 0)
+  assert.equal(host.querySelector(".jump-to-latest"), null)
+  // A reader who moves up even a little while the view loses room is reading, and is not put back.
+  room = 520
+  view().scrollTop -= 20
+  await act(async () => { for (const notify of observers) notify() })
+  assert.equal(fromEnd(), 116)
+  assert.ok(host.querySelector(".jump-to-latest"))
+  // A reader who has scrolled up is left where they are when the view loses room.
+  view().scrollTop -= 500
+  await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
+  room = 480
+  await act(async () => { for (const notify of observers) notify() })
+  assert.equal(fromEnd(), 656)
+  assert.ok(host.querySelector(".jump-to-latest"))
+  await act(async () => root.unmount())
 })
 
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {
@@ -2218,6 +2403,259 @@ async function draftScenario(t: TestContext) {
     }),
   }
 }
+
+/** A session's composer whose send answers when the test says, and a conversation the test can add recorded messages to. */
+async function sendScenario(t: TestContext) {
+  const v = await draftScenario(t)
+  const recorded: SessionEvent[] = []
+  let answer!: (result?: { runId?: string }) => void, refuse!: (error: Error) => void
+  const submit = t.mock.fn<React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["onSubmitPrompt"]>(
+    () => new Promise((resolve, reject) => { answer = resolve; refuse = reject }))
+  const draft = new ComposerDraft()
+  let session: Session = v.a, extra: Partial<React.ComponentProps<typeof import("../src/components/SessionView").SessionView>> = {}
+  const draw = () => v.render(false, session, [], undefined, [], {
+    composerDraft: draft, onSubmitPrompt: submit, timeline: v.createSessionTimeline(recorded).snapshot(), ...extra })
+  return {
+    ...v, draft, submit,
+    open: (next: Session, overrides: typeof extra = {}) => {
+      if (next.id !== session.id) recorded.length = 0
+      session = next
+      extra = overrides
+      return draw()
+    },
+    /** The server's event for a message reaches the conversation. */
+    record: (seq: number, text: string, runId: string | null, payload: SessionEvent["payload"] = { userAuthored: true }) => {
+      recorded.push({ id: `event-${seq}`, sessionId: session.id, runId, seq, createdAt: new Date(0).toISOString(), kind: "user_message", payload: { text, ...payload } })
+      return draw()
+    },
+    answer: (result?: { runId?: string }) => act(async () => answer(result)),
+    refuse: (message: string) => act(async () => refuse(new Error(message))),
+    messages: () => [...v.container.querySelectorAll(".transcript .user-message")].map(message => message.querySelector("p, div")?.textContent ?? message.textContent),
+  }
+}
+
+test("a sent message shows in the conversation and leaves the composer at the tap, and is not shown twice when the server records it", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.type("hello")
+  await v.send()
+  // Nothing has come back from the server yet.
+  assert.equal(v.submit.mock.callCount(), 1)
+  assert.equal(v.messages().length, 1)
+  assert.match(v.messages()[0]!, /hello/)
+  assert.equal(v.text(), "")
+  await v.answer({ runId: "run-1" })
+  assert.equal(v.messages().length, 1)
+  await v.record(1, "hello", "run-1")
+  assert.equal(v.messages().length, 1)
+  assert.deepEqual(v.draft.get().sends, [])
+  // The same words again are a second message: nothing is matched by its text.
+  await v.type("hello")
+  await v.send()
+  assert.equal(v.messages().length, 2)
+  await v.answer({ runId: "run-2" })
+  await v.record(2, "hello", "run-2")
+  assert.equal(v.messages().length, 2)
+})
+
+test("the recorded message takes the shown one's place without pulling a reader who scrolled up back down", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.record(1, "earlier", "run-0")
+  const conversation = v.container.querySelector<HTMLElement>(".transcript")!
+  // jsdom lays nothing out, so the conversation is given a height to scroll in.
+  Object.defineProperties(conversation, { scrollHeight: { value: 2000 }, clientHeight: { value: 500 } })
+  await v.type("hello")
+  await v.send()
+  assert.equal(conversation.scrollTop, 2000, "a message just sent is gone to")
+  await act(() => {
+    conversation.scrollTop = 300
+    conversation.dispatchEvent(new v.window.Event("scroll", { bubbles: true }))
+  })
+  await v.answer({ runId: "run-1" })
+  await v.record(2, "hello", "run-1")
+  assert.equal(v.messages().length, 2)
+  assert.equal(conversation.scrollTop, 300)
+  // A second message sent while the first is still only shown is new too, and is gone to.
+  await v.type("one")
+  await v.send()
+  await v.answer({ runId: "run-2" })
+  await act(async () => {
+    conversation.scrollTop = 300
+    conversation.dispatchEvent(new v.window.Event("scroll", { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 5))
+  })
+  await v.type("two")
+  await v.send()
+  assert.equal(v.messages().length, 4)
+  assert.equal(conversation.scrollTop, 2000)
+})
+
+test("a recorded message that arrives before the server's answer takes the shown one's place at once", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.record(1, "earlier", "run-0")
+  await v.type("hello")
+  await v.send()
+  assert.equal(v.messages().length, 2)
+  // A message from Slack in the same moment is someone else's and leaves the shown one where it is.
+  await v.record(2, "from Slack", "run-s", { source: { kind: "slack" } })
+  assert.equal(v.messages().length, 3)
+  await v.record(3, "hello", "run-1")
+  assert.equal(v.messages().length, 3)
+  await v.answer({ runId: "run-1" })
+  assert.equal(v.messages().length, 3)
+  assert.deepEqual(v.draft.get().sends, [])
+})
+
+test("a send that fails takes its message out of the conversation and puts the words and files back, with the error", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.type("with file")
+  await v.attach()
+  await v.send()
+  await v.finishUpload()
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [1, "", 0])
+  // Words written while it was on its way stay, after the ones that come back.
+  await v.type("and more")
+  await v.refuse("The server is busy.")
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [0, "with file\nand more", 1])
+  assert.equal(v.alert(), "The server is busy.")
+  // Sending again uses the file that is already uploaded.
+  await v.send()
+  assert.deepEqual(v.submit.mock.calls[1].arguments[2]?.uploadIds, ["file-a"])
+  await v.answer({ runId: "run-1" })
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [1, "", 0])
+})
+
+test("words written while a message's files upload stay in the composer when it is sent", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.type("with file")
+  await v.attach()
+  await v.send()
+  await v.type("with file and one more thing")
+  await v.finishUpload()
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [1, "with file and one more thing", 0])
+  assert.equal(v.submit.mock.calls[0].arguments[0], "with file")
+  await v.refuse("The server is busy.")
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [0, "with file and one more thing", 1])
+})
+
+test("an answer that names no run leaves nothing to wait for, so the shown message goes", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.type("hello")
+  await v.send()
+  assert.equal(v.messages().length, 1)
+  await v.answer()
+  assert.deepEqual([v.messages().length, v.text(), v.draft.get().sends.length], [0, "", 0])
+})
+
+test("a message sent while a turn is running shows at once, and gives way to the recorded one whether it was queued or steered in", async t => {
+  const v = await sendScenario(t)
+  const queued = [{ id: "run-q" }]
+  await v.open({ ...v.a, status: "running" }, { queuesFollowUps: true, activeRunId: "run-a", followUpRuns: queued, runningRunId: "run-a" })
+  await v.record(1, "first", "run-a")
+  await v.type("second")
+  await v.send()
+  assert.equal(v.messages().length, 2)
+  await v.answer({ runId: "run-q" })
+  await v.record(2, "second", "run-q")
+  assert.equal(v.messages().length, 2)
+  assert.match(v.container.querySelector(".transcript .queue-badge")?.textContent ?? "", /Queued · 1 of 1/)
+  // A steered message is recorded under the run that was already going, so it is known by coming after the tap.
+  await v.type("third")
+  await v.send()
+  assert.equal(v.messages().length, 3)
+  await v.answer({ runId: "run-a" })
+  assert.equal(v.messages().length, 3)
+  await v.record(3, "third", "run-a", { steered: true })
+  assert.equal(v.messages().length, 3)
+  assert.deepEqual(v.draft.get().sends, [])
+})
+
+test("Home, a command and a teammate's session keep their words until the server has answered", async t => {
+  const v = await sendScenario(t)
+  await v.render(false, null, [], undefined, [], { composerDraft: v.draft, onSubmitPrompt: v.submit })
+  await v.type("start something")
+  await v.send()
+  assert.equal(v.text(), "start something")
+  assert.deepEqual(v.draft.get().sends, [])
+  await v.answer()
+  assert.equal(v.text(), "")
+  await v.open({ ...v.a, sharedBy: "Sam" })
+  await v.type("for Sam")
+  await v.send()
+  assert.deepEqual([v.text(), v.messages().length], ["for Sam", 0])
+  await v.answer()
+  assert.equal(v.text(), "")
+  await v.open(v.b)
+  await v.type("!help")
+  await v.send()
+  assert.deepEqual([v.text(), v.messages().length], ["!help", 0])
+  await v.answer()
+})
+
+test("a bot chat and a session started in Slack show a sent message at the tap like any other", async t => {
+  const { bot, chat } = botChat()
+  const v = await sendScenario(t)
+  await v.open(chat(bot.ownerId))
+  await v.type("to the bot")
+  await v.send()
+  assert.deepEqual([v.text(), v.messages().length], ["", 1])
+  await v.answer({ runId: "run-1" })
+  await v.record(1, "to the bot", "run-1")
+  assert.equal(v.messages().length, 1)
+  await v.open(v.b, { slackDestination: "#general" })
+  await v.record(2, "from the thread", "run-s", { source: { kind: "slack" } })
+  await v.type("from the web")
+  await v.send()
+  assert.deepEqual([v.text(), v.messages().length], ["", 2])
+  await v.answer({ runId: "run-2" })
+  await v.record(3, "from the web", "run-2")
+  assert.equal(v.messages().length, 2)
+})
+
+test("a send that fails while its page is hidden has its words back in the mention editor when the page is shown", async t => {
+  const v = await mentionScenario(t)
+  const draft = new ComposerDraft()
+  draft.setMessage({ text: "keep this", mentions: [] })
+  let refuse!: (error: Error) => void
+  const submit = t.mock.fn(() => new Promise<void>((_resolve, reject) => { refuse = reject }))
+  await act(() => v.preloadPromptInput())
+  const draw = () => v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft, onSubmitPrompt: submit })
+  await draw()
+  await v.send()
+  v.show("hidden")
+  await draw()
+  await act(async () => refuse(new Error("No connection.")))
+  v.show("visible")
+  await draw()
+  assert.equal(v.form().querySelector<HTMLElement>("[contenteditable]")?.textContent, "keep this")
+  assert.equal(draft.get().message.text, "keep this")
+})
+
+test("a failed send puts its words back in the mention editor", async t => {
+  const v = await mentionScenario(t)
+  const draft = new ComposerDraft()
+  draft.setMessage({ text: "ask @github now", mentions: [{ kind: "connector", name: "github", start: 4 }] })
+  let refuse!: (error: Error) => void
+  const submit = t.mock.fn(() => new Promise<void>((_resolve, reject) => { refuse = reject }))
+  await act(() => v.preloadPromptInput())
+  await v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft, onSubmitPrompt: submit })
+  const editor = v.form().querySelector<HTMLElement>("[contenteditable]")!
+  // The editor draws a mention as its name beside an icon.
+  assert.equal(editor.textContent, "ask github now")
+  await v.send()
+  assert.equal(editor.textContent, "")
+  assert.equal(v.container.querySelectorAll(".transcript .user-message").length, 1)
+  await act(async () => refuse(new Error("No connection.")))
+  assert.equal(editor.textContent, "ask github now")
+  assert.deepEqual(draft.get().message, { text: "ask @github now", mentions: [{ kind: "connector", name: "github", start: 4 }] })
+  assert.equal(v.container.querySelectorAll(".transcript .user-message").length, 0)
+  assert.equal(v.alert(), "No connection.")
+})
 
 test("each session keeps its own unsent text and files while another is open", async t => {
   const v = await draftScenario(t)

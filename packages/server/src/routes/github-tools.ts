@@ -4,7 +4,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { trace } from "@opentelemetry/api"
 import { GIT_PUSH_MISSING_OBJECTS_GUIDANCE, GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
 import { z } from "zod"
-import { GitHubAccessError, GitHubApiError, GitHubAppPermissionDenial, GitHubToolGuidanceError, githubAppPermissionError, formatAcceptedPermissions, githubHttpFailureStatus, githubRejectedFields, githubUpstreamErrors, isGitHubAppPermissionResponse, type GitHubAccess } from "../github.js"
+import { GitHubAccessError, GitHubApiError, GitHubAppPermissionDenial, GitHubToolGuidanceError, githubAppPermissionError, formatAcceptedPermissions, githubHttpFailureStatus, githubRateLimit, githubRateLimitHint, githubRejectedFields, githubUpstreamErrors, isGitHubAppPermissionResponse, type GitHubAccess } from "../github.js"
 import type { Store } from "../db/store.js"
 import { reportGitHubPermissionDenial, withGitHubPermissionDenials } from "../github-permission-denials.js"
 
@@ -130,6 +130,7 @@ export function githubToolFailure(action: GitHubToolAction, error: unknown) {
   if (error instanceof GitHubApiError && error.rejectedFields && (reason === "invalid_arguments" || reason === "validation_failed")) {
     hint = `${hint ?? ""} Rejected: ${error.rejectedFields}.`.trimStart()
   }
+  if (error instanceof GitHubApiError && reason === "rate_limited" && hint) hint = githubRateLimitHint(error.rateLimit, hint)
   return githubToolErrorResult(action, reason, status, hint)
 }
 
@@ -312,6 +313,7 @@ export async function readApiJson<T = unknown>(response: Response, requiredPermi
     if (error instanceof GitHubApiError) {
       error.rejectedFields = githubRejectedFields(parsed)
       error.upstreamErrors = githubUpstreamErrors(parsed)
+      error.rateLimit = githubRateLimit(response, detail)
     }
     if (response.status === 403) upstreamDenials.set(error, { detail, accepted })
     throw error
