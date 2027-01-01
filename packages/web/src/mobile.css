@@ -138,25 +138,22 @@
     .conversation .topbar > * { pointer-events: auto; }
     .conversation .workspace > .chat { margin-top: -60px; }
     .chat > :first-child:not(.transcript-wrap) { margin-top: 68px; }
-    /* The title piece is always 44px: the title on top, then one line that never wraps. On that line the state keeps
-       its full width and everything else shortens, so the row keeps its height and nothing is pushed out of sight. */
-    .session-heading { position: relative; flex: 1 1 0; flex-wrap: nowrap; align-items: flex-end; gap: 8px; height: 44px; padding: 0 16px 4px; border-radius: 22px; }
+    /* The title piece is always 44px and clips what it cannot fit: the title on top, then one line that never wraps.
+       On that line the state gives way last, after the crumb and the setup have shortened. */
+    .session-heading { position: relative; flex: 1 1 0; flex-wrap: nowrap; align-items: flex-end; gap: 8px; height: 44px; overflow: hidden; padding: 0 16px 4px; border-radius: 22px; }
     .session-heading h1 { position: absolute; top: 3px; right: 16px; left: 16px; font-size: 15px; line-height: 20px; }
-    .session-heading:not(:has(> :not(h1, [data-status=idle], .crumb-separator, .stream-status))) h1 { top: 11px; }
+    .session-heading:not(:has(> :not(h1, [data-status=idle], .crumb-separator))) h1 { top: 11px; }
     .session-heading > :not(h1) { font-size: 12px; line-height: 16px; }
-    .session-heading > :not(h1, .session-status, .stream-status) { flex: 0 1 auto; min-width: 0; max-width: none; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .session-heading > :not(h1, .stream-status) { flex: 0 100 auto; min-width: 0; max-width: none; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .session-heading > .session-status { flex-shrink: 1; }
     .session-heading > .session-setup { display: flex; align-items: center; gap: 5px; order: 1; color: var(--ui-muted); }
     .session-setup > :first-child { flex: none; }
     .session-setup > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .session-heading:has(.parent-crumb, .session-channel, .bot-owner) > .session-setup, .session-heading > .crumb-separator { display: none; }
-    /* A lost connection is its own piece under the title, so its Reconnect button is never cut off. */
-    .session-heading > .stream-status {
-      position: absolute; top: 50px; left: 0; min-height: 32px; padding: 0 12px; border: 1px solid var(--ui-border); border-radius: 16px;
-      background: var(--ui-background); box-shadow: 0 6px 20px -10px rgb(0 0 0 / .45); font-size: 13px;
-    }
-    .session-heading > .stream-status button { min-height: 28px; margin-right: -8px; border-radius: 14px; }
-    /* Alerts start under that piece while it shows. A session kept mounted behind another page is hidden inline and does not count. */
-    .main:has(> .conversation:not([style*="display: none"]) .stream-status) :is(.app-alerts, .action-toast) { top: 100px; }
+    /* A lost connection takes the whole second line. Reconnect comes first, so a narrow piece cuts the word after it, never the button. */
+    .session-heading:has(> .stream-status) > :not(h1, .stream-status) { display: none; }
+    .session-heading > .stream-status { flex: 0 1 auto; min-width: 0; overflow: hidden; }
+    .session-heading > .stream-status button { order: -1; flex: none; padding: 0 8px; line-height: 14px; }
     .header-controls { flex: none; flex-wrap: nowrap; gap: 0; height: 44px; border-radius: 22px; }
     .header-controls:empty { display: none; }
     .header-controls .session-toggles { margin: 0; }

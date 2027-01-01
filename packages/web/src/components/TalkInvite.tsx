@@ -38,7 +38,10 @@ export function useTalkInvite(talk: Talk | undefined, speech: Speech, accountId 
 function TalkInvite({ onStart, onClose }: { onStart: () => void; onClose: () => void }) {
   // The invitation leaves the page on either press, so the keyboard moves to the Talk button it was about.
   const leave = (then: () => void) => (event: React.MouseEvent<HTMLButtonElement>) => {
-    event.currentTarget.closest(".home")?.querySelector<HTMLElement>(":scope > .talk-button")?.focus()
+    const home = event.currentTarget.closest(".home")
+    // On a phone Talk sits in the composer, so that is where the keyboard goes.
+    const button = home?.querySelector<HTMLElement>(":scope > .talk-button") ?? home?.querySelector<HTMLElement>(".composer-talk")
+    button?.focus()
     then()
   }
   return (
