@@ -36,7 +36,8 @@ async function seed() {
   await tool("s-admin", "mcp__litellm__linear-get_issue")
   // The same call is stored again when its details update.
   await tool("s-admin", "mcp__litellm__linear-get_issue", { callId: "call-2" })
-  await tool("s-admin", "mcp__litellm__google-drive-search")
+  await tool("s-admin", "mcp__litellm__google_drive-search")
+  await tool("s-admin", "Computer · browser")
   await tool("s-admin", "mcp__moyai__open_pull_request")
   await tool("s-admin", "Bash")
   // A transcript copied from another session is not this session's usage.
@@ -58,8 +59,7 @@ async function seed() {
 
 const servers = async () => [
   { id: "srv-1", name: "Linear", logoUrl: "https://gateway.example/linear.svg" },
-  { id: "srv-2", name: "google-drive" },
-  { id: "srv-3", name: "google" },
+  { id: "srv-2", name: "Google Drive" },
 ]
 
 describe("mcpServerOfTool", () => {
@@ -74,12 +74,22 @@ describe("mcpServerOfTool", () => {
     }
   })
 
-  it("prefers the longest listed server name, so hyphenated servers stay whole", async () => {
+  it("reads the names the runner saves for computer calls and the dot spelling", () => {
+    const computer = { id: "computer", name: "Computer", source: "builtin" }
+    for (const name of ["Computer · browser", "Computer · request_handoff", "Computer", "mcp__computer__capture"]) {
+      assert.deepEqual(mcpServerOfTool(name), computer, name)
+    }
+    assert.deepEqual(mcpServerOfTool("skills · load_skill"), { id: "skills", name: "Skills", source: "builtin" })
+    assert.equal(mcpServerOfTool("Notes · draft"), undefined)
+  })
+
+  it("groups by the tool name alone, and takes only the name and logo from the viewer's gateway list", async () => {
     const known = await servers()
-    assert.deepEqual(mcpServerOfTool("mcp__litellm__google-drive-search", known), { id: "google-drive", name: "google-drive", source: "gateway" })
     assert.deepEqual(mcpServerOfTool("mcp__litellm__linear-get_issue", known), {
       id: "linear", name: "Linear", source: "gateway", logoUrl: "https://gateway.example/linear.svg",
     })
+    assert.deepEqual(mcpServerOfTool("mcp__litellm__google_drive-search-all", known), { id: "google_drive", name: "Google Drive", source: "gateway" })
+    assert.equal(mcpServerOfTool("mcp__litellm__google_drive-search-all")?.id, "google_drive")
   })
 })
 
@@ -103,11 +113,12 @@ describe("UsageAnalyticsService MCP and skill rankings", () => {
     assert.deepEqual(report.mcps.map(row => [row.name, row.source, row.callsCount, row.sessionsCount, row.usersCount]), [
       ["Linear", "gateway", 3, 2, 2],
       ["Moyai GitHub tools", "builtin", 2, 2, 2],
-      ["google-drive", "gateway", 1, 1, 1],
+      ["Computer", "builtin", 1, 1, 1],
+      ["Google Drive", "gateway", 1, 1, 1],
       ["LiteLLM", "gateway", 1, 1, 1],
     ])
     assert.equal(report.mcps[0].logoUrl, "https://gateway.example/linear.svg")
-    assert.equal(report.mcps[0].shareOfCalls, 3 / 7)
+    assert.equal(report.mcps[0].shareOfCalls, 3 / 8)
     assert.ok(Math.abs(report.mcps.reduce((sum, row) => sum + row.shareOfCalls, 0) - 1) < 1e-9)
 
     assert.deepEqual(report.skills.map(row => [row.name, row.callsCount, row.sessionsCount, row.usersCount, row.shareOfCalls]), [
@@ -141,7 +152,13 @@ describe("UsageAnalyticsService MCP and skill rankings", () => {
   it("still ranks when the gateway's connector list is unavailable", async () => {
     const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, undefined, async () => { throw new Error("gateway down") })
     const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false })
-    assert.deepEqual(report.mcps.map(row => [row.id, row.callsCount]), [["linear", 3], ["moyai", 2], ["google", 1], ["litellm", 1]])
+    const listed = await new UsageAnalyticsService(await seed(), noSpend, () => NOW, undefined, servers)
+      .getUsage(admin, { days: 7, scope: "all", refresh: false })
+    const counts = (rows: typeof report.mcps) => rows.map(row => [row.id, row.callsCount, row.sessionsCount, row.shareOfCalls])
+    assert.deepEqual(counts(report.mcps), counts(listed.mcps), "every viewer gets the same groups and counts")
+    assert.deepEqual(report.mcps.map(row => [row.id, row.name]), [
+      ["linear", "linear"], ["moyai", "Moyai GitHub tools"], ["computer", "Computer"], ["google_drive", "google_drive"], ["litellm", "LiteLLM"],
+    ])
   })
 
   it("counts one person once across their sign-in IDs", async () => {
@@ -155,7 +172,7 @@ describe("UsageAnalyticsService MCP and skill rankings", () => {
     const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false })
     assert.deepEqual(report.mcps.find(row => row.id === "linear"), {
       id: "linear", name: "Linear", source: "gateway", logoUrl: "https://gateway.example/linear.svg",
-      callsCount: 3, sessionsCount: 2, usersCount: 1, shareOfCalls: 3 / 7,
+      callsCount: 3, sessionsCount: 2, usersCount: 1, shareOfCalls: 3 / 8,
     })
   })
 })

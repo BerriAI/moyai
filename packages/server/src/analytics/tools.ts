@@ -36,11 +36,16 @@ const prefixOf = (name: string) => name.trim().replace(/\s+/g, "_").toLowerCase(
 
 /**
  * Which MCP server a stored tool call name belongs to. Harnesses spell MCP tools
- * `mcp__server__tool` or `server: tool`. Anything else is the harness's own tool.
+ * `mcp__server__tool`, `server: tool` or `server · tool`, and the runner saves computer
+ * calls as `Computer · tool`. Anything else is the harness's own tool.
+ *
+ * The server comes from the tool name alone, so every viewer gets the same groups and
+ * counts. `servers`, the viewer's gateway list, only supplies a display name and a logo.
  */
 export function mcpServerOfTool(toolName: string, servers: readonly KnownServer[] = []): McpToolUse | undefined {
+  if (toolName === "Computer") return { id: "computer", name: BUILTIN_SERVERS.computer, source: "builtin" }
   const native = /^mcp__([A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*)__(\S+)$/.exec(toolName)
-  const titled = native ? undefined : /^([a-z][a-z0-9_]*): ([A-Za-z0-9_.-]+)$/.exec(toolName)
+  const titled = native ? undefined : /^([A-Za-z][A-Za-z0-9_]*)(?:: | · )([A-Za-z0-9_.-]+)$/.exec(toolName)
   const namespace = (native ?? titled)?.[1].toLowerCase()
   const tool = (native ?? titled)?.[2]
   if (!namespace || !tool) return
@@ -50,15 +55,12 @@ export function mcpServerOfTool(toolName: string, servers: readonly KnownServer[
     if (!builtin && !native) return
     return { id: namespace, name: builtin ?? namespace, source: "builtin" }
   }
-  const lower = tool.toLowerCase()
-  // Server names may contain hyphens, so prefer the longest listed server the tool name starts with.
-  const known = servers
-    .filter(server => lower.startsWith(prefixOf(server.name) + "-"))
-    .sort((a, b) => b.name.length - a.name.length)[0]
-  if (known) return { id: prefixOf(known.name), name: known.name, source: "gateway", ...(known.logoUrl ? { logoUrl: known.logoUrl } : {}) }
+  // The gateway joins server and tool with a hyphen. Splitting at the first one keeps the groups the same for every viewer.
   const dash = tool.indexOf("-")
   if (dash <= 0) return { ...GATEWAY_OWN, source: "gateway" }
-  return { id: lower.slice(0, dash), name: tool.slice(0, dash), source: "gateway" }
+  const id = tool.slice(0, dash).toLowerCase()
+  const known = servers.find(server => prefixOf(server.name) === id)
+  return { id, name: known?.name ?? tool.slice(0, dash), source: "gateway", ...(known?.logoUrl ? { logoUrl: known.logoUrl } : {}) }
 }
 
 interface Bucket extends Omit<UsageAnalyticsToolRow, "sessionsCount" | "usersCount" | "shareOfCalls"> {
