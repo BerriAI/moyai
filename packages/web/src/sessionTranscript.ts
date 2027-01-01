@@ -239,17 +239,19 @@ export class SessionTranscriptCache {
  * The menu's row for a session whose remembered transcript can be shown before its metadata loads: a current copy
  * of a person's own session. Bot chats and sessions someone else shared carry fields only that metadata has, a
  * session waiting on an approval is shown together with the request, and a Slack conversation is only whole
- * once its thread has been read.
+ * once its thread has been read. A link to one of its approvals waits too, whatever the row says: the row can
+ * be behind, and the view would otherwise open without the request the link points at and ask for it again.
  */
 export function rememberedSessionRow<S extends Pick<Session, "id" | "userId" | "botId" | "isBotChat" | "status">>(
   sessions: readonly S[],
   id: string,
   accountId: string | undefined,
   slack: boolean,
+  approvalLinked = false,
 ): S | undefined {
   const row = sessions.find(session => session.id === id)
   return row && row.userId === accountId && !row.botId && !row.isBotChat && row.status !== "waiting_approval"
-    && !slack ? row : undefined
+    && !slack && !approvalLinked ? row : undefined
 }
 
 /**
@@ -620,11 +622,16 @@ export async function refreshSessionSnapshot<D>(
   if (isCurrent()) applySessionRevision(revision, applied, () => apply(detail, revision))
 }
 
+/** Marks a choice made on a session shown before its metadata, in the place of that metadata's key. */
+const EARLY = "before the answer"
+
 /**
  * Adopt the model on a harness change, preserving local model picks on ordinary
  * refreshes. Bot chats also persist model-only changes immediately.
  * The caller clears `initialized` when leaving to no session, and when it shows
  * a session before its metadata so that the metadata makes the first choice.
+ * A choice made by hand in that gap stands: a model as long as the session runs the harness it was picked for,
+ * and a harness whatever the metadata names, since the person chose it over the one shown.
  */
 export function initializeSessionChoice(
   initialized: { current: string | null },
@@ -632,20 +639,27 @@ export function initializeSessionChoice(
   setChoice: (choice: { harnessId: string; modelId: string }) => void,
 ) {
   const key = JSON.stringify([session.id, session.harnessId])
-  if (initialized.current === key && !session.isBotChat) return
+  const kept = [key, JSON.stringify([session.id, session.harnessId, EARLY]), JSON.stringify([session.id, null, EARLY])]
+    .includes(initialized.current ?? "")
   initialized.current = key
+  if (kept && !session.isBotChat) return
   setChoice({ harnessId: session.harnessId, modelId: session.modelId })
 }
 
 /**
- * A harness or model picked by hand on a session shown before its metadata stands when the metadata arrives:
- * the session as shown becomes the starting point, as the loaded one is for a pick made later.
+ * A harness or model picked by hand on a session shown before its metadata stands when the metadata arrives.
+ * `harnessPicked` says the harness itself was chosen, which then holds even when the row that was shown turns
+ * out to be behind on the harness. A session that has its metadata is left alone.
  */
 export function keepSessionChoice(
   initialized: { current: string | null },
   shown: { id: string; harnessId: string } | null | undefined,
+  harnessPicked = false,
 ) {
-  if (initialized.current === null && shown) initialized.current = JSON.stringify([shown.id, shown.harnessId])
+  if (!shown) return
+  const model = JSON.stringify([shown.id, shown.harnessId, EARLY]), harness = JSON.stringify([shown.id, null, EARLY])
+  if (initialized.current === null) initialized.current = harnessPicked ? harness : model
+  else if (harnessPicked && initialized.current === model) initialized.current = harness
 }
 
 /**

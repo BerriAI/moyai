@@ -78,6 +78,9 @@ async function openApp(t: TestContext) {
   const server = {
     sessions: [sessionRow("one"), sessionRow("two")] as Session[],
     detail: sessionRow("one") as Session,
+    /** The second session as its own request answers, and a hold on that answer while a revisit waits for it. */
+    two: sessionRow("two") as Session,
+    hold: undefined as Promise<void> | undefined,
     runs: [] as Run[],
     gatewayConnected: false,
     profiles: {} as Record<string, { harnessId: string; modelId: string }>,
@@ -96,7 +99,8 @@ async function openApp(t: TestContext) {
     if (path === "/api/me") return { user: { id: "alex", name: "Alex", email: "alex@example.com", role: "member" }, skillsEnabled: false, gatewayConnected: server.gatewayConnected }
     if (path === "/api/sessions") return { sessions: server.sessions, folders: [] }
     if (path === "/api/sessions/one") return { session: server.detail, events, runs: server.runs, approvals: [] }
-    if (path === "/api/sessions/two") return { session: sessionRow("two"), events: [], runs: [], approvals: [] }
+    if (path === "/api/sessions/two") return { session: server.two, events: [], runs: [], approvals: [] }
+    if (path === "/api/sessions/two/messages") return { run: null }
     if (path === "/api/harnesses") return {
       harnesses: [HarnessEntrySchema.parse({ id: "claude-code", slug: "claude-code", name: "Claude Code", version: "1", command: "claude", capabilities: {} })],
       defaults: { harnessId: "claude-code", modelId: "test-model" }, queuesFollowUps: true,
@@ -117,6 +121,7 @@ async function openApp(t: TestContext) {
     const rows = url.pathname === "/api/sessions" && method === "GET" ? url.searchParams.get("ids")?.split(",") : undefined
     // The server answers with the person's own rows only, never one a teammate shared.
     const body = rows ? { partial: true, sessions: server.sessions.filter(session => rows.includes(session.id) && !session.sharedBy) } : answer(url.pathname, method)
+    if (url.pathname === "/api/sessions/two" && url.searchParams.has("metadataOnly")) await server.hold
     return new Response(JSON.stringify(body ?? { error: "Not found" }), { status: body ? 200 : 404, headers: { "content-type": "application/json" } })
   }
   const streams: { url: string; onmessage?: (message: { data: string }) => void; closed: boolean }[] = []
@@ -423,6 +428,41 @@ test("the app redraws only what an event changed", async t => {
     server.sessions = mine
     await drawn(() => push("/api/sessions/stream", { changed: "all" }))
     await until(() => !listed(/Sam's second session/))
+  })
+
+  await t.test("a saved task started while a revisited session waits for its answer names no model the list row brought", async () => {
+    const go = (path: string) => drawn(() => {
+      window.history.pushState({}, "", path)
+      window.dispatchEvent(new window.PopStateEvent("popstate"))
+    })
+    const start = () => [...page.querySelectorAll<HTMLButtonElement>(".backlog-draft button")].find(button => button.textContent === "Start task")
+    const task = (extra: object = {}) => sessionRow("two", { latestEventSeq: 0, backlogDraft: { content: "Write the release notes" }, ...extra })
+    const rows = (two: Session) => [...server.sessions.filter(session => session.id !== "two"), two]
+    server.two = task()
+    server.sessions = rows(task())
+    await drawn(refreshList)
+    // A first visit reads the session whole, and leaving keeps its (empty) transcript.
+    await go("/sessions/two")
+    for (let tries = 0; tries < 50 && !start(); tries++) await drawn(() => {})
+    assert.ok(start(), "the saved task offers to start")
+    await go("/sessions/one")
+    // The list row falls behind: it names a model the session is no longer on.
+    server.sessions = rows(task({ modelId: "row-model" }))
+    await drawn(refreshList)
+    let answer!: () => void
+    server.hold = new Promise(resolve => { answer = resolve })
+    server.requests.length = 0
+    await go("/sessions/two")
+    for (let tries = 0; tries < 50 && !start(); tries++) await drawn(() => {})
+    assert.ok(start(), "the kept session is on screen before its answer")
+    assert.ok(server.requests.some(request => request.path === "/api/sessions/two" && request.query.includes("metadataOnly")), "and its answer is still out")
+    await drawn(() => start()!.click())
+    const sent = server.requests.find(request => request.method === "POST" && request.path === "/api/sessions/two/messages")
+    assert.ok(sent, "the task was started")
+    assert.equal((sent.body as { modelId?: string }).modelId, undefined, "the server keeps the session's own model")
+    answer()
+    server.hold = undefined
+    await drawn(() => {})
   })
 
   await t.test("a memoized component handed new handlers is not drawn again, and the one it holds runs the newest on screen", async () => {
