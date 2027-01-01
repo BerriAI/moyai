@@ -52,11 +52,24 @@ describe("plugin routes", () => {
     const installer = new PluginHost(store, { allowSource: () => true })
     const good = makePluginRepo({
       "moyai-plugin.yaml": pluginManifest("good"),
-      "index.mjs": "export default () => { globalThis.__moyaiRouteTestRuns = (globalThis.__moyaiRouteTestRuns ?? 0) + 1 }\n",
+      "index.mjs": `export default moyai => {
+        globalThis.__moyaiRouteTestRuns = (globalThis.__moyaiRouteTestRuns ?? 0) + 1
+        moyai.trigger({
+          id: "good-ping",
+          routes: app => { app.get("/api/good-ping", async () => ({ pong: true })) },
+          start: () => { globalThis.__moyaiRouteTestStarted = true },
+        })
+      }\n`,
     })
     await installer.install({ repoUrl: good.url }, "admin-1")
     const broken = await installer.install(
-      { repoUrl: makePluginRepo({ "moyai-plugin.yaml": pluginManifest("broken"), "index.mjs": "throw new Error('boom')\n" }).url },
+      {
+        repoUrl: makePluginRepo({
+          "moyai-plugin.yaml": pluginManifest("broken"),
+          // Registers a trigger, then fails: the trigger must not be kept.
+          "index.mjs": "export default moyai => { moyai.trigger({ id: 'broken-ping', routes: app => { app.get('/api/broken-ping', async () => ({})) } }); throw new Error('boom') }\n",
+        }).url,
+      },
       "admin-1",
     )
 
@@ -65,11 +78,17 @@ describe("plugin routes", () => {
     console.warn = (...args: unknown[]) => warnings.push(args.join(" "))
     t.after(() => { console.warn = warn })
     const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
-    const server = await createServer({ config, store, sandboxes, storage, installedPlugins: new PluginHost(store, { allowSource: () => true }) })
+    const server = await createServer({ config, store, sandboxes, storage, allowPluginSource: () => true })
     t.after(() => server.close())
     assert.ok(warnings.includes("Moyai plugin 'broken' was skipped: boom"), warnings.join("\n"))
     assert.equal((globalThis as { __moyaiRouteTestRuns?: number }).__moyaiRouteTestRuns, 1)
     assert.equal((await server.app.inject({ url: "/api/health" })).statusCode, 200)
+    // The installed plugin registered through the same host as the built-in automations plugin.
+    assert.deepEqual((await server.app.inject({ url: "/api/good-ping" })).json(), { pong: true })
+    assert.equal((await server.app.inject({ url: "/api/broken-ping" })).statusCode, 404)
+    assert.equal((globalThis as { __moyaiRouteTestStarted?: boolean }).__moyaiRouteTestStarted, undefined)
+    await server.plugins.start()
+    assert.equal((globalThis as { __moyaiRouteTestStarted?: boolean }).__moyaiRouteTestStarted, true)
 
     const url = "/api/admin/plugins"
     const listed = await server.app.inject({ url })

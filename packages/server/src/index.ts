@@ -113,8 +113,8 @@ export interface ServerDeps {
   /** Original provider environment, delegated only to explicitly selected local existing agents. */
   localHarnessEnv?: Record<string, string>
   sandboxes?: SandboxProvider
-  /** Tests pass a host that allows local repositories. */
-  installedPlugins?: InstalledPlugins
+  /** Tests allow local repositories. Deployments use MOYAI_PLUGIN_SOURCES. */
+  allowPluginSource?: (repoUrl: string) => boolean
   storage?: CheckpointStorage
   github?: GitHubAccess
 }
@@ -213,11 +213,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots, runtimeSettings, () => readSandboxPoolsConfig(store))
   const sandboxRegistry = new SandboxRegistry(store)
   await sandboxRegistry.load().catch(() => {})
-  // Off unless the operator set MOYAI_PLUGIN_SOURCES and an admin installed a plugin. A broken plugin is skipped, never fatal.
-  const installedPlugins = deps.installedPlugins ?? new InstalledPlugins(store, {
-    allowSource: repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl),
-  })
-  await installedPlugins.loadAll()
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings, gatewayOptions)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const workloadIdentity = createWorkloadIdentity(config, store)
@@ -407,7 +402,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerTalkRoutes(app, config, store, gateway)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
-  registerPluginRoutes(app, config, installedPlugins)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
   if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
     gateway.botKnowledge = new BotKnowledge(store, botSettings, gatewayLogin)
@@ -448,6 +442,14 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   // Features register through the plugin host. Automations ship with the server and load by default.
   const plugins = createPluginHost(app)
   plugins.load(automations)
+  // Plugins an admin installed from Git register through the same host. There are none unless the operator set
+  // MOYAI_PLUGIN_SOURCES. A broken one is skipped and reported, never fatal, and registers nothing.
+  const installedPlugins = new InstalledPlugins(store, {
+    allowSource: deps.allowPluginSource ?? (repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl)),
+    apiFor: plugin => plugins.scope(plugin.id),
+  })
+  await installedPlugins.loadAll()
+  registerPluginRoutes(app, config, installedPlugins)
   registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {

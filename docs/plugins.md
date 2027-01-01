@@ -46,16 +46,23 @@ entry: index.mjs
 
 The manifest is checked strictly. A missing field, an unknown field, a wrong type, or an entry path that leaves the plugin folder refuses the plugin.
 
-The entry module default-exports a setup function. Moyai calls it once at server start:
+The entry module default-exports a setup function. Moyai calls it once at server start with the plugin API:
 
 ```js
 // index.mjs
 export default async function setup(moyai) {
-  console.log("prompt-check loaded")
+  moyai.trigger({
+    id: "prompt-check-ping",
+    routes: app => { app.get("/api/prompt-check/ping", async () => ({ ok: true })) },
+    start: () => console.log("prompt-check started"),
+    stop: () => console.log("prompt-check stopped"),
+  })
 }
 ```
 
-- `moyai` is the plugin API. It is an empty object today. The hook calls (`moyai.before` and `moyai.after`) arrive with the turn hooks in [#2114](https://github.com/BerriAI/moyai/issues/2114), so a plugin cannot change a turn yet.
+- `moyai.trigger({ id, routes?, start?, stop? })` registers something that starts work without a person asking, such as a schedule or an inbound request. It is the same call the built-in automations plugin uses. A trigger ID can be registered once across all plugins.
+- Nothing a plugin registers takes effect until its setup has finished without an error.
+- The hook calls (`moyai.before` and `moyai.after`) are not in the plugin API yet. They arrive with the turn hooks in [#2114](https://github.com/BerriAI/moyai/issues/2114), so a plugin cannot change a turn yet.
 - Setup may be `async` and has 10 seconds to finish.
 - Moyai does not run `npm install`. Ship an entry that needs no packages, or commit a bundled file.
 - Use `.mjs`, or `.js` with `"type": "module"` in the repository's `package.json`.
