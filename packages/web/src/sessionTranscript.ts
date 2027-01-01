@@ -183,11 +183,30 @@ const MAX_CACHED_TRANSCRIPTS = 2
 // Long agent sessions run to several megabytes of tool output, and they are the ones that cost most to fetch again.
 const MAX_CACHED_TRANSCRIPT_CHARS = 8_000_000
 
+// An event never changes once received, so its size is measured once however often its session is closed.
+const eventSizes = new WeakMap<SessionEvent, number>()
+function eventSize(event: SessionEvent): number {
+  let size = eventSizes.get(event)
+  if (size === undefined) {
+    size = JSON.stringify(event).length
+    eventSizes.set(event, size)
+  }
+  return size
+}
+
 export class SessionTranscriptCache {
   private readonly entries = new Map<string, SessionEvent[]>()
 
-  has(id: string): boolean {
-    return this.entries.has(id)
+  /**
+   * Whether a transcript is kept for a session about to open. It becomes the
+   * newest, so closing the session on screen cannot push it out first.
+   */
+  keep(id: string): boolean {
+    const events = this.entries.get(id)
+    if (!events) return false
+    this.entries.delete(id)
+    this.entries.set(id, events)
+    return true
   }
 
   take(id: string): SessionEvent[] | undefined {
@@ -199,7 +218,7 @@ export class SessionTranscriptCache {
   remember(id: string, events: SessionEvent[]) {
     let size = 0
     for (const event of events) {
-      size += JSON.stringify(event).length
+      size += eventSize(event)
       if (size > MAX_CACHED_TRANSCRIPT_CHARS) return
     }
 

@@ -369,13 +369,27 @@ test("inactive transcripts are bounded without keeping a partial history", () =>
   assert.deepEqual(cache.take("recent"), [event(1)])
 })
 
-test("the cache says whether a transcript is kept without taking it", () => {
+test("a kept transcript about to open is not the one pushed out by closing the session on screen", () => {
   const cache = new SessionTranscriptCache()
-  cache.remember("kept", [event(1)])
-  assert.equal(cache.has("kept"), true)
-  assert.equal(cache.has("unknown"), false)
-  assert.deepEqual(cache.take("kept"), [event(1)])
-  assert.equal(cache.has("kept"), false)
+  cache.remember("a", [event(1)])
+  cache.remember("b", [event(1)])
+  assert.equal(cache.keep("unknown"), false)
+  // The person is on c and presses a, the oldest kept transcript. Closing c then pushes out b, not a.
+  assert.equal(cache.keep("a"), true)
+  cache.remember("c", [event(1)])
+  assert.deepEqual(cache.take("a"), [event(1)])
+  assert.equal(cache.take("b"), undefined)
+  assert.equal(cache.keep("a"), false, "a taken transcript is no longer kept")
+})
+
+test("an event is measured once however often its session is closed", () => {
+  const cache = new SessionTranscriptCache()
+  const big = { ...event(1), payload: { text: "x".repeat(1000) } }
+  let measured = 0
+  Object.defineProperty(big, "toJSON", { enumerable: false, value: () => { measured++; return { id: big.id } } })
+  cache.remember("a", [big])
+  cache.remember("a", cache.take("a")!)
+  assert.equal(measured, 1)
 })
 
 // Each request stays open until the test answers it, and records whether it was aborted.
@@ -478,4 +492,7 @@ test("a list row agrees with an answer that says nothing new, and not with one t
   assert.equal(sessionAgrees(row, { id: "a", status: "idle", title: "Fix it", goal: { state: "active" } }), false)
   assert.equal(sessionAgrees(row, { id: "a", status: "idle", title: "Fix it", botPersonalTools: true }), false)
   assert.equal(sessionAgrees({ ...row, goal: { state: "active" } }, { id: "a", goal: null }), false)
+  // Only what the answer states is compared, so a cleared field has to arrive as null, as the server sends it.
+  assert.equal(sessionAgrees({ ...row, needsYou: "Pick one" }, { id: "a" }), true)
+  assert.equal(sessionAgrees({ ...row, needsYou: "Pick one" }, { id: "a", needsYou: null }), false)
 })

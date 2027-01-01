@@ -657,7 +657,7 @@ test("a checkmark acknowledges anything in Needs you, whatever its state, and a 
   assert.ok(boardTasks(sessions, [], new Set()).every(task => task.column !== "needs_input"))
 })
 
-test("pressing a row announces the session before the click, and a press that becomes a scroll takes it back", async t => {
+test("a row announces its session before the click: a mouse as it presses, a finger as it lifts from a tap", async t => {
   const { JSDOM } = createRequire(import.meta.url)("jsdom")
   const { window } = new JSDOM("<main></main>", { url: "https://moyai.example" })
   t.mock.property(globalThis, "window", window)
@@ -673,17 +673,28 @@ test("pressing a row announces the session before the click, and a press that be
     onDelete() {}, onTogglePin() {}, onAction() {}, onAcknowledge() {},
   }))))
   const row = container.querySelector<HTMLButtonElement>(".sidebar-session-link")!
-  const pointer = (type: string, button = 0) => act(async () => { row.dispatchEvent(new window.MouseEvent(type, { bubbles: true, button })) })
-  await pointer("pointerdown")
+  const pointer = (type: string, pointerType: string, button = 0) => act(async () => {
+    const event = new window.MouseEvent(type, { bubbles: true, button })
+    Object.defineProperty(event, "pointerType", { value: pointerType })
+    row.dispatchEvent(event)
+  })
+  // A mouse press is announced as it goes down, ahead of its click.
+  await pointer("pointerdown", "mouse")
+  await pointer("pointerup", "mouse")
   await act(async () => row.click())
   assert.deepEqual(calls, ["start:first", "open:first"])
   calls.length = 0
-  await pointer("pointerdown")
-  await pointer("pointercancel")
-  assert.deepEqual(calls, ["start:first", "cancel:first"])
-  calls.length = 0
-  await pointer("pointerdown", 2)
+  await pointer("pointerdown", "mouse", 2)
   assert.deepEqual(calls, [], "a right-click asks for the menu, not the session")
+  // A finger going down may be a scroll, which the browser cancels, so only the lift of a tap is announced.
+  await pointer("pointerdown", "touch")
+  await pointer("pointercancel", "touch")
+  assert.deepEqual(calls, ["cancel:first"])
+  calls.length = 0
+  await pointer("pointerdown", "touch")
+  await pointer("pointerup", "touch")
+  await act(async () => row.click())
+  assert.deepEqual(calls, ["start:first", "open:first"])
 })
 
 test("phone rows say how long ago in a few characters", () => {

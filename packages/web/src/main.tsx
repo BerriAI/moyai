@@ -276,7 +276,7 @@ function App({ account, onAccountChange }: {
   const sessionPress = React.useMemo(() => {
     const prefetch = new SessionDetailPrefetch((id: string, signal) => api.getSession(id, false, signal))
     return {
-      start: (id: string) => { if (id !== activeSessionIdRef.current && !transcriptCache.has(id)) prefetch.start(id) },
+      start: (id: string) => { if (id !== activeSessionIdRef.current && !transcriptCache.keep(id)) prefetch.start(id) },
       cancel: (id: string) => prefetch.cancel(id),
       take: (id: string) => prefetch.take(id),
     }
@@ -285,6 +285,8 @@ function App({ account, onAccountChange }: {
   sessionsRef.current = sessions
   // A session whose last load failed shows the error and Retry, not its kept transcript.
   const failedSessionLoad = React.useRef<string | null>(null)
+  const approvalTargetRef = React.useRef(approvalTarget)
+  approvalTargetRef.current = approvalTarget
   const [sessionError, setSessionError] = React.useState("")
   const pinningSessionsRef = React.useRef(new Set<string>())
   const [feedbackNotice, setFeedbackNotice] = React.useState("")
@@ -594,7 +596,9 @@ function App({ account, onAccountChange }: {
       requestFrame: (callback) => requestAnimationFrame(callback),
       cancelFrame: (handle) => cancelAnimationFrame(handle),
       onRemembered: () => {
-        const listed = failedSessionLoad.current === activeSessionId ? undefined : listedSessionToShow(sessionsRef.current, activeSessionId)
+        // A link to an approval waits for the answer, which is what lists the approval it points at.
+        const waits = failedSessionLoad.current === activeSessionId || approvalTargetRef.current?.sessionId === activeSessionId
+        const listed = waits ? undefined : listedSessionToShow(sessionsRef.current, activeSessionId)
         if (!listed) return false
         // The list's row shows the session at once. Runs and approvals are never kept, so they arrive with the request.
         shownFromList.current = listed
@@ -605,7 +609,10 @@ function App({ account, onAccountChange }: {
         return true
       },
       onLoaded: (detail) => {
-        failedSessionLoad.current = null
+        if (failedSessionLoad.current === activeSessionId) failedSessionLoad.current = null
+        // The composer's model comes from the answer whenever the list row shown first was behind it.
+        const shown = shownFromList.current
+        if (shown?.id === detail.session.id && shown.modelId !== detail.session.modelId) initializedSessionSelection.current = null
         setSessionLoadError("")
         applySessionState(detail)
       },

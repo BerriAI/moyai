@@ -53,8 +53,8 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
-- Pressing a session's row asks for that session before the click that opens it, one session at a time. A press that turns into a scroll, moves to another row or is not followed by a click within two seconds stops the request.
-- A conversation kept from a recent visit draws from the list’s row and the kept messages on the frame after the tap, without waiting for the server. Its running state and approvals follow with the server's answer, and a failed answer shows the error and Retry in its place. Bot chats and a teammate's session wait for the answer.
+- A session's row asks for its session ahead of the click that opens it, one session at a time: a mouse as it presses, a finger as it lifts from a tap. A touch that scrolls or holds asks for nothing, and a request no click follows within two seconds is stopped.
+- A conversation kept from a recent visit draws from the list’s row and the kept messages on the frame after the tap, without waiting for the server. Its running state and approvals follow with the server's answer, and a failed answer shows the error and Retry in its place. Bot chats, a teammate's session and a link to an approval wait for the answer. Up to two conversations are kept, each up to about eight million characters.
 - A finished reply is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer replies have taken its place.
 
 ## Navigation
