@@ -1398,6 +1398,9 @@ test("a sent message is known in the conversation by its run and its place, neve
   assert.deepEqual([...recordedSends(early, two)], [["a", 4]])
   assert.deepEqual(unrecordedSends(early, two), [{ ...send("b", 1), after: 4 }])
   assert.equal(unrecordedSends(early, [send("b", 4)]).length, 1)
+  // A send from before the recorded one keeps its place: its own message may only not have arrived yet.
+  assert.deepEqual(unrecordedSends(early, [send("z", 1, "run-late"), send("a", 1, "run-1"), send("b", 1)]),
+    [send("z", 1, "run-late"), { ...send("b", 1), after: 4 }])
   // A message read from a Slack thread has no place of its own and can be drawn last.
   const thread = timeline(said(5, "run-0"))
   const fromSlack = { ...thread, items: [...thread.items, { kind: "message" as const, text: "from Slack", event: { ...said(0, "run-s"), id: "slack" } }] }

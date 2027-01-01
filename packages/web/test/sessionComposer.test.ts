@@ -2450,6 +2450,26 @@ test("a sent message shows in the conversation and leaves the composer at the ta
   assert.equal(v.messages().length, 2)
 })
 
+test("the recorded message takes the shown one's place without pulling a reader who scrolled up back down", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.record(1, "earlier", "run-0")
+  const conversation = v.container.querySelector<HTMLElement>(".transcript")!
+  // jsdom lays nothing out, so the conversation is given a height to scroll in.
+  Object.defineProperties(conversation, { scrollHeight: { value: 2000 }, clientHeight: { value: 500 } })
+  await v.type("hello")
+  await v.send()
+  assert.equal(conversation.scrollTop, 2000, "a message just sent is gone to")
+  await act(() => {
+    conversation.scrollTop = 300
+    conversation.dispatchEvent(new v.window.Event("scroll", { bubbles: true }))
+  })
+  await v.answer({ runId: "run-1" })
+  await v.record(2, "hello", "run-1")
+  assert.equal(v.messages().length, 2)
+  assert.equal(conversation.scrollTop, 300)
+})
+
 test("a recorded message that arrives before the server's answer takes the shown one's place at once", async t => {
   const v = await sendScenario(t)
   await v.open(v.a)

@@ -673,14 +673,20 @@ export function recordedSends(timeline: SessionTimeline, sends: readonly Sent[])
   return recorded
 }
 
-/** The sends to keep showing once the server has named their runs and those recorded are in the conversation. Each
-    one left comes after the recorded ones, so it cannot take a message that was another send's. */
+/** The sends to keep showing once the server has named their runs and those recorded are in the conversation. A send
+    made after a recorded one comes after it in the session too, so it cannot take the message that was the other's.
+    One made before it is left as it was: its own message may only not have arrived yet. */
 export function unrecordedSends<Send extends Sent>(timeline: SessionTimeline, sends: readonly Send[]): readonly Send[] {
   const recorded = recordedSends(timeline, sends)
-  const done = sends.filter(send => send.runId && recorded.has(send.key))
-  if (!done.length) return sends
-  const after = Math.max(...done.map(send => recorded.get(send.key)!))
-  return sends.filter(send => !done.includes(send)).map(send => send.after >= after ? send : { ...send, after })
+  if (!sends.some(send => send.runId && recorded.has(send.key))) return sends
+  let after = 0
+  return sends.flatMap(send => {
+    if (send.runId && recorded.has(send.key)) {
+      after = Math.max(after, recorded.get(send.key)!)
+      return []
+    }
+    return [send.after >= after ? send : { ...send, after }]
+  })
 }
 
 /** The conversation with the messages still on their way to the server at its end. */
@@ -693,7 +699,9 @@ export function withPendingSends(timeline: SessionTimeline, sessionId: string,
     id: `pending-${send.key}`, sessionId, runId: null, seq: Number.MAX_SAFE_INTEGER, kind: "user_message", createdAt: send.at,
     payload: { text: send.text, ...(send.mentions.length && { mentions: send.mentions }), userAuthored: true },
   } }))
-  return { ...timeline, items: [...timeline.items, ...items], lastUserMessageId: items[items.length - 1].event.id }
+  // The conversation goes to a message the person has just sent, and tells one by its place after everything shown
+  // before. These stand after everything, so the recorded message that takes their place is not taken for another.
+  return { ...timeline, items: [...timeline.items, ...items], lastUserMessageId: items[items.length - 1].event.id, latestSeq: Number.MAX_SAFE_INTEGER }
 }
 
 // Text of the newest message the user sent from this UI, for composer recall.
