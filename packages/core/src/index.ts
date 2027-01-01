@@ -4,3 +4,4 @@
 export * from "./gateway/index.js"
 export * from "./harness.js"
 export * from "./hooks.js"
+export * from "./moyai.js"
