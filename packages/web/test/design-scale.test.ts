@@ -32,7 +32,7 @@ const rules: Rule[] = [
 const colourUse = "a --ui-* colour token, or color-mix() of tokens"
 const size = rules[0], weight = rules[1]
 // A colour by name is as fixed as one by number. Only read where a colour can be, so `white-space` is not one.
-const paints = /color|background|border|outline|fill|stroke|shadow|^caret|^accent|decoration/
+const paints = /color|background|border|outline|fill|stroke|shadow|filter|^caret|^accent|decoration/
 const named = /(?<![\w-])(?:white|black|red|green|blue|yellow|orange|purple|pink|gr[ae]y|silver|navy|teal|cyan|magenta|brown|gold|maroon|olive|lime|aqua|fuchsia|indigo|violet|crimson|coral|salmon|tomato|beige|ivory|khaki|lavender|plum|tan|orchid|turquoise|[a-z]+(?:gr[ae]y|blue|green|red|white))(?![\w-])/i
 
 /** Drops var(), calc(), clamp(), min(), max() and env() with everything inside them: what they hold is a token or a deliberate formula. */
@@ -68,7 +68,7 @@ export function findingsIn(file: string, source: string): Finding[] {
       const parts = value.replace(/\/\s*[\d.]+[a-z%]*/g, " ")
       const heavy = /(?<![\w.-])([1-9]\d\d)(?![\w.%-])/.exec(parts)
       const tall = /(?<![\w.-])(\d*\.?\d+)px/.exec(parts)
-      if (heavy && !weight.allowed(Number(heavy[1]), "")) findings.push({ file, line, rule: weight.name, text, use: weight.use })
+      if ((heavy && !weight.allowed(Number(heavy[1]), "")) || /(?<![\w-])(?:bold|bolder|lighter)(?![\w-])/.test(parts)) findings.push({ file, line, rule: weight.name, text, use: weight.use })
       if (tall && !size.allowed(Number(tall[1]), "px")) findings.push({ file, line, rule: size.name, text, use: size.use })
     }
     for (const rule of rules) {
@@ -95,7 +95,7 @@ export function findingsIn(file: string, source: string): Finding[] {
     // One finding for each fixed colour, so a shadow or gradient that already has one cannot quietly gain another.
     const bare = raw.replace(/url\([^)]*\)|"[^"]*"|'[^']*'/g, "")
     let colours = [...bare.matchAll(/#[0-9a-f]{3,8}\b|(?<![\w-])(?:rgba?|hsla?|hwb|lab|lch|oklch|oklab|color)\(/gi)].length
-    if (paints.test(property)) colours += [...withoutFunctions(bare).matchAll(new RegExp(named.source, "gi"))].length
+    if (paints.test(property)) colours += [...bare.matchAll(new RegExp(named.source, "gi"))].length
     for (let count = 0; count < colours; count++) findings.push({ file, line, rule: "colour", text, use: colourUse })
     // `bold` is 700 and the relative words depend on the parent: neither is a step.
     if (property === "font-weight" && /(?<![\w-])(?:bold|bolder|lighter)(?![\w-])/.test(value)) findings.push({ file, line, rule: weight.name, text, use: weight.use })
@@ -155,6 +155,8 @@ test("the scale check reads a stylesheet the way it is written", () => {
   assert.deepEqual(found(".a { background: white; border: 1px solid lightgray; color: lch(50% 40 20); }"), ["colour", "colour", "colour"])
   assert.deepEqual(found(".a { box-shadow: 0 1px 2px #0003, 0 0 0 1px rgb(0 0 0 / .2); }"), ["colour", "colour"])
   assert.deepEqual(found(".a { font-weight: bold; } .b { font-weight: normal; }"), ["font-weight"])
+  assert.deepEqual(found(".a { font: bold var(--ui-text-md)/1.5 var(--ui-font); }"), ["font-weight"])
+  assert.deepEqual(found(".a { color: var(--x, white); filter: drop-shadow(0 1px 2px black); } .b { color: var(--ui-white, var(--ui-foreground)); }"), ["colour", "colour"])
   assert.deepEqual(found(".a { white-space: nowrap; color: transparent; fill: currentColor; background: color-mix(in srgb, var(--ui-accent) 8%, transparent); }"), [])
 })
 
