@@ -16,15 +16,12 @@ import { findDirectoryUser } from "../auth/accounts.js"
 import { reservedParameter, scriptInput, scriptModels } from "../gateway/script-models.js"
 import { scriptTarget } from "../gateway/script-routes.js"
 import { generateImage, ImageError } from "../gateway/images.js"
-import { readGatewayErrorText, sanitizeGatewayError } from "../gateway/errors.js"
-import { isDirectProvider } from "../gateway/identity.js"
-import { gatewayRoot } from "../gateway/url.js"
+import { readGatewayErrorText, sanitizeGatewayError, isDirectProvider, gatewayRoot, withUpstreamRequest } from "@moyai/core"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "../gateway/login.js"
 import { earlyParentContext, extractTraceContext, getActiveRecordingSpan, getTracer, injectTraceHeaders, recordRunTiming, startEarlyParent, withSpan } from "../telemetry.js"
 import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
-import { withUpstreamRequest } from "../gateway/upstream.js"
 import { activeCredentialGrant, automationCreator, revokedDelegatedAutomation } from "../credentials/grants.js"
 import { recordGatewayUse } from "../telemetry/usage.js"
 
@@ -712,6 +709,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           const archive = await gateway.skills.archive(access, input.skill)
           recordGatewayUse(store, "skills")
+          // The durable record of which skill a session loaded. Nothing else stores the name, so this
+          // stays even if the Usage dashboard that reads it changes. A load never fails over it.
+          const name = typeof input.skill === "string" ? input.skill : input.skill.name
+          await store.appendEvent(session.id, run.id, "skill_loaded", { name }).catch(() => {})
           return reply.type("application/zip").send(archive)
         }
 
