@@ -76,6 +76,13 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
 - A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.
 
+## A reply that is streaming
+
+- Only the unfinished end of a reply is parsed when more of it arrives. Blocks that are complete keep their drawn form.
+- What is on screen always equals the text so far parsed once: across open code fences, tables and lists, and once a link or footnote definition arrives. The finished reply is one parsed text.
+- Rows above the reply are not drawn again as it grows.
+- Draws are spaced by what the last one cost, a quarter of a second at most, so a long reply on a slow phone leaves about half of the main thread to touches and typing.
+
 ## Navigation
 
 - The URL is the single source of truth for navigation (active tab, session, and settings section); never mirror route state in React `useState` or hand-roll `window.history` sync.
@@ -84,6 +91,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - SSO redirects and session-expiry bounces save the full in-app route and restore it after sign-in instead of landing on Home.
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.
+
+## Settings
+
+- Profile draws without the code for the Usage dashboard and the Administration sections (Session execution, Harnesses, the AI Gateway model list, Cloud access). Each is its own chunk, fetched when its section is first opened.
+- Once the signed-in page is idle it fetches the Settings code, and open Settings fetches those sections the account can open. A section whose code is already there draws in the same step as the tap, with no loading line.
+- Switching to a section whose code has not arrived says so inside the Settings frame: the section list and the page title stay. Settings opened straight on Usage, Session execution or Harnesses waits for that code behind the loading line already showing and draws once. A link to a section the account may not open lands on Profile without waiting for that section's code.
+- Code fetched ahead of need never reloads the page when the fetch fails. Opening that page later reloads once, as for any missing chunk.
+- Home on a phone builds its session rows when the session list changes, not each time the app draws. It stays mounted behind Settings and Customizations, where each letter typed in a search box draws the app again.
 
 ## Connecting an MCP client
 
@@ -101,6 +116,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Discard drops a recording at any point, including while its words are being written, but not once they are being sent. A dictated Send that the composer would refuse, or that fails, leaves the words in the composer. A recording that ends by itself, from an unplugged microphone or at its length limit, still becomes words.
 - The Talk button sits at the top right of Home and of a person's own session. Bot chats and shared sessions have none. The desktop app has no speech controls until it grants the microphone.
 - A call started on Home continues only in the session its own first request starts. Opening any other session, or leaving for another page such as Settings, ends it and releases the microphone.
+- Safari, and every browser on an iPhone, forgets that the microphone was allowed soon after it is released, and asks again. There the page keeps the microphone between a call or recording and the next, silenced and feeding nothing, so a person is asked once per visit. It is released when the page is hidden, and other browsers release it at once.
 - While a call is up the orb shows Connecting, Listening, Speaking, Working on it, Muted or Microphone is off, with the words being spoken under it. Mute and End take the microphone's place in the composer.
 - A spoken request is sent as the person's message through the usual route and shows in the transcript. "Stop" interrupts the running turn, and the voice says it stopped when the stopped turn arrives, never on its own guess.
 - Every turn that ends during a call is spoken once and in order, whether it was asked aloud or typed, including one that ends while the call is connecting. Turns from before the call are not read out.

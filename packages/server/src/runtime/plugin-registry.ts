@@ -58,7 +58,7 @@ export function pluginGitEnv(env: NodeJS.ProcessEnv = process.env): Record<strin
 // while an install was fetching is always seen, including an install that was removed again.
 const InstalledPluginsSchema = z.object({ plugins: z.array(InstalledMoyaiPluginSchema), revision: z.number().int().nonnegative().default(0) })
 
-export interface PluginHostOptions {
+export interface PluginRegistryOptions {
   sdkVersion?: string
   loader?: GitPluginLoader
   /**
@@ -73,10 +73,14 @@ export interface PluginHostOptions {
 }
 
 /**
- * Keeps the list of Moyai plugins an admin installed and loads them. Nothing is fetched or
- * imported until one is installed. A plugin that fails at any step is skipped and reported.
+ * The record of Moyai plugins an admin installed from Git, and the loader for them. Nothing is
+ * fetched or imported until one is installed. A plugin that fails at any step is skipped and reported.
+ *
+ * The registry does not run plugins. It fetches each one, checks it, and calls its setup with the
+ * API that `apiFor` returns; the server points that at the plugin host (`plugins/host.ts`), which
+ * is the one place plugins register and run.
  */
-export class PluginHost {
+export class PluginRegistry {
   private readonly sdkVersion: string
   private readonly loader: GitPluginLoader
   private readonly allowSource: (repoUrl: string) => boolean
@@ -87,7 +91,7 @@ export class PluginHost {
   private readonly checkouts: string[] = []
   private loading: Promise<unknown> | undefined
 
-  constructor(private readonly store: Store, options: PluginHostOptions = {}) {
+  constructor(private readonly store: Store, options: PluginRegistryOptions = {}) {
     this.sdkVersion = options.sdkVersion ?? MOYAI_SDK_VERSION
     // An allowed source must not be able to hand the fetch on to another repository.
     this.loader = options.loader ?? new GitPluginLoader({ env: pluginGitEnv() })
