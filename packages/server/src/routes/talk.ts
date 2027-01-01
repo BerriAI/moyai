@@ -1,26 +1,46 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
-import { getRequestUser } from "../auth/auth.js"
+import { TalkTurnsInputSchema, type TalkTurn } from "@moyai/shared"
+import { directoryId } from "../auth/accounts.js"
+import { getRequestUser, type AuthUser } from "../auth/auth.js"
 import { allowsAdminRoute } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { talkSession } from "../runtime/talk.js"
 
 const Offer = z.object({ sdp: z.string().min(1).max(20000) }).strict()
 const SPEECH_KEY = "speech_models"
 const Model = z.string().trim().max(512).regex(/^[^\p{Cc}]*$/u).transform(value => value || null).nullable()
 const SpeechInput = z.object({ talkModel: Model, dictationModel: Model }).strict()
+// How long starting a call waits for its first use to be remembered.
+const USED_WRITE_MS = 500
 // About ten minutes of compressed speech.
 const RECORDING_BYTES = 12 * 1024 * 1024
+
+/** Appends an event to a session and tells the pages that have it open, as the turn loop does for its own events. */
+export type SessionEvents = Pick<SessionOrchestrator, "emitEvent">
+
+/**
+ * Appends what was said to a session, in order. A turn the session already has is left alone, so a request that
+ * is sent again after its answer was lost adds nothing.
+ */
+export async function keepTalkTurns(store: Pick<Store, "lastPublication">, events: SessionEvents, sessionId: string, turns: TalkTurn[]) {
+  for (const turn of turns) {
+    if (!await store.lastPublication(sessionId, "talk_turn", turn.id)) await events.emitEvent(sessionId, null, "talk_turn", turn)
+  }
+}
 
 /**
  * Speech for the composer. Talk trades the browser's WebRTC offer for a realtime model's answer,
  * and audio then flows between the browser and the model. Dictation turns one recording into text.
  * Work still goes through the session's own message route, so nothing here can start or steer a turn.
+ * What was said is kept in the session as `talk_turn` events, which are only ever shown.
  */
 export function registerTalkRoutes(
-  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
+  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting" | "initSetting" | "getUser" | "findUserByGrant" | "lastPublication">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
+  events: SessionEvents,
 ) {
   const limited = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }
   // An admin's choice wins. Left blank, the gateway's own model list decides, so nothing has to be set.
@@ -38,13 +58,20 @@ export function registerTalkRoutes(
     return { talk: named.talk ?? found.talk, dictation: named.dictation ?? found.dictation }
   }
 
-  // What the web app can offer this person.
+  // Kept per person like their other preferences, so it follows them to every browser they sign in from.
+  const usedKey = async (user: AuthUser) => {
+    const id = directoryId(user)
+    return `talk_used:${((await store.getUser(id)) ?? await store.findUserByGrant(id))?.id ?? id}`
+  }
+
+  // What the web app can offer this person, and whether they have ever started a call, so Home stops inviting them to.
   app.get("/api/speech", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
-    const models = await speechModels(user.id, "talk", "dictation")
+    // A lookup that fails reads as used, so speech is still offered and nobody is invited by mistake.
+    const [models, talkUsed] = await Promise.all([speechModels(user.id, "talk", "dictation"), usedKey(user).then(key => store.getSetting(key)).then(Boolean, () => true)])
     reply.header("cache-control", "private, no-store")
-    return { talk: Boolean(models.talk), dictation: Boolean(models.dictation) }
+    return { talk: Boolean(models.talk), dictation: Boolean(models.dictation), talkUsed }
   })
 
   const settingsPath = "/api/admin/settings/speech"
@@ -65,6 +92,9 @@ export function registerTalkRoutes(
   app.put(settingsPath, settings)
 
   async function talk(request: FastifyRequest, reply: FastifyReply, sessionId?: string) {
+    // A tap taken back closes the request. It is watched from the start, so a call is then not opened.
+    const gone = new AbortController()
+    reply.raw.once("close", () => gone.abort())
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
     const model = (await speechModels(user.id, "talk")).talk
@@ -76,12 +106,33 @@ export function registerTalkRoutes(
     }
     const { sdp } = Offer.parse(request.body)
     reply.header("cache-control", "private, no-store")
-    return { sdp: await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title)) }
+    // Looked up while the gateway is asked, so remembering the call adds one write to starting it.
+    const key = usedKey(user).catch(() => undefined)
+    const answer = await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title, config.voiceEnv), gone.signal)
+    // The gateway answered, so the call has started. Only the first one is written, and a call is never lost to it
+    // or held up by it: a slow database gets half a second before the answer goes out, and finishes the write after.
+    const written = key.then(found => found ? store.initSetting(found, { at: new Date().toISOString() }) : undefined).catch(() => {})
+    let deadline: NodeJS.Timeout | undefined
+    await Promise.race([written, new Promise(resolve => { deadline = setTimeout(resolve, USED_WRITE_MS) })])
+    clearTimeout(deadline)
+    return { sdp: answer }
   }
   // From Home the call has no session yet. The first spoken request starts one, as the first typed one does.
   app.post("/api/talk", { bodyLimit: 32768, ...limited }, (request, reply) => talk(request, reply))
   app.post<{ Params: { id: string } }>("/api/sessions/:id/talk", { bodyLimit: 32768, ...limited },
     (request, reply) => talk(request, reply, request.params.id))
+
+  // What was said in a call, in the order it was said. The session keeps it with the rest of its transcript.
+  app.post<{ Params: { id: string } }>("/api/sessions/:id/talk/turns",
+    { bodyLimit: 1048576, config: { rateLimit: { max: 120, timeWindow: "1 minute" } } }, async (request, reply) => {
+      const user = getRequestUser(request, config)
+      if (!user) return reply.code(401).send({ error: "Not authenticated" })
+      const session = await store.getSession(request.params.id)
+      if (!session || session.userId !== user.id || session.botId) return reply.code(404).send({ error: "Session not found" })
+      const { turns } = TalkTurnsInputSchema.parse(request.body)
+      await keepTalkTurns(store, events, session.id, turns)
+      return reply.code(201).send({ ok: true })
+    })
 
   // Only this route reads an audio body.
   void app.register(async routes => {

@@ -12,7 +12,100 @@ import { loadConfig } from "../config.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
+// The usage record outlives both the Usage dashboard and the session: nothing here reads through analytics code.
+it("keeps a deleted session's tool calls, skill loads and run in Postgres", { skip: !databaseUrl }, async t => {
+  const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 })
+  const store = new PostgresStore(pool)
+  const [id, runId, userId] = [randomUUID(), randomUUID(), randomUUID()]
+  t.after(async () => {
+    try {
+      await pool.query("DELETE FROM session_events WHERE session_id = $1", [id])
+      await pool.query("DELETE FROM runs WHERE session_id = $1", [id])
+      await pool.query("DELETE FROM sessions WHERE id = $1", [id])
+    } finally { await store.close() }
+  })
+  await store.init()
+  const now = new Date().toISOString()
+  await store.createSession(SessionSchema.parse({
+    id, title: "Kept", userId, harnessId: "codex", blueprintId: "b", modelId: "m", createdAt: now, updatedAt: now, lastActiveAt: now,
+  }))
+  await store.createRun(RunSchema.parse({
+    id: runId, sessionId: id, operationKey: randomUUID(), status: "completed", prompt: "work", harnessId: "codex", modelId: "m",
+    writerEpoch: 1, startedAt: now, initiatorUserId: userId, initiatorSource: "web",
+  }))
+  await store.appendEvent(id, runId, "tool_call", { callId: "a", name: "mcp__litellm__linear-list_issues", input: {} })
+  await store.appendEvent(id, runId, "skill_loaded", { name: "ydrive" })
+  assert.equal(await store.deleteSession(id), true)
+
+  // Who used what, with which harness, and when is still there to query.
+  const { rows } = await pool.query(
+    `SELECT e.kind, e.payload->>'name' AS name, r.initiator_user_id AS "userId", r.harness_id AS "harnessId", e.created_at IS NOT NULL AS dated
+     FROM session_events e JOIN runs r ON r.id = e.run_id
+     WHERE e.session_id = $1 AND e.kind IN ('tool_call', 'skill_loaded') ORDER BY e.seq`, [id])
+  assert.deepEqual(rows, [
+    { kind: "tool_call", name: "mcp__litellm__linear-list_issues", userId, harnessId: "codex", dated: true },
+    { kind: "skill_loaded", name: "ydrive", userId, harnessId: "codex", dated: true },
+  ])
+})
+
 for (const backend of ["memory", "postgres"]) {
+  it(`counts each session's tool calls and skill loads once (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const [id, other] = [randomUUID(), randomUUID()]
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM session_events WHERE session_id = ANY($1)", [[id, other]])
+        await pool?.query("DELETE FROM sessions WHERE id = ANY($1)", [[id, other]])
+      } finally { await store.close() }
+    })
+    await store.init()
+    const now = new Date().toISOString()
+    for (const sessionId of [id, other]) await store.createSession(SessionSchema.parse({
+      id: sessionId, title: "Tools", userId: randomUUID(), harnessId: "h", blueprintId: "b", modelId: "m",
+      createdAt: now, updatedAt: now, lastActiveAt: now,
+    }))
+    const tool = "mcp__litellm__linear-list_issues"
+    await store.appendEvent(id, null, "tool_call", { callId: "a", name: tool, input: {} })
+    // Stored again when the call's details update.
+    await store.appendEvent(id, null, "tool_call", { callId: "a", name: tool, input: {}, details: { kind: "execute" } })
+    await store.appendEvent(id, null, "tool_call", { callId: "b", name: tool, input: {} })
+    await store.appendEvent(id, null, "tool_call", { callId: "c", name: "Bash", input: {} })
+    // Copied in from another session's transcript.
+    await store.appendEvent(id, null, "tool_call", { callId: "d", name: tool, input: {}, sourceRunId: "elsewhere" })
+    await store.appendEvent(id, null, "skill_loaded", { name: "ydrive" })
+    await store.appendEvent(id, null, "skill_loaded", { name: "ydrive" })
+    await store.appendEvent(id, null, "assistant_message", { text: "done", name: "ignored" })
+    await store.appendEvent(other, null, "skill_loaded", { name: "botloop" })
+    const day = new Date().toISOString().slice(0, 10)
+    const since = new Date(Date.now() - 3_600_000)
+    const sort = (rows: Awaited<ReturnType<typeof store.countToolUse>>) => rows.sort((a, b) => a.name.localeCompare(b.name))
+    assert.deepEqual(sort(await store.countToolUse([id], since, "UTC")), [
+      { sessionId: id, kind: "tool_call", name: "Bash", day, count: 1 },
+      { sessionId: id, kind: "tool_call", name: tool, day, count: 2 },
+      { sessionId: id, kind: "skill_loaded", name: "ydrive", day, count: 2 },
+    ])
+    assert.deepEqual(await store.countToolUse([], since, "UTC"), [])
+    assert.equal((await store.countToolUse([id, other], since, "UTC")).length, 4)
+    assert.deepEqual(await store.countToolUse([id, other], new Date(Date.now() + 3_600_000), "UTC"), [], "nothing since a later time")
+    // A call whose details update a day later, under a new name, still counts once, on its first day.
+    const pin = async (event: Promise<{ id: string }>, at: string) => {
+      const { id: eventId } = await event
+      if (pool) await pool.query("UPDATE session_events SET created_at = $2 WHERE id = $1", [eventId, at])
+      else (await store.listEvents(other)).find(item => item.id === eventId)!.createdAt = at
+    }
+    await pin(store.appendEvent(other, null, "tool_call", { callId: "late", name: "mcp__litellm__notion-search", input: {} }), "2026-04-10T23:59:00.000Z")
+    await pin(store.appendEvent(other, null, "tool_call", { callId: "late", name: "Notion search", input: {} }), "2026-04-11T00:01:00.000Z")
+    const late = (from: string) => store.countToolUse([other], new Date(from), "UTC").then(rows => rows.filter(row => row.kind === "tool_call"))
+    assert.deepEqual(await late("2026-04-01T00:00:00.000Z"), [
+      { sessionId: other, kind: "tool_call", name: "mcp__litellm__notion-search", day: "2026-04-10", count: 1 },
+    ])
+    assert.deepEqual(await late("2026-04-11T00:00:00.000Z"), [], "an update in range does not pull in a call that started before it")
+    // Days follow the viewer's zone: these two are a day apart for most of the day.
+    const zoned = new Set([...await store.countToolUse([id], since, "Pacific/Kiritimati"), ...await store.countToolUse([id], since, "Pacific/Niue")].map(row => row.day))
+    assert.equal(zoned.size, 2)
+  })
+
   it(`reads an automation's run outcomes from each session's first turn (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()
@@ -610,4 +703,22 @@ it("runs a slice's calls in the store's transaction", { skip: !databaseUrl }, as
   assert.equal((await store.getSession(id))?.title, "Before")
   await store.withSession(id, tx => tx.slice(titles).rename(id, "After"))
   assert.equal((await store.getSession(id))?.title, "After")
+})
+
+it("keeps serving after Postgres ends one of the pool's idle connections", { skip: !databaseUrl }, async t => {
+  const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 })
+  const store = new PostgresStore(pool)
+  const admin = new pg.Client(databaseUrl)
+  await admin.connect()
+  t.after(async () => {
+    await admin.end()
+    await store.close()
+  })
+  const warn = t.mock.method(console, "warn", () => {})
+  const { rows: [{ pid }] } = await pool.query("SELECT pg_backend_pid() AS pid")
+  await admin.query("SELECT pg_terminate_backend($1)", [pid])
+  for (let attempt = 0; attempt < 100 && pool.totalCount; attempt++) await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(pool.totalCount, 0)
+  assert.equal(warn.mock.callCount(), 1)
+  assert.equal((await pool.query("SELECT 1 AS ok")).rows[0].ok, 1)
 })
