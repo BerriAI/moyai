@@ -15,7 +15,6 @@ import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks
 import {
   SandboxPluginSchema,
   slackVisibleText,
-  toolActivity,
   type Approval,
   type Automation,
   type Bot,
@@ -156,12 +155,6 @@ type SidebarMessage = NonNullable<Session["lastUserMessage"]> & { slackTs?: stri
 
 function eventUpdatesActivity(kind: SessionEventKind, payload: Record<string, unknown>) {
   return kind !== "sandbox_checkpoint_failed" && !(kind === "status" && payload.code === "checkpoint_abandoned")
-}
-
-/** What the sidebar row says the agent is doing: a tool call names it, and the next message of any kind clears it. */
-function sidebarActivity(kind: SessionEventKind, payload: Record<string, unknown>) {
-  if (kind === "tool_call") return toolActivity(payload)
-  if (kind === "user_message") return null
 }
 
 // Project only the authored event text. Run prompts can include private thread context.
@@ -1767,18 +1760,12 @@ export class PostgresStore implements Store {
     const preview = message
       ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now()), needs_you = NULL, next_steps = NULL` : sql``
     const activity = eventUpdatesActivity(kind, payload) ? sql`last_active_at = now(),` : sql``
-    // Tool calls come many a second, so the session list hears about one only when it changes what the row says.
-    const doing = sidebarActivity(kind, payload)
-    const changed = doing === undefined ? sql`` : sql`, activity = ${doing}`
-    const notify = message ? sql`true`
-      : doing === undefined ? sql`false` : sql`(SELECT activity FROM before) IS DISTINCT FROM ${doing}::text`
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
-      WITH before AS (SELECT activity FROM sessions WHERE id = ${sessionId}),
-      next AS (
+      WITH next AS (
         UPDATE sessions SET latest_event_seq = latest_event_seq + 1,
-          ${activity} updated_at = now() ${preview} ${changed} WHERE id = ${sessionId}
+          ${activity} updated_at = now() ${preview} WHERE id = ${sessionId}
         RETURNING latest_event_seq, user_id
       ),
       inserted AS (
@@ -1786,8 +1773,8 @@ export class PostgresStore implements Store {
         SELECT ${id}, ${sessionId}, ${runId}, latest_event_seq, ${kind}, ${JSON.stringify(payload)}::jsonb FROM next
         RETURNING seq, created_at
       )
-      SELECT seq, created_at, pg_notify(${SESSION_EVENTS_CHANNEL}, ${sessionId}),
-        CASE WHEN ${notify} THEN pg_notify(${USER_SESSIONS_CHANNEL}, (SELECT user_id FROM next)) END
+      SELECT seq, created_at, pg_notify(${SESSION_EVENTS_CHANNEL}, ${sessionId})
+        ${message ? sql`, pg_notify(${USER_SESSIONS_CHANNEL}, (SELECT user_id FROM next))` : sql``}
       FROM inserted`)
     const row = result.rows[0]
     if (!row) throw new Error(`Session ${sessionId} not found`)
@@ -3340,15 +3327,12 @@ export class MemoryStore implements Store {
     list.push(evt)
     this.events.set(sessionId, list)
     const message = sidebarMessage(kind, payload, options)
-    const doing = sidebarActivity(kind, payload)
-    const changed = doing !== undefined && doing !== (session.activity ?? null)
-    if (doing !== undefined) session.activity = doing
     if (message) {
       this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
       session.needsYou = null
       session.nextSteps = null
+      this.notifyUserSessions(session.userId)
     }
-    if (message || changed) this.notifyUserSessions(session.userId)
     return evt
   }
   async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {

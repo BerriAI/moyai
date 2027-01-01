@@ -3220,6 +3220,28 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(handoff.split(segments[0]).length - 1, 2, "completed turns must not repeat deltas flushed before tool calls")
   })
 
+  it("names the step a running session is on for its sidebar row", async t => {
+    const { server, runnerStreams, createSource, send } = await harnessSwitchFixture(t)
+    const id = await createSource("Inspect the repo")
+    const written: unknown[] = []
+    const update = server.store.updateSession.bind(server.store)
+    server.store.updateSession = (sessionId, patch, ...rest) => {
+      if ("activity" in patch) written.push(patch.activity)
+      return update(sessionId, patch, ...rest)
+    }
+    runnerStreams.set("Ship it", [
+      { type: "tool_call", callId: "a", name: "Run npm test -- --token secret", input: {}, details: { kind: "execute", command: "npm test -- --token secret" } },
+      { type: "tool_call", callId: "b", name: "Bash", input: {} },
+      { type: "tool_call", callId: "c", name: "mcp__images__generate_image", input: {} },
+      // Late output from the first command must not take the row back from the step that started after it.
+      { type: "tool_call", callId: "a", name: "Bash", input: {}, details: { kind: "execute", command: "npm test", output: "ok" } },
+      { type: "complete", text: "Shipped." },
+    ])
+    await send(id, "Ship it")
+    assert.deepEqual(written, ["Run command", "Generate image", null], "one write per change, never the command itself, and none left for the next turn")
+    assert.equal((await server.store.getSession(id))?.activity, null)
+  })
+
   it("reconstructs a legacy completion after redacting a secret split across deltas", async t => {
     const parts = [crypto.randomUUID(), crypto.randomUUID()]
     const { server, runnerStreams, createSource, send } = await harnessSwitchFixture(t, undefined, undefined, parts.join(""))
