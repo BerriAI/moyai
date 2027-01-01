@@ -16,28 +16,30 @@ import { McpConsentPage } from "./components/McpConsent"
 import { readMcpRequest } from "./mcpRequest"
 import { Sidebar } from "./components/Sidebar"
 import { botSession, personalSessions } from "./components/SessionHistory"
-import { KanbanBoard } from "./components/KanbanBoard"
+// The pages behind these stylesheets load on demand, but their styles stay in the first stylesheet, in the order they
+// had when the pages were imported here. Other pages use some of their rules, and later stylesheets override them.
+import "./components/effort-select.css"
+import "./components/kanban.css"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, needsYou, type OrganizationAction } from "./components/SessionHistory"
-import { ArtifactLibrary } from "./components/ArtifactLibrary"
-import { AutomationsPage } from "./components/AutomationsPage"
+import "./components/artifacts.css"
+import "./components/artifact-library.css"
+import "./components/automations.css"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
-import { AgentsPanel } from "./components/AgentsPanel"
+import "./components/integrations.css"
 import { Customizations } from "./components/Customizations"
 import { GatewayConnect } from "./components/CustomizationsGateway"
-import { SkillsPanel } from "./components/Skills"
-import { Connections } from "./components/Connections"
+import "./components/skills.css"
+import "./components/github-access.css"
+import "./components/settings.css"
 import { SessionOpening } from "./components/SessionOpening"
-import { preloadPromptInput, SessionView } from "./components/SessionView"
+import { loadTranscript, preloadPromptInput, preloadTranscriptWhenIdle, SessionView } from "./components/SessionView"
 import type { IncognitoMode } from "./components/Incognito"
 import { useComposerDrafts } from "./components/composerDraft"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
-import {
-  BotsHome,
-  ConnectorsPanel,
-  OutcomeDetailPanel,
-} from "./components/Panels"
+import { BotsHome } from "./components/BotsPanel"
+import { OutcomeDetailPanel } from "./components/OutcomesPanel"
 import { pacedFrames } from "./streamPacing"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
@@ -62,8 +64,8 @@ import { afterStartupList, runStartupFetches } from "./startup"
 import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
-import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
-import { warmParserWhenIdle } from "./components/Markdown"
+import { installChunkReloadHandlers, isChunkLoadError, preloadChunk, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
+import { loadMarkdown } from "./components/LazyMarkdown"
 import { lazyChunk } from "./lazyChunk"
 import { installPressFeedback } from "./press"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
@@ -82,7 +84,20 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
   return apps
 }
 
-const Settings = lazyChunk(() => import("./components/Settings").then(module => module.default))
+// Pages behind a tab load when the tab first opens, so a cold load of Home or a session does not carry them.
+const KanbanBoard = lazyChunk(() => import("./components/KanbanBoard").then(module => module.KanbanBoard))
+const AutomationsPage = lazyChunk(() => import("./components/AutomationsPage").then(module => module.AutomationsPage))
+// The library draws Markdown as soon as it opens, so it arrives with the renderer.
+const ArtifactLibrary = lazyChunk(() => Promise.all([import("./components/ArtifactLibrary"), loadMarkdown()]).then(([module]) => module.ArtifactLibrary))
+const SkillsPanel = lazyChunk(() => import("./components/Skills").then(module => module.SkillsPanel))
+const AgentsPanel = lazyChunk(() => import("./components/AgentsPanel").then(module => module.AgentsPanel))
+const ConnectorsPanel = lazyChunk(() => import("./components/ConnectorsPanel").then(module => module.ConnectorsPanel))
+const Connections = lazyChunk(() => import("./components/Connections").then(module => module.Connections))
+const Settings = lazyChunk(() => {
+  // Connections is drawn inside Settings, so its chunk is requested alongside instead of after it.
+  preloadChunk(Connections.load)
+  return import("./components/Settings").then(module => module.default)
+})
 // App builds most handlers on every render, and any of its state changing renders it. These two hold the
 // session list and the conversation, so they redraw only when data they are given changes.
 const AppSidebar = withLatestHandlers(Sidebar)
@@ -163,6 +178,10 @@ function App({ account, onAccountChange }: {
   } | null>(null)
   const [approvalTarget, setApprovalTarget] = React.useState<{ sessionId: string | null; id: string }>()
   const activeSessionId = route.tab === "sessions" ? route.sessionId : retainedSessionId
+  // Most visits open a session next, so Home fetches the transcript's code once it is idle instead of on the tap.
+  React.useEffect(() => preloadTranscriptWhenIdle(), [])
+  // A chosen session needs that code at once: it is requested alongside the session's events, not after they arrive.
+  React.useEffect(() => { if (activeSessionId) void loadTranscript().catch(() => {}) }, [activeSessionId])
   const activeSessionIdRef = React.useRef(activeSessionId)
   const composerDrafts = useComposerDrafts()
   const creationGeneration = React.useRef(0)
@@ -1121,6 +1140,7 @@ function App({ account, onAccountChange }: {
         )}
         {(activeSession?.id ?? null) === activeSessionId &&
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
+          <React.Suspense fallback={<SessionOpening />}>
           <AppSessionView
             key={activeSessionId}
             composerDraft={composerDrafts.open(activeSessionId)}
@@ -1228,7 +1248,9 @@ function App({ account, onAccountChange }: {
               }
             } : undefined}
           />
+          </React.Suspense>
         </React.Activity>}
+        <React.Suspense fallback={<p role="status">Loading…</p>}>
         <NavTabView route={route} views={{
         // The session stays mounted above while another tab is open, so it keeps its draft.
         sessions: () => null,
@@ -1291,6 +1313,8 @@ function App({ account, onAccountChange }: {
                 connect: <GatewayConnect signedInWithSso={account.signIn === "sso"} onSave={applyGatewaySettings} />,
               }),
             }}>
+            {/* A section that is still loading leaves the list of sections in place. */}
+            <React.Suspense fallback={<div className="management-panel"><div className="panel-content"><p role="status">Loading…</p></div></div>}>
             {route.section === "knowledge" && account && <KnowledgePanel key={account.id} query={route.q}
               onQueryChange={q => navigate({ ...route, q }, { replace: true })}
               isAdmin={account.role === "admin"}
@@ -1311,6 +1335,7 @@ function App({ account, onAccountChange }: {
               onQueryChange={q => navigate({ ...route, q }, { replace: true })} />}
             {route.section === "mcp" && <ConnectorsPanel query={route.q}
               onQueryChange={q => navigate({ ...route, q }, { replace: true })} />}
+            </React.Suspense>
           </Customizations>
         ),
         bots: route => route.outcomeId ? (
@@ -1329,11 +1354,11 @@ function App({ account, onAccountChange }: {
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} peopleTab={route.peopleTab} onSelectSection={openSettings}
               onReplaceSection={replaceSettingsSection}
-              connections={route.section === "connections" && <Connections provider={route.provider} workspace={route.workspace}
+              connections={route.section === "connections" && <React.Suspense fallback={<p role="status">Loading connections…</p>}><Connections provider={route.provider} workspace={route.workspace}
                 workspaceApps={workspaceApps} allowOnePassword={account.mode === "accounts" || account.mode === "litellm" || account.mode === "proxy"}
                 allowToolChoice={account.gatewaySignIn} onSelect={openConnection}
                 githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
-                gitLabReturn={gitLabReturn} slackError={slackError} onSlackReturnHandled={clearSlackError} />}
+                gitLabReturn={gitLabReturn} slackError={slackError} onSlackReturnHandled={clearSlackError} /></React.Suspense>}
               harnesses={harnesses} defaults={defaults}
               defaultLoading={modelsLoading || (!harnessCatalog && !harnessCatalogFailed) || awaitingPersonalProfile}
               defaultError={harnessCatalogFailed}
@@ -1368,6 +1393,7 @@ function App({ account, onAccountChange }: {
           </React.Suspense>
         ),
         }} />
+        </React.Suspense>
       </main>
     </div></UnseenSessions.Provider></SlackNames.Provider></SlackSessions.Provider>
   )
@@ -1405,7 +1431,6 @@ const chunkReloadDeps: ChunkReloadDeps = {
   build: import.meta.url,
 }
 installChunkReloadHandlers(window, chunkReloadDeps)
-warmParserWhenIdle(window)
 installPressFeedback(window)
 
 // Opening a Slack link over an existing home tab changes only the fragment.
@@ -1413,6 +1438,9 @@ installPressFeedback(window)
 window.addEventListener("hashchange", () => {
   if (parseSlackReturn(location.hash.slice(1))) location.reload()
 })
+
+// A session link needs the transcript, so its code is requested before the app first draws, not after.
+if (location.pathname.startsWith("/sessions/")) void loadTranscript().catch(() => {})
 
 const slackFragment = location.hash.slice(1)
 const slackReturn = readSlackReturn(slackFragment)

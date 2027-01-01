@@ -129,11 +129,12 @@ export function gatewayGroupSource(config: AppConfig, store: Store, gateway: Lit
   return async userId => {
     const signal = AbortSignal.timeout(LOAD_TIMEOUT_MS)
     const { revision } = await login.account(userId)
-    const read = async (path: string) => {
+    const read = async (path: string, without?: unknown) => {
       const response = await (login.connectorRequest
         ? login.connectorRequest(userId, path, { signal }, revision) : login.request(userId, path, { signal }, revision))
       if (response.ok) return response.json()
       await response.body?.cancel()
+      if (without !== undefined && response.status === 403) return without
       throw new Error("LiteLLM did not list this person's groups")
     }
     const me = Me.parse(await read("/v2/user/info"))
@@ -148,7 +149,8 @@ export function gatewayGroupSource(config: AppConfig, store: Store, gateway: Lit
       if (page >= (listed.total_pages ?? 1)) break
     }
     // An admin sees every organization here, so membership comes from its member list.
-    const organizations = Organizations.parse(await read("/organization/list"))
+    // A gateway without the organizations feature refuses the list. Its teams still count.
+    const organizations = Organizations.parse(await read("/organization/list", []))
     const organizationIds = organizations.filter(item => item.members?.some(member => member.user_id === me.user_id)).map(item => item.organization_id)
     await learnNames(store, gateway, organizations, teams.flatMap(team => team.organizationId ?? []), signal)
     return { teams, organizationIds }
