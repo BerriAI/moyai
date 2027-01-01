@@ -3029,9 +3029,12 @@ export class MemoryStore implements Store {
     for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
     for (const slice of sessionScopedSlices()) {
       // A slice that cannot load cannot serve its data either, so it must not stop the session being deleted.
-      try { this.memorySlice(slice).sessionDeleted?.(id) } catch (error) {
-        console.warn(`Store slice ${slice.id} was not told that session ${id} was deleted:`, error)
+      // One that did load is told outside the catch: if it fails, the delete fails with it.
+      let loaded: MemorySlice | undefined
+      try { loaded = this.memorySlice(slice) } catch (error) {
+        console.warn(`Store slice ${slice.id} could not load to hear that session ${id} was deleted:`, error)
       }
+      loaded?.sessionDeleted?.(id)
     }
     this.goals.delete(id)
     this.sidebarMessages.delete(id)
