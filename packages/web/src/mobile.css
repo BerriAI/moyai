@@ -108,7 +108,6 @@
 
     /* Composer: the message on top and its controls in a row underneath, on Home and in a session alike. */
     .composer, .home .composer { --input-size: 16px; --inset: 8px; border-radius: 24px; }
-    .chat .composer { --input-min: 40px; }
     .home .composer { --input-min: clamp(56px, calc(40dvh - 200px), 120px); }
     .composer .skill-editor, .composer textarea, .composer .skill-editor-placeholder { padding: 8px 10px; line-height: 24px; }
     .composer .composer-actions { flex-wrap: nowrap; margin-top: 4px; gap: 0; }
@@ -130,12 +129,11 @@
        the way back to the list, the title with its setup underneath, and the session's own buttons. */
     .mobile-menu[data-session] button, .conversation .session-heading, .conversation .header-controls {
       border: 1px solid var(--ui-border); background: color-mix(in srgb, var(--ui-background) 86%, transparent);
-      -webkit-backdrop-filter: blur(20px) saturate(1.5); backdrop-filter: blur(20px) saturate(1.5); box-shadow: 0 6px 20px -10px rgb(0 0 0 / .45);
+      backdrop-filter: blur(12px);
     }
     .mobile-menu[data-session] { left: 12px; }
     .mobile-menu[data-session] button { border-radius: 50%; }
     .conversation .topbar { position: relative; z-index: 5; flex-wrap: nowrap; gap: 8px; min-height: 60px; padding: 8px 12px 8px 64px; pointer-events: none; }
-    .conversation .topbar::before { content: ""; position: absolute; z-index: -1; inset: 0 0 -16px; background: linear-gradient(var(--ui-canvas) 20%, transparent); }
     .conversation .topbar > * { pointer-events: auto; }
     .conversation .workspace > .chat { margin-top: -60px; }
     .chat > :first-child:not(.transcript-wrap) { margin-top: 68px; }
@@ -145,16 +143,15 @@
     .session-heading h1 { position: absolute; top: 3px; right: 16px; left: 16px; font-size: 15px; line-height: 20px; }
     .session-heading:not(:has(> :not(h1, [data-status=idle], .crumb-separator))) h1 { top: 11px; }
     .session-heading > :not(h1) { font-size: 12px; line-height: 16px; }
-    .session-heading > :not(h1, .stream-status) { flex: 0 100 auto; min-width: 0; max-width: none; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .session-heading > :not(h1, .stream-status), .session-setup > span { flex: 0 100 auto; min-width: 0; max-width: none; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .session-heading > .session-status { flex-shrink: 1; }
     .session-heading > .session-setup { display: flex; align-items: center; gap: 5px; order: 1; color: var(--ui-muted); }
     .session-setup > :first-child { flex: none; }
-    .session-setup > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .session-heading:has(.parent-crumb, .session-channel, .bot-owner) > .session-setup, .session-heading > .crumb-separator { display: none; }
     /* A lost connection takes the whole second line, Reconnect first. The whole title piece is its target, so it is
        44px tall and stays easy to hit even where a crowded row cuts the label short. */
-    .session-heading:has(> .stream-status) > :is(.parent-crumb, .session-setup, .session-status, .session-channel, .bot-owner, .session-incognito) { display: none; }
-    .session-heading > .stream-status { flex: 0 1 auto; min-width: 0; }
+    .session-heading:has(> .stream-status) > [class]:not(.stream-status) { display: none; }
+    .session-heading > .stream-status { min-width: 0; }
     .session-heading > .stream-status button { position: relative; order: -1; flex: none; padding: 0 8px; line-height: 14px; }
     .session-heading > .stream-status button::after { content: ""; position: absolute; inset: -44px -100vw; }
     .header-controls { flex: none; flex-wrap: nowrap; gap: 0; height: 44px; border-radius: 22px; }
