@@ -415,11 +415,13 @@ test("when the session layer can steer, a follow-up goes into the running turn i
   const store = new MemoryStore()
   const { sessions, turns } = fakeSessions(store)
   const steered: { prompt: string; sessionId: string }[] = []
-  let outcome: "injected" | "uncertain" | "none" = "injected"
-  sessions.steerTurn = (async (params: { prompt: string; sessionId: string }) => {
+  type Steer = NonNullable<WorkspaceSessions["steerTurn"]>
+  let outcome: Awaited<ReturnType<Steer>> = "injected"
+  const steerTurn: Steer = async params => {
     steered.push({ prompt: params.prompt, sessionId: params.sessionId })
     return outcome
-  }) as never
+  }
+  sessions.steerTurn = steerTurn
   const pager = new PagerSurface(store, sessions)
   const surfaces = new AgentChatRegistry()
   surfaces.register(pager)
@@ -455,7 +457,7 @@ test("when the session layer can steer, a follow-up goes into the running turn i
   assert.equal(turns.length, 1)
 
   // With nothing running to steer, the follow-up becomes the session's next turn.
-  outcome = "none"
+  outcome = "promptRequired"
   await hook({ id: "m4", from: "u1", text: "next task" })
   await until(() => turns.length === 2, "the next turn")
   assert.equal(turns[1].sessionId, turns[0].sessionId)
