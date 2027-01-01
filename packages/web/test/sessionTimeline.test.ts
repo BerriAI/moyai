@@ -780,6 +780,8 @@ test("a stream the server refused recovers when the page is back instead of stay
 
 test("a connection that goes quiet without an error is replaced, but only when the server sends heartbeats", t => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"] })
+  // In small steps, so a timer set by a timer that just ran gets its turn.
+  const advance = (ms: number) => { for (let passed = 0; passed < ms; passed += 250) t.mock.timers.tick(250) }
   const { Source, latest } = fakeStreams(t)
   const states: StreamState[] = []
   const seqs: number[] = []
@@ -789,20 +791,19 @@ test("a connection that goes quiet without an error is replaced, but only when t
   first.send({ seq: 1 })
 
   // A server that predates heartbeats can be quiet for as long as the session is idle.
-  t.mock.timers.tick(10 * 60_000)
+  advance(10 * 60_000)
   assert.equal(Source.all.length, 1)
 
   // Heartbeats arrive, then an event, then the phone changes network and nothing more comes.
   first.ping()
-  t.mock.timers.tick(15_000)
+  advance(15_000)
   first.ping()
-  t.mock.timers.tick(10_000)
+  advance(10_000)
   first.send({ seq: 2 })
-  t.mock.timers.tick(30_000)
-  assert.equal(Source.all.length, 1, "one missed heartbeat is not a dead connection")
-  t.mock.timers.tick(20_000)
-  assert.equal(Source.all.length, 1, "silence is judged a moment later, once late frames have had their chance")
-  t.mock.timers.tick(1_500)
+  advance(35_000)
+  assert.equal(Source.all.length, 1, "35 seconds of silence are still allowed, and are judged a moment later")
+  // The connection is replaced 35 seconds after the last thing heard plus the moment for late frames, not a beat later.
+  advance(2_000)
   assert.equal(Source.all.length, 2)
   assert.equal(first.closed, true)
   assert.equal(latest().url, "/api/sessions/sess-1/events?afterSeq=2&ping=1")
@@ -810,21 +811,19 @@ test("a connection that goes quiet without an error is replaced, but only when t
 
   // The replacement dies before its first heartbeat. The server is known to send them, so it is replaced too.
   latest().open()
-  t.mock.timers.tick(60_000)
-  t.mock.timers.tick(1_500)
+  advance(55_000)
   assert.equal(Source.all.length, 3)
   // That one never sends a heartbeat either, as after a rollback to a server that sends none: it is left alone.
   latest().open()
-  t.mock.timers.tick(10 * 60_000)
+  advance(10 * 60_000)
   assert.equal(Source.all.length, 3)
   // Once it does send one it is watched again.
   latest().ping()
-  t.mock.timers.tick(60_000)
-  t.mock.timers.tick(1_500)
+  advance(37_000)
   assert.equal(Source.all.length, 4)
 
   unsub()
-  t.mock.timers.tick(5 * 60_000)
+  advance(5 * 60_000)
   assert.equal(Source.all.length, 4)
 })
 

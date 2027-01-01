@@ -792,7 +792,7 @@ function followStream(
   let heardAt = 0
   let pings = false
   let pinged = false
-  let watch: ReturnType<typeof setInterval> | undefined
+  let watch: ReturnType<typeof setTimeout> | undefined
   let settle: ReturnType<typeof setTimeout> | undefined
   let es: EventSource
   const connect = () => {
@@ -814,7 +814,7 @@ function followStream(
       pings = pinged = true
       heardAt = Date.now()
       // Armed by the first heartbeat, so a server that sends none is never taken for a dead connection.
-      watch ??= setInterval(suspect, STREAM_HEARTBEAT_MS)
+      watchSilence()
     })
     source.onerror = () => {
       if (closedByCaller || source !== es) return
@@ -855,6 +855,17 @@ function followStream(
       replace()
     }, STREAM_SETTLE_MS)
   }
+  // Looks again at the moment the silence would be too long, not on a fixed beat, so a dead connection is
+  // replaced as soon as it can be known to be dead. Past that moment it looks again a heartbeat later.
+  const watchSilence = () => {
+    if (watch !== undefined || closedByCaller) return
+    const left = heardAt + STREAM_SILENCE_MS - Date.now()
+    watch = setTimeout(() => {
+      watch = undefined
+      suspect()
+      watchSilence()
+    }, left >= 0 ? left + 1 : STREAM_HEARTBEAT_MS)
+  }
   // The page is in front again or the network is back: a stream that dropped, was refused, was closed by the
   // browser without an error, or is still trying to connect long after it should have, reconnects now.
   const wake = () => {
@@ -870,7 +881,7 @@ function followStream(
   page?.document.addEventListener("visibilitychange", wake)
   return () => {
     closedByCaller = true
-    clearInterval(watch)
+    clearTimeout(watch)
     clearTimeout(settle)
     page?.removeEventListener("online", wake)
     page?.removeEventListener("pageshow", wake)
