@@ -224,6 +224,7 @@ Run in a real browser (`e2e/`):
 - A server plugin is fully trusted. Review and pinning lower the chance of a bad one; nothing contains it once loaded.
 - A trusted web plugin acts as every user who opens it.
 - A framed plugin can show misleading content inside its own slot, and can send out whatever it was permitted to read to any `net.fetch` host it was granted.
+- The frame cannot block WebRTC. No response header stops it: Chrome does not recognise the CSP `webrtc` directive, so a framed plugin can open a peer connection and send out what it was given even with `connect-src 'none'` and no `net.fetch` grant. The data an admin approved is the real boundary, so approve only data the plugin may share.
 - In proxy sign-in mode the identity proxy's own cookie is outside Moyai's control. The frame's opaque origin and CORS still stop it reading a response, but set that cookie `SameSite=Lax` or stricter.
 - A `before` hook is a way to stop all work. That is the intended trade: a broken policy hook must not let work through.
 
