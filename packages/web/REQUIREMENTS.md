@@ -61,6 +61,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - A button, link, summary, menu item or board card shows a pressed tint on the frame after a finger lands on it, without waiting for the finger to lift or for the result. Inside a list that can scroll it waits 40 ms, a touch that becomes a scroll in that time never shows it, and one that becomes a scroll later clears it at once. A quick tap keeps the tint for at least 100 ms. A mouse keeps hover.
 - Opening or closing the details card over a long conversation changes only the card: the workspace around it keeps its own position, so the conversation under it is not painted again from scratch.
+- A touch or pen opens a menu when it lifts from the menu's button, not when it lands, so a scroll or a swipe between Board columns that starts on the button scrolls and opens nothing. A mouse still opens it on the press, and Enter, Space and the down arrow still open it from the keyboard.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
 
 ## Loading the app
@@ -79,7 +80,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 ## Opening a session
 
-- The composer can be written in as soon as it is drawn. Where skills are on, the mention editor is fetched while the session loads. If it is still on its way, a plain box of the same height takes the words, and the editor takes them over when it arrives, with the caret at their end if the box was being typed in. Drawing a long history does not hold the editor back.
+- The composer can be written in as soon as it is drawn. Where skills are on, the mention editor is fetched while the session loads. If it is still on its way, a plain box of the same height takes the words, and the editor takes them over when it arrives. If the box was being typed in, typing carries on at the same caret or selection, a `/` or `@` just written opens its picker, and an IME composition in progress is finished in the box first. Drawing a long history does not hold the editor back.
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
 - Those steps start small and double while the page lays each one out in time, up to 24 rows, and shrink after a slow one, so a long conversation is not drawn again once for every six rows. History that lands above what is drawn while the conversation is open, such as a Slack thread once it is read, arrives in the same steps.
 - Opening a conversation downloads only its latest events. The earlier ones follow in pages once those are drawn, newest first, and join the same steps. Until they have all arrived, changed files and pages list only what has loaded.

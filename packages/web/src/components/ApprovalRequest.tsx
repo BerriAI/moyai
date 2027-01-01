@@ -1,6 +1,7 @@
 import React from "react"
 import { Check, ChevronDown, FileCode, Terminal, Wrench, Zap } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
+import { MenuTrigger } from "./MenuTrigger"
 import { PageBehind } from "./PageBehind"
 import { approvalReference, TEST_PASSWORD_TOOL, type Approval } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -117,9 +118,9 @@ export function ApprovalRequest({ approval, onDecide, yoloAllowed = true }: {
       <div className="approval-allow" role="group" aria-label="Allow">
         <Button size="sm" disabled={busy} aria-keyshortcuts="Enter" onClick={() => void decide(true)}>{testPassword ? "Approve" : "Allow once"}<kbd aria-hidden>⏎</kbd></Button>
         {yoloAllowed && !testPassword && <DropdownMenu.Root>
-          <DropdownMenu.Trigger asChild>
+          <MenuTrigger asChild>
             <Button size="icon-sm" disabled={busy} aria-label="More allow options"><ChevronDown size={15} /></Button>
-          </DropdownMenu.Trigger>
+          </MenuTrigger>
           <DropdownMenu.Portal>
             <DropdownMenu.Content className="menu approval-menu" align="end" sideOffset={6} collisionPadding={8}>
               <DropdownMenu.Item onSelect={() => void decide(true)}>

@@ -1,5 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
+import { MenuTrigger } from "./MenuTrigger"
 import { PageBehind } from "./PageBehind"
 import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Play, Slack, Star, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
@@ -345,7 +346,7 @@ function ActionsMenu({ name, children, open: chosen, onOpenChange }: {
       change(true)
     }}><Ellipsis size={16} /></button>
   return <DropdownMenu.Root open={open} onOpenChange={change}>
-    <DropdownMenu.Trigger className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></DropdownMenu.Trigger>
+    <MenuTrigger className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></MenuTrigger>
     <DropdownMenu.Portal>
       <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
         {children}

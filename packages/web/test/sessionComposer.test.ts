@@ -2741,6 +2741,106 @@ test("the composer takes words while the mention editor loads, then hands them a
   assert.equal(v.editorFocused(), true)
 })
 
+/** jsdom cannot focus an editable element, and an editor asked to try reads its selection back from a page that never
+    moved it. So the request is answered here: where the editor's selection was when it was asked is kept, and it is
+    told it has focus. */
+async function editorFocusRequests(t: TestContext) {
+  const { createEditor, $getSelection, $isRangeSelection } = await import("lexical")
+  type Editor = ReturnType<typeof createEditor>
+  const selections: unknown[] = []
+  t.mock.method(Object.getPrototypeOf(createEditor()) as Editor, "focus", function (this: Editor, done?: () => void) {
+    selections.push(this.read(() => {
+      const selection = $getSelection()
+      return $isRangeSelection(selection) ? { from: selection.anchor.offset, to: selection.focus.offset, text: selection.getTextContent() } : null
+    }))
+    done?.()
+  })
+  return selections
+}
+
+test("typing carries on in the mention editor at the caret or selection the plain box held", async t => {
+  const v = await mentionScenario(t)
+  const selections = await editorFocusRequests(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await v.type("half typed")
+  plain.setSelectionRange(2, 7)
+  assert.ok(await v.editor())
+  assert.deepEqual(selections, [{ from: 2, to: 7, text: "lf ty" }])
+  // A selection made right to left is handed over that way round, so extending it goes on leftward.
+  await v.render(false, v.b, [], undefined, [], { ...v.mentions, mentionsEnabled: false })
+  const second = v.form().querySelector("textarea")!
+  second.focus()
+  await v.type("half typed")
+  second.setSelectionRange(2, 7, "backward")
+  await v.render(false, v.b, [], undefined, [], v.mentions)
+  assert.deepEqual(selections.at(-1), { from: 7, to: 2, text: "lf ty" })
+})
+
+test("a / written in the plain box opens the editor's picker when the editor arrives", async t => {
+  const v = await mentionScenario(t)
+  await editorFocusRequests(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await v.type("/")
+  plain.setSelectionRange(1, 1)
+  const editor = (await v.editor())!
+  await act(async () => {
+    editor.dispatchEvent(new v.window.FocusEvent("focusin", { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.ok(editor.getAttribute("aria-controls"), "the picker is open")
+  assert.ok([...v.window.document.querySelectorAll('[role="option"]')].some(option => option.textContent?.startsWith("/goal")))
+})
+
+test("an IME composition in the plain box is finished there before the mention editor takes its place", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionstart", { bubbles: true })) })
+  await v.type("say にほ")
+  assert.ok(!await v.editor(), "the editor waits")
+  assert.ok(v.form().querySelector("textarea") === plain, "the box being composed in stays")
+  // Some browsers report the composed words only after the composition ends, so they are read from the box then.
+  Object.getOwnPropertyDescriptor(v.window.HTMLTextAreaElement.prototype, "value")!.set!.call(plain, "say 日本")
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionend", { bubbles: true, data: "日本" })) })
+  const editor = v.form().querySelector<HTMLElement>("[contenteditable]")
+  assert.equal(editor?.textContent, "say 日本")
+  assert.equal(v.form().querySelector("textarea"), null)
+  assert.equal(v.editorFocused(), true)
+})
+
+test("a composition still under way when its box is left is not cut by the mention editor", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionstart", { bubbles: true })) })
+  await v.type("say にほ")
+  // A tap elsewhere can take focus before the keyboard has handed over the words.
+  await act(() => { plain.blur() })
+  assert.ok(!await v.editor(), "the editor waits")
+  Object.getOwnPropertyDescriptor(v.window.HTMLTextAreaElement.prototype, "value")!.set!.call(plain, "say 日本")
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionend", { bubbles: true, data: "日本" })) })
+  assert.equal(v.form().querySelector<HTMLElement>("[contenteditable]")?.textContent, "say 日本")
+})
+
+test("a composition that changes nothing in the plain box leaves the draft's mentions alone", async t => {
+  const v = await mentionScenario(t)
+  const draft = new ComposerDraft()
+  const held = { text: "ask @github now", mentions: [{ kind: "connector" as const, name: "github", start: 4 }] }
+  draft.setMessage(held)
+  await v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft })
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionstart", { bubbles: true })) })
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionend", { bubbles: true, data: "" })) })
+  assert.deepEqual(draft.get().message, held)
+})
+
 test("a mention editor does not take focus from a box that was left before it arrived", async t => {
   const v = await mentionScenario(t)
   await v.render(false, v.a, [], undefined, [], v.mentions)
