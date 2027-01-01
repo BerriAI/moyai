@@ -112,7 +112,7 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
     : connectors.data?.mcps.filter(s => s.name.toLowerCase().includes(query))
   const error = slash ? page?.error : connectors.error
   // Picking a connector that still needs this person's sign-in adds the mention and opens the sign-in beside the chat.
-  const signIn = useConnectorSignIn(() => editor.focus())
+  const signIn = useConnectorSignIn((_serverId, waiting) => { if (waiting) editor.focus() })
   // The browser (or the desktop app) refused the window: offer the same sign-in as a link.
   const [blocked, setBlocked] = React.useState<{ id: string; name: string }>()
   const title = slash ? "Skills" : "Connectors"

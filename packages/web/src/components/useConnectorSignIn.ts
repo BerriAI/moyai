@@ -14,9 +14,10 @@ export const canSignInHere = (server: Pick<GatewayMcpServer, "authStatus" | "nee
  * Signs in to a connector in a small window beside the page, so the person stays where they were.
  * `settled` runs when a sign-in this page started reports success or its window is gone, possibly both.
  * It does not say whether the sign-in worked: the message can be missed (another origin in development),
- * so callers reload the real status.
+ * so callers reload the real status. `waiting` is false for a report that arrives after the page stopped
+ * waiting on that window, when the person may have moved on to something else.
  */
-export function useConnectorSignIn(settled: (serverId: string) => void) {
+export function useConnectorSignIn(settled: (serverId: string, waiting: boolean) => void) {
   const [pending, setPending] = React.useState<string>()
   const popup = React.useRef<Window | null>(null)
   const pendingId = React.useRef<string>(undefined)
@@ -32,13 +33,14 @@ export function useConnectorSignIn(settled: (serverId: string) => void) {
     channel.onmessage = event => {
       const serverId: unknown = event.data?.serverId
       if (typeof serverId !== "string" || !started.current.delete(serverId)) return
-      if (pendingId.current === serverId) {
+      const waiting = pendingId.current === serverId
+      if (waiting) {
         popup.current?.close()
         popup.current = null
         pendingId.current = undefined
         setPending(undefined)
       }
-      latest.current(serverId)
+      latest.current(serverId, waiting)
     }
     return () => channel.close()
   }, [])
@@ -52,7 +54,7 @@ export function useConnectorSignIn(settled: (serverId: string) => void) {
       popup.current = null
       pendingId.current = undefined
       setPending(undefined)
-      latest.current(pending)
+      latest.current(pending, true)
     }, 400)
     return () => window.clearInterval(closed)
   }, [pending])

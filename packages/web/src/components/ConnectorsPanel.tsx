@@ -83,18 +83,19 @@ export function ConnectorsPanel({
   // Sign in beside the page. A blocked window leaves the link to open in a tab as before.
   // The reloaded status says whether it worked; the window's own report can be missed. Wait on the list
   // itself, not on one reload: a focus change can start a newer reload that replaces it.
-  const [signedIn, setSignedIn] = React.useState<string>()
+  const [signedIn, setSignedIn] = React.useState<string[]>([])
   const signIn = useConnectorSignIn(serverId => {
     // Close that connector's details, but leave an open edit or setup form and its unsaved changes alone.
     if (!dialog) setSelectedId(current => current === serverId ? null : current)
-    setSignedIn(serverId)
+    setSignedIn(ids => ids.includes(serverId) ? ids : [...ids, serverId])
     void refreshTools()
   })
   React.useEffect(() => {
-    if (!signedIn || toolsLoading) return
-    setSignedIn(undefined)
-    const server = mcps.find(item => item.id === signedIn)
-    if (server?.userConnection === "connected") setNotice(`${server.name} connected. Type @${server.name} in chat to use it.`)
+    if (!signedIn.length || toolsLoading) return
+    setSignedIn([])
+    const names = mcps.filter(item => signedIn.includes(item.id) && item.userConnection === "connected").map(item => item.name)
+    if (names.length === 1) setNotice(`${names[0]} connected. Type @${names[0]} in chat to use it.`)
+    else if (names.length) setNotice(`${names.join(", ")} connected. Type @ in chat to use them.`)
   }, [signedIn, toolsLoading, mcps])
   const signInHere = (server: GatewayMcpServer) => (event: React.MouseEvent) => {
     if (canSignInHere(server) && signIn.start(server.id)) event.preventDefault()
