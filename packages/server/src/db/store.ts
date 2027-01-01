@@ -3435,6 +3435,7 @@ export class MemoryStore implements Store {
       transcript.push({ ...event, id: `${targetId}:${event.seq}`, sessionId: targetId, runId: null, seq, payload })
       target.proof = sidebarProof(event.kind, payload) ?? target.proof
     }
+    if (target.proof) this.notifyUserSessions(target.userId)
   }
 
   async latestSwitch(sessionId: string) {
