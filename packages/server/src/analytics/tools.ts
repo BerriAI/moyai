@@ -34,15 +34,26 @@ type KnownServer = Pick<GatewayMcpServer, "name" | "logoUrl">
 // The gateway prefixes tool names with the server's name, with spaces as underscores.
 const prefixOf = (name: string) => name.trim().replace(/\s+/g, "_").toLowerCase()
 
+/** The tool name prefixes of servers whose own name has a hyphen, which a tool name alone cannot show. */
+export function hyphenatedPrefixes(servers: readonly KnownServer[]): string[] {
+  return [...new Set(servers.map(server => prefixOf(server.name)).filter(prefix => prefix.includes("-")))]
+}
+
 /**
  * Which MCP server a stored tool call name belongs to. Harnesses spell MCP tools
  * `mcp__server__tool`, `server: tool` or `server · tool`, and the runner saves computer
  * calls as `Computer · tool`. Anything else is the harness's own tool.
  *
- * The server comes from the tool name alone, so every viewer gets the same groups and
- * counts. `servers`, the viewer's gateway list, only supplies a display name and a logo.
+ * The gateway joins server and tool with a hyphen, so the server is the text before the first
+ * one, unless it is one of `hyphenated`: the workspace's servers whose own name has a hyphen.
+ * That list is shared by every viewer, so they all get the same groups and counts. `servers`,
+ * the viewer's gateway list, only supplies a display name and a logo.
  */
-export function mcpServerOfTool(toolName: string, servers: readonly KnownServer[] = []): McpToolUse | undefined {
+export function mcpServerOfTool(
+  toolName: string,
+  servers: readonly KnownServer[] = [],
+  hyphenated: readonly string[] = [],
+): McpToolUse | undefined {
   if (toolName === "Computer") return { id: "computer", name: BUILTIN_SERVERS.computer, source: "builtin" }
   const native = /^mcp__([A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*)__(\S+)$/.exec(toolName)
   const titled = native ? undefined : /^([A-Za-z][A-Za-z0-9_]*)(?:: | · )([A-Za-z0-9_.-]+)$/.exec(toolName)
@@ -55,12 +66,13 @@ export function mcpServerOfTool(toolName: string, servers: readonly KnownServer[
     if (!builtin && !native) return
     return { id: namespace, name: builtin ?? namespace, source: "builtin" }
   }
-  // The gateway joins server and tool with a hyphen. Splitting at the first one keeps the groups the same for every viewer.
-  const dash = tool.indexOf("-")
-  if (dash <= 0) return { ...GATEWAY_OWN, source: "gateway" }
-  const id = tool.slice(0, dash).toLowerCase()
+  const lower = tool.toLowerCase()
+  const whole = hyphenated.filter(prefix => lower.startsWith(prefix + "-")).sort((a, b) => b.length - a.length)[0]
+  const end = whole ? whole.length : tool.indexOf("-")
+  if (end <= 0) return { ...GATEWAY_OWN, source: "gateway" }
+  const id = lower.slice(0, end)
   const known = servers.find(server => prefixOf(server.name) === id)
-  return { id, name: known?.name ?? tool.slice(0, dash), source: "gateway", ...(known?.logoUrl ? { logoUrl: known.logoUrl } : {}) }
+  return { id, name: known?.name ?? tool.slice(0, end), source: "gateway", ...(known?.logoUrl ? { logoUrl: known.logoUrl } : {}) }
 }
 
 interface Bucket extends Omit<UsageAnalyticsToolRow, "sessionsCount" | "usersCount" | "shareOfCalls"> {
@@ -90,6 +102,7 @@ export function rankToolUse(
   userBySession: ReadonlyMap<string, string>,
   dateKeys: readonly string[],
   servers: readonly KnownServer[] = [],
+  hyphenated: readonly string[] = [],
 ): { mcps: UsageAnalyticsToolRow[]; skills: UsageAnalyticsToolRow[]; daily: UsageAnalyticsToolDailyPoint[] } {
   const mcps = new Map<string, Bucket>()
   const skills = new Map<string, Bucket>()
@@ -98,7 +111,7 @@ export function rankToolUse(
     const userId = userBySession.get(sessionId)
     const point = days.get(day)
     if (userId === undefined || !point || count <= 0) continue
-    const server = kind === "tool_call" ? mcpServerOfTool(name, servers) : undefined
+    const server = kind === "tool_call" ? mcpServerOfTool(name, servers, hyphenated) : undefined
     if (kind === "tool_call" && !server) continue
     const into = server ? mcps : skills
     // A connector can share a name with a server Moyai runs, such as Slack.

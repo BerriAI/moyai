@@ -3,7 +3,7 @@ import { describe, it } from "node:test"
 import { SessionSchema, type Session } from "@moyai/shared"
 import { MemoryStore } from "../db/store.js"
 import type { GatewaySpendFetcher } from "../gateway/spend.js"
-import { mcpServerOfTool, rankToolUse } from "./tools.js"
+import { hyphenatedPrefixes, mcpServerOfTool, rankToolUse } from "./tools.js"
 import { UsageAnalyticsService } from "./usage.js"
 
 // Events are stamped when they are appended, so the fixture is laid out around the real clock.
@@ -99,6 +99,18 @@ describe("mcpServerOfTool", () => {
     })
     assert.deepEqual(mcpServerOfTool("mcp__litellm__google_drive-search-all", known), { id: "google_drive", name: "Google Drive", source: "gateway" })
     assert.equal(mcpServerOfTool("mcp__litellm__google_drive-search-all")?.id, "google_drive")
+  })
+
+  it("keeps a hyphenated server name whole once the workspace knows it", () => {
+    const hyphenated = hyphenatedPrefixes([{ name: "Google-Drive" }, { name: "google-calendar" }, { name: "google" }, { name: "Linear" }])
+    assert.deepEqual(hyphenated, ["google-drive", "google-calendar"])
+    const id = (tool: string) => mcpServerOfTool("mcp__litellm__" + tool, [], hyphenated)?.id
+    assert.equal(id("google-drive-search"), "google-drive")
+    assert.equal(id("google-calendar-list_events"), "google-calendar")
+    assert.equal(id("google-search"), "google")
+    assert.equal(id("notion-notion-search"), "notion")
+    // Without the list the name ends at the first hyphen.
+    assert.equal(mcpServerOfTool("mcp__litellm__google-drive-search")?.id, "google")
   })
 })
 
@@ -216,6 +228,23 @@ describe("UsageAnalyticsService MCP and skill rankings", () => {
     assert.deepEqual(report.mcps.map(row => [row.id, row.name]), [
       ["linear", "linear"], ["moyai", "Moyai GitHub tools"], ["computer", "Computer"], ["google_drive", "google_drive"], ["litellm", "LiteLLM"],
     ])
+  })
+
+  it("groups a hyphenated server the same for a viewer whose gateway list lacks it", async () => {
+    const store = await seed()
+    await store.appendEvent("s-dev", null, "tool_call", { callId: "hy-1", name: "litellm: google-drive-search", input: {} })
+    await store.appendEvent("s-dev", null, "tool_call", { callId: "hy-2", name: "litellm: google-calendar-list", input: {} })
+    const query = { days: 7 as const, scope: "all" as const, refresh: false, ...utc }
+    const ids = (report: { mcps: { id: string }[] }) => report.mcps.map(row => row.id).filter(id => id.startsWith("google")).sort()
+
+    const blind = new UsageAnalyticsService(store, noSpend, () => NOW, undefined, async () => [])
+    assert.deepEqual(ids(await blind.getUsage(member, query)), ["google"], "nobody has listed them yet")
+    const sighted = new UsageAnalyticsService(store, noSpend, () => NOW, undefined, async () => [
+      { id: "a", name: "google-drive" }, { id: "b", name: "google-calendar" },
+    ])
+    assert.deepEqual(ids(await sighted.getUsage(admin, query)), ["google-calendar", "google-drive", "google_drive"])
+    assert.deepEqual(ids(await blind.getUsage(member, query)), ["google-calendar", "google-drive"])
+    assert.deepEqual(ids(await blind.getUsage(admin, query)), ["google-calendar", "google-drive", "google_drive"])
   })
 
   it("counts one person once across their sign-in IDs", async () => {

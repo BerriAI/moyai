@@ -23,7 +23,11 @@ import { can } from "../auth/roles.js"
 import type { DirectoryUser, SessionPullRequest, Store } from "../db/store.js"
 import type { GatewaySpendFetcher, GatewaySpendEntry } from "../gateway/spend.js"
 import { readTeamAliases } from "../team-aliases.js"
-import { rankToolUse } from "./tools.js"
+import { hyphenatedPrefixes, rankToolUse } from "./tools.js"
+
+/** Tool name prefixes of gateway MCP servers with a hyphen in their name, as seen by any viewer. */
+export const MCP_PREFIXES_KEY = "analytics.mcp-hyphenated-prefixes"
+const MCP_PREFIXES_LIMIT = 500
 
 const MS_PER_DAY = 86_400_000
 
@@ -366,6 +370,7 @@ export class UsageAnalyticsService {
       new Map(filteredSessions.map(session => [session.id, usersById.get(session.userId)?.id ?? session.userId])),
       window.dateKeys,
       mcpServers,
+      await this.hyphenatedMcpPrefixes(mcpServers),
     )
 
     // A pull request belongs to every session that published it, not only the latest one.
@@ -688,6 +693,25 @@ export class UsageAnalyticsService {
       skills: tools.skills,
       toolsDaily: tools.daily,
       filters,
+    }
+  }
+
+  /**
+   * A tool name cannot show where a hyphenated server name ends, and each viewer's gateway list can
+   * differ. So the hyphenated names any viewer has been shown are kept, and everyone's calls are
+   * grouped with the same list. Only the names are stored.
+   */
+  private async hyphenatedMcpPrefixes(servers: GatewayMcpServer[]): Promise<string[]> {
+    try {
+      const saved = (await this.store.getSetting(MCP_PREFIXES_KEY))?.value.prefixes
+      const known = Array.isArray(saved) ? saved.filter((prefix): prefix is string => typeof prefix === "string") : []
+      const added = hyphenatedPrefixes(servers).filter(prefix => !known.includes(prefix))
+      if (!added.length) return known
+      const all = [...known, ...added].slice(-MCP_PREFIXES_LIMIT)
+      await this.store.putSetting(MCP_PREFIXES_KEY, { prefixes: all })
+      return all
+    } catch {
+      return hyphenatedPrefixes(servers)
     }
   }
 
