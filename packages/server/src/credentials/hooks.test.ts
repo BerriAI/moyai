@@ -118,6 +118,11 @@ test("a hook that blocks the event loop past its deadline is late, even though n
     assert.equal((await blocked(registry, redactions)).reason, "timeout")
     assert.deepEqual(redactions, [])
   }
+  // Another hook's slow synchronous start is charged to that hook only.
+  const both = new CredentialHooks()
+  both.register("quick", async () => grant, { timeoutMs: 10 })
+  both.register("busy", () => { busy(30) }, { timeoutMs: 200 })
+  assert.deepEqual((await both.run(request, [])).secrets, grant.secrets)
 })
 
 test("a grant that cannot be used blocks the turn", async () => {
@@ -128,6 +133,9 @@ test("a grant that cannot be used blocks the turn", async () => {
     { secrets: { VAULT_TOKEN: `${vaultToken}\0` } },
     { secrets: { VAULT_TOKEN: "x".repeat(8193) } },
     { secrets: [vaultToken] },
+    { secrets: new Map([["VAULT_TOKEN", vaultToken]]) },
+    new Map([["secrets", { VAULT_TOKEN: vaultToken }]]),
+    new (class Grant { secrets = { VAULT_TOKEN: vaultToken } })(),
     { env: { VAULT_TOKEN: vaultToken } },
     { workspace: { slackToken: vaultToken, instructions: "" } },
     vaultToken,
