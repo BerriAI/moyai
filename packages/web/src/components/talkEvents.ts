@@ -1,5 +1,5 @@
 import { joinTextSegments, TALK_SEND, TALK_STOP } from "@moyai/shared"
-import type { SessionTimeline } from "./sessionTimeline"
+import { eventTurn, type SessionTimeline } from "./sessionTimeline"
 
 /** What the voice is doing once the call is up. */
 export type TalkPhase = "listening" | "speaking"
@@ -94,7 +94,8 @@ export function finishedTurns(items: SessionTimeline["items"]): FinishedTurn[] {
   const rows = new Map<string | null, string[]>()
   return items.flatMap((item): FinishedTurn[] => {
     if (item.kind !== "message") return []
-    const { id, kind, payload, runId } = item.event
+    const { id, kind, payload } = item.event
+    const runId = eventTurn(item.event)
     if (kind === "assistant_segment") {
       rows.set(runId, [...rows.get(runId) ?? [], item.text])
       return []

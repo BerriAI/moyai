@@ -127,3 +127,15 @@ it("keeps the start of an answer when a direction arrives partway, and never car
   ])
   assert.deepEqual(finishedTurns(items).map(turn => turn.text), ["The unit tests pass.\n\nThe linter is clean too.", "Done."])
 })
+
+it("keeps the turns of a copied session apart", () => {
+  const event = (seq: number, sourceRunId: string, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent => ({
+    id: `event-${seq}`, sessionId: "session", runId: null, seq, kind, payload: { ...payload, sourceRunId }, createdAt: new Date(seq * 1000).toISOString(),
+  })
+  const items = sessionTimeline([
+    event(1, "one", "assistant_segment", { text: "Looking." }),
+    event(2, "one", "assistant_message", { text: "" }),
+    event(3, "two", "assistant_message", { text: "Done." }),
+  ])
+  assert.deepEqual(finishedTurns(items).map(turn => turn.text), ["Done."])
+})
