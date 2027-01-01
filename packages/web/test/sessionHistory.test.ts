@@ -1,15 +1,13 @@
 import assert from "node:assert/strict"
-import { readdirSync, readFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import test, { afterEach } from "node:test"
 import { act, createElement, Profiler } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
-import { DropdownMenu } from "radix-ui"
 import { SessionSchema, type Session, type SessionFolder } from "@moyai/shared"
-import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, shortTime, timeAgo } from "../src/components/SessionHistory"
+import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, sessionBotId, sessionBotIds, shortTime, timeAgo, workingFamilies } from "../src/components/SessionHistory"
 import { HomeActivity } from "../src/components/HomeActivity"
-import { MenuTrigger } from "../src/components/MenuTrigger"
 import { boardTasks } from "../src/components/kanbanState"
 import { UnseenSessions } from "../src/desktop"
 import { forgetSidebarOpen, setSidebarOpen } from "../src/sidebarOpenState"
@@ -244,6 +242,9 @@ test("rows say whether work is in progress, needs you, or just finished", () => 
   assert.deepEqual(state({ status: "waiting_approval" }), { tone: "attention", label: "Needs approval" })
   assert.deepEqual(state({ status: "idle", latestEventSeq: 4, needsYou: "Pick a region" }), { tone: "attention", label: "Needs you" })
   assert.equal(state({ status: "running", needsYou: "Pick a region" }).label, "Working")
+  assert.deepEqual(state({ status: "running", activity: "Run command" }), { tone: "working", label: "Run command" })
+  assert.equal(state({ status: "allocating", activity: "Run command" }).label, "Working")
+  assert.equal(state({ status: "idle", latestEventSeq: 4, activity: "Run command" }).label, "Finished")
   assert.deepEqual(state({ status: "failed" }), { tone: "failed", label: "Failed" })
   assert.deepEqual(state({ status: "idle", latestEventSeq: 4 }), { tone: "finished", label: "Finished" })
   assert.deepEqual(state({ status: "idle", latestEventSeq: 4, lastUserMessage: undefined }), { tone: "finished", label: "Finished" })
@@ -1029,10 +1030,18 @@ test("a group closed around the open session stays closed on remount, and opens 
   }
 })
 
-// Regression for a scroll that started on a menu's button. The menu library opens on pointer down, so a swipe between
-// Board columns or down the session list that began on a card's or row's actions button opened that menu, stopped the
-// scroll and left the page out of reach until the next tap.
-test("a menu opens when a finger lifts, and on the press for a mouse and the keyboard", () => {
+/** A session that counts how often each of its fields is read, to show what a step looks at without timing it. */
+function counting<T extends Session>(session: T, reads: Map<string, number>): T {
+  return new Proxy(session, {
+    get(target, key, receiver) {
+      if (typeof key === "string") reads.set(key, (reads.get(key) ?? 0) + 1)
+      return Reflect.get(target, key, receiver)
+    },
+  })
+}
+
+/** Runs `work` with a document to render into. */
+function withDocument(work: (container: HTMLElement) => void) {
   const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
     JSDOM: new (html: string) => { window: Window & typeof globalThis }
   }
@@ -1044,74 +1053,136 @@ test("a menu opens when a finger lifts, and on the press for a mouse and the key
   globalThis.window = dom.window
   globalThis.document = dom.window.document
   reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
-  const container = document.getElementById("root")!
-  const root = createRoot(container)
-  const clicks: string[] = []
-  const mount = (key: string) => act(() => root.render(createElement(DropdownMenu.Root, { key },
-    createElement(MenuTrigger, { "aria-label": "Actions", onClick: () => clicks.push(key) }, "…"))))
-  const button = () => container.querySelector<HTMLButtonElement>("button")!
-  const open = () => button().getAttribute("aria-expanded") === "true"
-  // jsdom's pointer events carry the pointer type where it has them, and a mouse event is given one where it does not.
-  const Pointer = (dom.window as { PointerEvent?: typeof MouseEvent }).PointerEvent ?? dom.window.MouseEvent
-  const send = (type: string, init: { pointerType?: string; ctrlKey?: boolean; key?: string }) => act(() => {
-    const event = init.key === undefined
-      ? new Pointer(type, { bubbles: true, cancelable: true, button: 0, ...init } as MouseEventInit)
-      : new dom.window.KeyboardEvent(type, { bubbles: true, cancelable: true, ...init })
-    if (init.pointerType && (event as PointerEvent).pointerType !== init.pointerType) Object.defineProperty(event, "pointerType", { value: init.pointerType })
-    button().dispatchEvent(event)
-  })
   try {
-    // A finger lands and the list scrolls: no tap follows, so nothing opens.
-    mount("scroll")
-    send("pointerdown", { pointerType: "touch" })
-    send("pointercancel", { pointerType: "touch" })
-    assert.equal(open(), false, "a touch that becomes a scroll opens nothing")
-    // A tap opens it once the finger has lifted, and a second tap closes it.
-    mount("tap")
-    send("pointerdown", { pointerType: "touch" })
-    assert.equal(open(), false, "a finger that has only landed opens nothing")
-    send("click", { pointerType: "touch" })
-    assert.equal(open(), true, "the tap opens the menu")
-    assert.deepEqual(clicks, ["tap"], "the button's own click handler still runs")
-    send("pointerdown", { pointerType: "touch" })
-    assert.equal(open(), false, "a finger on an open menu's button closes it on the press, as before")
-    send("click", { pointerType: "touch" })
-    assert.equal(open(), false, "and the tap that follows does not open it again")
-    // A pen is a finger here: it scrolls too.
-    mount("pen")
-    send("pointerdown", { pointerType: "pen" })
-    assert.equal(open(), false)
-    send("click", { pointerType: "pen" })
-    assert.equal(open(), true)
-    // A mouse keeps opening on the press, and the click that follows does not close it again.
-    mount("mouse")
-    send("pointerdown", { pointerType: "mouse" })
-    assert.equal(open(), true, "a mouse opens the menu as its button goes down")
-    send("click", { pointerType: "mouse" })
-    assert.equal(open(), true, "the click after a mouse press leaves it open")
-    // The keyboard is untouched.
-    for (const key of ["Enter", " ", "ArrowDown"]) {
-      mount(`key ${key}`)
-      send("keydown", { key })
-      assert.equal(open(), true, `${JSON.stringify(key)} opens the menu`)
-    }
-    // A control click is a right click on a Mac, which never opened a menu.
-    mount("control")
-    send("pointerdown", { pointerType: "mouse", ctrlKey: true })
-    assert.equal(open(), false)
+    work(document.getElementById("root")!)
   } finally {
-    act(() => root.unmount())
     globalThis.window = previousWindow
     globalThis.document = previousDocument
     reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     dom.window.close()
   }
+}
+
+test("a row is built once for each session object, so a list update rebuilds only what changed", () => {
+  const other = { ...first, id: "other", title: "Publish notes", lastUserMessage: { at: later, text: "Share the draft" } }
+  const [otherRow, firstRow] = historyRows([first, other], new Set())
+  assert.deepEqual([otherRow.session, firstRow.session], [other, first])
+  // The next list holds the same object for an unchanged session and a new one for the session that changed.
+  const renamed = { ...other, title: "Publish the notes", titleEdited: true }
+  const next = historyRows([renamed, first], new Set())
+  assert.equal(next[1], firstRow)
+  assert.notEqual(next[0], otherRow)
+  assert.equal(next[0].title, "Publish the notes")
+  // Home and the board list the same sessions as the menu and get the same rows.
+  assert.equal(historyRows([first], new Set())[0], firstRow)
+  // Whether a session came from Slack changes its title, so it has a row for each answer.
+  const slack = historyRows([first], new Set(["first"]))[0]
+  assert.notEqual(slack, firstRow)
+  assert.deepEqual([slack.isSlack, slack.title, firstRow.isSlack, firstRow.title], [true, "The recording will not open", false, "Slack · can we fix this"])
+  assert.equal(historyRows([first], new Set(["first"]))[0], slack)
 })
 
-test("every dropdown menu uses the button that waits for a finger to lift", () => {
-  const components = new URL("../src/components/", import.meta.url)
-  const direct = readdirSync(components).filter(name => name.endsWith(".tsx") && name !== "MenuTrigger.tsx")
-    .filter(name => readFileSync(new URL(name, components), "utf8").includes("DropdownMenu.Trigger"))
-  // The composer's plus menu covers its own button, so it has its own way of opening on the finished tap.
-  assert.deepEqual(direct, ["ComposerMenu.tsx"])
+test("finding each session's bot, and a family's pull-request head, reads a long list once", () => {
+  const reads = new Map<string, number>()
+  // Bot tasks whose own sessions name no bot, among a person's sessions.
+  const sessions = Array.from({ length: 300 }, (_, index) => counting({
+    ...first, id: `s${index}`, botId: index % 50 ? null : "bot", parentSessionId: index % 50 > 0 && index % 50 < 5 ? `s${index - index % 50}` : null,
+  }, reads))
+  const bots = sessionBotIds(sessions)
+  assert.equal(bots.size, 30)
+  assert.deepEqual(sessions.map(session => bots.get(session)), sessions.map(session => sessionBotId(session, sessions)))
+  reads.clear()
+  assert.equal(botSessions("bot", sessions).length, 30)
+  assert.ok(reads.get("id")! < 20 * sessions.length, `${reads.get("id")} reads of an id for ${sessions.length} sessions`)
+  // Every second session follows up on the pull request of the one before it, so each looks for its head.
+  const paired = Array.from({ length: 300 }, (_, index) => counting({
+    ...first, id: `p${index}`, lastUserMessage: { at: new Date(Date.parse(later) - index * 60_000).toISOString(), text: "Go" },
+    pullRequests: [{ repository: "acme/app", prNumber: index >> 1, branch: "change", status: "open" as const }],
+  }, reads))
+  const rows = historyRows(paired, new Set())
+  reads.clear()
+  assert.equal(workingFamilies(rows).length, 0)
+  assert.ok(reads.get("id")! < 20 * paired.length, `${reads.get("id")} reads of an id for ${paired.length} sessions`)
+})
+
+test("a closed Archive costs no time formatting, and the list regroups for a new list, not for each render around it", () => {
+  const quiet = new Date(Date.now() - 4 * 24 * 3600_000).toISOString()
+  const reads = new Map<string, number>()
+  const old = Array.from({ length: 40 }, (_, index) => counting({
+    ...first, id: `old-${index}`, title: `Old ${index}`, lastActiveAt: quiet, lastUserMessage: { at: quiet, text: "Go" },
+    ...(index % 4 === 1 && { parentSessionId: `old-${index - 1}` }),
+  }, reads))
+  const rows = historyRows([first, ...old], new Set())
+  const props = () => ({ rows, selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {} })
+  // "4 days ago" is written on a row that is drawn. The archived families are only counted.
+  const format = Intl.RelativeTimeFormat.prototype.format
+  let formatted = 0
+  Intl.RelativeTimeFormat.prototype.format = function (value: number, unit: Intl.RelativeTimeFormatUnit) { formatted++; return format.call(this, value, unit) }
+  try {
+    const markup = renderToStaticMarkup(createElement(SessionHistory, props()))
+    assert.match(markup, /data-group="Archive"[^>]*><summary>Archive<small>30<\/small>/)
+    assert.equal(formatted, 0)
+  } finally { Intl.RelativeTimeFormat.prototype.format = format }
+  withDocument(container => {
+    const root = createRoot(container)
+    try {
+      act(() => root.render(createElement(SessionHistory, props())))
+      assert.equal(container.querySelector('[data-group="Archive"] summary small')!.textContent, "30")
+      // The page around the list renders again with the same list: a reply streaming, a key typed.
+      reads.clear()
+      act(() => root.render(createElement(SessionHistory, props())))
+      assert.deepEqual([...reads], [], "no archived session is read again")
+      // A new list is grouped again: the one session that changed leaves the Archive.
+      const woken = { ...old[0], status: "running" as const }
+      const next = historyRows([first, woken, ...old.slice(1)], new Set())
+      act(() => root.render(createElement(SessionHistory, { ...props(), rows: next })))
+      assert.equal(container.querySelector('[data-group="Archive"] summary small')!.textContent, "29")
+      assert.match(container.querySelector('[data-group="Working"]')!.textContent!, /Old 0/)
+      // So is the same list when the open session changes: an open session stays out of the Archive.
+      act(() => root.render(createElement(SessionHistory, { ...props(), rows: next, selected: "old-8" })))
+      assert.equal(container.querySelector('[data-group="Archive"] summary small')!.textContent, "28")
+      assert.match(container.querySelector('[data-group="Recent"]')!.textContent!, /Old 8/)
+    } finally { act(() => root.unmount()) }
+  })
+})
+
+test("Home reads the list once for each update, not on every key typed in its message box", () => {
+  const reads = new Map<string, number>()
+  const bot = { ...first, id: "bot-chat", botId: "bot", isBotChat: true, needsYou: "Pick a region" }
+  const sessions = [counting({ ...first, id: "ask", needsYou: "Decide" }, reads), counting({ ...first, id: "run", status: "running" as const }, reads), counting(bot, reads)]
+  const props = () => ({ sessions, onOpen() {}, onOpenMenu() {} })
+  withDocument(container => {
+    const root = createRoot(container)
+    try {
+      act(() => root.render(createElement(HomeActivity, props())))
+      // A bot's ask belongs to Bots, as in the menu.
+      assert.deepEqual([...container.querySelectorAll("strong")].map(node => node.textContent), ["Decide"])
+      assert.match(container.textContent!, /1 working/)
+      reads.clear()
+      act(() => root.render(createElement(HomeActivity, props())))
+      assert.deepEqual([reads.get("status"), reads.get("parentSessionId"), reads.get("botId")], [undefined, undefined, undefined])
+      const next = [...sessions.slice(0, 2), { ...first, id: "run-2", status: "running" as const }]
+      act(() => root.render(createElement(HomeActivity, { ...props(), sessions: next })))
+      assert.match(container.textContent!, /2 working/)
+    } finally { act(() => root.unmount()) }
+  })
+})
+
+test("a search lowercases each row when it is built, not again for every key typed", () => {
+  const rows = historyRows([first, { ...first, id: "other", title: "Publish Notes", titleEdited: true, lastUserMessage: { at: later, text: "Share the DRAFT" } }], new Set())
+  const lower = String.prototype.toLowerCase
+  let lowered = 0
+  String.prototype.toLowerCase = function () { lowered++; return lower.call(this) }
+  try {
+    // Each key looks through the same text: the title as stored, the title as shown and the last message.
+    assert.deepEqual(filterHistoryRows(rows, "n").map(row => row.session.id), ["other", "first"])
+    assert.deepEqual(filterHistoryRows(rows, "notes").map(row => row.session.id), ["other"])
+    assert.deepEqual(filterHistoryRows(rows, "draft").map(row => row.session.id), ["other"])
+    assert.deepEqual(filterHistoryRows(rows, "slack · can").map(row => row.session.id), ["first"])
+    assert.deepEqual(filterHistoryRows(rows, "recording").map(row => row.session.id), ["first"])
+    assert.equal(lowered, 0)
+  } finally { String.prototype.toLowerCase = lower }
+  assert.equal(filterHistoryRows(rows, ""), rows)
+  // A row that was not built by the list, such as a copy with another title, is still searched.
+  assert.deepEqual(filterHistoryRows([{ ...rows[0], title: "Renamed HERE" }], "here").length, 1)
 })

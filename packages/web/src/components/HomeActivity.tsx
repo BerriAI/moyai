@@ -10,18 +10,23 @@ const noSlack: ReadonlySet<string> = new Set()
  * What needs the user and what is running, above the composer on a phone, where the session list is behind the menu.
  * Takes every session and leaves out the ones that belong to a bot.
  */
-export function HomeActivity({ sessions, onOpen, onOpenMenu }: {
+export function HomeActivity({ sessions, slack = noSlack, onOpen, onOpenMenu }: {
   sessions: Session[]; onOpen(id: string): void; onOpenMenu(group: string): void
+  /** The sessions that came from Slack, as the menu knows them, so both read the same rows. */
+  slack?: ReadonlySet<string>
 }) {
   const last = (session: Session) => new Date(session.lastUserMessage?.at ?? session.createdAt)
   // Home stays mounted behind Settings and Customizations, where every letter typed in a search box draws the app
-  // again. Building a row for every session is most of that work, so it is redone only when the list changes.
-  const { personal, rows } = React.useMemo(() => {
+  // again, and it draws again for every key typed in its own message box. Building a row for every session and
+  // grouping them into families is most of that work, so both answers are worked out only when the list changes.
+  // Neither depends on the time.
+  const { asking, working } = React.useMemo(() => {
     const personal = personalSessions(sessions)
-    return { personal, rows: historyRows(personal, noSlack) }
-  }, [sessions])
-  const asking = personal.filter(needsYou).sort((a, b) => last(b).getTime() - last(a).getTime())
-  const working = workingFamilies(rows).length
+    return {
+      asking: personal.filter(needsYou).sort((a, b) => last(b).getTime() - last(a).getTime()),
+      working: workingFamilies(historyRows(personal, slack)).length,
+    }
+  }, [sessions, slack])
   if (!asking.length && !working) return null
   return <section className="home-activity" aria-label="Your sessions">
     {asking.length > 0 && <h2>Needs you</h2>}

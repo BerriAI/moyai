@@ -63,6 +63,46 @@
   --ui-details-width: 280px;
   --ui-radius: 8px;
   --ui-control-height: 36px;
+  /* Scales. Every size, weight, radius, gap and duration in the app comes from these steps; test/design-scale.test.ts holds the line. */
+  --ui-text-2xs: 11px;
+  --ui-text-xs: 12px;
+  --ui-text-sm: 13px;
+  --ui-text-md: 14px;
+  --ui-text-lg: 16px;
+  --ui-text-xl: 20px;
+  --ui-text-2xl: 28px;
+  --ui-weight-regular: 400;
+  --ui-weight-medium: 500;
+  --ui-weight-semibold: 600;
+  --ui-leading-tight: 1.25;
+  --ui-leading-normal: 1.5;
+  --ui-leading-relaxed: 1.65;
+  --ui-space-1: 2px;
+  --ui-space-2: 4px;
+  --ui-space-3: 6px;
+  --ui-space-4: 8px;
+  --ui-space-5: 12px;
+  --ui-space-6: 16px;
+  --ui-space-7: 20px;
+  --ui-space-8: 24px;
+  --ui-space-9: 32px;
+  --ui-space-10: 48px;
+  --ui-radius-xs: 4px;
+  --ui-radius-sm: 6px;
+  --ui-radius-lg: 12px;
+  --ui-radius-xl: 16px;
+  --ui-radius-full: 999px;
+  --ui-control-sm: 28px;
+  --ui-control-md: 32px;
+  --ui-row-height: 32px;
+  --ui-duration-fast: 120ms;
+  --ui-duration: 160ms;
+  --ui-duration-slow: 200ms;
+  --ui-ease-out: cubic-bezier(.23, 1, .32, 1);
+  --ui-z-sticky: 10;
+  --ui-z-popover: 50;
+  --ui-z-overlay: 100;
+  --ui-z-toast: 1000;
 }
 
 html[data-theme="light"] {
