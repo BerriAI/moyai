@@ -3,7 +3,7 @@ import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
 import { HarnessEntrySchema, RunSchema, SessionSchema, type Run, type Session, type SessionEvent, type SessionGoal } from "@moyai/shared"
 import React, { act } from "react"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string; pretendToBeVisual: boolean }) => { window: Window & typeof globalThis }
@@ -82,7 +82,7 @@ async function openApp(t: TestContext) {
     gatewayConnected: false,
     profiles: {} as Record<string, { harnessId: string; modelId: string }>,
     slack: { sessions: [] as string[], thread: undefined as object | undefined },
-    requests: [] as { method: string; path: string; body?: unknown }[],
+    requests: [] as { method: string; path: string; query: string; body?: unknown }[],
   }
   const events = [
     event(1, "user_message", { text: "Fix the flaky test", userId: "alex", userAuthored: true }),
@@ -112,8 +112,11 @@ async function openApp(t: TestContext) {
   const fetch = async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url, "http://localhost")
     const method = init?.method ?? "GET"
-    server.requests.push({ method, path: url.pathname, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined })
-    const body = answer(url.pathname, method)
+    server.requests.push({ method, path: url.pathname, query: url.search, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined })
+    // Named rows of the list, as the server answers a request for them.
+    const rows = url.pathname === "/api/sessions" && method === "GET" ? url.searchParams.get("ids")?.split(",") : undefined
+    // The server answers with the person's own rows only, never one a teammate shared.
+    const body = rows ? { partial: true, sessions: server.sessions.filter(session => rows.includes(session.id) && !session.sharedBy) } : answer(url.pathname, method)
     return new Response(JSON.stringify(body ?? { error: "Not found" }), { status: body ? 200 : 404, headers: { "content-type": "application/json" } })
   }
   const streams: { url: string; onmessage?: (message: { data: string }) => void; closed: boolean }[] = []
@@ -173,11 +176,13 @@ async function openApp(t: TestContext) {
   return { window, page, server, vite, reading,
     /** An event arriving on the open session's stream. */
     stream: (kind: SessionEvent["kind"], payload: object = {}, runId: string | null = null) => push("/api/sessions/one/events", event(++seq, kind, payload, runId)),
-    refreshList: () => push("/api/sessions/stream", { sessions: [] }) }
+    refreshList: () => push("/api/sessions/stream", { sessions: [] }),
+    /** The list stream naming rows, from a server that sends signals. */
+    listSignal: (frame: { changed: string[]; added?: string[]; removed?: string[] }) => push("/api/sessions/stream", frame), push }
 }
 
 test("the app redraws only what an event changed", async t => {
-  const { window, page, server, vite, reading, stream, refreshList } = await openApp(t)
+  const { window, page, server, vite, reading, stream, refreshList, listSignal, push } = await openApp(t)
   const heading = () => page.querySelector(".session-heading")?.textContent ?? ""
   const chat = () => page.querySelector(".chat")?.textContent ?? ""
   const composer = () => page.querySelector<HTMLTextAreaElement>(".composer textarea")!
@@ -341,6 +346,83 @@ test("the app redraws only what an event changed", async t => {
     await drawn(returned)
     for (let tries = 0; tries < 20 && !models(); tries++) await drawn(() => {})
     assert.equal(models(), 1)
+  })
+
+  await t.test("a session the stream says is new is fetched alone and listed, and one it says is gone leaves, without the whole list", async () => {
+    const listed = (title: RegExp) => [...page.querySelectorAll<HTMLElement>(".mobile-sidebar .sidebar-session-link")].some(row => title.test(row.textContent ?? ""))
+    const listRequests = () => server.requests.filter(request => request.method === "GET" && request.path === "/api/sessions").map(request => request.query)
+    await drawn(() => page.querySelector<HTMLButtonElement>(".mobile-menu button")!.click())
+    // An agent starts a session elsewhere: a child, an automation run, a Slack thread.
+    server.sessions = [...server.sessions, sessionRow("four", { title: "Started from Slack", updatedAt: "2027-01-01T10:30:00.000Z" })]
+    server.requests.length = 0
+    await drawn(() => listSignal({ changed: [], added: ["four"] }))
+    for (let tries = 0; tries < 50 && !listed(/Started from Slack/); tries++) await drawn(() => {})
+    assert.ok(listed(/Started from Slack/), "the new session is in the menu")
+    assert.deepEqual(listRequests(), ["?ids=four"], "only its row was asked for")
+    // It changes, like any row the list holds now.
+    server.sessions = server.sessions.map(session => session.id === "four" ? sessionRow("four", { title: "Started from Slack, renamed", updatedAt: "2027-01-01T10:31:00.000Z" }) : session)
+    await drawn(() => listSignal({ changed: ["four"] }))
+    for (let tries = 0; tries < 50 && !listed(/Started from Slack, renamed/); tries++) await drawn(() => {})
+    assert.deepEqual(listRequests(), ["?ids=four", "?ids=four"])
+    // It is deleted: the row leaves and nothing is asked for.
+    server.sessions = server.sessions.filter(session => session.id !== "four")
+    server.requests.length = 0
+    await drawn(() => listSignal({ changed: [], removed: ["four"] }))
+    for (let tries = 0; tries < 50 && listed(/Started from Slack/); tries++) await drawn(() => {})
+    assert.ok(!listed(/Started from Slack/), "the removed session left the menu")
+    assert.deepEqual(listRequests(), [])
+  })
+
+  await t.test("a session a teammate shared is never asked for by id, stays listed whatever the stream names, and follows the whole list", async () => {
+    const listed = (title: RegExp) => [...page.querySelectorAll<HTMLElement>(".mobile-sidebar .sidebar-session-link")].some(row => title.test(row.textContent ?? ""))
+    const listRequests = () => server.requests.filter(request => request.method === "GET" && request.path === "/api/sessions").map(request => request.query)
+    const until = async (done: () => boolean) => { for (let tries = 0; tries < 50 && !done(); tries++) await drawn(() => {}) }
+    const mine = server.sessions
+    const shared = (title: string, id = "theirs") => sessionRow(id, { userId: "sam", sharedBy: "Sam", title, updatedAt: "2027-01-01T10:40:00.000Z" })
+    if (!page.querySelector(".mobile-sidebar")) await drawn(() => page.querySelector<HTMLButtonElement>(".mobile-menu button")!.click())
+
+    // A teammate's session becomes shared with this person while the page is open. The server says "everything".
+    server.sessions = [...mine, shared("Sam's release notes")]
+    server.requests.length = 0
+    await drawn(() => push("/api/sessions/stream", { changed: "all" }))
+    await until(() => listed(/Sam's release notes/))
+    assert.ok(listed(/Sam's release notes/), "the shared session is listed")
+    assert.deepEqual(listRequests(), [""], "by one whole-list request")
+
+    // It changes, and a signal names it like one of this person's own rows. No row request goes out for it: the
+    // server would answer with nothing. The whole list is read and the row is brought up to date.
+    server.sessions = [...mine, shared("Sam's release notes, shipped")]
+    server.requests.length = 0
+    await drawn(() => listSignal({ changed: ["theirs"] }))
+    await until(() => listed(/Sam's release notes, shipped/))
+    assert.ok(listed(/Sam's release notes, shipped/), "the shared row is not left stale")
+    assert.deepEqual(listRequests(), [""])
+
+    // A signal calls another shared session new. Its row is asked for, comes back missing, and the whole list answers.
+    server.sessions = [...mine, shared("Sam's release notes, shipped"), shared("Sam's second session", "theirs-too")]
+    server.requests.length = 0
+    await drawn(() => listSignal({ changed: [], added: ["theirs-too"] }))
+    await until(() => listed(/Sam's second session/))
+    assert.ok(listed(/Sam's second session/))
+    assert.deepEqual(listRequests(), ["?ids=theirs-too", ""])
+    assert.ok(listed(/Sam's release notes, shipped/), "and the row already shared is still listed")
+
+    // A signal calls a shared session removed while the list still holds it. The stream does not speak for it, so it stays.
+    server.requests.length = 0
+    await drawn(() => listSignal({ changed: [], removed: ["theirs"] }))
+    for (let turn = 0; turn < 5; turn++) await drawn(() => {})
+    assert.ok(listed(/Sam's release notes, shipped/), "a shared row is not dropped by a signal")
+    assert.deepEqual(listRequests(), [])
+
+    // The teammate deletes it, or this person loses access: the whole list no longer holds it, and the row leaves.
+    server.sessions = [...mine, shared("Sam's second session", "theirs-too")]
+    await drawn(() => push("/api/sessions/stream", { changed: "all" }))
+    await until(() => !listed(/Sam's release notes, shipped/))
+    assert.ok(!listed(/Sam's release notes, shipped/))
+    assert.ok(listed(/Sam's second session/))
+    server.sessions = mine
+    await drawn(() => push("/api/sessions/stream", { changed: "all" }))
+    await until(() => !listed(/Sam's second session/))
   })
 
   await t.test("a memoized component handed new handlers is not drawn again, and the one it holds runs the newest on screen", async () => {

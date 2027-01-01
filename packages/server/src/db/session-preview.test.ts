@@ -121,6 +121,41 @@ for (const backend of ["memory", "postgres"]) {
   })
 }
 
+for (const backend of ["memory", "postgres"]) {
+  it(`${backend} keeps the last picture or video a session showed for its sidebar row`, {
+    skip: backend === "postgres" && !databaseUrl,
+  }, async t => {
+    const store = backend === "memory" ? new MemoryStore() : new PostgresStore(new pg.Pool({ connectionString: databaseUrl }))
+    const id = randomUUID(), userId = randomUUID()
+    const now = new Date().toISOString()
+    await store.init()
+    t.after(async () => {
+      try { await store.deleteSession(id) } finally { await store.close() }
+    })
+    await store.createSession(SessionSchema.parse({
+      id, userId, title: "Test", harnessId: "test", modelId: "test", blueprintId: "test",
+      lastActiveAt: now, createdAt: now, updatedAt: now,
+    }))
+    let notified = 0
+    const unsubscribe = store.subscribeSessions(userId, () => { notified += 1 })
+    t.after(unsubscribe)
+    const proof = async () => (await store.listSessions(userId, { sidebar: true }))[0].proof ?? null
+    assert.equal(await proof(), null)
+    notified = 0
+
+    const image = `image-${randomUUID()}.png`, video = `${randomUUID()}.mp4`
+    await store.appendEvent(id, null, "generated_image", { name: image })
+    assert.equal(await proof(), `images/${image}`)
+    if (backend === "memory") assert.equal(notified, 1)
+    await store.appendEvent(id, null, "shared_file", { name: video, kind: "video", mimeType: "video/mp4", size: 1, filename: "demo.mp4" })
+    assert.equal(await proof(), `media/${video}`)
+    // A name that is not one the server gave out never reaches the row, and a new message keeps what was shown.
+    await store.appendEvent(id, null, "shared_file", { name: "../secret.png" })
+    await store.appendEvent(id, null, "user_message", { text: "Thanks" }, { userAuthored: true })
+    assert.equal(await proof(), `media/${video}`)
+  })
+}
+
 it("postgres clears the sidebar step of a run that a restart abandoned", { skip: !databaseUrl }, async t => {
   const pool = new pg.Pool({ connectionString: databaseUrl })
   const store = new PostgresStore(pool)
@@ -146,3 +181,34 @@ it("postgres clears the sidebar step of a run that a restart abandoned", { skip:
   assert.equal(recovered?.status, "failed")
   assert.equal(recovered?.activity, null)
 })
+
+for (const backend of ["memory", "postgres"]) {
+  it(`${backend} reads only the named rows of a person's sidebar list`, {
+    skip: backend === "postgres" && !databaseUrl,
+  }, async t => {
+    const store = backend === "memory" ? new MemoryStore() : new PostgresStore(new pg.Pool({ connectionString: databaseUrl }))
+    const me = randomUUID(), other = randomUUID()
+    const ids = { first: randomUUID(), second: randomUUID(), theirs: randomUUID() }
+    await store.init()
+    t.after(async () => {
+      try { for (const id of Object.values(ids)) await store.deleteSession(id) } finally { await store.close() }
+    })
+    const session = (id: string, userId: string, title: string, minute: number) => {
+      const at = new Date(Date.UTC(2027, 0, 1, 10, minute)).toISOString()
+      return store.createSession(SessionSchema.parse({ id, userId, title, harnessId: "test", modelId: "test", blueprintId: "test", lastActiveAt: at, createdAt: at, updatedAt: at }))
+    }
+    await session(ids.first, me, "First", 1)
+    await session(ids.second, me, "Second", 2)
+    await session(ids.theirs, other, "Theirs", 3)
+    await store.appendEvent(ids.first, null, "user_message", { text: "Fix the build" }, { userAuthored: true })
+    const whole = await store.listSessions(me, { sidebar: true })
+    assert.deepEqual(whole.map(row => row.title).sort(), ["First", "Second"])
+    const titles = async (named: string[]) => (await store.listSessions(me, { sidebar: true, ids: named })).map(row => row.title)
+    // A named row is the row the whole list holds, preview and pull requests included.
+    assert.deepEqual(await store.listSessions(me, { sidebar: true, ids: [ids.first] }), whole.filter(row => row.id === ids.first))
+    assert.deepEqual((await titles([ids.first, ids.second])).sort(), ["First", "Second"])
+    // Another person's session and an unknown id are not rows of this list, and no ids means no rows.
+    assert.deepEqual(await titles([ids.theirs, randomUUID(), ids.second]), ["Second"])
+    assert.deepEqual(await titles([]), [])
+  })
+}

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import { after, it, type TestContext } from "node:test"
 import React, { act } from "react"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import type { Talk } from "../src/components/Talk"
 import { createSessionTimeline } from "../src/components/sessionTimeline"
 
