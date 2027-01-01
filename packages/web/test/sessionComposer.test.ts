@@ -19,23 +19,43 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
 }
 
-// A cached query is dropped by a five-minute timer, which must not keep a finished test file running.
+// A cached query is dropped by a five-minute timer, which must not keep a finished test file running. Until it
+// fires the timer also holds its query, and through it the test's window, so each test starts by dropping the
+// timers the one before it left.
+const pendingQueryTimers = new Set<NodeJS.Timeout>()
 const queryTimers = {
-  setTimeout: (run: () => void, delay?: number) => setTimeout(run, delay).unref(), clearTimeout: (id?: NodeJS.Timeout) => clearTimeout(id),
+  setTimeout: (run: () => void, delay?: number) => {
+    const id = setTimeout(() => { pendingQueryTimers.delete(id); run() }, delay).unref()
+    pendingQueryTimers.add(id)
+    return id
+  },
+  clearTimeout: (id?: NodeJS.Timeout) => { if (id) pendingQueryTimers.delete(id); clearTimeout(id) },
   setInterval: (run: () => void, delay?: number) => setInterval(run, delay), clearInterval: (id?: NodeJS.Timeout) => clearInterval(id),
 }
 
+test.beforeEach(() => {
+  for (const id of pendingQueryTimers) clearTimeout(id)
+  pendingQueryTimers.clear()
+})
+
 // The dev server behind a test's window, for a test that asks which modules were loaded.
 const testServers = new WeakMap<object, Awaited<ReturnType<typeof createServer>>>()
+
+// The test runner keeps every hook until the file ends, and a hook holds everything in the function it was written
+// in. Written inside sessionView, this one kept each test's window, dev server and loaded modules for the whole
+// run. Here it holds only the list, which it empties.
+function closeAfter(t: TestContext, cleanup: (() => unknown | Promise<unknown>)[]) {
+  t.after(async () => {
+    for (const close of cleanup.splice(0).reverse()) await close()
+  })
+}
 
 async function sessionView(t: TestContext, initialPath = "/", phone = false, transcriptLoaded = true) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   // The app reads the phone width once, as it loads.
   if (phone) Object.assign(window, { matchMedia: (query: string) => ({ matches: query === "(max-width: 720px)", addEventListener() {}, removeEventListener() {} }) })
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
-  t.after(async () => {
-    for (const close of cleanup.reverse()) await close()
-  })
+  closeAfter(t, cleanup)
   const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, CustomEvent: window.CustomEvent,
     Element: window.Element, HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
     Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver, FormData: window.FormData,
@@ -50,7 +70,12 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false, tra
   }
   window.HTMLElement.prototype.scrollIntoView = () => {}
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
-  cleanup.push(() => server.close())
+  cleanup.push(async () => {
+    await server.close()
+    // The Tailwind plugin keeps every dev server it was given, so a closed one is never freed. Drop the code it
+    // transformed, which is most of what it holds.
+    for (const environment of Object.values(server.environments)) environment.moduleGraph.invalidateAll()
+  })
   testServers.set(window, server)
   const { SessionView, loadTranscript, preloadPromptInput } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
