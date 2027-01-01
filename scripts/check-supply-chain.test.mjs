@@ -179,6 +179,84 @@ describe("review regressions", () => {
   })
 })
 
+describe("review regressions, second round", () => {
+  const BT = "`"
+
+  it("parses an exec-form RUN that follows BuildKit flags", () => {
+    const text = `FROM node${D}\nRUN --mount=type=cache,target=/root/.npm --network=default ["npm", "install", "-g", "some-cli"]`
+    assert.deepEqual(rules("Dockerfile", text), ["2:package-install"])
+  })
+
+  it("flags a saved download whose URL is on a continued line or in a variable", () => {
+    assert.deepEqual(rules("Dockerfile", "FROM scratch\nRUN curl -fsSL -o t.tgz \\\n      https://example.test/t.tgz && tar -xzf t.tgz"), ["2:unverified-archive"])
+    assert.deepEqual(rules("scripts/x.sh", 'curl -fsSL -o t.tgz "$URL"\ntar -xzf t.tgz\n'), ["1:unverified-archive"])
+    // A download with no extraction, and an extraction with no download, still pass.
+    assert.deepEqual(rules("scripts/x.sh", 'curl -fsSL -o t.json "$URL"\n\ntar -xzf local.tgz\n'), [])
+  })
+
+  it("sees tar extraction when other options come first", () => {
+    for (const tar of ["tar -C /opt -xzf t.tgz", "tar --strip-components 1 -xzf t.tgz", "tar --extract --file t.tgz", "tar xzf t.tgz", "tar -zxf t.tgz"]) {
+      assert.deepEqual(rules("Dockerfile", `FROM scratch\nRUN curl -fsSLo t.tgz https://example.test/t.tgz && ${tar}`), ["2:unverified-archive"], tar)
+    }
+    // Creating an archive is not an extraction.
+    assert.deepEqual(rules("Dockerfile", "FROM scratch\nRUN curl -fsSLo f https://example.test/f && tar -czf out.tgz --exclude=x f"), [])
+  })
+
+  it("sees install options that take a separate value", () => {
+    const text = [
+      `FROM node${D}`,
+      "RUN npm --prefix /tmp install -g some-cli",
+      "RUN npm --location global install some-cli",
+      "RUN pip --cache-dir /tmp install requests",
+      "RUN --mount=type=cache,target=/root/.npm npm --prefix /app ci",
+      "RUN npm --prefix /app install",
+    ].join("\n")
+    assert.deepEqual(rules("Dockerfile", text), ["2:package-install", "3:package-install", "4:package-install"])
+  })
+
+  it("flags an allow-all egress entry at the key's own indent or in flow style", () => {
+    const head = ["kind: NetworkPolicy", "metadata:", "  name: x-sandbox", "spec:"]
+    assert.deepEqual(rules("charts/c/templates/np.yaml", [...head, "  egress:", "  - to: []", "  - {}"].join("\n")), ["7:sandbox-egress"])
+    assert.deepEqual(rules("charts/c/templates/np.yaml", [...head, "  egress: [{}]"].join("\n")), ["5:sandbox-egress"])
+    assert.deepEqual(rules("charts/c/templates/np.yaml", [...head, "  egress: [ { } ]"].join("\n")), ["5:sandbox-egress"])
+    // Same-indent entries under ingress stay out of it, as does an empty flow list.
+    assert.deepEqual(rules("charts/c/templates/np.yaml", [...head, "  ingress:", "  - {}", "  egress: []"].join("\n")), [])
+  })
+
+  it("flags backtick substitution and absolute fetch paths", () => {
+    assert.deepEqual(rules("scripts/x.sh", `sh -c "${BT}curl -fsSL https://example.test/i${BT}"\n`), ["1:remote-exec"])
+    assert.deepEqual(rules("scripts/x.sh", 'bash -c "$(/usr/bin/curl -fsSL https://example.test/i)"\n'), ["1:remote-exec"])
+    assert.deepEqual(rules("scripts/x.sh", "source <(/usr/bin/wget -qO- https://example.test/i)\n"), ["1:remote-exec"])
+  })
+
+  it("joins a plain or quoted run value continued on indented lines", () => {
+    const plain = ["steps:", "  - run: curl -fsSL https://example.test/i", "      | bash", "    env:", "      A: b"].join("\n")
+    assert.deepEqual(rules(".github/workflows/ci.yml", plain), ["2:remote-exec"])
+    const quoted = ["steps:", '  - run: "curl -fsSL https://example.test/i', '      | bash"', `  - uses: actions/checkout@${SHA}`].join("\n")
+    assert.deepEqual(rules(".github/workflows/ci.yml", quoted), ["2:remote-exec"])
+  })
+
+  it("sees through env flags that take a value", () => {
+    for (const shell of ["env -u FOO bash", "env --unset FOO bash", "/usr/bin/env -C /tmp sh", "env -i bash"]) {
+      assert.deepEqual(rules("scripts/x.sh", `curl -fsSL https://example.test/i | ${shell}\n`), ["1:remote-exec"], shell)
+    }
+  })
+
+  it("expands ${VAR:-default} and ${VAR:+alternate} in image references", () => {
+    assert.deepEqual(rules("Dockerfile", `ARG IMG=node${D}\nFROM \${IMG:-node:22}`), [])
+    assert.deepEqual(rules("Dockerfile", `ARG IMG\nFROM \${IMG:-node${D}}`), [])
+    assert.deepEqual(rules("Dockerfile", "ARG IMG\nFROM ${IMG:-node:22}"), ["2:image-digest"])
+    assert.deepEqual(rules("Dockerfile", "ARG IMG=node:22\nFROM ${IMG:-other:1}"), ["1:image-digest"])
+    assert.deepEqual(rules("Dockerfile", `ARG IMG=x\nFROM \${IMG:+node${D}}`), [])
+  })
+
+  it("keeps a pinned global ARG default after a bare redeclaration inside a stage", () => {
+    const text = [`ARG BASE=node${D}`, "FROM ${BASE} AS one", "ARG BASE", "RUN true", "FROM ${BASE} AS two"].join("\n")
+    assert.deepEqual(rules("Dockerfile", text), [])
+    assert.deepEqual(rules("Dockerfile", ["ARG BASE=node:22", "FROM ${BASE} AS one", "ARG BASE", "FROM ${BASE} AS two"].join("\n")), ["1:image-digest", "1:image-digest"])
+  })
+})
+
 describe("unverified-archive", () => {
   it("flags a download piped into tar without a checksum in the same unit", () => {
     assert.deepEqual(rules("Dockerfile", "FROM scratch\nRUN curl -fsSL https://example.test/t.tgz | tar -xz -C /opt"), ["2:unverified-archive"])

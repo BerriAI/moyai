@@ -44,16 +44,18 @@ const PIPE = String.raw`\|(?!\|)[ \t]*(?:\\?\n[ \t]*)*`
 const FETCH = String.raw`\b(?:curl|wget)\b`
 // Value-taking sudo flags keep their argument inside the prefix, so `sudo -u root bash` is seen.
 const SUDO = String.raw`(?:sudo\s+(?:(?:-[ugCDRTUh]|--(?:user|group|host|chdir|role|type))[=\s]+\S+\s+|-\S+\s+)*)?`
-const PREFIX = SUDO + String.raw`(?:(?:\S*\/)?env\s+(?:-\S+\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\S*\/)?`
+// Likewise for env: `env -u NAME bash` and `env --chdir /x bash` still reach the interpreter.
+const ENV = String.raw`(?:(?:\S*\/)?env\s+(?:(?:-[uCS]|--(?:unset|chdir|split-string))[=\s]+\S+\s+|-\S+\s+)*)?`
+const PREFIX = SUDO + ENV + String.raw`(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\S*\/)?`
 const INTERPRETER = String.raw`(?:(?:ba|da|k|z|fi)?sh|python[0-9.]*|perl|ruby|node)(?![\w.-])`
 const PIPE_TO_SHELL = new RegExp(`${FETCH}${CMD}(?:${PIPE}${CMD})*?${PIPE}${PREFIX}${INTERPRETER}`, "g")
 const SUBST_TO_SHELL = new RegExp(
-  String.raw`(?:\b(?:${INTERPRETER}|source|eval)|(?:^|[\s;&])\.)\s+(?:-\S+\s+)*["']?(?:<\(|\$\()\s*(?:curl|wget)\b`,
+  String.raw`(?:\b(?:${INTERPRETER}|source|eval)|(?:^|[\s;&])\.)\s+(?:-\S+\s+)*["']?(?:<\(|\$\(|${"`"})\s*(?:\S*\/)?(?:curl|wget)\b`,
   "gm",
 )
 const PIPE_TO_TAR = new RegExp(`${FETCH}${CMD}(?:${PIPE}${CMD})*?${PIPE}${SUDO}tar\\b`, "g")
-const FETCH_URL = /\b(?:curl|wget)\b[^\n]*?https?:\/\//
-const TAR_EXTRACT = /\btar\s+(?:--[a-z-]+(?:=\S+)?\s+)*-?[A-Za-z]*x|\btar\b[^\n]*\s--extract\b/
+const FETCH_CMD = new RegExp(`${FETCH}${CMD}`, "g")
+const TAR_CMD = new RegExp(String.raw`\btar\b(${CMD})`, "g")
 const ARCHIVE_URL = /https?:\/\/(?:github\.com\/[^/\s"']+\/[^/\s"']+\/archive\/|codeload\.github\.com\/)[^\s"'|)]*/g
 
 function lineOf(unit, index) {
@@ -65,6 +67,25 @@ function lineOf(unit, index) {
 // Blank out comment-only lines so prose never matches, while keeping line numbers.
 function blankComments(lines) {
   return lines.map((l) => (/^\s*#/.test(l) ? "" : l))
+}
+
+// Index of the first curl/wget command that names a URL, literally or through a variable,
+// on its own line or a continued one.
+function fetchIndex(text) {
+  for (const m of text.matchAll(FETCH_CMD)) {
+    if (/https?:\/\/|\$[{A-Za-z_]/.test(m[0])) return m.index
+  }
+  return -1
+}
+
+// True when a tar command extracts: old-style `tar xzf`, a short option cluster with `x`
+// anywhere among its options (`tar -C dir -xzf a`), or `--extract`/`--get`.
+function tarExtracts(text) {
+  for (const m of text.matchAll(TAR_CMD)) {
+    const args = m[1].replace(/\\\n/g, " ")
+    if (/^\s+[A-Za-z]*x[A-Za-z]*(?=\s|$)/.test(args) || /\s-[A-Za-z]*x[A-Za-z]*(?=\s|$)/.test(args) || /\s--(?:extract|get)(?=\s|$)/.test(args)) return true
+  }
+  return false
 }
 
 function checkRemoteExec(unit, add) {
@@ -81,9 +102,9 @@ function checkRemoteExec(unit, add) {
     add(lineOf(unit, m.index), "unverified-archive", "download is piped into tar without a sha256/sha512 check in the same step")
   }
   if (!piped) {
-    const fetch = unit.text.match(FETCH_URL)
-    if (fetch && TAR_EXTRACT.test(unit.text)) {
-      add(lineOf(unit, fetch.index), "unverified-archive", "downloaded file is extracted by tar without a sha256/sha512 check in the same step")
+    const fetch = fetchIndex(unit.text)
+    if (fetch >= 0 && tarExtracts(unit.text)) {
+      add(lineOf(unit, fetch), "unverified-archive", "downloaded file is extracted by tar without a sha256/sha512 check in the same step")
     }
   }
 }
@@ -96,21 +117,26 @@ function segmentFrom(text, index) {
 }
 
 function checkPackageInstalls(unit, add) {
-  // Options may sit before the subcommand (`npm -g install`, `pip --no-cache-dir install`);
-  // the segment starts at the tool name, so flags on either side are seen.
+  // Each rule names a tool, the subcommands that install, and what makes the install unsafe.
+  // The subcommand is looked up among the command's words, so options before it, with or
+  // without separate values (`npm --prefix /x install -g`, `pip --cache-dir /x install`), are seen.
+  const global = (s) => /\s(?:-g|--global|--location[= ]global)(?=\s|$)/.test(s)
   const rules = [
-    [/\bnpm\s+(?:-\S+\s+)*(?:install|i|add)\b/g, (s) => /\s(?:-g|--global|--location[= ]global)(?=\s|$)/.test(s), "global npm install"],
-    [/\bpnpm\s+(?:-\S+\s+)*(?:add|install|i)\b/g, (s) => /\s(?:-g|--global)(?=\s|$)/.test(s), "global pnpm install"],
-    [/\byarn\s+global\s+add\b/g, () => true, "global yarn install"],
-    [/\bnpx\b/g, (s) => /\s(?:-y|--yes)(?=\s|$)/.test(s), "npx --yes fetches an unpinned package"],
-    [/\bpip[0-9.]*\s+(?:-\S+\s+)*install\b/g, (s) => !/\s--require-hashes(?=\s|$)/.test(s), "pip install without --require-hashes"],
+    ["npm", ["install", "i", "add"], global, "global npm install"],
+    ["pnpm", ["add", "install", "i"], global, "global pnpm install"],
+    ["pip[0-9.]*", ["install"], (s) => !/\s--require-hashes(?=\s|$)/.test(s), "pip install without --require-hashes"],
   ]
-  for (const [re, bad, what] of rules) {
-    for (const m of unit.text.matchAll(re)) {
-      if (bad(segmentFrom(unit.text, m.index))) {
-        add(lineOf(unit, m.index), "package-install", `${what}; install tools from a committed lockfile (npm ci) instead`)
-      }
+  const flag = (line, what) => add(line, "package-install", `${what}; install tools from a committed lockfile (npm ci) instead`)
+  for (const [tool, subcommands, bad, what] of rules) {
+    for (const m of unit.text.matchAll(new RegExp(String.raw`(?<![\w.-])${tool}(?![\w.-])`, "g"))) {
+      const segment = segmentFrom(unit.text, m.index)
+      const words = segment.split(/\s+/).slice(1)
+      if (words.some((w) => subcommands.includes(w)) && bad(segment)) flag(lineOf(unit, m.index), what)
     }
+  }
+  for (const m of unit.text.matchAll(/\byarn\s+global\s+add\b/g)) flag(lineOf(unit, m.index), "global yarn install")
+  for (const m of unit.text.matchAll(/\bnpx\b/g)) {
+    if (/\s(?:-y|--yes)(?=\s|$)/.test(segmentFrom(unit.text, m.index))) flag(lineOf(unit, m.index), "npx --yes fetches an unpinned package")
   }
 }
 
@@ -156,23 +182,31 @@ export function checkDockerfile(file, text) {
   const stages = new Set(["scratch"])
   const checkRef = (ref, line, what) => {
     if (!ref) return
-    const vars = [...ref.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)]
+    // $VAR, ${VAR}, ${VAR:-default} and ${VAR:+alternate}, as Docker expands them.
+    const vars = [...ref.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?([-+])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/g)]
     if (vars.length === 0) {
       if (stages.has(ref.toLowerCase()) || /^\d+$/.test(ref) || DIGEST.test(ref)) return
       add(line, "image-digest", `${what} ${ref} is not pinned by @sha256 digest`)
       return
     }
     let expanded = ref
+    let argLine = line
     for (const v of vars) {
-      const arg = args.get(v[1])
-      if (!arg || arg.value === undefined) {
-        add(line, "image-digest", `${what} uses ARG ${v[1]} without a default; give it a digest-pinned default`)
+      const name = v[1] ?? v[4]
+      const arg = args.get(name)
+      const set = arg?.value !== undefined && arg.value !== ""
+      let value
+      if (v[2] === "+") value = set ? v[3] : ""
+      else if (set) value = arg.value
+      else if (v[2] === "-") value = v[3]
+      else {
+        add(line, "image-digest", `${what} uses ARG ${name} without a default; give it a digest-pinned default`)
         return
       }
-      expanded = expanded.replace(v[0], arg.value)
+      if (set && v[2] !== "+" && argLine === line) argLine = arg.line
+      expanded = expanded.replace(v[0], value)
     }
     if (stages.has(expanded.toLowerCase()) || DIGEST.test(expanded)) return
-    const argLine = args.get(vars[0][1]).line
     add(argLine, "image-digest", `ARG default ${expanded} (used by ${what} on line ${line}) is not pinned by @sha256 digest`)
   }
 
@@ -180,7 +214,10 @@ export function checkDockerfile(file, text) {
     if (ins.keyword === "ARG") {
       for (const tok of ins.args.split(/\s+/)) {
         const m = tok.match(/^([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$/)
-        if (m) args.set(m[1], { value: m[2]?.replace(/^(["'])(.*)\1$/, "$2"), line: ins.line })
+        if (!m) continue
+        // A bare `ARG NAME` inside a stage brings the global default into scope; it does not clear it.
+        if (m[2] === undefined && args.has(m[1])) continue
+        args.set(m[1], { value: m[2]?.replace(/^(["'])(.*)\1$/, "$2"), line: ins.line })
       }
     } else if (ins.keyword === "FROM") {
       const toks = ins.args.split(/\s+/).filter((t) => !t.startsWith("--"))
@@ -195,10 +232,12 @@ export function checkDockerfile(file, text) {
     } else if (ins.keyword === "RUN") {
       for (const m of ins.args.matchAll(/--mount=\S*?\bfrom=([^,\s]+)/g)) checkRef(m[1], ins.line, "RUN --mount from image")
       let unit = ins
-      if (ins.args.startsWith("[")) {
+      // BuildKit flags (`--mount=...`, `--network=none`) may come before an exec-form array.
+      const command = ins.args.replace(/^(?:--\S+\s+)+/, "")
+      if (command.startsWith("[")) {
         // Exec form: check the joined argv like a shell command.
         try {
-          const tokens = JSON.parse(ins.args)
+          const tokens = JSON.parse(command)
           if (Array.isArray(tokens)) unit = { line: ins.line, text: tokens.join(" ") }
         } catch { /* Not valid JSON; Docker treats it as shell form. */ }
       }
@@ -244,7 +283,10 @@ export function checkWorkflow(file, text) {
           : lines[i] + "\n" + body.join("\n")
         scriptEnd = end
       } else {
-        text = line
+        // A plain or quoted value can continue on more-indented lines, which YAML folds into one.
+        while (end < lines.length && lines[end].trim() !== "" && lines[end].search(/\S/) > keyIndent) end++
+        text = [line, ...blankComments(lines.slice(i + 1, end)).map((l) => l.trim())].join(" ")
+        scriptEnd = end
       }
       checkRemoteExec({ line: i + 1, text }, add)
     }
@@ -312,19 +354,21 @@ export function checkChartTemplate(file, text) {
     const doc = lines.slice(start, i)
     const isSandboxPolicy = doc.some((l) => /^kind:\s*NetworkPolicy\s*$/.test(l)) && doc.some((l) => /^\s+name:.*sandbox/.test(l))
     if (isSandboxPolicy) {
+      const flag = (j) => findings.push({ file, line: start + j + 1, rule: "sandbox-egress", message: "sandbox NetworkPolicy contains an allow-all `- {}` egress rule" })
       doc.forEach((l, j) => {
+        // Flow style: `egress: [{}]`.
+        if (/^\s*egress:\s*\[[^\]#]*\{\s*\}/.test(l)) return flag(j)
         const m = l.match(/^(\s*)-\s*\{\s*\}\s*(?:#.*)?$/)
         if (!m) return
-        // Only an allow-all entry in the egress list matters; walk up to the nearest
-        // shallower mapping key to see which list this entry belongs to.
+        // Only an allow-all entry in the egress list matters; walk up to the mapping key that
+        // owns this list. YAML lets list items sit at the key's own indent, so skip deeper
+        // lines and sibling items, and stop at the first key at or above the item's indent.
         for (let k = j - 1; k >= 0; k--) {
           const prev = doc[k]
-          if (!prev.trim() || /^\s*(?:#|\{\{)/.test(prev)) continue
+          if (!prev.trim() || /^\s*(?:#|\/\/|\{\{)/.test(prev)) continue
           const indent = prev.search(/\S/)
-          if (indent >= m[1].length) continue
-          if (/^\s*egress:\s*(?:#.*)?$/.test(prev)) {
-            findings.push({ file, line: start + j + 1, rule: "sandbox-egress", message: "sandbox NetworkPolicy contains an allow-all `- {}` egress rule" })
-          }
+          if (indent > m[1].length || (indent === m[1].length && /^\s*-(?:\s|$)/.test(prev))) continue
+          if (/^\s*egress:\s*(?:#.*)?$/.test(prev)) flag(j)
           break
         }
       })
