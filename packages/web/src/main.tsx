@@ -57,13 +57,15 @@ import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, m
 import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
-import { runStartupFetches } from "./startup"
+import { afterStartupList, runStartupFetches } from "./startup"
 import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
+import { installPressFeedback } from "./press"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 import { Menu } from "lucide-react"
+import { closeMobileMenu, openMobileMenu, useMobileMenu } from "./mobileMenu"
 import "./mobile.css"
 
 /** The workspace apps this account may configure: every app for Admin, otherwise those its role grants. */
@@ -82,6 +84,15 @@ const NO_MODELS = "No models are available. Ask an admin to check the AI Gateway
 const takesSkills = (session: Session) => !session.unpersonalized && (!session.botId || Boolean(session.botPersonalTools))
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
 const defaultBoardScope: BoardScope = { kind: "all" }
+
+/* Reads the menu's state itself, so a tap on it renders this button and the menu, not the whole app. */
+function MenuButton({ attention }: { attention: boolean }) {
+  const { open } = useMobileMenu()
+  return <button type="button" aria-label="Open menu" aria-expanded={open} onClick={() => openMobileMenu()}>
+    <Menu size={20} aria-hidden />
+    {attention && <span className="mobile-menu-dot" role="img" aria-label="A session needs you" />}
+  </button>
+}
 
 function App({ account, onAccountChange }: {
   account?: GatewayAccount; onAccountChange: AccountUpdate
@@ -114,9 +125,6 @@ function App({ account, onAccountChange }: {
   const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
   const [boardAction, setBoardAction] = React.useState<OrganizationAction>()
   const [boardDeleting, setBoardDeleting] = React.useState<Session>()
-  const [mobileOpen, setMobileOpen] = React.useState(false)
-  /** The session group the menu opens at, when Home sent the user there. */
-  const [mobileGroup, setMobileGroup] = React.useState<string>()
   const [folders, setFolders] = React.useState<SessionFolder[]>([])
   const [foldersLoaded, setFoldersLoaded] = React.useState(false)
   const [homeProject, setHomeProject] = React.useState<string | null>()
@@ -159,7 +167,7 @@ function App({ account, onAccountChange }: {
       setPendingSkillState(null)
     }
     setApprovalTarget(current => route.tab === "sessions" && route.sessionId === current?.sessionId ? current : undefined)
-    setMobileOpen(false)
+    closeMobileMenu()
   }, [route])
   const pendingSkill = route.tab === "sessions" && pendingSkillState && pendingSkillState.sessionId === activeSessionId
     ? pendingSkillState.skill
@@ -175,7 +183,7 @@ function App({ account, onAccountChange }: {
     } else {
       setPendingSkillState(null)
     }
-    setMobileOpen(false)
+    closeMobileMenu()
     navigateRoute(next, { replace: options?.replace })
   }, [navigateRoute])
   const navigateSession = React.useCallback((
@@ -346,12 +354,9 @@ function App({ account, onAccountChange }: {
     setActiveSession(current => current && current.id === session.id
       ? { ...current, reasoningEffort: session.reasoningEffort } : current)
   }
-  const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
-  const openMobileSidebar = (group?: string) => { setMobileGroup(group); setMobileOpen(true) }
-
   React.useEffect(() => {
     const desktop = window.matchMedia("(min-width: 721px)")
-    const handleResize = () => { if (desktop.matches) setMobileOpen(false) }
+    const handleResize = () => { if (desktop.matches) closeMobileMenu() }
     desktop.addEventListener("change", handleResize)
     return () => desktop.removeEventListener("change", handleResize)
   }, [])
@@ -383,7 +388,7 @@ function App({ account, onAccountChange }: {
   }, [folders, foldersLoaded, navigate, route])
 
   const selectTab = (tab: NavTab) => {
-    setMobileOpen(false)
+    closeMobileMenu()
     if (routeRef.current.tab === tab) return
     if (tab === "board") navigate({ tab, scope: lastBoardScope.current, q: "", harnessId: null })
     else if (tab === "settings") navigate(lastSettingsRoute.current)
@@ -419,7 +424,7 @@ function App({ account, onAccountChange }: {
     navigate({ tab: "settings", section, peopleTab })
   }
   function openConnection(provider?: ConnectionProvider, workspace?: true) {
-    setMobileOpen(false)
+    closeMobileMenu()
     navigate({ tab: "settings", section: "connections", provider, workspace })
   }
   const replaceSettingsSection = React.useCallback((section: SettingsSection) => {
@@ -481,9 +486,10 @@ function App({ account, onAccountChange }: {
         if (accountId && !sorted.length) setModelError(NO_MODELS)
       }),
     ])
+    const startupList = refreshSessions(() => !cancelled)
     void runStartupFetches(
       catalog,
-      refreshSessions(() => !cancelled),
+      startupList,
       (error) => {
         if (cancelled || reloads !== modelReloads.current) return
         setModelLoadFailed(true)
@@ -512,7 +518,7 @@ function App({ account, onAccountChange }: {
       retryDelayMs = Math.min(retryDelayMs * 2, 10_000)
       retryTimer = window.setTimeout(syncSessionsFromStream, delay)
     }
-    const syncSessionsFromStream = () => {
+    const syncSessionsFromStream = afterStartupList(startupList, () => {
       if (cancelled) return
       clearRetry()
       const requiredGeneration = recentSessionsGeneration.current + 1
@@ -527,7 +533,7 @@ function App({ account, onAccountChange }: {
           scheduleRetry(requiredGeneration)
         },
       )
-    }
+    })
     const unsubscribeSessions = typeof EventSource === "undefined"
       ? undefined
       : subscribeSessions(syncSessionsFromStream)
@@ -986,9 +992,6 @@ function App({ account, onAccountChange }: {
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
         onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : setSessionsCollapsed)(value => !value)}
-        mobileOpen={mobileOpen}
-        mobileGroup={mobileGroup}
-        onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
         onSelectTab={selectTab}
         onOpenSlackConnection={workspace => openConnection("slack", workspace && canManageWorkspaceApp(workspaceApps, "slack") ? true : undefined)}
@@ -1052,10 +1055,7 @@ function App({ account, onAccountChange }: {
       />
       <main className="main">
         <div className="mobile-menu">
-          <button type="button" aria-label="Open menu" aria-expanded={mobileOpen} onClick={() => openMobileSidebar()}>
-            <Menu size={20} aria-hidden />
-            {sessions.some(needsYou) && <span className="mobile-menu-dot" role="img" aria-label="A session needs you" />}
-          </button>
+          <MenuButton attention={sessions.some(needsYou)} />
         </div>
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
@@ -1126,7 +1126,7 @@ function App({ account, onAccountChange }: {
             onReconnectStream={() => { transcriptRef.current?.reconnect(); retryThread() }}
             onSelectSession={(id, approvalId) => { navigateSession(id, { approvalId }); void refreshSessions().catch(() => {}) }}
             onViewBots={() => selectTab("bots")}
-            onOpenMenu={openMobileSidebar}
+            onOpenMenu={openMobileMenu}
             onOpenOutcome={outcomeId => navigate({ tab: "bots", outcomeId })}
             onOpenAutomations={() => selectTab("automations")}
             pendingSkill={pendingSkill}
@@ -1354,6 +1354,7 @@ const chunkReloadDeps: ChunkReloadDeps = {
   build: import.meta.url,
 }
 installChunkReloadHandlers(window, chunkReloadDeps)
+installPressFeedback(window)
 
 // Opening a Slack link over an existing home tab changes only the fragment.
 // Run the same session check as a new tab, including SSO for expired grants.
