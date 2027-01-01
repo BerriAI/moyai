@@ -77,6 +77,12 @@ it("remembers what was said aloud in an earlier call, without taking it for work
     "Person: fix it", "Me: Done.", "Person (spoken): call me Sam", "Me (spoken): Will do, Sam.",
   ])
   assert.match(brief([spoke("user", "hello")]), /^State: Nothing has been asked in this session yet\.$/m)
+  // A long call does not push the work out: the newest request and answer stay, with the last few things said.
+  const chatty = brief([asked("fix it"), answered(`Done. ${"d".repeat(3000)}`), ...Array.from({ length: 80 }, (_, at) => spoke(at % 2 ? "assistant" : "user", `line ${at} ${"s".repeat(1900)}`))])
+  const shown = lines(chatty).filter(line => /^(Person|Me)/.test(line))
+  assert.deepEqual(shown.map(line => line.slice(0, 26)), ["Person: fix it", "Me: Done. dddddddddddddddd", ...[74, 75, 76, 77, 78, 79].map(at => `${at % 2 ? "Me" : "Person"} (spoken): line ${at} sssssssssss`.slice(0, 26))])
+  assert.ok(shown.slice(2).every(line => line.length <= 180))
+  assert.match(chatty, /^State: I am not working right now\. My last answer below is where we are\.$/m)
 })
 
 it("has something to say about a session nothing was asked in", () => {
@@ -110,7 +116,7 @@ it("stays under its cap on a long session by dropping the oldest, and still name
   const said = shown.filter(line => /^(Person|Me): /.test(line))
   assert.match(said.at(-1) ?? "", /^Me: answer 39 /)
   assert.match(said.at(-2) ?? "", /^Person: request 39 /)
-  assert.ok(said.length >= 6 && said.length <= 16)
+  assert.ok(said.length >= 6 && said.length <= 12)
   assert.ok(!text.includes("Person: request 0 "))
 })
 

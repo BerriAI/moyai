@@ -8,7 +8,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { talkBrief } from "../runtime/talk-brief.js"
+import { talkAutomatic, talkBrief } from "../runtime/talk-brief.js"
 import { talkSession } from "../runtime/talk.js"
 
 const Offer = z.object({ sdp: z.string().min(1).max(20000) }).strict()
@@ -104,10 +104,13 @@ export function registerTalkRoutes(
     const [runs, opening, pullRequests] = await Promise.all([
       store.listRuns(session.id), store.listEvents(session.id, 0, FIRST_EVENTS), store.listSessionPullRequests([session.id]),
     ])
-    const oldest = runs[BRIEF_TURNS - 1]
+    // Far enough back for the newest turns and for every turn that has not finished, so the one being worked on
+    // is read even with a long queue behind it.
+    const oldest = runs[Math.max(BRIEF_TURNS - 1, runs.findLastIndex(run => !run.finishedAt))]
     const from = oldest ? (await store.turnStart(session.id, oldest.id))?.seq ?? 1 : 1
     const events = from <= 1 && opening.length < FIRST_EVENTS ? opening : await store.listEvents(session.id, from - 1)
-    const asked = opening.find(event => event.kind === "user_message" && !event.payload.automatic)?.payload.text
+    // Left out when the session did not open with the person's own request, so a later one is never taken for it.
+    const asked = opening.find(event => event.kind === "user_message" && !talkAutomatic(event.payload))?.payload.text
     return talkBrief({
       session, events, pullRequests, first: typeof asked === "string" ? asked : undefined,
       // Newest first from the store. The brief wants the one being worked on before those queued behind it.

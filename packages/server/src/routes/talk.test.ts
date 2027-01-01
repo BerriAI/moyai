@@ -55,6 +55,8 @@ async function setup(t: TestContext, { models = listed, mint = 200, env = {}, ch
     bot: { id: "bot", userId: "user-dev", title: "Triage", botId: "bot-1", status: "idle" },
     quiet: { id: "quiet", userId: "user-dev", title: "New session", status: "idle" },
     long: { id: "long", userId: "user-dev", title: "A long one", status: "idle" },
+    queue: { id: "queue", userId: "user-dev", title: "A long queue", status: "running" },
+    woken: { id: "woken", userId: "user-dev", title: "Nightly report", status: "idle" },
   }
   const wrote = (sessionId: string, seq: number, kind: SessionEvent["kind"], text: string, runId: string | null = null, more = {}): SessionEvent =>
     ({ id: `${sessionId}-${seq}`, sessionId, runId, seq, kind, payload: { text, ...more }, createdAt: "" })
@@ -73,10 +75,17 @@ async function setup(t: TestContext, { models = listed, mint = 200, env = {}, ch
     long: Array.from({ length: 300 }, (_, at) => wrote("long", at + 1, at % 30 === 0 ? "user_message" : at % 30 === 29 ? "assistant_message" : "tool_call",
       `${at % 30 === 0 ? "ask" : at % 30 === 29 ? "answer" : "step"} ${Math.floor(at / 30) + 1}`, `run-${Math.floor(at / 30) + 1}`)),
   }
+  // Two finished turns, one running, and ten requests queued behind it.
+  events.queue = Array.from({ length: 13 }, (_, at) => wrote("queue", at + 1, "user_message", `ask ${at + 1}`, `run-${at + 1}`))
+  // A schedule started this session. The person wrote in it later.
+  events.woken = [wrote("woken", 1, "user_message", "Run the nightly report.", "run-1", { scheduled: true, background: true }),
+    wrote("woken", 2, "assistant_message", "The report is out.", "run-1"), wrote("woken", 3, "user_message", "add the error counts", "run-2")]
   // Newest first, as the stores list them.
   const runs: Record<string, Run[]> = {
     mine: [turn("run-3", "queued"), turn("run-2", "running"), turn("run-1", "completed")],
     long: Array.from({ length: 10 }, (_, at) => turn(`run-${10 - at}`, "completed")),
+    queue: Array.from({ length: 13 }, (_, at) => turn(`run-${13 - at}`, at > 10 ? "completed" : at === 10 ? "running" : "queued")),
+    woken: [turn("run-2", "completed"), turn("run-1", "completed")],
   }
   // Every session whose conversation, turns or pull requests were read to brief a call, and how many events that took.
   const briefed: string[] = []
@@ -199,7 +208,27 @@ it("reads only the newest turns of a long session, and still knows how it starte
     "Session: A long one", "State: I am not working right now. My last answer below is where we are.", "First request: ask 1",
     "Recent conversation, oldest first:", "(Earlier conversation is left out.)",
   ])
-  assert.deepEqual(record.slice(6, -1), [3, 4, 5, 6, 7, 8, 9, 10].flatMap(at => [`Person: ask ${at}`, `Me: answer ${at}`]))
+  assert.deepEqual(record.slice(6, -1), [5, 6, 7, 8, 9, 10].flatMap(at => [`Person: ask ${at}`, `Me: answer ${at}`]))
+})
+
+it("reads back to the turn being worked on, however many requests are queued behind it", async t => {
+  const { talk, seen, reads } = await setup(t)
+  assert.equal((await talk("queue")).statusCode, 200)
+  // From the third turn, which is the one running, not from the eighth newest.
+  assert.deepEqual(reads, [13, 11])
+  const { instructions } = JSON.parse(seen[0].body.toString()).session as { instructions: string }
+  assert.match(instructions, /^State: I am working right now on "ask 3"\. It is not finished\.\nQueued behind it, not started: "ask 4"; "ask 5"; "ask 6"$/m)
+})
+
+it("does not take a turn the platform started for the person's first request", async t => {
+  const { talk, seen } = await setup(t)
+  assert.equal((await talk("woken")).statusCode, 200)
+  const { instructions } = JSON.parse(seen[0].body.toString()).session as { instructions: string }
+  assert.deepEqual(instructions.slice(instructions.lastIndexOf("<session_record>")).split("\n").slice(2, -1), [
+    "State: I am not working right now. The last request has no answer from me on record, so it may have failed or been stopped.",
+    "First request: add the error counts", "Recent conversation, oldest first:", "(Earlier conversation is left out.)",
+    "Automatic: Run the nightly report.", "Me: The report is out.", "Person: add the error counts",
+  ])
 })
 
 it("briefs a call only from the owner's own chat, and never from a teammate's or a bot's session", async t => {
