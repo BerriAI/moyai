@@ -428,8 +428,9 @@ export function SessionView({
     try {
       await onSubmitPrompt(text)
       sent.current = { sessionId: session?.id, text }
-      // Only the words are taken out. A file attached while they were on their way stays for the next message.
-      composerDraft.update(now => now.message.text === written ? { message: { text: "", mentions: [] } } : {})
+      // The words are taken out and an old attachment notice with them, as after a typed send. A file attached
+      // while they were on their way stays for the next message.
+      composerDraft.update(now => ({ fileError: "", ...(now.message.text === written && { message: { text: "", mentions: [] } }) }))
     } finally {
       composerDraft.update(() => ({ submitting: false }))
     }
