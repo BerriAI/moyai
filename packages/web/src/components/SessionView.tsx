@@ -641,7 +641,7 @@ export function SessionView({
           {botChat.bot && !botChat.owner && <span className="bot-owner">Shared with you</span>}
           {session.sharedBy && <span className="bot-owner">Started by {session.sharedBy}</span>}
           {phone && !session.isBotChat && <span className="session-setup">
-            <HarnessLogo harnessId={session.harnessId} size={14} />{modelDisplay(session.modelId).name}
+            <HarnessLogo harnessId={session.harnessId} size={14} /><span>{modelDisplay(session.modelId).name}</span>
           </span>}
           {(phone || !running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
             <SessionStatus status={isQueued ? "queued" : session.status} />}

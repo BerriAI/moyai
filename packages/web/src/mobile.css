@@ -127,22 +127,27 @@
 
     /* Session: the transcript runs to the top edge and the top row floats over it in three pieces:
        the way back to the list, the title with its setup underneath, and the session's own buttons. */
-    .main:has(> .conversation) .mobile-menu button, .conversation .session-heading, .conversation .header-controls {
+    .mobile-menu[data-session] button, .conversation .session-heading, .conversation .header-controls {
       border: 1px solid var(--ui-border); background: color-mix(in srgb, var(--ui-background) 86%, transparent);
       -webkit-backdrop-filter: blur(20px) saturate(1.5); backdrop-filter: blur(20px) saturate(1.5); box-shadow: 0 6px 20px -10px rgb(0 0 0 / .45);
     }
-    .main:has(> .conversation) .mobile-menu { left: 12px; }
-    .main:has(> .conversation) .mobile-menu button { border-radius: 50%; }
+    .mobile-menu[data-session] { left: 12px; }
+    .mobile-menu[data-session] button { border-radius: 50%; }
     .conversation .topbar { position: relative; z-index: 5; flex-wrap: nowrap; gap: 8px; min-height: 60px; padding: 8px 12px 8px 64px; pointer-events: none; }
     .conversation .topbar::before { content: ""; position: absolute; z-index: -1; inset: 0 0 -16px; background: linear-gradient(var(--ui-canvas) 20%, transparent); }
     .conversation .topbar > * { pointer-events: auto; }
     .conversation .workspace > .chat { margin-top: -60px; }
     .chat > :first-child:not(.transcript-wrap) { margin-top: 68px; }
-    .session-heading { flex: 0 1 auto; flex-wrap: wrap; gap: 0 8px; min-height: 44px; margin-right: auto; padding: 3px 16px; border-radius: 22px; }
+    /* The title piece is always two lines tall. What does not fit on the second line is cut off, and the setup
+       gives way first, so the row keeps its height and the pieces stay level. */
+    .session-heading { flex: 0 1 auto; flex-wrap: wrap; align-content: flex-start; gap: 0 8px; height: 44px; overflow: hidden; margin-right: auto; padding: 3px 16px; border-radius: 22px; }
     .session-heading h1 { flex: 1 0 100%; font-size: 15px; line-height: 20px; }
     .session-heading > :not(h1) { order: 1; font-size: 12px; line-height: 16px; }
-    .session-setup { display: flex; align-items: center; gap: 5px; min-width: 0; color: var(--ui-muted); }
-    .session-setup svg, .session-setup img { flex: none; }
+    .session-heading > .session-setup { display: flex; align-items: center; gap: 5px; order: 2; flex: 0 1 auto; min-width: 0; color: var(--ui-muted); }
+    .session-setup > :first-child { flex: none; }
+    .session-setup > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .session-heading:has(.parent-crumb, .session-channel, .bot-owner, .stream-status) > .session-setup { display: none; }
+    .session-heading .stream-status button { padding: 0 8px; line-height: 14px; }
     .session-heading > .crumb-separator { display: none; }
     .parent-crumb, .session-channel { max-width: 60%; margin: 0; }
     .session-heading > .bot-owner { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

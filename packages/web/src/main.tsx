@@ -1009,7 +1009,7 @@ function App({ account, onAccountChange }: {
         }}
       />
       <main className="main">
-        <div className="mobile-menu">
+        <div className="mobile-menu" data-session={activeTab === "sessions" && activeSessionId ? "" : undefined}>
           <button type="button" aria-label="Open menu" aria-expanded={mobileOpen} onClick={() => openMobileSidebar()}>
             {/* In a session the menu is the way back to the list. */}
             {activeTab === "sessions" && activeSessionId ? <ChevronLeft size={22} aria-hidden /> : <Menu size={20} aria-hidden />}
