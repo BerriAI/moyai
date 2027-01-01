@@ -90,6 +90,17 @@ export function createPluginHost(app: FastifyInstance, options: PluginHostOption
   const triggers: Array<{ trigger: Trigger; pluginId: string; scoped: boolean }> = []
   const clash = (pluginId: string, id: string, owner: string) =>
     new Error(`Plugin '${pluginId}' registered trigger '${id}', which plugin '${owner}' already registered.`)
+  let stopped = false
+  // An installed plugin's stop is guarded: a stop that returns a promise is not waited for, but its failure is logged.
+  const stopScoped = ({ trigger, pluginId }: { trigger: Trigger; pluginId: string }): void => {
+    const failed = (error: unknown) => log(`Plugin '${pluginId}' trigger '${trigger.id}' did not stop: ${errorText(error)}`)
+    try {
+      const result: unknown = trigger.stop?.()
+      if (result && typeof (result as PromiseLike<unknown>).then === "function") void Promise.resolve(result).catch(failed)
+    } catch (error) {
+      failed(error)
+    }
+  }
   const take = (pluginId: string, trigger: Trigger, scoped: boolean): void => {
     owners.set(trigger.id, pluginId)
     triggers.push({ trigger, pluginId, scoped })
@@ -147,40 +158,35 @@ export function createPluginHost(app: FastifyInstance, options: PluginHostOption
       }
     },
     async start() {
-      for (const { trigger, pluginId, scoped } of triggers) {
+      for (const entry of triggers) {
+        const { trigger, pluginId, scoped } = entry
         if (!scoped) {
           await trigger.start?.()
           continue
         }
         let timer: NodeJS.Timeout | undefined
+        const starting = Promise.resolve().then(() => trigger.start?.())
         try {
           await Promise.race([
-            Promise.resolve().then(() => trigger.start?.()),
+            starting,
             new Promise<never>((_, reject) => {
               timer = setTimeout(() => reject(new Error(`it did not finish within ${startTimeoutMs} ms`)), startTimeoutMs)
             }),
           ])
         } catch (error) {
           log(`Plugin '${pluginId}' trigger '${trigger.id}' did not start: ${errorText(error)}`)
+          // A start that was given up on still runs. If it finishes after the host stopped, stop it again.
+          void starting.then(() => { if (stopped) stopScoped(entry) }, () => {})
         } finally {
           clearTimeout(timer)
         }
       }
     },
     stop() {
-      for (const { trigger, pluginId, scoped } of triggers) {
-        if (!scoped) {
-          trigger.stop?.()
-          continue
-        }
-        const failed = (error: unknown) => log(`Plugin '${pluginId}' trigger '${trigger.id}' did not stop: ${errorText(error)}`)
-        try {
-          // A stop that returns a promise is not waited for, but its failure is still caught and logged.
-          const result: unknown = trigger.stop?.()
-          if (result && typeof (result as PromiseLike<unknown>).then === "function") void Promise.resolve(result).catch(failed)
-        } catch (error) {
-          failed(error)
-        }
+      stopped = true
+      for (const entry of triggers) {
+        if (entry.scoped) stopScoped(entry)
+        else entry.trigger.stop?.()
       }
     },
   }
