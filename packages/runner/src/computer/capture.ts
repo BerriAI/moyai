@@ -18,10 +18,13 @@ const format = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency
 const mp4 = ["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]
 type Part = Awaited<ReturnType<CaptureFiles["prepare"]>>
 // One spoken line: where it starts in the video, how long it takes to say, and its audio file.
-type Line = { clip: Clip; at: number; seconds: number; path?: string; done?: Promise<void> }
+// `free` is when the audio track is clear again after this line, whether or not it was spoken.
+type Line = { clip: Clip; at: number; seconds: number; free: number; path?: string; done?: Promise<void> }
 type Clip = { source: "agent" | "user"; parts: Part[]; lines: Line[] }
 // A line is at most a few sentences, so a stop never waits long for the last one.
 const LAST_LINE_WAIT_MS = 60_000
+// A stop holds the desktop this long, like any other desktop action, for a line still at the gateway.
+const PENDING_LINE_WAIT_MS = 25_000
 
 type RecordingStatus =
   | "Recording stopped during startup. Saved a partial clip in Computer."
@@ -126,7 +129,7 @@ export class Capture {
     if (clip.source !== "agent") {
       throw new RecordingError("A person started this recording, so it stays silent. Narrate only a recording you started.")
     }
-    const line: Line = { clip, at: this.elapsed(), seconds: 0 }
+    const line: Line = { clip, at: this.elapsed(), seconds: 0, free: 0 }
     clip.lines.push(line)
     return line
   }
@@ -148,19 +151,15 @@ export class Capture {
         await rm(path, { force: true })
         throw seconds ? gone() : new RecordingError("Could not read the narration audio")
       }
-      line.at = Math.max(line.at, before ? before.at + before.seconds + 0.25 : 0)
+      line.at = Math.max(line.at, before?.free ?? 0)
       line.seconds = seconds
+      line.free = line.at + seconds + 0.25
       line.path = path
       return { at: line.at, seconds }
     })()
-    // A line that failed takes no time, and the lines after it still follow in order.
-    line.done = done.then(() => {}, () => {})
+    // A line that failed takes no time: the next one still waits for the last line that was spoken.
+    line.done = done.then(() => {}, () => { line.free = before?.free ?? 0 })
     return done
-  }
-
-  // Lines still on their way back from the gateway. stop_recording waits for them off the queue.
-  settled() {
-    return Promise.all(this.clip?.lines.map(line => line.done) ?? [])
   }
 
   // Settle the handoff even if the encoder fails. Keep any usable footage.
@@ -236,15 +235,18 @@ export class Capture {
   // mid-sentence. Stop task aborts the wait and the mix: the recording ends at once.
   async stop(settle?: AbortSignal) {
     if (!this.clip) throw new RecordingError(this.recordingError ?? "No recording in progress")
-    const { parts } = this.clip
-    // Only lines that were spoken. One still at the gateway now is left out.
-    const lines = this.clip.lines.flatMap(({ at, seconds, path }) => path ? [{ at, seconds, path }] : [])
-    const last = lines.at(-1)
-    if (settle && last && this.recorder) {
-      const left = (last.at + last.seconds + 0.25 - this.elapsed()) * 1000
-      if (left > 0) await sleep(Math.min(left, LAST_LINE_WAIT_MS), undefined, { signal: settle }).catch(() => {})
+    const clip = this.clip
+    const { parts } = clip
+    if (settle && this.recorder) {
+      // The whole stop runs on the desktop queue, so no other stop, start or line can slip in.
+      const wait = (ms: number, ref = true) => sleep(ms, undefined, { signal: settle, ref }).catch(() => {})
+      await Promise.race([Promise.all(clip.lines.map(line => line.done)), wait(PENDING_LINE_WAIT_MS, false)])
+      const left = (Math.max(0, ...clip.lines.map(line => line.free)) - this.elapsed()) * 1000
+      if (left > 0) await wait(Math.min(left, LAST_LINE_WAIT_MS))
     }
     await this.pause()
+    // Only lines that were spoken by now. A line that comes back later is told the recording is over.
+    const lines = clip.lines.flatMap(({ at, path }) => path ? [{ at, path }] : [])
     this.clip = undefined
     try {
       if (!parts.length) throw new RecordingError("Recording contained no frames")

@@ -57,7 +57,7 @@ The agent supplies the words. The platform turns them into speech and puts them 
 
 **Timing is when the agent speaks.** A line starts at the point in the video where `narrate` was called. If the previous line is still being said, it starts right after that one, so lines never overlap. The result tells the agent when the line starts and how long it takes to say. `stop_recording` waits for the last line to finish, so a video never ends mid-sentence. **Stop task** ends that wait at once. Time spent in a handoff is not recorded and does not count.
 
-The desktop is not held while the gateway makes the speech, so a person can still take control during a slow speech call, and a line spoken during a takeover is kept. Lines stay in the order they were called in. `stop_recording` also waits for a line the gateway has not returned yet.
+The desktop is not held while the gateway makes the speech, so a person can still take control during a slow speech call, and a line spoken during a takeover is kept. Lines stay in the order they were called in. `stop_recording` also waits up to 25 seconds for a line the gateway has not returned yet. A line that fails takes no time on the track.
 
 When the recording stops, the runner copies the video unchanged and adds one AAC audio track with every line at its start time. Only the narrated video is published to **Computer**.
 

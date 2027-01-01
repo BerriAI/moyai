@@ -541,17 +541,6 @@ export function computerMcp(computer: Computer, signal: AbortSignal, passwords?:
     const signal = active(extra.signal)
     const call = (run: (capture: Capture) => Promise<CallToolResult>) => callDesktop(computer, action === "inspect" || action === "screenshot",
       signal, (_, capture) => run(capture), "computer.capture_failed", "Could not capture the desktop.", action)
-    if (action === "stop_recording") {
-      // A line may still be on its way back from the gateway. Wait for it off the desktop queue,
-      // so the video keeps it and a person can still take control meanwhile.
-      let lines: Promise<unknown> | undefined
-      const waiting = await call(async capture => {
-        lines = capture.settled()
-        return text("")
-      })
-      if (!lines) return waiting
-      await Promise.race([lines, new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }))])
-    }
     if (action !== "narrate") return call(capture => captured(capture, action, signal))
     const words = spokenText.safeParse(spoken)
     if (!words.success) return failedTool("computer.capture_failed", "Pass the words to speak in text, up to 600 characters.")

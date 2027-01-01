@@ -81,18 +81,26 @@ it("puts narration on the audio track of a recording, and leaves an un-narrated 
   await capture.voice(resumed, Promise.resolve(audio))
   assert.deepEqual(await streams((await capture.stop(turn.signal))[0]), ["audio", "video"])
 
-  // Lines keep the order they were marked in, even when a later one is spoken first, and a
-  // line still at the gateway is on the video once stop_recording has waited for it.
+  // Lines keep the order they were marked in, even when a later one is spoken first. A stop
+  // called while a line is still at the gateway waits for it, so the video keeps the line.
   await capture.start("agent")
   let arrive!: (audio: Buffer) => void
   const early = capture.voice(capture.mark(), new Promise<Buffer>(resolve => { arrive = resolve }))
   const later = capture.voice(capture.mark(), Promise.resolve(audio))
-  const waited = capture.settled()
-  arrive(audio)
-  await waited
+  const whole = capture.stop(turn.signal)
+  setTimeout(() => arrive(audio), 300)
+  assert.deepEqual(await streams((await whole)[0]), ["audio", "video"])
   assert.ok((await later).at >= (await early).at + (await early).seconds, "the line marked first is said first")
-  assert.deepEqual(await streams((await capture.stop(turn.signal))[0]), ["audio", "video"])
+  assert.ok(await length((await whole)[0]) >= (await later).at + (await later).seconds - 0.2, "both lines fit in the video")
   await assert.rejects(capture.voice(resumed, Promise.resolve(audio)), /No recording in progress/, "a line cannot join a finished recording")
+
+  // A line that fails takes no time, and a retry still waits for the last line that was spoken.
+  await capture.start("agent")
+  const spoken = await say()
+  await assert.rejects(capture.voice(capture.mark(), Promise.reject(new Error("gateway down"))))
+  const retried = await say()
+  assert.ok(retried.at >= spoken.at + spoken.seconds, "a retry does not talk over the line before the failure")
+  await capture.stop()
 
   // A recording a person started stays silent.
   await capture.start("user")
@@ -220,7 +228,7 @@ it("narrates in the Moyai voice and reports a speech failure without losing the 
     return { at: 2, seconds: 3.5 }
   })
   const queued = t.mock.method(Computer.prototype, "agent")
-  const stop = t.mock.method(Capture.prototype, "stop", async function (this: Capture) {
+  t.mock.method(Capture.prototype, "stop", async function (this: Capture) {
     this.narrated = narrated
     return ["/tmp/video.mp4"]
   })
@@ -239,16 +247,8 @@ it("narrates in the Moyai voice and reports a speech failure without losing the 
   while (!speaking) await sleep(10)
   await client.callTool({ name: "capture", arguments: { action: "inspect" } })
 
-  // A stop called meanwhile waits for that line instead of finishing the video without it.
-  t.mock.method(Capture.prototype, "settled", () => slow)
-  const stops = stop.mock.callCount()
-  const stopped = call("stop_recording")
-  await sleep(100)
-  assert.equal(stop.mock.callCount(), stops, "stop_recording waits for the pending line")
   speaking()
   assert.equal((await slow).isError, false)
-  assert.equal((await stopped).isError, false)
-  assert.equal(stop.mock.callCount(), stops + 1)
 
   // Only a recording the agent started can be narrated, and the gateway is never asked.
   mark.mock.mockImplementationOnce(() => { throw new RecordingError("A person started this recording, so it stays silent. Narrate only a recording you started.") })
