@@ -598,6 +598,9 @@ function App({ account, onAccountChange }: {
 
   React.useEffect(() => {
     appliedSessionRevision.current = ++sessionRefreshRef.current
+    // A list row's choice that never met its answer, after a failed load or a view that closed first, is not a
+    // settled one, so the next answer or row sets the choice again.
+    if (awaitingFirstAnswer.current) initializedSessionSelection.current = null
     // What an earlier view showed from its list row says nothing about this one.
     shownFromList.current = null
     choiceFromList.current = null
