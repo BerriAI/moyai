@@ -21,7 +21,9 @@ interface Call {
   frame?: number
   /** Says so when the line is taking unusually long to open. */
   slow?: number
-  /** Stops waiting for the model to answer what was said before the line was up. */
+  /** What was said before the line was up has not been answered yet, so news waits. */
+  unanswered?: boolean
+  /** Stops waiting for that answer, some time after the last of those words was sent. */
   due?: number
   /** Muted before the microphone arrived, so it starts muted. */
   muted: boolean
@@ -206,6 +208,7 @@ export function useTalk(options: TalkOptions) {
     const type = (event as { type?: unknown } | null)?.type
     if (type === "response.created") {
       current.replying = true
+      current.unanswered = false
       clearTimeout(current.due)
     }
     if (type === "response.done") current.replying = false
@@ -370,12 +373,16 @@ export function useTalk(options: TalkOptions) {
           // Someone who has already spoken is answered first, not greeted or told news over their own words. The
           // news waits for that answer as it does for any reply. If no answer starts, it is said anyway.
           if (spoke && !current.replying) {
-            current.replying = true
-            current.due = window.setTimeout(() => {
-              if (call.current !== current) return
-              current.replying = false
-              flush(current)
-            }, 5000)
+            current.replying = current.unanswered = true
+            // The wait for an answer is counted from the last of their words, which the hold is still sending.
+            void hold.live.then(() => {
+              if (call.current !== current || !current.unanswered) return
+              current.due = window.setTimeout(() => {
+                if (call.current !== current || !current.unanswered) return
+                current.replying = current.unanswered = false
+                flush(current)
+              }, 5000)
+            })
           }
           brief()
           if (!spoke) greet()

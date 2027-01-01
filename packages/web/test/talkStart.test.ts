@@ -747,7 +747,14 @@ it("tells the news anyway when no answer to what was said starts", async t => {
   await page.open(peer)
   await page.step(() => hold.say({ spoke: true }))
   assert.equal(asked(), 0)
-  await page.wait(5000)
+  // Their words are still being sent, so however long that takes the news does not cut in.
+  await page.wait(9000)
+  assert.equal(asked(), 0)
+  // Five seconds after the last of them with no answer, it is said.
+  await page.step(() => hold.say({ live: true }))
+  await page.wait(4900)
+  assert.equal(asked(), 0)
+  await page.wait(200)
   assert.equal(asked(), 1)
 })
 
