@@ -1,6 +1,6 @@
 import type { HookRunner } from "@moyai/core"
 import type { Run } from "@moyai/shared"
-import { afterCommit, type Store } from "../db/store.js"
+import type { Store } from "../db/store.js"
 
 /** A turn, as before("turn") and after("turn") hooks see it. */
 export interface TurnPayload {
@@ -28,5 +28,5 @@ const turnPayload = (run: Run): TurnPayload => ({
 export function afterTurn(hooks: TurnHooks | undefined, store: Store, run: Run, status: NonNullable<TurnPayload["result"]>["status"], text: string) {
   if (!hooks) return
   // A rolled-back finalization is retried, so hooks only see the one that commits. runAfter never rejects.
-  afterCommit(store, () => void hooks.runAfter("turn", { ...turnPayload(run), result: { status, text } }))
+  store.afterCommit(() => void hooks.runAfter("turn", { ...turnPayload(run), result: { status, text } }))
 }

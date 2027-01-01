@@ -62,7 +62,7 @@ import {
 import { selectedSkills } from "../gateway/skills.js"
 import { gatewayDefaultModel, localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
 import { ephemeralStorageRequestExceedsLimit, memoryRequestExceedsLimit, type AppConfig } from "../config.js"
-import { afterCommit, MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
+import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
@@ -2694,7 +2694,7 @@ export class SessionOrchestrator {
     const failed = status === "failed"
     const adapter = failed ? acpSetupTimeoutAdapter(text) : undefined
     // Count only a finalization that commits, so a rolled-back and retried run is counted once.
-    if (adapter) afterCommit(store, () => {
+    if (adapter) store.afterCommit(() => {
       getMoyaiMetrics().acpSetupTimeouts.add(1, { harness: run.harnessId, adapter })
       console.warn(`ACP adapter setup timed out: sessionId=${sessionId} runId=${run.id} harness=${run.harnessId} adapter=${adapter}`)
     })
