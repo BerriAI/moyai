@@ -68,12 +68,23 @@ export class CredentialBroker {
     return { instructions: "", ...workspace, secrets }
   }
 
-  /** Drops the turn's saved hook secrets once its end is committed. A run ended by a restart drops them where it is ended. */
+  /**
+   * Drops the turn's saved hook secrets once its end is committed. A run ended by a restart drops them where it is
+   * ended. The row is looked up for every turn: another worker may have sealed it, with no such hook registered here.
+   */
   turnEnded(store: Store, run: Run) {
-    // A turn resumed here may hold values a hook sealed in another process, with no such hook registered in this one.
-    if (!this.sealed.delete(run.id) && !this.hooks.external) return
+    this.sealed.delete(run.id)
     const key = turnSecretsKey(run.id)
-    store.afterCommit(() => void this.store.updateGatewayGrant(key, async () => null).catch(() => {}))
+    store.afterCommit(() => void this.store.getGatewayGrant(key)
+      .then(raw => raw === null ? undefined : this.store.updateGatewayGrant(key, async () => null)).catch(() => {}))
+  }
+
+  /**
+   * Whether this run is known to hold sealed hook secrets. A resumed turn starts with its stream chunks held back
+   * when it does: the request may have been rebuilt without the secret, and then the runner journals chunks.
+   */
+  holdsSealed(run: Run) {
+    return this.sealed.has(run.id)
   }
 
   /**
@@ -123,7 +134,7 @@ export class CredentialBroker {
       },
       // Stream chunks are dropped for a turn that holds any personal secret, and for one that held a hook's secret
       // earlier in the same run: a request rebuilt without it can still meet the earlier value, split across chunks.
-      hasPersonalSecrets: Object.keys(personalSecrets).length > 0 || this.sealed.has(run.id),
+      hasPersonalSecrets: Object.keys(personalSecrets).length > 0 || this.holdsSealed(run),
       workspaceFiles: repositories.workspaceFiles,
       env,
       // Both values of a shared name: the workspace may still hold the other from an earlier turn.
