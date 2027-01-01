@@ -153,6 +153,20 @@ export function boardTasks(
   }))
 }
 
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a !== "object" || typeof b !== "object" || !a || !b || Array.isArray(a) !== Array.isArray(b)) return false
+  const keys = Object.keys(a)
+  return keys.length === Object.keys(b).length
+    && keys.every(key => key in b && sameValue((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]))
+}
+
+/** Every list update brings new session objects. A task the update left as it was draws the same card. */
+export function sameBoardTask(a: KanbanTask, b: KanbanTask): boolean {
+  return a === b || (a.column === b.column && a.folderName === b.folderName && a.awaitingChild === b.awaitingChild
+    && a.isSlack === b.isSlack && sameValue(a.session, b.session))
+}
+
 export function resolveBoardScope(scope: BoardScope, folders: readonly Pick<SessionFolder, "id">[]): BoardScope {
   if (scope.kind === "project" && !folders.some(folder => folder.id === scope.folderId)) {
     return { kind: "all" }

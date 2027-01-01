@@ -12,6 +12,7 @@ import {
   groupBoardColumns,
   isStaleNeedsInput,
   resolveBoardScope,
+  sameBoardTask,
   scopeHeading,
   summarizeBoard,
 } from "../src/components/kanbanState"
@@ -381,4 +382,24 @@ test("placing a long-quiet session on the board formats no time for it", () => {
   // A card's relative time is written when the card is drawn. Most of a long history is archived and never is.
   assert.equal(relativeTimesFormatted(() => { tasks = boardTasks(old, [], new Set()) }), 0)
   assert.deepEqual([...new Set(tasks.map(task => task.column))], ["archived"])
+})
+
+test("a task a list update left as it was is the same card, and a change to anything the card shows is not", () => {
+  const now = Date.parse("2026-12-17T11:00:00Z")
+  const listed = (extra: object = {}) => JSON.parse(JSON.stringify({
+    ...base, needsYou: "Pick a region", lastUserMessage: { at: "2026-12-17T10:00:00Z", text: "Go" },
+    pullRequests: [{ repository: "example/web", prNumber: 7, branch: "work", status: "open" }], ...extra,
+  }))
+  const task = (session: object, slack = new Set<string>()) => boardTasks([SessionSchema.parse(session)], [{ id: "f-1", name: "API" }], slack, now)[0]
+  const before = task(listed())
+  assert.notEqual(task(listed()).session, before.session)
+  assert.ok(sameBoardTask(before, task(listed())))
+  assert.ok(!sameBoardTask(before, task(listed({ title: "Renamed" }))))
+  assert.ok(!sameBoardTask(before, task(listed({ needsYou: null }))), "the card moved to another column")
+  assert.ok(!sameBoardTask(before, task(listed({ pullRequests: [{ repository: "example/web", prNumber: 7, branch: "work", status: "merged" }] }))))
+  assert.ok(!sameBoardTask(before, task(listed({ pullRequests: [] }))))
+  assert.ok(!sameBoardTask(before, task(listed({ folderId: "f-1" }))))
+  assert.ok(!sameBoardTask(before, task(listed(), new Set([base.id]))), "it became a Slack session")
+  assert.ok(!sameBoardTask(before, { ...before, awaitingChild: true }))
+  assert.ok(!sameBoardTask(before, { ...before, session: { ...before.session, goal: undefined, needsYou: undefined } as never }), "a missing field is not an undefined one")
 })

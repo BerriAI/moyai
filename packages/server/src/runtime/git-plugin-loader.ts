@@ -21,6 +21,17 @@ export interface LoadedGitSandboxPlugin {
   readme: string | null
 }
 
+interface GitCheckout {
+  repoUrl: string
+  gitRef: string | null
+  subpath: string | null
+  commitSha: string
+  rootReal: string
+  /** The plugin folder with links resolved, or null when the subpath is not in the repository. */
+  pluginDir: string | null
+  where: string
+}
+
 export interface GitPluginLoaderOptions {
   timeoutMs?: number
   env?: NodeJS.ProcessEnv
@@ -107,33 +118,18 @@ export class GitPluginLoader {
   }
 
   async load(input: { repoUrl: string; gitRef?: string | null; subpath?: string | null }): Promise<LoadedGitSandboxPlugin> {
-    const repoUrl = normalizeRepoUrl(input.repoUrl)
-    const gitRef = input.gitRef?.trim() || null
-    const subpath = normalizeSubpath(input.subpath)
-    const dir = await mkdtemp(join(tmpdir(), "moyai-sandbox-plugin-"))
-    try {
-      await this.cloneRepo(repoUrl, gitRef, dir)
-      const commitSha = await this.headCommit(dir)
-      const rootReal = await realpath(dir)
-      const pluginDir = safeChildPath(dir, subpath)
-      const realPluginDir = await resolveInsideRoot(rootReal, pluginDir)
-      if (!realPluginDir) {
-        throw Object.assign(
-          new Error(`No sandbox.yaml found in ${subpath ? `${repoUrl} (${subpath})` : repoUrl}.`),
-          { statusCode: 400 },
-        )
-      }
-      const rawManifest = await readBoundedText(rootReal, join(realPluginDir, "sandbox.yaml"), MAX_MANIFEST_BYTES)
-        ?? await readBoundedText(rootReal, join(realPluginDir, "sandbox.yml"), MAX_MANIFEST_BYTES)
-      if (!rawManifest) {
-        throw Object.assign(
-          new Error(`No sandbox.yaml found in ${subpath ? `${repoUrl} (${subpath})` : repoUrl}.`),
-          { statusCode: 400 },
-        )
+    return this.withCheckout(input, async checkout => {
+      const { repoUrl, gitRef, subpath, commitSha, rootReal, pluginDir, where } = checkout
+      const rawManifest = pluginDir && (
+        await readBoundedText(rootReal, join(pluginDir, "sandbox.yaml"), MAX_MANIFEST_BYTES)
+        ?? await readBoundedText(rootReal, join(pluginDir, "sandbox.yml"), MAX_MANIFEST_BYTES)
+      )
+      if (!pluginDir || !rawManifest) {
+        throw Object.assign(new Error(`No sandbox.yaml found in ${where}.`), { statusCode: 400 })
       }
       const manifest = parseSandboxPluginYaml(rawManifest)
-      const dockerfile = await readBoundedText(rootReal, join(realPluginDir, "Dockerfile"), MAX_MANIFEST_BYTES)
-      const readme = await readBoundedText(rootReal, join(realPluginDir, "README.md"), MAX_README_BYTES)
+      const dockerfile = await readBoundedText(rootReal, join(pluginDir, "Dockerfile"), MAX_MANIFEST_BYTES)
+      const readme = await readBoundedText(rootReal, join(pluginDir, "README.md"), MAX_README_BYTES)
       return {
         repoUrl,
         gitRef,
@@ -143,6 +139,24 @@ export class GitPluginLoader {
         hasDockerfile: dockerfile !== null,
         readme,
       }
+    })
+  }
+
+  private async withCheckout<T>(
+    input: { repoUrl: string; gitRef?: string | null; subpath?: string | null },
+    read: (checkout: GitCheckout) => Promise<T>,
+  ): Promise<T> {
+    const repoUrl = normalizeRepoUrl(input.repoUrl)
+    const gitRef = input.gitRef?.trim() || null
+    const subpath = normalizeSubpath(input.subpath)
+    const dir = await mkdtemp(join(tmpdir(), "moyai-sandbox-plugin-"))
+    try {
+      await this.cloneRepo(repoUrl, gitRef, dir)
+      const commitSha = await this.headCommit(dir)
+      const rootReal = await realpath(dir)
+      const pluginDir = await resolveInsideRoot(rootReal, safeChildPath(dir, subpath))
+      const where = subpath ? `${repoUrl} (${subpath})` : repoUrl
+      return await read({ repoUrl, gitRef, subpath, commitSha, rootReal, pluginDir, where })
     } finally {
       await rm(dir, { recursive: true, force: true }).catch(() => {})
     }
