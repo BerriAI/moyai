@@ -507,3 +507,29 @@ it("persists Slack channel denials with the run", async t => {
   await f.restart()
   assert.deepEqual(await f.store.slackChannelDenials("run"), { C1: "not_in_channel" })
 })
+
+it("runs an afterCommit callback once its transaction is on disk, and drops it when the transaction fails", async t => {
+  const f = await fixture(t)
+  await f.store.createSession(session())
+  const seen: string[] = []
+  const saved = async () => (await readFile(f.path)).includes("Renamed in a transaction")
+
+  await f.store.withSession("chat", async tx => {
+    await tx.updateSession("chat", { title: "Renamed in a transaction" })
+    tx.afterCommit(() => seen.push("committed"))
+    assert.deepEqual(seen, [])
+    assert.equal(await saved(), false)
+  })
+  assert.deepEqual(seen, ["committed"])
+  assert.equal(await saved(), true)
+
+  await assert.rejects(f.store.withSession("chat", async tx => {
+    await tx.updateSession("chat", { title: "Never saved" })
+    tx.afterCommit(() => seen.push("rolled back"))
+    throw new Error("stop")
+  }), /stop/)
+  assert.deepEqual(seen, ["committed"])
+
+  f.store.afterCommit(() => seen.push("outside"))
+  assert.deepEqual(seen, ["committed", "outside"])
+})
