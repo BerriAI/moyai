@@ -51,37 +51,48 @@ export function useComposerUploads(composer: ComposerDraft) {
   const { files, fileError, submitting } = React.useSyncExternalStore(composer.subscribe, composer.get)
   const setError = (fileError: string) => composer.update(() => ({ fileError }))
 
-  async function upload({ key, file, uploadId }: DraftUpload) {
-    if (uploadId) return uploadId
+  // A file starts uploading as soon as it is attached. Send joins a transfer that is still running and retries
+  // one that failed.
+  function upload({ key, file, uploadId }: DraftUpload): Promise<string | undefined> {
+    if (uploadId) return Promise.resolve(uploadId)
+    const running = composer.transfers.get(key)
+    if (running) return running.done
     const update = (patch: Partial<DraftUpload>) => composer.update(held => ({
       files: held.files.map(item => item.key === key ? { ...item, ...patch } : item),
     }))
     const request = new XMLHttpRequest()
-    composer.requests.set(key, request)
     update({ loaded: 0, error: undefined })
-    try {
+    const done = new Promise<void>(resolve => {
       request.open("POST", `/api/uploads?name=${encodeURIComponent(file.name)}`)
       request.setRequestHeader("Content-Type", UPLOAD_CONTENT_TYPE)
       request.responseType = "json"
       request.upload.onprogress = event => update({ loaded: event.loaded })
-      await new Promise<void>(resolve => {
-        request.onloadend = () => resolve()
-        request.send(file)
-      })
+      request.onloadend = () => resolve()
+      request.send(file)
+    }).then(() => {
       if (!request.status) throw new Error("Upload failed. Check your connection and press Send to retry.")
       const result = Upload.safeParse(request.response)
       if (request.status >= 400 || !result.success) throw new Error(request.response?.error || `Upload failed (${request.status}).`)
       update({ uploadId: result.data.id, loaded: undefined })
       return result.data.id
-    } catch (error) {
+    }).catch((error: unknown) => {
       update({ loaded: undefined, error: error instanceof Error ? error.message : "Upload failed." })
-    } finally {
-      composer.requests.delete(key)
-    }
+      return undefined
+    }).finally(() => composer.transfers.delete(key))
+    composer.transfers.set(key, { request, done })
+    return done
   }
 
   // Wait for every file, even on failure. A retry reuses completed uploads and the same message key.
-  async function prepare() {
+  // The server drops an unsent file after a day, or sooner once the person has many newer ones. A send it refuses
+  // for that reason prepares `again`: every file goes up once more, as a new message.
+  async function prepare(again = false) {
+    if (again) {
+      for (const { uploadId } of composer.get().files) if (uploadId) void api.discardUpload(uploadId).catch(() => {})
+      composer.update(held => ({
+        files: held.files.map(item => ({ ...item, uploadId: undefined })), operationKey: `op-${crypto.randomUUID()}`,
+      }))
+    }
     const { files, operationKey } = composer.get()
     const uploadIds = await Promise.all(files.map(upload))
     // Removing a file changes the message key, which cancels the send it was part of.
@@ -100,10 +111,12 @@ export function useComposerUploads(composer: ComposerDraft) {
     composer.update(held => held.files.length + added.length > MAX_UPLOADS
       ? { fileError: `Attach up to ${MAX_UPLOADS} files per message.` }
       : { files: [...held.files, ...added], fileError: "", operationKey })
+    const kept = composer.get().files
+    for (const draft of added) if (kept.includes(draft)) void upload(draft)
   }
 
   function remove(draft: DraftUpload) {
-    composer.requests.get(draft.key)?.abort()
+    composer.transfers.get(draft.key)?.request.abort()
     const { uploadId } = composer.get().files.find(item => item.key === draft.key) ?? draft
     if (uploadId) void api.discardUpload(uploadId).catch(() => {}) // An unsent file also expires on the server.
     const operationKey = `op-${crypto.randomUUID()}`

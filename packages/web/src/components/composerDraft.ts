@@ -12,8 +12,8 @@ export type ComposerDraftState = typeof emptyDraft
 export class ComposerDraft {
   private state = emptyDraft
   private readonly listeners = new Set<() => void>()
-  /** Uploads in flight, by file key. */
-  readonly requests = new Map<string, XMLHttpRequest>()
+  /** Uploads in flight, by file key. A send waits on `done`, which resolves to the upload's id, or to nothing if it failed. */
+  readonly transfers = new Map<string, { request: XMLHttpRequest; done: Promise<string | undefined> }>()
 
   get = () => this.state
   subscribe = (listener: () => void) => {
@@ -33,7 +33,7 @@ export class ComposerDraft {
 
   /** Stopping an upload also cancels the send waiting for it. */
   stop() {
-    for (const request of this.requests.values()) request.abort()
+    for (const { request } of this.transfers.values()) request.abort()
   }
 }
 

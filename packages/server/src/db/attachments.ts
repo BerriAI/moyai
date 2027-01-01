@@ -3,7 +3,7 @@ import { assertSnapshot } from "./snapshot.js"
 import { Readable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
 import type pg from "pg"
-import { MAX_UPLOADS, type Session, type Upload } from "@moyai/shared"
+import { MAX_UPLOADS, UPLOAD_UNAVAILABLE, type Session, type Upload } from "@moyai/shared"
 import { sql } from "drizzle-orm"
 import type { NodePgDatabase } from "drizzle-orm/node-postgres"
 import type { UploadBucket } from "../runtime/storage.js"
@@ -36,7 +36,7 @@ export interface AttachmentStore {
 const maxDrafts = MAX_UPLOADS * 3
 const draftLifetime = 86_400_000
 function unavailable(): never {
-  throw Object.assign(new Error("An attachment expired or is unavailable. Remove it and attach it again."), { statusCode: 409 })
+  throw Object.assign(new Error(UPLOAD_UNAVAILABLE), { statusCode: 409 })
 }
 
 // Validate the declared length before publishing any part of an attachment. The last piece waits until the

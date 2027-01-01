@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
-import { ATTACHMENT_PROMPT, ApprovalSchema, AutomationSchema, BotSchema, HarnessEntrySchema, SessionSchema, TEST_PASSWORD_TOOL, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, UPLOAD_UNAVAILABLE, ApprovalSchema, AutomationSchema, BotSchema, HarnessEntrySchema, SessionSchema, TEST_PASSWORD_TOOL, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
 import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -1508,7 +1508,7 @@ async function draftScenario(t: TestContext) {
     }),
     attach: () => act(async () => {
       const picker = form().querySelector<HTMLInputElement>('input[type="file"]')!
-      Object.defineProperty(picker, "files", { value: [new window.File(["a"], "a.txt")] })
+      Object.defineProperty(picker, "files", { configurable: true, value: [new window.File(["a"], "a.txt")] })
       picker.dispatchEvent(new window.Event("change", { bubbles: true }))
     }),
     send: () => act(async () => form().querySelector<HTMLButtonElement>('button[type="submit"]')!.click()),
@@ -1614,7 +1614,48 @@ for (const [event, end] of [
   })
 }
 
-test("files stay local until Send and a retry uploads only the failed file", async t => {
+test("a file uploads when it is attached, so Send has nothing left to wait for", async t => {
+  const v = await draftScenario(t)
+  const finish = (index: number, id: string) => act(async () => {
+    Object.defineProperties(v.requests[index], { status: { value: 201 }, response: { value: { id, name: "a.txt", size: 1 } } })
+    v.requests[index].dispatchEvent(new window.Event("loadend"))
+  })
+  await v.render(false, v.a)
+  await v.attach()
+  assert.equal(v.requests.length, 1)
+  assert.ok(v.form().querySelector('progress[aria-label="Uploading a.txt"]'))
+  await v.finishUpload()
+  assert.ok(!v.form().querySelector("progress"))
+  assert.equal(v.submit.mock.callCount(), 0)
+  await v.type("with file")
+  await v.send()
+  assert.equal(v.requests.length, 1)
+  assert.deepEqual(v.submit.mock.calls[0].arguments[2]?.uploadIds, ["file-a"])
+  assert.equal(v.files(), 0)
+  // The server may drop a file that waited in the composer. Send then uploads it again and sends once more.
+  await v.attach()
+  await finish(1, "file-b")
+  v.submit.mock.mockImplementationOnce(async () => { throw new Error(UPLOAD_UNAVAILABLE) })
+  await v.type("after a day")
+  await v.send()
+  assert.equal(v.requests.length, 3)
+  assert.equal(v.submit.mock.callCount(), 2)
+  await finish(2, "file-c")
+  assert.equal(v.submit.mock.callCount(), 3)
+  const [refused, sent] = v.submit.mock.calls.slice(1).map(call => call.arguments[2])
+  assert.deepEqual([refused?.uploadIds, sent?.uploadIds], [["file-b"], ["file-c"]])
+  assert.notEqual(sent?.operationKey, refused?.operationKey)
+  assert.deepEqual([v.files(), v.alert()], [0, undefined])
+  // Any other refusal is shown, and its files are kept as uploaded.
+  await v.attach()
+  await finish(3, "file-d")
+  v.submit.mock.mockImplementationOnce(async () => { throw new Error("Server refused") })
+  await v.send()
+  assert.equal(v.requests.length, 4)
+  assert.match(v.alert() ?? "", /Server refused/)
+})
+
+test("a command sends no attached file and a retry uploads only the failed file", async t => {
   const fetched = t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
   const { window, form, render, submit } = await sessionView(t)
   const requests: XMLHttpRequest[] = []
@@ -1634,7 +1675,7 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   Object.defineProperty(picker, "files", { value: files })
   await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
   assert.equal(form().querySelectorAll(".draft-file").length, 2)
-  assert.equal(requests.length, 0)
+  assert.equal(requests.length, 2)
   const input = form().querySelector("textarea")!
   const type = (text: string) => act(() => {
     Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, text)
@@ -1642,7 +1683,7 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   })
   await type("!help")
   await act(async () => send.click())
-  assert.equal(requests.length, 0)
+  assert.equal(requests.length, 2)
   assert.equal(submit.mock.callCount(), 0)
   assert.equal(form().querySelectorAll(".draft-file").length, 2)
   assert.equal(input.value, "!help")
