@@ -5,16 +5,18 @@ import test, { type TestContext } from "node:test"
 import React, { act } from "react"
 import { MemoryRouter, useNavigate } from "react-router"
 import { createServer } from "vite"
-import type { GatewayAccount } from "../src/components/GatewaySignIn"
+import type { AccountUpdate, GatewayAccount } from "../src/components/GatewaySignIn"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
 }
 
+const held = async (hold: Promise<void> | undefined, response: Response) => { await hold; return response }
+
 async function signIn(t: TestContext, { localWorkspace = true, search = "", failStart = false, authenticated = false, early, children = () => "Signed in" }: {
   localWorkspace?: boolean; search?: string; failStart?: boolean; authenticated?: boolean
   /** What the signed-in app draws, given the account. */
-  children?: (account?: GatewayAccount) => React.ReactNode
+  children?: (account: GatewayAccount | undefined, update: AccountUpdate) => React.ReactNode
   /** Answers the page fetched before the app's script arrived, by path. */
   early?: Record<string, Response>
 } = {}) {
@@ -28,7 +30,7 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
   const location = Object.assign(new URL(window.location.href), {
     replace: (url: string) => navigations.push(url), assign: (url: string) => navigations.push(url),
   })
-  const state = { failStart, authenticated, role: "member" }
+  const state = { failStart, authenticated, role: "member", hold: undefined as Promise<void> | undefined }
   const globals = {
     window, document: window.document, location, Event: window.Event, Element: window.Element,
     HTMLElement: window.HTMLElement, Node: window.Node, MutationObserver: window.MutationObserver,
@@ -36,9 +38,10 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
     fetch: async (input: string) => {
       calls.push(input)
       if (input === "/api/auth/config") return Response.json({ mode: "litellm", localWorkspace, setupRequired: false, passwordSignIn: false, ssoSignIn: true })
-      if (input === "/api/me") return state.authenticated
+      // The answer is made when the request arrives, and a test can hold it back on its way to the page.
+      if (input === "/api/me") return held(state.hold, state.authenticated
         ? Response.json({ user: { id: "local-user", email: "user@example.test", name: "Local user", role: state.role } })
-        : Response.json({}, { status: 401 })
+        : Response.json({}, { status: 401 }))
       if (input === "/api/auth/litellm/start") return state.failStart
         ? Response.json({ error: "Gateway unavailable. Try again." }, { status: 503 })
         : Response.json({ url: "https://gateway.example.test/authorize?state=local" })
@@ -153,7 +156,10 @@ test("the page shows the loading screen before the app's script arrives", async 
 /** A signed-in app that records each account it is drawn with and can be sent to another page. */
 function signedInApp() {
   const drawn: (GatewayAccount | undefined)[] = []
-  const app = { drawn, go: (_path: string) => {}, children: (account?: GatewayAccount) => React.createElement(Page, { account }) }
+  const app = {
+    drawn, go: (_path: string) => {}, update: (() => {}) as AccountUpdate,
+    children: (account: GatewayAccount | undefined, update: AccountUpdate) => { app.update = update; return React.createElement(Page, { account }) },
+  }
   function Page({ account }: { account?: GatewayAccount }) {
     drawn.push(account)
     app.go = useNavigate()
@@ -197,4 +203,25 @@ test("coming back to the tab reads the account again: the same one changes nothi
   await back()
   assert.equal(page.button().textContent, "Continue with LiteLLM")
   assert.deepEqual(page.calls.filter(path => path === "/api/auth/config"), ["/api/auth/config"])
+})
+
+test("a read that started before the app changed the account does not put the old value back", async t => {
+  const app = signedInApp()
+  const page = await signIn(t, { localWorkspace: false, authenticated: true, children: app.children })
+  Object.defineProperty(page.window.document, "visibilityState", { configurable: true, get: () => "visible" })
+  let arrive = () => {}
+  page.state.hold = new Promise<void>(resolve => { arrive = resolve })
+  await act(async () => { page.window.document.dispatchEvent(new page.window.Event("visibilitychange")) })
+  // While that read is on its way, the person saves a setting and the app records it on the account.
+  await act(async () => app.update({ role: "admin" }))
+  assert.match(page.container.textContent!, /Signed in as admin/)
+  await act(async () => { arrive(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.match(page.container.textContent!, /Signed in as admin/)
+  // The next return to the tab reads again and takes what the server says.
+  page.state.hold = undefined
+  await act(async () => {
+    page.window.document.dispatchEvent(new page.window.Event("visibilitychange"))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.match(page.container.textContent!, /Signed in as member/)
 })

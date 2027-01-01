@@ -93,7 +93,12 @@ export function GatewaySignIn({ children }: {
   const [inBrowser, setInBrowser] = React.useState(false)
   const [error, setError] = React.useState(() => SIGNIN_MESSAGES[new URLSearchParams(routerLocation.search).get("signin") ?? ""] ?? "")
 
-  const updateAccount = React.useCallback<AccountUpdate>(patch => setAccount(current => current && { ...current, ...patch }), [])
+  // Counts the changes the app itself makes to the account, so a read that started before one cannot undo it.
+  const accountEdits = React.useRef(0)
+  const updateAccount = React.useCallback<AccountUpdate>(patch => {
+    accountEdits.current++
+    setAccount(current => current && { ...current, ...patch })
+  }, [])
 
   const load = React.useCallback(async () => {
     await loaderRef.current!.run(async (signal, isCurrent) => {
@@ -168,18 +173,20 @@ export function GatewaySignIn({ children }: {
   React.useEffect(() => {
     // A role, a team or a login can change while the tab is away, so the account is read again on the way back.
     // The same answer changes nothing, a failed read keeps what is shown, and a login that ended goes to sign-in.
+    // An answer asked for before the app saved a change of its own is dropped: it would put the old value back.
     if (status !== "ready" || !mode) return
     let request: AbortController | undefined
     const refresh = async () => {
       if (document.visibilityState !== "visible") return
       request?.abort()
       const { signal } = request = new AbortController()
+      const edits = accountEdits.current
       const response = await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
       if (signal.aborted || !response) return
       // Only a deployment with accounts has a login to lose.
       if (response.status === 401 && (mode === "accounts" || mode === "litellm" || mode === "proxy")) return void window.dispatchEvent(new Event("moyai-session-ended"))
       const me = response.ok ? await response.json().catch(() => null) : null
-      if (me && !signal.aborted) setAccount(known => known && keepSame(known, accountFrom(me, mode)))
+      if (me && !signal.aborted && edits === accountEdits.current) setAccount(known => known && keepSame(known, accountFrom(me, mode)))
     }
     document.addEventListener("visibilitychange", refresh)
     return () => {
