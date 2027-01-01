@@ -602,6 +602,10 @@ test("a shared video fetches nothing until it is within a screen of the view", a
   region.scrollTop = 700
   await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })
   assert.equal(region.scrollTop, 900)
+  // That holds for a video above the view that ends up shorter than it was drawn.
+  box = { top: -300, height: 60 }
+  await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 900)
 })
 
 test("opening a long conversation parses each finished reply once, reopening parses none, and a streaming reply parses only itself", async t => {

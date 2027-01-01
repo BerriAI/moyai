@@ -144,6 +144,8 @@ function SharedVideo({ url, label, onError }: { url: string; label: string; onEr
       // unless the browser holds the place itself, so the view follows by as much as the video grew.
       const node = event.currentTarget, region = node.closest<HTMLElement>(".transcript")
       if (!region || !height.current || getComputedStyle(region).overflowAnchor === "auto") return
+      // A view resting on the latest message has just been put back there, and stays.
+      if (region.scrollHeight - region.scrollTop - region.clientHeight < 48) return
       const box = node.getBoundingClientRect()
       if (box.top < region.getBoundingClientRect().top) region.scrollTop += box.height - height.current
     }} />
