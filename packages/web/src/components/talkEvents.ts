@@ -57,6 +57,8 @@ export function talkActions(input: unknown): TalkAction[] {
 export interface Said extends TalkTurn {
   /** The person's words are still being written down, or the voice is still speaking. */
   open: boolean
+  /** The person has finished saying it. Until then it is only known that they are speaking. */
+  committed?: boolean
   /** The reply to the person's words: the first one the voice began after they were said. */
   reply?: string
   /** That reply is over, so it is known whether the words were a request for the agent. */
@@ -75,10 +77,15 @@ export function talkSaid(said: Said[], input: unknown): Said[] {
   const event = record(input)
   const id = text(event?.item_id)
   switch (event?.type) {
-    // From the moment they start, so a call ended mid-sentence knows there are words still to come.
+    // From the moment they start, so a call ended mid-sentence knows there are words still to come. A start that
+    // came to nothing is forgotten when the person next speaks.
     case "input_audio_buffer.speech_started":
+      return !id || said.some(turn => turn.id === id) ? said
+        : [...said.filter(turn => turn.role !== "user" || turn.committed || !turn.open), { id, role: "user", text: "", open: true }]
     case "input_audio_buffer.committed":
-      return !id || said.some(turn => turn.id === id) ? said : [...said, { id, role: "user", text: "", open: true }]
+      if (!id) return said
+      return said.some(turn => turn.id === id) ? said.map(turn => turn.id === id ? { ...turn, committed: true } : turn)
+        : [...said, { id, role: "user", text: "", open: true, committed: true }]
     case "conversation.item.input_audio_transcription.completed": {
       const heard = text(event.transcript).trim()
       // Silence and noise come back as no words at all.
@@ -86,9 +93,10 @@ export function talkSaid(said: Said[], input: unknown): Said[] {
     }
     case "conversation.item.input_audio_transcription.failed": return said.filter(turn => turn.id !== id)
     case "response.created": {
-      // Words said while an earlier reply was still going are answered by this one, not by that one.
+      // Words said while an earlier reply was still going are answered by this one, not by that one. Words the
+      // person has not finished saying are answered by a reply that begins after they have.
       const reply = text(record(event.response)?.id)
-      return said.map(turn => turn.role === "user" && !turn.reply ? { ...turn, reply } : turn)
+      return said.map(turn => turn.role === "user" && turn.committed && !turn.reply ? { ...turn, reply } : turn)
     }
     case "response.output_audio_transcript.delta": {
       const delta = text(event.delta)

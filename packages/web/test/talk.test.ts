@@ -234,6 +234,14 @@ it("counts the person as speaking from their first sound, so a call ended mid-se
   // The same words are one turn, however many events announce them.
   const written = hear([committed("u1"), heard("u1", "One more thing")], said)
   assert.deepEqual(kept(written, true), ["One more thing"])
+  // A reply that begins while they are still speaking, such as news of the agent's answer, is not their answer.
+  // The reply after they finish is, so a request in it still stands for their words.
+  const spoken = hear([begun("news"), voice("a1", "The tests pass.", "news"), replied("news"), committed("u1"), heard("u1", "Now fix the login bug"),
+    begun("r2"), voice("a2", "On it.", "r2"), replied("r2", [send])], said)
+  assert.deepEqual(kept(talkSent(spoken, "c1", true)), ["The tests pass.", "On it."])
+  // A start that came to nothing does not hold the call back once the person speaks again.
+  const again = hear([{ type: "input_audio_buffer.speech_started", item_id: "u2" }, committed("u2"), heard("u2", "Hello?"), begun(), voice("a1", "Hi."), replied()], said)
+  assert.deepEqual(kept(again), ["Hello?", "Hi."])
 })
 
 it("gives up on words that are never written down, so they do not hold back the rest of the call", () => {
