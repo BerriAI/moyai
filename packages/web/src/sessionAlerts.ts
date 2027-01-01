@@ -120,8 +120,10 @@ export function sessionListSync<T extends { id: string; updatedAt: string; share
   // Counts messages that asked for the list, so a request knows whether it began before or after the latest one.
   let asked = 0
   let wanted: string | undefined
-  let requests = 0
-  let requestedAt = -Infinity
+  // When each request still in flight began.
+  const requests = new Set<{ at: number }>()
+  // A request that began a while ago may never answer, so only a recent one is worth waiting for.
+  const awaited = () => [...requests].some(request => now() - request.at <= LIST_REQUEST_WAIT_MS)
   // Messages that arrived while a request was in flight. Its response may predate them.
   let arrived: SessionListFrame<T, F>[] = []
   // Changes not yet put into the list. A session changes several times within a moment, and the list is redrawn once for all of them.
@@ -141,17 +143,17 @@ export function sessionListSync<T extends { id: string; updatedAt: string; share
       heard = now()
       open = true
       const changes = Array.isArray(frame.removed)
-      if (changes && requests) arrived.push(frame)
+      if (changes && requests.size) arrived.push(frame)
       if (changes && !frame.refetch) {
         stamp = following ? frame.stamp : undefined
-      } else if (changes && frame.stamp !== undefined && frame.stamp === stamp && !requests) {
+      } else if (changes && frame.stamp !== undefined && frame.stamp === stamp && !requests.size) {
         following = true
       } else {
         following = false
         asked++
         wanted = changes ? frame.stamp : undefined
         // A request already in flight may bring the list this message names, so it is not read twice.
-        if (!requests || now() - requestedAt > LIST_REQUEST_WAIT_MS) read()
+        if (!awaited()) read()
       }
       if (changes && (frame.sessions.length || frame.removed?.length || frame.folders)) pending.push(frame)
       return pending.length > 0
@@ -169,9 +171,8 @@ export function sessionListSync<T extends { id: string; updatedAt: string; share
     request() {
       const began = asked
       const from = arrived.length
-      let finished = false
-      requests++
-      requestedAt = now()
+      const request = { at: now() }
+      requests.add(request)
       return {
         apply(sessions: T[], folders: F[], responseStamp?: string) {
           stamp = responseStamp
@@ -183,16 +184,15 @@ export function sessionListSync<T extends { id: string; updatedAt: string; share
             if (frame.folders) folders = frame.folders
             if (!frame.refetch) stamp = frame.stamp
           }
-          // Read after the latest message that asked for it, or the very list that message named.
-          following = open && (began === asked || (wanted !== undefined && responseStamp === wanted))
+          // Read after the latest message that asked for it, or the very list that message named. A response without
+          // a stamp is from a server that sends none, or one that could not check the joined sessions: it is not followed.
+          following = open && responseStamp !== undefined && (began === asked || responseStamp === wanted)
           return { sessions, folders }
         },
         done() {
-          if (finished) return
-          finished = true
-          if (--requests) return
-          arrived = []
-          if (open && !following && began !== asked) read()
+          if (!requests.delete(request)) return
+          if (!requests.size) arrived = []
+          if (open && !following && began !== asked && !awaited()) read()
         },
       }
     },

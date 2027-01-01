@@ -527,7 +527,9 @@ export class SlackWorkspace extends AgentChatSurface {
       // Another request's check may not have covered every session. A failed one is retried on the next refresh.
       if (late || running) pending = unchecked().map(session => session.id)
     }
-    return { sessions: sessions.filter(session => known.get(session.id) ?? this.listed.get(viewerKey + session.id)?.allowed), pending }
+    return { sessions: sessions.filter(session => known.get(session.id) ?? this.listed.get(viewerKey + session.id)?.allowed), pending,
+      // Slack gave no answer about some of them, so they are left out for now and not because they may not be seen.
+      unanswered: unchecked().length > pending.length }
   }
 
   private async checkListed(viewer: Pick<AuthUser, "id" | "teamId">, sessions: Pick<Session, "id" | "userId" | "teamId">[], viewerKey: string) {

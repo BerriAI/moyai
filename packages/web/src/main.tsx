@@ -370,7 +370,7 @@ function App({ account, onAccountChange }: {
     if (draft) composerDrafts.open(id).setMessage({ text: draft, mentions: [] })
     setSessionsCollapsed(false)
     navigate({ tab: "sessions", sessionId: id }, { replace })
-    void refreshSessions(undefined, true).catch(() => {})
+    void refreshSessions().catch(() => {})
   }
 
   function openSettings(section: SettingsSection, peopleTab?: SettingsRoute["peopleTab"]) {

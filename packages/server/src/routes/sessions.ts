@@ -155,18 +155,18 @@ export function registerSessionRoutes(
       folderId: null, boardStage: null, needsYou: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
-  async function sharedSessions(user: AuthUser, participated?: Promise<Session[]>): Promise<{ sessions: Session[]; pending: string[] }> {
+  async function sharedSessions(user: AuthUser, participated?: Promise<Session[]>): Promise<{ sessions: Session[]; pending: string[]; failed?: true }> {
     if (!slack || !participated) return { sessions: [], pending: [] }
     try {
-      const { sessions: joined, pending } = await slack.participating(user, await participated)
+      const { sessions: joined, pending, unanswered } = await slack.participating(user, await participated)
       const owners = new Map<string, ReturnType<typeof sharedFields>>()
-      return { pending, sessions: await Promise.all(joined.map(async session => {
+      return { pending, ...(unanswered && { failed: true as const }), sessions: await Promise.all(joined.map(async session => {
         if (!owners.has(session.userId)) owners.set(session.userId, sharedFields(session))
         return { ...session, ...await owners.get(session.userId) }
       })) }
     } catch (error) {
       console.warn("Shared sessions are missing from a session list", error)
-      return { sessions: [], pending: [] }
+      return { sessions: [], pending: [], failed: true }
     }
   }
   let draining = false
@@ -297,7 +297,8 @@ export function registerSessionRoutes(
       .map(session => ({ ...session, sandboxEndpoint: null }))
     // Slack was slow about the pending ones. The client asks again shortly.
     return reply.type("application/json; charset=utf-8")
-      .send(sessionListBody({ folders, sessions, ...(shared.pending.length && { sharedPending: shared.pending }) }, user.id, joined))
+      // A list that may be missing joined sessions Slack gave no answer about goes out unnamed, so the page keeps asking.
+      .send(sessionListBody({ folders, sessions, ...(shared.pending.length && { sharedPending: shared.pending }) }, user.id, shared.failed ? undefined : joined))
   })
 
   app.get("/api/sessions/stream", async (request, reply) => {

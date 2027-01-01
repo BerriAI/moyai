@@ -436,6 +436,35 @@ test("a message that asks for the list without naming one is always answered by 
   assert.equal(reads(), 2)
 })
 
+test("a list that comes without a name is never followed", () => {
+  // A server from before stamps, or one that could not check the joined sessions, so the page keeps asking.
+  const { sync, reads } = followedList()
+  const request = sync.request()
+  sync.receive(frame({ stamp: "s0", refetch: true }))
+  request.apply([], [], undefined)
+  request.done()
+  assert.equal(reads(), 1, "the stream named a list and the response could not say it was that one")
+  const again = sync.request()
+  again.apply([], [], undefined)
+  again.done()
+  assert.equal(sync.following(), false)
+  assert.equal(reads(), 1, "and it does not ask in a loop")
+})
+
+test("a finished request does not wait on one that hangs", () => {
+  const { sync, reads, wait } = followedList()
+  const hung = sync.request()
+  wait(11_000)
+  const recent = sync.request()
+  sync.receive(frame({ stamp: "s1", refetch: true }))
+  assert.equal(reads(), 0, "the recent request may bring the list")
+  recent.apply([], [], "s0")
+  recent.done()
+  assert.equal(reads(), 1, "it did not, and the hung one is not worth waiting for")
+  hung.done()
+  assert.equal(reads(), 2, "nothing was read in between, so the list is asked for again")
+})
+
 test("of two requests in flight, the later one decides", () => {
   const { sync, reads } = followedList()
   const early = sync.request()

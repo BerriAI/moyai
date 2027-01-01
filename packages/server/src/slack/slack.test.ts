@@ -6364,7 +6364,7 @@ test("a slow Slack holds up neither this person's own sessions nor the finished 
   workspace.steering["recentMembers"].clear()
   let release!: () => void
   controls.lookup = () => new Promise(resolve => { release = resolve })
-  const list = async () => (await guest("GET", null)).json() as { sessions: Session[]; sharedPending?: string[] }
+  const list = async () => (await guest("GET", null)).json() as { sessions: Session[]; sharedPending?: string[]; stamp?: string }
   const started = Date.now()
   const early = await list()
   assert.ok(Date.now() - started < 4_000)
@@ -6374,12 +6374,16 @@ test("a slow Slack holds up neither this person's own sessions nor the finished 
   const complete = await list()
   assert.equal(complete.sessions.length, 2)
   assert.equal(complete.sharedPending, undefined)
+  assert.ok(complete.stamp, "a complete list is named, so a page that holds it need not read it again")
   // A sidebar recheck that fails leaves the answer that opening the session relies on.
   const recent = workspace.steering["recentMembers"]
   for (const entry of recent.values()) entry.checkedAt -= 10_000
   workspace["listed"].clear()
   controls.lookup = async () => { throw new Error("Slack is unavailable") }
-  assert.equal((await list()).sessions.length, 1)
+  const unchecked = await list()
+  assert.equal(unchecked.sessions.length, 1)
+  // Slack did not answer about the joined session. The list goes out unnamed, so the page asks again as it used to.
+  assert.equal(unchecked.stamp, undefined)
   assert.equal((await guest("GET")).statusCode, 200)
   controls.lookup = async () => {}
   // A participant's list also wakes when the owner's goal changes, which leaves the session row alone.
