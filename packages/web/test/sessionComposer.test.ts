@@ -159,7 +159,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
     await act(() => root.render(React.createElement(AccountQueries, null, React.createElement(Settings, {
       onAccountChange: noop, onGatewayChange: noop, harnesses: [], models: [], modelsError: "", profileError: "",
-      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onModelsChange: async () => {},
+      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onModelsChange: async () => {}, onOpenSession: noop,
       collapsed: false, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
     }))))
   }
