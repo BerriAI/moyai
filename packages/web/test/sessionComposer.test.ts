@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
@@ -3595,4 +3596,20 @@ test("nobody is invited to talk where a call cannot be started, or inside a sess
   // The session still has its own button to talk with.
   assert.ok(container.querySelector(".talk-button"))
   assert.equal(container.querySelector(".talk-invite"), null)
+})
+
+test("Home marks a call in progress itself, so hiding what is under the orb costs other pages nothing", async t => {
+  const { container, render } = await sessionView(t)
+  const talk = { on: true, phase: "listening", mic: true, muted: false, working: false, caption: "", error: undefined,
+    orb: { current: null }, start() {}, end() {}, mute() {} } as unknown as React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["talk"]
+  await render(false, null, [], undefined, [], { talk })
+  assert.ok(container.querySelector(".home-content[data-talking] > .talk-stage"))
+  const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8")
+  // The rule that hides the rest keys on that mark, however it is laid out in the file.
+  const hiding = [...css.replace(/\/\*[^]*?\*\/|\s+/g, "").matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(rule => rule[2].split(";").includes("display:none"))
+  assert.ok(hiding.some(rule => /^\.home-content\[data-talking\]>:not\(([^)]+)\)$/.test(rule[1])
+    && rule[1].match(/\(([^)]+)\)/)![1].split(",").sort().join() === ".home-prompt,.talk-stage"))
+  await render(false, null, [], undefined, [], { talk: { ...talk!, on: false, phase: "off" } as typeof talk })
+  assert.ok(container.querySelector(".home-content:not([data-talking])"))
+  assert.equal(container.querySelector(".talk-stage"), null)
 })
