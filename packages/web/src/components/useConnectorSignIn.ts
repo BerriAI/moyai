@@ -12,45 +12,60 @@ export const canSignInHere = (server: Pick<GatewayMcpServer, "authStatus" | "nee
 
 /**
  * Signs in to a connector in a small window beside the page, so the person stays where they were.
- * `settled` runs once the window is gone: `connected` only says the callback page reported success,
- * so callers reload the real status instead of trusting it.
+ * `settled` runs when a sign-in window is gone or reports success. It does not say whether the sign-in
+ * worked: the message can be missed (another origin in development, a window closed first), so callers
+ * reload the real status.
  */
-export function useConnectorSignIn(settled: (serverId: string, connected: boolean) => void) {
+export function useConnectorSignIn(settled: (serverId: string) => void) {
   const [pending, setPending] = React.useState<string>()
   const popup = React.useRef<Window | null>(null)
+  const pendingId = React.useRef<string>(undefined)
   const latest = React.useRef(settled)
   latest.current = settled
 
   React.useEffect(() => {
     if (!pending) return
-    const finish = (connected: boolean) => {
+    const finish = () => {
       popup.current?.close()
       popup.current = null
+      pendingId.current = undefined
       setPending(undefined)
-      latest.current(pending, connected)
+      latest.current(pending)
     }
     const channel = new BroadcastChannel(CONNECTOR_CHANNEL)
-    channel.onmessage = event => { if (event.data?.serverId === pending) finish(true) }
-    const closed = window.setInterval(() => { if (popup.current?.closed) finish(false) }, 400)
+    channel.onmessage = event => {
+      const serverId: unknown = event.data?.serverId
+      if (serverId === pending) finish()
+      // A window replaced by a later sign-in can still finish its own.
+      else if (typeof serverId === "string") latest.current(serverId)
+    }
+    const closed = window.setInterval(() => { if (popup.current?.closed) finish() }, 400)
     return () => { channel.close(); window.clearInterval(closed) }
   }, [pending])
 
+  // Leaving the page ends the sign-in it started, so no window is left with nothing listening for it.
+  React.useEffect(() => () => { popup.current?.close() }, [])
+
   /** False when the browser blocked the window, so the caller can fall back to a plain link. */
   const start = React.useCallback((serverId: string) => {
+    if (popup.current && !popup.current.closed) {
+      if (pendingId.current === serverId) {
+        popup.current.focus()
+        return true
+      }
+      // A different connector gets its own window; the earlier one is closed when the browser allows it.
+      popup.current.close()
+    }
     const width = 520, height = 700
     const left = window.screenX + Math.max(0, (window.outerWidth - width) / 2)
     const top = window.screenY + Math.max(0, (window.outerHeight - height) / 2)
-    // One sign-in at a time: a window on the provider's origin is no longer ours to close, so bring it forward.
-    if (popup.current && !popup.current.closed) {
-      popup.current.focus()
-      return true
-    }
-    const opened = window.open("about:blank", "moyai-connector", `popup,width=${width},height=${height},left=${left},top=${top}`)
+    const opened = window.open("about:blank", "_blank", `popup,width=${width},height=${height},left=${left},top=${top}`)
     if (!opened) return false
     // The provider's pages must not be able to navigate this tab. We keep our handle to close the window.
     opened.opener = null
     opened.location.href = connectorStartPath(serverId)
     popup.current = opened
+    pendingId.current = serverId
     setPending(serverId)
     return true
   }, [])

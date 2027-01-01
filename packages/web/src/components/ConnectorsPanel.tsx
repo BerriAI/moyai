@@ -81,11 +81,13 @@ export function ConnectorsPanel({
     ? connectorStartPath(server.id)
     : connectUrl
   // Sign in beside the page. A blocked window leaves the link to open in a tab as before.
-  const signIn = useConnectorSignIn((serverId, connected) => {
-    const name = mcps.find(server => server.id === serverId)?.name
-    if (connected && name) setNotice(`${name} connected. Type @${name} in chat to use it.`)
-    setSelectedId(null)
-    void refreshTools()
+  // The reloaded status says whether it worked; the window's own report can be missed.
+  const signIn = useConnectorSignIn(serverId => {
+    setSelectedId(current => current === serverId ? null : current)
+    void refreshTools().then(servers => {
+      const server = servers?.find(item => item.id === serverId)
+      if (server?.userConnection === "connected") setNotice(`${server.name} connected. Type @${server.name} in chat to use it.`)
+    })
   })
   const signInHere = (server: GatewayMcpServer) => (event: React.MouseEvent) => {
     if (canSignInHere(server) && signIn.start(server.id)) event.preventDefault()
@@ -108,6 +110,7 @@ export function ConnectorsPanel({
       setCatalog(gateway.catalog)
       setDashboardUrl(gateway.dashboardUrl)
       setConnectUrl(gateway.connectUrl)
+      return gateway.mcps
     } catch (error) {
       if (request === toolsRequest.current) setToolsError(errorMessage(error))
     } finally {

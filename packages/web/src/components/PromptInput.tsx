@@ -17,7 +17,7 @@ import { matchSlashCommands } from "./composerState"
 import { ConnectorIcon, type MessageDraft } from "./Mention"
 import { $appendText, $readDraft, $writeDraft, MentionNode } from "./MentionNode"
 import { useMcpCatalog } from "./useMcpCatalog"
-import { canSignInHere, useConnectorSignIn } from "./useConnectorSignIn"
+import { canSignInHere, connectorStartPath, useConnectorSignIn } from "./useConnectorSignIn"
 import { useSkillCatalog } from "./useSkillCatalog"
 
 function $trigger() {
@@ -113,6 +113,8 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   const error = slash ? page?.error : connectors.error
   // Picking a connector that still needs this person's sign-in adds the mention and opens the sign-in beside the chat.
   const signIn = useConnectorSignIn(() => editor.focus())
+  // The browser (or the desktop app) refused the window: offer the same sign-in as a link.
+  const [blocked, setBlocked] = React.useState<{ id: string; name: string }>()
   const title = slash ? "Skills" : "Connectors"
   const more = slash ? page?.more : undefined
   const count = commands.length + (items?.length ?? 0) + Number(Boolean(more))
@@ -163,7 +165,10 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
       : { kind: "connector", name: item.name }
     editor.update(() => $insert(ref, match), { tag: HISTORY_PUSH_TAG })
     closeMenu()
-    if (!("portable" in item) && canSignInHere(item) && signIn.start(item.id)) return
+    if (!("portable" in item) && canSignInHere(item)) {
+      if (signIn.start(item.id)) return setBlocked(undefined)
+      setBlocked({ id: item.id, name: item.name })
+    }
     editor.focus()
   }
 
@@ -218,6 +223,10 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
             aria-activedescendant={open && index >= 0 ? `${id}-${index}` : undefined}
             onFocus={() => setFocused(true)} onBlur={() => { setFocused(false); closeMenu() }} />
         } placeholder={<span className="skill-editor-placeholder" aria-hidden>{placeholder}</span>} />
+        {blocked && <p className="prompt-connect-blocked" role="status">
+          {blocked.name} still needs your sign-in.{" "}
+          <a href={connectorStartPath(blocked.id)} target="_blank" rel="noreferrer" onClick={() => setBlocked(undefined)}>Connect {blocked.name}</a>
+        </p>}
     </div>
     <Popover.Portal>
       <Popover.Content className="menu prompt-menu" aria-label={title} side={placement} align="start" sideOffset={8} collisionPadding={12}
