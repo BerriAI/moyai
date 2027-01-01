@@ -1,0 +1,143 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { HookRunner, HookTimeoutError } from "./hooks.js";
+
+type Payloads = { turn: { prompt: string }; tool: { name: string; args: string[] } };
+const never = () => new Promise<never>(() => {});
+
+function collect() {
+  return { runner: new HookRunner<Payloads>() };
+}
+
+for (const point of ["turn", "tool"] as const) {
+  const payload = (point === "turn" ? { prompt: "hi" } : { name: "bash", args: ["ls"] }) as Payloads[typeof point];
+
+  test(`before ${point}: a throw blocks and later hooks do not run`, async () => {
+    const { runner } = collect();
+    const boom = new Error("denied");
+    let laterRan = false;
+    runner.before(point, () => { throw boom; }, { name: "policy" });
+    runner.before(point, () => { laterRan = true; });
+    assert.deepEqual(await runner.runBefore(point, payload), { blocked: true, hook: "policy", reason: "threw", error: boom });
+    assert.equal(laterRan, false);
+  });
+
+  test(`before ${point}: a rejection blocks`, async () => {
+    const { runner } = collect();
+    runner.before(point, async () => { throw new Error("denied"); });
+    const result = await runner.runBefore(point, payload);
+    assert.equal(result.blocked && result.reason, "threw");
+  });
+
+  test(`before ${point}: a timeout blocks, aborts the hook, and later hooks do not run`, async () => {
+    const { runner } = collect();
+    let signal: AbortSignal | undefined;
+    let laterRan = false;
+    runner.before(point, (_p, ctx) => { signal = ctx.signal; return never(); }, { name: "slow", timeoutMs: 10 });
+    runner.before(point, () => { laterRan = true; });
+    const result = await runner.runBefore(point, payload);
+    assert.ok(result.blocked);
+    assert.equal(result.hook, "slow");
+    assert.equal(result.reason, "timeout");
+    assert.ok(result.error instanceof HookTimeoutError);
+    assert.equal(signal?.aborted, true);
+    assert.equal(laterRan, false);
+  });
+}
+
+test("hooks run by order, then by registration order", async () => {
+  const { runner } = collect();
+  const calls: string[] = [];
+  runner.before("turn", () => { calls.push("b"); });
+  runner.before("turn", async () => { await new Promise((r) => setTimeout(r, 5)); calls.push("a"); }, { order: -1 });
+  runner.before("turn", () => { calls.push("c"); });
+  runner.before("turn", () => { calls.push("z"); }, { order: 10 });
+  runner.before("turn", () => { calls.push("d"); });
+  await runner.runBefore("turn", { prompt: "hi" });
+  assert.deepEqual(calls, ["a", "b", "c", "d", "z"]);
+});
+
+test("before hooks can change the payload; returning nothing keeps it", async () => {
+  const { runner } = collect();
+  runner.before("tool", (p) => ({ ...p, args: [...p.args, "-l"] }));
+  runner.before("tool", () => {});
+  runner.before("tool", async (p) => ({ ...p, args: [...p.args, "-a"] }));
+  assert.deepEqual(await runner.runBefore("tool", { name: "bash", args: ["ls"] }), {
+    blocked: false,
+    payload: { name: "bash", args: ["ls", "-l", "-a"] },
+  });
+});
+
+test("no hooks: before passes the payload through", async () => {
+  const { runner } = collect();
+  const payload = { prompt: "hi" };
+  assert.deepEqual(await runner.runBefore("turn", payload), { blocked: false, payload });
+});
+
+test("the returned function removes the hook", async () => {
+  const { runner } = collect();
+  const remove = runner.before("turn", () => { throw new Error("denied"); });
+  remove();
+  remove();
+  assert.equal((await runner.runBefore("turn", { prompt: "hi" })).blocked, false);
+});
+
+test("the runner timeout applies when a hook sets none", async () => {
+  const runner = new HookRunner<Payloads>({ timeoutMs: 10 });
+  runner.before("turn", never);
+  const result = await runner.runBefore("turn", { prompt: "hi" });
+  assert.equal(result.blocked && result.reason, "timeout");
+});
+
+test("a synchronous hook that overruns its timeout blocks", async () => {
+  const { runner } = collect();
+  let signal: AbortSignal | undefined;
+  runner.before("turn", (_p, ctx) => {
+    signal = ctx.signal;
+    const until = performance.now() + 30;
+    while (performance.now() < until);
+  }, { name: "busy", timeoutMs: 5 });
+  const result = await runner.runBefore("turn", { prompt: "hi" });
+  assert.ok(result.blocked);
+  assert.equal(result.hook, "busy");
+  assert.equal(result.reason, "timeout");
+  assert.equal(signal?.aborted, true);
+});
+
+test("a synchronous hook that overruns its timeout and then throws is a timeout", async () => {
+  const { runner } = collect();
+  let signal: AbortSignal | undefined;
+  runner.before("turn", (_p, ctx) => {
+    signal = ctx.signal;
+    const until = performance.now() + 30;
+    while (performance.now() < until);
+    throw new Error("late");
+  }, { timeoutMs: 5 });
+  const result = await runner.runBefore("turn", { prompt: "hi" });
+  assert.equal(result.blocked && result.reason, "timeout");
+  assert.equal(signal?.aborted, true);
+});
+
+test("a hook that rejects after its timeout leaves no unhandled rejection", async () => {
+  const { runner } = collect();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (error: unknown) => unhandled.push(error);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    runner.before("turn", () => new Promise((_r, reject) => setTimeout(() => reject(new Error("late")), 20)), { timeoutMs: 5 });
+    assert.equal((await runner.runBefore("turn", { prompt: "hi" })).blocked, true);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("bad registrations are rejected", () => {
+  const { runner } = collect();
+  assert.throws(() => runner.before("turn", () => {}, { timeoutMs: 0 }), RangeError);
+  assert.throws(() => runner.before("tool", () => {}, { timeoutMs: Number.POSITIVE_INFINITY }), RangeError);
+  assert.throws(() => runner.before("turn", () => {}, { order: Number.NaN }), RangeError);
+  assert.throws(() => runner.before("session" as "turn", () => {}), TypeError);
+  assert.throws(() => new HookRunner({ timeoutMs: -1 }), RangeError);
+});

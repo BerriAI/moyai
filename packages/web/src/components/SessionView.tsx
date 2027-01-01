@@ -643,7 +643,7 @@ export function SessionView({
       {onChangeIncognito && <IncognitoControls mode={incognito} onChange={onChangeIncognito} />}
       {talkButton}
       {!incognito && talkInvite}
-      <div className="home-content">
+      <div className="home-content" data-talking={talk?.on || undefined}>
         {talk?.on ? <TalkStage talk={talk} size="large" /> : incognito ? <IncognitoIntro mode={incognito} /> : <h1>What are we building?</h1>}
         {phone && !incognito && <HomeActivity sessions={personalSessions(sessions)} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
         <div className="home-prompt">{composer}</div>

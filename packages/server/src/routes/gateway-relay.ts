@@ -712,6 +712,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           const archive = await gateway.skills.archive(access, input.skill)
           recordGatewayUse(store, "skills")
+          // The durable record of which skill a session loaded. Nothing else stores the name, so this
+          // stays even if the Usage dashboard that reads it changes. A load never fails over it.
+          const name = typeof input.skill === "string" ? input.skill : input.skill.name
+          await store.appendEvent(session.id, run.id, "skill_loaded", { name }).catch(() => {})
           return reply.type("application/zip").send(archive)
         }
 
