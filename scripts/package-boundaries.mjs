@@ -13,9 +13,12 @@ import { isBuiltin } from "node:module"
 import { dirname, join, relative, resolve, sep, win32 } from "node:path"
 import ts from "typescript"
 
-/** Workspace packages each guarded package may import. Anything else is an app or plugin. */
+/**
+ * Workspace packages each guarded package may import. ARCHITECTURE.md rule 1:
+ * core imports nothing else in this repo.
+ */
 export const GUARDED_PACKAGES = {
-  core: ["@moyai/shared"],
+  core: [],
   durable: ["@moyai/core", "@moyai/shared", "@moyai/runner"]
 }
 
@@ -67,9 +70,8 @@ function importProblem(name, allowed, packageDir, file, written) {
   if (dependency === `@moyai/${name}`) return undefined
   if (dependency.startsWith("@moyai/")) {
     if (allowed.includes(dependency)) return undefined
-    return name === "core" && dependency === "@moyai/durable"
-      ? "core may not import durable; imports only point down"
-      : `${dependency} is an app or plugin package`
+    if (name === "core" && dependency === "@moyai/durable") return "core may not import durable; imports only point down"
+    return name === "core" ? `core imports nothing else in this repo, and ${dependency} is in this repo` : `${dependency} is an app or plugin package`
   }
   return APP_DEPENDENCY.test(dependency) ? `${dependency} belongs to an app or plugin` : undefined
 }

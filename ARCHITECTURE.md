@@ -1,12 +1,29 @@
 # Architecture
 
+```mermaid
+flowchart TB
+  subgraph APPS["Moyai: Web, Slack, CLI, desktop and plugins"]
+    subgraph DURABLE["@moyai/durable"]
+      CORE["@moyai/core"]
+    end
+  end
+```
+
+- **Web, Slack, CLI, desktop and plugins** are how people use Moyai and how features get added. They start work and show the results.
+- **`@moyai/durable`** is the server side. It keeps sessions running in sandboxes and makes sure a turn is not lost.
+- **`@moyai/core`** runs one agent turn. It launches a harness and talks to the LiteLLM gateway.
+
+Each layer wraps the one inside it and builds only on what is inside it. This is the layout Moyai is moving to. The details below say what is on `main` today.
+
+## Details
+
 > This describes the target, not the code as it is today. The package and API names below are not all in the repo yet. See [#2114](https://github.com/BerriAI/moyai/issues/2114) for what has landed, and the [README](README.md#architecture) for the packages that exist now.
 
-Moyai has two packages. Everything else is an app or a plugin.
+### Inside each layer
 
-- `@moyai/core` runs one agent turn. It picks a harness, talks to the LiteLLM gateway, streams events and runs hooks. It works on its own, with no server.
-- `@moyai/durable` is the server. It adds sessions and queueing, the sandbox, credentials, crash recovery, the event log and the plugin host.
-- Apps and plugins are the web app, Slack, Teams, GitHub, bots and automations. They use the public API only.
+- `@moyai/core` picks a harness, talks to the LiteLLM gateway, streams events and runs hooks. It works on its own, with no server.
+- `@moyai/durable` adds sessions and queueing, the sandbox, credentials, crash recovery, the event log and the plugin host.
+- Apps and plugins are the web app, the CLI, the desktop app, Slack, Teams, GitHub, bots and automations. They use the public API only.
 
 ```mermaid
 flowchart TB
@@ -24,7 +41,7 @@ flowchart TB
   end
   subgraph CORE["@moyai/core (thin, no server needed)"]
     direction LR
-    RUN["run()"] ~~~ REG["Harness registry"] ~~~ GW["Gateway client"] ~~~ HOOKS["Hooks (before runner on main,<br/>rest planned #2128 to #2130)"]
+    RUN["run()"] ~~~ REG["Harness registry"] ~~~ GW["Gateway client"] ~~~ HOOKS["Hooks (turn and tool<br/>calls planned<br/>#2129, #2130)"]
   end
   HARN["Harnesses<br/>built-ins from<br/>packages/shared/src/harnesses.json"]
   LLM["LiteLLM gateway"]
@@ -38,13 +55,22 @@ flowchart TB
 
 How to read it:
 
-- Each layer builds on the one below. Arrows marked "imports" only point down, never the other way.
-- `core` launches a harness and calls the LiteLLM gateway. The harness sends its model calls to the same gateway. The built-in harnesses are listed in `packages/shared/src/harnesses.json`.
-- Web plugins are secure by default. A third-party UI plugin runs in a sandboxed frame on a separate origin. It gets no session token and no cookies, and it talks to the app by messages only. Running a plugin inside the app as trusted code is an admin opt-in, per plugin. See the [plugin security model](docs/plugin-security.md).
-- "Planned" marks a part that is not on `main` yet, with its issue number. Today `packages/core` holds the hook runner with `before` hooks, and `packages/durable` is empty. The code for the other boxes still lives in `packages/server`, `packages/runner` and `packages/shared`.
-- Plugins live in `packages/server/src/plugins` today. The plugin host there (`host.ts`) loads the automations plugin in the server process. Loading a plugin from its own repo is planned.
+- Arrows marked "imports" only point down, never the other way.
+- "Planned" marks a part that is not on `main` yet, with its issue number.
+- Today `packages/core` holds the hook runner and the gateway client modules, and `packages/durable` is empty. The code for the other boxes still lives in `packages/server`, `packages/runner` and `packages/shared`.
+- Plugins live in `packages/server/src/plugins` today. The plugin host there (`host.ts`) loads the automations plugin in the server process. Loading a plugin from its own repo is not on `main` yet ([#2131](https://github.com/BerriAI/moyai/issues/2131)).
 
-## One turn
+### Harnesses and the LiteLLM gateway
+
+- `core` launches a harness and calls the LiteLLM gateway. The harness sends its model calls to the same gateway.
+- The built-in harnesses are listed in `packages/shared/src/harnesses.json`.
+- Today `packages/runner` launches the harness inside the sandbox. The harness registry in `core` is planned ([#2122](https://github.com/BerriAI/moyai/issues/2122)), and the rest of the gateway client is moving into `core` ([#2125](https://github.com/BerriAI/moyai/issues/2125)).
+
+### Web plugins
+
+Web plugins are secure by default. A third-party UI plugin runs in a sandboxed frame on a separate origin. It gets no session token and no cookies, and it talks to the app by messages only. Running a plugin inside the app as trusted code is an admin opt-in, per plugin. The frame loader is planned ([#2138](https://github.com/BerriAI/moyai/issues/2138)). See the [plugin security model](docs/plugin-security.md).
+
+### One turn
 
 What happens when a user sends one message:
 
@@ -76,9 +102,9 @@ sequenceDiagram
   App-->>User: reply
 ```
 
-The hook runner with `before` hooks is in `packages/core`. Not on `main` yet: `after` hooks in the runner ([#2128](https://github.com/BerriAI/moyai/issues/2128)), the turn hooks in the turn loop ([#2129](https://github.com/BerriAI/moyai/issues/2129)) and the tool hooks ([#2130](https://github.com/BerriAI/moyai/issues/2130)). Plugins will register hooks through the plugin host. Today that host only registers triggers, and loading a plugin from its own repo is planned ([#2131](https://github.com/BerriAI/moyai/issues/2131)). `run()` in `core` is planned too ([#2126](https://github.com/BerriAI/moyai/issues/2126)). Today the same turn runs without hooks: the turn loop in `packages/server` queues it, and `packages/runner` launches the harness in the sandbox.
+The hook runner is in `packages/core`, with `before` hooks that fail closed and `after` hooks that fail open. Not on `main` yet: the turn hooks in the turn loop ([#2129](https://github.com/BerriAI/moyai/issues/2129)) and the tool hooks ([#2130](https://github.com/BerriAI/moyai/issues/2130)). Plugins will register hooks through the plugin host. Today that host only registers triggers. `run()` in `core` is planned too ([#2126](https://github.com/BerriAI/moyai/issues/2126)). Today the same turn runs without hooks: the turn loop in `packages/server` queues it, and `packages/runner` launches the harness in the sandbox.
 
-## Import rules
+### Import rules
 
 1. `core` imports nothing else in this repo.
 2. `durable` imports `core`.
@@ -87,7 +113,7 @@ The hook runner with `before` hooks is in `packages/core`. Not on `main` yet: `a
 
 CI enforces these: a PR that breaks one fails. The check is `scripts/package-boundaries.mjs`, and `npm test` runs it. That file is the source of truth for exactly which imports each package may use today.
 
-## Where things go
+### Where things go
 
 | If it... | It belongs in |
 |---|---|
@@ -95,12 +121,12 @@ CI enforces these: a PR that breaks one fails. The check is `scripts/package-bou
 | keeps a turn safe or stops it being lost | durable |
 | could reasonably differ between customers | a plugin |
 
-## Extension points
+### Extension points
 
 - Harness: `moyai.harness({ id, launch })`
 - Hooks: `moyai.before("turn" | "tool", fn)` and `moyai.after("turn" | "tool", fn)`. Before hooks fail closed. After hooks fail open.
 - UI slots: `session.sidePanel`, `transcript.tool`, `transcript.event`, `nav.tab`, `settings.section`, theme tokens. Third-party web plugins run in a sandboxed frame unless an admin trusts them.
 
-## Status
+### Status
 
-This describes the target. See the tracking issue [#2114](https://github.com/BerriAI/moyai/issues/2114) for what has landed.
+The details above describe the target. See the tracking issue [#2114](https://github.com/BerriAI/moyai/issues/2114) for what has landed.

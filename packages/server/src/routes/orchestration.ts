@@ -69,6 +69,8 @@ const TITLE_INSTRUCTIONS = "Once you understand a new session's task, after read
 
 const NEEDS_YOU_INSTRUCTIONS = "Before you end a turn that leaves the user something to do before you can continue, such as answering a question, making a choice or granting access, call set_needs_you with one short line saying what, such as \"Pick whether removed members stay removed\". It shows on their board, and their next message clears it. Skip it when the work is done, when an open pull request only awaits review or merge, or when your result goes to a parent session. If a later turn settles it without them, call it with an empty reason."
 
+const NEXT_STEPS_INSTRUCTIONS = "When you end a turn with the work done and clear follow-up work remains, call set_next_steps with up to three tasks the user could start next, each a short instruction you could act on as written, such as \"Add tests for the retry path\". They show as one-tap suggestions above the composer until the user's next message. Skip it when nothing obvious follows or when you called set_needs_you."
+
 const OUTCOME_INSTRUCTIONS = "A bot has one outcome: what it is for, tracked as one number over time. Use set_outcome to choose or change it when its owner asks, count_metric when a piece of work is finished, record_metric for a reading such as a total or a level, and outcome_state to see how it is going."
 
 function textResult(data: unknown, failure?: OrchestrationToolErrorClass | `orchestration.moyai_api.${string}`, message = "") {
@@ -389,6 +391,7 @@ export function registerOrchestration(
           : "",
         registry.allows("set_session_title") ? TITLE_INSTRUCTIONS : "",
         registry.allows("set_needs_you") ? NEEDS_YOU_INSTRUCTIONS : "",
+        registry.allows("set_next_steps") ? NEXT_STEPS_INSTRUCTIONS : "",
         outcomes && caller.botId && registry.allows("count_metric") ? OUTCOME_INSTRUCTIONS : "",
       ].filter(Boolean).join(" ") },
     ))
@@ -880,6 +883,19 @@ export function registerOrchestration(
       const needsYou = reason || null
       if (!await store.updateSession(caller.id, { needsYou })) return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       return textResult({ needsYou })
+    })
+
+    registerTool("set_next_steps", {
+      title: "Suggest what the user could start next",
+      description: "Suggest up to three follow-up tasks when this turn's work is done. Each shows above the composer as a one-tap suggestion the user can send here or start as a new session, until their next message. An empty list clears them.",
+      inputSchema: {
+        steps: z.array(z.string().trim().min(1).max(80).regex(/^[^\x00-\x1f]*$/)).max(3)
+          .describe("Short instructions you could act on as written, for example \"Add tests for the retry path\". Empty clears them."),
+      },
+    }, async ({ steps }) => {
+      const nextSteps = steps.length ? [...new Set(steps)] : null
+      if (!await store.updateSession(caller.id, { nextSteps })) return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+      return textResult({ nextSteps })
     })
 
     registerTool("get_session", {

@@ -58,6 +58,8 @@ export type MoyaiApiDenial = {
 const MAX_RUN_API_DENIALS = 128
 
 const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
+/** How the error of a run that a before("turn") hook blocked starts. Such a run is left out of later transcripts. */
+export const blockedTurnError = "Turn blocked by "
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
 type TranscriptContext = { events: TranscriptEntry[]; truncated: boolean }
 
@@ -211,6 +213,8 @@ export interface Store {
   /** Storage a feature owns. Inside a transaction, its calls run in that transaction. */
   slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
+  /** Runs the callback once this store's transaction commits, or at once outside one. A rolled-back transaction drops it. */
+  afterCommit(callback: () => void): void
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
   updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
@@ -305,7 +309,7 @@ export interface Store {
     options?: PreviewOptions,
   ): Promise<SessionEvent>
   listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
-  lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string): Promise<Record<string, unknown> | undefined>
+  lastPublication(sessionId: string, kind: "artifact_published" | "preview_published" | "talk_turn", id: string): Promise<Record<string, unknown> | undefined>
   /** The newest publication of each file and preview these sessions made, newest first. */
   listPublications(sessionIds: string[]): Promise<Pick<SessionEvent, "sessionId" | "kind" | "payload">[]>
   /**
@@ -460,6 +464,13 @@ async function bootstrapSchema(pool: pg.Pool): Promise<void> {
   }
 }
 
+// pg reports a connection the server ended while it sat idle (a failover, a restart, an
+// administrator terminating it) as "error" on the pool, after dropping that connection. With no
+// listener Node throws it as an uncaught exception and the server exits.
+function warnIdleConnectionError(error: Error): void {
+  console.warn("Database connection failed:", error.message)
+}
+
 export class PostgresStore implements Store {
   readonly attachments: PostgresAttachments
   readonly media: PostgresMedia
@@ -483,6 +494,7 @@ export class PostgresStore implements Store {
     private readonly commitCallbacks?: Array<() => void>,
   ) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
+    if (!this.pool.listeners("error").includes(warnIdleConnectionError)) this.pool.on("error", warnIdleConnectionError)
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
     this.attachments = new PostgresAttachments(this.pool, this.db)
@@ -1699,7 +1711,7 @@ export class PostgresStore implements Store {
     const id = `evt-${randomUUID()}`
     const message = sidebarMessage(kind, payload, options)
     const preview = message
-      ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now()), needs_you = NULL` : sql``
+      ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now()), needs_you = NULL, next_steps = NULL` : sql``
     const activity = eventUpdatesActivity(kind, payload) ? sql`last_active_at = now(),` : sql``
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
@@ -1743,7 +1755,7 @@ export class PostgresStore implements Store {
     }))
   }
 
-  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published" | "talk_turn", id: string) {
     const { rows: [event] } = await this.db.execute<{ payload: Record<string, unknown> }>(sql`
       SELECT payload FROM session_events WHERE session_id = ${sessionId} AND kind = ${kind}
         AND payload->>'id' = ${id} ORDER BY seq DESC LIMIT 1`)
@@ -1944,6 +1956,8 @@ export class PostgresStore implements Store {
         LEFT JOIN runs context
           ON event.kind = 'user_message' AND context.id = event.payload->>'contextRunId'
         WHERE event.session_id = ${sessionId}
+          AND NOT EXISTS (SELECT 1 FROM runs blocked WHERE blocked.id = event.run_id AND blocked.status = 'failed'
+            AND starts_with(blocked.error, ${blockedTurnError}))
           AND NOT (kind = 'user_message' AND payload ? 'contextRunId' AND payload ? 'source'
             AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = event.payload->>'contextRunId' AND (
               r.status = 'completed' OR EXISTS (SELECT 1 FROM session_events s WHERE s.run_id = r.id
@@ -2500,6 +2514,10 @@ function savedSliceFields(slice: MemorySlice, fields: Record<string, unknown>): 
 }
 
 export class MemoryStore implements Store {
+  afterCommit(callback: () => void): void {
+    callback()
+  }
+
   private readonly slices = new Map<AnyStoreSlice, MemorySlice>()
   // Restored fields of slices nothing has asked for yet. They are saved back unchanged.
   private detached: Record<string, unknown> = {}
@@ -2591,7 +2609,7 @@ export class MemoryStore implements Store {
   }
 
 
-  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published" | "talk_turn", id: string) {
     return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
   }
   async listPublications(sessionIds: string[]) {
@@ -3197,6 +3215,7 @@ export class MemoryStore implements Store {
     if (message) {
       this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
       session.needsYou = null
+      session.nextSteps = null
       this.notifyUserSessions(session.userId)
     }
     return evt
@@ -3299,6 +3318,8 @@ export class MemoryStore implements Store {
     for (let i = (mode === "history" ? events.length : Math.min(before - 1, events.length)) - 1; i >= 0; i--) {
       const { kind, payload, runId, seq } = events[i]
       if (!visible.has(kind)) continue
+      const of = runId ? this.runs.get(runId) : undefined
+      if (of?.status === "failed" && of.error?.startsWith(blockedTurnError)) continue
       if (mode === "history" ? (runId ? !priorRuns.has(runId) : seq >= before) || !payload.text
         : mode === "handoff" ? runId !== null || (kind === "assistant_delta" && payload.handoffCompleted === true)
         : kind === "assistant_delta" && completed?.has(runId)) continue

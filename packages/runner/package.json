@@ -16,7 +16,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "pretypecheck": "tsc -b ../shared",
+    "pretypecheck": "tsc -b ../shared ../core",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --allowJs --checkJs --strict --skipLibCheck --target ES2023 --module NodeNext src/claude-acp-prepared-mcp.mjs",
     "test": "node --import tsx --test src/*.test.ts src/*.test.mjs",
     "start": "node dist/index.js"
@@ -27,6 +27,7 @@
     "@fastify/rate-limit": "^11.3.0",
     "@fastify/websocket": "11.3.8",
     "@modelcontextprotocol/sdk": "1.32.2",
+    "@moyai/core": "*",
     "@moyai/shared": "*",
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/core": "^1.30.1",
