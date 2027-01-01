@@ -25,6 +25,7 @@ import { createSandboxProvider, waitForSandboxController, type SandboxProvider }
 import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
 import { PluginRegistry } from "./runtime/plugin-registry.js"
+import type { TurnHooks } from "./runtime/turn-hooks.js"
 import { pluginSourceAllowed } from "./runtime/plugin-sources.js"
 import { PARTICIPATED_LIMIT, SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
@@ -37,7 +38,7 @@ import { LiteLLMGateway } from "./gateway/litellm.js"
 import { syncBotAgents } from "./gateway/agents.js"
 import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
-import { stripTrailingSlashes } from "@moyai/core"
+import { HookRunner, stripTrailingSlashes } from "@moyai/core"
 import { GatewaySpendClient } from "./gateway/spend.js"
 import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
@@ -279,21 +280,31 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     ? new PostgresCheckpointStore(checkpointPool, { maxBytes: () => runtimeSettings.snapshot().checkpointMaxBytes })
     : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
+  // Recovery can dispatch turns, and a turn must not run before installed plugins have registered their hooks. So it
+  // starts once they have loaded, further down, like the session worker.
+  let startRecovery: (() => Promise<void>) | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
-    await orchestrator.recoverAbandonedRuns()
-    abandonedTimer = setInterval(() => void orchestrator.recoverAbandonedRuns().catch(() => {}), 60_000)
-    abandonedTimer.unref()
+    startRecovery = async () => {
+      await orchestrator.recoverAbandonedRuns()
+      abandonedTimer = setInterval(() => void orchestrator.recoverAbandonedRuns().catch(() => {}), 60_000)
+      abandonedTimer.unref()
+    }
   }
   sandboxes.warmup?.(orchestrator.getBlueprint())
   const isReady = async () => await sandboxes.controllerReady?.().catch(() => false) ?? true
   const workerStartup = new AbortController()
   let stopWorker: (() => Promise<void>) | undefined
+  // The worker runs turns too, so it also starts once plugins have loaded.
+  let pluginsLoaded = (): void => {}
+  const afterPlugins = new Promise<void>(resolve => { pluginsLoaded = resolve })
+  let startWorker: (() => Promise<void>) | undefined
   const deferWorkerStart = config.temporalEnabled && store instanceof PostgresStore && Boolean(config.openSandboxReadyReserve)
   if (config.temporalEnabled && store instanceof PostgresStore) {
     const { startSessionWorker } = await import("./runtime/temporal.js")
     const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes, workerStartup.signal)
     if (deferWorkerStart) {
       void (async () => {
+        await afterPlugins
         if (!await waitForSandboxController(sandboxes, workerStartup.signal, 200)) return
         const stop = await start()
         if (workerStartup.signal.aborted) await stop?.()
@@ -308,7 +319,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
         process.kill(process.pid, "SIGTERM")
       })
     } else {
-      stopWorker = await start()
+      startWorker = async () => { stopWorker = await start() }
     }
   }
 
@@ -446,7 +457,13 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerA2ARoutes(app, config, store, orchestrator, authenticate)
   registerIntegrationRoutes(app, config, store, gateway, connectorFlow, a2aGateway)
   // Features register through the plugin host. Automations ship with the server and load by default.
-  const plugins = createPluginHost(app)
+  // Plugins register turn hooks on this runner. The turn loop is only told about it while a plugin has a hook, so
+  // a server whose plugins register none behaves exactly as one with no hooks.
+  const turnHooks: TurnHooks = new HookRunner()
+  const plugins = createPluginHost(app, {
+    hooks: turnHooks,
+    onHooksChanged: count => { orchestrator.turnHooks = count > 0 ? turnHooks : undefined },
+  })
   plugins.load(automations)
   registerSlackRoutes(app, config, slack, store)
   if (slack) {
@@ -555,8 +572,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     allowSource: deps.allowPluginSource ?? (repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl)),
     apiFor: plugin => plugins.scope(plugin.id),
   })
-  registerPluginRoutes(app, config, pluginRegistry, () => pluginRegistry.loaded())
+  registerPluginRoutes(app, config, pluginRegistry, () => pluginRegistry.loaded(), id => plugins.removeHooks(id))
   await pluginRegistry.loadAll()
+  pluginsLoaded()
+  await startRecovery?.()
+  await startWorker?.()
 
   let closing: Promise<void> | undefined
   async function close() {
