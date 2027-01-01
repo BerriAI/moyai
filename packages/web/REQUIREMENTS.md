@@ -55,6 +55,12 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
 - A finished reply is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer replies have taken its place.
 
+## First load
+
+- Home loads without the code for the transcript, the Markdown parser, or the pages behind other tabs (Board, Automations, Artifacts, Skills, MCPs, Agents, Settings and Connections). Each loads when it is first needed.
+- The transcript's code is requested when a session is chosen, alongside its events, so opening a session does not wait for one and then the other.
+- A tab page that is still loading shows a status line in its place. The open session stays mounted behind it.
+
 ## Navigation
 
 - The URL is the single source of truth for navigation (active tab, session, and settings section); never mirror route state in React `useState` or hand-roll `window.history` sync.

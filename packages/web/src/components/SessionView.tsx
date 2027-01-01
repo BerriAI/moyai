@@ -9,18 +9,15 @@ import { ArtifactViewer } from "./Artifacts"
 import { ComputerPanel } from "./ComputerPanel"
 import { WorkspacePanel } from "./WorkspacePanel"
 import { DetailsLink, noDetailRows, SessionDetails, sessionDetailRows, SessionToggles } from "./SessionDetails"
-import { ArtifactPanel } from "./ArtifactPanel"
 import { tabFromHash, tabKey, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 import type { MessageFiles } from "../v2-api"
 import { useComposerUploads } from "./ComposerUploads"
-import { Transcript } from "./Transcript"
 import { SearchSelect } from "./SearchSelect"
 import { SetupPicker } from "./SetupPicker"
 import { SidePanelSplitter, useSidePanelWidth } from "./SidePanelSplitter"
 import { SessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
-import { PullRequestPanel } from "./PullRequestPanel"
 import { reviewablePullRequests } from "./pullRequestState"
 import { SessionMediaButton, SessionMediaPanel } from "./SessionMedia"
 import { SessionGoal } from "./SessionGoal"
@@ -51,8 +48,15 @@ import { IncognitoBadge, IncognitoControls, IncognitoIntro, type IncognitoMode }
 import { ComposerBots, ComposerMenu } from "./ComposerMenu"
 import { HomeActivity } from "./HomeActivity"
 import { usePhone } from "../phone"
+import { loadMarkdown } from "./LazyMarkdown"
 
 const PromptInput = React.lazy(() => import("./PromptInput"))
+/** Fetches the transcript and the Markdown it draws. Home needs neither, so they load when a session is first chosen. */
+export const loadTranscript = () => Promise.all([import("./Transcript"), loadMarkdown()]).then(([module]) => ({ default: module.Transcript }))
+const Transcript = React.lazy(loadTranscript)
+// These panels draw Markdown too and open on request.
+const ArtifactPanel = React.lazy(async () => ({ default: (await import("./ArtifactPanel")).ArtifactPanel }))
+const PullRequestPanel = React.lazy(async () => ({ default: (await import("./PullRequestPanel")).PullRequestPanel }))
 
 /** The form being written in. A phone composer rests on one line until it is tapped, and again after a tap elsewhere.
     Focus alone can't decide: iOS moves it away as soon as a button in the composer is tapped. */
@@ -680,13 +684,13 @@ export function SessionView({
                     onClick={() => { composerDraft.setMessage({ text: example.message, mentions: [] }); (editor.current ?? promptRef.current)?.focus() }}>{example.summary}</button>)}</div>}
                 </> : botChat.bot?.description && <p>{botChat.bot.description}</p>}
               </div>
-            : <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
+            : <React.Suspense fallback={<div className="transcript-wrap" role="status"><span className="sr-only">Opening session…</span></div>}><Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
                 harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
                 onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow}
                 onOpenTab={selectTab} openArtifact={artifact}
-                onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} bot={botChat.bot} yoloAllowed={yoloAllowed} />}
+                onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} bot={botChat.bot} yoloAllowed={yoloAllowed} /></React.Suspense>}
           <div className="composer-wrap">
             {backlogDraft && <section className="backlog-draft" aria-label="Saved draft">
               <div className="backlog-draft-header">
@@ -725,7 +729,7 @@ export function SessionView({
         </React.Activity>}
         {computer.open && <ComputerPanel key={`${session.id}:${session.writerEpoch}`} computer={computer} session={session} />}
         {active && <div className="artifact-panel-slot" hidden={!filesOpen}>
-          <ArtifactPanel session={session} tabs={displayTabs} publications={publishedTabs} active={displayTabs.find(tab => tabKey(tab) === activeTab) ?? active}
+          <React.Suspense fallback={null}><ArtifactPanel session={session} tabs={displayTabs} publications={publishedTabs} active={displayTabs.find(tab => tabKey(tab) === activeTab) ?? active}
               expanded={panelExpanded} onSelect={selectTab} onAdd={() => { openFileList.current = true; setActiveTab(undefined) }}
               onRemove={tab => {
                 const remaining = tabs.filter(open => tabKey(open) !== tabKey(tab))
@@ -738,16 +742,16 @@ export function SessionView({
                 }
               }}
               resumeDisabled={busy || submitting} onExpand={() => setPanelExpanded(!panelExpanded)} onClose={closeFiles}
-              onResume={tab => void perform(() => onSubmitPrompt(`Restart the application for the existing preview named ${JSON.stringify(tab.name)}. Use publish_preview with the same name once it is running.`))} />
+              onResume={tab => void perform(() => onSubmitPrompt(`Restart the application for the existing preview named ${JSON.stringify(tab.name)}. Use publish_preview with the same name once it is running.`))} /></React.Suspense>
         </div>}
         {filesOpen && !active && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
               timeline={timeline} expanded={panelExpanded} onExpand={setPanelExpanded}
               startInFiles={openFileList.current} onOpenFile={file => selectTab(workspaceTab(file))}
               openTabs={displayTabs} onSelectTab={selectTab}
               onClose={closeFiles} />}
-        {pullRequestOpen && <PullRequestPanel key={`pull-request-${session.id}`} sessionId={session.id}
+        {pullRequestOpen && <React.Suspense fallback={null}><PullRequestPanel key={`pull-request-${session.id}`} sessionId={session.id}
           pullRequests={pullRequests} selected={pullRequest} onSelect={setPullRequest} completedTurn={timeline.completedTurn}
-          expanded={panelExpanded} onExpand={setPanelExpanded} onClose={() => selectPanel(null)} />}
+          expanded={panelExpanded} onExpand={setPanelExpanded} onClose={() => selectPanel(null)} /></React.Suspense>}
         {mediaOpen && <SessionMediaPanel key={`media-${session.id}-${session.writerEpoch}`}
           media={computer.state?.media ?? []} session={session} onOpenPullRequest={shared ? undefined : openPullRequest}
           expanded={panelExpanded} onExpand={setPanelExpanded} onClose={() => selectPanel(null)} />}

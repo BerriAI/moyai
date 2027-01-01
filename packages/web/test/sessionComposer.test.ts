@@ -47,6 +47,9 @@ async function sessionView(t: TestContext, initialPath = "/") {
   cleanup.push(() => server.close())
   const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
+  // SessionView fetches these panels when they first open. Loading them here lets a test see a panel as soon as it opens.
+  await server.ssrLoadModule("/components/ArtifactPanel.tsx")
+  await server.ssrLoadModule("/components/PullRequestPanel.tsx")
   const { BotsHome, BotSidebar } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
   const { SessionExecutionSettings } = await server.ssrLoadModule("/components/SessionExecutionSettings.tsx") as typeof import("../src/components/SessionExecutionSettings")

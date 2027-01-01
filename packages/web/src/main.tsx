@@ -15,27 +15,18 @@ import { McpConsentPage } from "./components/McpConsent"
 import { readMcpRequest } from "./mcpRequest"
 import { Sidebar } from "./components/Sidebar"
 import { botSession, personalSessions } from "./components/SessionHistory"
-import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, needsYou, type OrganizationAction } from "./components/SessionHistory"
-import { ArtifactLibrary } from "./components/ArtifactLibrary"
-import { AutomationsPage } from "./components/AutomationsPage"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
-import { AgentsPanel } from "./components/AgentsPanel"
+import { BotsHome } from "./components/BotsPanel"
 import { Customizations } from "./components/Customizations"
-import { SkillsPanel } from "./components/Skills"
-import { Connections } from "./components/Connections"
+import { OutcomeDetailPanel } from "./components/OutcomesPanel"
 import { SessionOpening } from "./components/SessionOpening"
-import { SessionView } from "./components/SessionView"
+import { loadTranscript, SessionView } from "./components/SessionView"
 import type { IncognitoMode } from "./components/Incognito"
 import { useComposerDrafts } from "./components/composerDraft"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
-import {
-  BotsHome,
-  ConnectorsPanel,
-  OutcomeDetailPanel,
-} from "./components/Panels"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
@@ -71,7 +62,20 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
   return apps
 }
 
-const Settings = React.lazy(() => import("./components/Settings"))
+// Pages behind a tab load when the tab first opens, so a cold load of Home or a session does not carry them.
+const KanbanBoard = React.lazy(async () => ({ default: (await import("./components/KanbanBoard")).KanbanBoard }))
+const AutomationsPage = React.lazy(async () => ({ default: (await import("./components/AutomationsPage")).AutomationsPage }))
+const ArtifactLibrary = React.lazy(async () => ({ default: (await import("./components/ArtifactLibrary")).ArtifactLibrary }))
+const SkillsPanel = React.lazy(async () => ({ default: (await import("./components/Skills")).SkillsPanel }))
+const AgentsPanel = React.lazy(async () => ({ default: (await import("./components/AgentsPanel")).AgentsPanel }))
+const ConnectorsPanel = React.lazy(async () => ({ default: (await import("./components/ConnectorsPanel")).ConnectorsPanel }))
+const loadConnections = () => import("./components/Connections")
+const Connections = React.lazy(async () => ({ default: (await loadConnections()).Connections }))
+const Settings = React.lazy(() => {
+  // Connections is drawn inside Settings, so its chunk is requested alongside instead of after it.
+  void loadConnections().catch(() => {})
+  return import("./components/Settings")
+})
 const emptyTimeline = createSessionTimeline().snapshot()
 const NO_MODELS = "No models are available. Ask an admin to check the AI Gateway settings."
 /** Whether the composer of a chat offers skills and connectors. Other chats send a chosen skill to a new one. */
@@ -131,6 +135,18 @@ function App({ account, onAccountChange }: {
   } | null>(null)
   const [approvalTarget, setApprovalTarget] = React.useState<{ sessionId: string | null; id: string }>()
   const activeSessionId = route.tab === "sessions" ? route.sessionId : retainedSessionId
+  // The transcript's code is requested alongside the session's events, not after they arrive.
+  React.useEffect(() => { if (activeSessionId) void loadTranscript().catch(() => {}) }, [activeSessionId])
+  // Most visits open a session next, so Home fetches that code once it is idle instead of on the tap. Safari has no idle callback.
+  React.useEffect(() => {
+    const load = () => void loadTranscript().catch(() => {})
+    if (!window.requestIdleCallback) {
+      const timer = window.setTimeout(load, 2000)
+      return () => window.clearTimeout(timer)
+    }
+    const idle = window.requestIdleCallback(load, { timeout: 5000 })
+    return () => window.cancelIdleCallback(idle)
+  }, [])
   const activeSessionIdRef = React.useRef(activeSessionId)
   const composerDrafts = useComposerDrafts()
   const creationGeneration = React.useRef(0)
@@ -1140,6 +1156,7 @@ function App({ account, onAccountChange }: {
             } : undefined}
           />
         </React.Activity>}
+        <React.Suspense fallback={<p role="status">Loading…</p>}>
         {route.tab === "board" && (
           <KanbanBoard
             sessions={sessions}
@@ -1223,6 +1240,7 @@ function App({ account, onAccountChange }: {
         {route.tab === "bots" && !route.outcomeId && (
           <BotsHome accountId={accountId} sessions={sessions} toolsEnabled={account?.skillsEnabled} onOpenSession={openBotSession} />
         )}
+        </React.Suspense>
         {route.tab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} peopleTab={route.peopleTab} onSelectSection={openSettings}

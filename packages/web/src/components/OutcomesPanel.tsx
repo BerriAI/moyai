@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { automationScheduleLabel } from "./automationState"
 import { EmptyState, ErrorNotice, ManagementDialog, errorMessage } from "./ManagementUI"
-import { Markdown } from "./Markdown"
+import { Markdown } from "./LazyMarkdown"
 import { formatMetric, isPercent, shortDate } from "./outcomeNumbers"
 import "./outcomes.css"
 
