@@ -17,8 +17,8 @@ interface Call {
   open: number
   /** The newest finished turn already handed to the voice. */
   heard?: string
-  /** The request said on Home that is starting a session. The call carries over into that session only. */
-  starting?: string
+  /** The first request said on Home, which is starting a session. The call carries over into that session only. */
+  starting?: { callId: string; message: string }
   /** Those words, while the call waits to see that the session it moved into opens with them. */
   claim?: string
   /** The approval now waiting on screen has been mentioned. */
@@ -188,7 +188,8 @@ export function useTalk(options: TalkOptions) {
       else if (action.type === "error") setState(now => ({ ...now, error: action.message }))
       else if (action.type === "reply") tell(talkReplies([action]))
       else if (action.type === "send") {
-        if (!latest.current.sessionId) current.starting = action.message
+        // Only the first one starts the session. One said while that is under way is refused and changes nothing.
+        if (!latest.current.sessionId) current.starting ??= { callId: action.callId, message: action.message }
         setState(now => ({ ...now, sending: now.sending + 1 }))
         const settled = () => { if (call.current === current) setState(now => ({ ...now, sending: Math.max(0, now.sending - 1) })) }
         // The call is answered once the request is on its way. The agent's answer follows on its own, as every
@@ -197,7 +198,7 @@ export function useTalk(options: TalkOptions) {
           settled()
           answer(current, action.callId, "Sent. The agent's answer will follow.", false)
         }, error => {
-          if (current.starting === action.message) current.starting = undefined
+          if (current.starting?.callId === action.callId) current.starting = undefined
           settled()
           answer(current, action.callId, `It was not sent: ${errorMessage(error)}`)
         })
@@ -283,7 +284,7 @@ export function useTalk(options: TalkOptions) {
     if (!current || previous === options.sessionId) return
     // From Home the call may follow into the session its own words started. That is settled below, once the
     // session's first message can be read.
-    const said = current.starting
+    const said = current.starting?.message
     current.starting = undefined
     if (!previous && said !== undefined) current.claim = said
     else end()
