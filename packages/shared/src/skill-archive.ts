@@ -26,7 +26,7 @@ export async function readSkillZip(response: Response): Promise<Buffer> {
 // A minimal stored-entry ZIP writer for hub uploads, so publishing a skill
 // written in the editor needs no archiver dependency. readSkillArchive and
 // LiteLLM's unpacker both accept the output.
-export function buildSkillArchive(files: Record<string, string | Buffer>): Buffer {
+export function buildSkillArchive(files: Record<string, string | Buffer>, executables = new Set<string>()): Buffer {
   const chunks: Buffer[] = []
   const directory: Buffer[] = []
   let offset = 0
@@ -53,7 +53,7 @@ export function buildSkillArchive(files: Record<string, string | Buffer>): Buffe
     central.writeUInt32LE(data.length, 20)
     central.writeUInt32LE(data.length, 24)
     central.writeUInt16LE(name.length, 28)
-    central.writeUInt32LE((0o100644 << 16) >>> 0, 38) // regular, non-executable file
+    central.writeUInt32LE(((executables.has(path) ? 0o100755 : 0o100644) << 16) >>> 0, 38)
     central.writeUInt32LE(offset, 42)
     directory.push(central, name)
     offset += 30 + name.length + data.length
@@ -74,7 +74,7 @@ type SaveFile = (path: string, data: Buffer, executable: boolean) => Promise<voi
 const isOsMetadata = (name: string) => name.startsWith("__MACOSX/") || /(?:^|\/)(?:\.DS_Store|Thumbs\.db|desktop\.ini)$/.test(name)
 
 // The control plane only previews the manifest. Only the sandbox writes files.
-export async function readSkillArchive(data: Buffer, save?: SaveFile) {
+export async function readSkillArchive(data: Buffer, save?: SaveFile, pluginName?: string) {
   const zip = await fromBufferPromise(data, { lazyEntries: true, strictFileNames: true, autoClose: false })
   const files = new Set<string>()
   let instructions = ""
@@ -106,8 +106,18 @@ export async function readSkillArchive(data: Buffer, save?: SaveFile) {
       if (entries.length && entries.every(({ name }) => name.startsWith(wrapper))
         && entries.some(({ name }) => name === wrapper + "SKILL.md")) prefix = wrapper
     }
+    const pluginRoot = pluginName && entries.some(({ name }) => name === prefix + "SKILL.md")
+    if (pluginName && !pluginRoot) {
+      const candidates = entries.filter(({ name }) => /^(?:[^/]+\/)?skills\/[^/]+\/SKILL\.md$/.test(name))
+      const matches = candidates.filter(({ name }) => name.endsWith(`skills/${pluginName}/SKILL.md`))
+      const selected = matches.length ? matches : candidates
+      if (selected.length !== 1) throw new Error("Missing or ambiguous plugin skill.")
+      prefix = selected[0].name.slice(0, -"SKILL.md".length)
+    }
     for (const { entry, name: full, executable } of entries) {
+      if (!full.startsWith(prefix)) continue
       const name = full.slice(prefix.length)
+      if (pluginRoot && /^(?:\.claude-plugin|hooks|commands|agents|skills|\.mcp\.json|\.lsp\.json)(?:\/|$)/.test(name)) continue
       // Portable archives contain regular files relative to a root SKILL.md.
       if (files.has(name) || entry.uncompressedSize > (name === "SKILL.md" ? 1 : 10) * MiB) {
         throw new Error("Invalid skill archive.")
@@ -124,4 +134,14 @@ export async function readSkillArchive(data: Buffer, save?: SaveFile) {
   } finally {
     zip.close()
   }
+}
+
+export async function pluginSkillArchive(data: Buffer, pluginName: string) {
+  const files: Record<string, Buffer> = Object.create(null)
+  const executables = new Set<string>()
+  await readSkillArchive(data, async (path, content, executable) => {
+    files[path] = content
+    if (executable) executables.add(path)
+  }, pluginName)
+  return buildSkillArchive(files, executables)
 }
