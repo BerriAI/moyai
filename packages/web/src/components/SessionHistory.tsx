@@ -558,6 +558,9 @@ export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, i
   </>
 }
 
+/** The rows a list draws before the rest: more than a screen shows. */
+const FIRST_ROWS = 20
+
 /** Small families stay expanded; larger ones start collapsed unless the open session is inside. */
 const AUTO_OPEN_CHILDREN = 3
 /** Long child lists render in pages so hundreds of children don't flood the sidebar. */
@@ -713,8 +716,15 @@ function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProp
   // A run that leads someone's own session on the same pull request stays out, so that session is not tucked away with it.
   const automationOf = (row: Row) => flat || descendants(row.session.id).some(member => related.has(member.session.id) && !member.session.automationId)
     ? undefined : row.session.automationId
-  /** Lists families in order, gathering an automation's repeated runs where its newest one sits. */
-  const list = (items: Row[], startOpen = false) => {
+  // A long list draws its first screenful at once and the rest right after, so opening it is not held up by rows out of view.
+  let room = React.useDeferredValue(Infinity, FIRST_ROWS)
+  const take = (items: Row[]) => {
+    const drawn = Math.min(items.length, room)
+    room -= drawn
+    return drawn
+  }
+  /** Lists the first `drawn` families in order, gathering an automation's repeated runs where its newest one sits. */
+  const list = (items: Row[], drawn: number, startOpen = false) => {
     const runs = new Map<string, Row[]>()
     for (const row of items) {
       const id = automationOf(row)
@@ -722,7 +732,7 @@ function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProp
       if (!runs.has(id)) runs.set(id, [])
       runs.get(id)!.push(row)
     }
-    return items.map(row => {
+    return items.slice(0, drawn).map(row => {
       const id = automationOf(row)
       const group = id ? runs.get(id)! : []
       if (!id || group.length < 2) return family(row)
@@ -734,13 +744,22 @@ function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProp
       </AutomationGroup>
     })
   }
-  if (unlabeled) return <>{list([...pinned, ...recent])}</>
-  return <>{groups.map(([label, items]) => (
-    // The Archive starts closed: long-inactive families are kept, not shown.
-    <details className="session-day" data-group={label} key={label} open={label !== "Archive" || undefined}>
-      <summary>{label}<small>{items.length}</small><ChevronDown size={12} aria-hidden /></summary>
+  if (unlabeled) return <>{list([...pinned, ...recent], take([...pinned, ...recent]))}</>
+  return <>{groups.map(([label, items]) => {
+    const drawn = take(items)
+    return <DayGroup label={label} count={items.length} key={label}>
       {/* Repeated runs only tuck away once they are history: what needs the user, is running or was pinned stays in view. */}
-      {list(items, label !== "Recent" && label !== "Archive")}
-    </details>
-  ))}</>
+      {() => list(items, drawn, label !== "Recent" && label !== "Archive")}
+    </DayGroup>
+  })}</>
+}
+
+/** One labeled group of the list. The Archive starts closed: long-inactive families are kept, not shown.
+    It can hold every session a person ever started, so its rows are drawn only once it is opened. */
+function DayGroup({ label, count, children }: { label: string; count: number; children(): React.ReactNode }) {
+  const [open, setOpen] = React.useState(label !== "Archive")
+  return <details className="session-day" data-group={label} open={open || undefined} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{label}<small>{count}</small><ChevronDown size={12} aria-hidden /></summary>
+    {open && children()}
+  </details>
 }

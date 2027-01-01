@@ -9,6 +9,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A row's time is the last user message time, falling back to creation time; background activity must not reorder history.
 - Child sessions nest under their listed parent; orphaned children stay top-level. Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
 - Within each section and project, two or more runs of one automation collect in a group headed by the automation's name, placed where its newest run sits. Groups start closed in Recent, Archive and projects, and open under Pinned, Needs you and Working; opening one of its sessions opens the group. Search results are not grouped.
+- The Archive group starts closed and shows its count. Its rows are drawn only once it is opened.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
 
@@ -41,8 +42,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 ## Mobile and accessibility
 
 - The sidebar opens as a modal dialog on small screens.
+- On small screens the closed menu draws no session rows. Opening it draws the first screenful at once and the rest right after.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
+
+## Opening a session
+
+- A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
+- History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
 
 ## Navigation
 

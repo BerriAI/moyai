@@ -36,16 +36,20 @@ function CopyResponse({ text }: { text: string }) {
   </button>
 }
 
+// Built once: a long conversation stamps every message, and making a formatter costs far more than using one.
+const clock: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" }
+const timeToday = new Intl.DateTimeFormat([], clock)
+const timeThisYear = new Intl.DateTimeFormat([], { month: "short", day: "numeric", ...clock })
+const timeEarlier = new Intl.DateTimeFormat([], { month: "short", day: "numeric", year: "numeric", ...clock })
+
 /** When a message was sent, shown on hover. Its space is always reserved, so it never moves the text. */
 function MessageTime({ at }: { at: string }) {
   const date = new Date(at)
   if (Number.isNaN(date.valueOf())) return null
   const now = new Date()
-  const day: Intl.DateTimeFormatOptions = date.toDateString() === now.toDateString() ? {}
-    : { month: "short", day: "numeric", year: date.getFullYear() === now.getFullYear() ? undefined : "numeric" }
-  return <time className="message-time" dateTime={date.toISOString()}>
-    {date.toLocaleString([], { ...day, hour: "numeric", minute: "2-digit" })}
-  </time>
+  const format = date.toDateString() === now.toDateString() ? timeToday
+    : date.getFullYear() === now.getFullYear() ? timeThisYear : timeEarlier
+  return <time className="message-time" dateTime={date.toISOString()}>{format.format(date)}</time>
 }
 
 // Avoid parsing the entire Markdown history on every streaming update.
@@ -128,6 +132,10 @@ function SharedMedia({ url, kind, filename, text, label = filename }: {
   </figure>
 }
 
+/** The rows a conversation draws first, enough to fill a screen, and how many earlier ones each later step adds. */
+const LATEST_ROWS = 3
+const EARLIER_ROWS = 6
+
 interface TranscriptProps {
   session: Session
   sessions: Session[]
@@ -158,6 +166,13 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const rows = React.useMemo(() => transcriptRows(timeline, { shared, headings, activeRunId: running && !queued ? activeRunId : undefined }),
     [timeline, shared, headings, running, queued, activeRunId])
   const stopped = React.useMemo(() => stoppedReplies(timeline), [timeline])
+  // Opening a long conversation draws its latest rows at once, since those are the ones on screen.
+  // The history above them follows in steps that yield to touches and typing.
+  const [skipped, setSkipped] = React.useState(() => Math.max(0, rows.length - LATEST_ROWS))
+  React.useEffect(() => {
+    if (skipped) React.startTransition(() => setSkipped(count => Math.max(0, count - EARLIER_ROWS)))
+  }, [skipped])
+  const shown = skipped ? rows.slice(Math.min(skipped, Math.max(0, rows.length - LATEST_ROWS))) : rows
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
@@ -183,11 +198,18 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     setShowJump(false)
   }
 
+  // Earlier history arriving above must not move what is being read, and not every browser holds the place itself.
+  const fromBottom = React.useRef(0)
+  React.useLayoutEffect(() => {
+    const node = viewport.current
+    if (node && !follow.current) node.scrollTop = node.scrollHeight - fromBottom.current
+  }, [skipped])
+
   React.useLayoutEffect(() => {
     const sent = lastUserMessageId && lastUserMessageId !== previousUserMessageId.current
     previousUserMessageId.current = lastUserMessageId
     if (follow.current || sent) jump()
-  }, [items, lastUserMessageId, approvals, running])
+  }, [items, lastUserMessageId, approvals, running, skipped])
 
   // Modified clicks keep the browser's own behavior, such as opening a new tab.
   function followArtifact(event: React.MouseEvent<HTMLElement>) {
@@ -286,13 +308,14 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     <div className="transcript" role="region" aria-label="Conversation" tabIndex={0} ref={viewport}
       onScroll={event => {
         const node = event.currentTarget
-        follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
+        fromBottom.current = node.scrollHeight - node.scrollTop
+        follow.current = fromBottom.current - node.clientHeight < 48
         setShowJump(!follow.current)
       }}>
       <div className={shared ? "transcript-body shared-transcript" : headings ? "transcript-body bot-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
-        {rows.map(renderRow)}
+        {shown.map(renderRow)}
         {waiting && shared && last?.kind === "message" && last.event.kind === "user_message" && <MoyaiByline />}
         {waiting &&
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />

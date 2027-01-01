@@ -13,6 +13,7 @@ import { currentAppearance, setAppearance, subscribeAppearance } from "../appear
 import { Field, ManagementDialog } from "./ManagementUI"
 import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, personalSessions, SessionHistory, sessionBotId, workingFamilies, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
+import { usePhone } from "../phone"
 import { BotSidebar } from "./BotsPanel"
 import { botState } from "./botWorkState"
 import { SlackSessions } from "./SlackThread"
@@ -211,6 +212,7 @@ export function Sidebar({
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
   const mobileScroll = React.useRef<HTMLDivElement>(null)
+  const phone = usePhone()
   const [paneWidth, setPaneWidth] = React.useState(savedPaneWidth)
   const slack = React.useContext(SlackSessions)
   const [action, setAction] = React.useState<OrganizationAction>()
@@ -398,6 +400,8 @@ export function Sidebar({
     {dialogs}
   </>
 
+  // The closed menu shows nothing on a phone, so it must not keep every session drawn behind the page.
+  if (phone && !mobileOpen) return dialogs
   if (mobileOpen) return <Dialog.Root open onOpenChange={open => { if (!open) onCloseMobile() }}>
     <Dialog.Portal>
       <Dialog.Overlay className="sidebar-scrim" />

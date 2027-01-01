@@ -498,7 +498,9 @@ test("a family quiet past the archive window (default 2 days) archives itself, c
   }))
   // The stale family leaves Recent for an Archive that renders closed; the fresh session stays in Recent.
   assert.match(markup, /<summary>Recent<small>1<.*Fresh question/s)
-  assert.match(markup, /<details class="session-day"(?![^>]*open)[^>]*><summary>Archive<small>1<.*Old fan out/s)
+  assert.match(markup, /<details class="session-day"(?![^>]*open)[^>]*><summary>Archive<small>1</)
+  // A closed Archive counts its families without drawing them: it can hold every session a person ever started.
+  assert.doesNotMatch(markup, /Old fan out/)
   // One recently active child keeps the whole family out of the Archive.
   const liveKid = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([parent, { ...kid, lastActiveAt: first.lastActiveAt }, fresh], new Set()),
@@ -633,6 +635,54 @@ test("Home on a phone leads with two asks, links to the rest and counts running 
   assert.equal(render([first]), "", "nothing to say means no empty heading")
 })
 
+test("the Archive draws its rows once opened, and a long list draws every row after its first screenful", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const root = createRoot(container)
+  const stale = new Date(Date.now() - 9 * 24 * 3600_000).toISOString()
+  const run = { ...first, id: "run", title: "[Auto] Nightly sweep", automationId: "sweep", lastActiveAt: stale }
+  const recent = Array.from({ length: 45 }, (_, index) => ({ ...first, id: `recent-${index}`, title: `Recent ${index}` }))
+  const props = { selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {} }
+  const titles = () => [...container.querySelectorAll(".session-title")].map(node => node.textContent)
+  try {
+    const rows = historyRows([...recent, run, { ...run, id: "run-2" }], new Set())
+    // Only what fits the first screenful is there before anything else can happen.
+    assert.ok((renderToStaticMarkup(createElement(SessionHistory, { rows, ...props })).match(/class="session-title"/g) ?? []).length < recent.length)
+    act(() => root.render(createElement(SessionHistory, { rows, ...props })))
+    assert.equal(titles().length, recent.length, "every recent row follows, and no archived one")
+    const archive = container.querySelector<HTMLDetailsElement>('[data-group="Archive"]')!
+    assert.equal(archive.querySelector("summary small")!.textContent, "2")
+    act(() => {
+      archive.open = true
+      archive.dispatchEvent(new dom.window.Event("toggle"))
+    })
+    // History groups an automation's runs and starts them closed, here as in Recent.
+    const group = archive.querySelector<HTMLButtonElement>("button[aria-expanded]")!
+    assert.deepEqual([group.getAttribute("aria-expanded"), group.title, group.querySelector("small")!.textContent], ["false", "Nightly sweep", "2"])
+    act(() => {
+      archive.open = false
+      archive.dispatchEvent(new dom.window.Event("toggle"))
+    })
+    assert.equal(archive.querySelector("button"), null)
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
+})
+
 test("each section groups an automation's repeated runs under its name", () => {
   const run = { ...first, id: "run", title: "[Auto] Nightly sweep", automationId: "sweep" }
   const run2 = { ...run, id: "run-2" }
@@ -661,7 +711,6 @@ test("each section groups an automation's repeated runs under its name", () => {
   assert.deepEqual(heading(section(render(both({ needsYou: "Pick" })), "Needs you")), ["true Nightly sweep 2"])
   assert.deepEqual(heading(section(render(both({ status: "running" })), "Working")), ["true Nightly sweep 2"])
   assert.deepEqual(heading(section(render(both({ pinned: true })), "Pinned")), ["true Nightly sweep 2"])
-  assert.deepEqual(heading(section(render(both({ status: "archived" })), "Archive")), ["false Nightly sweep 2"])
   const mixed = render([run, run2, ...both({ status: "running" }).map(session => ({ ...session, id: `${session.id}-live` }))])
   assert.deepEqual([section(mixed, "Working"), section(mixed, "Recent")].map(heading), [["true Nightly sweep 2"], ["false Nightly sweep 2"]])
   const folder: SessionFolder = { id: "folder", name: "Upkeep" }
