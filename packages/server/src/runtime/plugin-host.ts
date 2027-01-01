@@ -25,10 +25,11 @@ export interface MoyaiPluginApiScope {
   commit?: () => void | Promise<void>
 }
 
-// A plugin can throw anything, including a value that cannot be turned into text.
+// A plugin can throw anything, including a value or an Error message that cannot be turned into text.
 function errorMessage(error: unknown): string {
   try {
-    return error instanceof Error ? error.message : String(error)
+    const text: unknown = error instanceof Error ? error.message : error
+    return typeof text === "string" ? text : String(text)
   } catch {
     return "The plugin threw a value that cannot be shown."
   }
@@ -82,6 +83,7 @@ export class PluginHost {
   private readonly log: (message: string) => void
   private readonly reports = new Map<string, MoyaiPluginLoadReport>()
   private readonly checkouts: string[] = []
+  private loading: Promise<unknown> | undefined
 
   constructor(private readonly store: Store, options: PluginHostOptions = {}) {
     this.sdkVersion = options.sdkVersion ?? MOYAI_SDK_VERSION
@@ -173,7 +175,13 @@ export class PluginHost {
   }
 
   /** Loads every installed plugin once, at server start. Never throws. */
-  async loadAll(): Promise<MoyaiPluginLoadReport[]> {
+  loadAll(): Promise<MoyaiPluginLoadReport[]> {
+    const loading = this.load()
+    this.loading = loading
+    return loading
+  }
+
+  private async load(): Promise<MoyaiPluginLoadReport[]> {
     let installed: InstalledMoyaiPlugin[]
     try {
       installed = await this.list()
@@ -210,8 +218,9 @@ export class PluginHost {
     return reports
   }
 
-  /** Removes the checkouts loadAll kept on disk. */
+  /** Removes the checkouts loadAll kept on disk. Waits for a load that is still running, so none is left behind. */
   async close(): Promise<void> {
+    await this.loading
     await Promise.all(this.checkouts.splice(0).map(dir => rm(dir, { recursive: true, force: true }).catch(() => {})))
   }
 
@@ -225,8 +234,11 @@ export class PluginHost {
     this.requireSdk(loaded)
     const scope = this.apiFor(plugin)
     // One deadline covers the import and the setup call: an entry that waits forever at module scope is skipped too.
+    let expired = false
     const start = async (): Promise<void> => {
       const module = await import(pathToFileURL(loaded.entryPath!).href) as { default?: unknown }
+      // An import that finishes after the deadline belongs to a plugin already reported as skipped: its setup must not run.
+      if (expired) return
       const setup = module.default
       if (typeof setup !== "function") {
         throw new Error(`${loaded.manifest.entry} must default-export a setup function.`)
@@ -238,7 +250,10 @@ export class PluginHost {
       await Promise.race([
         start(),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Import and setup did not finish within ${this.setupTimeoutMs} ms.`)), this.setupTimeoutMs)
+          timer = setTimeout(() => {
+            expired = true
+            reject(new Error(`Import and setup did not finish within ${this.setupTimeoutMs} ms.`))
+          }, this.setupTimeoutMs)
         }),
       ])
     } finally {

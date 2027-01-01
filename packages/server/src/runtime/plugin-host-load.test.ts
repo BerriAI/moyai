@@ -84,6 +84,9 @@ describe("PluginHost loadAll", () => {
       "rejects-in-setup": "export default async api => { api.say('early'); throw new Error('async boom') }\n",
       "never-finishes": "export default api => { api.say('early'); return new Promise(() => {}) }\n",
       "stalls-on-import": "await new Promise(() => {})\nexport default api => api.say('late')\n",
+      "slow-import": "await new Promise(resolve => setTimeout(resolve, 300))\nexport default () => { globalThis.__moyaiSlowImportRan = true }\n",
+      "unprintable-message": "export default () => { const error = new Error('x'); error.message = Symbol('odd'); throw error }\n",
+      "unshowable-message": "export default () => { const error = new Error('x'); error.message = Object.create(null); throw error }\n",
       "no-setup": "export const setup = () => {}\n",
       "throws-odd-value": "export default () => { throw Object.create(null) }\n",
       "throws-symbol": "throw Symbol('boom')\n",
@@ -107,6 +110,9 @@ describe("PluginHost loadAll", () => {
     assert.match(byId["rejects-in-setup"]!.error!, /async boom/)
     assert.match(byId["never-finishes"]!.error!, /did not finish within 100 ms/)
     assert.match(byId["stalls-on-import"]!.error!, /did not finish within 100 ms/)
+    assert.match(byId["slow-import"]!.error!, /did not finish within 100 ms/)
+    assert.match(byId["unprintable-message"]!.error!, /Symbol\(odd\)/)
+    assert.match(byId["unshowable-message"]!.error!, /threw a value that cannot be shown/)
     assert.match(byId["no-setup"]!.error!, /must default-export a setup function/)
     assert.match(byId["throws-odd-value"]!.error!, /threw a value that cannot be shown/)
     assert.match(byId["throws-symbol"]!.error!, /Symbol\(boom\)/)
@@ -120,6 +126,9 @@ describe("PluginHost loadAll", () => {
     assert.equal(logs.length, failing.length)
     assert.deepEqual(byId.good, { id: "good", status: "loaded", commitSha: shas.good })
     assert.deepEqual(calls, ["good:ready"])
+    // The slow import has finished by now. It was reported as skipped, so its setup never ran.
+    await new Promise(resolve => setTimeout(resolve, 400))
+    assert.equal((globalThis as { __moyaiSlowImportRan?: boolean }).__moyaiSlowImportRan, undefined)
     await host.close()
   })
 
@@ -160,6 +169,14 @@ describe("PluginHost loadAll", () => {
     assert.equal(kept.length, 2)
     assert.ok(kept.every(dir => existsSync(dir)))
     await host.close()
+    assert.ok(kept.every(dir => !existsSync(dir)))
+
+    // Closing while a load is still running waits for it, so that load's checkouts are removed too.
+    kept.length = 0
+    const closing = newHost(store, { loader }).host
+    void closing.loadAll()
+    await closing.close()
+    assert.equal(kept.length, 2)
     assert.ok(kept.every(dir => !existsSync(dir)))
   })
 })
