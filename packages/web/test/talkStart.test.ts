@@ -95,12 +95,15 @@ async function scene(t: TestContext, { media = true, replaceFails = false }: Opt
     ontrack: unknown = null
     onconnectionstatechange: unknown = null
     sender = {
-      replaceTrack: async (track: FakeTrack) => {
+      replaceTrack: async (track: FakeTrack | null) => {
         log.push("replaceTrack")
         if (replaceFails) throw new Error("The line is closed.")
-        this.replaced.push(track)
+        if (track) this.replaced.push(track)
+        else this.detached = true
       },
     }
+    detached = false
+    getSenders() { return [this.sender] }
     constructor() {
       log.push("peer")
       peers.push(this)
@@ -176,7 +179,7 @@ async function scene(t: TestContext, { media = true, replaceFails = false }: Opt
   const timeline = createSessionTimeline([]).snapshot()
   const hook: { talk?: Talk } = {}
   function Harness() {
-    const talk = useTalk({ timeline, allowed: true, busy: false, needsApproval: false, onSend: async () => {}, onStop: async () => {} })
+    const talk = useTalk({ timeline, allowed: true, busy: false, needsApproval: false, onSend: async () => undefined, onKeep: async () => undefined, onStop: async () => {} })
     hook.talk = talk
     return React.createElement(React.Fragment, null,
       React.createElement(TalkButton, { talk }), React.createElement(TalkStage, { talk, size: "large" }), React.createElement(TalkControls, { talk }))
@@ -284,7 +287,7 @@ it("joins the microphone to the line when it arrives, before the answer or after
   assert.ok(late.muteButton())
 })
 
-it("says it is listening only once the line is open, and greets then", async t => {
+it("says it is listening only once the line is open, and does not greet", async t => {
   const page = await scene(t)
   await page.tap()
   await page.step(() => page.asked[0].give(new FakeStream()))
@@ -297,10 +300,8 @@ it("says it is listening only once the line is open, and greets then", async t =
   await page.open(page.peers[0])
   assert.equal(page.word(), "Listening")
   assert.equal(page.phase(), "listening")
-  const sent = page.peers[0].channel.sent
-  assert.equal(sent.length, 1)
-  assert.equal(sent[0].type, "response.create")
-  assert.match(sent[0].response?.instructions ?? "", /Greet the person/)
+  // The word under the orb is how the person knows. Nothing is said, and on Home there is no session to describe.
+  assert.deepEqual(page.peers[0].channel.sent, [])
 })
 
 it("carries on without a microphone when it is refused", async t => {
@@ -319,7 +320,7 @@ it("carries on without a microphone when it is refused", async t => {
   assert.deepEqual(page.peers[0].remote, [{ type: "answer", sdp: "the answer" }])
   await page.open(page.peers[0])
   assert.equal(page.word(), "Microphone is off")
-  assert.equal(page.peers[0].channel.sent[0]?.type, "response.create")
+  assert.deepEqual(page.peers[0].channel.sent, [])
   assert.ok(page.stage())
 })
 
@@ -517,4 +518,14 @@ it("joins a microphone that arrives while the line is slow", async t => {
   await page.open(page.peers[0])
   assert.equal(page.word(), "Listening")
   assert.equal(page.phase(), "listening")
+})
+
+it("takes the microphone off the line when the call ends, so a line left open a moment cannot hear what comes next", async t => {
+  const page = await scene(t)
+  await page.tap()
+  const mic = new FakeStream()
+  await page.step(() => page.asked[0].give(mic))
+  assert.equal(page.peers[0].detached, false)
+  await page.end()
+  assert.equal(page.peers[0].detached, true)
 })
