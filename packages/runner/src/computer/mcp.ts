@@ -100,6 +100,16 @@ async function checkPasswordFields(page: Page, computer: Computer, passwords?: T
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new PasswordCheckTimeoutError()), PASSWORD_CHECK_TIMEOUT_MS)
   })
+  // Checks a frame again once its new document has finished parsing: a field further down a slow page would go unseen.
+  const recheck = async (frame: Frame) => {
+    try {
+      await frame.waitForFunction('document.readyState !== "loading"', undefined, { timeout: PASSWORD_CHECK_TIMEOUT_MS })
+    } catch (error) {
+      if (detachedSubframe(frame)) return
+      throw error
+    }
+    checked.delete(frame)
+  }
   const checkFrame = async (frame: Frame) => {
     let hasPassword: boolean
     // An approved value stops counting as a test password once it is saved as a secret.
@@ -114,19 +124,11 @@ async function checkPasswordFields(page: Page, computer: Computer, passwords?: T
     } catch (error) {
       if (detachedSubframe(frame)) return
       // A page that redirects as it loads replaces the document under this check. Check the new one.
-      if (frame === page.mainFrame() && error instanceof Error && /Execution context was destroyed/.test(error.message)) {
-        // Let the new document finish parsing first: a field it has not reached yet would go unseen.
-        await frame.waitForFunction('document.readyState !== "loading"', undefined, { timeout: PASSWORD_CHECK_TIMEOUT_MS })
-        checked.delete(frame)
-        return
-      }
+      if (error instanceof Error && /Execution context was destroyed/.test(error.message)) return recheck(frame)
       throw error
     }
     // The answer only holds for the site whose approved passwords it was checked against.
-    if (sandboxSite(frame) !== site) {
-      checked.delete(frame)
-      return
-    }
+    if (sandboxSite(frame) !== site) return recheck(frame)
     if (hasPassword) {
       throw new BrowserHandoffRequired("Sign-in is still open. Request a handoff and ask the user to finish or dismiss it.")
     }

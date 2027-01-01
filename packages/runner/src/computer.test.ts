@@ -575,7 +575,7 @@ it("bounds concurrent frame password checks and never snapshots an unchecked pag
   }] })
   assert.equal(ariaSnapshot.mock.callCount(), 1)
 
-  frames = [main, frame(async () => { throw new Error("Execution context was destroyed") })]
+  frames = [main, frame(async () => { throw new Error("Frame was detached") })]
   const refresh = await call("snapshot")
   assert.equal(refresh.isError, true)
   assert.match(JSON.stringify(refresh), /computer\.browser_frame_unavailable/)
@@ -628,6 +628,17 @@ it("bounds concurrent frame password checks and never snapshots an unchecked pag
   assert.deepEqual(await call("snapshot"), signInRequired)
   assert.equal(ariaSnapshot.mock.callCount(), 3)
 
+  // A subframe that navigates mid-check is checked again too.
+  mainCheck = async () => false
+  const subframe = t.mock.fn(async () => {
+    if (subframe.mock.callCount() === 0) throw new Error("locator.evaluateAll: Execution context was destroyed, most likely because of a navigation")
+    return true
+  })
+  frames = [main, frame(subframe)]
+  assert.deepEqual(await call("snapshot"), signInRequired)
+  assert.equal(subframe.mock.callCount(), 2)
+  frames = [main]
+
   // An answer for one sandbox site does not carry over when the page lands on another.
   address = "http://localhost:3000/"
   const moved = t.mock.fn(async () => {
@@ -635,8 +646,10 @@ it("bounds concurrent frame password checks and never snapshots an unchecked pag
     return moved.mock.callCount() === 0 ? false : true
   })
   mainCheck = moved
+  const waits = parsed.mock.callCount()
   assert.deepEqual(await call("snapshot"), signInRequired)
   assert.equal(moved.mock.callCount(), 2)
+  assert.equal(parsed.mock.callCount(), waits + 1)
   assert.equal(ariaSnapshot.mock.callCount(), 3)
 })
 
