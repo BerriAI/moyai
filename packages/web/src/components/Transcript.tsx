@@ -197,8 +197,13 @@ function SharedMedia({ url, kind, filename, text, label = filename }: {
     setFailed(true)
   }
   React.useLayoutEffect(() => {
-    const node = notice.current
-    if (node && was.current !== undefined) place?.current(node, node.getBoundingClientRect().height - was.current)
+    const node = notice.current, before = was.current
+    if (!node || before === undefined) return
+    // Told once: coming back to a conversation that was left for another page runs this again.
+    was.current = undefined
+    const height = node.getBoundingClientRect().height
+    // Failing while the conversation is hidden leaves nothing to measure.
+    if (before && height) place?.current(node, height - before)
   }, [failed, place])
   if (failed) return <span ref={notice} className="management-muted">{kind === "video" ? "Video" : "Image"} unavailable</span>
   return <figure ref={shown} className="generated-image">
@@ -448,7 +453,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   React.useLayoutEffect(() => {
     keepPlace.current = (row, grew) => {
       const node = viewport.current
-      if (!node) return
+      // A hidden conversation has no height to measure against.
+      if (!node?.clientHeight) return
       if (follow.current) return jump()
       const held = getComputedStyle(node).overflowAnchor === "auto"
       // Only a row that ended above the view pushes what is being read. One that reaches into it is being looked at.
