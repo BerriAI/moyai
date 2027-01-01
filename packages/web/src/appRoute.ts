@@ -1,4 +1,5 @@
 import type { BoardScope } from "./components/kanbanState"
+import { navTab } from "./navTab"
 
 const settingsSections = [
   "profile", "session-preferences", "personal-credentials", "usage", "people-and-access", "connections",
@@ -29,10 +30,21 @@ export type AppRoute =
   | ArtifactRoute
   | CustomizationRoute
   | SettingsRoute
+  | PluginRoute
 
-export type NavTab = AppRoute["tab"]
+/** A tab a plugin added to the `nav.tab` slot, at `/plugin/<id>`. */
+export type PluginRoute = { tab: "plugin"; id: string }
 
-export function defaultRoute(tab: NavTab): AppRoute {
+/** The built-in tabs. */
+export type NavTab = Exclude<AppRoute["tab"], "plugin">
+
+/** The id of the `nav.tab` entry a route belongs to. */
+export function routeTabId(route: AppRoute): string {
+  return route.tab === "plugin" ? route.id : route.tab
+}
+
+/** Where a tab opens: `tab` is a built-in tab or the id of one a plugin added. */
+export function defaultRoute(tab: string): AppRoute {
   switch (tab) {
     case "sessions": return { tab, sessionId: null }
     case "board": return { tab, scope: { kind: "all" }, q: "", harnessId: null }
@@ -41,6 +53,7 @@ export function defaultRoute(tab: NavTab): AppRoute {
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "customizations": return { tab, section: "knowledge", q: "" }
     case "settings": return { tab, section: "profile" }
+    default: return { tab: "plugin", id: tab }
   }
 }
 
@@ -122,6 +135,12 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
       return { tab: page, section }
     }
     case "automations": return { tab: page, automationId: decodeSegment(segment), q }
+    case "plugin": {
+      // Its own prefix keeps a plugin's tab clear of every built-in and former address.
+      const id = decodeSegment(segment)
+      if (id && navTab.get(id) && defaultRoute(id).tab === "plugin") return { tab: page, id }
+      break
+    }
     case "artifacts": {
       // Old links picked a section with ?view= and a person with ?owner=; the one list and its from: filter replace them.
       const owner = params.get("owner")
@@ -196,6 +215,7 @@ export function appRouteUrl(
       if (route.scope.kind === "project") params.set("project", route.scope.folderId)
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
       break
+    case "plugin": path += "/" + encodeURIComponent(route.id); break
   }
   if ("q" in route && route.q && !(route.tab === "customizations" && route.section === "skills" && route.skillName)) params.set("q", route.q)
   if (route.tab === "board" && route.harnessId) params.set("harness", route.harnessId)
