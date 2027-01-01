@@ -55,6 +55,15 @@ it("reads every page of a person's own teams, and finds their organizations thro
   assert.equal(fake.paths.filter(path => path === "/v2/user/info").length, 1, "one answer serves every check")
 })
 
+it("keeps a person's teams when the gateway has no organizations to list", async () => {
+  const store = new MemoryStore()
+  const plain = { team_id: "t-plain", team_alias: "plain", organization_id: null }
+  // LiteLLM without the organizations feature answers the list with 403.
+  const fake = gateway(() => ({ user: { user_id: "ana", teams: ["t-plain"] }, teams: [{ teams: [plain], total_pages: 1 }], organizations: undefined }))
+  useGroupSource(store, gatewayGroupSource(config, store, fake.value)!)
+  assert.deepEqual(await sharingGroups(store, "ana", null), { teams: [{ id: "t-plain", name: "plain" }], organizations: [] })
+})
+
 it("names an organization someone is in only through a team, from the service account or from what others saw", async () => {
   const person = () => ({ user: { user_id: "ben", teams: ["t-support"] }, teams: [{ teams: [support], total_pages: 1 }], organizations: [] })
   const names = async (store: MemoryStore, service?: Reply) => {
