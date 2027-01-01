@@ -63,7 +63,7 @@ export default async function setup(moyai) {
 - `moyai.trigger({ id, routes?, start?, stop? })` registers something that starts work without a person asking, such as a schedule or an inbound request. It is the same call the built-in automations plugin uses. A trigger ID can be registered once across all plugins.
 - Nothing a plugin registers takes effect until its setup has finished without an error, and then all of it does or none of it.
 - A trigger's `routes` may only declare routes (`get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `route`), and must do so synchronously. Every route has to be under `/api/plugins/<plugin id>/` with no wildcard, so a plugin cannot take or shadow a path of the server's or of another plugin. A route outside that refuses the plugin.
-- A plugin's routes are under `/api/`, so outside dev mode they need a signed-in Moyai session like the rest of the API. A plugin cannot open an endpoint for callers without one yet.
+- A plugin's routes are under `/api/` and get the same session check as the rest of the API. In the `accounts`, `litellm` and `proxy` sign-in modes that means a signed-in Moyai session; a plugin cannot open an endpoint for callers without one yet. The `dev` and `local` modes are for one person on their own machine and do not check a session on these routes.
 - A trigger whose `start` throws or takes more than 10 seconds is logged and skipped. The server still starts.
 - The hook calls (`moyai.before` and `moyai.after`) are not in the plugin API yet. They arrive with the turn hooks in [#2114](https://github.com/BerriAI/moyai/issues/2114), so a plugin cannot change a turn yet.
 - Setup may be `async` and has 10 seconds to finish.
