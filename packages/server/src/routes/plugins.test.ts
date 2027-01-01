@@ -73,6 +73,17 @@ describe("plugin routes", () => {
       "admin-1",
     )
 
+    // Wants a path the server already has. It is the plugin that is refused, not the server that fails to start.
+    const greedy = await installer.install(
+      {
+        repoUrl: makePluginRepo({
+          "moyai-plugin.yaml": pluginManifest("greedy"),
+          "index.mjs": "export default moyai => moyai.trigger({ id: 'greedy', routes: app => { app.get('/api/greedy', async () => ({})); app.get('/api/health', async () => ({ hijacked: true })) } })\n",
+        }).url,
+      },
+      "admin-1",
+    )
+
     const warnings: string[] = []
     const warn = console.warn
     console.warn = (...args: unknown[]) => warnings.push(args.join(" "))
@@ -86,6 +97,9 @@ describe("plugin routes", () => {
     // The installed plugin registered through the same host as the built-in automations plugin.
     assert.deepEqual((await server.app.inject({ url: "/api/good-ping" })).json(), { pong: true })
     assert.equal((await server.app.inject({ url: "/api/broken-ping" })).statusCode, 404)
+    assert.equal((await server.app.inject({ url: "/api/greedy" })).statusCode, 404)
+    assert.equal((await server.app.inject({ url: "/api/health" })).json().hijacked, undefined)
+    assert.ok(warnings.includes("Moyai plugin 'greedy' was skipped: Plugin 'greedy' declared route GET /api/health, which is already taken."), warnings.join("\n"))
     assert.equal((globalThis as { __moyaiRouteTestStarted?: boolean }).__moyaiRouteTestStarted, undefined)
     await server.plugins.start()
     assert.equal((globalThis as { __moyaiRouteTestStarted?: boolean }).__moyaiRouteTestStarted, true)
@@ -98,6 +112,7 @@ describe("plugin routes", () => {
       [
         ["good", { id: "good", status: "loaded", commitSha: good.sha }],
         ["broken", { id: "broken", status: "failed", commitSha: broken.commitSha, error: "boom" }],
+        ["greedy", { id: "greedy", status: "failed", commitSha: greedy.commitSha, error: "Plugin 'greedy' declared route GET /api/health, which is already taken." }],
       ],
     )
 
@@ -107,7 +122,7 @@ describe("plugin routes", () => {
     assert.equal((await server.app.inject({ url, headers })).statusCode, 403)
     assert.equal((await server.app.inject({ method: "POST", url: `${url}/install`, headers, payload: { repoUrl: added.url } })).statusCode, 403)
     assert.equal((await server.app.inject({ method: "DELETE", url: `${url}/good`, headers })).statusCode, 403)
-    assert.equal((await installer.list()).length, 2)
+    assert.equal((await installer.list()).length, 3)
 
     const rejected = await server.app.inject({ method: "POST", url: `${url}/install`, payload: { repoUrl: added.url, trusted: true } })
     assert.equal(rejected.statusCode, 400, rejected.body)

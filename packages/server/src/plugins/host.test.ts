@@ -52,32 +52,94 @@ describe("plugin host", () => {
     const seen: string[] = []
     const host = createPluginHost(app)
     const kept = host.scope("kept")
-    kept.api.trigger({ id: "ping", routes: routes => { routes.get("/ping", async () => ({ ok: true })) }, start: () => { seen.push("kept") } })
+    kept.api.trigger({
+      id: "ping",
+      routes: routes => {
+        routes.get("/ping", async () => ({ ok: true }))
+        routes.route({ method: ["POST", "PUT"], url: "/ping", handler: async () => ({ wrote: true }) })
+      },
+      start: () => { seen.push("kept") },
+    })
     const dropped = host.scope("dropped")
     dropped.api.trigger({ id: "pong", routes: routes => { routes.get("/pong", async () => ({ ok: true })) }, start: () => { seen.push("dropped") } })
     assert.throws(() => kept.api.trigger({ id: "ping" }), /Plugin 'kept' registered trigger 'ping', which plugin 'kept' already registered\./)
     try {
       await host.start()
       assert.deepEqual(seen, [])
+      assert.equal(app.hasRoute({ method: "GET", url: "/ping" }), false)
       kept.commit()
       await host.start()
       assert.deepEqual(seen, ["kept"])
-      assert.equal((await app.inject({ method: "GET", url: "/ping" })).statusCode, 200)
+      assert.deepEqual((await app.inject({ method: "GET", url: "/ping" })).json(), { ok: true })
+      assert.deepEqual((await app.inject({ method: "PUT", url: "/ping" })).json(), { wrote: true })
       assert.equal((await app.inject({ method: "GET", url: "/pong" })).statusCode, 404)
     } finally {
       await app.close()
     }
   })
 
-  it("commits a scope all or nothing when another plugin took one of its trigger ids meanwhile", async () => {
+  it("commits a scope all or nothing", async () => {
+    const app = Fastify()
+    app.get("/taken", async () => ({ by: "server" }))
     const seen: string[] = []
-    const host = createPluginHost(Fastify())
-    const late = host.scope("late")
-    late.api.trigger({ id: "fresh", start: () => { seen.push("late:fresh") } })
-    late.api.trigger({ id: "cron", start: () => { seen.push("late:cron") } })
-    host.load({ id: "first", register: moyai => moyai.trigger({ id: "cron", start: () => { seen.push("first:cron") } }) })
-    assert.throws(() => late.commit(), /Plugin 'late' registered trigger 'cron', which plugin 'first' already registered\./)
+    const host = createPluginHost(app)
+    const refused = (name: string, routes: NonNullable<Parameters<ReturnType<typeof host.scope>["api"]["trigger"]>[0]["routes"]>, pattern: RegExp) => {
+      const scope = host.scope(name)
+      scope.api.trigger({ id: `${name}-first`, routes: inner => { inner.get(`/${name}/first`, async () => ({})) }, start: () => { seen.push(`${name}-first`) } })
+      scope.api.trigger({ id: `${name}-second`, routes, start: () => { seen.push(`${name}-second`) } })
+      assert.throws(() => scope.commit(), pattern, name)
+    }
+    try {
+      // A routes callback that throws after declaring a route.
+      refused("throws", inner => { inner.get("/throws/second", async () => ({})); throw new Error("boom in routes") }, /boom in routes/)
+      // A route the server already has, and the same route declared twice.
+      refused("clash", inner => { inner.get("/taken", async () => ({ by: "plugin" })) }, /Plugin 'clash' declared route GET \/taken, which is already taken\./)
+      refused("twice", inner => { inner.post("/twice/x", async () => ({})); inner.post("/twice/x", async () => ({})) }, /declared route POST \/twice\/x, which is already taken/)
+      // Anything other than declaring a route.
+      refused("hooks", inner => { inner.addHook("onRequest", async () => {}) }, /Trigger 'hooks-second' used app\.addHook/)
+      // A trigger id another plugin took between registering and committing.
+      const late = host.scope("late")
+      late.api.trigger({ id: "late-first", routes: inner => { inner.get("/late/first", async () => ({})) }, start: () => { seen.push("late-first") } })
+      late.api.trigger({ id: "cron" })
+      host.load({ id: "builtin", register: moyai => moyai.trigger({ id: "cron", start: () => { seen.push("builtin:cron") } }) })
+      assert.throws(() => late.commit(), /Plugin 'late' registered trigger 'cron', which plugin 'builtin' already registered\./)
+
+      await host.start()
+      assert.deepEqual(seen, ["builtin:cron"])
+      for (const url of ["/throws/first", "/throws/second", "/clash/first", "/twice/first", "/twice/x", "/hooks/first", "/late/first"]) {
+        assert.equal((await app.inject({ method: url === "/twice/x" ? "POST" : "GET", url })).statusCode, 404, url)
+      }
+      assert.deepEqual((await app.inject({ method: "GET", url: "/taken" })).json(), { by: "server" })
+      // None of the refused plugins kept a trigger id: another plugin can still use them.
+      host.load({ id: "reuse", register: moyai => moyai.trigger({ id: "throws-first" }) })
+    } finally {
+      await app.close()
+    }
+  })
+
+  it("logs and skips a scoped trigger that fails to start or stop, and still runs the others", async () => {
+    const seen: string[] = []
+    const logs: string[] = []
+    const host = createPluginHost(Fastify(), { startTimeoutMs: 50, log: message => logs.push(message) })
+    const scope = host.scope("flaky")
+    scope.api.trigger({ id: "throws", start: () => { throw new Error("no start") }, stop: () => { throw new Error("no stop") } })
+    scope.api.trigger({ id: "hangs", start: () => new Promise(() => {}) })
+    scope.api.trigger({ id: "fine", start: async () => { seen.push("start:fine") }, stop: () => { seen.push("stop:fine") } })
+    scope.commit()
+    host.load({ id: "builtin", register: moyai => moyai.trigger({ id: "cron", start: () => { seen.push("start:cron") }, stop: () => { seen.push("stop:cron") } }) })
     await host.start()
-    assert.deepEqual(seen, ["first:cron"])
+    host.stop()
+    assert.deepEqual(seen, ["start:fine", "start:cron", "stop:fine", "stop:cron"])
+    assert.deepEqual(logs, [
+      "Plugin 'flaky' trigger 'throws' did not start: no start",
+      "Plugin 'flaky' trigger 'hangs' did not start: it did not finish within 50 ms",
+      "Plugin 'flaky' trigger 'throws' did not stop: no stop",
+    ])
+  })
+
+  it("still lets a first-party trigger's start failure stop the server from starting", async () => {
+    const host = createPluginHost(Fastify())
+    host.load({ id: "builtin", register: moyai => moyai.trigger({ id: "cron", start: () => { throw new Error("cron is broken") } }) })
+    await assert.rejects(host.start(), /cron is broken/)
   })
 })

@@ -442,14 +442,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   // Features register through the plugin host. Automations ship with the server and load by default.
   const plugins = createPluginHost(app)
   plugins.load(automations)
-  // Plugins an admin installed from Git register through the same host. There are none unless the operator set
-  // MOYAI_PLUGIN_SOURCES. A broken one is skipped and reported, never fatal, and registers nothing.
-  const installedPlugins = new InstalledPlugins(store, {
-    allowSource: deps.allowPluginSource ?? (repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl)),
-    apiFor: plugin => plugins.scope(plugin.id),
-  })
-  await installedPlugins.loadAll()
-  registerPluginRoutes(app, config, installedPlugins)
   registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {
@@ -547,6 +539,16 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (existsSync(staticDir)) {
     await registerStaticWeb(app, staticDir, config.previewDomain, mainPool && new PostgresWebAssets(mainPool))
   }
+
+  // Plugins an admin installed from Git register through the same host as the built-in ones. There are none unless
+  // the operator set MOYAI_PLUGIN_SOURCES. They load last, after every route of the server's own, so a plugin that
+  // wants a path the server has is the one refused. A broken plugin is skipped and reported, never fatal.
+  const installedPlugins = new InstalledPlugins(store, {
+    allowSource: deps.allowPluginSource ?? (repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl)),
+    apiFor: plugin => plugins.scope(plugin.id),
+  })
+  registerPluginRoutes(app, config, installedPlugins)
+  await installedPlugins.loadAll()
 
   let closing: Promise<void> | undefined
   async function close() {

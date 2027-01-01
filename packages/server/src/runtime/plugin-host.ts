@@ -54,7 +54,9 @@ export function pluginGitEnv(env: NodeJS.ProcessEnv = process.env): Record<strin
   }
 }
 
-const InstalledPluginsSchema = z.object({ plugins: z.array(InstalledMoyaiPluginSchema) })
+// `revision` goes up on every install and removal and is kept when the list empties, so a change made
+// while an install was fetching is always seen, including an install that was removed again.
+const InstalledPluginsSchema = z.object({ plugins: z.array(InstalledMoyaiPluginSchema), revision: z.number().int().nonnegative().default(0) })
 
 export interface PluginHostOptions {
   sdkVersion?: string
@@ -101,7 +103,7 @@ export class PluginHost {
   }
 
   async list(): Promise<InstalledMoyaiPlugin[]> {
-    return this.read(this.store)
+    return (await this.readState(this.store)).plugins
   }
 
   /** Checks the plugin and pins its commit. It does not run the plugin's code. */
@@ -113,7 +115,7 @@ export class PluginHost {
         { statusCode: 403 },
       )
     }
-    const before = await this.list()
+    const before = (await this.readState(this.store)).revision
     const loaded = await this.loader.loadMoyaiPlugin(input)
     // The loader can rewrite the URL it was given. The one that is stored and fetched at start is checked too.
     if (!this.allowSource(loaded.repoUrl)) {
@@ -125,7 +127,7 @@ export class PluginHost {
       throw Object.assign(new Error("Plugins can only be installed from repositories with 40-character (SHA-1) commit IDs."), { statusCode: 400 })
     }
     return this.store.withSettingLock(MOYAI_PLUGINS_SETTING_KEY, async tx => {
-      const plugins = await this.read(tx)
+      const { plugins, revision } = await this.readState(tx)
       const index = plugins.findIndex(plugin => plugin.id === loaded.manifest.id)
       const existing = index >= 0 ? plugins[index] : undefined
       if (existing && repoKey(existing.repoUrl) !== repoKey(loaded.repoUrl)) {
@@ -134,10 +136,9 @@ export class PluginHost {
           { statusCode: 409 },
         )
       }
-      // The fetch ran outside the lock. If this plugin was installed, moved or removed meanwhile, that change wins.
-      const seen = before.find(plugin => plugin.id === loaded.manifest.id)?.updatedAt ?? null
-      if ((existing?.updatedAt ?? null) !== seen) {
-        throw Object.assign(new Error(`Plugin '${loaded.manifest.id}' changed while it was being installed. Try again.`), { statusCode: 409 })
+      // The fetch ran outside the lock. If anything was installed or removed meanwhile, that change wins.
+      if (revision !== before) {
+        throw Object.assign(new Error(`The installed plugins changed while '${loaded.manifest.id}' was being installed. Try again.`), { statusCode: 409 })
       }
       const now = new Date().toISOString()
       const plugin: InstalledMoyaiPlugin = {
@@ -157,7 +158,7 @@ export class PluginHost {
       }
       if (existing) plugins[index] = plugin
       else plugins.push(plugin)
-      await tx.putSetting(MOYAI_PLUGINS_SETTING_KEY, { plugins })
+      await tx.putSetting(MOYAI_PLUGINS_SETTING_KEY, { plugins, revision: revision + 1 })
       return plugin
     })
   }
@@ -165,11 +166,11 @@ export class PluginHost {
   /** Removes the plugin and returns its record, or null when it was not installed. */
   async remove(id: string): Promise<InstalledMoyaiPlugin | null> {
     return this.store.withSettingLock(MOYAI_PLUGINS_SETTING_KEY, async tx => {
-      const plugins = await this.read(tx)
+      const { plugins, revision } = await this.readState(tx)
       const removed = plugins.find(plugin => plugin.id === id)
       if (!removed) return null
       const remaining = plugins.filter(plugin => plugin !== removed)
-      await tx.putSetting(MOYAI_PLUGINS_SETTING_KEY, remaining.length > 0 ? { plugins: remaining } : null)
+      await tx.putSetting(MOYAI_PLUGINS_SETTING_KEY, { plugins: remaining, revision: revision + 1 })
       return removed
     })
   }
@@ -262,9 +263,9 @@ export class PluginHost {
     await scope.commit?.()
   }
 
-  private async read(store: Store): Promise<InstalledMoyaiPlugin[]> {
+  private async readState(store: Store): Promise<z.infer<typeof InstalledPluginsSchema>> {
     const stored = await store.getSetting(MOYAI_PLUGINS_SETTING_KEY)
-    return stored ? InstalledPluginsSchema.parse(stored.value).plugins : []
+    return stored ? InstalledPluginsSchema.parse(stored.value) : { plugins: [], revision: 0 }
   }
 
   private requireSdk(loaded: LoadedGitMoyaiPlugin): void {
