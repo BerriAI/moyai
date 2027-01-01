@@ -73,3 +73,72 @@ test("no rule with :has() ends in a part that fits any element", () => {
   })
   assert.deepEqual(unkeyed, [])
 })
+
+/** Every block of declarations in the app's stylesheets, with its full selector (nesting written out). Strings are blanked. */
+function styleRules() {
+  const rules: Array<{ file: string; selectors: string[]; media: string; declarations: Map<string, string> }> = []
+  const files = ["../src", "../ui"].flatMap(root => readdirSync(new URL(root, import.meta.url), { recursive: true, encoding: "utf8" })
+    .filter(name => name.endsWith(".css")).map(name => `${root}/${name}`))
+  for (const file of files) {
+    const css = readFileSync(new URL(file, import.meta.url), "utf8").replace(/\/\*[^]*?\*\//g, "").replace(/"[^"]*"|'[^']*'/g, '""')
+    const open: Array<{ selectors?: string[]; media: string; declarations: Map<string, string> }> = []
+    let text = ""
+    for (const char of css) {
+      if (char === "{") {
+        const prelude = text.trim()
+        const parent = open.at(-1)
+        const inside = parent?.selectors ?? [""]
+        open.push(prelude.startsWith("@")
+          ? { selectors: parent?.selectors, media: `${parent?.media ?? ""} ${prelude}`, declarations: new Map() }
+          : { media: parent?.media ?? "", declarations: new Map(), selectors: inside.flatMap(outer => prelude.split(",").map(part =>
+            part.includes("&") ? part.trim().replaceAll("&", outer) : `${outer} ${part.trim()}`.trim())) })
+        text = ""
+      } else if (char === ";" || char === "}") {
+        const [name, ...value] = text.split(":")
+        if (value.length) open.at(-1)?.declarations.set(name.trim(), value.join(":").trim())
+        text = ""
+        if (char === "}") {
+          const rule = open.pop()
+          if (rule?.selectors && rule.declarations.size) rules.push({ file, selectors: rule.selectors, media: rule.media, declarations: rule.declarations })
+        }
+      } else text += char
+    }
+  }
+  return rules
+}
+const pseudoElement = /::?(before|after)$/
+
+// Safari works out a ::before and an ::after style for every element that a rule for them matches, whether or not
+// either is drawn. Rules matching all of them took over a third of the time of every restyle of a long conversation.
+test("no rule is written for the ::before or ::after of every element", () => {
+  const rules = styleRules()
+  assert.ok(rules.length > 1000, "reads the app's stylesheets")
+  // Alone or under any ancestor. After a child or sibling combinator it only reaches the elements named before it.
+  const universal = rules.flatMap(rule => rule.selectors.filter(selector => /(^|\s)\*?::?(before|after)$/.test(selector.replace(/\s*([>+~])\s*/g, "$1")))
+    .map(selector => `${rule.file}: ${selector}`))
+  assert.deepEqual(universal, [])
+  const reset = rules.find(rule => rule.file.endsWith("/style.css") && rule.selectors.includes("*") && rule.declarations.has("box-sizing"))
+  assert.equal(reset?.declarations.get("box-sizing"), "border-box", "elements keep the border-box reset")
+})
+
+test("pseudo-elements carry what the reset for every element no longer gives them", () => {
+  const rules = styleRules()
+  const drawn = rules.filter(rule => rule.selectors.some(selector => pseudoElement.test(selector)))
+  assert.ok(drawn.length > 10, "finds the pseudo-element rules")
+  // With a border or padding and a size, the box is only the stated size when it is a border box. Checked block by block.
+  const sized = drawn.filter(rule => {
+    const names = [...rule.declarations].filter(([, value]) => !/^(none|0[a-z%]*(\s+0[a-z%]*)*)$/.test(value)).map(([name]) => name)
+    return names.some(name => /^((min-|max-)?(width|height|inline-size|block-size)|flex|flex-basis)$/.test(name))
+      && names.some(name => /^(border(-(top|right|bottom|left|block|inline)(-(start|end))?)?(-width)?|padding(-.+)?)$/.test(name))
+  })
+  assert.ok(sized.some(rule => rule.selectors.includes(".details-harness::after")), "finds the status dot on a child session's harness")
+  for (const rule of sized) assert.equal(rule.declarations.get("box-sizing"), "border-box", `${rule.file}: ${rule.selectors.join(", ")}`)
+  // One that moves is named where reduced motion stops everything else.
+  const still = rules.find(rule => rule.file.endsWith("/style.css") && /prefers-reduced-motion:\s*reduce/.test(rule.media) && rule.declarations.get("animation") === "none !important")
+  assert.ok(still?.selectors.includes("*"), "style.css stops motion for every element")
+  assert.equal(still?.declarations.get("transition"), "none !important")
+  const moving = drawn.filter(rule => [...rule.declarations].some(([name, value]) => /^(animation|animation-name|transition|transition-property)$/.test(name) && !value.startsWith("none")))
+    .flatMap(rule => rule.selectors.filter(selector => pseudoElement.test(selector)).map(selector => selector.split(/[\s>+~]/).at(-1)!))
+  assert.ok(moving.includes(".talk-orb::before"), "finds the moving highlights of the Talk orb")
+  for (const selector of moving) assert.ok(still?.selectors.includes(selector), `reduced motion stops ${selector}`)
+})

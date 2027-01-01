@@ -115,6 +115,11 @@ export function registerProxyOriginProtection(app: FastifyInstance, config: AppC
   })
 }
 
+/** Browser routes of a connector's sign-in. Both check the signed-in user themselves and answer with a page. */
+const CONNECTOR_SIGN_IN_PATHS = new Set([
+  "/api/integrations/connectors/:serverId/oauth/start", "/api/integrations/connectors/oauth/callback",
+])
+
 export function registerProxyApiAuthentication(
   app: FastifyInstance, config: AppConfig, authenticate: Authenticator, login?: SessionLogin,
   limitAnonymous?: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>,
@@ -158,6 +163,9 @@ export function registerProxyApiAuthentication(
     const user = actingUser(request) ?? await authenticate(request)
     if (user) verifiedUsers.set(request, user)
     else {
+      // A person lands on these two in a browser window, so they render their own signed-out page. The
+      // rate limit hook that runs next counts the request, so it is not counted here as well.
+      if (request.method === "GET" && CONNECTOR_SIGN_IN_PATHS.has(path)) return
       await limitAnonymous?.(request, reply)
       if (!reply.sent) return reply.status(401).send({ error: "Not authenticated" })
     }

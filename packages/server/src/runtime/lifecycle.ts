@@ -95,6 +95,7 @@ import { learnsFromTurn, voicePrompt } from "./voice.js"
 import { BotPolicy, botStore } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
+import { afterTurn, beforeTurn, steeringAllowed, type TurnHooks } from "./turn-hooks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import {
   assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses, readHarnessPolicy,
@@ -349,7 +350,7 @@ function checkpointSkipReason(error: unknown): string | undefined {
 
 const transcriptKinds: readonly SessionEventKind[] = [
   "generated_image", "shared_file", "gateway_artifact",
-  "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "tool_call", "tool_result",
+  "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "talk_turn", "tool_call", "tool_result",
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
 const handoffKinds: readonly SessionEventKind[] = [
@@ -534,6 +535,8 @@ export class SessionOrchestrator {
   readonly git: GitRouter
   /** Set by a chat surface to mark merged PRs in their session's conversation. */
   onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
+  /** Runs before("turn") and after("turn") hooks. Unset, turns behave as if no hook exists. */
+  turnHooks?: TurnHooks
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
   readonly goals: GoalManager
@@ -1035,7 +1038,7 @@ export class SessionOrchestrator {
     }
   }
 
-  private async emitEvent(
+  async emitEvent(
     sessionId: string,
     runId: string | null,
     kind: SessionEventKind,
@@ -1598,11 +1601,11 @@ export class SessionOrchestrator {
         // A running run with no trace was claimed pre-execution and never
         // started, so its pickup is still the execution start.
         await tx.updateRun(run.id, { status: "running", ...((run.status === "queued" || !run.traceId) && { executingAt: new Date().toISOString() }) })
-        // A message queued behind another turn cleared needsYou when it was sent, but that turn may have set it again.
+        // A message queued behind another turn cleared needsYou and nextSteps when it was sent, but that turn may have set them again.
         const answered = run.status === "queued" && (await tx.turnStart(session.id, run.id))?.userAuthored === true
         await tx.updateSession(session.id, {
           status: session.sandboxId ? "running" : "allocating",
-          ...(answered && { needsYou: null }),
+          ...(answered && { needsYou: null, nextSteps: null }),
           ...(session.status === "checkpointing" && { checkpointStartedAt: null }),
         })
         if (run.status === "queued") await this.record(tx, session.id, run.id, "status", { status: "running" })
@@ -1812,7 +1815,7 @@ export class SessionOrchestrator {
   }
 
   async steerTurn(input: Direction) {
-    return steer(this.store, this.box, input, async (session, runId) => {
+    return steer(this.store, this.box, { ...input, turnHooks: this.turnHooks }, async (session, runId) => {
       const key = this.steeringKey(session, runId)
       if (!key) return
       const { endpoint, headers } = await this.runner(session)
@@ -1840,7 +1843,7 @@ export class SessionOrchestrator {
     if (effort !== (turn.run.reasoningEffort ?? null) || effort !== (session.reasoningEffort ?? null)) return
     const outcome = await steer(
       this.store, this.box,
-      { ...params, initiatorUserId: params.userId, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id },
+      { ...params, initiatorUserId: params.userId, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id, turnHooks: this.turnHooks },
       async (session, runId) => {
         const key = this.steeringKey(session, runId)
         if (!key) return
@@ -2214,6 +2217,7 @@ export class SessionOrchestrator {
     const nativeEnv = usesExistingHarness(this.config, run.harnessId) ? this.localHarnessEnv : undefined
     if (nativeEnv) for (const [key, value] of Object.entries(nativeEnv)) if (/KEY|TOKEN|SECRET|PASSWORD/.test(key)) secrets.push(value)
     const userId = await runPrincipal(this.store, run)
+    const hooked = await beforeTurn(this.turnHooks, run)
     const { teamId, interactive } = actor
     const { history, mentions, before, source, uploads, delegateMcp, agentStarted } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
@@ -2264,7 +2268,7 @@ export class SessionOrchestrator {
           connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : inheritedMcp || delegatedAutomation ? "inherited" : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
-        this.buildHarnessHandoff(session, run, before)),
+        this.buildHarnessHandoff(session, hooked.run, before)),
       !session.unpersonalized && (interactive || taskMcp || (policy && userId)) && (policy || !session.botId)
         ? withPreSubmitSpan("build_request.knowledge_access", () =>
           knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined))
@@ -2447,7 +2451,7 @@ export class SessionOrchestrator {
         revision: access.gatewayMcpToken ? access.gatewayRevision : undefined,
       }) : undefined
     if (orchestration) secrets.push(orchestration.token)
-    const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
+    const peerAcp = userId && steeringAllowed(this.turnHooks) ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.allowsTestServices ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
@@ -2518,7 +2522,7 @@ export class SessionOrchestrator {
           ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them. Include a one-line description of the job whenever it changes. When they ask for something on a schedule, use create_automation, not schedule_task, so it shows on their Automations page."
           : undefined,
         await this.botOutcomePrompt(session, run, policy?.isPrivateChat === true && userId === session.userId),
-        accessHint, cloudAccessHint, handoffHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
+        accessHint, cloudAccessHint, handoffHint, pendingHint, connectorHint, session.workspaceRestartNotice, hooked.instructions, handoff.prompt,
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, harnessSettings: await harnessSettingsFor(this.store, harness.id),
@@ -2614,8 +2618,7 @@ export class SessionOrchestrator {
         span.end()
       }
     }
-    if (store instanceof PostgresStore) store.afterCommit(record)
-    else record()
+    store.afterCommit(record)
   }
 
   private async finishRun(store: Store, ...[run, status, text, {
@@ -2624,15 +2627,11 @@ export class SessionOrchestrator {
     const { sessionId } = run
     const failed = status === "failed"
     const adapter = failed ? acpSetupTimeoutAdapter(text) : undefined
-    if (adapter) {
-      // Count only a finalization that commits, so a rolled-back and retried run is counted once.
-      const record = () => {
-        getMoyaiMetrics().acpSetupTimeouts.add(1, { harness: run.harnessId, adapter })
-        console.warn(`ACP adapter setup timed out: sessionId=${sessionId} runId=${run.id} harness=${run.harnessId} adapter=${adapter}`)
-      }
-      if (store instanceof PostgresStore) store.afterCommit(record)
-      else record()
-    }
+    // Count only a finalization that commits, so a rolled-back and retried run is counted once.
+    if (adapter) store.afterCommit(() => {
+      getMoyaiMetrics().acpSetupTimeouts.add(1, { harness: run.harnessId, adapter })
+      console.warn(`ACP adapter setup timed out: sessionId=${sessionId} runId=${run.id} harness=${run.harnessId} adapter=${adapter}`)
+    })
     const terminal = status === "completed"
       ? await store.appendEvent(sessionId, run.id, "assistant_message", {
         text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
@@ -2677,6 +2676,7 @@ export class SessionOrchestrator {
     // e.g. an ACP setup timeout surfaced through a runner error event.
     const classified = failed ? classifyTerminalFailure(text) : undefined
     this.recordRunOutcome(store, run, status, failed ? (classified !== "unknown" ? classified : failureReason) : undefined, inAttempt)
+    afterTurn(this.turnHooks, store, run, status, text)
     return queued
   }
 

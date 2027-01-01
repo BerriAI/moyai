@@ -70,7 +70,7 @@
 .workspace-status.status-deleted { color: var(--ui-danger); background: color-mix(in srgb, var(--ui-danger) 16%, transparent); }
 .workspace-status.status-renamed { color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 16%, transparent); }
 
-.workspace-diff, .workspace-code {
+.workspace-diff {
   font-family: var(--ui-font-mono); font-size: 12px; line-height: 20px;
   background: color-mix(in srgb, var(--ui-canvas) 97%, var(--ui-foreground));
   border-radius: var(--ui-radius);
@@ -78,7 +78,7 @@
 }
 .diff-hunk { color: color-mix(in srgb, var(--ui-foreground) 50%, transparent); background: color-mix(in srgb, var(--ui-canvas) 92%, var(--ui-foreground)); min-height: 24px; padding: 2px 12px; font-family: var(--ui-font); font-size: 11px; white-space: pre; }
 
-.diff-line, .code-line { display: flex; white-space: pre; min-width: fit-content; }
+.diff-line { display: flex; white-space: pre; min-width: fit-content; }
 .diff-gutter {
   flex: none; inline-size: 34px; padding-right: 8px; text-align: right;
   color: var(--ui-muted); user-select: none;
@@ -108,8 +108,6 @@
 .workspace-entry code { font-size: 12px; overflow-wrap: anywhere; }
 .workspace-entry svg { flex: none; color: var(--ui-muted); }
 .workspace-entry-size { margin-left: auto; color: var(--ui-muted); font-size: 12px; white-space: nowrap; }
-
-.workspace-file-meta { color: var(--ui-muted); padding: 0 2px 8px; }
 
 @container conversation (width < 740px) {
   .workspace-panel { border: 0; }

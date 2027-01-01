@@ -482,7 +482,7 @@ describe("built web delivery", () => {
     for (const url of [
       "/board?view=attention", "/bots", "/automations?filter=paused", "/skills", "/integrations?tab=triggers",
       "/connectors?q=tickets", "/settings/automation-triggers", "/connections", "/settings/connections?provider=github&view=account",
-      "/settings/harnesses", "/sessions/", "/sessions/sess.with%2Fslash.1", "/skills/v1.0-helper", "/sessions/sess.gz",
+      "/settings/harnesses", "/sessions/", "/sessions/sess.with%2Fslash.1", "/skills/v1.0-helper", "/sessions/sess.gz", "/plugin/report.v2",
     ]) {
       const response = await server.app.inject({ url })
       assert.equal(response.statusCode, 200, url)

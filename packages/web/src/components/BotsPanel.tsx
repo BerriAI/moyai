@@ -1,4 +1,5 @@
 import React from "react"
+import { useQuery } from "@tanstack/react-query"
 import { ArrowUpRight, ChevronRight, LoaderCircle, Plus, Search } from "lucide-react"
 import type { Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -18,18 +19,40 @@ const lastBotKey = "moyai.last-bot"
 export function rememberBot(id: string) {
   try { localStorage.setItem(lastBotKey, id) } catch { /* Bots then opens the first one. */ }
 }
+/** An archived or removed bot stops being where Bots opens. */
+export function forgetBot(id: string) {
+  try { if (localStorage.getItem(lastBotKey) === id) localStorage.removeItem(lastBotKey) } catch { /* Bots then checks the list first. */ }
+}
 function lastBot() {
   try { return localStorage.getItem(lastBotKey) } catch { return null }
+}
+
+export const botsKey = ["bots"]
+/**
+ * Every bot the signed-in person can use. Bots, the left bar and an open chat all read this one list,
+ * so they share a request and each shows what the last one loaded while it reads again.
+ * A list read in the last ten seconds is not read again only because another of them came on screen.
+ * A change made here, a turn ending and opening a bot's settings still read it at once.
+ */
+export function useBotList(enabled = true) {
+  return useQuery({ queryKey: botsKey, queryFn: () => api.listBots(), enabled, staleTime: 10_000 })
 }
 
 /** Opens a session, with a message ready to send when a new bot starts from an example. */
 type OpenSession = (id: string, draft?: string) => void
 
-function useBotChat(onOpenSession: OpenSession) {
+function useBotChat(onOpenSession: OpenSession, sessions: Session[] = []) {
   const [error, setError] = React.useState("")
   const [opening, setOpening] = React.useState<string>()
   const open = async (bot: Bot, draft?: string) => {
     if (opening) return
+    const known = botChat(bot.id, sessions)
+    if (known) {
+      // The session list already holds this chat, so it opens without asking for it. The open chat asks if its bot was renamed.
+      setError("")
+      onOpenSession(known.id, draft)
+      return
+    }
     setOpening(bot.id)
     setError("")
     try {
@@ -42,24 +65,9 @@ function useBotChat(onOpenSession: OpenSession) {
 }
 
 function useBots() {
-  const [data, setData] = React.useState<{ bots: Bot[] }>()
-  const [error, setError] = React.useState("")
-  const revision = React.useRef(0)
-  const load = React.useCallback(async () => {
-    const request = ++revision.current
-    try {
-      const { bots } = await api.listBots()
-      if (request !== revision.current) return
-      setData({ bots })
-      setError("")
-    } catch (cause) { if (request === revision.current) setError(errorMessage(cause)) }
-  }, [])
-  React.useEffect(() => {
-    void load()
-    window.addEventListener("moyai:bots-updated", load)
-    return () => { revision.current++; window.removeEventListener("moyai:bots-updated", load) }
-  }, [load])
-  return { ...data, error, load }
+  const { data, error, refetch } = useBotList()
+  const load = React.useCallback(async () => { await refetch() }, [refetch])
+  return { bots: data?.bots, error: error ? errorMessage(error) : "", load }
 }
 
 /** Archived bots, only when there are some. Their old chats still open without restoring them. */
@@ -94,22 +102,33 @@ export function BotsHome({ accountId, sessions, toolsEnabled, onOpenSession }: {
 }) {
   const { bots, error, load } = useBots()
   const [creating, setCreating] = React.useState<{ example?: BotExample }>()
-  const redirect = useBotChat(id => onOpenSession(id, { replace: true }))
+  const redirect = useBotChat(id => onOpenSession(id, { replace: true }), sessions)
   const created = useBotChat((id, draft) => onOpenSession(id, { draft }))
   const enabled = bots?.filter(bot => bot.enabled)
   const last = lastBot()
   const target = enabled?.find(bot => bot.id === last) ?? enabled?.find(bot => bot.ownerId === accountId) ?? enabled?.[0]
+  // Before the list has loaded, the last bot's chat in the session list is where Bots is going, so it opens without waiting.
+  const ahead = !bots && !error && last ? botChat(last, sessions) : undefined
   const tried = React.useRef<string>(undefined)
+  const left = React.useRef(false)
+  // The list read again is often the same list, which draws nothing, so Retry asks for the draw that opens the chat.
+  const [, retried] = React.useReducer((count: number) => count + 1, 0)
   const { open } = redirect
   React.useEffect(() => {
-    // Making a first bot opens its chat itself, and one failed open waits for Retry.
-    if (!target || creating || tried.current === target.id) return
+    // Making a first bot opens its chat itself, and one failed open waits for Retry. A chat opened ahead of the list is not opened twice.
+    if (creating || left.current) return
+    if (ahead) {
+      left.current = true
+      onOpenSession(ahead.id, { replace: true })
+      return
+    }
+    if (!target || tried.current === target.id) return
     tried.current = target.id
     void open(target)
   })
   const failure = error || redirect.error
   if (failure) return <div className="management-panel"><div className="panel-content"><ErrorNotice>{failure}
-    <Button variant="ghost" size="sm" onClick={() => { tried.current = undefined; void load() }}>Retry</Button></ErrorNotice></div></div>
+    <Button variant="ghost" size="sm" onClick={() => { tried.current = undefined; retried(); void load() }}>Retry</Button></ErrorNotice></div></div>
   if (!bots || (target && !creating)) return <p className="loading-session" role="status">Opening bots…</p>
   return <section className="home"><div className="home-content first-bot">
     <h1>What should your first bot do?</h1>
@@ -186,7 +205,7 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
   const [actionError, setActionError] = React.useState("")
   const [creating, setCreating] = React.useState(false)
   const [search, setSearch] = React.useState<string>()
-  const chat = useBotChat(onOpenSession)
+  const chat = useBotChat(onOpenSession, sessions)
   const term = search?.trim().toLowerCase() ?? ""
   const phone = usePhone()
   // On a phone the menu scrolls as a whole and keeps its own place. A search is another list.

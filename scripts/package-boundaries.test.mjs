@@ -28,7 +28,7 @@ test("@moyai/core and @moyai/durable import no app or plugin code", () => {
 test("imports that point down are allowed", () => {
   assert.deepEqual(
     violationsFor({
-      "packages/core/src/index.ts": 'import { readFile } from "node:fs/promises"\nimport { z } from "zod"\nimport type { Run } from "@moyai/shared"\nexport * from "./run.js"\nexport const fs = await import("node:fs")\nexport const load = () => import(`./run.js`)\n',
+      "packages/core/src/index.ts": 'import { readFile } from "node:fs/promises"\nimport { z } from "zod"\nexport * from "./run.js"\nexport const fs = await import("node:fs")\nexport const load = () => import(`./run.js`)\n',
       "packages/core/src/names.ts": 'export const name = "createRequire"\nexport const registry = { require: (id: string) => id }\nexport const pick = (id: string) => registry.require(id)\nexport const text = await import("./run.js?raw")\n',
       "packages/core/src/types.ts": '/// <reference path="run.ts" />\n/// <reference types="node" />\nexport {}\n',
       "packages/core/src/run.ts": "export {}\n",
@@ -41,6 +41,11 @@ test("imports that point down are allowed", () => {
 
 const forbidden = {
   "core importing durable": ["packages/core/src/index.ts", 'import { sessions } from "@moyai/durable"\n'],
+  "core importing shared": ["packages/core/src/index.ts", 'import { DEFAULT_HARNESSES } from "@moyai/shared"\n'],
+  "core importing a type from shared": ["packages/core/src/index.ts", 'import type { Run } from "@moyai/shared"\n'],
+  "core importing a shared subpath": ["packages/core/src/index.ts", 'export * from "@moyai/shared/mcp-http"\n'],
+  "core importing the runner": ["packages/core/src/index.ts", 'import "@moyai/runner"\n'],
+  "shared listed as a core dependency": ["packages/core/package.json", JSON.stringify({ dependencies: { "@moyai/shared": "*" } })],
   "core importing the server": ["packages/core/src/index.ts", 'import "@moyai/server"\n'],
   "durable importing the web app": ["packages/durable/src/index.ts", 'export * from "@moyai/web"\n'],
   "durable importing the Slack SDK": ["packages/durable/src/deep/file.ts", 'import { WebClient } from "@slack/web-api"\n'],

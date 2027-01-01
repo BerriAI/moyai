@@ -1,16 +1,27 @@
+import React from "react"
 import { ChevronRight } from "lucide-react"
 import type { Session } from "@moyai/shared"
-import { historyRows, needsYou, shortTime, workingFamilies } from "./SessionHistory"
+import { historyRows, needsYou, personalSessions, shortTime, workingFamilies } from "./SessionHistory"
 
 const SHOWN = 2
+const noSlack: ReadonlySet<string> = new Set()
 
-/** What needs the user and what is running, above the composer on a phone, where the session list is behind the menu. */
+/**
+ * What needs the user and what is running, above the composer on a phone, where the session list is behind the menu.
+ * Takes every session and leaves out the ones that belong to a bot.
+ */
 export function HomeActivity({ sessions, onOpen, onOpenMenu }: {
   sessions: Session[]; onOpen(id: string): void; onOpenMenu(group: string): void
 }) {
   const last = (session: Session) => new Date(session.lastUserMessage?.at ?? session.createdAt)
-  const asking = sessions.filter(needsYou).sort((a, b) => last(b).getTime() - last(a).getTime())
-  const working = workingFamilies(historyRows(sessions, new Set())).length
+  // Home stays mounted behind Settings and Customizations, where every letter typed in a search box draws the app
+  // again. Building a row for every session is most of that work, so it is redone only when the list changes.
+  const { personal, rows } = React.useMemo(() => {
+    const personal = personalSessions(sessions)
+    return { personal, rows: historyRows(personal, noSlack) }
+  }, [sessions])
+  const asking = personal.filter(needsYou).sort((a, b) => last(b).getTime() - last(a).getTime())
+  const working = workingFamilies(rows).length
   if (!asking.length && !working) return null
   return <section className="home-activity" aria-label="Your sessions">
     {asking.length > 0 && <h2>Needs you</h2>}
