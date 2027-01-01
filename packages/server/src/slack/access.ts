@@ -72,6 +72,8 @@ const updateInstructions = "The exception to skipping progress updates is send_u
 export const withoutBroadcasts = (text: string) =>
   text.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
 const originOnly = () => new SlackAccessDenied("destination_mismatch", "Reply in the originating Slack conversation.")
+const botAbsent = () =>
+  new SlackAccessDenied("bot_not_in_channel", "This bot isn’t in that Slack channel. Ask its owner to add it, then try again.")
 const roomDenied = (room: SlackRoomDenial) =>
   new SlackAccessDenied("channel_access_denied", "Slack access is no longer available for this turn.", room)
 
@@ -377,7 +379,7 @@ export class SlackToolAccess {
         if (error.data.error === "channel_not_found") return false
         throw error
       })
-      if (!joined) throw new SlackAccessDenied("bot_not_in_channel", "This bot isn’t in that Slack channel. Ask its owner to add it, then try again.")
+      if (!joined) throw botAbsent()
     } }
   }
 
@@ -396,7 +398,9 @@ export class SlackToolAccess {
       if (!this.grant.botId || !missingMembership(error)) throw error
       const app = await this.botApp().catch(() => undefined)
       if (!app) throw error
+      // Neither app is in the channel: say what fixes it.
       const room = await memberRoom(app.client, channel, this.requesterIds, publicOnly ? this.binding.workspaceId : undefined)
+        .catch(failure => { throw missingMembership(failure) ? botAbsent() : failure })
       return { room, reader: app.client }
     }
   }
@@ -719,7 +723,13 @@ export class SlackToolAccess {
     }
   }
 
-  async checkThread({ channel, threadTs }: Target) {
+  // A sleep mutes the workspace app's session in a thread. A post that goes
+  // out through a bot's own app (a managed publisher) is the bot's identity,
+  // which sleep never covers: replyInPlace and notifyRequester already skip it
+  // for managed deliveries. A bot grant whose post still leaves through the
+  // workspace app (no installed app, or a card only Moyai can post) stays gated.
+  async checkThread({ channel, threadTs }: Target, managed = false) {
+    if (managed) return
     if (threadTs && await this.workspace.steering.asleep(this.binding.installation, channel, threadTs)) {
       throw new SlackAccessDenied("thread_paused", "Replies are paused in this Slack thread.")
     }
@@ -756,7 +766,7 @@ export class SlackToolAccess {
       }, async () => {
         await this.checkPost(bot, channel, requestTs)
         await publisher.check()
-      })
+      }, publisher.managed)
     } catch (error) {
       // A definitively rejected post leaves nothing to recover: no receipt for
       // this payload committed. An ambiguous failure keeps the intent so
@@ -785,12 +795,13 @@ export class SlackToolAccess {
   // but the worker loses the response, a replay must not post a second copy.
   async once<T extends Target>(
     requestId: string | number, payload: T, send: () => Promise<Receipt>, checkTarget?: () => Promise<void>,
+    managed = false,
   ): Promise<Receipt> {
     const key = this.deliveryKey(requestId)
     return deliverOnce(this.store, this.box, key, payload, send, async () => {
       await this.validate()
       await checkTarget?.()
-      await this.checkThread(payload)
+      await this.checkThread(payload, managed)
     })
   }
 }
