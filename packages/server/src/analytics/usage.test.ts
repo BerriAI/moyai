@@ -288,10 +288,12 @@ describe("UsageAnalyticsService", () => {
           }],
         }
       },
-    }, () => NOW)
+    }, () => NOW, async (_viewer, sessions) => new Set(sessions.filter(session => session.id === "sess-2").map(session => session.id)))
 
     const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false })
     const ids = report.sessions.map(row => row.id)
+    // A teammate's session is linked only when the viewer can open it, as a Slack participant can.
+    assert.equal(report.sessions.find(row => row.id === "sess-2")?.canOpen, true)
     assert.ok(!ids.includes("sess-private"))
     assert.ok(ids.includes("sess-own-private"))
     assert.equal(report.sessions.find(row => row.id === "sess-1")?.canOpen, true)
@@ -305,6 +307,11 @@ describe("UsageAnalyticsService", () => {
       "https://gitlab.example.com/payments/core/api/-/merge_requests/12",
     ])
     assert.equal(report.summary.prsCreatedCount, 4)
+    // Both publishers run on claude-code, so that harness counts the shared pull request once.
+    assert.equal(report.harnesses.find(row => row.harnessId === "claude-code")?.prsCreatedCount, 3)
+    // The shared pull request is dated by the session that published it first, not by spend order.
+    assert.equal(report.daily.find(point => point.date === "2026-04-12")?.prsCreatedCount, 2)
+    assert.equal(report.daily.find(point => point.date === "2026-04-14")?.prsCreatedCount, 1)
 
     // The older session shows its spend without counting as a session created in the range.
     const older = report.sessions.find(row => row.id === "sess-prev")

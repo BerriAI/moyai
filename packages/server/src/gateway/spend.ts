@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { GatewaySettings } from "./settings.js"
@@ -150,6 +149,7 @@ function sessionEntry(metrics: RollupMetrics, date: string, sessionId: string, t
 export class GatewaySpendClient implements GatewaySpendFetcher {
   private readonly cache = new Map<string, CacheEntry>()
   private readonly inflight = new Map<string, Promise<GatewaySpendResult>>()
+  private readonly credentialIds = new Map<string, number>()
 
   constructor(
     private readonly config: AppConfig,
@@ -210,7 +210,13 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
   /** Changes whenever the configured gateway or its saved credential changes, so cached spend is never reused across gateways. */
   private async gatewayIdentity(userId?: string): Promise<string | null> {
     // A replaced token keeps the connection revision, so the credential itself is part of the identity.
-    const fingerprint = (secret: string | undefined) => secret ? createHash("sha256").update(secret).digest("hex").slice(0, 16) : ""
+    // Each credential gets a process-local number, so no secret or digest of one ends up in a cache key.
+    const fingerprint = (secret: string | undefined) => {
+      if (!secret) return ""
+      let id = this.credentialIds.get(secret)
+      if (id === undefined) this.credentialIds.set(secret, id = this.credentialIds.size + 1)
+      return String(id)
+    }
     if (this.settings) {
       const connection = await this.settings.current().catch(() => null)
       if (!connection) return null

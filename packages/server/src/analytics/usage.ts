@@ -181,6 +181,8 @@ export class UsageAnalyticsService {
     private readonly store: Store,
     private readonly spendClient: GatewaySpendFetcher,
     private readonly now: () => Date = () => new Date(),
+    /** Other people's sessions the viewer may still open, such as a Slack thread they take part in. */
+    private readonly openable?: (viewer: AuthUser, sessions: Session[]) => Promise<Set<string>>,
   ) {}
 
   /** `acting` is an agent calling as the user. It never sees incognito sessions, as on the session routes. */
@@ -336,9 +338,14 @@ export class UsageAnalyticsService {
     // Older sessions that spent in the range get a row too, so user, harness and CSV costs add up to the total.
     const rowSessions = filteredSessions.filter(session => currentSessionIds.has(session.id) || sessionSpend.has(session.id))
     const rowSessionIds = rowSessions.map(session => session.id)
-    const [pullRequests, runCounts] = await Promise.all([
+    const othersSessions = rowSessions.filter(session => session.userId !== user.id)
+    const [pullRequests, runCounts, openableIds] = await Promise.all([
       this.store.listSessionPullRequests(rowSessionIds),
       this.store.countRunsBySession(rowSessionIds),
+      // A failed check only costs the link: the title still shows as text.
+      this.openable && othersSessions.length && !acting
+        ? this.openable(user, othersSessions).catch(() => new Set<string>())
+        : Promise.resolve(new Set<string>()),
     ])
 
     // A pull request belongs to every session that published it, not only the latest one.
@@ -385,7 +392,7 @@ export class UsageAnalyticsService {
           createdAt: session.createdAt,
           lastActiveAt: session.lastActiveAt,
           createdInRange: currentSessionIds.has(session.id),
-          canOpen: session.userId === user.id,
+          canOpen: session.userId === user.id || openableIds.has(session.id),
         }
       })
       .sort((a, b) => b.spendUsd - a.spendUsd || b.createdAt.localeCompare(a.createdAt))
@@ -448,7 +455,18 @@ export class UsageAnalyticsService {
 
     // Overall totals count a pull request once, even when several sessions published it.
     const countedPrs = new Set<string>()
-    for (const row of sessionRows) {
+    // User, feature and harness buckets each count a pull request once too.
+    const bucketPrs = new Map<string, Set<string>>()
+    const firstInBucket = (bucket: string, prKey: string) => {
+      const seen = bucketPrs.get(bucket) ?? new Set<string>()
+      bucketPrs.set(bucket, seen)
+      if (seen.has(prKey)) return false
+      seen.add(prKey)
+      return true
+    }
+    // Oldest first, so a shared pull request lands on the day of the session that published it first.
+    const rowsByCreation = [...sessionRows].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+    for (const row of rowsByCreation) {
       // An older session adds its spend in the range, but not to session or pull request counts.
       const created = row.createdInRange
       const rowPrs = created ? row.prs : []
@@ -470,9 +488,15 @@ export class UsageAnalyticsService {
 
       if (rowPrs.length > 0) sessionsWithPrCount++
       let rowMerged = 0
+      const prsCreatedIn = { feature: 0, user: 0, harness: 0 }
+      const prsMergedIn = { feature: 0, user: 0, harness: 0 }
       for (const pr of rowPrs) {
-        if (pr.status === "merged") rowMerged++
+        const merged = pr.status === "merged"
+        if (merged) rowMerged++
         const key = `${pr.repository.toLowerCase()}#${pr.prNumber}`
+        if (firstInBucket(`feature:${row.feature}`, key)) { prsCreatedIn.feature++; if (merged) prsMergedIn.feature++ }
+        if (firstInBucket(`user:${row.userId}`, key)) { prsCreatedIn.user++; if (merged) prsMergedIn.user++ }
+        if (firstInBucket(`harness:${row.harnessId}`, key)) { prsCreatedIn.harness++; if (merged) prsMergedIn.harness++ }
         if (countedPrs.has(key)) continue
         countedPrs.add(key)
         prsCreatedCount++
@@ -493,8 +517,8 @@ export class UsageAnalyticsService {
 
       const featureRow = featureAgg.get(row.feature)!
       if (created) featureRow.sessionsCount++
-      featureRow.prsCreatedCount += rowPrs.length
-      featureRow.prsMergedCount += rowMerged
+      featureRow.prsCreatedCount += prsCreatedIn.feature
+      featureRow.prsMergedCount += prsMergedIn.feature
 
       const existingUser = userAgg.get(row.userId) ?? {
         userId: row.userId,
@@ -515,8 +539,8 @@ export class UsageAnalyticsService {
         mergedPrSessionsBySize: emptySizeCounts(),
       }
       if (created) existingUser.sessionsCount++
-      existingUser.prsCreatedCount += rowPrs.length
-      existingUser.prsMergedCount += rowMerged
+      existingUser.prsCreatedCount += prsCreatedIn.user
+      existingUser.prsMergedCount += prsMergedIn.user
       existingUser.spendUsd += row.spendUsd
       existingUser.totalTokens += row.totalTokens
       if (created) existingUser.sessionsBySize[row.sizeBucket]++
@@ -537,8 +561,8 @@ export class UsageAnalyticsService {
       existingHarness.runsCount += row.runsCount
       existingHarness.spendUsd += row.spendUsd
       existingHarness.totalTokens += row.totalTokens
-      existingHarness.prsCreatedCount += rowPrs.length
-      existingHarness.prsMergedCount += rowMerged
+      existingHarness.prsCreatedCount += prsCreatedIn.harness
+      existingHarness.prsMergedCount += prsMergedIn.harness
       harnessAgg.set(row.harnessId, existingHarness)
 
       const modelBucket = modelSpend.get(row.modelId) ?? {
