@@ -89,7 +89,7 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
           {loading ? <p role="status">Loading skills…</p>
             : page.error ? <ErrorNotice>{page.error} <Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>
             : page.more ? <Button variant="outline" onClick={page.more}>Load more</Button>
-            : !visible.length && <p role="status">{query ? "No matching skills." : page.skills.length ? "No skills are shared this way yet." : "No skills available for this account."}</p>}
+            : !visible.length && <p role="status">{query ? "No matching skills." : page.skills.length ? (shared?.complete === false ? "No skills are known to be shared this way." : "No skills are shared this way yet.") : "No skills available for this account."}</p>}
         </div>
       </>}
     </div>

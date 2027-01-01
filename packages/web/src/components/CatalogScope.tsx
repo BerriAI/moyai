@@ -81,7 +81,8 @@ export function ScopeBadge({ audiences }: { audiences: readonly CatalogAudience[
   if (!audiences) return null
   const Icon = icons[audiences[0].scope]
   const title = audiences.map(item => item.name ? `${reach[item.scope]}: ${item.name}` : reach[item.scope]).join("\n")
-  return <span className={`knowledge-badge ${audiences[0].scope === "personal" ? "readonly" : "editable"}`} title={title} style={{ gap: 5 }}>
-    <Icon size={12} aria-hidden style={{ flex: "none" }} />{badgeText(audiences)}
+  return <span className={`knowledge-badge ${audiences[0].scope === "personal" ? "readonly" : "editable"}`} title={title} style={{ gap: 5, maxWidth: 180 }}>
+    <Icon size={12} aria-hidden style={{ flex: "none" }} />
+    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{badgeText(audiences)}</span>
   </span>
 }

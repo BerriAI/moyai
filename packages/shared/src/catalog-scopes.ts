@@ -10,7 +10,8 @@ export type CatalogAudience = z.infer<typeof CatalogAudience>
 /** What the gateway grants beyond the signed-in person, keyed by skill name and MCP server ID. */
 export const CatalogScopes = z.object({
   skills: z.record(z.array(CatalogAudience)),
-  mcps: z.record(z.array(CatalogAudience)),
+  /** Absent when the gateway's MCP registry could not be read. */
+  mcps: z.record(z.array(CatalogAudience)).optional(),
   /** False when some grants could not be read, so an item without one here has an unknown audience. */
   complete: z.boolean(),
 })

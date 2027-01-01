@@ -49,8 +49,20 @@ it("fails instead of guessing when the gateway refuses or lacks a read", async (
     if (path.startsWith("/team/info")) throw new Error("refused")
     return reader(base)(path)
   }), /refused/)
-  // No membership answer, and no MCP registry, are failures too.
+  // No membership answer is a failure too.
   await assert.rejects(catalogScopes(reader({ "/v1/mcp/server": [] })))
-  await assert.rejects(catalogScopes(reader({ "/v2/user/info": member([]) })), /no MCP registry/)
-  await assert.rejects(catalogScopes(reader({ ...base, "/team/info?team_id=t1&include_members=false": { team_info: {} } })), /no MCP registry/)
+})
+
+it("still answers for skills when the gateway has no MCP registry, on the older path too", async () => {
+  const team = { "/team/info?team_id=t1&include_members=false": { team_info: { team_alias: "Design", object_permission: { skills: ["brand"] } } } }
+  const design = { scope: "team", id: "t1", name: "Design" }
+  const none = await catalogScopes(reader({ "/v2/user/info": member(["t1"]), ...team }))
+  assert.deepEqual(none, { skills: { brand: [design] }, complete: true })
+  // A team read that goes missing leaves every server unlabelled instead of calling that team's personal.
+  const half = await catalogScopes(reader({ "/v2/user/info": member(["t1"]), ...team, "/v1/mcp/server": [server("a", true)] }))
+  assert.equal(half.mcps, undefined)
+  const older = await catalogScopes(reader({
+    "/v2/user/info": member(["t1"]), ...team, "/mcp/server": [server("a", true), server("b")], "/mcp/server?team_id=t1": [server("b")],
+  }))
+  assert.deepEqual(older.mcps, { a: [{ scope: "global" }], b: [design] })
 })

@@ -16,11 +16,12 @@ const Team = z.object({ team_info: z.object({
 const Server = z.object({ server_id: z.string().min(1), allow_all_keys: z.boolean().nullish() })
 const Servers = z.union([z.array(Server), z.object({ data: z.array(Server) }).transform(page => page.data)])
 
-/** A registry the gateway does not serve is a failed read, not an empty one. */
-async function servers(read: Read, path: string) {
-  const raw = await read(path)
-  if (raw === undefined) throw new Error("The gateway has no MCP registry")
-  return Servers.parse(raw)
+/** The registry, by either path the gateway serves it on. Undefined when it serves neither. */
+async function servers(read: Read, query = "") {
+  for (const path of ["/v1/mcp/server", "/mcp/server"]) {
+    const raw = await read(path + query)
+    if (raw !== undefined) return Servers.parse(raw)
+  }
 }
 
 /**
@@ -31,6 +32,7 @@ async function servers(read: Read, path: string) {
  * gateway's own team filter returns. Anything left is personal, but only when `complete`:
  * a gateway admin lists items granted to teams they are not in, and past MAX_TEAMS some
  * teams go unread, so in both cases an item without a grant here has an unknown audience.
+ * A gateway with no MCP registry still answers for skills, and leaves `mcps` out.
  * LiteLLM has no organization grant for either yet: an organization's MCP list caps what its
  * teams may use and its skill list is not read, so nothing is reported as organization-wide.
  */
@@ -45,17 +47,17 @@ export async function catalogScopes(read: Read): Promise<CatalogScopes> {
   const mine = [...new Set(me.teams ?? [])]
   const teamIds = mine.slice(0, MAX_TEAMS)
   const [everyone, ...perTeam] = await Promise.all([
-    servers(read, "/v1/mcp/server"),
+    servers(read),
     ...teamIds.map(async id => {
       const query = new URLSearchParams({ team_id: id })
       // A team the gateway no longer has grants nothing.
       const found = await read(`/team/info?${query}&include_members=false`)
       if (found === undefined) return
-      return { info: Team.parse(found).team_info, servers: await servers(read, `/v1/mcp/server?${query}`) }
+      return { info: Team.parse(found).team_info, servers: await servers(read, `?${query}`) }
     }),
   ])
 
-  const global = new Set(everyone.filter(server => server.allow_all_keys).map(server => server.server_id))
+  const global = new Set((everyone ?? []).filter(server => server.allow_all_keys).map(server => server.server_id))
   for (const id of global) add(mcps, id, { scope: "global" })
   perTeam.forEach((granted, index) => {
     if (!granted) return
@@ -64,8 +66,10 @@ export async function catalogScopes(read: Read): Promise<CatalogScopes> {
     const audience: CatalogAudience = { scope: "team", id, name: info.team_alias || id }
     for (const name of new Set([...info.object_permission?.skills ?? [], ...info.access_group_skill_names ?? []])) add(skills, name, audience)
     // The team filter also returns every global server. Those are not the team's own.
-    for (const server of servers) if (!server.allow_all_keys && !global.has(server.server_id)) add(mcps, server.server_id, audience)
+    for (const server of servers ?? []) if (!server.allow_all_keys && !global.has(server.server_id)) add(mcps, server.server_id, audience)
   })
   const seesEverything = ["proxy_admin", "proxy_admin_viewer"].includes(me.user_role ?? "")
-  return { skills: Object.fromEntries(skills), mcps: Object.fromEntries(mcps), complete: !seesEverything && mine.length <= MAX_TEAMS }
+  // One team's registry read going missing would make its servers look personal, so then none are labelled.
+  const registry = everyone && perTeam.every(granted => !granted || granted.servers)
+  return { skills: Object.fromEntries(skills), ...(registry && { mcps: Object.fromEntries(mcps) }), complete: !seesEverything && mine.length <= MAX_TEAMS }
 }

@@ -147,9 +147,10 @@ export function ConnectorsPanel({
   }, [mcps, refreshTools])
 
   const search = query.trim().toLowerCase()
-  const shared = scopes.data
+  const granted = scopes.data?.mcps
+  const shared = granted && scopes.data
   const audiencesOf = (server: GatewayMcpServer) => shared
-    && catalogAudiences(shared, Object.hasOwn(shared.mcps, server.id) ? shared.mcps[server.id] : undefined)
+    && catalogAudiences(shared, Object.hasOwn(granted, server.id) ? granted[server.id] : undefined)
   const visibleServers = filterInstalled(mcps, search, endpointHost).filter(server => !shared || inCatalogScope(audiencesOf(server), filter))
   const catalogEntry = catalogName ? catalog?.find(entry => connectorKey(entry.name) === connectorKey(catalogName)) : undefined
   return <div className="management-panel">
@@ -171,7 +172,7 @@ export function ConnectorsPanel({
         close={() => { show(undefined); setSelectedId(null) }} />}
       {toolsError && <ErrorNotice>{toolsError}<Button variant="ghost" onClick={() => void refreshTools()}>Retry</Button></ErrorNotice>}
       <ScopeToolbar what="MCP servers" filter={shared ? filter : { scope: "all" }} onFilter={setFilter} ready={Boolean(shared)} partial={shared?.complete === false}
-        failed={scopes.isError} retry={() => void scopes.refetch()} hint="Type @ in chat to use one.">
+        failed={scopes.isError || Boolean(scopes.data && !granted)} retry={() => void scopes.refetch()} hint="Type @ in chat to use one.">
         <SearchField value={query} onChange={onQueryChange} placeholder="Search MCP servers" />
       </ScopeToolbar>
       {catalog && <h2 className="connector-heading">Your MCP servers <span className="management-muted">{visibleServers.length}</span></h2>}
@@ -193,7 +194,7 @@ export function ConnectorsPanel({
             : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
         </div>)}
         {!visibleServers.length && !toolsError && <p className="management-muted" role="status">
-          {toolsLoading ? "Loading MCP servers…" : search ? "No matching MCP servers." : mcps.length && filter.scope !== "all" ? "No MCP servers are shared this way yet." : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
+          {toolsLoading ? "Loading MCP servers…" : search ? "No matching MCP servers." : mcps.length && filter.scope !== "all" ? (shared?.complete === false ? "No MCP servers are known to be shared this way." : "No MCP servers are shared this way yet.") : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
         </p>}
       </section>
       {catalog && <CatalogSection catalog={catalog} search={query} actions={actions} open={setCatalogName} installer={installer} done={installed} />}
