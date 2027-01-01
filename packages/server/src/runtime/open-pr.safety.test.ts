@@ -180,7 +180,7 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
   it("pushes the selected commit, opens the pull request as the session owner and tracks it for the session", async t => {
     const { sessions, session, calls, pushes, creates, tracked, sessionEvents } = await world(t)
 
-    assert.deepEqual(await sessions.openPullRequest(session, prInput), { url: PR_URL })
+    assert.deepEqual(await sessions.git.pullRequests.open(session, prInput), { url: PR_URL })
 
     assert.equal(pushes.length, 1)
     const [push] = pushes
@@ -221,7 +221,7 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
     it(`rejects with 409 and leaves the branch and GitHub untouched when ${name}`, async t => {
       const { sessions, session, sent, pushes, tracked, store } = await world(t, { checkouts })
 
-      await assert.rejects(sessions.openPullRequest(session, prInput), {
+      await assert.rejects(sessions.git.pullRequests.open(session, prInput), {
         statusCode: 409, message: "The checkout changed or is not active. Refresh its Git status and try again.",
       })
 
@@ -239,7 +239,7 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
     it(`rejects with 409 without contacting the workspace or GitHub when the session ${name}`, async t => {
       const { sessions, session, calls } = await world(t, { session: patch })
 
-      await assert.rejects(sessions.openPullRequest(session, prInput), {
+      await assert.rejects(sessions.git.pullRequests.open(session, prInput), {
         statusCode: 409, message: "The session workspace is not ready. Try again shortly.",
       })
       assert.deepEqual(calls, [])
@@ -249,7 +249,7 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
   it("reports an unreachable workspace as 502 runner_unreachable", async t => {
     const { sessions, session, sent, tracked } = await world(t, { runnerDown: true })
 
-    await assert.rejects(sessions.openPullRequest(session, prInput), {
+    await assert.rejects(sessions.git.pullRequests.open(session, prInput), {
       statusCode: 502, reason: "runner_unreachable", message: "Could not reach the session workspace. Try again shortly.",
     })
     assert.deepEqual(sent("github"), [])
@@ -261,7 +261,7 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
       push: () => Response.json({ error: "The remote rejected the push." }, { status: 500 }),
     })
 
-    await assert.rejects(sessions.openPullRequest(session, prInput), { statusCode: 500, message: "The remote rejected the push." })
+    await assert.rejects(sessions.git.pullRequests.open(session, prInput), { statusCode: 500, message: "The remote rejected the push." })
 
     assert.equal(pushes.length, 1)
     assert.equal(creates.length, 0)
@@ -272,7 +272,7 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
     const { sessions, session, pushes, creates, tracked, store } = await world(t, { create: () => new Response(null, { status: 503 }) })
 
     // An upstream outage is reported as a gateway error, not with GitHub's own status.
-    await assert.rejects(sessions.openPullRequest(session, prInput), {
+    await assert.rejects(sessions.git.pullRequests.open(session, prInput), {
       statusCode: 502, reason: "github_api_error", message: "GitHub could not complete the pull request request. Try again shortly.",
     })
 
@@ -286,7 +286,7 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
     const { sessions, session, store, creates } = await world(t)
     t.mock.method(store, "upsertSessionPullRequest", async () => { throw new Error("database unavailable") })
 
-    assert.deepEqual(await sessions.openPullRequest(session, prInput), { url: PR_URL })
+    assert.deepEqual(await sessions.git.pullRequests.open(session, prInput), { url: PR_URL })
     assert.equal(creates.length, 1)
   })
 })
@@ -535,7 +535,7 @@ describe("the merged pull request callback (onPullRequestMerged)", () => {
 
   async function opened(t: TestContext) {
     const created = await world(t)
-    await created.sessions.openPullRequest(created.session, prInput)
+    await created.sessions.git.pullRequests.open(created.session, prInput)
     const merges: SessionPullRequest[] = []
     created.sessions.onPullRequestMerged = async pr => { merges.push(pr) }
     return { ...created, merges, deliver: (payload: Record<string, unknown>, id: string) => created.sessions.pullRequestEvents.handleWebhook("pull_request", payload, id) }
