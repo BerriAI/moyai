@@ -239,9 +239,11 @@ async function scene(t: TestContext, { media = true, replaceFails = false, hold 
   const container = document.body.appendChild(document.createElement("div"))
   const root = createRoot(container)
   const timeline = createSessionTimeline([]).snapshot()
-  const hook: { talk?: Talk } = {}
+  const hook: { talk?: Talk; needs?: (approval: boolean) => void } = {}
   function Harness() {
-    const talk = useTalk({ timeline, allowed: true, busy: false, needsApproval: approval, onSend: async () => {}, onStop: async () => {} })
+    const [needsApproval, setNeedsApproval] = React.useState(approval)
+    hook.needs = setNeedsApproval
+    const talk = useTalk({ timeline, allowed: true, busy: false, needsApproval, onSend: async () => {}, onStop: async () => {} })
     hook.talk = talk
     return React.createElement(React.Fragment, null,
       React.createElement(TalkButton, { talk }), React.createElement(TalkStage, { talk, size: "large" }), React.createElement(TalkControls, { talk }))
@@ -283,6 +285,8 @@ async function scene(t: TestContext, { media = true, replaceFails = false, hold 
       peer.channel.onopen?.()
     }),
     wait: (ms: number) => act(async () => t.mock.timers.tick(ms)),
+    /** The agent starts waiting for an approval partway through the call. */
+    needsApproval: () => act(async () => hook.needs!(true)),
   }
 }
 
@@ -650,6 +654,22 @@ it("tells waiting news as soon as the hold says nobody spoke", async t => {
   assert.equal(asked(), 1)
   // The wait that was not needed does not say it a second time.
   await page.wait(250)
+  assert.equal(asked(), 1)
+})
+
+it("tells news that arrived while the hold was deciding, once it has", async t => {
+  const page = await scene(t, { hold: true })
+  await page.tap()
+  await page.step(() => page.asked[0].give(new FakeStream()))
+  const [peer] = page.peers, [hold] = page.holds
+  const asked = () => peer.channel.sent.filter(message => message.type === "response.create").length
+  await page.step(() => page.posts[0].answer())
+  await page.open(peer)
+  // An approval starts waiting in that moment. It is handed over, and not yet spoken.
+  await page.needsApproval()
+  assert.ok(peer.channel.sent.some(message => message.type === "conversation.item.create"))
+  assert.equal(asked(), 0)
+  await page.step(() => hold.say({ spoke: false }))
   assert.equal(asked(), 1)
 })
 

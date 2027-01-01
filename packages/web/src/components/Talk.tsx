@@ -379,7 +379,8 @@ export function useTalk(options: TalkOptions) {
         // news is spoken until the hold has said whether they did. A hold that does not say is not waited for.
         current.replying = true
         // It lets go once its track is on the line, so the start of what it kept is not played to nobody.
-        void sent.catch(() => {}).then(() => Promise.race([hold.release(), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 250))])).then(spoke => {
+        // A hold that was closed meanwhile cannot say, and counts as nobody having spoken.
+        void sent.catch(() => {}).then(() => Promise.race([hold.release(), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 250))])).catch(() => false).then(spoke => {
           if (call.current !== current) return
           if (spoke) {
             // The news waits for the answer to what they said, as it does for any reply. The wait is counted from
@@ -393,7 +394,11 @@ export function useTalk(options: TalkOptions) {
                 flush(current)
               }, 5000)
             })
-          } else current.replying = false
+          } else {
+            // News that arrived while the hold was deciding was held back with the rest, and is said now.
+            current.replying = false
+            flush(current)
+          }
           brief()
         })
       }
