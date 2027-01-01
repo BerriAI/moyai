@@ -39,7 +39,7 @@ for await (const event of events) {
 - **Harness.** Any program that speaks the [Agent Client Protocol](https://agentclientprotocol.com) over stdio. Core starts `launch.executable` with `launch.args` in `workspace`. `env` holds defaults: a variable already set in your own environment wins.
 - **Gateway.** Core passes `gateway` and `apiKey` to the harness as `MOYAI_LITELLM_BASE_URL` and `MOYAI_LITELLM_API_KEY`. A harness that reads other variables needs them in `env` or in your environment. A `Moyai` created with `{ server }` cannot `run()`: the server runs its own turns.
 - **Model.** Core selects `model` through the harness's ACP model option. A harness that has no way to take a model keeps its own default.
-- **Events.** Each `update` event carries one ACP session update exactly as the harness sent it. The last event is `done` with the stop reason. The turn starts when you start reading `events`. Leaving the loop early stops the harness and the processes it started. A slow reader slows the harness down; core holds at most about 1,000 events.
+- **Events.** Each `update` event carries one ACP session update exactly as the harness sent it. The last event is `done` with the stop reason. The turn starts when you start reading `events`. Leaving the loop early stops the harness and the processes it started, and so does interrupting your script. A slow reader slows the harness down; core holds at most about 1,000 events.
 - **Errors.** `run()` throws for a harness that was never added. Reading `events` throws if the harness cannot start, exits early or fails the prompt. An early exit names the harness and includes the end of its stderr.
 
 ## Test without a model
@@ -69,6 +69,7 @@ fake.close()    // removes its temporary files; they also go when the process ex
 - `{ requestPermission: { toolCall, options } }` asks the client for permission, and the answer is recorded under `permission`.
 - `stopReason` defaults to `end_turn`. `error` fails the prompt after the steps.
 - Each `run()` plays the next turn. A run past the last turn fails.
+- The fake keeps its script and log in files only you can read, so launch it as the user that created it.
 - `models: ["small", "large"]` makes the fake offer an ACP model option. The model a run selects is recorded under `session/set_config_option`.
 
 A runnable example is at [`packages/core/examples/fake-turn.mjs`](../packages/core/examples/fake-turn.mjs).
