@@ -71,6 +71,10 @@ const SessionGitPatchQuery = z.object({
 })
 const unpersonalizedMentions = "This chat is unpersonalized, so skills and connectors are off. Start a personalized chat to use them."
 const SessionGitChangesQuery = z.object({ path: z.string().min(1).max(512) })
+// A comment keeps the connection open but a browser never shows it to the page. A client that asks with
+// ?ping=1 gets an event it can see, so it can tell a dead connection from a quiet one.
+const heartbeatFrame = (request: { query: unknown }) =>
+  (request.query as { ping?: string }).ping === "1" ? "event: ping\ndata: {}\n\n" : ": ping\n\n"
 // Past this many changed rows the list stream tells its client to load the whole list.
 const MAX_SIGNALLED_ROWS = 20
 const WorkspaceListQuery = z.object({ dir: z.string().min(1).max(1024).default(".") })
@@ -411,7 +415,7 @@ export function registerSessionRoutes(
           close()
           return
         }
-        if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+        if (!reply.raw.writableEnded) reply.raw.write(heartbeatFrame(request))
         if (authState === "valid" && pendingSessions) void flushSessions()
       }).finally(() => {
         heartbeatChecking = false
@@ -922,7 +926,7 @@ export function registerSessionRoutes(
     })
 
     const heartbeat = setInterval(() => {
-      if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+      if (!reply.raw.writableEnded) reply.raw.write(heartbeatFrame(request))
       // Leaving the channel, unlinking or an owner's revoke ends a participant's stream.
       if (session.userId !== user.id) void isParticipant(user, session).then(allowed => { if (!allowed) reply.raw.end() }, () => {})
     }, 15_000)
