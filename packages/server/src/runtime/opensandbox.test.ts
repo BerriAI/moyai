@@ -660,11 +660,16 @@ describe("OpenSandbox warm capacity", () => {
     t.mock.method(Sandbox, "create", async () => {
       throw new SandboxApiException({ statusCode: 403, message: "exceeded quota: devin" })
     })
+    // The refill reports the rejection only after it has looked for a sandbox
+    // the failed create may have left behind. Answer that lookup here so the
+    // test does not wait on a DNS query for the control plane host.
+    const lookup = t.mock.method(SandboxManager.prototype, "listSandboxInfos", async () => ({ items: [] }))
     provider.warmup(DEFAULT_BLUEPRINTS[0])
     const stop = Date.now() + 1000
     while (!(await provider.status()).warmRefillError && Date.now() < stop) await delay(5)
     assert.equal((await provider.status()).warmRefillError, "quota_rejected")
     assert.equal((await provider.status()).warmAvailable, 0)
+    assert.ok(lookup.mock.callCount() > 0)
   })
 
   it("reports the runner health deadline as a readiness timeout", async t => {
