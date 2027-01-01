@@ -10,6 +10,7 @@ import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
 import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
+import { SlackNames } from "./components/slackNames"
 import { DesktopSignIn } from "./components/DesktopSignIn"
 import { McpConsentPage } from "./components/McpConsent"
 import { readMcpRequest } from "./mcpRequest"
@@ -207,9 +208,10 @@ function App({ account, onAccountChange }: {
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
   const slackSessions = useSlackSessions(sessions, activeSessionId)
-  const { project, changed, channelName, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
+  const { project, changed, names: slackNames, channelName, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
     activeSessionId, Boolean(activeSessionId && (slackSessions.has(activeSessionId)
       || (activeSession?.id === activeSessionId && activeSession.sharedBy))),
+    account?.id,
   )
   // A session refresh started before a decision may still list it as pending.
   const decidedApprovals = React.useRef(new Set<string>())
@@ -961,7 +963,7 @@ function App({ account, onAccountChange }: {
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
-    <SlackSessions.Provider value={slackSessions}><UnseenSessions.Provider value={unseen}><div className="app">
+    <SlackSessions.Provider value={slackSessions}><SlackNames.Provider value={slackNames}><UnseenSessions.Provider value={unseen}><div className="app">
       <Sidebar
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
@@ -1097,6 +1099,7 @@ function App({ account, onAccountChange }: {
             // The desktop app does not grant the microphone yet, so it offers no speech.
             talk={canTalk && !desktop ? talk : undefined}
             speech={desktop ? {} : speech}
+            accountId={accountId}
             canManageGateway={account?.permissions ? account.permissions.includes("gateway.manage") : account?.role === "admin"}
             followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
             runningRunId={interruptibleRunId(runs, activeSessionId)}
@@ -1298,7 +1301,7 @@ function App({ account, onAccountChange }: {
           </React.Suspense>
         )}
       </main>
-    </div></UnseenSessions.Provider></SlackSessions.Provider>
+    </div></UnseenSessions.Provider></SlackNames.Provider></SlackSessions.Provider>
   )
 }
 

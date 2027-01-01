@@ -33,10 +33,11 @@ type Entry = Activity | Message | { kind: "image"; id: string; sessionId: string
   | { kind: "preview"; id: string; preview: PreviewPublication }
   | { kind: "page"; id: string; artifactId: string }
 interface Turn {
+  /** The row key of each activity. Keeping the string saves building and hashing it again for every lookup. */
   activities: string[]
   messages: Message[]
   segmentStart: number
-  tools: Map<string, { step: ToolStep; activityId: string }>
+  tools: Map<string, { step: ToolStep; activity: string }>
   evictedTools?: Set<string>
 }
 
@@ -65,15 +66,77 @@ function reasoningTokens(usage: unknown) {
   return typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : undefined
 }
 
+function plainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object") return false
+  const proto: unknown = Object.getPrototypeOf(value)
+  // The schema turns away anything that looks like a promise.
+  return (proto === Object.prototype || proto === null) && typeof (value as { then?: unknown }).then !== "function"
+}
+
+/** Text the schema would keep, or nothing for a key that is not there. False when the schema has to decide. */
+function plainText(from: Record<string, unknown>, key: string, max: number, min = 0) {
+  const text = from[key]
+  if (typeof text !== "string") return text === undefined && !(key in from) ? undefined : false
+  return text.length >= min && text.length <= max && text
+}
+
+function plainEdit(value: unknown): NonNullable<ToolActivityDetails["edits"]>[number] | undefined {
+  if (!plainRecord(value)) return undefined
+  const { path, oldText, newText, truncated } = value
+  if (typeof path !== "string" || !path || path.length > TOOL_ACTIVITY_LIMITS.path) return undefined
+  if (oldText !== null && (typeof oldText !== "string" || oldText.length > TOOL_ACTIVITY_LIMITS.editText)) return undefined
+  if (typeof newText !== "string" || newText.length > TOOL_ACTIVITY_LIMITS.editText) return undefined
+  if (typeof truncated === "boolean") return { path, oldText, newText, truncated }
+  return truncated === undefined && !("truncated" in value) ? { path, oldText, newText } : undefined
+}
+
+// A long session has thousands of tool events, and the schema costs more than everything else done for one.
+// Details as the server sends them are a few strings and edits, so those are checked here by the schema's own
+// rules and copied in its key order. Anything this does not accept still goes through the schema.
+function plainToolDetails(value: object): ToolActivityDetails | undefined {
+  if (!plainRecord(value)) return undefined
+  const details: ToolActivityDetails = {}
+  const { kind, exitCode, edits, editsTruncated } = value
+  if (kind === "execute" || kind === "edit") details.kind = kind
+  else if (kind !== undefined || "kind" in value) return undefined
+  const command = plainText(value, "command", TOOL_ACTIVITY_LIMITS.command)
+  const path = plainText(value, "path", TOOL_ACTIVITY_LIMITS.path, 1)
+  const output = plainText(value, "output", TOOL_ACTIVITY_LIMITS.output)
+  const stderr = plainText(value, "stderr", TOOL_ACTIVITY_LIMITS.output)
+  if (command === false || path === false || output === false || stderr === false) return undefined
+  if (command !== undefined) details.command = command
+  if (path !== undefined) details.path = path
+  if (output !== undefined) details.output = output
+  if (stderr !== undefined) details.stderr = stderr
+  if (typeof exitCode === "number" && Number.isSafeInteger(exitCode)) details.exitCode = exitCode
+  else if (exitCode !== undefined || "exitCode" in value) return undefined
+  if (Array.isArray(edits) && edits.length <= TOOL_ACTIVITY_LIMITS.edits) {
+    details.edits = []
+    for (let i = 0; i < edits.length; i++) {
+      const edit = plainEdit(edits[i])
+      if (!edit) return undefined
+      details.edits.push(edit)
+    }
+  } else if (edits !== undefined || "edits" in value) return undefined
+  if (typeof editsTruncated === "boolean") details.editsTruncated = editsTruncated
+  else if (editsTruncated !== undefined || "editsTruncated" in value) return undefined
+  return details
+}
+
 function toolDetails(value: unknown) {
   if (!value || typeof value !== "object") return undefined
   if ("edits" in value && Array.isArray(value.edits) && value.edits.length > TOOL_ACTIVITY_LIMITS.edits) return undefined
+  const plain = plainToolDetails(value)
+  if (plain) return plain
   const result = ToolActivityDetailsSchema.safeParse(value)
   return result.success ? result.data : undefined
 }
 
+const TIMELINE_KINDS = new Set(["user_message", "generated_image", "shared_file", "gateway_artifact", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"])
+
 const messageKey = (id: string) => `message:${id}`
 const activityKey = (id: string) => `activity:${id}`
+const NO_ACTIVITY = activityKey("")
 const pageKey = (id: string) => `page:${id}`
 
 // Copied transcripts have no run of their own and keep the original one in the payload.
@@ -194,38 +257,64 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   const runTimes = new Map<string, { startedAt: string; endedAt?: string }>()
   const scheduledRuns = new Set<string>()
   const runQueueStates = new Map<string, { sessionId: string; state: "queued" | "started" | "finished" }>()
+  // A snapshot hands its rows to React, so those are never changed. An activity or tool list made since the
+  // last snapshot has been seen by nobody, and changes in place: loading a long session copies nothing.
+  let drafts = new WeakSet<object>()
+  // Finding links reads a reply's whole text, and a reply never changes once written. Each is read once
+  // for the text that came before it, not again on every frame of a reply streamed after it.
+  const linkScans = new WeakMap<Message, { before: string; after: string; links: string[] }>()
+
+  function block(key: string) {
+    return items.get(key) as Activity
+  }
+
+  function draft(key: string): Activity {
+    const entry = block(key)
+    if (drafts.has(entry)) return entry
+    const copy = { ...entry }
+    drafts.add(copy)
+    items.set(key, copy)
+    return copy
+  }
+
+  function draftTools(entry: Activity): ToolStep[] {
+    if (!drafts.has(entry.tools)) drafts.add(entry.tools = [...entry.tools])
+    return entry.tools
+  }
 
   function insert(key: string, entry: Entry) {
     const prior = tail && items.get(tail)
     if (tail && tail !== key && prior && !Array.isArray(prior) && prior.kind === "activity" && prior.thinking) {
-      items.set(tail, { ...prior, thinking: false })
+      draft(tail).thinking = false
     }
     tail = key
     items.set(key, entry)
   }
 
-  function block(id: string) {
-    return items.get(activityKey(id)) as Activity
+  /** The turn's activity while it is still the last row. One whose event had no ID is never added to. */
+  function openActivity(turn: Turn) {
+    const key = turn.activities.at(-1)
+    return key && key !== NO_ACTIVITY && tail === key ? key : undefined
   }
 
   function activity(turn: Turn, event: SessionEvent): Activity {
-    const id = turn.activities.at(-1)
-    if (id && tail === activityKey(id)) return block(id)
-    turn.activities.push(event.id)
-    return { kind: "activity", id: event.id, runId: eventTurn(event), tools: [], omitted: 0, finished: event.runId === null }
-  }
-
-  function setActivity(entry: Activity) {
-    insert(activityKey(entry.id), entry)
+    const open = openActivity(turn)
+    if (open) return draft(open)
+    const key = activityKey(event.id)
+    turn.activities.push(key)
+    const entry: Activity = { kind: "activity", id: event.id, runId: eventTurn(event), tools: [], omitted: 0, finished: event.runId === null }
+    drafts.add(entry).add(entry.tools)
+    insert(key, entry)
+    return entry
   }
 
   function replaceStep(turn: Turn, key: string, step: ToolStep) {
-    const { activityId } = turn.tools.get(key)!
-    const entry = block(activityId)
-    turn.tools.set(key, { step, activityId })
+    const record = turn.tools.get(key)!
+    record.step = step
     // A result or output update can arrive after a reply (or a steer).
     // Update its original row without moving the current insertion point.
-    items.set(activityKey(activityId), { ...entry, tools: entry.tools.map(old => old.id === step.id ? step : old) })
+    const tools = draftTools(draft(record.activity))
+    for (let i = tools.length - 1; i >= 0; i--) if (tools[i].id === step.id) tools[i] = step
   }
 
   function collectLinks(parts: string[], event: SessionEvent) {
@@ -311,7 +400,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (kind === "task_started") {
       if (finishedTasks.has(payload.taskId)) return false
       pendingTasks.set(payload.taskId, event.id)
-    } else if (!["user_message", "generated_image", "shared_file", "gateway_artifact", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
+    } else if (!TIMELINE_KINDS.has(kind)) {
       return false
     }
     const turnId = eventTurn(event)
@@ -409,38 +498,44 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
           const oldestId = cards.keys().next().value!
           const oldest = cards.get(oldestId)!
           cards.delete(oldestId)
-          const entry = block(oldest.turn.tools.get(oldest.callId)!.activityId)
+          const entry = draft(oldest.turn.tools.get(oldest.callId)!.activity)
           oldest.turn.tools.delete(oldest.callId)
           ;(oldest.turn.evictedTools ??= new Set()).add(oldest.callId)
-          items.set(activityKey(entry.id), { ...entry, omitted: entry.omitted + 1,
-            tools: entry.tools.filter(tool => tool.id !== oldestId) })
+          entry.omitted++
+          const tools = draftTools(entry)
+          for (let i = 0; i < tools.length; i++) if (tools[i].id === oldestId) tools.splice(i--, 1)
         }
         const entry = activity(turn, event)
         const details = toolDetails(payload.details)
         const next: ToolStep = { id: event.id, name: toolLabel(payload.name, details), state: "pending", details }
         cards.set(next.id, { turn, callId: key })
-        turn.tools.set(key, { step: next, activityId: entry.id })
+        turn.tools.set(key, { step: next, activity: turn.activities.at(-1)! })
         turn.segmentStart = turn.messages.length
-        setActivity({ ...entry, thinking: false, tools: [...entry.tools, next] })
+        entry.thinking = false
+        draftTools(entry).push(next)
         return true
       }
       return false
     }
     if (kind === "thought_delta") {
       if (typeof payload.text !== "string" || !payload.text) return false
+      const open = openActivity(turn)
+      const current = open ? block(open) : undefined
+      const nextThought = appendBoundedThought(current?.thought ?? "", payload.text)
+      if (current?.thinking && nextThought === current.thought) return false
       const entry = activity(turn, event)
-      const nextThought = appendBoundedThought(entry.thought ?? "", payload.text)
-      if (nextThought === entry.thought && entry.thinking) return false
-      setActivity({ ...entry, thinking: !entry.finished, thought: nextThought })
+      entry.thinking = !entry.finished
+      entry.thought = nextThought
       return true
     }
     if (kind === "plan") {
       const entries = planEntries(payload.entries)
       if (!entries) return false
-      const previous = turn.activities.at(-1)
-      if (!entries.length && (!previous || tail !== activityKey(previous) || !block(previous).plan)) return false
+      const open = openActivity(turn)
+      if (!entries.length && (!open || !block(open).plan)) return false
       const entry = activity(turn, event)
-      setActivity({ ...entry, thinking: false, plan: entries.length > 0 ? entries : undefined })
+      entry.thinking = false
+      entry.plan = entries.length > 0 ? entries : undefined
       return true
     }
     const text = String(payload.text ?? payload.message ?? "")
@@ -473,8 +568,12 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (kind === "assistant_message" || kind === "error" || (kind === "status" && payload.status === "interrupted")) {
       if (runId !== null) completedTurn = event.id
       const count = reasoningTokens(payload.usage)
-      for (const id of turn.activities) {
-        items.set(activityKey(id), { ...block(id), finished: true, thinking: false, reasoningTokens: id === turn.activities.at(-1) ? count : undefined })
+      const lastActivity = turn.activities.at(-1)
+      for (const key of turn.activities) {
+        const entry = draft(key)
+        entry.finished = true
+        entry.thinking = false
+        entry.reasoningTokens = key === lastActivity ? count : undefined
       }
       turns.delete(turnId)
       if (kind === "assistant_message") {
@@ -507,25 +606,36 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   // Retain whitespace for subsequent deltas and phase reconciliation. Only
   // visible rows should determine which tool or response is live.
   function snapshot() {
-    const visible = [...items.values()].flat().filter(item => {
-      if (item.kind !== "message") return true
-      const { kind } = item.event
-      return !(kind === "assistant_delta" || kind === "assistant_segment" || kind === "assistant_message") || /\S/.test(item.text)
-    })
+    drafts = new WeakSet()
     // A page that was only linked follows the first reply that linked it.
     const linked = new Map(mentioned)
     // A steer can split a link across two rows, so search each row with the end of the run's previous one.
     const tails = new Map<string, string>()
-    const placed = visible.flatMap((item): (typeof item)[] => {
-      if (!linked.size || item.kind !== "message" || !item.event.kind.startsWith("assistant_")) return [item]
+    const placed: Entry[] = []
+    const place = (item: Entry) => {
+      if (item.kind !== "message") return void placed.push(item)
+      const { kind } = item.event
+      if ((kind === "assistant_delta" || kind === "assistant_segment" || kind === "assistant_message") && !/\S/.test(item.text)) return
+      placed.push(item)
+      if (!linked.size || !kind.startsWith("assistant_")) return
       const turnId = eventTurn(item.event)
-      const text = (turnId && tails.get(turnId) || "") + item.text
-      if (turnId) tails.set(turnId, text.slice(-64))
-      return [item, ...artifactLinks(text).flatMap(artifactId => {
+      const before = turnId && tails.get(turnId) || ""
+      let scan = linkScans.get(item)
+      if (scan?.before !== before) {
+        const text = before + item.text
+        linkScans.set(item, scan = { before, after: text.slice(-64), links: artifactLinks(text) })
+      }
+      if (turnId) tails.set(turnId, scan.after)
+      for (const artifactId of scan.links) {
         const id = linked.get(artifactId)
-        return id && linked.delete(artifactId) ? [{ kind: "page" as const, id, artifactId }] : []
-      })]
-    })
+        if (id && linked.delete(artifactId)) placed.push({ kind: "page", id, artifactId })
+      }
+    }
+    // This runs on every frame of a streaming reply, so it walks the rows once and copies none of them.
+    for (const entry of items.values()) {
+      if (Array.isArray(entry)) entry.forEach(place)
+      else place(entry)
+    }
     return { items: placed, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
       compactions: new Map(compactions), runTimes: new Map(runTimes), scheduledRuns: new Set(scheduledRuns), runQueueStates: new Map(runQueueStates) }
   }

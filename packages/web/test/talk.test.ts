@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { it } from "node:test"
 import { TALK_SEND, TALK_STOP, type SessionEvent } from "@moyai/shared"
 import { createSessionTimeline, sessionTimeline } from "../src/components/sessionTimeline"
@@ -277,4 +278,33 @@ it("leaves the agent's answer whole when something is said while it is still bei
     ["Fix the login bug", "The fix is in place and all tests pass.", "How is it going?", "Nearly there."])
   // And the voice reads out the whole answer, once.
   assert.deepEqual(finishedTurns(timeline.items).map(turn => turn.text), ["The fix is in place and all tests pass."])
+})
+
+it("shows the orb blue from the first frame, whatever the call is doing", () => {
+  const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8").replace(/\/\*[^]*?\*\//g, "")
+  // Nothing may hide or grey the orb while the call connects: no fade in, no dimming, no look tied to a phase that ends.
+  assert.doesNotMatch(css, /data-phase=connecting/)
+  for (const [, selector, body] of css.matchAll(/([^{}]*\.talk-(?:stage|orb)[^{}]*)\{([^{}]*)\}/g)) {
+    if (/::(?:before|after)/.test(selector)) continue
+    assert.doesNotMatch(body, /opacity|saturate|grayscale/, selector.trim())
+  }
+  for (const [, name, frames] of css.matchAll(/@keyframes ([\w-]+) \{((?:[^{}]*\{[^{}]*\})*)/g)) {
+    assert.doesNotMatch(frames, /opacity|filter/, name)
+  }
+})
+
+it("puts the orb at the middle of a phone screen on Home and in a session", () => {
+  const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8")
+  const block = (query: string) => css.split(`@media ${query} {`)[1]?.split("\n}")[0] ?? ""
+  const phone = block("(max-width: 720px)"), session = block("(max-width: 720px) and (min-height: 480px)")
+  // The space above the orb is half the screen less half the orb, and it is the part that shrinks on a short screen.
+  const spacer = /\.talk-stage(?:\[data-size=small\])?::before \{[^}]*flex: 0 \d+ calc\(50dvh - [^;]*var\(--orb\) \/ 2/
+  assert.match(phone, spacer)
+  assert.match(session, spacer)
+  // Home is a column on a phone, where `align-self: end` would push the orb to the right edge.
+  assert.match(phone, /\.home-content > \.talk-stage \{[^}]*align-self: stretch/)
+  // In a session the call takes the transcript's place, except while an approval is on screen, waiting or just handled.
+  const rules = [...session.matchAll(/\n\s*([^{}\n]+) \{/g)].map(match => match[1])
+  assert.ok(rules.length >= 4)
+  for (const rule of rules) assert.match(rule, /:not\(:has\(\.approval-request, \.bot-approval-notice\)\)/, rule)
 })

@@ -21,12 +21,26 @@ function itemTurn(item: Item) {
   return item.kind === "message" && !isSpoken(item) ? eventTurn(item.event) : undefined
 }
 
+const otherSpeakers = new WeakMap<Item[], boolean>()
+
 /** True once anyone but the reader has spoken, so speakers need telling apart. */
 export function hasOtherSpeakers(items: Item[]) {
-  const messages = items.flatMap(item => item.kind === "message" && item.event.kind === "user_message" && item.event.payload.slack
-    ? [item.event.payload.slack as SlackMessageView] : [])
-  // Before the thread loads, nobody is known to be the reader, but two senders are still two people.
-  return messages.some(({ mine }) => mine === false) || new Set(messages.map(({ senderId }) => senderId)).size > 1
+  // The transcript asks on every draw, and a timeline's rows never change. They are read once, up to the answer.
+  let known = otherSpeakers.get(items)
+  if (known !== undefined) return known
+  known = false
+  const senders = new Set<unknown>()
+  for (const item of items) {
+    if (item.kind !== "message" || item.event.kind !== "user_message" || !item.event.payload.slack) continue
+    const { mine, senderId } = item.event.payload.slack as SlackMessageView
+    // Before the thread loads, nobody is known to be the reader, but two senders are still two people.
+    if (mine === false || senders.add(senderId).size > 1) {
+      known = true
+      break
+    }
+  }
+  otherSpeakers.set(items, known)
+  return known
 }
 
 /** The last reply of each turn that ended without an answer, which stands in for one. */
@@ -53,8 +67,13 @@ export function stoppedReplies({ items, runQueueStates }: Pick<SessionTimeline, 
  */
 export function transcriptRows({ items, runTimes, scheduledRuns }: Pick<SessionTimeline, "items" | "runTimes" | "scheduledRuns">,
   { shared, activeRunId, headings = false }: { shared: boolean; activeRunId?: string; headings?: boolean }): TranscriptRow[] {
-  const answered = new Set(items.filter(isAnswer).map(itemTurn))
-  const lastOf = new Map(items.map((item, index) => [itemTurn(item), index]))
+  const answered = new Set<ReturnType<typeof itemTurn>>()
+  const lastOf = new Map<ReturnType<typeof itemTurn>, number>()
+  for (let index = 0; index < items.length; index++) {
+    const turn = itemTurn(items[index])
+    lastOf.set(turn, index)
+    if (isAnswer(items[index])) answered.add(turn)
+  }
   const rows: TranscriptRow[] = []
   let speaking = false
   let previousTurn: string | null | undefined
