@@ -11,6 +11,7 @@ import { serialize } from "node:v8"
 import { RunSchema, SessionSchema } from "@moyai/shared"
 import { LocalStore } from "./local-store.js"
 import { MemoryStore } from "./store.js"
+import { defineStoreSlice } from "./slice.js"
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "moyai-local-store-test-"))
@@ -152,8 +153,68 @@ it("recovers a dead writer's lock and only the last committed transaction", asyn
 
 it("classifies every MemoryStore field as durable data or runtime coordination", () => {
   const store = new MemoryStore()
-  const runtime = new Set(["grantUpdates", "admissions", "sessionUpdates", "sessionListListeners", "webhookStarts", "directoryUpdates", "settingUpdates"])
+  // A slice keeps its own data, and `detached` holds the saved fields of slices not yet asked for. Both are saved.
+  const runtime = new Set(["grantUpdates", "admissions", "sessionUpdates", "sessionListListeners", "webhookStarts", "directoryUpdates", "settingUpdates", "slices", "detached"])
   assert.deepEqual(Object.keys(store).filter(key => !runtime.has(key)).sort(), Object.keys(store.snapshot()).sort())
+})
+
+interface Notes { addNote(text: string): Promise<void>; listNotes(): Promise<string[]> }
+const notesSlice = defineStoreSlice<Notes>({
+  id: "test-notes",
+  operations: { addNote: "write", listNotes: "read" },
+  postgres: () => { throw new Error("memory only") },
+  memory: () => {
+    let testNotes: string[] = []
+    return {
+      snapshot: () => ({ testNotes }),
+      restore: snapshot => { testNotes = snapshot.testNotes as string[] },
+      addNote: async text => { testNotes.push(text) },
+      listNotes: async () => [...testNotes],
+    }
+  },
+})
+
+it("saves a slice's fields beside the store's own and keeps those of a slice nothing asked for", async () => {
+  const store = new MemoryStore()
+  const before = Object.keys(store.snapshot())
+  await store.slice(notesSlice).addNote("first")
+  assert.equal(store.slice(notesSlice), store.slice(notesSlice), "one instance per store")
+  assert.deepEqual(Object.keys(store.snapshot()).filter(key => !before.includes(key)), ["testNotes"])
+
+  const copy = new MemoryStore()
+  copy.restore(store.snapshot())
+  assert.deepEqual(copy.snapshot(), store.snapshot())
+  assert.deepEqual(await copy.slice(notesSlice).listNotes(), ["first"])
+  copy.restore(new MemoryStore().snapshot())
+  assert.deepEqual(await copy.slice(notesSlice).listNotes(), [], "a snapshot without the slice empties it")
+
+  const damaged = new MemoryStore()
+  damaged.restore({ ...store.snapshot(), testNotes: new Map() })
+  assert.throws(() => damaged.slice(notesSlice), /Invalid local store list/)
+})
+
+it("persists a slice across restart and rolls it back with a failed transaction", async t => {
+  const f = await fixture(t)
+  await f.store.createSession(session())
+  await f.store.slice(notesSlice).addNote("saved")
+  const saved = await readFile(f.path)
+  await assert.rejects(f.store.withSession("chat", async tx => {
+    await tx.slice(notesSlice).addNote("incomplete")
+    throw new Error("abort transaction")
+  }), /abort transaction/)
+  assert.deepEqual(await f.store.slice(notesSlice).listNotes(), ["saved"])
+  assert.deepEqual(await readFile(f.path), saved)
+
+  // This process writes without ever asking for the slice. Its data must survive that.
+  await f.restart()
+  await f.store.putSetting("unrelated", { value: true })
+  await f.restart()
+  // A slice first used inside a transaction that fails goes back to what was saved.
+  await assert.rejects(f.store.withSession("chat", async tx => {
+    await tx.slice(notesSlice).addNote("incomplete")
+    throw new Error("abort transaction")
+  }), /abort transaction/)
+  assert.deepEqual(await f.store.slice(notesSlice).listNotes(), ["saved"])
 })
 
 it("concurrent stale-lock reclaimers never remove the replacement writer's lock", { timeout: 20000 }, async t => {

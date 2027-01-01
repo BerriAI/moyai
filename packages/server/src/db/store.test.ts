@@ -4,6 +4,8 @@ import { it } from "node:test"
 import pg from "pg"
 import { AutomationSchema, RunSchema, SessionSchema } from "@moyai/shared"
 import { MemoryStore, PostgresStore, groupPullRequestSummaries } from "./store.js"
+import { defineStoreSlice } from "./slice.js"
+import { sql } from "drizzle-orm"
 import { SessionWakes } from "../runtime/session-wakes.js"
 import { Accounts, hashPassword } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
@@ -543,3 +545,33 @@ for (const backend of ["memory", "postgres"]) {
     assert.equal(await store.pinSession("missing", me, true), false)
   })
 }
+
+it("runs a slice's calls in the store's transaction", { skip: !databaseUrl }, async t => {
+  const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 })
+  const store = new PostgresStore(pool)
+  const id = randomUUID()
+  t.after(async () => {
+    try { await pool.query("DELETE FROM sessions WHERE id = $1", [id]) } finally { await store.close() }
+  })
+  await store.init()
+  const now = new Date().toISOString()
+  await store.createSession(SessionSchema.parse({
+    id, title: "Before", userId: randomUUID(), status: "paused", harnessId: "h", blueprintId: "b", modelId: "m",
+    createdAt: now, updatedAt: now, lastActiveAt: now,
+  }))
+  const titles = defineStoreSlice<{ rename(id: string, title: string): Promise<void> }>({
+    id: "test-titles",
+    operations: { rename: "write" },
+    postgres: db => ({ rename: async (id, title) => { await db.execute(sql`UPDATE sessions SET title = ${title} WHERE id = ${id}`) } }),
+    memory: () => { throw new Error("postgres only") },
+  })
+  assert.equal(store.slice(titles), store.slice(titles), "one instance per store")
+  await assert.rejects(store.withSession(id, async tx => {
+    assert.notEqual(tx.slice(titles), store.slice(titles))
+    await tx.slice(titles).rename(id, "Incomplete")
+    throw new Error("abort transaction")
+  }), /abort transaction/)
+  assert.equal((await store.getSession(id))?.title, "Before")
+  await store.withSession(id, tx => tx.slice(titles).rename(id, "After"))
+  assert.equal((await store.getSession(id))?.title, "After")
+})

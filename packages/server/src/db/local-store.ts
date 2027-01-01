@@ -11,7 +11,7 @@ import { MemoryStore, type Store } from "./store.js"
 type Operation = "read" | "write" | "child" | "lifecycle" | "subscription"
 // New Store methods must choose a persistence policy at compile time.
 const operations = {
-  attachments: "child", media: "child",
+  attachments: "child", media: "child", slice: "child",
   withSession: "write",
   hasUnfinishedRun: "read",
   getGatewayGrant: "read",
@@ -365,6 +365,10 @@ export class LocalStore extends MemoryStore {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
     } finally { this.locked = false }
+  }
+
+  protected override adoptSlice(instance: object, operations: Record<string, Operation>) {
+    this.wrap(instance, operations)
   }
 
   private wrap(target: object, classification: Record<string, Operation>) {
