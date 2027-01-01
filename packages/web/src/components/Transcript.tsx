@@ -311,6 +311,22 @@ event("user", message("user_message"), ({ row: { event, event: { payload }, text
 })
 event("slack", (item): item is MessageRow => message("user_message")(item) && Boolean(item.event.payload.slack),
   ({ row: { event: { payload } }, view: { session } }) => <SlackMessage sessionId={session.id} message={payload.slack as SlackMessageView} />)
+// What was said in a voice call, read back as the messages it was: the person's words and the voice's replies.
+event("spoken", message("talk_turn"), ({ row: { event, text }, view: { session, media } }) => {
+  // The call was the session owner's, so someone it is shared with sees their name on it, as on a typed message.
+  const author = session.sharedBy
+  if (event.payload.role === "user") return <article className={author ? "message shared-message" : "message user-message"} aria-label={`${author ?? "You"}, spoken`} tabIndex={0}>
+    {author && <strong>{author}</strong>}
+    <MessageText text={text} mentions={undefined} />
+    <MessageTime at={event.createdAt} />
+  </article>
+  // The voice is not the coding agent, and is named so its words are not taken for the agent's answer.
+  return <article className="message assistant-message" aria-label="Moyai voice">
+    <small>Moyai voice</small>
+    <ResponseText sessionId={session.id} media={media} text={text} finished streaming={false} />
+    <div className="response-actions"><CopyResponse text={text} /><MessageTime at={event.createdAt} /></div>
+  </article>
+})
 event("task", message("task_started", "task_result"), ({ row: { event, taskStartedAt }, view: { sessions, onSelectSession } }) => {
   const taskId = String(event.payload.taskId)
   return <TaskNotice event={event} startedAt={taskStartedAt}
@@ -389,7 +405,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const pending = approvals.filter(a => a.status === "pending")
   const [artifactCache] = React.useState<ArtifactCache>(() => new Map())
   // A published page can land while its tool is still running. Keep that activity live.
-  const last = items.filter(item => item.kind !== "page").at(-1)
+  // So can something said in a voice call, which is no part of the agent's turn.
+  const last = items.filter(item => item.kind !== "page" && !(item.kind === "message" && item.event.kind === "talk_turn")).at(-1)
   const live = running && !pending.length
   const active = selectLiveActivity(last, live, queued, compactionStartedAt)
   const streaming = last?.kind === "message" && last.event.kind === "assistant_delta"
