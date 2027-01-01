@@ -119,6 +119,19 @@ function formatCriterion(criterion: GoalCriterion, index: number): string {
   return `${index + 1}. [${mark}] ${criterion.text}${criterion.evidence ? ` — evidence: ${criterion.evidence}` : ""}`
 }
 
+/**
+ * A time box is a request for that much work, not only a deadline: without this
+ * line a goal closes as soon as its criteria pass, minutes into a requested hour.
+ */
+export function timeBoxReminder(expiresAt: string | null, now: Date): string {
+  if (expiresAt === null) return ""
+  const minutes = Math.floor((Date.parse(expiresAt) - now.getTime()) / 60_000)
+  if (!(minutes > 0)) return ""
+  const count = (value: number, unit: string) => value ? `${value} ${unit}${value === 1 ? "" : "s"}` : ""
+  const left = [count(Math.floor(minutes / 60), "hour"), count(minutes % 60, "minute")].filter(Boolean).join(" ")
+  return `Time box: the owner asked for work until ${expiresAt}, ${left} from now. Criteria passing early does not end a time box. Spend the remaining time making the result deeper and better checked, and claim "done" before then only when more work would not improve it. If you do finish early, tell the owner how much of the time you used.`
+}
+
 export function goalTickPrompt(goal: Goal): string {
   return [
     "Persistent goal check for this session.",
@@ -251,11 +264,23 @@ export class GoalManager {
       await tx.saveGoal(goal)
       return {
         ...summary(goal),
-        reminder: "You are working this goal now. End this and every later working turn with goal_update; the server wakes this session until the goal is done.",
+        reminder: ["You are working this goal now. End this and every later working turn with goal_update; the server wakes this session until the goal is done.", timeBoxReminder(goal.expiresAt, now)].filter(Boolean).join(" "),
       }
     })
     this.changed(caller.userId)
     return created
+  }
+
+  /**
+   * The time box line for a check that is about to be delivered. The time left is
+   * counted here, not when the check was queued: a check can wait behind a busy
+   * session long after it came due. A blocked goal gets it too, since its check
+   * continues the work when the blocker has cleared.
+   */
+  async timeBox(tx: Store, sessionId: string): Promise<string> {
+    const goal = await tx.sessionGoal(sessionId)
+    if (goal?.state !== "active" && goal?.state !== "blocked") return ""
+    return timeBoxReminder(goal.expiresAt, this.now())
   }
 
   /** Bind the verifier in the same transaction that queues the wake and consumes it. */
