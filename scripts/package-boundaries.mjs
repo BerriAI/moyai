@@ -3,10 +3,14 @@
  * down. Apps and plugins (Slack, Teams, GitHub, HTTP routes, the server and web
  * packages) build on these two packages, never the other way round, and core
  * never reaches up into durable.
+ *
+ * It reads imports, requires and triple-slash references as they are written.
+ * It is a guard against a wrong import landing by accident, not a sandbox: code
+ * written to hide a load (eval, new Function, a loader hook) is out of scope.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { isBuiltin } from "node:module"
-import { dirname, join, relative, resolve, sep } from "node:path"
+import { dirname, join, relative, resolve, sep, win32 } from "node:path"
 import ts from "typescript"
 
 /** Workspace packages each guarded package may import. Anything else is an app or plugin. */
@@ -42,6 +46,7 @@ function appSegment(path) {
 }
 
 function importProblem(name, allowed, packageDir, file, specifier) {
+  if (win32.isAbsolute(specifier) && !specifier.startsWith("/")) return "absolute paths cannot be checked; import a package or a relative file"
   if (specifier.startsWith(".") || specifier.startsWith("/")) {
     const target = resolve(dirname(file), specifier)
     const inside = relative(packageDir, target)
@@ -94,12 +99,14 @@ function otherLoads(file, text) {
   const fixed = []
   const shown = (node) => node.getText(source).replace(/\s+/g, " ").slice(0, 80)
   const visit = (node) => {
-    if (ts.isIdentifier(node) && node.text === "createRequire") {
+    if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text === "createRequire") {
       hidden.push(`${shown(node.parent)}: createRequire hides what it loads; use import`)
     }
     if (ts.isCallExpression(node)) {
       const callee = node.expression
-      const member = ts.isPropertyAccessExpression(callee) && callee.name.text === "require"
+      const member =
+        (ts.isPropertyAccessExpression(callee) && callee.name.text === "require") ||
+        (ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression) && callee.argumentExpression.text === "require")
       const loads = callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === "require") || member
       const target = node.arguments[0]
       if (loads && target && !ts.isStringLiteralLike(target)) {
@@ -147,7 +154,7 @@ export function findBoundaryViolations(root) {
       const specifiers = new Set([
         ...importedFiles.map((entry) => entry.fileName),
         ...fixed,
-        ...referencedFiles.map((entry) => (/^[./]/.test(entry.fileName) ? entry.fileName : `./${entry.fileName}`)),
+        ...referencedFiles.map((entry) => (/^[./]/.test(entry.fileName) || win32.isAbsolute(entry.fileName) ? entry.fileName : `./${entry.fileName}`)),
         ...typeReferenceDirectives.map((entry) => entry.fileName)
       ])
       for (const specifier of specifiers) {

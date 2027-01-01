@@ -76,6 +76,12 @@ const forbidden = {
   "a computed module.require": ["packages/durable/src/index.cjs", 'exports.load = (name) => module.require(name)\n'],
   "a triple-slash path reference to app code": ["packages/core/src/index.ts", '/// <reference path="../../server/src/routes/sessions.ts" />\nexport {}\n'],
   "a triple-slash types reference to an app package": ["packages/core/src/index.ts", '/// <reference types="@moyai/server" />\nexport {}\n'],
+  "a bracket require of app code": ["packages/durable/src/index.cjs", 'exports.sdk = module["require"]("@slack/web-api")\n'],
+  "a computed bracket require": ["packages/durable/src/index.cjs", 'exports.load = (name) => module["require"](name)\n'],
+  "createRequire read by string": ["packages/durable/src/index.ts", 'import * as nodeModule from "node:module"\nexport const make = nodeModule["createRequire"]\n'],
+  "createRequire imported by string name": ["packages/durable/src/index.ts", 'import { "createRequire" as make } from "node:module"\nexport { make }\n'],
+  "a drive-letter path reference": ["packages/core/src/index.ts", '/// <reference path="C:/app/packages/server/src/index.ts" />\nexport {}\n'],
+  "a drive-letter import": ["packages/core/src/index.ts", 'import "C:\\\\app\\\\packages\\\\server\\\\src\\\\index.js"\n'],
   "a git dependency": ["packages/core/package.json", JSON.stringify({ dependencies: { sdk: "github:slackapi/node-slack-sdk" } })],
   "a URL dependency": ["packages/core/package.json", JSON.stringify({ dependencies: { sdk: "https://example.com/sdk.tgz" } })],
   "durable listed as a core dependency": ["packages/core/package.json", JSON.stringify({ dependencies: { "@moyai/durable": "*" } })]
