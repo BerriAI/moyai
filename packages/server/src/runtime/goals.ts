@@ -119,12 +119,25 @@ function formatCriterion(criterion: GoalCriterion, index: number): string {
   return `${index + 1}. [${mark}] ${criterion.text}${criterion.evidence ? ` — evidence: ${criterion.evidence}` : ""}`
 }
 
-export function goalTickPrompt(goal: Goal): string {
+/**
+ * A time box is a request for that much work, not only a deadline: without this
+ * line a goal closes as soon as its criteria pass, minutes into a requested hour.
+ */
+export function timeBoxReminder(expiresAt: string | null, now: Date): string {
+  if (expiresAt === null) return ""
+  const minutes = Math.round((Date.parse(expiresAt) - now.getTime()) / 60_000)
+  if (!(minutes > 0)) return ""
+  const left = minutes >= 90 ? `${Math.round(minutes / 60)} hours` : `${minutes} minute${minutes === 1 ? "" : "s"}`
+  return `Time box: the owner asked for work until ${expiresAt}, about ${left} from now. Criteria passing early does not end a time box. Spend the remaining time making the result deeper and better checked, and claim "done" before then only when more work would not improve it. If you do finish early, tell the owner how much of the time you used.`
+}
+
+export function goalTickPrompt(goal: Goal, now = new Date()): string {
   return [
     "Persistent goal check for this session.",
     `Objective: ${goal.objective}`,
     `Acceptance criteria:\n${goal.criteria.map(formatCriterion).join("\n")}`,
     goal.note ? `Last note: ${goal.note}` : "",
+    goal.state === "blocked" ? "" : timeBoxReminder(goal.expiresAt, now),
     goal.state === "blocked"
       ? "This goal is blocked. Re-check whether the blocker cleared (an owner reply, a merged PR, finished CI). If it cleared, continue the work; if not, call goal_update with status \"blocked\" again without repeating the escalation."
       : "First re-verify every acceptance criterion against external evidence (files, tests, PR state), never against your own notes. Record each verification through goal_update's criteria field ({index, status, evidence}). The server accepts status \"done\" only once every criterion is passed with evidence.",
@@ -251,7 +264,7 @@ export class GoalManager {
       await tx.saveGoal(goal)
       return {
         ...summary(goal),
-        reminder: "You are working this goal now. End this and every later working turn with goal_update; the server wakes this session until the goal is done.",
+        reminder: ["You are working this goal now. End this and every later working turn with goal_update; the server wakes this session until the goal is done.", timeBoxReminder(goal.expiresAt, now)].filter(Boolean).join(" "),
       }
     })
     this.changed(caller.userId)
@@ -438,7 +451,7 @@ export class GoalManager {
     const wake: SessionWake = {
       id: goalWakeId(goal.sessionId), sessionId: goal.sessionId, userId: goal.userId, teamId: goal.teamId,
       originRunId: goal.originRunId, slack: goal.slack, goalId: goal.sessionId,
-      prompt: goal.state === "verifying" ? verificationPrompt(goal) : goalTickPrompt(goal),
+      prompt: goal.state === "verifying" ? verificationPrompt(goal) : goalTickPrompt(goal, dueAt),
       dueAt: dueAt.toISOString(), resumedDuringRunIds,
       ...(goal.authorized && { authorized: true }),
     }

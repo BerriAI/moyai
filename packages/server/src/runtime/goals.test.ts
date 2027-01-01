@@ -7,7 +7,7 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { WarmEndpointPoolProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
-import { GoalManager, MAX_MISSED_UPDATES, goalWakeId, UNREPORTABLE_NOTE } from "./goals.js"
+import { GoalManager, MAX_MISSED_UPDATES, goalWakeId, timeBoxReminder, UNREPORTABLE_NOTE } from "./goals.js"
 
 function fixture(store: Store) {
   const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" })
@@ -751,4 +751,36 @@ it("expires a goal past its time budget instead of parking it, and delivers the 
   assert.doesNotMatch(queued[0].prompt, /Persistent goal check/)
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
   assert.deepEqual(changes, [session.userId], "live session lists hear about the expiry")
+})
+
+it("a time-boxed goal tells each check how much of the requested time is left, so it is not closed minutes in", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  const created = await goals.create(session, run, { ...params, maxHours: 1, intervalSeconds: 900 })
+  assert.match(created.reminder, /Time box: the owner asked for work until 2026-01-01T01:00:00.000Z, about 60 minutes from now/)
+  await goals.update(session, run, { status: "continue", note: "first pass done" })
+  const [wake] = await store.sessionWakes({ sessionId: session.id })
+  // The check fires 15 minutes in, so the prompt counts from then, not from when it was queued.
+  assert.match(wake.prompt, /about 45 minutes from now\. Criteria passing early does not end a time box/)
+})
+
+it("leaves the time box line out of unbudgeted, blocked and already expired goals", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  const created = await goals.create(session, run, params)
+  assert.doesNotMatch(created.reminder, /Time box/)
+  await goals.update(session, run, { status: "continue", note: "working" })
+  assert.doesNotMatch((await store.sessionWakes({ sessionId: session.id }))[0].prompt, /Time box/)
+  assert.equal(timeBoxReminder("2026-01-01T01:00:00.000Z", new Date("2026-01-01T01:00:00Z")), "")
+  assert.match(timeBoxReminder("2026-01-01T03:00:00.000Z", new Date("2026-01-01T00:00:00Z")), /about 3 hours from now/)
+
+  const boxed = await setup(store)
+  await goals.create(boxed.session, boxed.run, { ...params, maxHours: 2 })
+  await goals.update(boxed.session, boxed.run, { status: "blocked", note: "need a reviewer" })
+  const blockedWake = (await store.sessionWakes({ sessionId: boxed.session.id }))[0]
+  if (blockedWake) assert.doesNotMatch(blockedWake.prompt, /Time box/)
 })

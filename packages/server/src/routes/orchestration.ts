@@ -645,7 +645,7 @@ export function registerOrchestration(
         maxTicks: z.number().int().positive().optional()
           .describe("Optional budget: maximum working turns. Only set it when the user asked for a cap; otherwise the goal runs until met."),
         maxHours: z.number().positive().optional()
-          .describe("Optional budget: hours before the goal expires. Set it when the user asked to work for a stated amount of time (\"work on this for 3 hours\"); otherwise the goal runs until met."),
+          .describe("Optional budget: hours before the goal expires. Set it when the user asked to work for a stated amount of time (\"work on this for 3 hours\"); otherwise the goal runs until met. A time box is a request for that much work: use it, and do not report done minutes in because the criteria passed."),
       },
     }, async (params) => scheduled(() => goals.create(caller, run, params)))
 
