@@ -263,7 +263,7 @@ for (const phase of ["reserve readiness", "Temporal connection", "Temporal worke
 }
 
 describe("built web delivery", () => {
-  async function fixture(t: TestContext, previewDomain?: string) {
+  async function fixture(t: TestContext, previewDomain?: string, env: Record<string, string> = {}) {
     const dir = await mkdtemp(join(tmpdir(), "moyai-static-"))
     const html = "<!doctype html><title>Moyai</title>"
     const script = "console.log('Built Moyai');\n".repeat(100)
@@ -280,11 +280,13 @@ describe("built web delivery", () => {
         writeFile(join(dir, "assets", "index-C592Uv4Q.css.gz"), gzipSync(css)),
         writeFile(join(dir, "assets", "appearance.js"), "document.documentElement.dataset.theme = 'dark'"),
         writeFile(join(dir, "api"), html),
+        writeFile(join(dir, "apple-touch-icon.png"), "png"),
+        writeFile(join(dir, "manifest.webmanifest"), "{}"),
       ])
       const server = await createServer({ config: loadConfig({
         MOYAI_STATIC_DIR: dir, MOYAI_CHECKPOINT_STORAGE: "local",
         MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
-        MOYAI_PREVIEW_DOMAIN: previewDomain, MOYAI_SESSION_SECRET: crypto.randomUUID(),
+        MOYAI_PREVIEW_DOMAIN: previewDomain, MOYAI_SESSION_SECRET: crypto.randomUUID(), ...env,
       }) })
       t.after(async () => {
         await server.close()
@@ -400,6 +402,20 @@ describe("built web delivery", () => {
     const appearance = await server.app.inject({ url: "/assets/appearance.js" })
     assert.equal(appearance.statusCode, 200)
     assert.equal(appearance.headers["cache-control"], "public, max-age=0")
+  })
+
+  it("serves the Home Screen icon and manifest to a signed-out request", async t => {
+    // iOS fetches these without the session cookie when adding the app to the Home Screen.
+    const { server } = await fixture(t, undefined, { MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "s".repeat(32) })
+    assert.equal((await server.app.inject({ url: "/api/sessions" })).statusCode, 401)
+    for (const [url, type] of [
+      ["/apple-touch-icon.png", "image/png"], ["/manifest.webmanifest", "application/manifest+json"],
+    ]) {
+      const response = await server.app.inject({ url })
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.headers["content-type"], type)
+      assert.equal(response.headers["cache-control"], "public, max-age=0")
+    }
   })
 
   it("allows frames only from the configured preview subdomains", async t => {
