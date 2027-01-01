@@ -1232,7 +1232,7 @@ function App({ account, onAccountChange }: {
                 allowToolChoice={account.gatewaySignIn} onSelect={openConnection}
                 githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
                 gitLabReturn={gitLabReturn} slackError={slackError} onSlackReturnHandled={clearSlackError} />}
-              harnesses={harnesses} defaults={defaults}
+              harnesses={harnesses} defaultHarnesses={harnessCatalog?.defaultHarnesses ?? harnesses} defaults={defaults}
               defaultLoading={modelsLoading || (!harnessCatalog && !harnessCatalogFailed) || awaitingPersonalProfile}
               defaultError={harnessCatalogFailed}
               models={models} modelsError={modelError} modelLoadFailed={modelLoadFailed}

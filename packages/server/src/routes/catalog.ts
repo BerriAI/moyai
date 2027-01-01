@@ -6,6 +6,7 @@ import { registerGatewayModels } from "./gateway-models.js"
 import { gatewayPermissions, manageGateway } from "../gateway/management.js"
 import { GATEWAY_REQUEST_BYTES, NATIVE_DEFAULT_MODEL, SkillDraftSchema, SkillName, resourceId } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
+import { can } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
 import { scopeGatewayModels } from "../local-harnesses.js"
 import type { FastifyInstance } from "fastify"
@@ -29,10 +30,12 @@ export function registerCatalogRoutes(
   registerGatewayModels(app, config, gateway)
   app.get("/api/harnesses", async (request, reply) => {
     const user = getRequestUser(request, config)
-    const { disabled } = await readHarnessPolicy(store, user ? { userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" } : undefined, config)
+    const { global, disabled } = await readHarnessPolicy(store, user ? { userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" } : undefined, config)
     reply.header("cache-control", "private, no-store")
     return {
       harnesses: await orchestrator.listEnabledHarnesses(disabled),
+      // The workspace default applies to everyone, so its options ignore the caller's own team and role rules.
+      ...(user && can(user, "defaults.manage") ? { defaultHarnesses: await orchestrator.listEnabledHarnesses(global) } : {}),
       defaults: await resolveSessionDefaults(store, config, disabled),
       queuesFollowUps: orchestrator.queuesFollowUps,
       yoloAllowed: await readYoloAllowed(store),

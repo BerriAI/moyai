@@ -152,10 +152,11 @@ async function sessionView(t: TestContext, initialPath = "/") {
       onMoveSessionToFolder: async () => {}, ...props,
     })))))
   }
-  const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "account" | "section" | "peopleTab" | "onSelectSection">) => {
+  const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "account" | "section" | "peopleTab" | "onSelectSection">
+    & Partial<Pick<React.ComponentProps<typeof Settings>, "harnesses" | "defaultHarnesses">>) => {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
     await act(() => root.render(React.createElement(AccountQueries, null, React.createElement(Settings, {
-      onAccountChange: noop, onGatewayChange: noop, harnesses: [], models: [], modelsError: "", profileError: "",
+      onAccountChange: noop, onGatewayChange: noop, harnesses: [], defaultHarnesses: [], models: [], modelsError: "", profileError: "",
       onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onModelsChange: async () => {}, onOpenSession: noop,
       collapsed: false, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
     }))))
@@ -2784,6 +2785,24 @@ test("The sidebar keeps the theme toggle only when there is no account to open S
   await act(async () => container.querySelector<HTMLButtonElement>('footer button[aria-label="Dark mode"]')!.click())
   assert.equal(root.dataset.theme, "dark")
   assert.deepEqual(footer(), ["Light mode", "Customizations"])
+})
+
+test("the workspace default keeps a harness that only the admin's own team cannot use", async t => {
+  const { renderSettings, container, window } = await sessionView(t)
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    harnessId: "codex", modelId: null, fallback: { harnessId: "claude-code", modelId: "" },
+  }))
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: "team-alpha", role: "defaults", permissions: ["defaults.manage"], signIn: null, mode: "accounts" } as const
+  const [claude, codex] = [["claude-code", "Claude Code"], ["codex", "Codex"]].map(([id, name]) =>
+    HarnessEntrySchema.parse({ id, slug: id, name, version: "1", command: id, capabilities: {} }))
+  await renderSettings({ account: { ...account, permissions: [...account.permissions] }, section: "harnesses", onSelectSection() {},
+    harnesses: [claude], defaultHarnesses: [claude, codex] })
+
+  const picker = container.querySelector<HTMLButtonElement>('button[aria-label^="Default harness"]')!
+  assert.equal(picker.getAttribute("aria-label"), "Default harness, Codex")
+  await act(async () => picker.click())
+  assert.deepEqual([...window.document.querySelectorAll('[role="option"]')].map(option => option.textContent),
+    ["Automatic (based on model)", "Claude Code", "Codex"])
 })
 
 test("Settings groups the same authorized sections in the sidebar and mobile picker", async t => {
