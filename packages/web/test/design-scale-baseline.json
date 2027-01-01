@@ -51,7 +51,7 @@
     "colour": 1
   },
   "src/components/customizations.css": {
-    "space": 7,
+    "space": 3,
     "font-weight": 1
   },
   "src/components/details.css": {
