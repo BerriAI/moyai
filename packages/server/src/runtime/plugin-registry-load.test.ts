@@ -44,6 +44,17 @@ describe("PluginRegistry loadAll", () => {
     assert.equal(await store.getSetting(MOYAI_PLUGINS_SETTING_KEY), null)
   })
 
+  it("keeps the records it loaded from, whatever is installed afterwards", async () => {
+    const store = new MemoryStore()
+    const shas = await installAll(store, { first: GOOD_ENTRY })
+    const { host } = newRegistry(store)
+    assert.deepEqual(host.loaded(), [])
+    await host.loadAll()
+    await installAll(store, { second: GOOD_ENTRY })
+    assert.deepEqual(host.loaded().map(plugin => [plugin.id, plugin.commitSha]), [["first", shas.first]])
+    assert.deepEqual((await host.list()).map(plugin => plugin.id), ["first", "second"])
+  })
+
   it("loads an installed plugin from a Git URL and calls its setup with the plugin API", async () => {
     const store = new MemoryStore()
     const shas = await installAll(store, { hello: "export default async api => { api.say('hi') }\n" })

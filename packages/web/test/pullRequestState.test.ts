@@ -132,7 +132,7 @@ test("a pull request's overview does not wait for its description", async t => {
     Object.defineProperty(globalThis, key, { configurable: true, value })
     cleanup.push(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key))
   }
-  const { createServer } = await import("vite")
+  const { createServer } = await import("./viteServer")
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true, hmr: false }, appType: "custom" })
   cleanup.push(() => server.close())
   const { Overview } = await server.ssrLoadModule("/components/PullRequestPanel.tsx") as typeof import("../src/components/PullRequestPanel")

@@ -191,7 +191,7 @@ export class LiteLLMGateway {
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
   private modelCatalogGeneration = 0
-  private readonly pendingMcpScopes = new Map<string, Promise<string | undefined>>()
+  private readonly pendingMcpScopes = new Map<string, { startedAt: number; lookup: Promise<string | undefined> }>()
   private readonly speech = new Map<string, { until: number; models: Promise<SpeechModels> }>()
 
   constructor(
@@ -749,19 +749,42 @@ export class LiteLLMGateway {
     return this.login.connectorRequest(userId, path, { signal: AbortSignal.timeout(4000) }, revision)
   }
 
-  /** Keep credential setup discoverable, but omit disconnected servers from executable tools. */
-  async connectedMcpScope(userId: string, revision: string, requested?: string) {
+  /**
+   * Keep credential setup discoverable, but omit disconnected servers from executable tools.
+   * `waitMs` limits how long this caller waits, counted from when the shared
+   * lookup began. The lookup itself keeps running for callers that can wait.
+   */
+  async connectedMcpScope(userId: string, revision: string, requested?: string, waitMs?: number) {
     // Connector grants can change independently of the login revision.
     // Share only pending lookups; a later request must refresh visibility.
     const key = JSON.stringify([userId, revision, requested ?? null])
-    const pending = this.pendingMcpScopes.get(key)
-    if (pending) return pending
-    const lookup = this.loadConnectedMcpScope(userId, revision, requested)
-    this.pendingMcpScopes.set(key, lookup)
+    let pending = this.pendingMcpScopes.get(key)
+    if (!pending) {
+      const started = { startedAt: Date.now(), lookup: this.loadConnectedMcpScope(userId, revision, requested) }
+      const forget = () => {
+        if (this.pendingMcpScopes.get(key) === started) this.pendingMcpScopes.delete(key)
+      }
+      started.lookup.then(forget, forget)
+      this.pendingMcpScopes.set(key, started)
+      pending = started
+    }
+    if (waitMs === undefined) return pending.lookup
+    // Each gateway request in the lookup has its own limit, but the credential
+    // work ahead of it does not. A caller with a deadline of its own stops
+    // waiting here, and one that arrives after the limit does not wait at all.
+    const remaining = pending.startedAt + waitMs - Date.now()
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      return await lookup
+      return await Promise.race([
+        pending.lookup,
+        new Promise<never>((_resolve, reject) => {
+          const expire = () => reject(new Error("AI gateway MCP registry timed out"))
+          if (remaining > 0) timer = setTimeout(expire, remaining)
+          else expire()
+        }),
+      ])
     } finally {
-      this.pendingMcpScopes.delete(key)
+      clearTimeout(timer)
     }
   }
 
