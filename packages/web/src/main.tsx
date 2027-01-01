@@ -33,20 +33,23 @@ import "./components/skills.css"
 import "./components/github-access.css"
 import "./components/settings.css"
 import { SessionOpening } from "./components/SessionOpening"
-import { loadTranscript, preloadPromptInput, SessionView } from "./components/SessionView"
+import { loadTranscript, preloadPromptInput, preloadTranscriptWhenIdle, SessionView } from "./components/SessionView"
 import type { IncognitoMode } from "./components/Incognito"
 import { useComposerDrafts } from "./components/composerDraft"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import { BotsHome } from "./components/BotsPanel"
 import { OutcomeDetailPanel } from "./components/OutcomesPanel"
+import { pacedFrames } from "./streamPacing"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
   openCreatedSession, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
-import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
+import { defaultRoute, routeTabId, useAppRoute, type AppRoute, type SettingsRoute, type SettingsSection } from "./routing"
+import { NavTabView } from "./builtInTabs"
+import { navTab } from "./navTab"
 import { appRouteUrl, canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { usePageUsage } from "./pageUsage"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
@@ -61,8 +64,9 @@ import { afterStartupList, runStartupFetches } from "./startup"
 import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
-import { installChunkReloadHandlers, isChunkLoadError, loadAhead, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
+import { installChunkReloadHandlers, isChunkLoadError, preloadChunk, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
 import { loadMarkdown } from "./components/LazyMarkdown"
+import { lazyChunk } from "./lazyChunk"
 import { installPressFeedback } from "./press"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 import { Menu } from "lucide-react"
@@ -79,19 +83,18 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
 }
 
 // Pages behind a tab load when the tab first opens, so a cold load of Home or a session does not carry them.
-const KanbanBoard = React.lazy(async () => ({ default: (await import("./components/KanbanBoard")).KanbanBoard }))
-const AutomationsPage = React.lazy(async () => ({ default: (await import("./components/AutomationsPage")).AutomationsPage }))
+const KanbanBoard = lazyChunk(() => import("./components/KanbanBoard").then(module => module.KanbanBoard))
+const AutomationsPage = lazyChunk(() => import("./components/AutomationsPage").then(module => module.AutomationsPage))
 // The library draws Markdown as soon as it opens, so it arrives with the renderer.
-const ArtifactLibrary = React.lazy(async () => ({ default: (await Promise.all([import("./components/ArtifactLibrary"), loadMarkdown()]))[0].ArtifactLibrary }))
-const SkillsPanel = React.lazy(async () => ({ default: (await import("./components/Skills")).SkillsPanel }))
-const AgentsPanel = React.lazy(async () => ({ default: (await import("./components/AgentsPanel")).AgentsPanel }))
-const ConnectorsPanel = React.lazy(async () => ({ default: (await import("./components/ConnectorsPanel")).ConnectorsPanel }))
-const loadConnections = () => import("./components/Connections")
-const Connections = React.lazy(async () => ({ default: (await loadConnections()).Connections }))
-const Settings = React.lazy(() => {
+const ArtifactLibrary = lazyChunk(() => Promise.all([import("./components/ArtifactLibrary"), loadMarkdown()]).then(([module]) => module.ArtifactLibrary))
+const SkillsPanel = lazyChunk(() => import("./components/Skills").then(module => module.SkillsPanel))
+const AgentsPanel = lazyChunk(() => import("./components/AgentsPanel").then(module => module.AgentsPanel))
+const ConnectorsPanel = lazyChunk(() => import("./components/ConnectorsPanel").then(module => module.ConnectorsPanel))
+const Connections = lazyChunk(() => import("./components/Connections").then(module => module.Connections))
+const Settings = lazyChunk(() => {
   // Connections is drawn inside Settings, so its chunk is requested alongside instead of after it.
-  void loadAhead(loadConnections)
-  return import("./components/Settings")
+  preloadChunk(Connections.load)
+  return import("./components/Settings").then(module => module.default)
 })
 const emptyTimeline = createSessionTimeline().snapshot()
 const NO_MODELS = "No models are available. Ask an admin to check the AI Gateway settings."
@@ -129,9 +132,13 @@ function App({ account, onAccountChange }: {
     navigate: navigateRoute,
   } = useAppRoute(workspaceApps)
   usePageUsage(route)
+  // Settings is one tap from every page, so its code is fetched while the page is idle instead of on that tap.
+  const signedIn = Boolean(account)
+  React.useEffect(() => { if (signedIn) return Settings.preloadWhenIdle() }, [signedIn])
   const routeRef = React.useRef(route)
   routeRef.current = route
   const activeTab = route.tab
+  const activeTabId = routeTabId(route)
   const boardScope = route.tab === "board" ? route.scope : defaultBoardScope
   const lastBoardScope = React.useRef(boardScope)
   const lastSettingsRoute = React.useRef<SettingsRoute>({ tab: "settings", section: "profile" })
@@ -164,16 +171,7 @@ function App({ account, onAccountChange }: {
   const [approvalTarget, setApprovalTarget] = React.useState<{ sessionId: string | null; id: string }>()
   const activeSessionId = route.tab === "sessions" ? route.sessionId : retainedSessionId
   // Most visits open a session next, so Home fetches the transcript's code once it is idle instead of on the tap.
-  // Safari has no idle callback.
-  React.useEffect(() => {
-    const load = () => void loadAhead(() => import("./components/Transcript"), () => import("./components/Markdown"))
-    if (!window.requestIdleCallback) {
-      const timer = window.setTimeout(load, 2000)
-      return () => window.clearTimeout(timer)
-    }
-    const idle = window.requestIdleCallback(load, { timeout: 5000 })
-    return () => window.cancelIdleCallback(idle)
-  }, [])
+  React.useEffect(() => preloadTranscriptWhenIdle(), [])
   // A chosen session needs that code at once: it is requested alongside the session's events, not after they arrive.
   React.useEffect(() => { if (activeSessionId) void loadTranscript().catch(() => {}) }, [activeSessionId])
   const activeSessionIdRef = React.useRef(activeSessionId)
@@ -395,8 +393,9 @@ function App({ account, onAccountChange }: {
   }, [])
 
   React.useEffect(() => {
-    if (activeTab !== "sessions") document.title = `${activeTab[0].toUpperCase()}${activeTab.slice(1)} · Moyai`
-  }, [activeTab])
+    const label = navTab.get(activeTabId)?.label
+    if (activeTabId !== "sessions" && label) document.title = `${label} · Moyai`
+  }, [activeTabId])
 
   const sessionRefreshRef = React.useRef(0)
   const appliedSessionRevision = React.useRef(0)
@@ -420,10 +419,10 @@ function App({ account, onAccountChange }: {
     if (resolved !== current) navigate(resolved, { replace: true })
   }, [folders, foldersLoaded, navigate, route])
 
-  const selectTab = (tab: NavTab) => {
+  const selectTab = (tab: string) => {
     closeMobileMenu()
-    if (routeRef.current.tab === tab) return
-    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, q: "", harnessId: null })
+    if (routeTabId(routeRef.current) === tab) return
+    if (tab === "board") navigate({ tab: "board", scope: lastBoardScope.current, q: "", harnessId: null })
     else if (tab === "settings") navigate(lastSettingsRoute.current)
     else navigate(defaultRoute(tab))
   }
@@ -648,6 +647,7 @@ function App({ account, onAccountChange }: {
 
     const initial = newSession.current
     newSession.current = null
+    const frames = pacedFrames()
     const transcript = openSessionTranscript({
       id: activeSessionId,
       cache: transcriptCache,
@@ -655,8 +655,8 @@ function App({ account, onAccountChange }: {
       revision: { issued: sessionRefreshRef, applied: appliedSessionRevision },
       getSession: api.getSession,
       subscribe: subscribeSessionEvents,
-      requestFrame: (callback) => requestAnimationFrame(callback),
-      cancelFrame: (handle) => cancelAnimationFrame(handle),
+      requestFrame: frames.request,
+      cancelFrame: frames.cancel,
       onLoaded: (detail) => {
         setSessionLoadError("")
         applySessionState(detail)
@@ -988,6 +988,15 @@ function App({ account, onAccountChange }: {
     },
   })
   const listed = sessions.find(item => item.id === activeSession?.id)
+  // One object until one of its sources changes, so what is drawn from the session is not drawn again on every render.
+  const shownSession = React.useMemo(() => activeSession && listed ? {
+    ...activeSession,
+    // Only the sidebar response includes pull request summaries, and it is also the
+    // live source for titles: agent renames update it without setting titleEdited.
+    pullRequests: listed.pullRequests,
+    title: listed.title,
+    titleEdited: listed.titleEdited,
+  } : activeSession, [activeSession, listed])
   const syncedListedRef = React.useRef<Session | undefined>(undefined)
   React.useEffect(() => {
     if (!activeSession || !listed || syncedListedRef.current === listed) return
@@ -1025,7 +1034,7 @@ function App({ account, onAccountChange }: {
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
         onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : setSessionsCollapsed)(value => !value)}
-        activeTab={activeTab}
+        activeTab={activeTabId}
         onSelectTab={selectTab}
         onOpenSlackConnection={workspace => openConnection("slack", workspace && canManageWorkspaceApp(workspaceApps, "slack") ? true : undefined)}
         folders={folders}
@@ -1119,14 +1128,7 @@ function App({ account, onAccountChange }: {
             slackChannelName={channelName}
             slackDestination={slackDestination}
             slackReplies={repliesShared}
-            session={activeSession && listed ? {
-              ...activeSession,
-              // Only the sidebar response includes pull request summaries, and it is also the
-              // live source for titles: agent renames update it without setting titleEdited.
-              pullRequests: listed.pullRequests,
-              title: listed.title,
-              titleEdited: listed.titleEdited,
-            } : activeSession}
+            session={shownSession}
             sessions={sessions}
             timeline={timeline}
             approvals={approvals}
@@ -1219,7 +1221,10 @@ function App({ account, onAccountChange }: {
           </React.Suspense>
         </React.Activity>}
         <React.Suspense fallback={<p role="status">Loading…</p>}>
-        {route.tab === "board" && (
+        <NavTabView route={route} views={{
+        // The session stays mounted above while another tab is open, so it keeps its draft.
+        sessions: () => null,
+        board: route => (
           <KanbanBoard
             sessions={sessions}
             folders={folders}
@@ -1258,16 +1263,16 @@ function App({ account, onAccountChange }: {
             onAction={setBoardAction}
             onDeleteSession={setBoardDeleting}
           />
-        )}
-        {route.tab === "automations" && <AutomationsPage route={route} navigate={navigate} sessions={sessions}
+        ),
+        automations: route => <AutomationsPage route={route} navigate={navigate} sessions={sessions}
           harnesses={harnesses} models={models} defaults={defaults} accountId={account?.id} ownerName={account?.name}
           onOpenSession={id => {
             navigateSession(id)
             void refreshSessions().catch(() => {})
           }}
-          onRunStarted={() => void refreshSessions().catch(() => {})} />}
-        {route.tab === "artifacts" && <ArtifactLibrary route={route} navigate={navigate} />}
-        {route.tab === "customizations" && (
+          onRunStarted={() => void refreshSessions().catch(() => {})} />,
+        artifacts: route => <ArtifactLibrary route={route} navigate={navigate} />,
+        customizations: route => (
           <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}
             gateway={account?.gatewayConnected === undefined ? undefined : {
               connected: account.gatewayConnected,
@@ -1300,8 +1305,8 @@ function App({ account, onAccountChange }: {
               onQueryChange={q => navigate({ ...route, q }, { replace: true })} />}
             </React.Suspense>
           </Customizations>
-        )}
-        {route.tab === "bots" && route.outcomeId && (
+        ),
+        bots: route => route.outcomeId ? (
           <OutcomeDetailPanel
             id={route.outcomeId}
             onBack={() => navigate({ ...route, outcomeId: null })}
@@ -1310,12 +1315,10 @@ function App({ account, onAccountChange }: {
               void refreshSessions().catch(() => {})
             }}
           />
-        )}
-        {route.tab === "bots" && !route.outcomeId && (
+        ) : (
           <BotsHome accountId={accountId} sessions={sessions} toolsEnabled={account?.skillsEnabled} onOpenSession={openBotSession} />
-        )}
-        </React.Suspense>
-        {route.tab === "settings" && account && (
+        ),
+        settings: route => account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} peopleTab={route.peopleTab} onSelectSection={openSettings}
               onReplaceSection={replaceSettingsSection}
@@ -1356,7 +1359,9 @@ function App({ account, onAccountChange }: {
               onGatewayChange={applyGatewaySettings}
               collapsed={settingsCollapsed} />
           </React.Suspense>
-        )}
+        ),
+        }} />
+        </React.Suspense>
       </main>
     </div></UnseenSessions.Provider></SlackNames.Provider></SlackSessions.Provider>
   )

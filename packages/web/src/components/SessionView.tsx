@@ -28,7 +28,6 @@ import { SlackSessions } from "./SlackThread"
 import { SlackAccess } from "./SlackAccount"
 import { useChatSharing } from "./ChatSurfaceAccount"
 import type { PromptEditor } from "./PromptInput"
-import type { Transcript as TranscriptView } from "./Transcript"
 import { useComputer } from "./useComputer"
 import { SpeechMissing, type Speech } from "./Speech"
 import { TalkButton, TalkControls, TalkStage, type Talk } from "./Talk"
@@ -43,7 +42,7 @@ import { draftAwaitingModels } from "../modelSelection"
 import { HomeBots } from "./BotsPanel"
 import { botExamples } from "./botExamples"
 import { returningFromSlack } from "./BotSlack"
-import { botSessions, personalSessions } from "./SessionHistory"
+import { botSessions } from "./SessionHistory"
 import { BotChatControls, BotChatSurface, useBotChatView } from "./BotChat"
 import { useApprovalTarget } from "./useApprovalTarget"
 import { BotAvatar } from "./BotAvatar"
@@ -54,6 +53,7 @@ import { ComposerBots, ComposerMenu } from "./ComposerMenu"
 import { HomeActivity } from "./HomeActivity"
 import { usePhone } from "../phone"
 import { loadMarkdown } from "./LazyMarkdown"
+import { lazyChunk } from "../lazyChunk"
 
 type PromptInputComponent = typeof import("./PromptInput").default
 let promptInput: PromptInputComponent | undefined
@@ -88,15 +88,13 @@ function MentionInput({ plain, ...props }: React.ComponentProps<PromptInputCompo
   return Input ? <Input {...props} /> : plain
 }
 
-let Transcript: typeof TranscriptView | undefined
-let transcriptLoading: Promise<void> | undefined
-/** Fetches the transcript and the Markdown it draws. Home needs neither, so they load when a session is first chosen. */
-export function loadTranscript(): Promise<void> {
-  return transcriptLoading ??= Promise.all([import("./Transcript"), loadMarkdown()]).then(([module]) => { Transcript = module.Transcript })
-}
+// The transcript and the Markdown it draws. Home needs neither, so they load when a session is first chosen.
+const Transcript = lazyChunk(() => Promise.all([import("./Transcript"), loadMarkdown()]).then(([module]) => module.Transcript))
+export const loadTranscript = () => Transcript.load()
+export const preloadTranscriptWhenIdle = () => Transcript.preloadWhenIdle()
 // These panels draw Markdown too and open on request.
-const ArtifactPanel = React.lazy(async () => ({ default: (await import("./ArtifactPanel")).ArtifactPanel }))
-const PullRequestPanel = React.lazy(async () => ({ default: (await import("./PullRequestPanel")).PullRequestPanel }))
+const ArtifactPanel = lazyChunk(() => import("./ArtifactPanel").then(module => module.ArtifactPanel))
+const PullRequestPanel = lazyChunk(() => import("./PullRequestPanel").then(module => module.PullRequestPanel))
 
 /** The form being written in. A phone composer rests on one line until it is tapped, and again after a tap elsewhere.
     Focus alone can't decide: iOS moves it away as soon as a button in the composer is tapped. */
@@ -281,7 +279,7 @@ export function SessionView({
   composerDraft,
 }: SessionViewProps) {
   // A session waits for its transcript's code, so nothing below looks for a message before the conversation is drawn.
-  if (session && !Transcript) React.use(loadTranscript())
+  if (session) Transcript.suspend()
   const { search } = useLocation()
   const botChat = useBotChatView(session, Boolean(queued || (session && ["running", "allocating"].includes(session.status))), mentionsEnabled)
   const approvalTarget = useApprovalTarget(session?.id, approvals, initialApprovalId)
@@ -658,7 +656,7 @@ export function SessionView({
       {!incognito && talkInvite}
       <div className="home-content" data-talking={talk?.on || undefined}>
         {talk?.on ? <TalkStage talk={talk} size="large" /> : incognito ? <IncognitoIntro mode={incognito} /> : <h1>What are we building?</h1>}
-        {phone && !incognito && <HomeActivity sessions={personalSessions(sessions)} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
+        {phone && !incognito && <HomeActivity sessions={sessions} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
         <div className="home-prompt">{composer}</div>
         <div>
           <div className="session-access">
@@ -784,7 +782,7 @@ export function SessionView({
                     onClick={() => { composerDraft.setMessage({ text: example.message, mentions: [] }); (editor.current ?? promptRef.current)?.focus() }}>{example.summary}</button>)}</div>}
                 </> : botChat.bot?.description && <p>{botChat.bot.description}</p>}
               </div>
-            : Transcript && <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
+            : <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
                 harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
