@@ -10,6 +10,7 @@ export const UploadIds = z.array(z.string().uuid()).min(1).max(MAX_UPLOADS)
   .refine(ids => new Set(ids).size === ids.length, "Attach each file once.").optional()
 
 export const IMAGE_EXTENSIONS = /\.(png|jpe?g|webp|gif)$/i
+export const VIDEO_EXTENSIONS = /\.(mp4|m4v|webm)$/i
 export const TEXT_EXTENSIONS = /\.(txt|text|md|markdown|mdx|csv|tsv|json|jsonl|ndjson|log|xml|yaml|yml|toml|ini|sql|diff|patch|css|html?|js|jsx|mjs|cjs|ts|tsx|py|go|rs|rb|java|kt|swift|sh|bash|zsh|c|cc|cpp|h|hpp|cs|php|vue|svelte|r|scala|lua|ipynb)$/i
 
 export function uploadError({ name, size }: Pick<Upload, "name" | "size">) {

@@ -15,6 +15,7 @@ export interface AgentChatDeliveryPolicy {
 }
 
 export class DeliveryError extends WorkspaceError {}
+export class DeliveryConflict extends WorkspaceError {}
 export class UnpublishedDeliveryError extends WorkspaceError {}
 
 type Delivery<R> = { digest: string; receipt?: R }
@@ -37,7 +38,7 @@ export async function deliverOnce<R extends object>(
   await store.updateGatewayGrant(key, async raw => {
     if (!raw) return box.seal(key, { digest })
     const attempt = box.open<Delivery<R>>(key, raw)
-    if (attempt?.digest !== digest) throw new WorkspaceError(`A ${policy.name} request ID was reused for another action.`)
+    if (attempt?.digest !== digest) throw new DeliveryConflict(`A ${policy.name} request ID was reused for another action.`)
     if (!attempt.receipt) throw unknownDelivery()
     previous = attempt.receipt
     return raw

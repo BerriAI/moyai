@@ -138,3 +138,48 @@ test("PostgreSQL sends a bucket the last piece of a file only once it has passed
   await assert.rejects(draft(refused, async function* () { yield Buffer.from("c"); yield Buffer.from("d"); throw new Error("refused") }), /refused/)
   assert.deepEqual([sent, removed], [["a", "b", "c"], [replaced, refused]])
 })
+
+for (const backend of ["memory", "postgres"] as const) {
+  test(`${backend} keeps staged drafts out of the composer's draft cap`, async t => {
+    const database = process.env.MOYAI_TEST_DATABASE_URL
+    if (backend === "postgres" && !database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+    const pool = backend === "postgres" && database ? new pg.Pool({ connectionString: database }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const owner = { id: randomUUID(), teamId: null }
+    const sessionId = randomUUID()
+    t.after(async () => {
+      try {
+        await store.deleteSession(sessionId)
+        await pool?.query("DELETE FROM web_uploads WHERE owner_id = $1", [owner.id])
+      } finally { await store.close() }
+    })
+    await store.init()
+    const now = new Date().toISOString()
+    const session = await store.createSession(SessionSchema.parse({
+      id: sessionId, userId: owner.id, title: "Child", harnessId: "codex", modelId: "test", blueprintId: "test",
+      writerEpoch: 1, status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+    }))
+    const draft = (name: string, staged?: boolean) => {
+      const file = { id: randomUUID(), name, size: 1 }
+      return store.attachments.draft(owner, file, {
+        size: 1, signal: new AbortController().signal, read: async () => Readable.from([Buffer.from("a")]),
+      }, { staged }).then(() => file.id)
+    }
+    const staged = [await draft("mock.html", true), await draft("spec.md", true)]
+    const composer: string[] = []
+    for (let i = 0; i < 24; i++) composer.push(await draft(`${i}.txt`))
+    // Neither pool evicts the other: all 24 composer drafts and both staged files remain claimable.
+    assert.deepEqual((await store.attachments.claim(session, staged)).map(file => file.name), ["mock.html", "spec.md"])
+    assert.equal((await store.attachments.claim(session, composer)).length, 24)
+    const discarded = await draft("unused.md", true)
+    await store.attachments.discard(owner, discarded)
+    await assert.rejects(store.attachments.claim(session, [discarded]), /unavailable/)
+
+    // A staged write still clears expired drafts, staged or not, so a crash between staging and claim cannot leak them.
+    const expired = [await draft("old.md"), await draft("old.html", true)]
+    if (pool) await pool.query("UPDATE web_uploads SET created_at = now() - interval '2 days' WHERE id = ANY($1::uuid[])", [expired])
+    else t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * 86_400_000 })
+    await draft("new.md", true)
+    for (const id of expired) await assert.rejects(store.attachments.claim(session, [id]), /unavailable/)
+  })
+}

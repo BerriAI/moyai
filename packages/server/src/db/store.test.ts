@@ -2,8 +2,8 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
 import pg from "pg"
-import { SessionSchema } from "@moyai/shared"
-import { MemoryStore, PostgresStore } from "./store.js"
+import { AutomationSchema, RunSchema, SessionSchema } from "@moyai/shared"
+import { MemoryStore, PostgresStore, groupPullRequestSummaries } from "./store.js"
 import { SessionWakes } from "../runtime/session-wakes.js"
 import { Accounts, hashPassword } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
@@ -11,6 +11,109 @@ import { loadConfig } from "../config.js"
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 for (const backend of ["memory", "postgres"]) {
+  it(`reads an automation's run outcomes from each session's first turn (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const [id, automationId, taskKey] = [randomUUID(), randomUUID(), randomUUID()]
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM runs WHERE session_id = $1", [id])
+        await pool?.query("DELETE FROM sessions WHERE id = $1", [id])
+      } finally { await store.close() }
+    })
+    await store.init()
+    const now = new Date().toISOString()
+    await store.createSession(SessionSchema.parse({
+      id, title: "Run", userId: randomUUID(), automationId, taskKey, status: "paused", harnessId: "h", blueprintId: "b", modelId: "m",
+      createdAt: now, updatedAt: now, lastActiveAt: now,
+    }))
+    for (const [operationKey, status] of [[taskKey, "failed"], [randomUUID(), "completed"]] as const) await store.createRun(RunSchema.parse({
+      id: randomUUID(), sessionId: id, operationKey, status, prompt: "work", harnessId: "h", modelId: "m", writerEpoch: 1, startedAt: now,
+    }))
+    assert.deepEqual(await store.automationRunStatuses(automationId), { [id]: "failed" })
+    const [opening] = await store.listRuns(id)
+    await store.appendEvent(id, opening.id, "user_message", { text: "work", othersWork: true })
+    assert.equal((await store.turnStart(id, opening.id))?.othersWork, true, "and who wrote its work")
+    assert.deepEqual(await store.automationRunStatuses(randomUUID()), {})
+  })
+
+  it(`moves whose access an automation uses only on a checked edit (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const id = randomUUID()
+    t.after(async () => { try { await store.deleteAutomation(id) } finally { await store.close() } })
+    await store.init()
+    const [first, second] = ["2026-01-01T00:00:00.000Z", "2026-01-01T00:00:01.000Z"]
+    const automation = AutomationSchema.parse({ id, name: "Sweep", ownerId: "ana", triggerType: "cron", cronExpression: "0 9 * * *", prompt: "work", createdAt: first, updatedAt: first })
+    await store.upsertAutomation(automation)
+    assert.deepEqual([(await store.getAutomation(id))?.visibility, (await store.getAutomation(id))?.teamIds, (await store.getAutomation(id))?.organizationId], ["private", [], null])
+    const taken = { ...automation, ownerId: "ben", visibility: "team" as const, teamIds: ["alpha", "beta"], organizationId: "org", sharedBy: "ana", editedBy: "cam", updatedAt: second }
+    assert.equal(await store.upsertAutomation(taken, "2025-01-01T00:00:00.000Z"), null)
+    assert.equal((await store.getAutomation(id))?.ownerId, "ana")
+    const last = async () => { const auto = await store.getAutomation(id); return [auto?.lastRunAt, auto?.lastRunSessionId, auto?.lastRunStatus, auto?.lastRunError, auto?.lastStartError] }
+    await store.recordAutomationOutcome(id, { attempt: await store.nextAutomationAttempt(), lastRunAt: first, lastRunSessionId: "ana-session", lastRunStatus: "running" })
+    await store.recordAutomationOutcome(id, { attempt: await store.nextAutomationAttempt(), lastRunStatus: "running", lastRunError: "Ana's detail", lastStartError: "Ana's start" })
+    const before = await last()
+    assert.equal(before.includes(null), false)
+    await store.upsertAutomation({ ...automation, name: "Renamed", updatedAt: "2026-01-01T00:00:00.500Z" }, first)
+    assert.deepEqual(await last(), before, "an ordinary edit keeps the last result")
+    await store.upsertAutomation(taken, "2026-01-01T00:00:00.500Z")
+    assert.deepEqual(await last(), [null, null, null, null, null])
+    // Ana's run was still going. Its ending stays hers.
+    await store.recordAutomationOutcome(id, { expectedSessionId: "ana-session", lastRunStatus: "failed", lastRunError: "Ana's late detail" })
+    assert.deepEqual(await last(), [null, null, null, null, null])
+    const saved = await store.getAutomation(id)
+    assert.deepEqual([saved?.ownerId, saved?.visibility, saved?.teamIds, saved?.organizationId, saved?.sharedBy, saved?.editedBy], ["ben", "team", ["alpha", "beta"], "org", "ana", "cam"])
+  })
+
+  it(`keeps an automation's harness and model, and an unset model as null (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const id = randomUUID()
+    t.after(async () => { try { await store.deleteAutomation(id) } finally { await store.close() } })
+    await store.init()
+    const now = new Date().toISOString()
+    const automation = AutomationSchema.parse({
+      id, name: "Sweep", ownerId: randomUUID(), triggerType: "cron", cronExpression: "0 9 * * *", prompt: "Go", createdAt: now, updatedAt: now,
+    })
+    await store.upsertAutomation(automation)
+    assert.equal((await store.getAutomation(id))?.modelId, null)
+    await store.upsertAutomation({ ...automation, harnessId: "codex", modelId: "openai/gpt-test" })
+    const saved = await store.getAutomation(id)
+    assert.deepEqual([saved?.harnessId, saved?.modelId], ["codex", "openai/gpt-test"])
+  })
+
+  it(`shares Moyai API denials across store readers and clears them when the run ends (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const reader = pool ? new PostgresStore(pool) : store
+    const id = randomUUID()
+    t.after(async () => {
+      try { await pool?.query("DELETE FROM runs WHERE id = $1", [id]) } finally { await store.close() }
+    })
+    await store.init()
+    await store.createRun(RunSchema.parse({
+      id, sessionId: randomUUID(), operationKey: randomUUID(), status: "running", prompt: "work",
+      harnessId: "codex", modelId: "m", writerEpoch: 1, startedAt: new Date().toISOString(),
+    }))
+
+    const denial = { route: "/api/bots", reason: "Permission denied.", errorClass: "orchestration.moyai_api.post.bots.403" } as const
+    assert.equal(await reader.getMoyaiApiDenial(id, "request"), undefined)
+    await store.recordMoyaiApiDenial(id, "request", denial)
+    assert.deepEqual(await reader.getMoyaiApiDenial(id, "request"), denial)
+    await reader.recordMoyaiApiDenial(id, "request", { ...denial, reason: "Different denial." })
+    assert.deepEqual(await store.getMoyaiApiDenial(id, "request"), denial)
+    assert.ok(!Object.hasOwn((await reader.getRun(id))!, "moyaiApiDenials"))
+
+    await reader.clearMoyaiApiDenials(id)
+    assert.equal(await store.getMoyaiApiDenial(id, "request"), undefined)
+    await store.recordMoyaiApiDenial(id, "request", denial)
+
+    await reader.updateRun(id, { status: "completed", finishedAt: new Date().toISOString() })
+    await store.recordMoyaiApiDenial(id, "request", denial)
+    assert.equal(await reader.getMoyaiApiDenial(id, "request"), undefined)
+  })
+
   it(`serializes concurrent updates to an unset setting (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()
@@ -69,10 +172,40 @@ for (const backend of ["memory", "postgres"]) {
     const cleared = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: null }, rescheduled)
     assert.equal(cleared?.closeCheckAt, null)
     assert.equal(await store.updateSessionPullRequest(repository, 1, { status: "closed" }, rescheduled), null)
+    // Unfinished rows come due again once they have gone unchecked for a while, after any pending close.
+    const quiet = await due(new Date(Date.now() + 7 * 60 * 60_000).toISOString())
+    assert.equal(quiet[0].prNumber, 2)
+    assert.deepEqual(quiet.map(row => row.prNumber).sort(), [1, 2, 4])
     // A publish finishing after the close webhook must leave verification queued for the new head.
     const next = await store.upsertSessionPullRequest({ ...pr, prNumber: 2, headSha: "b".repeat(40) })
     assert.equal(next.closeCheckAt, first)
     assert.deepEqual((await due(later)).map(row => [row.prNumber, row.headSha]), [[2, next.headSha]])
+  })
+
+  it(`keeps every publisher linked to a shared pull request (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const repository = `example/shared-${randomUUID()}`
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM session_pull_requests WHERE repository = $1", [repository])
+      } finally {
+        await store.close()
+      }
+    })
+    await store.init()
+    const pr = { repository, prNumber: 7, branch: "feature", headSha: "a".repeat(40), status: "open" as const }
+    await store.upsertSessionPullRequest({ ...pr, sessionId: "sess-first" })
+    const taken = await store.upsertSessionPullRequest({ ...pr, sessionId: "sess-follow-up", headSha: "b".repeat(40) })
+    // The follow-up owns the watch, but the first session keeps its link so the sidebar can cluster them.
+    assert.equal(taken.sessionId, "sess-follow-up")
+    assert.deepEqual(taken.sessionIds, ["sess-first", "sess-follow-up"])
+    for (const id of ["sess-first", "sess-follow-up"]) {
+      assert.deepEqual((await store.listSessionPullRequests([id])).map(row => row.prNumber), [7])
+    }
+    const summaries = groupPullRequestSummaries(await store.listSessionPullRequests(["sess-first", "sess-follow-up"]))
+    assert.deepEqual(summaries.get("sess-first"), summaries.get("sess-follow-up"))
+    assert.equal(summaries.get("sess-first")?.[0]?.prNumber, 7)
   })
 
   it(`verifies individual watches after a close races a delayed reopen (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
@@ -193,10 +326,18 @@ for (const backend of ["memory", "postgres"]) {
     assert.deepEqual((await store.listOutcomes(ownerId)).map(o => o.id), [id])
     assert.deepEqual(await store.getOutcomeData(id), { metrics: [], dashboards: [] })
 
-    const metric = { id: "m1", name: "Downloads", unit: "count", howComputed: "pypistats", target: null, isPrimary: true, points: [{ date: "2026-11-20", value: 5 }], updatedAt: created }
+    const metric = { id: "m1", name: "Downloads", unit: "count", howComputed: "pypistats", kind: "level" as const, target: null, isPrimary: true, points: [{ date: "2026-11-20", value: 5 }], updatedAt: created }
     await Promise.all([1, 2, 3].map(n => store.updateOutcomeData(id, data => ({ ...data, metrics: [...data.metrics, { ...metric, id: `m${n}` }] }))))
     assert.deepEqual((await store.getOutcomeData(id))?.metrics.map(m => m.id).sort(), ["m1", "m2", "m3"])
     assert.equal(await store.updateOutcomeData(`missing-${randomUUID()}`, data => data), null)
+    const seen: boolean[] = []
+    const claim = (key: string) => store.updateOutcomeData(id, (data, fresh) => { seen.push(fresh); return data }, () => key)
+    await Promise.all([claim("pr-1"), claim("pr-1"), claim("pr-2")])
+    assert.deepEqual(seen.sort(), [false, true, true], "each piece of work is new once")
+    await assert.rejects(store.updateOutcomeData(id, () => { throw new Error("no") }, () => "pr-3"))
+    seen.length = 0
+    await claim("pr-3")
+    assert.deepEqual(seen, [true], "a failed change does not use the name up")
 
     for (let n = 0; n < 5; n++) {
       await store.addOutcomePost({ id: `${id}-p${n}`, outcomeId: id, kind: "update", text: `post ${n}`, metricId: n ? null : "m1", sessionId: null, createdAt: `2026-11-2${n}T09:00:00.000Z` })
@@ -357,3 +498,48 @@ it("merges a duplicate SSO row created before linking into the password account 
     [(await store.findUserByGrant(subject))?.id, (await store.findUserByGrant(`oidc-old-${suffix}`))?.id, (await store.findUserByGrant(alphaId))?.id],
     [userId, userId, userId])
 })
+
+for (const backend of ["memory", "postgres"]) {
+  it(`lists sessions a person joined but does not own, following harness switches (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const store = backend === "postgres" ? new PostgresStore(new pg.Pool({ connectionString: databaseUrl, max: 2 })) : new MemoryStore()
+    const [me, owner, tag] = [randomUUID(), randomUUID(), randomUUID()]
+    const now = new Date().toISOString()
+    const ids: string[] = []
+    t.after(async () => {
+      try { for (const id of ids) await store.deleteSession(id) } finally { await store.close() }
+    })
+    await store.init()
+    const add = async (name: string, userId: string, senders: (string | null)[], linkedFrom: string | null = null) => {
+      const id = `${name}-${tag}`
+      ids.push(id)
+      await store.createSession(SessionSchema.parse({ id, title: name, userId, harnessId: "codex", blueprintId: "b", modelId: "m",
+        linkedFromSessionId: linkedFrom && `${linkedFrom}-${tag}`, createdAt: now, updatedAt: now, lastActiveAt: now }))
+      for (const initiatorUserId of senders) await store.createRun(RunSchema.parse({
+        id: randomUUID(), sessionId: id, operationKey: randomUUID(), status: "completed", prompt: "p", harnessId: "codex", modelId: "m",
+        writerEpoch: 0, initiatorUserId, initiatorSource: "slack", startedAt: now, finishedAt: now }))
+    }
+    await add("mine", me, [me])
+    await add("joined", owner, [owner, me, me])
+    await add("switched", owner, [], "joined")
+    await add("unrelated", owner, [owner, null])
+    const titles = async (limit = 10) => (await store.participatedSessions(me, limit)).map(session => session.title).sort()
+    assert.deepEqual(await titles(), ["joined", "switched"])
+    assert.equal((await titles(1)).length, 1)
+    assert.deepEqual((await store.listSessions(me, { sidebar: true })).map(session => session.title), ["mine"])
+    // A pin belongs to the person who set it. It joins the session and survives the limit.
+    const pins = async (limit = 10) => (await store.participatedSessions(me, limit)).filter(session => session.pinned).map(session => session.title)
+    assert.deepEqual(await pins(), [])
+    assert.equal(await store.pinSession(`unrelated-${tag}`, me, true), true)
+    assert.deepEqual(await titles(), ["joined", "switched", "unrelated"])
+    assert.deepEqual(await titles(1), ["unrelated"])
+    assert.deepEqual(await pins(), ["unrelated"])
+    assert.ok(!(await store.getSession(`unrelated-${tag}`))!.pinned)
+    assert.equal(await store.pinSession(`unrelated-${tag}`, me, false), true)
+    assert.deepEqual(await pins(), [])
+    assert.deepEqual(await titles(), ["joined", "switched", "unrelated"])
+    assert.equal(await store.pinSession(`joined-${tag}`, owner, true), true)
+    assert.equal((await store.getSession(`joined-${tag}`))!.pinned, true)
+    assert.deepEqual(await pins(), [])
+    assert.equal(await store.pinSession("missing", me, true), false)
+  })
+}

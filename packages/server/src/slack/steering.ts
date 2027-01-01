@@ -4,9 +4,9 @@ import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import { ownerSignIn, WorkspaceError, type ConversationRoute, type SecretBox, type SenderProfile, type WorkspaceContext, type WorkspaceMessages } from "../workspace/messages.js"
-import { opensSession, slackCommandHelp, type SlackSessionCommands } from "./commands.js"
+import { nothingRunning, opensSession, slackCommandHelp, type SlackSessionCommands } from "./commands.js"
 import { mentionReorderMs, type Admission, type SlackRequest } from "./inbox.js"
-import { checkMembership, localTeammate, type SlackThreadEvents } from "./thread.js"
+import { checkMembership, localTeammate, type SlackThread, type SlackThreadEvents } from "./thread.js"
 
 type Owner = { senderId: string; userId: string; teamId: string | null }
 type Access = { ts: string; id?: string; linkId?: string; ownerLinkId?: string; policyId?: string }
@@ -50,7 +50,9 @@ function isOwner(owner: Owner, sender: SenderProfile) {
   return owner.senderId === sender.senderId && owner.userId === sender.account.userId && owner.teamId === sender.account.teamId
 }
 
-function permission(thread: Thread, owner: SenderProfile, participant: SenderProfile, ts: string) {
+type Permitted = Pick<SenderProfile, "senderId" | "linkId" | "policyId" | "allowOrganization">
+
+function permission(thread: Thread, owner: Permitted, participant: Permitted, ts: string) {
   // Keep the ID used by turns admitted under a per-thread grant before
   // organization steering became the default. Explicit policy changes rotate it.
   const entry = thread.access[participant.senderId]
@@ -59,8 +61,13 @@ function permission(thread: Thread, owner: SenderProfile, participant: SenderPro
   if (owner.allowOrganization) return owner.policyId
 }
 
+const memberTtlMs = 60_000
+const nonMemberTtlMs = 5_000
+
 // A grant authorizes input to one thread, not access to the owner's credentials.
 export class SlackSteering {
+  private readonly recentMembers = new Map<string, { checkedAt: number; until: number; member: Promise<boolean> }>()
+
   constructor(
     private readonly store: Store,
     private readonly box: SecretBox,
@@ -116,6 +123,50 @@ export class SlackSteering {
       if (error instanceof WebAPIPlatformError && ["user_not_found", "channel_not_found", "not_in_channel"].includes(error.data.error)) return false
       throw error
     }
+  }
+
+  // Opening a session in the web app makes many requests at once. Posts and turns never use this cache.
+  private async recentMember(
+    installation: string, workspaceId: string, channel: string, owner: string, participant: string, maxAgeMs = Infinity,
+  ) {
+    const id = JSON.stringify([installation, workspaceId, channel, owner, participant])
+    const now = Date.now()
+    for (const [key, { until }] of this.recentMembers) if (until <= now) this.recentMembers.delete(key)
+    const cached = this.recentMembers.get(id)
+    // A check in progress is as fresh as a new one.
+    if (cached && now - cached.checkedAt <= maxAgeMs) return cached.member
+    const entry = { checkedAt: Infinity, until: Infinity, member: this.members(installation, workspaceId, channel, owner, participant) }
+    this.recentMembers.set(id, entry)
+    try {
+      const member = await entry.member
+      entry.checkedAt = Date.now()
+      entry.until = entry.checkedAt + (member ? memberTtlMs : nonMemberTtlMs)
+      return member
+    } catch (error) {
+      // A failed recheck says nothing new, so an earlier answer keeps the time it has left.
+      if (this.recentMembers.get(id) === entry) {
+        if (cached && cached.until > Date.now()) this.recentMembers.set(id, cached)
+        else this.recentMembers.delete(id)
+      }
+      throw error
+    }
+  }
+
+  /** Whether a linked teammate may open this thread's session in Moyai: the same people who may steer it by replying. */
+  async mayJoin(
+    { installation, workspaceId, channel, threadTs, senderId }: SlackThread,
+    session: Pick<Session, "userId" | "teamId">, participant: Permitted, { fresh = false, maxAgeMs }: { fresh?: boolean; maxAgeMs?: number } = {},
+  ) {
+    if (!threadTs || channel.startsWith("D")) return false
+    const [owner, saved] = await Promise.all([
+      this.messages.storedLinkedSender(installation, session, senderId), this.read(key(installation, channel, threadTs)),
+    ])
+    const expected = { senderId, userId: session.userId, teamId: session.teamId }
+    if (!owner || (saved && (saved.owner.senderId !== senderId || saved.owner.userId !== session.userId
+      || saved.owner.teamId !== session.teamId))) return false
+    if (!permission(saved ?? { owner: expected, access: {} }, owner, participant, String(Date.now() / 1000))) return false
+    return fresh ? this.members(installation, workspaceId, channel, senderId, participant.senderId)
+      : this.recentMember(installation, workspaceId, channel, senderId, participant.senderId, maxAgeMs)
   }
 
   // A different person's failed renewal must not prompt the requester to sign in.
@@ -233,6 +284,7 @@ export class SlackSteering {
     if (typeof thread === "string") return thread
     if (!thread || !threadTs) {
       if (command?.action === "help") return slackCommandHelp
+      if (command?.action === "stop") return nothingRunning
       if (command) {
         return opensSession(command)
           ? "Start a session in this thread first, or mention me with the command (like `@Moyai !model`) to start one."
@@ -240,7 +292,9 @@ export class SlackSteering {
       }
       return
     }
-    if (!isMention && ignoresReply(thread, ts)) return onDecision?.("thread_muted", "ignored")
+    // A muted thread can still have a task running, so Slack's stop button keeps working there.
+    const stopButton = command?.action === "stop" && command.button
+    if (!isMention && !stopButton && ignoresReply(thread, ts)) return onDecision?.("thread_muted", "ignored")
     if (!isMention && command?.action === "help") return slackCommandHelp
     if (isOwner(thread.owner, sender)) {
       const recorded = await this.recordMention(request, current)
@@ -249,6 +303,7 @@ export class SlackSteering {
         return
       }
       if (command?.action === "help") return slackCommandHelp
+      if (command?.action === "stop") return this.sessionCommands.stop(request, sender, `${channel}:${threadTs}`)
       if (steers) return this.change(request, workspaceId, sender, current)
       return { owner: sender, ...prepared }
     }
@@ -281,7 +336,22 @@ export class SlackSteering {
         installation, owner.senderId, owner.account.userId, `${channel}:${threadTs}`,
       )
       if (!session) return "Start a session in this thread first."
-      return this.sessionCommands.recordFeedback(session, command.expectations, request)
+      return this.sessionCommands.sendFeedback(session, command.expectations, sender, request)
+    }
+    if (command?.action === "pin") {
+      // Anyone who may open this session can keep it in their own sidebar.
+      if (!owner || !isOwner(thread.owner, owner)) return "The owner needs to reconnect this session."
+      if (!permissionId || !await this.members(installation, workspaceId, channel, owner.senderId, sender.senderId)) return denied
+      const session = await this.messages.conversationSession(
+        installation, owner.senderId, owner.account.userId, `${channel}:${threadTs}`,
+      )
+      return session ? this.sessionCommands.pin(session, sender, command.pinned) : "Start a session in this thread first."
+    }
+    if (command?.action === "stop") {
+      if (!owner || !isOwner(thread.owner, owner)) return "The owner needs to reconnect this session."
+      const source = { channel, threadTs, ts, ownerId: owner.senderId, linkId: owner.linkId, senderId: sender.senderId, participantLinkId: sender.linkId }
+      if (!permissionId || !await this.authorized(installation, workspaceId, owner.account, { ...source, permissionId })) return denied
+      return this.sessionCommands.stop(request, owner, `${channel}:${threadTs}`)
     }
     if (command || chatCommand) {
       return steers ? "Only the session owner can change who can steer."

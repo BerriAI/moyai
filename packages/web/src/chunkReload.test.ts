@@ -19,6 +19,7 @@ function fakeDeps(overrides: Partial<ChunkReloadDeps> = {}) {
     reload: () => { calls.reloads++ },
     now: () => state.now,
     href: () => state.href,
+    build: "https://moyai.example.com/assets/index-12345678.js",
     ...overrides,
   }
   return { deps, calls, state, map }
@@ -43,6 +44,16 @@ test("allows a fresh attempt on a different URL or after the window expires", ()
   state.now += 61_000
   assert.equal(reloadOnceOnChunkError(deps), true)
   assert.equal(calls.reloads, 3)
+})
+
+test("allows a new build to recover on the same URL without retrying an older build", () => {
+  const { deps, calls } = fakeDeps()
+  const newBuild = { ...deps, build: "https://moyai.example.com/assets/index-87654321.js" }
+  assert.equal(reloadOnceOnChunkError(deps), true)
+  assert.equal(reloadOnceOnChunkError(newBuild), true)
+  assert.equal(reloadOnceOnChunkError(deps), false)
+  assert.equal(reloadOnceOnChunkError(newBuild), false)
+  assert.equal(calls.reloads, 2)
 })
 
 test("does not reload at all when sessionStorage is unavailable", () => {

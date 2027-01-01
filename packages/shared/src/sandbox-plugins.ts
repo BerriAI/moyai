@@ -133,6 +133,7 @@ export const SandboxPluginSchema = z.object({
   enabled: z.boolean().default(true),
   allowedTeamIds: z.array(z.string().trim().min(1)).nullable().default(null),
   imageRef: z.string().trim().min(1),
+  inheritsDefaultImage: z.boolean().optional(),
   imagePullSecret: z.string().trim().min(1).nullable().default(null),
   entrypoint: z.array(z.string().min(1)).optional(),
   computerUseEnabled: z.boolean().default(false),
@@ -201,13 +202,13 @@ export const DEFAULT_SANDBOX_PLUGINS: readonly SandboxPlugin[] = [
   {
     id: "ubuntu-dev",
     name: "Ubuntu Dev (Optional Root)",
-    description: "Ubuntu 24.04 developer sandbox matching GitHub Actions tooling, with persistent /workspace runtimes via mise and uv. It grants passwordless sudo, so root access is opt-in for trusted teams: disabled by default, enabled by extending it into a custom sandbox.",
+    description: "Developer sandbox matching GitHub Actions tooling, with persistent /workspace runtimes. It grants passwordless sudo, so root access is opt-in for trusted teams: disabled by default, enabled by extending it into a custom sandbox.",
     version: "1.0.0",
     source: "builtin",
     extendsTemplateId: null,
     repoUrl: null,
     gitRef: null,
-    subpath: "sandboxes/ubuntu-dev",
+    subpath: null,
     commitSha: null,
     readme: null,
     // Passwordless sudo is opt-in: admins enable it per team by extending this template.
@@ -242,7 +243,7 @@ export const DEFAULT_SANDBOX_PLUGINS: readonly SandboxPlugin[] = [
     extendsTemplateId: null,
     repoUrl: null,
     gitRef: null,
-    subpath: "sandboxes/ubuntu-restricted",
+    subpath: null,
     commitSha: null,
     readme: null,
     enabled: true,
@@ -389,6 +390,7 @@ export function resolveSandboxPluginManifest(
     enabled: true,
     allowedTeamIds: meta.allowedTeamIds ?? null,
     imageRef,
+    inheritsDefaultImage: manifest.image === undefined && (base?.source === "builtin" || base?.inheritsDefaultImage === true),
     imagePullSecret: manifest.imagePullSecret !== undefined ? manifest.imagePullSecret : (base?.imagePullSecret ?? null),
     entrypoint: manifest.entrypoint ?? base?.entrypoint,
     computerUseEnabled: manifest.computerUseEnabled ?? base?.computerUseEnabled ?? false,
@@ -438,6 +440,7 @@ export function sandboxPluginToBlueprint(plugin: SandboxPlugin): Blueprint {
     network: plugin.network,
     cleanupMode: plugin.lifecycle.cleanupMode,
     pluginSource: plugin.source,
+    inheritsDefaultImage: plugin.inheritsDefaultImage,
     computerUseEnabled: plugin.computerUseEnabled,
   }
 }

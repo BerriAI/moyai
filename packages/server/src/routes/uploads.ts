@@ -20,7 +20,7 @@ function matchesHeader(name: string, bytes: Buffer) {
 }
 
 // Check the type as the bytes arrive, before any of the file is published.
-async function* checked(name: string, body: Readable) {
+export async function* checked(name: string, body: Readable) {
   const decoder = TEXT_EXTENSIONS.test(name) && new TextDecoder("utf-8", { fatal: true })
   const invalid = () => Object.assign(new Error("File contents do not match the extension."), { statusCode: 400 })
   // The first network read can be shorter than a file signature.

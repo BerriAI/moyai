@@ -11,7 +11,6 @@ import {
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
-import type { GitHubConnections } from "../github-connections.js"
 
 export function resolveCallerRole(background: boolean, hasBot: boolean): PlatformCallerRole {
   if (background) return "background"
@@ -45,8 +44,11 @@ export class PlatformToolRegistry {
   }
 }
 
-export async function platformToolCatalog(connections: GitHubConnections): Promise<PlatformToolCatalog> {
-  if (await connections.webhookConfigured()) return PLATFORM_TOOLS_CATALOG
+/** Whether some connected Git provider can deliver watch events. */
+type WebhookAvailability = { webhookConfigured(): Promise<boolean> }
+
+export async function platformToolCatalog(webhooks: WebhookAvailability): Promise<PlatformToolCatalog> {
+  if (await webhooks.webhookConfigured()) return PLATFORM_TOOLS_CATALOG
   const { features } = PLATFORM_TOOLS_CATALOG
   return {
     ...PLATFORM_TOOLS_CATALOG,
@@ -57,7 +59,7 @@ export async function platformToolCatalog(connections: GitHubConnections): Promi
   }
 }
 
-export function registerPlatformToolCatalogRoutes(app: FastifyInstance, config: AppConfig, connections: GitHubConnections): void {
+export function registerPlatformToolCatalogRoutes(app: FastifyInstance, config: AppConfig, webhooks: WebhookAvailability): void {
   app.get("/api/platform/tools", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -67,7 +69,7 @@ export function registerPlatformToolCatalogRoutes(app: FastifyInstance, config: 
       return reply.status(400).send({ error: "Invalid role. Expected interactive_user, bot, or background." })
     }
     const role: PlatformCallerRole = roleParsed?.success ? roleParsed.data : "interactive_user"
-    const catalog = await platformToolCatalog(connections)
+    const catalog = await platformToolCatalog(webhooks)
     return {
       catalog,
       resolved: resolveAllowedPlatformTools(role, undefined, catalog),

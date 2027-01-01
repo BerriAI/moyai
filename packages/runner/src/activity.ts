@@ -98,7 +98,7 @@ export class ActivityTracker {
 
 export class StaleWriterError extends Error {
   readonly statusCode = 409
-  constructor(message: string) {
+  constructor(message: string, readonly reason?: string) {
     super(message)
     this.name = "StaleWriterError"
   }

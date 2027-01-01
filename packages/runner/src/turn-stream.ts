@@ -4,7 +4,7 @@ import { StaleWriterError } from "./activity.js"
 
 // Postgres holds committed output. Retain a bounded tail only for the interval
 // between a worker's last commit and a replacement attaching to this process.
-const MAX_REPLAY_BYTES = 8 * 1024 * 1024
+const MAX_REPLAY_BYTES = 32 * 1024 * 1024
 const MAX_OBSERVER_BUFFER_BYTES = 1 * 1024 * 1024
 const KEEPALIVE_MS = 20_000
 
