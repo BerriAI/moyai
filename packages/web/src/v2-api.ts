@@ -64,6 +64,10 @@ import type {
   SessionGitChanges,
   SessionGitStatus,
   SessionWorkspaceFile,
+  UsageAnalyticsDays,
+  UsageAnalyticsFeature,
+  UsageAnalyticsResponse,
+  UsageAnalyticsScope,
   SessionWorkspaceListing,
   SessionEvent,
   SlackProfileLinkPreview,
@@ -89,6 +93,7 @@ import type {
   SkillPage,
   SkillPublication,
 } from "@moyai/shared"
+import { takeBootRequest } from "./bootRequests"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 /** Providers other than GitHub, which share one settings card and set of routes. */
@@ -193,7 +198,9 @@ const knownCheckouts = new Map<string, SessionGitStatus["repositories"]>()
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  // A read the page already started while this script was downloading is not sent twice.
+  const early = init?.method === undefined && init?.body === undefined ? takeBootRequest(path) : undefined
+  const res = (early && await early) ?? await fetch(path, {
     cache: "no-store",
     ...init,
     headers: {
@@ -460,7 +467,7 @@ export const api = {
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
-  speech: () => req<{ talk: boolean; dictation: boolean }>("/api/speech"),
+  speech: () => req<{ talk: boolean; dictation: boolean; talkUsed?: boolean }>("/api/speech"),
   /** Turns one recording into text. */
   dictate: (recording: Blob) =>
     req<{ text: string }>("/api/dictation", { method: "POST", body: recording, headers: { "content-type": recording.type || "audio/webm" } }),
@@ -685,6 +692,29 @@ export const api = {
   createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>
     req<{ connection: Connection }>("/api/connections", { method: "POST", body: JSON.stringify(body) }),
   deleteConnection: (id: string) => req<{ ok: boolean }>(`/api/connections/${id}`, { method: "DELETE" }),
+  getUsageAnalytics: (
+    params: {
+      days?: UsageAnalyticsDays
+      scope?: UsageAnalyticsScope
+      feature?: UsageAnalyticsFeature
+      teamId?: string
+      harnessId?: string
+      timeZone?: string
+      refresh?: boolean
+    } = {},
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams()
+    if (params.days) query.set("days", String(params.days))
+    if (params.scope) query.set("scope", params.scope)
+    if (params.feature) query.set("feature", params.feature)
+    if (params.teamId) query.set("teamId", params.teamId)
+    if (params.harnessId) query.set("harnessId", params.harnessId)
+    if (params.timeZone) query.set("timeZone", params.timeZone)
+    if (params.refresh) query.set("refresh", "1")
+    const suffix = query.toString() ? `?${query.toString()}` : ""
+    return req<UsageAnalyticsResponse>(`/api/analytics/usage${suffix}`, { signal })
+  },
 }
 
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed"

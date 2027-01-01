@@ -16,6 +16,7 @@ import { Capture, RecordingError } from "./computer/capture.js"
 import { Computer } from "./computer/computer.js"
 import { Display } from "./computer/display.js"
 import { computerMcp } from "./computer/mcp.js"
+import { MOYAI_VOICE, MOYAI_VOICE_STYLE, moyaiTalkVoice } from "@moyai/shared"
 import { moyaiVoice, registerVoice, speaker, SpeechUnavailable, type Speak } from "./voice.js"
 
 const run = promisify(execFile)
@@ -143,7 +144,11 @@ it("puts narration on the audio track of a recording, and leaves an un-narrated 
 it("defines one default voice that a deployment can change", () => {
   assert.deepEqual(Object.keys(moyaiVoice({})), ["model", "voice", "instructions"])
   assert.equal(moyaiVoice({}).model, "openai/gpt-4o-mini-tts")
-  assert.equal(moyaiVoice({}).voice, "ash")
+  // Talk reads the same two values, so a call and a narrated video cannot sound different.
+  assert.equal(moyaiVoice({}).voice, MOYAI_VOICE)
+  assert.equal(moyaiVoice({}).instructions, MOYAI_VOICE_STYLE)
+  const env = { MOYAI_VOICE: "sage", MOYAI_VOICE_STYLE: "Cheerful." }
+  assert.deepEqual([moyaiVoice(env).voice, moyaiVoice(env).instructions], Object.values(moyaiTalkVoice(env)))
   assert.deepEqual(moyaiVoice({ MOYAI_VOICE_MODEL: "openai/tts-1", MOYAI_VOICE: "sage", MOYAI_VOICE_STYLE: "Cheerful." }),
     { model: "openai/tts-1", voice: "sage", instructions: "Cheerful." })
 })

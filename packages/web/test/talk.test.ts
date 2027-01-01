@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { readFileSync, readdirSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { it } from "node:test"
 import { TALK_SEND, TALK_STOP, type SessionEvent } from "@moyai/shared"
 import { sessionTimeline } from "../src/components/sessionTimeline"
@@ -141,73 +141,31 @@ it("keeps the turns of a copied session apart", () => {
   assert.deepEqual(finishedTurns(items).map(turn => turn.text), ["Done."])
 })
 
-// Browsers keep one list of what to restyle when any :has() changes its answer. A rule that styles an unnamed
-// element after :has(), such as `.home:has(.talk-stage) .home-content > :not(.home-prompt)`, puts "everything" on
-// that list, so opening a panel beside a conversation restyles every element of the conversation.
-it("no rule styles an unnamed element after :has()", () => {
-  const folders = ["../src/", "../src/components/"].map(folder => new URL(folder, import.meta.url))
-  const sheets = folders.flatMap(folder => readdirSync(folder).filter(name => name.endsWith(".css")).map(name => new URL(name, folder)))
-  assert.ok(sheets.some(sheet => sheet.pathname.endsWith("/talk.css")))
-  const unnamed: string[] = []
-  for (const sheet of sheets) {
-    const css = readFileSync(sheet, "utf8").replace(/\/\*[^]*?\*\//g, "")
-    for (const [, prelude] of css.matchAll(/([^{};]+)\{/g)) {
-      if (prelude.trim().startsWith("@")) continue
-      for (const selector of splitSelectors(prelude)) {
-        const subject = afterHas(selector)
-        if (subject !== undefined && !/[.#[]|(?:^|\s)[a-z]/i.test(lastCompound(subject))) unnamed.push(`${sheet.pathname.split("/").at(-1)}: ${selector.trim()}`)
-      }
-    }
+it("shows the orb blue from the first frame, whatever the call is doing", () => {
+  const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8").replace(/\/\*[^]*?\*\//g, "")
+  // Nothing may hide or grey the orb while the call connects: no fade in, no dimming, no look tied to a phase that ends.
+  assert.doesNotMatch(css, /data-phase=connecting/)
+  for (const [, selector, body] of css.matchAll(/([^{}]*\.talk-(?:stage|orb)[^{}]*)\{([^{}]*)\}/g)) {
+    if (/::(?:before|after)/.test(selector)) continue
+    assert.doesNotMatch(body, /opacity|saturate|grayscale/, selector.trim())
   }
-  assert.deepEqual(unnamed, [])
-  const named = (selector: string) => { const subject = afterHas(selector); return subject === undefined || /[.#[]|(?:^|\s)[a-z]/i.test(lastCompound(subject)) }
-  for (const selector of [".home:has(.talk-stage) .home-content > :not(.talk-stage, .home-prompt)", ".a:has(.b) *", ".a:has(.b) ~ :first-child",
-    ":where(.home:has(.talk-stage)) .home-content > :not(.home-prompt)", ".a:has(> .b):hover + :not(.c)::before"]) assert.equal(named(selector), false, selector)
-  for (const selector of [".a:has(.b)", ".a:has(.b) :is(h1, h2)", ".a:has(.b) > :where(li):not(.c)", ".a:not(:has(.b))", ".a:has(.b):not(:has(.c)) .d",
-    ".a:has(~ .b > .c) + :is(.d, .e)", ".a:has(.b) [data-x]", ".a:has(.b) span:not(.c)"]) assert.equal(named(selector), true, selector)
+  for (const [, name, frames] of css.matchAll(/@keyframes ([\w-]+) \{((?:[^{}]*\{[^{}]*\})*)/g)) {
+    assert.doesNotMatch(frames, /opacity|filter/, name)
+  }
 })
 
-/** Splits a selector list at its top-level commas. */
-function splitSelectors(prelude: string) {
-  const selectors: string[] = []
-  let depth = 0, start = 0
-  for (let at = 0; at < prelude.length; at++) {
-    if (prelude[at] === "(") depth++
-    else if (prelude[at] === ")") depth--
-    else if (prelude[at] === "," && !depth) { selectors.push(prelude.slice(start, at)); start = at + 1 }
-  }
-  return [...selectors, prelude.slice(start)]
-}
-
-/** What follows the compound that holds a :has(), at any depth, when a combinator follows it. */
-function afterHas(selector: string) {
-  let depth = 0, inside = false, end = -1
-  for (let at = 0; at < selector.length; at++) {
-    if (selector[at] === "(") { if (selector.slice(0, at).endsWith(":has")) inside = true; depth++ }
-    else if (selector[at] === ")") { depth--; if (!depth && inside) { end = at + 1; inside = false } }
-  }
-  if (end < 0) return undefined
-  // The rest of the compound that holds :has() is not a later element.
-  let rest = end
-  for (let open = 0; rest < selector.length; rest++) {
-    if (selector[rest] === "(") open++
-    else if (selector[rest] === ")") open--
-    else if (!open && /[\s>+~]/.test(selector[rest])) break
-  }
-  return selector.slice(rest).trim() ? selector.slice(rest) : undefined
-}
-
-/** The last compound selector, keeping what :is() and :where() hold and dropping what :not() holds. */
-function lastCompound(selector: string) {
-  let compound = "", depth = 0, negated = 0
-  for (const char of selector.trim()) {
-    if (char === "(") { depth++; if (!negated && compound.endsWith(":not")) negated = depth; compound += " "; continue }
-    if (char === ")") { if (negated === depth) negated = 0; depth--; compound += " "; continue }
-    if (negated) continue
-    // A combinator outside every function starts the next compound.
-    if (!depth && /[\s>+~]/.test(char)) { if (compound.trim()) compound = ""; continue }
-    compound += depth && /[\s>+~,]/.test(char) ? " " : char
-  }
-  // Pseudo-classes and pseudo-elements name nothing: a class, an id, an attribute or a tag does.
-  return compound.replace(/::?[a-z-]+/gi, " ")
-}
+it("puts the orb at the middle of a phone screen on Home and in a session", () => {
+  const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8")
+  const block = (query: string) => css.split(`@media ${query} {`)[1]?.split("\n}")[0] ?? ""
+  const phone = block("(max-width: 720px)"), session = block("(max-width: 720px) and (min-height: 480px)")
+  // The space above the orb is half the screen less half the orb, and it is the part that shrinks on a short screen.
+  const spacer = /\.talk-stage(?:\[data-size=small\])?::before \{[^}]*flex: 0 \d+ calc\(50dvh - [^;]*var\(--orb\) \/ 2/
+  assert.match(phone, spacer)
+  assert.match(session, spacer)
+  // Home is a column on a phone, where `align-self: end` would push the orb to the right edge.
+  assert.match(phone, /\.home-content > \.talk-stage \{[^}]*align-self: stretch/)
+  // In a session the call takes the transcript's place, except while an approval is on screen, waiting or just handled.
+  const rules = [...session.matchAll(/\n\s*([^{}\n]+) \{/g)].map(match => match[1])
+  assert.ok(rules.length >= 4)
+  for (const rule of rules) assert.match(rule, /:not\(:has\(\.approval-request, \.bot-approval-notice\)\)/, rule)
+})

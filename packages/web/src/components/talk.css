@@ -13,12 +13,12 @@
 .home:has(> .talk-button) > .incognito-controls { right: 56px; }
 
 .talk-stage { display: flex; flex-direction: column; align-items: center; min-width: 0; text-align: center; }
-.talk-stage[data-size=large] { --orb: clamp(160px, 27dvh, 240px); gap: 12px; padding-bottom: 20px; animation: talk-arrive 420ms cubic-bezier(.2, .8, .2, 1); }
-.talk-stage[data-size=small] { --orb: 72px; gap: 6px; padding: 4px 0 14px; animation: talk-arrive 320ms cubic-bezier(.2, .8, .2, 1); }
-@keyframes talk-arrive { from { opacity: 0; transform: scale(.86); } }
+.talk-stage[data-size=large] { --orb: clamp(160px, 27dvh, 240px); gap: 12px; padding-bottom: 20px; }
+.talk-stage[data-size=small] { --orb: 72px; gap: 6px; padding: 4px 0 14px; }
 
 /* Deep brand blue rising into the lighter accent. Two soft bands of light drift across it, and the whole orb swells
-   with whoever is speaking. */
+   with whoever is speaking. It is this blue from the first frame after the tap, before the call is up: it never
+   fades in or greys out, and it breathes so it reads as live while nobody is speaking yet. */
 .talk-orb {
   --talk-level: 0;
   --orb-deep: var(--ui-brand, #0117be);
@@ -30,7 +30,9 @@
   transform: scale(calc(1 + var(--talk-level) * .08));
   transition: transform 120ms ease-out, filter 400ms;
   margin-bottom: calc(var(--orb) * .08);
+  animation: talk-breathe 3.6s ease-in-out infinite;
 }
+@keyframes talk-breathe { 50% { scale: 1.035; } }
 .talk-orb::before, .talk-orb::after {
   content: ""; position: absolute; left: -40%; right: -40%; height: 46%; border-radius: 50%;
   background: radial-gradient(closest-side, rgb(255 255 255 / .7), color-mix(in srgb, var(--orb-light) 70%, transparent) 55%, transparent);
@@ -43,8 +45,6 @@
 .talk-stage[data-phase=speaking] .talk-orb::before { animation-duration: 3.6s; }
 .talk-stage[data-phase=speaking] .talk-orb::after { animation-duration: 5s; }
 .talk-stage[data-working] .talk-orb::before, .talk-stage[data-working] .talk-orb::after { animation-duration: 6s; }
-.talk-stage[data-phase=connecting] .talk-orb { filter: saturate(.25) brightness(1.06); animation: talk-wait 1.6s ease-in-out infinite; }
-@keyframes talk-wait { 50% { opacity: .55; } }
 
 .talk-state { color: var(--ui-muted); font-size: 13px; font-weight: 480; letter-spacing: 0; }
 /* Shows the newest words: lines that do not fit leave from the top. */
@@ -52,11 +52,8 @@
 .talk-caption > span { flex: none; margin-bottom: auto; }
 .talk-stage[data-size=large] .talk-caption { height: 4.2em; font-size: 20px; line-height: 1.4; letter-spacing: -.018em; font-weight: 450; }
 .talk-stage[data-size=small] .talk-caption { height: 3em; font-size: 14px; line-height: 1.5; }
-/* On Home the call is the page: the orb takes the heading's place and everything under the composer steps back.
-   The orb is the first thing in the page, so what steps back is named from it: the sessions above the composer and
-   the row after it. Saying "everything but" with :has() and a bare :not() made the browser restyle a whole
-   conversation each time a panel opened or closed beside it, and each time a key was typed. */
-.home-content > .talk-stage ~ .home-activity, .home-content > .talk-stage ~ .home-prompt + div { display: none; }
+/* On Home the call is the page: the orb takes the heading's place and everything under the composer steps back. */
+.home-content[data-talking] > :not(.talk-stage, .home-prompt) { display: none; }
 .home:has(.talk-stage) .composer { --input-min: 44px; }
 .home-content > .talk-stage { align-self: end; }
 .talk-caption[data-error] { color: var(--ui-danger); }
@@ -68,13 +65,40 @@
   border: 1px solid var(--ui-border); color: var(--ui-foreground); transition: transform 120ms, background 120ms;
 }
 :is(.talk-mute, .talk-end):hover { background: var(--ui-hover); }
-:is(.talk-mute, .talk-end):active { transform: scale(.93); }
+:is(.talk-mute, .talk-end):is(:active, [data-pressed]) { transform: scale(.93); }
 .talk-mute[aria-pressed=true] { color: var(--ui-danger); border-color: color-mix(in srgb, var(--ui-danger) 35%, var(--ui-border)); }
 
 @media (max-width: 720px) {
   .talk-button, .home > .talk-button { width: 44px; height: 44px; }
   .home > .talk-button { top: 4px; right: 8px; }
   .home:has(> .talk-button) > .incognito-controls { right: 56px; }
-  .talk-stage[data-size=large] { --orb: clamp(180px, 30dvh, 260px); }
+  .talk-stage[data-size=large] { --orb: clamp(96px, 28dvh, 240px); }
+  /* On a phone the orb is at the middle of the screen, on Home and in a session. The space above it is what puts
+     it there, and gives way first when the screen is too short. After that the orb gets smaller and the caption
+     shows fewer lines, so the stage never runs under the composer. Home lays its content out as a column here, so
+     the stage takes what the composer leaves. */
+  .home-content > .talk-stage { --talk-top: 24px; --talk-gap: 12px; align-self: stretch; flex: 1 1 0; min-height: 0; overflow: hidden; padding: var(--talk-top) 0 0; }
+  .home-content > .talk-stage::before { content: ""; flex: 0 1000 calc(50dvh - var(--talk-top) - var(--orb) / 2 - var(--talk-gap)); min-height: 0; }
+  .home-content > .talk-stage > .talk-orb { flex: 0 1 var(--orb); width: auto; min-height: 0; }
+  /* The composer steps back to one line, so the middle of the screen is free for the orb. A plain textarea keeps
+     its four rows unless it is sized by its content, or given the height where a browser cannot do that. */
+  html .home:has(.talk-stage) .composer { --input-min: 44px; }
+  .home:has(.talk-stage) .composer textarea { field-sizing: content; }
+  @supports not (field-sizing: content) { .home:has(.talk-stage) .composer textarea { height: var(--input-min); } }
   .talk-mute, .talk-end { width: 40px; height: 40px; }
+}
+/* In a session on a phone the call takes the page, as it does on Home: the transcript steps out and the stage gets
+   its room under the 60px top bar. It stays in the flow and comes first, so a notice, an open goal or a growing
+   composer takes its space from above the orb and then from the orb itself, never from the composer's buttons.
+   An approval, waiting or just handled, has to be read on screen, and a shorter screen has no room for both, so
+   then the orb stays above the composer. */
+@media (max-width: 720px) and (min-height: 480px) {
+  .chat:has(.talk-stage):not(:has(.approval-request, .bot-approval-notice)) > .transcript-wrap { flex: 0 0 0; min-height: 0; overflow: hidden; visibility: hidden; }
+  .chat:has(.talk-stage):not(:has(.approval-request, .bot-approval-notice)) > .composer-wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .chat:not(:has(.approval-request, .bot-approval-notice)) .talk-stage[data-size=small] {
+    --orb: clamp(140px, 26dvh, 220px); --talk-top: 68px; --talk-gap: 10px;
+    order: -1; flex: 1 1 auto; min-height: 0; overflow: hidden; gap: var(--talk-gap); padding: 0;
+  }
+  .chat:not(:has(.approval-request, .bot-approval-notice)) .talk-stage[data-size=small]::before { content: ""; flex: 0 1000 calc(50dvh - var(--talk-top) - var(--orb) / 2 - var(--talk-gap)); min-height: 0; }
+  .chat:not(:has(.approval-request, .bot-approval-notice)) .talk-stage[data-size=small] > .talk-orb { flex: 0 1 var(--orb); width: auto; min-height: 0; }
 }
