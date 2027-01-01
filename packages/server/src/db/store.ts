@@ -2548,6 +2548,8 @@ function savedSliceFields(slice: MemorySlice, fields: Record<string, unknown>): 
 
 export class MemoryStore implements Store {
   private readonly slices = new Map<AnyStoreSlice, MemorySlice>()
+  // Sessions deleted while a session-scoped slice could not load. Runtime only: a restore replaces what they refer to.
+  private readonly missedSessionDeletes = new Map<AnyStoreSlice, Set<string>>()
   // Restored fields of slices nothing has asked for yet. They are saved back unchanged.
   private detached: Record<string, unknown> = {}
 
@@ -2569,6 +2571,8 @@ export class MemoryStore implements Store {
       // Only now does the slice hold its data. A failure above leaves the saved fields where they were.
       this.slices.set(slice, instance)
       for (const name of Object.keys(saved ?? {})) delete this.detached[name]
+      for (const sessionId of this.missedSessionDeletes.get(slice) ?? []) instance.sessionDeleted?.(sessionId)
+      this.missedSessionDeletes.delete(slice)
     }
     return instance
   }
@@ -2635,6 +2639,7 @@ export class MemoryStore implements Store {
     this.media.restore(media)
     Object.assign(this, data)
     this.detached = detached
+    this.missedSessionDeletes.clear()
     for (const [instance, fields] of slices) instance.restore(fields)
   }
 
@@ -3044,6 +3049,8 @@ export class MemoryStore implements Store {
     for (const slice of sessionScopedSlices()) {
       try { loaded.push(this.memorySlice(slice)) } catch (error) {
         console.warn(`Store slice ${slice.id} could not load to hear that session ${id} was deleted:`, error)
+        // If it loads later, it is told then, so its saved data for this session does not come back.
+        this.missedSessionDeletes.set(slice, (this.missedSessionDeletes.get(slice) ?? new Set()).add(id))
       }
     }
     for (const slice of loaded) slice.sessionDeleted?.(id)
