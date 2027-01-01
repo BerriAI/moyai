@@ -2,7 +2,7 @@ import React from "react"
 import { useQuery } from "@tanstack/react-query"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, CalendarClock, Columns3, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -22,7 +22,7 @@ import { BotSidebar } from "./BotsPanel"
 import { anyBotNeedsYou } from "./botWorkState"
 import { SlackSessions } from "./SlackThread"
 import { SlackSyncDialog } from "./SlackSyncDialog"
-import type { NavTab } from "../appRoute"
+import { mobileTabs, railTabs } from "../builtInTabs"
 import "./sidebar.css"
 
 /* Holds the shared minute clock while the pointer is over the list, so rows don't relabel or regroup mid-click.
@@ -55,17 +55,13 @@ function ExpandToggle({ onExpand }: { onExpand: () => void }) {
   </button>
 }
 
-const destinations = [
-  ["bots", "Bots", Bot],
-  ["automations", "Automations", CalendarClock],
-] as const
-
 interface SidebarProps {
   account?: GatewayAccount
   collapsed: boolean
   onToggle: () => void
-  activeTab: NavTab
-  onSelectTab: (tab: NavTab) => void
+  /** The id of the open `nav.tab` entry. */
+  activeTab: string
+  onSelectTab: (tab: string) => void
   onOpenSlackConnection: (workspace: boolean) => void
   folders: SessionFolder[]
   onOrganized(): Promise<void>
@@ -322,8 +318,10 @@ export function Sidebar({
   // The full-screen board has no side pane, so it offers nothing to collapse; its Dock button is the way back.
   const canTogglePane = activeTab === "sessions" || activeTab === "settings"
   const paneStyle = paneWidth ? { width: paneWidth } : undefined
-  const place = (label: string, Icon: typeof Bot, active: boolean, onClick: () => void, attention = false) =>
-    <button key={label} type="button" onClick={onClick} aria-label={attention ? `${label}, needs you` : undefined} aria-current={active ? "page" : undefined}><Icon size={20} aria-hidden />{label}{attention && <i className="rail-attention" aria-hidden />}</button>
+  // An open bot chat is a session, but it belongs to Bots.
+  const shownTab = botChat ? "bots" : activeTab
+  const place = (label: string, Icon: typeof SquarePen, active: boolean, onClick: () => void, attention = false, key = label) =>
+    <button key={key} type="button" onClick={onClick} aria-label={attention ? `${label}, needs you` : undefined} aria-current={active ? "page" : undefined}><Icon size={20} aria-hidden />{label}{attention && <i className="rail-attention" aria-hidden />}</button>
   const searchRow = <div className="sidebar-search-row">
     <label className="sidebar-link sidebar-search">
       <Search size={14} />
@@ -399,17 +397,18 @@ export function Sidebar({
           <RailButton label="Sessions" active={activeTab === "sessions" && !botChat} onClick={() => open(null)}>
             <House size={18} />
           </RailButton>
-          {destinations.map(([id, label, Icon]) =>
-            <RailButton key={id} label={label} attention={id === "bots" && botAsking} active={(botChat ? "bots" : activeTab) === id}
+          {railTabs("main").map(({ id, label, icon: Icon }) =>
+            <RailButton key={id} label={label} attention={id === "bots" && botAsking} active={shownTab === id}
               onClick={() => onSelectTab(id)}>
               <Icon size={18} />
             </RailButton>)}
         </nav>
         <footer>
           {!account && <AppearanceButton />}
-          <RailButton label="Customizations" active={activeTab === "customizations"} onClick={() => onSelectTab("customizations")}>
-            <SlidersHorizontal size={18} />
-          </RailButton>
+          {railTabs("footer").map(({ id, label, icon: Icon }) =>
+            <RailButton key={id} label={label} active={shownTab === id} onClick={() => onSelectTab(id)}>
+              <Icon size={18} />
+            </RailButton>)}
           {account && <AccountMenu account={account} onOpenSettings={() => onSelectTab("settings")} />}
         </footer>
       </div>
@@ -457,10 +456,8 @@ export function Sidebar({
           {!botChat && searchRow}
           {!term && <nav aria-label="Main navigation" className="mobile-places">
             {place("New session", SquarePen, activeTab === "sessions" && !activeSessionId, () => open(null))}
-            {place("Bots", Bot, (botChat ? "bots" : activeTab) === "bots", () => onSelectTab("bots"), botAsking)}
-            {place("Automations", CalendarClock, activeTab === "automations", () => onSelectTab("automations"))}
-            {place("Board", Columns3, activeTab === "board", () => onSelectTab("board"))}
-            {place("Customizations", SlidersHorizontal, activeTab === "customizations", () => onSelectTab("customizations"))}
+            {mobileTabs().map(({ id, label, icon }) =>
+              place(label, icon, shownTab === id, () => onSelectTab(id), id === "bots" && botAsking, id))}
           </nav>}
           {botChat ? <div className="bot-sidebar">{botPane}</div> : <nav aria-label="Sessions" className="recent-sessions">{sessionList}</nav>}
         </div>

@@ -3,7 +3,8 @@ import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { it, type TestContext } from "node:test"
 import { loadConfig } from "../config.js"
-import { LiteLLMGateway, pickSpeechModels } from "./litellm.js"
+import { pickSpeechModels } from "@moyai/core"
+import { LiteLLMGateway } from "./litellm.js"
 
 const listed = ["anthropic/claude-haiku-5-5", "openai/gpt-realtime", "openai/gpt-realtime-2.1", "openai/gpt-realtime-2.1-mini",
   "openai/gpt-realtime-2025-08-28", "openai/gpt-realtime-translate", "openai/whisper-1", "openai/gpt-4o-mini-transcribe"]
@@ -82,6 +83,12 @@ it("says the gateway refused the voice model without opening a call", async t =>
   const { litellm, seen } = await gateway(t, { mint: 403 })
   await assert.rejects(litellm.realtimeCall("user", "v=0 offer", {}), /refused the voice model/)
   assert.equal(seen.length, 1)
+})
+
+it("opens no call for someone who has already hung up", async t => {
+  const { litellm, seen } = await gateway(t)
+  await assert.rejects(litellm.realtimeCall("user", "v=0 offer", {}, AbortSignal.abort()))
+  assert.deepEqual(seen.map(call => call.path), ["/v1/realtime/client_secrets"])
 })
 
 it("turns one recording into text", async t => {

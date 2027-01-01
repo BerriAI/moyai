@@ -68,6 +68,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 ## Opening a session
 
+- The composer can be written in as soon as it is drawn. Where skills are on, the mention editor is fetched while the session loads. If it is still on its way, a plain box of the same height takes the words, and the editor takes them over when it arrives, with the caret at their end if the box was being typed in. Drawing a long history does not hold the editor back.
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
 - A finished turn's steps, a group of tool calls and a tool call's output are each drawn when their row is first opened, and stay as they were left after that. Until then they are not in the page, so the browser's find does not reach them. A long turn shows its first steps with the tap and the rest right after.
@@ -75,6 +76,13 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A finished reply or Slack message is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer ones have taken its place.
 - A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
 - A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.
+
+## A reply that is streaming
+
+- Only the unfinished end of a reply is parsed when more of it arrives. Blocks that are complete keep their drawn form.
+- What is on screen always equals the text so far parsed once: across open code fences, tables and lists, and once a link or footnote definition arrives. The finished reply is one parsed text.
+- Rows above the reply are not drawn again as it grows.
+- Draws are spaced by what the last one cost, a quarter of a second at most, so a long reply on a slow phone leaves about half of the main thread to touches and typing.
 
 ## Navigation
 
@@ -84,6 +92,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - SSO redirects and session-expiry bounces save the full in-app route and restore it after sign-in instead of landing on Home.
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.
+
+## Settings
+
+- Profile draws without the code for the Usage dashboard and the Administration sections (Session execution, Harnesses, the AI Gateway model list, Cloud access). Each is its own chunk, fetched when its section is first opened.
+- Once the signed-in page is idle it fetches the Settings code, and open Settings fetches those sections the account can open. A section whose code is already there draws in the same step as the tap, with no loading line.
+- Switching to a section whose code has not arrived says so inside the Settings frame: the section list and the page title stay. Settings opened straight on Usage, Session execution or Harnesses waits for that code behind the loading line already showing and draws once. A link to a section the account may not open lands on Profile without waiting for that section's code.
+- Code fetched ahead of need never reloads the page when the fetch fails. Opening that page later reloads once, as for any missing chunk.
+- Home on a phone builds its session rows when the session list changes, not each time the app draws. It stays mounted behind Settings and Customizations, where each letter typed in a search box draws the app again.
 
 ## Connecting an MCP client
 

@@ -4,17 +4,22 @@ import type { Session } from "@moyai/shared"
 import { historyRows, needsYou, personalSessions, shortTime, workingFamilies } from "./SessionHistory"
 
 const SHOWN = 2
-const NO_SLACK: ReadonlySet<string> = new Set()
-const last = (session: Session) => new Date(session.lastUserMessage?.at ?? session.createdAt)
+const noSlack: ReadonlySet<string> = new Set()
 
-/** What needs the user and what is running, above the composer on a phone, where the session list is behind the menu.
-    It takes every listed session and leaves bots and their work out itself, as the menu does. */
-export function HomeActivity({ sessions, slack = NO_SLACK, onOpen, onOpenMenu }: {
+/**
+ * What needs the user and what is running, above the composer on a phone, where the session list is behind the menu.
+ * Takes every session and leaves out the ones that belong to a bot.
+ */
+export function HomeActivity({ sessions, slack = noSlack, onOpen, onOpenMenu }: {
   sessions: Session[]; onOpen(id: string): void; onOpenMenu(group: string): void
   /** The sessions that came from Slack, as the menu knows them, so both read the same rows. */
   slack?: ReadonlySet<string>
 }) {
-  // Home renders on every keystroke in its message box, so the whole list is read once per list update. Neither answer depends on the time.
+  const last = (session: Session) => new Date(session.lastUserMessage?.at ?? session.createdAt)
+  // Home stays mounted behind Settings and Customizations, where every letter typed in a search box draws the app
+  // again, and it draws again for every key typed in its own message box. Building a row for every session and
+  // grouping them into families is most of that work, so both answers are worked out only when the list changes.
+  // Neither depends on the time.
   const { asking, working } = React.useMemo(() => {
     const personal = personalSessions(sessions)
     return {
