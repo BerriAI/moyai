@@ -842,7 +842,8 @@
   .an-sub, .an-sub-inline, .an-area-pill { font-size: 13px; }
   .an-mono { font-size: 12.5px; }
   .an-harness-badge { font-size: 14px; }
-  .an-pr-list { gap: 10px; margin-top: 4px; }
+  /* Each pill's tap area reaches 8px above and below and 4px to each side, and the gaps keep neighbours' areas apart. */
+  .an-pr-list { gap: 16px 10px; margin-block: 6px 4px; }
   .an-pr-pill { position: relative; padding: 4px 10px; font-size: 13px; }
   .an-pr-pill::after { content: ""; position: absolute; inset: -8px -4px; }
 

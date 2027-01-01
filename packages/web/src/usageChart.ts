@@ -12,13 +12,15 @@ export interface UsageChartLayout {
   barW: number
   /** Every nth day gets a date label. */
   labelInterval: number
+  /** How many days before the last one a date label must be, so it does not run into the last day's label. */
+  lastLabelGap: number
 }
 
 const WIDE_WIDTH = 920
 const COMPACT_BELOW = 560
 const MIN_WIDTH = 240
 /** Room one "Dec 27" label needs so neighbours do not touch. */
-const LABEL_WIDTH = 52
+export const USAGE_CHART_LABEL_WIDTH = 52
 
 /**
  * Lays the chart out at the width it is actually shown at, so axis text keeps its size
@@ -37,14 +39,17 @@ export function usageChartLayout(containerWidth: number | null, days: number): U
   const slotW = days > 0 ? plotW / days : plotW
   const barW = Math.max(compact ? 1.5 : 4, Math.min(24, slotW * 0.68))
   const byCount = days <= 10 ? 1 : days <= 31 ? 4 : 12
-  const byWidth = Math.ceil(days / Math.max(1, Math.floor(plotW / LABEL_WIDTH)))
-  return { width, height, padLeft, padRight, padTop, padBottom, plotW, plotH, slotW, barW, labelInterval: Math.max(byCount, byWidth) }
+  const byWidth = Math.ceil(days / Math.max(1, Math.floor(plotW / USAGE_CHART_LABEL_WIDTH)))
+  const labelInterval = Math.max(byCount, byWidth)
+  // The last day is always labelled, so the label before it keeps a full label width away from it.
+  const lastLabelGap = Math.max(Math.ceil(labelInterval / 2), Math.ceil(USAGE_CHART_LABEL_WIDTH / slotW))
+  return { width, height, padLeft, padRight, padTop, padBottom, plotW, plotH, slotW, barW, labelInterval, lastLabelGap }
 }
 
 /** Whether the day at `index` shows its date: every nth day, and always the last one. */
-export function showsUsageChartLabel(index: number, days: number, labelInterval: number): boolean {
+export function showsUsageChartLabel(index: number, days: number, layout: Pick<UsageChartLayout, "labelInterval" | "lastLabelGap">): boolean {
   if (index === days - 1) return true
-  return index % labelInterval === 0 && days - 1 - index >= Math.ceil(labelInterval / 2)
+  return index % layout.labelInterval === 0 && days - 1 - index >= layout.lastLabelGap
 }
 
 /** The day under a pointer, from its x position within the drawn chart. Null outside the plot or with no days. */

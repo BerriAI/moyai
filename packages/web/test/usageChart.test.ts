@@ -1,6 +1,11 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { showsUsageChartLabel, usageChartIndexAt, usageChartLayout } from "../src/usageChart.js"
+import { USAGE_CHART_LABEL_WIDTH, showsUsageChartLabel, usageChartIndexAt, usageChartLayout } from "../src/usageChart.js"
+
+const labelled = (width: number | null, days: number) => {
+  const layout = usageChartLayout(width, days)
+  return Array.from({ length: days }, (_, index) => index).filter(index => showsUsageChartLabel(index, days, layout))
+}
 
 test("keeps the desktop chart as it was before it measured itself", () => {
   for (const width of [null, 0, 920]) {
@@ -9,6 +14,9 @@ test("keeps the desktop chart as it was before it measured itself", () => {
   }
   assert.equal(usageChartLayout(920, 7).labelInterval, 1)
   assert.equal(usageChartLayout(920, 90).labelInterval, 12)
+  assert.deepEqual(labelled(920, 7), [0, 1, 2, 3, 4, 5, 6])
+  assert.deepEqual(labelled(920, 30), [0, 4, 8, 12, 16, 20, 24, 29])
+  assert.deepEqual(labelled(920, 90), [0, 12, 24, 36, 48, 60, 72, 89])
 })
 
 test("draws at phone width instead of scaling a wide chart down", () => {
@@ -19,14 +27,16 @@ test("draws at phone width instead of scaling a wide chart down", () => {
   assert.ok(layout.barW <= layout.slotW, "bars stay inside their day")
 })
 
-test("date labels never sit closer than one label width on a phone", () => {
-  for (const days of [7, 14, 30, 90]) {
-    const layout = usageChartLayout(298, days)
-    const shown = Array.from({ length: days }, (_, index) => index).filter(index => showsUsageChartLabel(index, days, layout.labelInterval))
-    assert.equal(shown.at(-1), days - 1, "the last day is always labelled")
-    for (let i = 1; i < shown.length; i++) {
-      const gap = (shown[i]! - shown[i - 1]!) * layout.slotW
-      assert.ok(gap >= 26, `${days} days: labels ${shown[i - 1]} and ${shown[i]} are ${gap.toFixed(1)}px apart`)
+test("date labels keep a full label width apart at every width", () => {
+  for (const width of [240, 298, 320, 375, 560, 920]) {
+    for (const days of [7, 14, 30, 90]) {
+      const layout = usageChartLayout(width, days)
+      const shown = labelled(width, days)
+      assert.equal(shown.at(-1), days - 1, "the last day is always labelled")
+      for (let i = 1; i < shown.length; i++) {
+        const gap = (shown[i]! - shown[i - 1]!) * layout.slotW
+        assert.ok(gap >= USAGE_CHART_LABEL_WIDTH, `${width}px, ${days} days: labels ${shown[i - 1]} and ${shown[i]} are ${gap.toFixed(1)}px apart`)
+      }
     }
   }
 })

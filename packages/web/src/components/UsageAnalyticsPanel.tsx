@@ -302,7 +302,7 @@ function StackedSpendChart({
   useEffect(() => setHoveredIndex(null), [daily])
 
   const layout = usageChartLayout(containerWidth, daily.length)
-  const { width, height, padLeft, padRight, padTop, plotW, plotH, slotW, barW, labelInterval } = layout
+  const { width, height, padLeft, padRight, padTop, plotW, plotH, slotW, barW } = layout
 
   const maxDaily = Math.max(...daily.map(d => d.spendUsd), 1)
   const maxCumulative = Math.max(...daily.map(d => d.cumulativeSpendUsd), maxDaily, 1)
@@ -311,8 +311,8 @@ function StackedSpendChart({
   const selectAt = (event: React.PointerEvent<SVGSVGElement>) => {
     const box = event.currentTarget.getBoundingClientRect()
     const index = usageChartIndexAt(event.clientX - box.left, box.width, layout, daily.length)
+    // Over the axis margins the last picked day stays, as it did before; leaving the chart clears it.
     if (index !== null) setHoveredIndex(index)
-    else if (event.pointerType === "mouse") setHoveredIndex(null)
   }
   const shownIndex = hoveredIndex !== null && hoveredIndex < daily.length ? hoveredIndex : null
   const activePoint = shownIndex !== null ? daily[shownIndex] : daily[daily.length - 1]
@@ -384,7 +384,7 @@ function StackedSpendChart({
                   />
                 )
               })}
-              {showsUsageChartLabel(index, daily.length, labelInterval) && (
+              {showsUsageChartLabel(index, daily.length, layout) && (
                 <text
                   x={padLeft + index * slotW + slotW / 2}
                   y={height - 10}
