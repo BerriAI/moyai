@@ -99,8 +99,13 @@ const hostile = (app, elsewhere) => `(async () => {
   results.done = true
 })()`
 
-const listen = handler => new Promise(done => {
+// Each server is closed when the test ends, whatever happens after it starts.
+const listen = (t, handler) => new Promise(done => {
   const server = createServer(handler)
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
   server.listen(0, "127.0.0.1", () => done({ server, origin: `http://127.0.0.1:${server.address().port}` }))
 })
 
@@ -114,7 +119,7 @@ async function start(t) {
   const { pluginContentPolicy, pluginFrameSdk } = await import(`data:text/javascript;base64,${Buffer.from(forNode.outputFiles[0].text).toString("base64")}`)
   const requests = { api: [], elsewhere: [] }
   const scripts = {}
-  const elsewhere = await listen((req, res) => {
+  const elsewhere = await listen(t, (req, res) => {
     requests.elsewhere.push(req.url)
     // A page that poses as the plugin: it asks for a channel and reports whatever it is given.
     res.writeHead(200, { "access-control-allow-origin": "*", "content-type": "text/html" }).end(`<script>
@@ -124,10 +129,12 @@ async function start(t) {
         if (event.ports[0]) event.ports[0].onmessage = message => report(message.data)
       })
       parent.postMessage({ moyai: "plugin.ready", v: 1 }, "*")
+      // Any answer to that message is here well before this, so "/asked" marks the end of the wait for one.
+      setTimeout(() => fetch("/asked"), 300)
     </script>`)
   })
   let app
-  const plugins = await listen((req, res) => {
+  const plugins = await listen(t, (req, res) => {
     const { pathname, searchParams } = new URL(req.url, "http://plugins")
     const send = (type, body, policy = true) => res.writeHead(200, {
       "content-type": type, ...(policy && { "content-security-policy": pluginContentPolicy(app.origin) }),
@@ -142,7 +149,7 @@ async function start(t) {
     </script>`, false)
     res.writeHead(404).end()
   })
-  app = await listen((req, res) => {
+  app = await listen(t, (req, res) => {
     if (req.url === "/frame.js") return res.writeHead(200, { "content-type": "application/javascript" }).end(forPage.outputFiles[0].text)
     if (req.url === "/favicon.ico") return res.writeHead(404).end()
     if (req.url.startsWith("/api/")) {
@@ -158,10 +165,7 @@ async function start(t) {
   scripts.hostile = hostile(app.origin, elsewhere.origin)
   scripts.simple = `moyai.onData(data => { window.results = { data, done: true } })`
   const browser = await chromium.launch({ executablePath: browserPath, headless: true })
-  t.after(async () => {
-    await browser.close()
-    for (const host of [app, plugins, elsewhere]) host.server.close()
-  })
+  t.after(() => browser.close())
   const context = await browser.newContext()
   const page = await context.newPage()
   // Mounts a frame the way the app does. `srcdoc` and `sandbox` are for fixtures.
@@ -175,6 +179,12 @@ async function start(t) {
     frame.setAttribute("referrerpolicy", "no-referrer")
     const connection = connectPluginFrame(() => frame.contentWindow, pluginData(grantedPermissions(manifest, approved), session))
     frame.onload = () => connection.loaded()
+    // Counts the ready messages this frame sent. It is added after the connection's own listener, so by the
+    // time a message is counted here the app has already decided whether to answer it.
+    window.asked = { ...window.asked, [id]: 0 }
+    addEventListener("message", event => {
+      if (event.source === frame.contentWindow && event.data?.moyai === "plugin.ready") window.asked[id]++
+    })
     window.connections = { ...window.connections, [id]: connection }
     if (srcdoc) frame.srcdoc = srcdoc
     else frame.src = pluginFrameUrl(entry, location.origin)
@@ -248,9 +258,10 @@ test("with no policy at all, the sandbox alone keeps the session cookie and late
   const frame = await frameOf("plugin")
   assert.deepEqual(await frame.evaluate(() => window.results.data), granted)
   await frame.evaluate(url => { location.href = url }, elsewhere.origin + "/pose").catch(() => {})
-  for (let i = 0; i < 100 && !requests.elsewhere.length; i++) await page.waitForTimeout(50)
-  await page.waitForTimeout(500)
+  // The app has now seen and handled a second ready message from this frame: the posing page's.
+  await page.waitForFunction(() => window.asked.plugin === 2)
   await page.evaluate(() => window.connections.plugin.send({ session: { title: "after navigation" } }))
-  await page.waitForTimeout(500)
-  assert.deepEqual(requests.elsewhere, ["/pose"], "the other site loaded in the frame and was given nothing: no channel, no data")
+  for (let i = 0; i < 100 && !requests.elsewhere.includes("/asked"); i++) await page.waitForTimeout(50)
+  await page.waitForTimeout(300)
+  assert.deepEqual(requests.elsewhere, ["/pose", "/asked"], "the other site loaded in the frame, asked, and was given nothing: no channel, no data")
 })
