@@ -53,7 +53,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
-- A finished turn's steps, a group of tool calls and a tool call's output are each drawn when their row is first opened, and stay as they were left after that. Until then they are not in the page, so the browser's find does not reach them.
+- A finished turn's steps, a group of tool calls and a tool call's output are each drawn when their row is first opened, and stay as they were left after that. Until then they are not in the page, so the browser's find does not reach them. A long turn shows its first steps with the tap and the rest right after.
 - A running turn keeps its steps in view, its current step says what it is doing, and an opened step follows its live output.
 - A finished reply is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer replies have taken its place.
 

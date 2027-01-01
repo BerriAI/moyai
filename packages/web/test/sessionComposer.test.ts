@@ -569,6 +569,41 @@ test("a finished turn draws its steps only when its row is opened, and a running
   assert.match(live, /role="status"[^>]*>(<svg[^]*?<\/svg>)?<span class="tool-title">Running <code>npm run build/)
 })
 
+test("a long turn shows its first steps with the tap and the rest right after", async t => {
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "long-turn", userId: "alex", title: "Long turn", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  let seq = 0
+  const event = (kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent =>
+    ({ id: `event-${++seq}`, sessionId: session.id, runId: "run", seq, createdAt: now, kind, payload })
+  // A note before each call keeps every call a step of its own.
+  const steps = Array.from({ length: 60 }, (_, index) => [event("assistant_segment", { text: `Note ${index + 1}.` }),
+    event("tool_call", { callId: `call-${index}`, name: "Read" })]).flat()
+  const timeline = createSessionTimeline([event("user_message", { text: "Fix it." }), ...steps, event("assistant_message", { text: "Fixed." })]).snapshot()
+  await render(false, session, [], undefined, [], { timeline })
+  const work = container.querySelector<HTMLDetailsElement>("details.turn-work")!
+  const drawn = () => work.querySelectorAll(".turn-steps > *").length
+  // Outside act, the tap finishes before the later steps are scheduled, which is what a reader's next touch would meet.
+  const acting = (value: boolean) => Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { configurable: true, value })
+  acting(false)
+  try {
+    work.querySelector("summary")!.click()
+    // The tap's own drawing is done by the time its handlers have returned.
+    await Promise.resolve()
+    assert.equal(work.open, true)
+    assert.equal(drawn(), 40)
+    assert.match(work.querySelector(".turn-steps")!.firstElementChild!.textContent!, /Note 1\./)
+    for (let waited = 0; drawn() < 120 && waited < 100; waited++) await new Promise(resolve => setTimeout(resolve, 10))
+  } finally {
+    acting(true)
+  }
+  assert.equal(drawn(), 120)
+  assert.deepEqual([...work.querySelectorAll(".turn-steps > .assistant-message")].map(note => note.textContent), Array.from({ length: 60 }, (_, index) => `Note ${index + 1}.`))
+})
+
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {
   const artifactId = crypto.randomUUID()
   t.mock.method(globalThis, "fetch", async (input: string) => input.endsWith("/api/artifacts/" + artifactId)

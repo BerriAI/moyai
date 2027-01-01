@@ -109,12 +109,24 @@ function WorkingFor({ startedAt }: { startedAt: string }) {
   return <span>Working for {taskDuration(startedAt, now) ?? "0s"}</span>
 }
 
-function TurnWork({ row, steps }: { row: WorkRow; steps: () => React.ReactNode }) {
+/** The steps an opened turn draws at once, about two screens of them, and how many each later step adds. */
+const TURN_STEPS = 40
+
+/** A long turn can hold hundreds of steps. The first ones show with the tap and the rest follow without holding up the next touch. */
+function TurnSteps({ items, draw }: { items: WorkRow["items"]; draw: (item: TranscriptRow, index: number, items: TranscriptRow[]) => React.ReactNode }) {
+  const [shown, setShown] = React.useState(TURN_STEPS)
+  React.useEffect(() => {
+    if (shown < items.length) React.startTransition(() => setShown(count => count + TURN_STEPS))
+  }, [shown, items.length])
+  return <div className="turn-steps">{(shown < items.length ? items.slice(0, shown) : items).map(draw)}</div>
+}
+
+function TurnWork({ row, draw }: { row: WorkRow; draw: React.ComponentProps<typeof TurnSteps>["draw"] }) {
   if (!row.items.length) return <div className="turn-work">{row.byline && <MoyaiByline />}<WorkingFor startedAt={row.startedAt!} /></div>
   const duration = row.endedAt && taskDuration(row.startedAt, row.endedAt)
   return <Disclosure className="turn-work"
     summary={<>{row.byline && <MoyaiByline />}<span>{duration ? `Worked for ${duration}` : "Worked"}</span><ChevronRight size={14} aria-hidden /></>}>
-    {() => <div className="turn-steps">{steps()}</div>}
+    {() => <TurnSteps items={row.items} draw={draw} />}
   </Disclosure>
 }
 
@@ -241,7 +253,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   function renderRow(item: TranscriptRow, index: number, items: TranscriptRow[]): React.ReactNode {
     if (item.kind === "heading") return <MessageHeading key={`heading-${item.id}`} row={item} name={bot?.name ?? session.title} bot={bot} />
     if (item.kind === "byline") return <MoyaiByline key={`byline-${item.id}`} />
-    if (item.kind === "work") return <TurnWork key={`work-${item.id}`} row={item} steps={() => item.items.map(renderRow)} />
+    if (item.kind === "work") return <TurnWork key={`work-${item.id}`} row={item} draw={renderRow} />
     if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
       active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
       reasoningTokens={item.reasoningTokens} running={running && !item.finished} onOpenFile={openFile} />
