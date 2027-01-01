@@ -42,7 +42,7 @@ import { pacedFrames } from "./streamPacing"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
-  openCreatedSession, openSessionTranscript, recordInterruptedRun, keepSessionChoice, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache, sessionStatusSettled,
+  openCreatedSession, openSessionTranscript, recordInterruptedRun, fromSlack, keepSessionChoice, messageModel, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, routeTabId, useAppRoute, type AppRoute, type SettingsRoute, type SettingsSection } from "./routing"
@@ -371,8 +371,12 @@ function App({ account, onAccountChange }: {
       return
     }
     const { session } = await api.setSessionEffort(activeSessionId, reasoningEffort)
-    setActiveSession(current => current && current.id === session.id
-      ? { ...current, reasoningEffort: session.reasoningEffort } : current)
+    // Saved as the newest revision, so a snapshot requested before the save cannot put the old level back.
+    // Whatever else that snapshot carried is asked for again.
+    applySessionRevision(++sessionRefreshRef.current, appliedSessionRevision, () =>
+      setActiveSession(current => current && current.id === session.id
+        ? { ...current, reasoningEffort: session.reasoningEffort } : current))
+    void refreshAfterSessionChange(session.id)
   }
   React.useEffect(() => {
     const desktop = window.matchMedia("(min-width: 721px)")
@@ -651,10 +655,10 @@ function App({ account, onAccountChange }: {
         setSessionLoadError("")
         applySessionState(detail)
       },
-      onRemembered: () => {
+      onRemembered: (events) => {
         // A session that is already on screen keeps what it shows until its metadata arrives.
-        const row = activeSessionRef.current?.id === activeSessionId
-          ? undefined : rememberedSessionRow(sessionsRef.current, activeSessionId, accountId, slackSessionsRef.current)
+        const row = activeSessionRef.current?.id === activeSessionId ? undefined : rememberedSessionRow(
+          sessionsRef.current, activeSessionId, accountId, slackSessionsRef.current.has(activeSessionId) || fromSlack(events))
         if (!row) return false
         shownEarly = true
         setActiveSession(row)
@@ -799,7 +803,10 @@ function App({ account, onAccountChange }: {
       else if (activeSession?.isBotChat || profile.harnessId !== selectedHarness) {
         const session = await switchSessionHarness(profile.harnessId, profile.modelId, isCurrent)
         if (session) sessionId = session.id
-      } else setSessionChoice(profile)
+      } else {
+        keepSessionChoice(initializedSessionSelection, openSession)
+        setSessionChoice(profile)
+      }
       if (isCurrent() && (activeSessionIdRef.current === activeSessionId || activeSessionIdRef.current === sessionId)) {
         setAppliedProfile({ accountId, sessionId, name })
       }
@@ -970,7 +977,7 @@ function App({ account, onAccountChange }: {
       const sessionId = activeSessionId
       await submitSessionMessage(sessionId, () =>
         shared ? api.sendMessage(sessionId, prompt)
-          : api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads, undefined, pendingEffort))
+          : api.sendMessage(sessionId, prompt, messageModel(initializedSessionSelection, activeSession?.isBotChat, selectedModel), mentions, uploads, undefined, pendingEffort))
     }
   }
 

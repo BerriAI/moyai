@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
-import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, keepSessionChoice, openCreatedSession, openSessionTranscript, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache } from "../src/sessionTranscript"
+import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, fromSlack, initializeSessionChoice, keepSessionChoice, messageModel, openCreatedSession, openSessionTranscript, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache } from "../src/sessionTranscript"
 import { slackTimeline } from "../src/components/slackTimeline"
 import { selectCompactionStartedAt, type SessionTimeline } from "../src/components/sessionTimeline"
 import { computeFollowUpRuns } from "../src/sessionQueue"
@@ -885,13 +885,36 @@ test("a model picked on a session shown early survives its metadata, and the met
 
 test("only a person's own listed session is shown from the menu's row", () => {
   const row = { id: "A", userId: "me", botId: null, isBotChat: false, status: "running" as const }
-  const none = new Set<string>()
-  assert.equal(rememberedSessionRow([row], "A", "me", none), row)
-  assert.equal(rememberedSessionRow([row], "B", "me", none), undefined, "not listed")
-  assert.equal(rememberedSessionRow([row], "A", undefined, none), undefined, "signed out")
-  assert.equal(rememberedSessionRow([{ ...row, userId: "teammate" }], "A", "me", none), undefined, "shared by someone else")
-  assert.equal(rememberedSessionRow([{ ...row, botId: "bot-1" }], "A", "me", none), undefined, "a bot's session")
-  assert.equal(rememberedSessionRow([{ ...row, isBotChat: true }], "A", "me", none), undefined, "a bot chat")
-  assert.equal(rememberedSessionRow([{ ...row, status: "waiting_approval" as const }], "A", "me", none), undefined, "waiting on an approval")
-  assert.equal(rememberedSessionRow([row], "A", "me", new Set(["A"])), undefined, "a Slack conversation")
+  assert.equal(rememberedSessionRow([row], "A", "me", false), row)
+  assert.equal(rememberedSessionRow([row], "B", "me", false), undefined, "not listed")
+  assert.equal(rememberedSessionRow([row], "A", undefined, false), undefined, "signed out")
+  assert.equal(rememberedSessionRow([{ ...row, userId: "teammate" }], "A", "me", false), undefined, "shared by someone else")
+  assert.equal(rememberedSessionRow([{ ...row, botId: "bot-1" }], "A", "me", false), undefined, "a bot's session")
+  assert.equal(rememberedSessionRow([{ ...row, isBotChat: true }], "A", "me", false), undefined, "a bot chat")
+  assert.equal(rememberedSessionRow([{ ...row, status: "waiting_approval" as const }], "A", "me", false), undefined, "waiting on an approval")
+  assert.equal(rememberedSessionRow([row], "A", "me", true), undefined, "a Slack conversation")
+})
+
+test("remembered events say by themselves that a conversation is a Slack one", () => {
+  assert.equal(fromSlack([message("A", 1)]), false)
+  assert.equal(fromSlack([message("A", 1), { ...message("A", 2), payload: { text: "hi", source: { ts: "1.2" } } }]), true)
+  assert.equal(fromSlack([message("A", 1), { ...message("A", 2), kind: "conversation_changed", payload: { ts: "1.2" } }]), true)
+})
+
+test("a message names no model until the session shown early has its metadata or a pick made by hand", () => {
+  const shownEarly = { current: null as string | null }
+  assert.equal(messageModel(shownEarly, false, "row-model"), undefined, "the server keeps the session's own model")
+  keepSessionChoice(shownEarly, { id: "A", harnessId: "claude-code" })
+  assert.equal(messageModel(shownEarly, false, "picked"), "picked")
+  assert.equal(messageModel({ current: JSON.stringify(["A", "claude-code"]) }, undefined, "loaded"), "loaded")
+  assert.equal(messageModel({ current: JSON.stringify(["A", "claude-code"]) }, true, "bot"), undefined, "a bot chat never names one")
+})
+
+test("a level saved at a newer revision is not put back by a snapshot requested before it", () => {
+  const issued = { current: 3 }, applied = { current: 2 }
+  const load = issued.current
+  let effort = "low"
+  applySessionRevision(++issued.current, applied, () => { effort = "high" })
+  applySessionRevision(load, applied, () => { effort = "low" })
+  assert.equal(effort, "high")
 })

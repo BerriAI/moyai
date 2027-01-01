@@ -216,11 +216,19 @@ export function rememberedSessionRow<S extends Pick<Session, "id" | "userId" | "
   sessions: readonly S[],
   id: string,
   accountId: string | undefined,
-  slackSessions: ReadonlySet<string>,
+  slack: boolean,
 ): S | undefined {
   const row = sessions.find(session => session.id === id)
   return row && row.userId === accountId && !row.botId && !row.isBotChat && row.status !== "waiting_approval"
-    && !slackSessions.has(id) ? row : undefined
+    && !slack ? row : undefined
+}
+
+/**
+ * Whether remembered events show a Slack conversation. The list of Slack sessions is read separately and can be
+ * behind, and a message that came from Slack or a change made there says so by itself.
+ */
+export function fromSlack(events: readonly SessionEvent[]): boolean {
+  return events.some(event => event.kind === "conversation_changed" || Boolean(event.payload.source))
 }
 
 export function transcriptCursor(events: readonly SessionEvent[]): number {
@@ -255,7 +263,7 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
    * caller already knows, and the transcript draws right away instead of after the metadata request. Return a
    * promise instead to also keep the metadata back until it settles, so that draw reaches the screen first.
    */
-  onRemembered?: () => boolean | Promise<void>
+  onRemembered?: (events: readonly SessionEvent[]) => boolean | Promise<void>
   /**
    * Requests a coalesced authoritative metadata refresh: the load either omitted
    * runs for events it returned, or lost the revision race so its own metadata
@@ -349,7 +357,7 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
   // Waits for the next frame, so the tap that opened this is answered on screen before the transcript renders.
   // Metadata that is back by then draws the transcript itself, as on a first visit.
   const opening = remembered && !options.initial && options.onRemembered ? options.requestFrame(() => {
-    const shown = !closed && !loaded && options.onRemembered!()
+    const shown = !closed && !loaded && options.onRemembered!(remembered)
     if (!shown) return
     index = early = draw(remembered)
     if (shown !== true) onScreen = shown
@@ -459,6 +467,14 @@ export function keepSessionChoice(
   shown: { id: string; harnessId: string } | null | undefined,
 ) {
   if (initialized.current === null && shown) initialized.current = JSON.stringify([shown.id, shown.harnessId])
+}
+
+/**
+ * The model a message asks for. A session shown before its metadata, with no pick made by hand, names none, so
+ * the server keeps the session's own model and a menu row that is behind cannot change it.
+ */
+export function messageModel(initialized: { current: string | null }, botChat: boolean | undefined, selected: string) {
+  return botChat || initialized.current === null ? undefined : selected
 }
 
 export async function applySubmittedRun(
