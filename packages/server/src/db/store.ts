@@ -3857,3 +3857,9 @@ function userRow(user: DirectoryUser): typeof usersTable.$inferInsert {
     lastSignInAt: user.lastSignInAt ? new Date(user.lastSignInAt) : null,
   }
 }
+
+/** Runs the callback once the store's transaction commits, or at once when there is none. */
+export function afterCommit(store: Store, callback: () => void): void {
+  if (store instanceof PostgresStore) store.afterCommit(callback)
+  else callback()
+}

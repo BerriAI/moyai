@@ -63,7 +63,7 @@ import {
 import { selectedSkills } from "../gateway/skills.js"
 import { gatewayDefaultModel, localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
 import { ephemeralStorageRequestExceedsLimit, memoryRequestExceedsLimit, type AppConfig } from "../config.js"
-import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
+import { afterCommit, MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
@@ -96,6 +96,7 @@ import { learnsFromTurn, voicePrompt } from "./voice.js"
 import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
+import { afterTurn, type TurnHooks } from "./turn-hooks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import {
   assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses, readHarnessPolicy,
@@ -536,6 +537,8 @@ export class SessionOrchestrator {
   readonly git: GitRouter
   /** Set by a chat surface to mark merged PRs in their session's conversation. */
   onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
+  /** Runs after("turn") hooks. Unset, turns behave as if no hook exists. */
+  turnHooks?: TurnHooks
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
   readonly goals: GoalManager
@@ -2773,15 +2776,11 @@ export class SessionOrchestrator {
     const { sessionId } = run
     const failed = status === "failed"
     const adapter = failed ? acpSetupTimeoutAdapter(text) : undefined
-    if (adapter) {
-      // Count only a finalization that commits, so a rolled-back and retried run is counted once.
-      const record = () => {
-        getMoyaiMetrics().acpSetupTimeouts.add(1, { harness: run.harnessId, adapter })
-        console.warn(`ACP adapter setup timed out: sessionId=${sessionId} runId=${run.id} harness=${run.harnessId} adapter=${adapter}`)
-      }
-      if (store instanceof PostgresStore) store.afterCommit(record)
-      else record()
-    }
+    // Count only a finalization that commits, so a rolled-back and retried run is counted once.
+    if (adapter) afterCommit(store, () => {
+      getMoyaiMetrics().acpSetupTimeouts.add(1, { harness: run.harnessId, adapter })
+      console.warn(`ACP adapter setup timed out: sessionId=${sessionId} runId=${run.id} harness=${run.harnessId} adapter=${adapter}`)
+    })
     const terminal = status === "completed"
       ? await store.appendEvent(sessionId, run.id, "assistant_message", {
         text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
@@ -2826,6 +2825,7 @@ export class SessionOrchestrator {
     // e.g. an ACP setup timeout surfaced through a runner error event.
     const classified = failed ? classifyTerminalFailure(text) : undefined
     this.recordRunOutcome(store, run, status, failed ? (classified !== "unknown" ? classified : failureReason) : undefined, inAttempt)
+    afterTurn(this.turnHooks, store, run, status, text)
     return queued
   }
 
