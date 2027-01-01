@@ -311,6 +311,21 @@ export class SessionDetailPrefetch<D> {
   }
 }
 
+/**
+ * Resolves once the frame being prepared has been drawn, or after a short wait when no frame comes, as in a
+ * hidden tab. An answer that is already here waits for this, so it cannot hold back the paint of the tap.
+ */
+export function afterPaint(
+  requestFrame: (callback: () => void) => unknown = callback => requestAnimationFrame(callback),
+  setTimer: (callback: () => void, delay: number) => unknown = (callback, delay) => setTimeout(callback, delay),
+): Promise<void> {
+  return new Promise(resolve => {
+    // A frame's callback runs before the frame is drawn, and a timer it sets runs after.
+    requestFrame(() => setTimer(resolve, 0))
+    setTimer(resolve, 100)
+  })
+}
+
 export function transcriptCursor(events: readonly SessionEvent[]): number {
   return events.at(-1)?.seq ?? 0
 }

@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, gatewayUsageUrl, modelAvailableForHarness, resolveSessionPreference } from "@moyai/shared"
-import type { Approval, GatewaySettingsView, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, GatewaySettingsView, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef, TalkTurn } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./desktop.css"
@@ -47,7 +47,7 @@ import {
   openCreatedSession, openSessionTranscript, recordInterruptedRun, applySavedChange, fromSlack, keepSessionChoice, messageModel, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
-import { SessionDetailPrefetch } from "./sessionTranscript"
+import { afterPaint, SessionDetailPrefetch } from "./sessionTranscript"
 import { sessionPress } from "./components/SessionHistory"
 import { defaultRoute, routeTabId, useAppRoute, type AppRoute, type SettingsRoute, type SettingsSection } from "./routing"
 import { NavTabView } from "./builtInTabs"
@@ -63,7 +63,7 @@ import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
 import { afterStartupList, runStartupFetches } from "./startup"
-import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
+import { keepPendingSessions, keepUnchanged, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, preloadChunk, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
@@ -528,7 +528,8 @@ function App({ account, onAccountChange }: {
           setFolders(previous => keepSame(previous, nextFolders))
           setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
-          setSessions(previous => keepSame(previous, keepPendingSessions(previous, nextSessions, pending)))
+          // A session that comes back unchanged in a list that changed keeps its identity too, so its row is not built again.
+          setSessions(previous => keepUnchanged(previous, keepPendingSessions(previous, nextSessions, pending)))
           window.clearTimeout(sharedRetry.current)
           if (pending.length) sharedRetry.current = window.setTimeout(() => void refreshSessions(accept).catch(() => {}), 3_000)
           onSessionsAppliedRef.current?.()
@@ -697,7 +698,16 @@ function App({ account, onAccountChange }: {
       cache: transcriptCache,
       initial: initial?.session.id === activeSessionId ? initial : undefined,
       revision: { issued: sessionRefreshRef, applied: appliedSessionRevision },
-      getSession: (id, metadataOnly) => (!metadataOnly && sessionPrefetch.take(id)) || api.getSession(id, metadataOnly),
+      getSession: (id, metadataOnly) => {
+        const asked = !metadataOnly && sessionPrefetch.take(id)
+        if (!asked) return api.getSession(id, metadataOnly)
+        // The request a press started may already have its answer. The tap is drawn first, as on any other open.
+        const painted = afterPaint()
+        return asked.then(async detail => {
+          await painted
+          return detail
+        })
+      },
       subscribe: subscribeSessionEvents,
       requestFrame: frames.request,
       cancelFrame: frames.cancel,
@@ -974,7 +984,10 @@ function App({ account, onAccountChange }: {
     }
   }
 
-  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => {
+  // `call` is a voice call's words from Home. They open the new session, ahead of the prompt or without one.
+  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles,
+    call?: { said: TalkTurn[]; /** Told the session a message was written to. */ started: (sessionId: string) => void; /** Asked when the session is ready: true keeps it from opening. */ quiet?: () => boolean }) => {
+    const said = call?.said
     // !flag sends feedback instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
     if (expectations !== undefined) {
@@ -996,20 +1009,30 @@ function App({ account, onAccountChange }: {
       await runComposerCommand(command)
       return
     }
-    if (!activeSessionId) {
-      const options = draftSessionOptions(models, selectedModel, draft, composerDefaults, Boolean(account), modelError, preferenceCatalogStatus)
-      await openCreatedSession(() => api.createSession({
-        prompt, mentions: incognito === "unpersonalized" ? undefined : mentions,
+    // A call kept after it ended has no prompt, and is a session of its own wherever the person is by then.
+    if (!activeSessionId || (said?.length && !prompt)) {
+      // A call kept without a prompt asks the agent for nothing, so it is saved even when no coding model can be
+      // chosen. The server uses its own defaults for the session.
+      const choose = () => draftSessionOptions(models, selectedModel, draft, composerDefaults, Boolean(account), modelError, preferenceCatalogStatus)
+      let options: Partial<ReturnType<typeof choose>> = {}
+      try { options = choose() } catch (error) { if (prompt) throw error }
+      await openCreatedSession(async () => {
+        const created = await api.createSession({
+        ...(prompt && { prompt }), ...(said?.length && { talk: said }), mentions: incognito === "unpersonalized" ? undefined : mentions,
         ...options,
         ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId: homeFolderId,
         ...(incognito && { incognito: true, unpersonalized: incognito === "unpersonalized" }),
         operationKey: `op-${crypto.randomUUID()}`,
-      }, uploads),
+      }, uploads)
+        call?.started(created.session.id)
+        return created
+      },
       // This send may have waited for uploads. Don't open its session over a page the person has since moved to.
-      () => composerExits.current === composerVisit ? activeSessionIdRef.current : undefined, (detail) => {
+      () => !call?.quiet?.() && composerExits.current === composerVisit ? activeSessionIdRef.current : undefined, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
-        if (detail.events.length) {
+        // Spoken turns come before the prompt, so a session that opens with them is read in full instead.
+        if (detail.events.length && !said?.length) {
           const session = { ...detail.session, status: "allocating" } satisfies Session
           newSession.current = { ...detail, session }
           setActiveSession(session)
@@ -1023,13 +1046,15 @@ function App({ account, onAccountChange }: {
         setIncognito(undefined)
         setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
         navigateSession(detail.session.id)
-      }, creationGeneration)
+      // A kept call is not a message from the composer, so it neither cancels one nor is cancelled by one.
+      }, call?.quiet ? { current: 0 } : creationGeneration)
       void refreshSessions().catch(() => {})
     } else {
       const sessionId = activeSessionId
       await submitSessionMessage(sessionId, () =>
         shared ? api.sendMessage(sessionId, prompt)
           : api.sendMessage(sessionId, prompt, messageModel(initializedSessionSelection, activeSession?.isBotChat, selectedModel), mentions, uploads, undefined, pendingEffort))
+      call?.started(sessionId)
     }
   }
 
@@ -1046,16 +1071,27 @@ function App({ account, onAccountChange }: {
     // The call ends when the person leaves for another page, so the microphone is never open without its controls
     // in view. An opened session that is still loading is not refused yet.
     allowed: activeTab === "sessions" && (!activeSessionId || !opened || canTalk),
-    onSend: async prompt => {
+    onSend: async (prompt, said) => {
       // A spoken request holds the composer's own send lock, so a typed one cannot start a second session beside it.
       const draft = composerDrafts.open(activeSessionId)
       if (draft.get().submitting) throw new Error("Another message is being sent. Say it again in a moment.")
       draft.update(() => ({ submitting: true }))
       try {
-        await handleSubmitPrompt(prompt)
+        let started: string | undefined
+        await handleSubmitPrompt(prompt, undefined, undefined, { said, started: id => { started = id } })
+        return started
       } finally {
         draft.update(() => ({ submitting: false }))
       }
+    },
+    // A call that asked for no work still becomes a session, so it can be read back. It opens if Home is still in view,
+    // and never over another page, a newer call, or a typed message that is on its way to a session of its own.
+    onKeep: async said => {
+      let started: string | undefined
+      // Asked once the session exists: by then a new call may be up, which the old one must not take the page from.
+      const quiet = () => composerDrafts.open(activeSessionId).get().submitting || activeTab !== "sessions" || talkOn.current
+      await handleSubmitPrompt("", undefined, undefined, { said, quiet, started: id => { started = id } })
+      return started
     },
     onStop: async () => {
       // On Home nothing is running, and the voice must not say that it stopped something.
@@ -1063,6 +1099,11 @@ function App({ account, onAccountChange }: {
       await handleInterrupt()
     },
   }))
+  const talkOn = React.useRef(false)
+  React.useEffect(() => { talkOn.current = talk.on })
+  // What is said in a call is not written out while the call is up. Its turns join the transcript when it is over.
+  const shownTimeline = React.useMemo(() => !talk.on ? timeline : { ...timeline, items: timeline.items.filter(item =>
+    !(item.kind === "message" && item.event.kind === "talk_turn" && talk.said.has(String(item.event.payload.id)))) }, [timeline, talk.on, talk.said])
   const listed = sessions.find(item => item.id === activeSession?.id)
   // One object until one of its sources changes, so what is drawn from the session is not drawn again on every render.
   const shownSession = React.useMemo(() => activeSession && listed ? {
@@ -1079,12 +1120,12 @@ function App({ account, onAccountChange }: {
   const syncedListedRef = React.useRef<Session | undefined>(undefined)
   React.useEffect(() => {
     if (!activeSession || !listed) return
-    // After a refresh that changed nothing the row is the same object as before, so only a changed list counts as news.
+    // After a refresh that did not change this row it is the same object as before, so only a changed row counts as news.
     const changed = syncedListedRef.current !== listed
     syncedListedRef.current = listed
     const current = activeSession.goal
     const next = listed.goal
-    // Two goals are told apart by their times, whichever arrived last. A goal on one side only is taken from a changed list.
+    // Two goals are told apart by their times, whichever arrived last. A goal on one side only is taken from a changed row.
     if (next && (current ? next.updatedAt > current.updatedAt : changed)) {
       setActiveSession(session => session && session.id === activeSession.id ? { ...session, goal: next } : session)
     } else if (changed && !next && current && current.state in goalStateLabel) {
@@ -1212,7 +1253,7 @@ function App({ account, onAccountChange }: {
             slackReplies={repliesShared}
             session={shownSession}
             sessions={sessions}
-            timeline={timeline}
+            timeline={shownTimeline}
             approvals={approvals}
             harnesses={harnesses}
             models={models}

@@ -3,7 +3,7 @@ import test from "node:test"
 import { pacedFrames, type PacingClock } from "../src/streamPacing"
 import type { Run, SessionEvent } from "@moyai/shared"
 import {
-  appendSessionEvent, interruptedRunSettlement, recordInterruptedRun, SessionDetailPrefetch, SessionTranscriptCache,
+  afterPaint, appendSessionEvent, interruptedRunSettlement, recordInterruptedRun, SessionDetailPrefetch, SessionTranscriptCache,
   sessionStatusSettled, settleFinishedRun, settleSessionSnapshot, settleSessionStatus, transcriptCursor,
   type FinishedRunSettlement,
 } from "../src/sessionTranscript"
@@ -396,6 +396,31 @@ test("a transcript is measured by walking it, tool output included, without writ
   Object.defineProperty(watched, "toJSON", { enumerable: false, value: () => { throw new Error("serialized") } })
   cache.remember("walked", [watched])
   assert.equal(cache.take("walked")?.length, 1)
+})
+
+test("an answer that is already here waits for the tap's frame to be drawn, or briefly when no frame comes", async () => {
+  const frames: (() => void)[] = []
+  const timers: { run: () => void; delay: number }[] = []
+  const wait = () => {
+    let done = false
+    void afterPaint(callback => frames.push(callback), (run, delay) => timers.push({ run, delay })).then(() => { done = true })
+    return async () => { await tick(); return done }
+  }
+  // The frame's callback runs before the frame is drawn, so only the task it queues ends the wait.
+  const drawn = wait()
+  assert.deepEqual(timers.map(timer => timer.delay), [100])
+  frames.shift()!()
+  assert.equal(await drawn(), false)
+  assert.deepEqual(timers.map(timer => timer.delay), [100, 0])
+  timers.pop()!.run()
+  assert.equal(await drawn(), true)
+
+  // A hidden tab draws no frames. The wait still ends, so the session still opens.
+  timers.length = 0
+  const hidden = wait()
+  assert.equal(await hidden(), false)
+  timers.shift()!.run()
+  assert.equal(await hidden(), true)
 })
 
 // Each request stays open until the test answers it, and records whether it was aborted.

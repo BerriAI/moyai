@@ -92,6 +92,7 @@ import type {
   SkillDraft,
   SkillPage,
   SkillPublication,
+  TalkTurn,
 } from "@moyai/shared"
 import { takeBootRequest } from "./bootRequests"
 
@@ -454,6 +455,7 @@ export const api = {
     operationKey?: string
     incognito?: boolean
     unpersonalized?: boolean
+    talk?: TalkTurn[]
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
@@ -488,6 +490,9 @@ export const api = {
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
   /** Trades a WebRTC offer for the voice model's answer. Without a session the call starts one. */
+  talkTurns: (id: string, turns: TalkTurn[], keepalive = false) =>
+    // Sent as the call ends, which can be as the page closes.
+    req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}/talk/turns`, { method: "POST", body: JSON.stringify({ turns }), keepalive }),
   talk: (id: string | undefined, sdp: string, signal?: AbortSignal) =>
     req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }), signal }),
   sendNow: async (sessionId: string, activeRunId: string, queuedRunId: string) => {
