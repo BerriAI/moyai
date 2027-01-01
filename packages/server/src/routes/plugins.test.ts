@@ -56,7 +56,7 @@ describe("plugin routes", () => {
         globalThis.__moyaiRouteTestRuns = (globalThis.__moyaiRouteTestRuns ?? 0) + 1
         moyai.trigger({
           id: "good-ping",
-          routes: app => { app.get("/api/good-ping", async () => ({ pong: true })) },
+          routes: app => { app.get("/api/plugins/good/ping", async () => ({ pong: true })) },
           start: () => { globalThis.__moyaiRouteTestStarted = true },
         })
       }\n`,
@@ -67,7 +67,7 @@ describe("plugin routes", () => {
         repoUrl: makePluginRepo({
           "moyai-plugin.yaml": pluginManifest("broken"),
           // Registers a trigger, then fails: the trigger must not be kept.
-          "index.mjs": "export default moyai => { moyai.trigger({ id: 'broken-ping', routes: app => { app.get('/api/broken-ping', async () => ({})) } }); throw new Error('boom') }\n",
+          "index.mjs": "export default moyai => { moyai.trigger({ id: 'broken-ping', routes: app => { app.get('/api/plugins/broken/ping', async () => ({})) } }); throw new Error('boom') }\n",
         }).url,
       },
       "admin-1",
@@ -78,7 +78,7 @@ describe("plugin routes", () => {
       {
         repoUrl: makePluginRepo({
           "moyai-plugin.yaml": pluginManifest("greedy"),
-          "index.mjs": "export default moyai => moyai.trigger({ id: 'greedy', routes: app => { app.get('/api/greedy', async () => ({})); app.get('/api/health', async () => ({ hijacked: true })) } })\n",
+          "index.mjs": "export default moyai => moyai.trigger({ id: 'greedy', routes: app => { app.get('/api/plugins/greedy/ok', async () => ({})); app.get('/api/health', async () => ({ hijacked: true })) } })\n",
         }).url,
       },
       "admin-1",
@@ -95,11 +95,11 @@ describe("plugin routes", () => {
     assert.equal((globalThis as { __moyaiRouteTestRuns?: number }).__moyaiRouteTestRuns, 1)
     assert.equal((await server.app.inject({ url: "/api/health" })).statusCode, 200)
     // The installed plugin registered through the same host as the built-in automations plugin.
-    assert.deepEqual((await server.app.inject({ url: "/api/good-ping" })).json(), { pong: true })
-    assert.equal((await server.app.inject({ url: "/api/broken-ping" })).statusCode, 404)
-    assert.equal((await server.app.inject({ url: "/api/greedy" })).statusCode, 404)
+    assert.deepEqual((await server.app.inject({ url: "/api/plugins/good/ping" })).json(), { pong: true })
+    assert.equal((await server.app.inject({ url: "/api/plugins/broken/ping" })).statusCode, 404)
+    assert.equal((await server.app.inject({ url: "/api/plugins/greedy/ok" })).statusCode, 404)
     assert.equal((await server.app.inject({ url: "/api/health" })).json().hijacked, undefined)
-    assert.ok(warnings.includes("Moyai plugin 'greedy' was skipped: Plugin 'greedy' declared route GET /api/health, which is already taken."), warnings.join("\n"))
+    assert.ok(warnings.includes("Moyai plugin 'greedy' was skipped: Plugin 'greedy' declared route /api/health. Its routes must be under /api/plugins/greedy/ and have no wildcard."), warnings.join("\n"))
     assert.equal((globalThis as { __moyaiRouteTestStarted?: boolean }).__moyaiRouteTestStarted, undefined)
     await server.plugins.start()
     assert.equal((globalThis as { __moyaiRouteTestStarted?: boolean }).__moyaiRouteTestStarted, true)
@@ -112,7 +112,7 @@ describe("plugin routes", () => {
       [
         ["good", { id: "good", status: "loaded", commitSha: good.sha }],
         ["broken", { id: "broken", status: "failed", commitSha: broken.commitSha, error: "boom" }],
-        ["greedy", { id: "greedy", status: "failed", commitSha: greedy.commitSha, error: "Plugin 'greedy' declared route GET /api/health, which is already taken." }],
+        ["greedy", { id: "greedy", status: "failed", commitSha: greedy.commitSha, error: "Plugin 'greedy' declared route /api/health. Its routes must be under /api/plugins/greedy/ and have no wildcard." }],
       ],
     )
 
@@ -146,6 +146,19 @@ describe("plugin routes", () => {
     const relisted = (await server.app.inject({ url })).json().plugins
     assert.equal(relisted.find((plugin: { id: string }) => plugin.id === "good").load, null)
     assert.equal(relisted.find((plugin: { id: string }) => plugin.id === "broken").load.status, "failed")
+    // The same plugin id from another folder of the same repository at the same commit is a different record too.
+    const twoFolders = makePluginRepo({
+      "moyai-plugin.yaml": pluginManifest("folders"), "index.mjs": GOOD_ENTRY,
+      "other/moyai-plugin.yaml": pluginManifest("folders"), "other/index.mjs": GOOD_ENTRY,
+    })
+    const store2 = new MemoryStore()
+    await new PluginHost(store2, { allowSource: () => true }).install({ repoUrl: twoFolders.url }, "admin-1")
+    const second = await createServer({ config, store: store2, sandboxes, storage, allowPluginSource: () => true })
+    t.after(() => second.close())
+    assert.equal((await second.app.inject({ url })).json().plugins[0].load.status, "loaded")
+    const moved2 = await second.app.inject({ method: "POST", url: `${url}/install`, payload: { repoUrl: twoFolders.url, subpath: "other" } })
+    assert.equal(moved2.json().plugin.commitSha, twoFolders.sha, moved2.body)
+    assert.equal((await second.app.inject({ url })).json().plugins[0].load, null)
 
     assert.deepEqual((await server.app.inject({ method: "DELETE", url: `${url}/added` })).json(), { ok: true, restartRequired: true })
     assert.equal((await server.app.inject({ method: "DELETE", url: `${url}/added` })).statusCode, 404)

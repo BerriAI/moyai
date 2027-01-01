@@ -13,8 +13,9 @@ export interface PluginHost {
   load(plugin: Plugin): void
   /**
    * For a plugin that can fail, such as one installed from Git. Nothing it registers takes effect
-   * unless the caller commits, its routes are mounted only if every one can be, and a trigger of
-   * its that fails to start or stop is logged and skipped instead of stopping the server.
+   * unless the caller commits, its routes are mounted only if every one can be and only under
+   * `/api/plugins/<pluginId>/`, and a trigger of its that fails to start or stop is logged and
+   * skipped instead of stopping the server.
    */
   scope(pluginId: string): PluginScope
   /** Starts every registered trigger, in registration order. */
@@ -44,22 +45,32 @@ function errorText(error: unknown): string {
 // Stands in for the app while a scoped plugin declares routes. It only writes the declarations down,
 // so a plugin that throws halfway has mounted nothing, and it offers nothing but route declarations.
 function recordRoutes(trigger: Trigger, calls: RouteCall[]): void {
-  const recorder: Record<string, unknown> = {
-    route(options: { method: string | string[]; url: string }) {
-      calls.push({ method: "route", args: [options], verbs: [options.method].flat().map(verb => verb.toUpperCase()), url: options.url })
-    },
-  }
-  for (const method of ROUTE_METHODS) {
-    recorder[method] = (url: string, ...rest: unknown[]) => void calls.push({ method, args: [url, ...rest], verbs: [method.toUpperCase()], url })
-  }
-  trigger.routes?.(new Proxy(recorder, {
+  const recorder: Record<string, unknown> = {}
+  const proxy = new Proxy(recorder, {
     get(target, name) {
       if (typeof name === "string" && !(name in target)) {
         throw new Error(`Trigger '${trigger.id}' used app.${name}. An installed plugin's routes may only declare routes (get, post, put, patch, delete, head, options, route).`)
       }
       return Reflect.get(target, name)
     },
-  }) as unknown as FastifyInstance)
+  })
+  // Each declaration returns the recorder, so declarations can be chained as on the real app.
+  recorder.route = (options: { method: string | string[]; url?: string; path?: string }) => {
+    calls.push({ method: "route", args: [options], verbs: [options.method].flat().map(verb => String(verb).toUpperCase()), url: String(options.url ?? options.path) })
+    return proxy
+  }
+  for (const method of ROUTE_METHODS) {
+    recorder[method] = (url: string, ...rest: unknown[]) => {
+      calls.push({ method, args: [url, ...rest], verbs: [method.toUpperCase()], url: String(url) })
+      return proxy
+    }
+  }
+  const result: unknown = trigger.routes?.(proxy as unknown as FastifyInstance)
+  // A callback that is still running after it returns could declare routes, or fail, once the plugin is already committed.
+  if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+    void Promise.resolve(result).catch(() => {})
+    throw new Error(`Trigger '${trigger.id}' has an async routes callback. Declare routes synchronously.`)
+  }
 }
 
 // The server gets its plugin host only from here. First-party plugins register with `load`; the
@@ -105,9 +116,15 @@ export function createPluginHost(app: FastifyInstance, options: PluginHostOption
             if (owner) throw clash(pluginId, trigger.id, owner)
             recordRoutes(trigger, calls)
           }
+          // A scoped plugin gets its own path prefix, so it can neither take nor shadow a path of the server's.
+          const prefix = `/api/plugins/${pluginId}/`
           const declared = new Set<string>()
           for (const { verbs, url } of calls) {
-            for (const verb of verbs) {
+            if (!url.startsWith(prefix) || url.includes("*")) {
+              throw new Error(`Plugin '${pluginId}' declared route ${url}. Its routes must be under ${prefix} and have no wildcard.`)
+            }
+            // Fastify adds a HEAD route for every GET, so the two count as one.
+            for (const verb of new Set(verbs.flatMap(verb => (verb === "GET" || verb === "HEAD" ? ["GET", "HEAD"] : [verb])))) {
               const key = `${verb} ${url}`
               if (declared.has(key) || app.hasRoute({ method: verb as "GET", url })) {
                 throw new Error(`Plugin '${pluginId}' declared route ${key}, which is already taken.`)
@@ -115,8 +132,9 @@ export function createPluginHost(app: FastifyInstance, options: PluginHostOption
               declared.add(key)
             }
           }
-          for (const trigger of mine) take(pluginId, trigger, true)
+          // Routes first: if mounting one fails after all, the plugin still keeps no trigger to start.
           for (const { method, args } of calls) (app[method] as (...args: unknown[]) => unknown)(...args)
+          for (const trigger of mine) take(pluginId, trigger, true)
         },
       }
     },
@@ -147,10 +165,13 @@ export function createPluginHost(app: FastifyInstance, options: PluginHostOption
           trigger.stop?.()
           continue
         }
+        const failed = (error: unknown) => log(`Plugin '${pluginId}' trigger '${trigger.id}' did not stop: ${errorText(error)}`)
         try {
-          trigger.stop?.()
+          // A stop that returns a promise is not waited for, but its failure is still caught and logged.
+          const result: unknown = trigger.stop?.()
+          if (result && typeof (result as PromiseLike<unknown>).then === "function") void Promise.resolve(result).catch(failed)
         } catch (error) {
-          log(`Plugin '${pluginId}' trigger '${trigger.id}' did not stop: ${errorText(error)}`)
+          failed(error)
         }
       }
     },
