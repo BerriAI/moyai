@@ -1074,8 +1074,9 @@ test("a menu opens when a finger lifts, and on the press for a mouse and the key
     assert.equal(open(), true, "the tap opens the menu")
     assert.deepEqual(clicks, ["tap"], "the button's own click handler still runs")
     send("pointerdown", { pointerType: "touch" })
+    assert.equal(open(), false, "a finger on an open menu's button closes it on the press, as before")
     send("click", { pointerType: "touch" })
-    assert.equal(open(), false, "a tap on an open menu's button closes it")
+    assert.equal(open(), false, "and the tap that follows does not open it again")
     // A pen is a finger here: it scrolls too.
     mount("pen")
     send("pointerdown", { pointerType: "pen" })

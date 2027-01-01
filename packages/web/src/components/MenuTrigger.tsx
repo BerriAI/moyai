@@ -18,7 +18,10 @@ function OnRelease({ onPointerDown, onClick, ...props }: React.ComponentProps<ty
   const waiting = React.useRef(false)
   return <Slot.Root {...props}
     onPointerDown={event => {
-      waiting.current = event.pointerType !== "mouse"
+      // An open menu closes as before, on the press. Holding that back would let the tap open it again, since a press
+      // outside an open menu's list has already closed it by the time the tap arrives.
+      const open = event.currentTarget.getAttribute("aria-expanded") === "true"
+      waiting.current = event.pointerType !== "mouse" && !open
       if (!waiting.current) onPointerDown?.(event)
     }}
     onClick={event => {
