@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { createServer, type IncomingMessage } from "node:http"
 import type { AddressInfo } from "node:net"
 import { it, type TestContext } from "node:test"
+import rateLimit from "@fastify/rate-limit"
 import Fastify from "fastify"
 import { TALK_SEND, TALK_STOP, type Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
@@ -45,6 +46,8 @@ async function setup(t: TestContext, { models = listed, mint = 200 }: { models?:
   }
   const app = Fastify()
   t.after(() => app.close())
+  // As the server registers it: off unless a route asks for a limit.
+  await app.register(rateLimit, { global: false, max: 600, timeWindow: "1 minute" })
   registerTalkRoutes(app, config, { getSession: async id => (sessions[id] as Session | undefined) ?? null }, new LiteLLMGateway(config))
   const talk = (id?: string, payload: object = { sdp: "v=0 offer" }) =>
     app.inject({ method: "POST", url: id ? `/api/sessions/${id}/talk` : "/api/talk", payload })
@@ -98,4 +101,16 @@ it("says so when the gateway has no voice model or refuses it", async t => {
   assert.equal(response.statusCode, 502)
   assert.match(response.json().message, /refused the voice model/)
   assert.equal(refused.seen.length, 1)
+})
+
+it("limits how often and how much a person can send to open a call", async t => {
+  const { talk, seen } = await setup(t)
+  // An offer longer than any real one is refused before the gateway is asked.
+  assert.notEqual((await talk("mine", { sdp: "v".repeat(20001) })).statusCode, 200)
+  assert.equal((await talk("mine", { sdp: "v".repeat(40000) })).statusCode, 413)
+  assert.equal(seen.length, 0)
+  const statuses = []
+  for (let call = 0; call < 21; call++) statuses.push((await talk("mine")).statusCode)
+  assert.equal(statuses.filter(status => status === 200).length, 18)
+  assert.deepEqual(statuses.slice(18), [429, 429, 429])
 })
