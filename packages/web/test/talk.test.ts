@@ -156,11 +156,16 @@ it("shows the orb blue from the first frame, whatever the call is doing", () => 
 
 it("puts the orb at the middle of a phone screen on Home and in a session", () => {
   const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8")
-  const phone = css.match(/@media \(max-width: 720px\) \{([^]*)\n\}/)?.[1] ?? ""
+  const block = (query: string) => css.split(`@media ${query} {`)[1]?.split("\n}")[0] ?? ""
+  const phone = block("(max-width: 720px)"), session = block("(max-width: 720px) and (min-height: 480px)")
   // The space above the orb is half the screen less half the orb, and it is the part that shrinks on a short screen.
-  assert.match(phone, /\.talk-stage::before \{[^}]*flex: 0 \d+ calc\(50dvh - [^;]*var\(--orb\) \/ 2/)
+  const spacer = /\.talk-stage(?:\[data-size=small\])?::before \{[^}]*flex: 0 \d+ calc\(50dvh - [^;]*var\(--orb\) \/ 2/
+  assert.match(phone, spacer)
+  assert.match(session, spacer)
   // Home is a column on a phone, where `align-self: end` would push the orb to the right edge.
   assert.match(phone, /\.home-content > \.talk-stage \{[^}]*align-self: stretch/)
-  // In a session the call takes the page, except while an approval is waiting to be answered on screen.
-  assert.match(phone, /\.chat:not\(:has\(\.approval-request\)\) \.talk-stage\[data-size=small\] \{[^}]*position: absolute/)
+  // In a session the call takes the transcript's place, except while an approval is waiting to be answered on screen.
+  const rules = [...session.matchAll(/\n\s*([^{}\n]+) \{/g)].map(match => match[1])
+  assert.ok(rules.length >= 4)
+  for (const rule of rules) assert.match(rule, /:not\(:has\(\.approval-request\)\)/, rule)
 })
