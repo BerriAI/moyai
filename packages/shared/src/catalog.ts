@@ -59,6 +59,19 @@ export function supportsLocalHarnessAuth(harness: Pick<HarnessEntry, "id" | "com
     && JSON.stringify(expected.args) === JSON.stringify(harness.args))
 }
 
+// How the runner treats a catalog harness's process. These fields sit beside each entry in
+// harnesses.json but are not part of HarnessEntry, so they never travel in a turn request.
+const HarnessProcessSchema = z.object({
+  // Other names the same adapter ships under. They launch with the same arguments.
+  commandAliases: z.array(z.string()).default([]),
+  // The process is kept between turns of a session instead of started for each turn.
+  reusable: z.boolean().default(false),
+  // A process can be started before the first turn arrives.
+  prewarm: z.boolean().default(false),
+})
+/** Every built-in harness with everything harnesses.json says about it. The harness registry is built from this. */
+export const HARNESS_CATALOG = z.array(HarnessEntrySchema.merge(HarnessProcessSchema)).parse(rawHarnesses)
+
 export const PrepareCommands = z.array(z.string().max(8192).refine(command => command.trim().length > 0)).max(32)
 
 export const BlueprintSchema = z.object({
