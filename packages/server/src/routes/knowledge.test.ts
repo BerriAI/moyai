@@ -839,6 +839,15 @@ it("lets a person make a preference always on from a message they typed in their
   assert.deepEqual(await set("Lead with the verdict.", false), { ok: true, always_on: false, changed: true })
   assert.equal(await readResponsePreference(store, "owner"), null)
 
+  // A line typed in Settings is found whatever its spacing or length, and the lines around it keep theirs.
+  const long = "z".repeat(2500)
+  await writeResponsePreference(store, "owner", `Use  short\treplies.\nKeep  this  one.\n${long}`)
+  assert.deepEqual(await set("Use short replies."), { ok: true, always_on: true, changed: false })
+  assert.deepEqual(await set("Use short replies.", false), { ok: true, always_on: false, changed: true })
+  assert.deepEqual(await set(long, false), { ok: true, always_on: false, changed: true })
+  assert.equal(await readResponsePreference(store, "owner"), "Keep  this  one.")
+  await writeResponsePreference(store, "owner", null)
+
   // Text the person did not type cannot leave a standing instruction behind: a wake, or a turn another agent started.
   assert.ok(!(await names(await turn("run-wake", wakePrefix + "later"))).includes("set_always_on"))
   assert.ok(!(await names(await turn("run-agent", "message-2", { agentStarted: true }))).includes("set_always_on"))

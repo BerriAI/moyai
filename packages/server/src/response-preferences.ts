@@ -36,8 +36,12 @@ export async function readResponsePreference(store: Store, id: string) {
 }
 
 export async function writeResponsePreference(store: Store, id: string, text: string | null) {
-  return write(store, await personalKey(store, id), text)
+  const key = await personalKey(store, id)
+  // The same lock as setStandingPreference, so a save from Settings is never undone by a line the agent adds at that moment.
+  return store.withSettingLock(key, locked => write(locked, key, text))
 }
+
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim()
 
 /**
  * Adds one line to the person's standing preferences, or takes it out, leaving the rest as they wrote it.
@@ -45,10 +49,11 @@ export async function writeResponsePreference(store: Store, id: string, text: st
  */
 export async function setStandingPreference(store: Store, id: string, content: string, on: boolean) {
   const key = await personalKey(store, id)
-  const line = content.replace(/\s+/g, " ").trim()
+  const line = oneLine(content)
   return store.withSettingLock(key, async locked => {
     const lines = (await read(locked, key) ?? "").split("\n")
-    const kept = lines.filter(existing => existing.trim() !== line)
+    // Spacing is compared loosely, so a line typed in Settings with a double space can still be found and turned off.
+    const kept = lines.filter(existing => oneLine(existing) !== line)
     if (on === (kept.length !== lines.length)) return { changed: false as const }
     const text = (on ? [...lines, line] : kept).join("\n").trim()
     if (text.length > RESPONSE_PREFERENCE_MAX) return { full: true as const }

@@ -268,7 +268,8 @@ function tools(knowledge: Knowledge, standing?: AlwaysOn) {
     description: "Make one preference always on, or turn it off, only when the person asks (\"make this always on\", \"always do this\", \"make this my default\"). " +
       "It joins their standing preferences, which Moyai puts in front of the agent on every turn they send, so it no longer depends on looking a memory up. " +
       "Pass the preference as one self-contained sentence. To turn one off, pass its exact text with on set to false.",
-    inputSchema: { content, on: z.boolean().default(true) },
+    // Wider than a saved fact: any line the person typed in Settings can be named to turn it off.
+    inputSchema: { content: z.string().trim().min(1).max(RESPONSE_PREFERENCE_MAX), on: z.boolean().default(true) },
   }, args => result(standing(args.content, args.on)))
   return server
 }
