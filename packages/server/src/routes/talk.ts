@@ -6,6 +6,7 @@ import { allowsAdminRoute } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { talkSession } from "../runtime/talk.js"
 
 const Offer = z.object({ sdp: z.string().min(1).max(20000) }).strict()
@@ -15,13 +16,16 @@ const SpeechInput = z.object({ talkModel: Model, dictationModel: Model }).strict
 // About ten minutes of compressed speech.
 const RECORDING_BYTES = 12 * 1024 * 1024
 
+/** Appends an event to a session and tells the pages that have it open, as the turn loop does for its own events. */
+export type SessionEvents = Pick<SessionOrchestrator, "emitEvent">
+
 /**
  * Appends what was said to a session, in order. A turn the session already has is left alone, so a request that
  * is sent again after its answer was lost adds nothing.
  */
-export async function keepTalkTurns(store: Pick<Store, "appendEvent" | "lastPublication">, sessionId: string, turns: TalkTurn[]) {
+export async function keepTalkTurns(store: Pick<Store, "lastPublication">, events: SessionEvents, sessionId: string, turns: TalkTurn[]) {
   for (const turn of turns) {
-    if (!await store.lastPublication(sessionId, "talk_turn", turn.id)) await store.appendEvent(sessionId, null, "talk_turn", turn)
+    if (!await store.lastPublication(sessionId, "talk_turn", turn.id)) await events.emitEvent(sessionId, null, "talk_turn", turn)
   }
 }
 
@@ -32,7 +36,8 @@ export async function keepTalkTurns(store: Pick<Store, "appendEvent" | "lastPubl
  * What was said is kept in the session as `talk_turn` events, which are only ever shown.
  */
 export function registerTalkRoutes(
-  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting" | "appendEvent" | "lastPublication">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
+  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting" | "lastPublication">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
+  events: SessionEvents,
 ) {
   const limited = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }
   // An admin's choice wins. Left blank, the gateway's own model list decides, so nothing has to be set.
@@ -103,7 +108,7 @@ export function registerTalkRoutes(
       const session = await store.getSession(request.params.id)
       if (!session || session.userId !== user.id || session.botId) return reply.code(404).send({ error: "Session not found" })
       const { turns } = TalkTurnsInputSchema.parse(request.body)
-      await keepTalkTurns(store, session.id, turns)
+      await keepTalkTurns(store, events, session.id, turns)
       return reply.code(201).send({ ok: true })
     })
 

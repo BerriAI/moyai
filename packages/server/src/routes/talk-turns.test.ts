@@ -23,10 +23,16 @@ it("opens a session with what was said on Home, so a call that asked for no work
   // Nothing was asked of the agent, so nothing runs.
   assert.deepEqual(await server.store.listRuns(session.id), [])
 
+  // A page that has the session open is told of turns as they are kept, so it shows them without a reload.
+  const seen: string[] = []
+  const stop = server.orchestrator.watchEvents(session.id, events.length, event => seen.push(String(event.payload.id)), () => {})
+  t.after(stop)
   // Turns said later in the same call follow, and the session's own events route returns all of them after a reload.
   const more = await server.app.inject({ method: "POST", url: `/api/sessions/${session.id}/talk/turns`,
     payload: { turns: [{ id: "item-4", role: "user", text: "Thanks." }] } })
   assert.equal(more.statusCode, 201)
+  for (let waited = 0; !seen.length && waited < 100; waited++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(seen, ["item-4"])
   const detail = (await server.app.inject(`/api/sessions/${session.id}`)).json()
   const ids = async () => (await server.store.listEvents(session.id)).filter(event => event.kind === "talk_turn").map(event => event.payload.id)
   assert.deepEqual(detail.events.filter((event: { kind: string }) => event.kind === "talk_turn")
