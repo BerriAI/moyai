@@ -175,7 +175,11 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   React.useEffect(() => {
     if (skipped) React.startTransition(() => setSkipped(count => Math.max(0, count - EARLIER_ROWS)))
   }, [skipped])
-  const shown = skipped ? rows.slice(Math.min(skipped, Math.max(0, rows.length - LATEST_ROWS))) : rows
+  let start = skipped ? Math.min(skipped, Math.max(0, rows.length - LATEST_ROWS)) : 0
+  // Pages next to each other share one grid, so the drawn part never starts inside such a run: a grid that
+  // gained earlier pages would be drawn anew.
+  while (start > 0 && rows[start].kind === "page" && rows[start - 1].kind === "page") start--
+  const shown = start ? rows.slice(start) : rows
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
@@ -203,12 +207,11 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
 
   // Earlier history arriving above must not move what is being read, and not every browser holds the place itself.
   // The first row drawn so far marks the place: history lands above it and nothing else does, so however far
-  // it moved on screen is how far the view has to follow. A grid of pages is passed over, since earlier pages
-  // joining it replace the grid.
+  // it moved on screen is how far the view has to follow.
   const body = React.useRef<HTMLDivElement>(null)
   const place = React.useRef<{ row: Element; top: number }>(undefined)
   const mark = () => {
-    const row = skipped ? [...body.current?.children ?? []].find(child => !child.classList.contains("inline-artifacts")) : undefined
+    const row = skipped ? body.current?.firstElementChild : undefined
     place.current = row ? { row, top: row.getBoundingClientRect().top } : undefined
   }
   React.useLayoutEffect(() => {
