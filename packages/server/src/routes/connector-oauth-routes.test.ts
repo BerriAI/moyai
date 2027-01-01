@@ -318,6 +318,24 @@ describe("connector OAuth routes", () => {
       `/api/integrations/connectors/oauth/callback?error=access_denied&state=${encodeURIComponent(sealedState)}`, admin)
     assert.equal(declined.statusCode, 400)
     assert.match(declined.body, /declined/)
+    assert.match(declined.body, /Back to Connectors/)
+    assert.doesNotMatch(declined.body, /Try again/)
+    assert.equal(state.exchanges.length, 0)
+
+    // In the web app's sign-in window the error page carries the retry, since the app never navigates that window.
+    const inWindow = await call("GET", "/api/integrations/connectors/linear-1/oauth/start?popup=1", admin)
+    const windowState = authorizeUrl(inWindow.headers.location as string).searchParams.get("state")!
+    const declinedInWindow = await call("GET",
+      `/api/integrations/connectors/oauth/callback?error=access_denied&state=${encodeURIComponent(windowState)}`, admin)
+    assert.equal(declinedInWindow.statusCode, 400)
+    assert.match(declinedInWindow.body,
+      /href="https:\/\/moyai\.example\.test\/api\/integrations\/connectors\/linear-1\/oauth\/start\?popup=1">Try again/)
+    assert.doesNotMatch(declinedInWindow.body, /Back to Connectors/)
+    // Another account's sign-in is not theirs to retry.
+    const foreignInWindow = await call("GET",
+      `/api/integrations/connectors/oauth/callback?code=code-1&state=${encodeURIComponent(windowState)}`, member)
+    assert.equal(foreignInWindow.statusCode, 403)
+    assert.doesNotMatch(foreignInWindow.body, /Try again/)
     assert.equal(state.exchanges.length, 0)
   })
 })

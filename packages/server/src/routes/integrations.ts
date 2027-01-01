@@ -55,8 +55,10 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 // resources: from Slack the person just closes the tab, from the web app the
 // link leads back. With `connectedId` it also tells any open Moyai tab that
 // the sign-in finished. Only the web app's own sign-in window is closed: a
-// fresh tab with one history entry would close too and hide this page.
-function connectorResultPage(heading: string, detail: string, ok: boolean, backUrl: string, connectedId?: string, close = false): string {
+// fresh tab with one history entry would close too and hide this page. A
+// failed attempt in that window gets `retryUrl`: the app behind it must not
+// navigate a window that may be mid sign-in, so the retry lives on this page.
+function connectorResultPage(heading: string, detail: string, ok: boolean, backUrl: string, connectedId?: string, close = false, retryUrl?: string): string {
   const esc = (value: string) => value.replace(/[&<>"']/g, c =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!)
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(heading)}</title>
@@ -67,7 +69,7 @@ main{text-align:center;max-width:26rem;padding:2rem}
 p{color:#9a9ba1;font-size:.92rem;line-height:1.5}
 a{display:inline-block;margin-top:1.1rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;font-size:.92rem;padding:.6rem 1.2rem;border-radius:.5rem}</style></head>
 <body><main><div class="badge">${ok ? "✓" : "✕"}</div><h1>${esc(heading)}</h1><p>${esc(detail)}</p>
-<a href="${esc(backUrl)}">Back to Connectors</a></main>${connectedId === undefined ? "" : `<script>
+${retryUrl ? `<a href="${esc(retryUrl)}">Try again</a>` : `<a href="${esc(backUrl)}">Back to Connectors</a>`}</main>${connectedId === undefined ? "" : `<script>
 try{new BroadcastChannel("moyai-connector").postMessage({serverId:${JSON.stringify(connectedId).replace(/</g, "\\u003c")}})}catch{}${close ? "\nwindow.close()" : ""}</script>`}</body></html>`
 }
 
@@ -191,8 +193,10 @@ export function registerIntegrationRoutes(
       }
     })
 
-    const page = (heading: string, detail: string, ok: boolean, connectedId?: string, close = false) =>
-      connectorResultPage(heading, detail, ok, `${stripTrailingSlashes(config.publicUrl)}/connectors`, connectedId, close)
+    const page = (heading: string, detail: string, ok: boolean, connectedId?: string, close = false, retryUrl?: string) =>
+      connectorResultPage(heading, detail, ok, `${stripTrailingSlashes(config.publicUrl)}/connectors`, connectedId, close, retryUrl)
+    // The sign-in window's own way to start over after a failure.
+    const retryInWindow = (serverId: string) => `${connectorFlow.connectUrl(serverId)}?popup=1`
     // Browser routes for a connector's per-user OAuth. The person must already
     // be signed in to Moyai; the sealed state binds the flow to their account.
     app.get("/api/integrations/connectors/:serverId/oauth/start", async (request, reply) => {
@@ -202,16 +206,17 @@ export function registerIntegrationRoutes(
           "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
       }
       const { serverId } = request.params as { serverId: string }
+      const popup = (request.query as Record<string, unknown>).popup === "1"
       try {
-        const popup = (request.query as Record<string, unknown>).popup === "1"
         return await reply.redirect(await connectorFlow.begin(user.id, serverId, popup))
       } catch (error) {
         if (error instanceof SignInRequired) throw error
         const known = error instanceof ConnectorOAuthError || error instanceof AccountError
+        // Only a gateway failure is worth trying again; the known ones need something else to change first.
         return reply.status(known ? error.statusCode : 502).type("text/html").send(page(
           "Could not start the connector sign-in",
           known ? error.message : "The AI gateway could not begin authorization. Try again or contact your gateway admin.",
-          false))
+          false, undefined, false, popup && !known ? retryInWindow(serverId) : undefined))
       }
     })
 
@@ -222,8 +227,11 @@ export function registerIntegrationRoutes(
           "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
       }
       const query = request.query as Record<string, unknown>
+      const attempt = typeof query.state === "string" && query.state ? connectorFlow.describe(query.state) : null
+      // A sign-in that belongs to another account is not this person's to retry.
       const sendError = (status: number, detail: string) =>
-        reply.status(status).type("text/html").send(page("Connector not connected", detail, false))
+        reply.status(status).type("text/html").send(page("Connector not connected", detail, false, undefined, false,
+          attempt?.popup && status !== 403 ? retryInWindow(attempt.serverId) : undefined))
       if (typeof query.error === "string" && query.error) {
         return sendError(400, "The provider declined authorization. You can retry from the Connect button.")
       }

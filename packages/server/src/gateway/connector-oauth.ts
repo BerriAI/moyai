@@ -148,6 +148,12 @@ export class ConnectorOAuth {
     })
   }
 
+  /** Which sign-in a callback belongs to, without using the state up. Null when it cannot be read. */
+  describe(sealedState: string): { serverId: string; popup: boolean } | null {
+    const state = this.login.open<OAuthState>(statePurpose, sealedState)
+    return state && typeof state.serverId === "string" ? { serverId: state.serverId, popup: state.popup === true } : null
+  }
+
   /**
    * Finishes the hand-off for the signed-in person: exchanges the code,
    * stores the credential on the gateway, then notifies completion handlers.

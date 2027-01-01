@@ -70,12 +70,8 @@ export function useConnectorSignIn(settled: (serverId: string, waiting: boolean)
   const start = React.useCallback((serverId: string) => {
     if (popup.current && !popup.current.closed) {
       if (pendingId.current === serverId) {
-        // A window still on one of our own pages is sitting on an error page that says to retry from here, so
-        // start over in it. On the gateway's or the provider's pages a sign-in is under way: reading the
-        // location throws there, and the window is only brought forward so nothing typed is lost.
-        let ours = false
-        try { ours = popup.current.location.origin === window.location.origin } catch { /* another origin */ }
-        if (ours) popup.current.location.href = signInWindowPath(serverId)
+        // Never navigate the window from here: a sign-in may be under way in it, and what was typed would be
+        // lost. A failed attempt offers its own "Try again" on the error page the window is showing.
         popup.current.focus()
         return true
       }
