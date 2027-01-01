@@ -75,6 +75,8 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Check size ceilings on lifecycle.ts and acp-bridge.ts
+        run: node scripts/check-size-ceilings.mjs
       - run: npm ci --no-audit --no-fund
       - name: Typecheck each workspace from clean build outputs
         run: |
