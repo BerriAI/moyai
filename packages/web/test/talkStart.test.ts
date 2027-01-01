@@ -72,10 +72,14 @@ interface Options {
   media?: boolean
   /** The line refuses the microphone's track. */
   replaceFails?: boolean
+  /** The browser has an audio context that can keep what is said before the line is up. Without it there is none. */
+  hold?: boolean
+  /** The hold's module will not load, so nothing can be kept. */
+  moduleFails?: boolean
 }
 
 /** A page with a Talk button, the stage and the call's controls, and a browser whose microphone, line and server the test drives. */
-async function scene(t: TestContext, { media = true, replaceFails = false }: Options = {}) {
+async function scene(t: TestContext, { media = true, replaceFails = false, hold = false, moduleFails = false }: Options = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   /** Everything the call did, in order. */
   const log: string[] = []
@@ -154,11 +158,70 @@ async function scene(t: TestContext, { media = true, replaceFails = false }: Opt
     }))
   }
 
+  /** What the hold was built from, for the tests that go through it. */
+  const sources: FakeSource[] = []
+  const holds: FakeHoldNode[] = []
+  const contexts: FakeAudioContext[] = []
+  const modules: string[] = []
+
+  class FakeSource {
+    connected: unknown[] = []
+    disconnected = false
+    constructor(readonly stream: unknown) { sources.push(this) }
+    connect<T>(to: T) {
+      this.connected.push(to)
+      return to
+    }
+    disconnect() { this.disconnected = true }
+  }
+
+  /** Enough of an audio context for the hold and for the orb's meter. */
+  class FakeAudioContext {
+    state = "running"
+    closed = false
+    /** Where the hold sends what it kept. Its one track is what the line carries until the hold is live. */
+    out = new FakeStream()
+    audioWorklet = {
+      addModule: async (url: string) => {
+        modules.push(url)
+        if (moduleFails) throw new Error("The module did not load.")
+      },
+    }
+    constructor() { contexts.push(this) }
+    async resume() {}
+    async close() { this.closed = true }
+    addEventListener() {}
+    createMediaStreamSource(stream: unknown) { return new FakeSource(stream) }
+    createMediaStreamDestination() { return { stream: this.out } }
+    createAnalyser() { return { fftSize: 0, getByteTimeDomainData() {} } }
+  }
+
+  /** The hold's node. The test reads what it was told and says what the hold would answer. */
+  class FakeHoldNode {
+    connected: unknown[] = []
+    disconnected = false
+    port = {
+      posted: [] as unknown[],
+      closed: false,
+      onmessage: null as ((message: { data: { spoke?: boolean; live?: boolean } }) => void) | null,
+      postMessage(message: unknown) { this.posted.push(message) },
+      close() { this.closed = true },
+    }
+    constructor(readonly context: unknown, readonly name: string) { holds.push(this) }
+    connect<T>(to: T) {
+      this.connected.push(to)
+      return to
+    }
+    disconnect() { this.disconnected = true }
+    say(data: { spoke?: boolean; live?: boolean }) { this.port.onmessage?.({ data }) }
+  }
+
   const cleanup: Array<() => unknown> = []
   const browser = {
     RTCPeerConnection: FakePeer, Audio: FakeAudio, fetch,
-    // The orb's meter is not under test. The call carries on without one.
-    AudioContext: class { constructor() { throw new Error("No audio here.") } },
+    // The orb's meter is not under test. Unless a test asks for the hold, the call carries on without a context.
+    AudioContext: hold ? FakeAudioContext : class { constructor() { throw new Error("No audio here.") } },
+    AudioWorkletNode: FakeHoldNode,
     navigator: media ? { mediaDevices: { getUserMedia } } : {},
   }
   for (const [key, value] of Object.entries(browser)) {
@@ -200,7 +263,7 @@ async function scene(t: TestContext, { media = true, replaceFails = false }: Opt
     found.click()
   })
   return {
-    log, peers, posts, asked, container, close,
+    log, peers, posts, asked, container, close, sources, holds, contexts, modules,
     talk: () => hook.talk!,
     /** Runs a step and lets everything it set off settle. */
     step: (run: () => unknown) => act(async () => { await run() }),
@@ -517,4 +580,219 @@ it("joins a microphone that arrives while the line is slow", async t => {
   await page.open(page.peers[0])
   assert.equal(page.word(), "Listening")
   assert.equal(page.phase(), "listening")
+})
+
+const greetings = (channel: FakeChannel) => channel.sent.filter(message => /Greet the person/.test(message.response?.instructions ?? ""))
+
+/** A call whose microphone arrived before the line was up, so what is said is being kept. */
+async function holding(t: TestContext) {
+  const page = await scene(t, { hold: true })
+  await page.tap()
+  const mic = new FakeStream()
+  await page.step(() => page.asked[0].give(mic))
+  assert.equal(page.holds.length, 1)
+  return { page, mic, peer: page.peers[0], hold: page.holds[0], kept: page.contexts[0].out.tracks[0] }
+}
+
+it("keeps a microphone that arrives before the line is up, and is listening already", async t => {
+  const { page, mic, peer, hold, kept } = await holding(t)
+
+  assert.equal(page.modules.length, 1)
+  assert.equal(hold.name, "talk-hold")
+  // The microphone feeds the hold, and the hold feeds the line.
+  assert.equal(page.sources.filter(source => source.stream === mic && source.connected.includes(hold)).length, 1)
+  assert.deepEqual(peer.replaced, [kept])
+  assert.notEqual(kept, mic.tracks[0])
+  assert.equal(mic.tracks[0].stopped, false)
+  assert.equal(kept.stopped, false)
+  // Nothing is let out until the line is there.
+  assert.deepEqual(hold.port.posted, [])
+  assert.equal(peer.channel.readyState, "connecting")
+  assert.equal(page.talk().kept, true)
+  assert.equal(page.talk().up, false)
+  assert.equal(page.word(), "Listening")
+  assert.equal(page.phase(), "listening")
+  assert.ok(page.muteButton())
+})
+
+it("lets the hold go when the line opens, and does not greet someone who has already spoken", async t => {
+  const { page, peer, hold } = await holding(t)
+  await page.step(() => page.posts[0].answer())
+  assert.deepEqual(hold.port.posted, [])
+
+  await page.open(peer)
+  assert.deepEqual(hold.port.posted, ["release"])
+  assert.equal(page.word(), "Listening")
+  await page.step(() => hold.say({ spoke: true }))
+  assert.deepEqual(peer.channel.sent, [])
+  // The wait for the hold's answer is over, and there is still no greeting.
+  await page.wait(250)
+  assert.deepEqual(peer.channel.sent, [])
+  await page.wait(SLOW)
+  assert.deepEqual(peer.channel.sent, [])
+  assert.equal(page.word(), "Listening")
+})
+
+it("greets when the hold says nobody spoke", async t => {
+  const { page, peer, hold } = await holding(t)
+  await page.step(() => page.posts[0].answer())
+  await page.open(peer)
+  assert.equal(peer.channel.sent.length, 0)
+
+  await page.step(() => hold.say({ spoke: false }))
+  assert.equal(peer.channel.sent.length, 1)
+  assert.equal(peer.channel.sent[0].type, "response.create")
+  assert.equal(greetings(peer.channel).length, 1)
+  // The wait that was not needed does not greet a second time.
+  await page.wait(250)
+  assert.equal(peer.channel.sent.length, 1)
+})
+
+it("greets after a quarter of a second when the hold does not answer", async t => {
+  const { page, peer, hold } = await holding(t)
+  await page.step(() => page.posts[0].answer())
+  await page.open(peer)
+  assert.deepEqual(hold.port.posted, ["release"])
+
+  await page.wait(249)
+  assert.deepEqual(peer.channel.sent, [])
+  await page.wait(1)
+  assert.equal(peer.channel.sent.length, 1)
+  assert.equal(greetings(peer.channel).length, 1)
+  // An answer that comes too late changes nothing.
+  await page.step(() => hold.say({ spoke: false }))
+  assert.equal(peer.channel.sent.length, 1)
+})
+
+it("gives the line the microphone's own track once the hold is live, and closes the hold", async t => {
+  const { page, mic, peer, hold, kept } = await holding(t)
+  await page.step(() => page.posts[0].answer())
+  await page.open(peer)
+  await page.step(() => hold.say({ spoke: true }))
+  // What was kept is still being sent.
+  assert.deepEqual(peer.replaced, [kept])
+  assert.equal(kept.stopped, false)
+
+  await page.step(() => hold.say({ live: true }))
+  assert.deepEqual(peer.replaced, [kept, mic.tracks[0]])
+  assert.equal(kept.stopped, true)
+  assert.equal(hold.disconnected, true)
+  assert.equal(hold.port.closed, true)
+  assert.equal(page.sources.find(source => source.connected.includes(hold))?.disconnected, true)
+  // The microphone and the call go on.
+  assert.equal(mic.tracks[0].stopped, false)
+  assert.equal(mic.tracks[0].enabled, true)
+  assert.equal(peer.closed, false)
+  assert.equal(page.contexts[0].closed, false)
+  assert.equal(page.word(), "Listening")
+  assert.deepEqual(peer.channel.sent, [])
+})
+
+it("does not keep a microphone that arrives after the line is up", async t => {
+  const page = await scene(t, { hold: true })
+  await page.tap()
+  await page.step(() => page.posts[0].answer())
+  await page.open(page.peers[0])
+  // Nothing to wait for, so the greeting went at once.
+  assert.equal(page.peers[0].channel.sent.length, 1)
+  assert.equal(greetings(page.peers[0].channel).length, 1)
+
+  const mic = new FakeStream()
+  await page.step(() => page.asked[0].give(mic))
+  assert.deepEqual(page.peers[0].replaced, mic.tracks)
+  assert.deepEqual(page.modules, [])
+  assert.deepEqual(page.holds, [])
+  assert.equal(page.talk().kept, false)
+  assert.equal(page.word(), "Listening")
+  await page.wait(250)
+  assert.equal(page.peers[0].channel.sent.length, 1)
+})
+
+it("uses the microphone's own track when the hold cannot be loaded", async t => {
+  const page = await scene(t, { hold: true, moduleFails: true })
+  await page.tap()
+  const mic = new FakeStream()
+  await page.step(() => page.asked[0].give(mic))
+
+  assert.equal(page.modules.length, 1)
+  assert.deepEqual(page.holds, [])
+  assert.deepEqual(page.peers[0].replaced, mic.tracks)
+  assert.equal(mic.tracks[0].stopped, false)
+  assert.equal(page.talk().kept, false)
+  // Nothing is kept, so it does not say it is listening before it can hear.
+  assert.equal(page.word(), blank)
+  assert.ok(page.muteButton())
+  assert.equal(page.alert(), undefined)
+
+  await page.step(() => page.posts[0].answer())
+  await page.open(page.peers[0])
+  assert.equal(page.word(), "Listening")
+  assert.equal(greetings(page.peers[0].channel).length, 1)
+  assert.deepEqual(page.peers[0].replaced, mic.tracks)
+  assert.equal(page.talk().error, "")
+})
+
+it("closes the hold and lets go of the microphone when ended while keeping", async t => {
+  const early = await holding(t)
+  await early.page.end()
+  assert.equal(early.kept.stopped, true)
+  assert.equal(early.hold.disconnected, true)
+  assert.equal(early.hold.port.closed, true)
+  assert.equal(early.page.sources.find(source => source.connected.includes(early.hold))?.disconnected, true)
+  assert.equal(early.mic.tracks[0].stopped, true)
+  assert.equal(early.peer.closed, true)
+  assert.equal(early.page.contexts[0].closed, true)
+  assert.equal(early.page.stage(), null)
+  // It was never let out, and what it says after the call is over is not acted on.
+  assert.deepEqual(early.hold.port.posted, [])
+  await early.page.step(() => early.hold.say({ spoke: false }))
+  await early.page.step(() => early.hold.say({ live: true }))
+  await early.page.wait(SLOW * 4)
+  assert.deepEqual(early.peer.replaced, [early.kept])
+  assert.deepEqual(early.peer.channel.sent, [])
+  assert.equal(early.page.talk().on, false)
+  assert.equal(early.page.talk().error, "")
+  assert.equal(early.page.alert(), undefined)
+  await early.page.close()
+
+  // Ended after the line opened, while what was kept is still being sent.
+  const late = await holding(t)
+  await late.page.step(() => late.page.posts[0].answer())
+  await late.page.open(late.peer)
+  assert.deepEqual(late.hold.port.posted, ["release"])
+  await late.page.end()
+  assert.equal(late.kept.stopped, true)
+  assert.equal(late.hold.disconnected, true)
+  assert.equal(late.mic.tracks[0].stopped, true)
+  await late.page.step(() => late.hold.say({ spoke: false }))
+  await late.page.step(() => late.hold.say({ live: true }))
+  await late.page.wait(SLOW * 4)
+  assert.deepEqual(late.peer.replaced, [late.kept])
+  assert.deepEqual(late.peer.channel.sent, [])
+  assert.equal(late.page.stage(), null)
+  assert.equal(late.page.talk().error, "")
+})
+
+it("mutes the microphone itself while it is being kept", async t => {
+  const { page, mic, peer, hold, kept } = await holding(t)
+  await page.mute()
+  // The hold is fed by the microphone, so a muted one keeps nothing.
+  assert.equal(mic.tracks[0].enabled, false)
+  assert.equal(page.muteButton()?.getAttribute("aria-pressed"), "true")
+  assert.equal(page.word(), "Muted")
+  assert.deepEqual(peer.replaced, [kept])
+
+  await page.mute()
+  assert.equal(mic.tracks[0].enabled, true)
+  assert.equal(page.word(), "Listening")
+  await page.mute()
+
+  // Still muted once the line has the microphone's own track.
+  await page.step(() => page.posts[0].answer())
+  await page.open(peer)
+  await page.step(() => hold.say({ spoke: false }))
+  await page.step(() => hold.say({ live: true }))
+  assert.deepEqual(peer.replaced, [kept, mic.tracks[0]])
+  assert.equal(mic.tracks[0].enabled, false)
+  assert.equal(page.word(), "Muted")
 })
