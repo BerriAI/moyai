@@ -93,6 +93,8 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
         ? Boolean(gateway && (signIn === "sso" ? gateway.method !== "personal-key" : supportsPasswordSkills(gateway)))
         : skillsEnabled,
       skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
+      // Signing in through LiteLLM means one is connected. Other modes may point at a provider directly, so they do not say.
+      ...(gatewaySettings ? { gatewayConnected: Boolean(gateway) } : config.authMode === "litellm" && { gatewayConnected: true }),
       usageUrl: (() => {
         const root = gatewaySettings ? gateway?.url : login?.gatewayUiRoot ?? usageFallbackRoot(config)
         return (root && gatewayUsageUrl(root)) || undefined
