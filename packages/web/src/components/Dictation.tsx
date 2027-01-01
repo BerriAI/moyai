@@ -2,6 +2,7 @@ import React from "react"
 import { ArrowUp, LoaderCircle, Square, X } from "lucide-react"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
+import { closeMicrophone, openMicrophone } from "./microphone"
 import "./speech.css"
 
 const BARS = 64
@@ -46,7 +47,7 @@ export function useDictation(onText: (text: string, send: boolean) => Promise<vo
     recording.current = null
     if (!current) return
     cancelAnimationFrame(current.frame)
-    for (const track of current.mic.getTracks()) track.stop()
+    closeMicrophone(current.mic)
     void current.meter.close().catch(() => {})
     return current
   }
@@ -57,9 +58,9 @@ export function useDictation(onText: (text: string, send: boolean) => Promise<vo
     setState({ phase: "recording", error: "" })
     let mic: MediaStream | undefined
     try {
-      mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
+      mic = await openMicrophone()
       // Discarded or left while the browser was asking.
-      if (turn.current !== mine) return mic.getTracks().forEach(track => track.stop())
+      if (turn.current !== mine) return closeMicrophone(mic)
       const recorder = new MediaRecorder(mic)
       const meter = new AudioContext()
       const analyser = meter.createAnalyser()
@@ -102,7 +103,7 @@ export function useDictation(onText: (text: string, send: boolean) => Promise<vo
       }
       current.frame = requestAnimationFrame(draw)
     } catch {
-      if (!recording.current) for (const track of mic?.getTracks() ?? []) track.stop()
+      if (mic && !recording.current) closeMicrophone(mic)
       if (turn.current !== mine) return
       release()
       turn.current++

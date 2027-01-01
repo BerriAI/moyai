@@ -132,6 +132,11 @@
           "name": "set_needs_you",
           "access": "write",
           "description": "Say in one line what this session is waiting on the user for."
+        },
+        {
+          "name": "set_next_steps",
+          "access": "write",
+          "description": "Suggest up to three follow-up tasks the user can start in one tap."
         }
       ]
     },
