@@ -150,7 +150,7 @@ test("every kind of control that opens on a tap is pressable, and the innermost 
     fire("pointerdown", control)
     assert.ok(!pressed(control), kind)
   }
-  assert.equal(OFF.split(", ").length, 3)
+  assert.equal(OFF.split(", ").length, 4)
   const { fire } = harness()
   const card = element({ is: ["[data-pressable]"] }), menu = element({ pressable: true, parent: card })
   fire("pointerdown", menu)
@@ -160,6 +160,14 @@ test("every kind of control that opens on a tap is pressable, and the innermost 
   fire("pointerdown", title)
   assert.ok(pressed(card) && !pressed(title), "a card's title lights the card it opens")
   fire("pointercancel", title)
+  // A disabled button that lets touches through hands them to the wrapper that swallows its click, so the card must not light.
+  const swallowed = element({ is: ["[data-press-none]"], parent: card })
+  fire("pointerdown", swallowed)
+  assert.ok(!pressed(card) && !pressed(swallowed), "a wrapper that swallows the tap lights nothing")
+  const live = element({ pressable: true, parent: swallowed })
+  fire("pointerdown", live)
+  assert.ok(pressed(live) && !pressed(card), "an enabled button inside that wrapper still lights")
+  fire("pointercancel", live)
   const alone = element({ is: ["button", "[data-press-parent]"] })
   fire("pointerdown", alone)
   assert.ok(pressed(alone), "with no container to light, the control lights itself")
@@ -222,8 +230,10 @@ test("the pressed look is one tint drawn over any fill, and the app installs it"
   assert.match(read("../src/main.tsx"), /^installPressFeedback\(window\)$/m)
   // The round composer and call buttons shrink under a finger as they do under a mouse.
   for (const sheet of ["session", "speech", "talk"]) assert.match(read(`../src/components/${sheet}.css`), /:is\(:active, \[data-pressed\]\) \{ transform: scale\(\.93\); \}/, sheet)
+  assert.match(read("../src/components/KanbanBoard.tsx"), /<span data-press-none="" onClick=\{event => event\.stopPropagation\(\)\}>/)
   // A finger would otherwise get both tints once the browser's own `:active` catches up.
   const phone = read("../src/mobile.css")
+  assert.match(phone, /\.kanban-tabs button\[data-pressed\]::before \{[^}]*background-image: linear-gradient\(var\(--press-tint\), var\(--press-tint\)\); \}/, "every board tab shows a press, the chosen one too")
   // An attribute inside :has() made every press restyle far more of the page, so the card's title hands its press up in press.ts.
   assert.doesNotMatch(read("../src/style.css") + phone, /:has\([^)]*data-pressed/)
   const forMouse = phone.match(/@media \(hover: hover\) \{\n[^\n]*:active[^\n]*\n\s*\}/)?.[0] ?? ""

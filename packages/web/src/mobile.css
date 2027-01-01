@@ -236,9 +236,9 @@
     .kanban-tabs button { position: relative; isolation: isolate; flex: none; min-height: 44px; padding: 0 9px; color: var(--ui-muted); font-size: 14px; font-weight: 500; }
     .kanban-tabs [aria-pressed="true"] { color: var(--ui-foreground); }
     .kanban-tabs [aria-pressed="true"]::before { content: ""; position: absolute; z-index: -1; inset: 6px 0; border-radius: 6px; background: var(--ui-selection); }
-    /* A finger on a tab gets the same inset shape as the chosen one. */
+    /* A finger on a tab tints the same inset shape as the chosen one, over that tab's own fill when it is the chosen one. */
     .kanban-tabs button[data-pressed] { background-image: none !important; }
-    .kanban-tabs [data-pressed][aria-pressed="false"]::before { content: ""; position: absolute; z-index: -1; inset: 6px 0; border-radius: 6px; background: var(--press-tint); }
+    .kanban-tabs button[data-pressed]::before { content: ""; position: absolute; z-index: -1; inset: 6px 0; border-radius: 6px; background-image: linear-gradient(var(--press-tint), var(--press-tint)); }
     .kanban-tabs small { display: inline; margin-left: 5px; font-size: 13px; font-variant-numeric: tabular-nums; }
     .kanban-board-scroll { padding: 0; overflow: auto hidden; scroll-snap-type: x mandatory; scrollbar-width: none; }
     .kanban-columns { grid-auto-flow: column; grid-auto-columns: 100%; gap: 0; height: 100%; }

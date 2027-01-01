@@ -149,7 +149,7 @@ function KanbanCard({
   )
   // A disabled button loses pointer events, so the wrapper keeps a click during a start from reaching the card's onOpen.
   // A session archived by hand doesn't offer its draft, matching the session view; one merely tucked away by age still does.
-  const start = !!session.backlogDraft && session.status !== "archived" && <span onClick={event => event.stopPropagation()}>
+  const start = !!session.backlogDraft && session.status !== "archived" && <span data-press-none="" onClick={event => event.stopPropagation()}>
     <Button size="sm" variant="secondary" disabled={pending} onClick={() => onStart(session)}>Start</Button>
   </span>
   const menu = <DropdownMenu.Root>

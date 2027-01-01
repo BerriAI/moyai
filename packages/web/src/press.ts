@@ -3,7 +3,8 @@
 // the first thing to change on screen was the result. This marks the control when the finger lands instead.
 
 export const PRESSABLE = "button, a[href], summary, [role=button], [role=menuitem], [role=menuitemradio], [role=menuitemcheckbox], [role=option], [role=tab], [role=radio], [data-pressable]"
-export const OFF = ":disabled, [aria-disabled=true], [data-disabled]"
+/** `data-press-none` marks a wrapper that swallows the tap, such as the one around a disabled button that lets touches through. */
+export const OFF = ":disabled, [aria-disabled=true], [data-disabled], [data-press-none]"
 /** A finger that means to scroll has usually moved by now, so a control inside a scrolling list waits this long before it
     lights up. Longer would hide more scroll starts, but a tap is over in about 80 ms and has to show before it ends. */
 export const SCROLL_WAIT_MS = 40
@@ -82,7 +83,7 @@ export function installPressFeedback(
     if (pointerType === "mouse" || !isPrimary) return
     // A press whose end never arrived, or one still showing its last moment, gives way to the new one.
     clear()
-    const control = (target as Partial<PressElement> | null)?.closest?.(PRESSABLE)
+    const control = (target as Partial<PressElement> | null)?.closest?.(`${PRESSABLE}, [data-press-none]`)
     if (!control || control.matches(OFF)) return
     // A control that only repeats what its container does, such as a card's title, lights the container.
     const element = (control.matches("[data-press-parent]") && control.parentElement?.closest("[data-pressable]")) || control
