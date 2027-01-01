@@ -93,3 +93,20 @@ it("reads out the whole of an answer that is shown in several rows", () => {
   ])
   assert.equal(latestAnswer(items)?.text, "I fixed the test.\n\nIt passes now.")
 })
+
+it("reads out an answer as the session shows it, not as the finished event stored it", () => {
+  const event = (seq: number, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent => ({
+    id: `event-${seq}`, sessionId: "session", runId: "run", seq, kind, payload, createdAt: new Date(seq * 1000).toISOString(),
+  })
+  const items = sessionTimeline([
+    event(1, "user_message", { text: "run the tests" }),
+    event(2, "assistant_delta", { text: "Running them now." }),
+    event(3, "tool_call", { name: "Run", callId: "a" }),
+    event(4, "tool_result", { callId: "a" }),
+    event(5, "assistant_delta", { text: "All pass." }),
+    event(6, "assistant_message", { text: "Running them now.All pass." }),
+    event(7, "user_message", { text: "and the linter" }),
+    event(8, "assistant_message", { text: "Clean." }),
+  ])
+  assert.deepEqual(finishedTurns(items).map(turn => turn.text), ["Running them now.\n\nAll pass.", "Clean."])
+})

@@ -70,7 +70,8 @@ export function talkNote(text: string, aloud = false) {
 }
 
 // A long answer is on screen in full. The voice only needs enough to sum it up.
-const spoken = (text: string) => text.length > 6000 ? text.slice(0, 6000) + "\n[The rest is on screen.]" : text
+const SPOKEN = 6000
+const spoken = (text: string) => text.length > SPOKEN ? text.slice(0, SPOKEN) + "\n[The rest is on screen.]" : text
 
 /** Hands the agent's finished answer to the model: as the result of the request it sent, or as news when the person typed. */
 export function talkAnswer(text: string, callId?: string) {
@@ -88,12 +89,23 @@ export interface FinishedTurn {
 
 /** Every turn in a session that has ended, oldest first: an answer, a failure or a stop. */
 export function finishedTurns(items: SessionTimeline["items"]): FinishedTurn[] {
+  // An answer can be shown as several rows. The voice gets the rows as shown, newest kept when they run long.
+  let rows: string[] = []
   return items.flatMap((item): FinishedTurn[] => {
     if (item.kind !== "message") return []
     const { id, kind, payload } = item.event
-    // A long answer is shown as several rows. The finished event still carries it whole.
-    const whole = kind === "assistant_message" && typeof payload.text === "string" && payload.text.trim() ? payload.text : item.text
-    if (kind === "assistant_message" || kind === "error") return [{ id, text: whole }]
+    if (kind === "assistant_segment") {
+      rows.push(item.text)
+      return []
+    }
+    const earlier = rows
+    rows = []
+    if (kind === "assistant_message") {
+      const shown = [...earlier, item.text].filter(text => text.trim())
+      while (shown.length > 1 && shown.join("\n\n").length > SPOKEN) shown.shift()
+      return [{ id, text: shown.join("\n\n") }]
+    }
+    if (kind === "error") return [{ id, text: item.text }]
     return kind === "status" && payload.status === "interrupted" ? [{ id, text: item.text, stopped: true }] : []
   })
 }
