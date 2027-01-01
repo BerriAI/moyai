@@ -64,6 +64,8 @@ Colour names, `var()`, `url()`, `calc()`, `color-mix()` and any other nested fun
 
 These are refused as unknown tokens: `--ui-gutter`, `--ui-page-width`, `--ui-reading-width`, `--ui-topbar-height`, `--ui-details-width`, `--ui-control-height` and `--ui-shadow`. The sizes change with screen width and touch input, and an override would break those rules.
 
+The scale tokens are refused too: the `--ui-text-*`, `--ui-weight-*`, `--ui-leading-*`, `--ui-space-*`, `--ui-radius-*`, `--ui-control-*`, `--ui-duration-*` and `--ui-z-*` steps, `--ui-row-height` and `--ui-ease-out`. Components are sized from them, so a theme that moved one step would shift every screen. They are listed in the [visual direction](../packages/web/ui/DESIGN.md#scales).
+
 The Tailwind `--color-*` variables follow the `--ui-*` colour tokens, so shared components such as `Button` and `Badge` pick up colour overrides. The Tailwind `--radius-*` sizes are fixed and do not follow `--ui-radius`: corners drawn with `rounded-md`, `rounded-lg` and the like, including the shared `Button`, keep their size. Neither set can be passed to `ui.theme()`.
 
 Keep the [visual direction](../packages/web/ui/DESIGN.md) in mind when picking colours: text must stay readable on the surfaces behind it, in both appearances.
