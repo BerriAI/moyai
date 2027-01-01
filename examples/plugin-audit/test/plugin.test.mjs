@@ -9,8 +9,8 @@ import setup from "../index.mjs"
 
 const turn = { sessionId: "sess-1", runId: "run-1", userId: "user-1", source: "web", prompt: "tidy up" }
 
-// The hook runner from @moyai/core stands where the plugin API will be: the server
-// does not hand plugins `before` and `after` yet.
+// The hook runner from @moyai/core is the one the server runs plugin hooks on. Unlike the
+// server's plugin API today, it also takes "tool" hooks, which is what these tests need.
 async function withPlugin(body, auditPath) {
   const dir = await mkdtemp(join(tmpdir(), "moyai-plugin-audit-"))
   const path = auditPath?.(dir) ?? join(dir, "logs", "audit.jsonl")
@@ -66,8 +66,26 @@ test("a failed audit write is reported and does not fail the turn", async () => 
   }, dir => join(dir, "file", "audit.jsonl"))
 })
 
-test("setup refuses a plugin API without hook calls, so the plugin is reported as skipped", () => {
-  assert.throws(() => setup(Object.freeze({})), /needs moyai\.before and moyai\.after/)
+test("on a server with only turn hooks the audit log loads and the missing bash policy is said out loud", async t => {
+  const warnings = []
+  t.mock.method(console, "warn", message => warnings.push(message))
+  const hooks = new HookRunner()
+  // What the server's plugin host does today: any hook point but "turn" is refused.
+  const turnOnly = point => {
+    if (point !== "turn") throw new Error(`Only "turn" hooks exist.`)
+  }
+  setup({
+    before: (point, fn, options) => (turnOnly(point), hooks.before(point, fn, options)),
+    after: (point, fn, options) => (turnOnly(point), hooks.after(point, fn, options)),
+  })
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /bash policy is NOT active.*Only "turn" hooks exist/)
+  const call = { tool: "Bash", input: { command: "rm -rf /" } }
+  assert.deepEqual(await hooks.runBefore("tool", call), { blocked: false, payload: call })
+})
+
+test("setup fails on a plugin API without hook calls, so the plugin is reported as skipped", () => {
+  assert.throws(() => setup(Object.freeze({})), TypeError)
 })
 
 test("the bash policy refuses risky commands and allows ordinary ones", () => {

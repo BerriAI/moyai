@@ -100,10 +100,20 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .session-children-toggle:hover { color: var(--ui-foreground); background: var(--ui-hover); }
 .session-children .sidebar-session-link { padding-block: 7px; font-size: 13px; line-height: 18px; }
 .sidebar-session-link {
-  display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; flex: 1; padding: 10px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 0; flex: 1; padding: 10px;
   font-size: 14px; line-height: 20px; font-weight: 500; letter-spacing: -.01em;
 }
 .sidebar-session-link[aria-current] { font-weight: 500; }
+/* The last picture or video the session showed sits in a second column that is empty, and so has no width, on a row without one.
+   It spans both lines, so the row keeps its height, and it steps aside for the row's actions. */
+.sidebar-session-link > :is(.sidebar-session-heading, .session-byline) { grid-column: 1; }
+.session-proof {
+  display: grid; place-items: center; grid-column: 2; grid-row: 1 / span 2; align-self: center; margin-left: var(--ui-space-4);
+  width: var(--ui-control-md); height: var(--ui-control-md); overflow: hidden;
+  border: 1px solid var(--ui-border); border-radius: var(--ui-radius-xs); background: var(--ui-secondary); color: var(--ui-muted);
+}
+.session-proof > img { width: 100%; height: 100%; object-fit: cover; }
+.sidebar-session:is(:hover, :focus-within) .session-proof { display: none; }
 .sidebar-session-heading, .session-byline, .session-state { display: flex; align-items: center; gap: 4px; }
 .session-byline {
   color: var(--ui-muted); gap: 6px; position: relative; white-space: nowrap;
@@ -164,17 +174,13 @@ html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
 @media (max-width: 720px) {
   .app > .sidebar, .rail-tooltip { display: none; }
   .sidebar-scrim { position: fixed; z-index: 50; inset: 0; background: var(--ui-overlay); }
-  /* The page keeps its own pointer events while the menu is open, so it is not restyled. The scrim lies over it and takes every tap.
-     Alerts are the one part of the page stacked above the scrim, so they are turned off by name and still show over the menu. */
-  #root.behind-menu { pointer-events: auto; }
-  #root.behind-menu :is(.app-alerts, .action-toast) { pointer-events: none; }
   .mobile-sidebar {
     display: block; overflow: auto; position: fixed; z-index: 51; inset: 0 auto 0 0; width: min(328px, calc(100vw - 32px));
     padding: 8px 12px 12px; background: var(--ui-background); height: 100dvh;
     /* Set here so the menu does not first inherit body's value and get restyled twice as it opens. A dialog above it still turns it off inline. */
     pointer-events: auto;
   }
-  .mobile-sidebar :is(.sidebar-rail, .recent-sessions, .board-sidebar) { width: 100%; align-items: stretch; padding: 0; overflow: visible; background: none; }
+  .mobile-sidebar :is(.sidebar-rail, .recent-sessions) { width: 100%; align-items: stretch; padding: 0; overflow: visible; background: none; }
   .mobile-sidebar .sidebar-rail { gap: 8px; }
   .mobile-sidebar .sidebar-brand-row .moyai-brand { width: auto; gap: 9px; }
   .mobile-sidebar .sidebar-rail nav { gap: 0; overflow: visible; }
@@ -192,6 +198,8 @@ html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
   .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link, .session-children-toggle { min-height: 44px; }
   .new-folder { width: 44px; min-height: 44px; }
   .sidebar-session:is(:hover, :focus-within, *) :is(.session-actions, .sidebar-session-pin, .sidebar-session-ack) { width: 44px; height: 44px; }
+  /* The row's actions are always shown here, so there is no room for the still. */
+  .session-proof { display: none; }
   .session-filter { width: 44px; height: 44px; margin-inline: 0; }
   .filter-menu [role=menuitemradio], .filter-menu-sub { min-height: 44px; }
   .sidebar-search input { font-size: 16px; }

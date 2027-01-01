@@ -8,8 +8,9 @@ import { parseCatalogEntries, isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToo
 import type { AttributionHeaders, CatalogEntry, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
+import { checkImageModelEligibility } from "./images.js"
 import { SkillsHub } from "./skills.js"
-import { gatewayIdentityHeaders, isDirectProvider, pickSpeechModels, stripTrailingSlashes, type SpeechModels } from "@moyai/core"
+import { GatewayClient, gatewayIdentityHeaders, isDirectProvider, pickSpeechModels, stripTrailingSlashes, type SpeechModels } from "@moyai/core"
 import type { GatewaySettings } from "./settings.js"
 import type { AppConfig } from "../config.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
@@ -184,10 +185,13 @@ export class LiteLLMGateway {
   botKnowledge?: import("./bot-knowledge.js").BotKnowledge
   readonly skills: SkillsHub
   private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
+  private readonly imageEligibility = new Map<string, { until: number; eligible: boolean }>()
+  private readonly credentialIds = new Map<string, number>()
+  private nextCredentialId = 0
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
   private modelCatalogGeneration = 0
-  private readonly pendingMcpScopes = new Map<string, Promise<string | undefined>>()
+  private readonly pendingMcpScopes = new Map<string, { startedAt: number; lookup: Promise<string | undefined> }>()
   private readonly speech = new Map<string, { until: number; models: Promise<SpeechModels> }>()
 
   constructor(
@@ -205,6 +209,11 @@ export class LiteLLMGateway {
   }
 
   get enabled() { return !this.config.localWorkspace || this.config.localGatewayEnabled }
+
+  /** Calls made with the deployment's own gateway key, where nobody signs in to the gateway. */
+  private get client() {
+    return new GatewayClient({ gateway: this.baseUrl, apiKey: this.config.litellmApiKey })
+  }
 
   private identityHeaders(harnessId?: string, sessionId?: string): Record<string, string> {
     return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.options?.snapshot() ?? this.config, harnessId, sessionId)
@@ -227,7 +236,7 @@ export class LiteLLMGateway {
   private async gatewayUiRoot(): Promise<string | undefined> {
     if (this.settings) return (await this.settings.current().catch(() => null))?.url ?? undefined
     if (this.login) return this.login.gatewayUiRoot
-    return stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
+    return this.client.root
   }
 
   async adminMcpEnabled() {
@@ -269,9 +278,12 @@ export class LiteLLMGateway {
       : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
     if (policyModelId) void this.modelMetadata(userId, revision, false).catch(() => {})
     const runAccess = { ...access, runRevision }
+    const delegatedTools = interactive && !!user.subject
     // Never delegate an installation's shared credential to Admin MCP.
-    const adminMcp = interactive && !mcp && (perUser || (!!user.subject && !this.settings)) &&
-      await this.adminMcpEnabled()
+    const [adminMcp, imageEligible] = await Promise.all([
+      interactive && !mcp && (perUser || (!!user.subject && !this.settings)) && this.adminMcpEnabled(),
+      delegatedTools && this.imageModelEligible(userId, revision, policyModelId ?? "", connection),
+    ])
     let gatewayMcpToken: string | undefined
     if (mcp === "task" || mcp === "owner-task" || mcp === "automation" || mcp === "inherited") {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, task: true, teamId: user.teamId })
@@ -280,13 +292,12 @@ export class LiteLLMGateway {
     } else if (mcp?.connectorId && (perUser || (user.subject && connection?.method !== "service-account"))) {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, connectorId: mcp.connectorId })
     }
-    const delegatedTools = interactive && !!user.subject
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", runAccess),
       gatewayRevision: revision,
       // Password accounts have no delegated subject. Never spend a deployment key on images.
-      gatewayImageToken: delegatedTools ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
+      gatewayImageToken: imageEligible ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       // A task the owner started from their managed-bot thread may call other models for subtasks.
       gatewayScriptToken: (delegatedTools || (mcp === "owner-task" && !!user.subject)) && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
@@ -315,7 +326,7 @@ export class LiteLLMGateway {
    * person's own credential only mints a one-call secret, and that secret is
    * the only thing the call route accepts. Neither reaches the browser.
    */
-  async realtimeCall(userId: string | undefined, offer: string, session: object): Promise<string> {
+  async realtimeCall(userId: string | undefined, offer: string, session: object, gone?: AbortSignal): Promise<string> {
     const unavailable = (status: number) => new AccountError(status === 401 || status === 403 || status === 404
       ? "The AI gateway refused the voice model. Check that it is deployed and that you can use it."
       : "Could not start a voice call through the AI gateway. Try again.", 502)
@@ -328,8 +339,10 @@ export class LiteLLMGateway {
     }
     const secret = z.object({ value: z.string().min(1) }).safeParse(await minted.json().catch(() => null))
     if (!secret.success) throw unavailable(502)
+    // Someone who has already hung up gets no call opened for them.
+    gone?.throwIfAborted()
     const answer = await fetch(root + "/v1/realtime/calls", {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(15000), body: offer,
+      method: "POST", redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(15000), ...(gone ? [gone] : [])]), body: offer,
       headers: { authorization: `Bearer ${secret.data.value}`, "content-type": "application/sdp" },
     })
     if (!answer.ok) {
@@ -402,7 +415,7 @@ export class LiteLLMGateway {
     if (!this.enabled) throw new AccountError("The AI gateway is turned off for this workspace.", 503)
     const connection = await this.settings?.current()
     if (this.settings && !connection) throw new AccountError("An administrator has not configured the AI gateway.", 503)
-    return connection?.url ?? stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
+    return connection?.url ?? this.client.root
   }
 
   /** A speech call made as the person, or with the deployment key where nobody signs in to the gateway. */
@@ -429,11 +442,40 @@ export class LiteLLMGateway {
       if (!userId) throw new SignInRequired()
       return this.login.request(userId, path, { headers, signal }, revision, beforeRequest)
     }
-    const base = stripTrailingSlashes(this.baseUrl.trim())
-    const url = path === "/v1/models" ? `${base}/models` : base.replace(/\/v1$/, "") + path
-    if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
     const requestSignal = beforeRequest?.() ?? signal
-    return fetch(url, { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) })
+    const init: RequestInit = { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) }
+    return path === "/v1/models" ? this.client.models(init) : this.client.request(path, init)
+  }
+
+  private async imageModelEligible(
+    userId: string, revision: string, chat: string, connection: Awaited<ReturnType<GatewaySettings["current"]>> | undefined,
+  ): Promise<boolean> {
+    if (!this.login) return true
+    const key = this.modelCacheKey(connection, userId, revision, chat)
+    const cached = this.imageEligibility.get(key)
+    if (cached && cached.until > Date.now()) return cached.eligible
+    this.imageEligibility.delete(key)
+    const eligible = await checkImageModelEligibility(this.login, { userId, revision }, chat)
+    if (eligible === undefined) return true
+    if (!this.imageEligibility.has(key) && this.imageEligibility.size >= 256) {
+      this.imageEligibility.delete(this.imageEligibility.keys().next().value!)
+    }
+    this.imageEligibility.set(key, { until: Date.now() + 5 * 60_000, eligible })
+    return eligible
+  }
+
+  private modelCacheKey(
+    connection: Awaited<ReturnType<GatewaySettings["current"]>> | undefined,
+    userId: string | null | undefined, revision: string | undefined, chat?: string,
+  ) {
+    const credential = connection?.token ?? this.config.litellmApiKey
+    let credentialId = credential ? this.credentialIds.get(credential) : undefined
+    if (credential && credentialId === undefined) {
+      if (this.credentialIds.size >= 64) this.credentialIds.delete(this.credentialIds.keys().next().value!)
+      credentialId = ++this.nextCredentialId
+      this.credentialIds.set(credential, credentialId)
+    }
+    return JSON.stringify([connection?.url, connection?.revision, credentialId, userId, revision, chat])
   }
 
   private async modelMetadata(userId?: string | null, revision?: string, waitForMetadata = true) {
@@ -442,9 +484,7 @@ export class LiteLLMGateway {
     if (this.login && !service && (!userId || !revision)) return new Map<string, ModelCapabilities>()
     const connection = await this.settings?.current().catch(() => null)
     if (this.settings && !connection) return new Map<string, ModelCapabilities>()
-    const credential = connection?.token ?? this.config.litellmApiKey
-    const fingerprint = credential ? createHash("sha256").update(credential).digest("hex") : undefined
-    const key = JSON.stringify([connection?.url, connection?.revision, fingerprint, userId, revision])
+    const key = this.modelCacheKey(connection, userId, revision)
     const now = Date.now()
     const timeoutMs = waitForMetadata ? 1000 : 5_000
     const cached = this.metadata.get(key)
@@ -709,19 +749,42 @@ export class LiteLLMGateway {
     return this.login.connectorRequest(userId, path, { signal: AbortSignal.timeout(4000) }, revision)
   }
 
-  /** Keep credential setup discoverable, but omit disconnected servers from executable tools. */
-  async connectedMcpScope(userId: string, revision: string, requested?: string) {
+  /**
+   * Keep credential setup discoverable, but omit disconnected servers from executable tools.
+   * `waitMs` limits how long this caller waits, counted from when the shared
+   * lookup began. The lookup itself keeps running for callers that can wait.
+   */
+  async connectedMcpScope(userId: string, revision: string, requested?: string, waitMs?: number) {
     // Connector grants can change independently of the login revision.
     // Share only pending lookups; a later request must refresh visibility.
     const key = JSON.stringify([userId, revision, requested ?? null])
-    const pending = this.pendingMcpScopes.get(key)
-    if (pending) return pending
-    const lookup = this.loadConnectedMcpScope(userId, revision, requested)
-    this.pendingMcpScopes.set(key, lookup)
+    let pending = this.pendingMcpScopes.get(key)
+    if (!pending) {
+      const started = { startedAt: Date.now(), lookup: this.loadConnectedMcpScope(userId, revision, requested) }
+      const forget = () => {
+        if (this.pendingMcpScopes.get(key) === started) this.pendingMcpScopes.delete(key)
+      }
+      started.lookup.then(forget, forget)
+      this.pendingMcpScopes.set(key, started)
+      pending = started
+    }
+    if (waitMs === undefined) return pending.lookup
+    // Each gateway request in the lookup has its own limit, but the credential
+    // work ahead of it does not. A caller with a deadline of its own stops
+    // waiting here, and one that arrives after the limit does not wait at all.
+    const remaining = pending.startedAt + waitMs - Date.now()
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      return await lookup
+      return await Promise.race([
+        pending.lookup,
+        new Promise<never>((_resolve, reject) => {
+          const expire = () => reject(new Error("AI gateway MCP registry timed out"))
+          if (remaining > 0) timer = setTimeout(expire, remaining)
+          else expire()
+        }),
+      ])
     } finally {
-      this.pendingMcpScopes.delete(key)
+      clearTimeout(timer)
     }
   }
 

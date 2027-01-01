@@ -2,16 +2,17 @@
 
 A [Moyai plugin](../../docs/plugins.md) that uses only the public plugin API:
 
-- `moyai.before("tool", fn)` blocks a risky bash command before it runs. Before hooks fail closed, so throwing is the block.
 - `moyai.after("turn", fn)` appends one JSON row per turn to an audit file. After hooks fail open, so a failed write never fails a turn.
+- `moyai.before("tool", fn)` blocks a risky bash command before it runs. Before hooks fail closed, so throwing is the block.
 
 The folder is laid out like a plugin repository: `moyai-plugin.yaml`, the entry `index.mjs`, and nothing imported from the rest of this repo. To use it, copy the folder into a repository of your own, allow that source with `MOYAI_PLUGIN_SOURCES`, and install it as an admin.
 
 ## What works today
 
-The server does not hand plugins `moyai.before` and `moyai.after` yet, and it does not run tool hooks yet ([#2130](https://github.com/BerriAI/moyai/issues/2130)). Until it does, setup throws, and the server reports the plugin as skipped. It does that on purpose: a policy plugin that loaded without its rules would look like a server that enforces them.
+- **The audit log works.** The server runs `after("turn")` hooks, so an installed copy writes a row for every turn.
+- **The bash policy does not run yet.** The server has no `"tool"` hooks until [#2130](https://github.com/BerriAI/moyai/issues/2130) and refuses a plugin that asks for one. The plugin catches that, loads with the audit log only, and writes `The bash policy is NOT active` to the server log. A `loaded` status therefore does not mean commands are being blocked. Check the log.
 
-The tests run the plugin against the hook runner from `@moyai/core`, which is the runner the server's turn loop uses.
+The tests run the policy against the hook runner from `@moyai/core`, which is the runner the server's turn loop uses and already takes `"tool"` hooks.
 
 ## The audit row
 

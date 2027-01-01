@@ -46,35 +46,51 @@ entry: index.mjs
 
 The manifest is checked strictly. A missing field, an unknown field, a wrong type, or an entry path that leaves the plugin folder refuses the plugin.
 
-The entry module default-exports a setup function. Moyai calls it once at server start:
+The entry module default-exports a setup function. Moyai calls it once at server start with the plugin API:
 
 ```js
 // index.mjs
 export default async function setup(moyai) {
-  console.log("prompt-check loaded")
+  // Runs before every turn. Return a changed turn, or nothing to leave it as it is.
+  moyai.before("turn", turn => ({ ...turn, prompt: `${turn.prompt}\n\nFollow the team style guide.` }))
+  // Runs after every turn has ended.
+  moyai.after("turn", turn => console.log("turn", turn.runId, turn.result.status))
+  moyai.trigger({
+    id: "prompt-check-ping",
+    routes: app => { app.get("/api/plugins/prompt-check/ping", async () => ({ ok: true })) },
+    start: () => console.log("prompt-check started"),
+    stop: () => console.log("prompt-check stopped"),
+  })
 }
 ```
 
-- `moyai` is the plugin API. It is an empty object today. The hook calls (`moyai.before` and `moyai.after`) arrive with the turn hooks in [#2114](https://github.com/BerriAI/moyai/issues/2114), so a plugin cannot change a turn yet.
+- `moyai.before("turn", fn)` registers a hook that runs before every turn, in the order plugins were installed. It gets the turn (session, run, who started it, where from, the prompt) and may return a changed one. **It fails closed**: if it throws or times out, the turn is blocked, and the block names the plugin.
+- `moyai.after("turn", fn)` registers a hook that runs once a turn has ended and been saved. It also gets `result`, with the status and the final text. **It fails open**: if it throws or times out, that is logged and nothing else changes.
+- Both return a function that removes the hook. `"turn"` is the only hook point today; asking for another refuses the plugin.
+- `moyai.trigger({ id, routes?, start?, stop? })` registers something that starts work without a person asking, such as a schedule or an inbound request. It is the same call the built-in automations plugin uses. A trigger ID can be registered once across all plugins.
+- Nothing a plugin registers takes effect until its setup has finished without an error, and then all of it does or none of it.
+- A trigger's `routes` may only declare routes (`get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `route`), and must do so synchronously. Every route has to be under `/api/plugins/<plugin id>/` with no wildcard, so a plugin cannot take or shadow a path of the server's or of another plugin. A route outside that refuses the plugin.
+- A plugin's routes are under `/api/` and get the same session check as the rest of the API. In the `accounts`, `litellm` and `proxy` sign-in modes that means a signed-in Moyai session; a plugin cannot open an endpoint for callers without one yet. The `dev` and `local` modes are for one person on their own machine and do not check a session on these routes.
+- A trigger whose `start` throws or takes more than 10 seconds is logged and skipped. The server still starts.
 - Setup may be `async` and has 10 seconds to finish.
 - Moyai does not run `npm install`. Ship an entry that needs no packages, or commit a bundled file.
 - Use `.mjs`, or `.js` with `"type": "module"` in the repository's `package.json`.
 
-[`examples/plugin-audit`](../examples/plugin-audit) is a sample plugin with an audit log and a bash policy. It needs the hook calls, so the server skips it until they arrive.
+[`examples/plugin-audit`](../examples/plugin-audit) is a sample plugin with an audit log and a bash policy. Its audit log runs today. Its bash policy needs `"tool"` hooks, which the server does not have yet.
 
 ## Install, list and remove
 
 ```bash
 # Install, or move an installed plugin to the repository's current commit (admin only)
-curl -s -X POST http://localhost:4000/api/admin/plugins/install \
+curl -s -X POST http://localhost:8787/api/admin/plugins/install \
   -H "content-type: application/json" \
   -d '{ "repoUrl": "https://github.com/your-org/moyai-prompt-check", "gitRef": "main" }'
 
 # List installed plugins and what happened when this server loaded each one
-curl -s http://localhost:4000/api/admin/plugins
+curl -s http://localhost:8787/api/admin/plugins
 
 # Remove
-curl -s -X DELETE http://localhost:4000/api/admin/plugins/prompt-check
+curl -s -X DELETE http://localhost:8787/api/admin/plugins/prompt-check
 ```
 
 `repoUrl` is a full `https://` URL at or under one of the allowed sources. `gitRef` (a branch, tag or commit) and `subpath` are optional. A repository outside the allowed sources gets `403`, and a source that redirects is refused.
@@ -83,15 +99,19 @@ Install checks the manifest, the `sdk` range against the server's version, and t
 
 **Installs and removals take effect when the server restarts.** Every replica then loads the same pinned commit, so replicas never disagree about which plugins are running. Restart all replicas after a change.
 
+One thing happens sooner: removing a plugin drops its turn hooks at once in the server process that handled the request, so a `before` hook that blocks turns can be stopped without waiting. Its triggers and routes, and any other replica, still run until the restart.
+
 ## When a plugin is broken
 
 At start the server loads each installed plugin in install order. A plugin is **skipped** when its source is no longer allowed, its repository cannot be fetched, the pinned commit is gone, the manifest is invalid, the `sdk` range no longer matches the server, the entry fails to import, or setup throws or does not finish in time. A skipped plugin:
 
 - does not stop the server or the other plugins,
-- registers nothing through the plugin API, even if it got partway through setup,
+- keeps no hook, trigger or route, even if it registered some before it failed,
 - is written to the server log as `Moyai plugin '<id>' was skipped: <reason>`,
 - shows `"load": { "status": "failed", "error": "<reason>" }` in `GET /api/admin/plugins`.
 
-A loaded plugin shows `"status": "loaded"`. `"load": null` means this commit of the plugin was installed after this server started and has not been loaded yet. That includes a plugin whose pin was moved by installing it again.
+A loaded plugin shows `"status": "loaded"`. `"load": null` means what is installed now was installed after this server started and has not been loaded yet. That includes a plugin whose pin or folder was changed by installing it again.
+
+The server fetches a plugin by its pinned commit ID. GitHub and GitLab serve any reachable commit that way. On a Git host that does not, a plugin is skipped once its branch has moved past the pinned commit; install it again to pin the new commit.
 
 If a plugin enforces a rule you depend on, check its load status after every restart and upgrade. A skipped plugin means the server is running without that rule.

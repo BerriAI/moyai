@@ -885,6 +885,11 @@ it("preserves GitHub rate-limit statuses during PR listing, base lookup, creatio
       response: () => Response.json({ message: "Private upstream detail: secondary rate limit" }, { status: 403 }) },
     { name: "update", method: "PATCH", suffix: "pulls/99", updateDescription: true,
       response: () => new Response(null, { status: 429 }) },
+    { name: "create blocked for content creation", method: "POST", suffix: "pulls",
+      guidance: "GitHub is temporarily blocking new comments, reviews, issues and pull requests from this account. Reads still work. Wait 60 seconds before retrying: each attempt during the block extends it. Then combine what is left into fewer writes.",
+      response: () => Response.json({ message: "You have been temporarily blocked from content creation." }, { status: 403, headers: { "retry-after": "60" } }) },
+    { name: "list with a stated wait", method: "GET", suffix: "pulls", guidance: "GitHub rate limit reached. Wait 45 seconds before retrying.",
+      response: () => new Response(null, { status: 429, headers: { "retry-after": "45" } }) },
     { name: "ordinary access denial", method: "GET", suffix: "pulls", reason: "github_access_denied",
       response: () => Response.json({ message: "Private upstream detail: forbidden" }, { status: 403 }) },
   ]
@@ -914,7 +919,7 @@ it("preserves GitHub rate-limit statuses during PR listing, base lookup, creatio
       assert.equal(result.isError, true)
       const { status } = upstream
       const reason = test.reason ?? "github_rate_limited"
-      const guidance = reason === "github_access_denied"
+      const guidance = "guidance" in test ? test.guidance : reason === "github_access_denied"
         ? "GitHub denied access. Check your repository write access and the GitHub App permissions."
         : "GitHub rate limit reached. Try again shortly."
       assert.equal(result.content[0].text,

@@ -22,6 +22,7 @@ import { acpPeerToken, internalMcpAccess } from "../runtime/delegation-access.js
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { ATTACHED_FILE_CHUNK_BYTES, moyaiApiFailure } from "./orchestration.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
 
 function fixture(mode = "dev", endpoints: string[] = [], store?: Store) {
   return createServer({
@@ -713,6 +714,31 @@ describe("control plane orchestration MCP", () => {
     assert.equal((await store.getSession(session.id))!.needsYou, "Pick a region")
     assert.deepEqual(parseJson((await set("")).result), { needsYou: null })
     assert.equal((await store.getSession(session.id))!.needsYou, null)
+  })
+
+  it("lets a session suggest next steps, and the user's next message clears them", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const session = await orchestrator.createSession({ userId: "alex", title: "Add budget alerts" })
+    await activeRun(store, session.id, "run-next")
+    const set = (steps: string[]) => call("run-next", undefined, "set_next_steps", { steps })
+    const saved = async () => (await store.getSession(session.id))!.nextSteps ?? null
+    assert.deepEqual(parseJson((await set([" Write the docs ", "Add tests", "Add tests"])).result), { nextSteps: ["Write the docs", "Add tests"] })
+    assert.deepEqual(await saved(), ["Write the docs", "Add tests"])
+    // Four steps, an empty one or an overlong one leaves what was there.
+    assert.equal((await set(["a", "b", "c", "d"])).result?.isError, true)
+    assert.equal((await set([" "])).result?.isError, true)
+    assert.equal((await set(["a".repeat(81)])).result?.isError, true)
+    assert.deepEqual(await saved(), ["Write the docs", "Add tests"])
+    // An agent's own message keeps them; the user's reply makes them stale.
+    await store.appendEvent(session.id, null, "assistant_message", { text: "Done." })
+    assert.deepEqual(await saved(), ["Write the docs", "Add tests"])
+    await store.appendEvent(session.id, null, "user_message", { text: "Add tests" }, { userAuthored: true })
+    assert.equal(await saved(), null)
+    await set(["Write the docs"])
+    assert.deepEqual(parseJson((await set([])).result), { nextSteps: null })
+    assert.equal(await saved(), null)
   })
 
   it("hands an agent-started child the parent turn's permissions and allows steering it", async (t) => {
@@ -2398,7 +2424,7 @@ describe("platform tools catalog and conversational automations", () => {
       ...setup.metric, id: "done", kind: "count",
     } })).ok, true)
     assert.equal(parseJson(await invoke("count_metric", { key: "worked", id: "done" })).counted, true)
-    t.mock.method(store, "updateOutcomeData", async () => { throw new Error("Storage unavailable") })
+    t.mock.method(outcomeStore(store), "updateOutcomeData", async () => { throw new Error("Storage unavailable") })
     const failed = await invoke("count_metric", { key: "example", id: "done" })
     assert.equal(failed.isError, true)
     assert.match(failed.content[0].text, /^Moyai tool error: orchestration\.operation_failed\n/)
@@ -2428,9 +2454,9 @@ describe("platform tools catalog and conversational automations", () => {
       state: "active" as const, automationId: null, cronExpression: "0 0 * * *", timezone: "UTC", createdAt: now, updatedAt: now,
     }
     const hiddenBot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Hidden bot", incognito: true } })).json().bot
-    await store.upsertOutcome(own)
-    await store.upsertOutcome({ ...own, id: "foreign-outcome", ownerId: "bob" })
-    await store.upsertOutcome({ ...own, id: "hidden-outcome", botId: hiddenBot.id })
+    await outcomeStore(store).upsertOutcome(own)
+    await outcomeStore(store).upsertOutcome({ ...own, id: "foreign-outcome", ownerId: "bob" })
+    await outcomeStore(store).upsertOutcome({ ...own, id: "hidden-outcome", botId: hiddenBot.id })
 
     for (const tool of ["outcome_state", "read_feed"]) {
       await t.test(tool, async () => {
@@ -2476,7 +2502,7 @@ describe("platform tools catalog and conversational automations", () => {
         assertCause(foreign, "orchestration.target_access_denied")
         assertCause(hidden, "orchestration.target_access_denied")
 
-        const lookup = t.mock.method(store, "getOutcome", async () => { throw new Error("Private lookup diagnostic") })
+        const lookup = t.mock.method(outcomeStore(store), "getOutcome", async () => { throw new Error("Private lookup diagnostic") })
         try {
           const failed = await read("missing-outcome")
           assert.equal(failed.result?.isError, true)
@@ -2502,8 +2528,8 @@ describe("platform tools catalog and conversational automations", () => {
       id: "alice-outcome", ownerId: "alice", botId: "example-bot", statement: "Follow up",
       state: "active" as const, automationId: null, cronExpression: "0 0 * * *", timezone: "UTC", createdAt: now, updatedAt: now,
     }
-    await store.upsertOutcome(outcome)
-    await store.upsertOutcome({ ...outcome, id: "bob-outcome", ownerId: "bob" })
+    await outcomeStore(store).upsertOutcome(outcome)
+    await outcomeStore(store).upsertOutcome({ ...outcome, id: "bob-outcome", ownerId: "bob" })
 
     const read = async (outcomeId?: string) => {
       const { result } = await call("run-feed", undefined, "read_feed", outcomeId ? { outcomeId } : {})
@@ -2516,12 +2542,12 @@ describe("platform tools catalog and conversational automations", () => {
       assert.equal(result.isError, true)
       assert.match(result.content[0].text, /^Moyai tool error: orchestration\.not_found_or_inaccessible\n/)
     }
-    store.listOutcomePosts = async () => { throw new Error("Private diagnostic") }
+    outcomeStore(store).listOutcomePosts = async () => { throw new Error("Private diagnostic") }
     const failed = await read(outcome.id)
     assert.equal(failed.isError, true)
     assert.match(failed.content[0].text, /^Moyai tool error: orchestration\.operation_failed\n/)
     assert.doesNotMatch(JSON.stringify(failed), /Private diagnostic/)
-    store.getOutcome = async () => { throw new Error("Private lookup diagnostic") }
+    outcomeStore(store).getOutcome = async () => { throw new Error("Private lookup diagnostic") }
     assert.match((await read(outcome.id)).content[0].text, /^Moyai tool error: orchestration\.operation_failed\n/)
   })
 
@@ -2759,7 +2785,7 @@ describe("platform tools catalog and conversational automations", () => {
     const automation = AutomationSchema.parse({ id: "auto-lent", name: "Lent work", ownerId: "alex", botId: "lent", triggerType: "cron", cronExpression: "0 9 * * *", prompt: "work", createdAt: now, updatedAt: now })
     await store.upsertAutomation(automation)
     await store.upsertAutomation({ ...automation, id: "auto-private", name: "Private work", botId: null })
-    for (const botId of ["lent", "other"]) await store.upsertOutcome({ id: `outcome-${botId}`, botId, ownerId: "alex", statement: `About ${botId}`, state: "active", automationId: null, cronExpression: "0 0 * * *", timezone: "UTC", createdAt: now, updatedAt: now })
+    for (const botId of ["lent", "other"]) await outcomeStore(store).upsertOutcome({ id: `outcome-${botId}`, botId, ownerId: "alex", statement: `About ${botId}`, state: "active", automationId: null, cronExpression: "0 0 * * *", timezone: "UTC", createdAt: now, updatedAt: now })
     const base = await orchestrator.createSession({ userId: "alex", title: "Run", botId: "lent" })
     const session = await store.createSession({ ...base, id: "sess-lent-run", automationId: automation.id, taskKey: "op-run-lent" })
     await activeRun(store, session.id, "run-lent", "automation")

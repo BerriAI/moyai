@@ -6,7 +6,7 @@ import { createRequire } from "node:module"
 import test from "node:test"
 import { DEFAULT_HARNESSES, NATIVE_DEFAULT_MODEL } from "@moyai/shared"
 import React, { act } from "react"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import {
   draftSessionOptions, modelAfterHarnessChange, modelForHarness, modelsForHarness, resolveDraftChoice, selectDraftDefaults,
   selectDraftHarness, sortModels, suggestProfileName, suggestedModels,

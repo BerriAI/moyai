@@ -37,7 +37,12 @@ function errorMessage(error: unknown): string {
 
 /** One repository can be written with or without a trailing slash or `.git`. */
 function repoKey(repoUrl: string): string {
-  return repoUrl.replace(/\/+$/, "").replace(/\.git$/, "")
+  // Walked by hand, not with a pattern: `/\/+$/` backtracks on a long run of slashes that is not at the end, and
+  // the URL comes from an admin's request.
+  let end = repoUrl.length
+  while (end > 0 && repoUrl[end - 1] === "/") end--
+  const trimmed = repoUrl.slice(0, end)
+  return trimmed.endsWith(".git") ? trimmed.slice(0, -".git".length) : trimmed
 }
 
 /**
@@ -54,9 +59,11 @@ export function pluginGitEnv(env: NodeJS.ProcessEnv = process.env): Record<strin
   }
 }
 
-const InstalledPluginsSchema = z.object({ plugins: z.array(InstalledMoyaiPluginSchema) })
+// `revision` goes up on every install and removal and is kept when the list empties, so a change made
+// while an install was fetching is always seen, including an install that was removed again.
+const InstalledPluginsSchema = z.object({ plugins: z.array(InstalledMoyaiPluginSchema), revision: z.number().int().nonnegative().default(0) })
 
-export interface PluginHostOptions {
+export interface PluginRegistryOptions {
   sdkVersion?: string
   loader?: GitPluginLoader
   /**
@@ -71,10 +78,14 @@ export interface PluginHostOptions {
 }
 
 /**
- * Keeps the list of Moyai plugins an admin installed and loads them. Nothing is fetched or
- * imported until one is installed. A plugin that fails at any step is skipped and reported.
+ * The record of Moyai plugins an admin installed from Git, and the loader for them. Nothing is
+ * fetched or imported until one is installed. A plugin that fails at any step is skipped and reported.
+ *
+ * The registry does not run plugins. It fetches each one, checks it, and calls its setup with the
+ * API that `apiFor` returns; the server points that at the plugin host (`plugins/host.ts`), which
+ * is the one place plugins register and run.
  */
-export class PluginHost {
+export class PluginRegistry {
   private readonly sdkVersion: string
   private readonly loader: GitPluginLoader
   private readonly allowSource: (repoUrl: string) => boolean
@@ -83,9 +94,10 @@ export class PluginHost {
   private readonly log: (message: string) => void
   private readonly reports = new Map<string, MoyaiPluginLoadReport>()
   private readonly checkouts: string[] = []
+  private records: readonly InstalledMoyaiPlugin[] = []
   private loading: Promise<unknown> | undefined
 
-  constructor(private readonly store: Store, options: PluginHostOptions = {}) {
+  constructor(private readonly store: Store, options: PluginRegistryOptions = {}) {
     this.sdkVersion = options.sdkVersion ?? MOYAI_SDK_VERSION
     // An allowed source must not be able to hand the fetch on to another repository.
     this.loader = options.loader ?? new GitPluginLoader({ env: pluginGitEnv() })
@@ -100,8 +112,13 @@ export class PluginHost {
     return this.reports.get(id) ?? null
   }
 
+  /** The installed records this process loaded from, so a report is matched to the record it describes. */
+  loaded(): readonly InstalledMoyaiPlugin[] {
+    return this.records
+  }
+
   async list(): Promise<InstalledMoyaiPlugin[]> {
-    return this.read(this.store)
+    return (await this.readState(this.store)).plugins
   }
 
   /** Checks the plugin and pins its commit. It does not run the plugin's code. */
@@ -113,7 +130,7 @@ export class PluginHost {
         { statusCode: 403 },
       )
     }
-    const before = await this.list()
+    const before = (await this.readState(this.store)).revision
     const loaded = await this.loader.loadMoyaiPlugin(input)
     // The loader can rewrite the URL it was given. The one that is stored and fetched at start is checked too.
     if (!this.allowSource(loaded.repoUrl)) {
@@ -125,7 +142,7 @@ export class PluginHost {
       throw Object.assign(new Error("Plugins can only be installed from repositories with 40-character (SHA-1) commit IDs."), { statusCode: 400 })
     }
     return this.store.withSettingLock(MOYAI_PLUGINS_SETTING_KEY, async tx => {
-      const plugins = await this.read(tx)
+      const { plugins, revision } = await this.readState(tx)
       const index = plugins.findIndex(plugin => plugin.id === loaded.manifest.id)
       const existing = index >= 0 ? plugins[index] : undefined
       if (existing && repoKey(existing.repoUrl) !== repoKey(loaded.repoUrl)) {
@@ -134,10 +151,9 @@ export class PluginHost {
           { statusCode: 409 },
         )
       }
-      // The fetch ran outside the lock. If this plugin was installed, moved or removed meanwhile, that change wins.
-      const seen = before.find(plugin => plugin.id === loaded.manifest.id)?.updatedAt ?? null
-      if ((existing?.updatedAt ?? null) !== seen) {
-        throw Object.assign(new Error(`Plugin '${loaded.manifest.id}' changed while it was being installed. Try again.`), { statusCode: 409 })
+      // The fetch ran outside the lock. If anything was installed or removed meanwhile, that change wins.
+      if (revision !== before) {
+        throw Object.assign(new Error(`The installed plugins changed while '${loaded.manifest.id}' was being installed. Try again.`), { statusCode: 409 })
       }
       const now = new Date().toISOString()
       const plugin: InstalledMoyaiPlugin = {
@@ -157,7 +173,7 @@ export class PluginHost {
       }
       if (existing) plugins[index] = plugin
       else plugins.push(plugin)
-      await tx.putSetting(MOYAI_PLUGINS_SETTING_KEY, { plugins })
+      await tx.putSetting(MOYAI_PLUGINS_SETTING_KEY, { plugins, revision: revision + 1 })
       return plugin
     })
   }
@@ -165,11 +181,11 @@ export class PluginHost {
   /** Removes the plugin and returns its record, or null when it was not installed. */
   async remove(id: string): Promise<InstalledMoyaiPlugin | null> {
     return this.store.withSettingLock(MOYAI_PLUGINS_SETTING_KEY, async tx => {
-      const plugins = await this.read(tx)
+      const { plugins, revision } = await this.readState(tx)
       const removed = plugins.find(plugin => plugin.id === id)
       if (!removed) return null
       const remaining = plugins.filter(plugin => plugin !== removed)
-      await tx.putSetting(MOYAI_PLUGINS_SETTING_KEY, remaining.length > 0 ? { plugins: remaining } : null)
+      await tx.putSetting(MOYAI_PLUGINS_SETTING_KEY, { plugins: remaining, revision: revision + 1 })
       return removed
     })
   }
@@ -189,6 +205,7 @@ export class PluginHost {
       this.log(`Could not read installed Moyai plugins, so none were loaded: ${errorMessage(error)}`)
       return []
     }
+    this.records = installed
     const fetched = await Promise.all(installed.map(plugin =>
       // A source the operator has since removed is not fetched again.
       !this.allowSource(plugin.repoUrl)
@@ -262,9 +279,9 @@ export class PluginHost {
     await scope.commit?.()
   }
 
-  private async read(store: Store): Promise<InstalledMoyaiPlugin[]> {
+  private async readState(store: Store): Promise<z.infer<typeof InstalledPluginsSchema>> {
     const stored = await store.getSetting(MOYAI_PLUGINS_SETTING_KEY)
-    return stored ? InstalledPluginsSchema.parse(stored.value).plugins : []
+    return stored ? InstalledPluginsSchema.parse(stored.value) : { plugins: [], revision: 0 }
   }
 
   private requireSdk(loaded: LoadedGitMoyaiPlugin): void {

@@ -57,7 +57,7 @@ import {
   workspacePreparationPayload,
   type Mention,
   type WorkloadIdentityDenial,
-  NATIVE_DEFAULT_MODEL, currentOutcome, missingOutcomePrompt, outcomePrompt, primaryMetric, sharedCountPrompt,
+  NATIVE_DEFAULT_MODEL, missingOutcomePrompt, outcomePrompt, sharedCountPrompt,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import { gatewayDefaultModel, localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
@@ -83,7 +83,7 @@ import { workspaceReply } from "../workspace/reply.js"
 import type { TurnActor, WorkspaceTools } from "../workspace/tools.js"
 import { chatContinuation } from "../agentchat/surfaces.js"
 import { SessionWakes, ownerTools, sessionKeepsAccess, wakeKeepsAccess, type SessionWake } from "./session-wakes.js"
-import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
+import { GoalManager, liveGoals } from "./goals.js"
 import { configuredProviders } from "../git-providers/index.js"
 import { GitRouter } from "../git-providers/router.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
@@ -95,12 +95,14 @@ import { learnsFromTurn, voicePrompt } from "./voice.js"
 import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
+import { afterTurn, beforeTurn, steeringAllowed, type TurnHooks } from "./turn-hooks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import {
   assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses, readHarnessPolicy,
   readYoloAllowed, YoloDisabledError, type HarnessSubject,
 } from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
+import { currentBotOutcome } from "./outcomes.js"
 
 interface NewSession extends HarnessSubject {
   title?: string
@@ -348,7 +350,7 @@ function checkpointSkipReason(error: unknown): string | undefined {
 
 const transcriptKinds: readonly SessionEventKind[] = [
   "generated_image", "shared_file", "gateway_artifact",
-  "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "tool_call", "tool_result",
+  "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "talk_turn", "tool_call", "tool_result",
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
 const handoffKinds: readonly SessionEventKind[] = [
@@ -493,7 +495,7 @@ interface EventWatchState {
 interface SessionListWatcher {
   closed: boolean
   lastSentJson: string | null
-  receive: (sessions: Session[]) => void
+  receive: (sessions: Session[], rest: string) => void
   onError: (error: unknown) => void
 }
 
@@ -533,6 +535,8 @@ export class SessionOrchestrator {
   readonly git: GitRouter
   /** Set by a chat surface to mark merged PRs in their session's conversation. */
   onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
+  /** Runs before("turn") and after("turn") hooks. Unset, turns behave as if no hook exists. */
+  turnHooks?: TurnHooks
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
   readonly goals: GoalManager
@@ -676,7 +680,7 @@ export class SessionOrchestrator {
   // same user share one watcher and one DB read per notification burst.
   watchSessions(
     userId: string,
-    receive: (sessions: Session[]) => void,
+    receive: (sessions: Session[], rest: string) => void,
     onError: (error: unknown) => void,
   ): () => void {
     const state = this.getSessionWatch(userId)
@@ -783,18 +787,19 @@ export class SessionOrchestrator {
         // Sessions this person joined wake the client too. Its request checks access before listing them.
         const joined = await this.store.participatedSessions(state.userId, PARTICIPATED_LIMIT)
         const joinedIds = new Set(joined.map(session => session.id))
-        const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
+        const goals = (await liveGoals(this.store))
           .filter(goal => goal.userId === state.userId || joinedIds.has(goal.sessionId))
           .map(goal => [goal.sessionId, goal.updatedAt])
         // A timer that is set, moved or cancelled changes what the list says about a quiet session.
         // The list keeps streaming if they cannot be read.
         const wakes = (await Promise.resolve().then(() => this.store.sessionWakes({ userId: state.userId })).catch(() => []))
           .map(wake => [wake.id, wake.dueAt])
-        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals,
-          joined.map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt]), wakes])
+        const joinedRows = joined.map(({ id, title, status, pinned, updatedAt, pullRequests }) => [id, title, status, pinned, updatedAt, pullRequests])
+        const rest = JSON.stringify([await this.store.listFolders(state.userId), goals, joinedRows, wakes])
+        const json = JSON.stringify(sessions) + rest
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
-          this.deliverSessionsToWatcher(state, watcher, sessions, json)
+          this.deliverSessionsToWatcher(state, watcher, sessions, json, rest)
         }
       }
     } catch (error) {
@@ -814,11 +819,10 @@ export class SessionOrchestrator {
   private deliverSessionsToWatcher(
     state: SessionListWatchState,
     watcher: SessionListWatcher,
-    sessions: Session[],
-    json: string,
+    sessions: Session[], json: string, rest: string,
   ): void {
     try {
-      watcher.receive(sessions)
+      watcher.receive(sessions, rest)
       watcher.lastSentJson = json
     } catch (error) {
       this.failSessionWatcher(state, watcher, error)
@@ -1034,7 +1038,7 @@ export class SessionOrchestrator {
     }
   }
 
-  private async emitEvent(
+  async emitEvent(
     sessionId: string,
     runId: string | null,
     kind: SessionEventKind,
@@ -1597,11 +1601,11 @@ export class SessionOrchestrator {
         // A running run with no trace was claimed pre-execution and never
         // started, so its pickup is still the execution start.
         await tx.updateRun(run.id, { status: "running", ...((run.status === "queued" || !run.traceId) && { executingAt: new Date().toISOString() }) })
-        // A message queued behind another turn cleared needsYou when it was sent, but that turn may have set it again.
+        // A message queued behind another turn cleared needsYou and nextSteps when it was sent, but that turn may have set them again.
         const answered = run.status === "queued" && (await tx.turnStart(session.id, run.id))?.userAuthored === true
         await tx.updateSession(session.id, {
           status: session.sandboxId ? "running" : "allocating",
-          ...(answered && { needsYou: null }),
+          ...(answered && { needsYou: null, nextSteps: null }),
           ...(session.status === "checkpointing" && { checkpointStartedAt: null }),
         })
         if (run.status === "queued") await this.record(tx, session.id, run.id, "status", { status: "running" })
@@ -1811,7 +1815,7 @@ export class SessionOrchestrator {
   }
 
   async steerTurn(input: Direction) {
-    return steer(this.store, this.box, input, async (session, runId) => {
+    return steer(this.store, this.box, { ...input, turnHooks: this.turnHooks }, async (session, runId) => {
       const key = this.steeringKey(session, runId)
       if (!key) return
       const { endpoint, headers } = await this.runner(session)
@@ -1839,7 +1843,7 @@ export class SessionOrchestrator {
     if (effort !== (turn.run.reasoningEffort ?? null) || effort !== (session.reasoningEffort ?? null)) return
     const outcome = await steer(
       this.store, this.box,
-      { ...params, initiatorUserId: params.userId, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id },
+      { ...params, initiatorUserId: params.userId, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id, turnHooks: this.turnHooks },
       async (session, runId) => {
         const key = this.steeringKey(session, runId)
         if (!key) return
@@ -2168,14 +2172,10 @@ export class SessionOrchestrator {
   private async botOutcomePrompt(session: Session, run: Run, ownerChat: boolean) {
     const bot = session.botId ? await this.store.getBot(session.botId) : null
     if (!bot?.enabled) return
-    const outcomes = (await this.store.listOutcomes(bot.ownerId)).filter(outcome => outcome.botId === bot.id)
-    const outcome = currentOutcome(outcomes)
-    if (outcome) {
-      const metric = primaryMetric(await this.store.getOutcomeData(outcome.id) ?? { metrics: [], dashboards: [] })
-      return bot.ownerId === session.userId ? outcomePrompt(outcome, metric) : sharedCountPrompt(metric)
-    }
+    const { any, outcome, metric } = await currentBotOutcome(this.store, bot)
+    if (outcome) return bot.ownerId === session.userId ? outcomePrompt(outcome, metric) : sharedCountPrompt(metric)
     // A paused or finished outcome was the owner's choice, so don't ask again.
-    return !outcomes.length && ownerChat && session.isBotChat
+    return !any && ownerChat && session.isBotChat
       && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
       ? missingOutcomePrompt : undefined
   }
@@ -2217,6 +2217,7 @@ export class SessionOrchestrator {
     const nativeEnv = usesExistingHarness(this.config, run.harnessId) ? this.localHarnessEnv : undefined
     if (nativeEnv) for (const [key, value] of Object.entries(nativeEnv)) if (/KEY|TOKEN|SECRET|PASSWORD/.test(key)) secrets.push(value)
     const userId = await runPrincipal(this.store, run)
+    const hooked = await beforeTurn(this.turnHooks, run)
     const { teamId, interactive } = actor
     const { history, mentions, before, source, uploads, delegateMcp, agentStarted } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
@@ -2257,7 +2258,7 @@ export class SessionOrchestrator {
     const [workspace, granted, handoff, knowledgeLookup, preferences, memories] = await Promise.all([
       withPreSubmitSpan("build_request.slack_auth", () =>
         withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () =>
-          session.unpersonalized ? undefined : this.credentials.slack.forTurn(session, run, actor, source))),
+          session.unpersonalized ? undefined : this.credentials.forTurn(session, run, actor, source, secrets))),
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
@@ -2267,7 +2268,7 @@ export class SessionOrchestrator {
           connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : inheritedMcp || delegatedAutomation ? "inherited" : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
-        this.buildHarnessHandoff(session, run, before)),
+        this.buildHarnessHandoff(session, hooked.run, before)),
       !session.unpersonalized && (interactive || taskMcp || (policy && userId)) && (policy || !session.botId)
         ? withPreSubmitSpan("build_request.knowledge_access", () =>
           knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined))
@@ -2304,7 +2305,6 @@ export class SessionOrchestrator {
       userId: userId ?? "moyai-system", teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
-    if (workspace?.slackToken) secrets.push(workspace.slackToken)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
     // OAuth changes the tool catalog even when the adapter still sees the same "litellm" server.
     const scope = connectorId ? { connectorId, runId: run.id } : manual
@@ -2450,7 +2450,7 @@ export class SessionOrchestrator {
         revision: access.gatewayMcpToken ? access.gatewayRevision : undefined,
       }) : undefined
     if (orchestration) secrets.push(orchestration.token)
-    const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
+    const peerAcp = userId && steeringAllowed(this.turnHooks) ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.allowsTestServices ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
@@ -2521,7 +2521,7 @@ export class SessionOrchestrator {
           ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them. Include a one-line description of the job whenever it changes. When they ask for something on a schedule, use create_automation, not schedule_task, so it shows on their Automations page."
           : undefined,
         await this.botOutcomePrompt(session, run, policy?.isPrivateChat === true && userId === session.userId),
-        accessHint, cloudAccessHint, handoffHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
+        accessHint, cloudAccessHint, handoffHint, pendingHint, connectorHint, session.workspaceRestartNotice, hooked.instructions, handoff.prompt,
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, harnessSettings: await harnessSettingsFor(this.store, harness.id),
@@ -2549,7 +2549,7 @@ export class SessionOrchestrator {
         ...nativeEnv,
       },
     })
-    return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
+    return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: bundle.hasPersonalSecrets }
   }
 
   // Secret-backed QA test services reach only turn requests of enabled,
@@ -2617,8 +2617,7 @@ export class SessionOrchestrator {
         span.end()
       }
     }
-    if (store instanceof PostgresStore) store.afterCommit(record)
-    else record()
+    store.afterCommit(record)
   }
 
   private async finishRun(store: Store, ...[run, status, text, {
@@ -2627,15 +2626,11 @@ export class SessionOrchestrator {
     const { sessionId } = run
     const failed = status === "failed"
     const adapter = failed ? acpSetupTimeoutAdapter(text) : undefined
-    if (adapter) {
-      // Count only a finalization that commits, so a rolled-back and retried run is counted once.
-      const record = () => {
-        getMoyaiMetrics().acpSetupTimeouts.add(1, { harness: run.harnessId, adapter })
-        console.warn(`ACP adapter setup timed out: sessionId=${sessionId} runId=${run.id} harness=${run.harnessId} adapter=${adapter}`)
-      }
-      if (store instanceof PostgresStore) store.afterCommit(record)
-      else record()
-    }
+    // Count only a finalization that commits, so a rolled-back and retried run is counted once.
+    if (adapter) store.afterCommit(() => {
+      getMoyaiMetrics().acpSetupTimeouts.add(1, { harness: run.harnessId, adapter })
+      console.warn(`ACP adapter setup timed out: sessionId=${sessionId} runId=${run.id} harness=${run.harnessId} adapter=${adapter}`)
+    })
     const terminal = status === "completed"
       ? await store.appendEvent(sessionId, run.id, "assistant_message", {
         text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
@@ -2680,6 +2675,8 @@ export class SessionOrchestrator {
     // e.g. an ACP setup timeout surfaced through a runner error event.
     const classified = failed ? classifyTerminalFailure(text) : undefined
     this.recordRunOutcome(store, run, status, failed ? (classified !== "unknown" ? classified : failureReason) : undefined, inAttempt)
+    this.credentials.turnEnded(store, run)
+    afterTurn(this.turnHooks, store, run, status, text)
     return queued
   }
 
@@ -2763,7 +2760,7 @@ export class SessionOrchestrator {
       const settled = (text: string) => text.replace(/&#?\w*$/, "")
       const secrets = recovery?.submitted ? await this.credentials.submittedSecrets(run) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
-      let hasPersonalSecrets = false
+      let hasPersonalSecrets = this.credentials.holdsSealed(run)
       let progressDeadline: number | undefined
       // A resumed turn cannot tell whether the original request carried personal
       // secrets, so it assumes so whenever the principal has any.
