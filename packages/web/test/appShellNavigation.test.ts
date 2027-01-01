@@ -132,6 +132,18 @@ async function openApp(t: TestContext, path: string, { mode, me, folders = [] }:
       group.getAttribute("aria-label"), ...[...group.querySelectorAll("button")].map(button => button.textContent),
     ]),
     peopleTabs: () => [...document.querySelectorAll('main [role="tab"]')].map(tab => tab.textContent),
+    /** The settings section on screen: the item marked in the settings menu, and the name above the section's content. */
+    settingsSection: () => ({
+      menu: [...document.querySelectorAll('.settings-nav [aria-current="page"]')].map(item => item.textContent),
+      shown: document.querySelector('main .settings-location [aria-current="page"]')?.textContent,
+    }),
+    /** Opens each section by URL and checks that it, and not another section, is the one marked and drawn. */
+    async opensSettingsSections(sections: Record<string, string>, contentHeadings: Record<string, string> = {}) {
+      for (const [section, label] of Object.entries(sections)) {
+        await this.visit("/settings/" + section, { url: "/settings/" + section, page: "settings-layout", heading: contentHeadings[section] ?? label })
+        assert.deepEqual(this.settingsSection(), { menu: [label], shown: label }, section)
+      }
+    },
   }
 }
 
@@ -168,7 +180,7 @@ test("each tab's URL shows that tab's page, names it in the title and marks it i
   await app.visit("/customizations/mcp", { url: "/customizations/mcp", heading: "MCPs" })
   assert.deepEqual([...app.document.querySelectorAll('.customizations-nav [aria-current="page"]')].map(link => link.textContent), ["MCPs"])
   await app.visit("/settings/usage", { url: "/settings/usage", heading: "Usage" })
-  assert.deepEqual([...app.document.querySelectorAll('.settings-nav [aria-current="page"]')].map(button => button.textContent), ["Usage"])
+  assert.deepEqual(app.settingsSection(), { menu: ["Usage"], shown: "Usage" })
 
   // Anything that is not a page is a new session, as is the old list URL.
   for (const path of ["/made-up", "/board/extra", "/sessions"]) {
@@ -184,6 +196,7 @@ test("the rail opens each tab at its default, and Settings and the board reopen 
 
   const entries = () => app.window.history.length
   const before = entries()
+  assert.equal(before, 1, "opening a link the app keeps as it is adds no history")
   await app.click(app.railButton("Automations"), "Automations")
   await app.settled(() => app.url() === "/automations" && app.page() === "management-panel automations-page", "Automations opens")
   assert.equal(entries(), before + 1, "opening a tab is one step back in the browser")
@@ -223,10 +236,11 @@ test("the rail opens each tab at its default, and Settings and the board reopen 
 
 test("a member sees only personal and workspace settings, and admin-only links fall back to Profile", { timeout: 120_000 }, async t => {
   const app = await openApp(t, "/settings/gateway", { mode: "accounts", me: { role: "member" } })
-  // The link is corrected in place, so Back does not return to a page the member cannot open.
-  const entries = app.window.history.length
   await app.settled(() => app.url() === "/settings" && app.headings().includes("Profile"), "an admin-only section opens Profile")
-  assert.equal(app.window.history.length, entries)
+  assert.deepEqual(app.settingsSection(), { menu: ["Profile"], shown: "Profile" })
+  // The link is corrected in place: the tab still holds the one history entry it opened with, so Back does not
+  // return to a page the member cannot open.
+  assert.equal(app.window.history.length, 1)
   assert.deepEqual(app.settingsGroups(), [
     ["Personal", "Profile", "Session preferences", "Personal credentials"],
     ["Workspace", "People & access", "Usage", "Connections"],
@@ -235,10 +249,10 @@ test("a member sees only personal and workspace settings, and admin-only links f
     await app.visit("/settings/usage", { url: "/settings/usage", heading: "Usage" })
     await app.visit("/settings/" + section, { url: "/settings", heading: "Profile" })
   }
-  for (const section of ["session-preferences", "personal-credentials", "usage", "people-and-access", "connections"]) {
-    await app.visit("/settings/" + section, { url: "/settings/" + section, page: "settings-layout" })
-    assert.deepEqual([...app.document.querySelectorAll('.settings-nav [aria-current="page"]')].length, 1, section)
-  }
+  await app.opensSettingsSections({
+    "session-preferences": "Session preferences", "personal-credentials": "Personal credentials", usage: "Usage",
+    "people-and-access": "People & access", connections: "Connections",
+  })
   // People & access shows a member the team and the roles, and drops a tab it does not offer from the link.
   await app.visit("/settings/people-and-access?tab=roles", { url: "/settings/people-and-access?tab=roles", heading: "Roles & permissions" })
   assert.deepEqual(app.peopleTabs(), ["Team members", "Roles & permissions"])
@@ -256,6 +270,7 @@ test("a member sees only personal and workspace settings, and admin-only links f
 test("a custom role reaches exactly the settings and workspace apps its permissions name", { timeout: 120_000 }, async t => {
   const app = await openApp(t, "/settings/gateway", { mode: "accounts", me: { role: "platform", permissions: ["gateway.manage", "github.manage"] } })
   await app.settled(() => app.url() === "/settings/gateway" && app.headings().includes("AI Gateway"), "a granted section opens")
+  assert.deepEqual(app.settingsSection(), { menu: ["AI Gateway"], shown: "AI Gateway" })
   assert.deepEqual(app.settingsGroups(), [
     ["Personal", "Profile", "Session preferences", "Personal credentials"],
     ["Workspace", "People & access", "Usage", "Connections"],
@@ -280,14 +295,18 @@ test("an admin sees every settings group, and People & access only where the wor
     ["Administration", "Session execution", "Harnesses", "AI Gateway", "Security & privacy"],
   ])
   assert.deepEqual(withDirectory.peopleTabs(), ["Users", "Team members", "Teams", "Roles & permissions", "Single sign-on"])
-  for (const section of ["session-execution", "harnesses", "gateway", "security-privacy"]) {
-    await withDirectory.visit("/settings/" + section, { url: "/settings/" + section, page: "settings-layout" })
-  }
+  await withDirectory.opensSettingsSections({
+    "session-preferences": "Session preferences", "personal-credentials": "Personal credentials", usage: "Usage",
+    "people-and-access": "People & access", connections: "Connections",
+    "session-execution": "Session execution", harnesses: "Harnesses", gateway: "AI Gateway", "security-privacy": "Security & privacy",
+  }, { harnesses: "Coding harnesses" })
   await withDirectory.visit("/settings/connections?provider=onepassword&view=workspace", { url: "/settings/connections?provider=onepassword&view=workspace", page: "settings-layout" })
   await withDirectory.visit("/?slack=connected", { url: "/settings/connections?provider=slack&view=workspace", heading: "Slack" })
 
   const withoutDirectory = await openApp(t, "/settings/people-and-access", { mode: "dev", me: { role: "admin" } })
   await withoutDirectory.settled(() => withoutDirectory.url() === "/settings" && withoutDirectory.headings().includes("Profile"), "People & access falls back to Profile")
+  assert.deepEqual(withoutDirectory.settingsSection(), { menu: ["Profile"], shown: "Profile" })
+  assert.equal(withoutDirectory.window.history.length, 1)
   assert.deepEqual(withoutDirectory.settingsGroups(), [
     ["Personal", "Profile", "Session preferences", "Personal credentials"],
     ["Workspace", "Usage", "Connections"],
