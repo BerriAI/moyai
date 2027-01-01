@@ -1,5 +1,6 @@
 import React from "react"
-import type { OutcomeDetail, OutcomeMetric, OutcomePanel, OutcomePost, OutcomeSummary } from "@moyai/shared"
+import type { OutcomeMetric, OutcomePanel, OutcomePost, OutcomeSummary } from "@moyai/shared"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowLeft, CornerDownRight, Loader2, Pause, Play, Target, Trash2, Zap } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -241,21 +242,18 @@ function Feed({ posts, metrics, onOpenSession, clamp = false }: {
 }
 
 function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => void; onOpenSession: (id: string) => void }) {
-  const [detail, setDetail] = React.useState<OutcomeDetail>()
-  const [error, setError] = React.useState("")
+  const queryClient = useQueryClient()
+  // The outcome beside the bot's chat reads the same entry, so coming from there shows this page at once.
+  const { data: detail, error: loadError, dataUpdatedAt, refetch } = useQuery({ queryKey: ["outcome", id], queryFn: () => api.outcome(id), refetchInterval: 30_000 })
+  const [actionError, setError] = React.useState("")
+  const error = actionError || (loadError ? errorMessage(loadError) : "")
   const [tab, setTab] = React.useState<Tab>("overview")
   const [dashboard, setDashboard] = React.useState<string>()
   const [kind, setKind] = React.useState<OutcomePost["kind"] | "all">("all")
   const [busy, setBusy] = React.useState("")
   const [confirmDelete, setConfirmDelete] = React.useState(false)
-  const load = React.useCallback(async () => {
-    try { setDetail(await api.outcome(id)); setError("") } catch (err) { setError(errorMessage(err)) }
-  }, [id])
-  React.useEffect(() => {
-    void load()
-    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void load() }, 30_000)
-    return () => window.clearInterval(timer)
-  }, [load])
+  // A fresh read clears the last failed action, as it always has.
+  React.useEffect(() => setError(""), [dataUpdatedAt])
 
   if (error && !detail) return <><button className="outcome-back" onClick={onBack}><ArrowLeft size={14} />Back to bots</button><ErrorNotice>{error}</ErrorNotice></>
   if (!detail) return <p className="management-muted" role="status">Loading outcome…</p>
@@ -265,7 +263,12 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
   const current = data.dashboards.find(d => d.id === dashboard) ?? data.dashboards[0]
   const act = async (label: string, action: () => Promise<unknown>) => {
     setBusy(label)
-    try { await action(); await load() } catch (err) { setError(errorMessage(err)) } finally { setBusy("") }
+    try {
+      await action()
+      // The bot's chat shows this outcome's state too.
+      void queryClient.invalidateQueries({ queryKey: outcomesKey })
+      await refetch()
+    } catch (err) { setError(errorMessage(err)) } finally { setBusy("") }
   }
 
   return <>
@@ -303,7 +306,15 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
         <Button variant="ghost" disabled={Boolean(busy)} onClick={() => setConfirmDelete(false)}>Cancel</Button>
         <Button variant="destructive" disabled={Boolean(busy)} onClick={() => void (async () => {
           setBusy("delete")
-          try { await api.deleteOutcome(outcome.id); onBack() } catch (err) { setError(errorMessage(err)); setBusy(""); setConfirmDelete(false) }
+          try {
+            await api.deleteOutcome(outcome.id)
+            // The bot's chat must not offer it from the list it last read, nor from a read of that list that left before the delete.
+            await queryClient.cancelQueries({ queryKey: outcomesKey })
+            queryClient.setQueryData<{ outcomes: OutcomeSummary[] }>(outcomesKey, list => list && { outcomes: list.outcomes.filter(item => item.id !== outcome.id) })
+            onBack()
+            // Going back in the browser must not show its numbers and buttons again from what was read before.
+            queryClient.removeQueries({ queryKey: ["outcome", outcome.id] })
+          } catch (err) { setError(errorMessage(err)); setBusy(""); setConfirmDelete(false) }
         })()}>
           {busy === "delete" ? "Deleting…" : "Delete outcome"}
         </Button>
@@ -391,13 +402,11 @@ export function OutcomeDetailPanel({ id, onBack, onOpenSession }: { id: string; 
   </div></div>
 }
 
+export const outcomesKey = ["outcomes"]
+const noOutcomes: OutcomeSummary[] = []
+/** The signed-in person's outcomes, kept between visits and read again on each one. Nothing is read without an account. */
 export function useOutcomes(accountId: string | undefined) {
-  const [outcomes, setOutcomes] = React.useState<OutcomeSummary[]>()
-  const [error, setError] = React.useState("")
-  const load = React.useCallback(async () => {
-    if (!accountId) { setOutcomes([]); return }
-    try { setOutcomes((await api.listOutcomes()).outcomes); setError("") } catch (err) { setError(errorMessage(err)) }
-  }, [accountId])
-  React.useEffect(() => { void load() }, [load])
-  return { outcomes, error, reload: load }
+  const { data, error, refetch } = useQuery({ queryKey: outcomesKey, queryFn: () => api.listOutcomes(), enabled: Boolean(accountId) })
+  const reload = React.useCallback(async () => { if (accountId) await refetch() }, [accountId, refetch])
+  return { outcomes: accountId ? data?.outcomes : noOutcomes, error: error ? errorMessage(error) : "", reload }
 }

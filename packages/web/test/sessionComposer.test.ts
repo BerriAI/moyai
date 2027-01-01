@@ -60,6 +60,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false, tra
   await server.ssrLoadModule("/components/ArtifactPanel.tsx")
   await server.ssrLoadModule("/components/PullRequestPanel.tsx")
   const { BotsHome, BotSidebar } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
+  const { OutcomeDetailPanel } = await server.ssrLoadModule("/components/OutcomesPanel.tsx") as typeof import("../src/components/OutcomesPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
   const { SessionExecutionSettings } = await server.ssrLoadModule("/components/SessionExecutionSettings.tsx") as typeof import("../src/components/SessionExecutionSettings")
   const { GitHubAccess } = await server.ssrLoadModule("/components/GitHubAccess.tsx") as typeof import("../src/components/GitHubAccess")
@@ -104,6 +105,9 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false, tra
     React.createElement(BotsHome, { accountId: "alex", sessions: [], toolsEnabled: true, onOpenSession: noop, ...props })))))
   const renderBotSidebar = (props: Partial<React.ComponentProps<typeof BotSidebar>> = {}) => act(async () => root.render(React.createElement(AccountQueries, null, React.createElement(MemoryRouter, null,
     React.createElement(BotSidebar, { accountId: "alex", botId: "scout", inChat: true, sessions: [], onOpenSession: noop, children: null, ...props })))))
+  // `id` undefined leaves the page, keeping what the account has read.
+  const renderOutcomePage = (id?: string) => act(async () => root.render(React.createElement(AccountQueries, null, React.createElement(MemoryRouter, null,
+    id && React.createElement(OutcomeDetailPanel, { id, onBack: noop, onOpenSession: noop })))))
   const renderProfiles = (props: Partial<React.ComponentProps<typeof ProfilesSettings>> = {}) => act(() => root.render(
     React.createElement(ProfilesSettings, {
       profiles: {}, loadError: "", onChanged: noop, onRetry: noop, harnesses: [], models: [], modelsError: "", ...props,
@@ -190,7 +194,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false, tra
       ...props,
     }))))
   }
-  return { show, window, container, form, render, loadTranscript, preloadPromptInput, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
+  return { show, window, container, form, render, loadTranscript, preloadPromptInput, renderBots, renderBotSidebar, renderOutcomePage, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -675,6 +679,43 @@ test("a long conversation ends up with its whole history in order, after drawing
   await render(false, session, [], undefined, [], { timeline })
   const shown = [...container.querySelectorAll(".transcript .message")].map(message => message.textContent!.match(/Message \d+\./)![0])
   assert.deepEqual(shown, events.map(event => event.payload.text))
+})
+
+test("history arriving above keeps the reader's place when the page has moved the conversation in the meantime", async t => {
+  const { window, container, render, createSessionTimeline } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "long-place", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 40 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  // Each step of earlier history is held here, so the test can act between two of them.
+  const steps: (() => void)[] = []
+  t.mock.method(React, "startTransition", (step: () => void) => { steps.push(step) })
+  // Every row is 100 tall. The conversation's box sits 200 from the top of the window until the page moves it.
+  let boxTop = 200
+  const viewport = () => container.querySelector<HTMLElement>(".transcript")!
+  t.mock.method(window.Element.prototype, "getBoundingClientRect", function (this: Element) {
+    if (this === viewport()) return { top: boxTop }
+    const rows = [...(this.parentElement?.children ?? [])]
+    return { top: boxTop + rows.indexOf(this) * 100 - viewport().scrollTop }
+  })
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot() })
+  const drawn = () => container.querySelectorAll(".transcript-body > *").length
+  const latest = drawn()
+  assert.ok(steps.length === 1 && latest < events.length, "earlier history is still to come")
+  // The reader scrolls up, away from the latest message.
+  Object.defineProperties(viewport(), { scrollHeight: { value: 5000 }, clientHeight: { value: 600 } })
+  viewport().scrollTop = 1000
+  await act(() => viewport().dispatchEvent(new window.Event("scroll")))
+  // Something above the conversation closes and it moves up by 40. Nothing in it is drawn again.
+  boxTop -= 40
+  await act(() => steps.shift()!())
+  const added = drawn() - latest
+  assert.ok(added > 0)
+  assert.equal(viewport().scrollTop, 1000 + added * 100)
 })
 
 test("a reply streaming in is drawn in parts, leaves the rows above it alone, and ends as one parsed reply", async t => {
@@ -2457,6 +2498,49 @@ test("opening an unstarted backlog task shows its full draft and starts it only 
   assert.equal(banner(), null)
 })
 
+test("a suggested next step sends in this session or starts a new one with one click", async t => {
+  const now = "2026-12-17T10:00:00Z"
+  const session = SessionSchema.parse({
+    id: "next-session", userId: "alex", title: "Add a retry budget", harnessId: "claude-code",
+    modelId: "test-model", blueprintId: "portable-default", createdAt: now, updatedAt: now, lastActiveAt: now,
+    nextSteps: ["Add tests", "Write the docs"],
+  })
+  const { container, render, submit } = await sessionView(t)
+  const queue = t.mock.fn(async (_prompt: string, _from: Session) => {})
+  const steps = () => container.querySelector('[aria-label="Suggested next steps"]')
+  const step = (label: string) => [...steps()!.querySelectorAll("button")].find(button => (button.getAttribute("aria-label") ?? button.textContent) === label)!
+  // Without a way to start a session, or with none suggested, nothing is offered.
+  await render(false, session)
+  assert.equal(steps(), null)
+  await render(false, { ...session, nextSteps: null }, [], undefined, [], { onQueueSession: queue })
+  assert.equal(steps(), null)
+  await render(false, session, [], undefined, [], { onQueueSession: queue })
+  assert.deepEqual([...steps()!.querySelectorAll(".next-step")].map(chip => chip.textContent), ["Add tests", "Write the docs"])
+
+  await act(async () => step('Start "Write the docs" as a new session').click())
+  assert.deepEqual(queue.mock.calls.map(call => [call.arguments[0], call.arguments[1].id]), [["Write the docs", "next-session"]])
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(steps()!.textContent!, /Write the docsStarted as a new session/)
+
+  await act(async () => step("Add tests").click())
+  assert.deepEqual(submit.mock.calls.map(call => call.arguments.slice(0, 2)), [["Add tests", []]])
+  assert.equal(queue.mock.callCount(), 1)
+  // A refresh hands over a new array with the same steps, and the started one stays started.
+  await render(false, { ...session, nextSteps: [...session.nextSteps!] }, [], undefined, [], { onQueueSession: queue })
+  assert.match(steps()!.textContent!, /Write the docsStarted as a new session/)
+  // A session that asks before tools, or runs as a bot, only sends here: a new session would do neither.
+  for (const extra of [{ permissionMode: "ask" as const }, { botId: "scout" }]) {
+    await render(false, { ...session, id: `next-${Object.keys(extra)[0]}`, ...extra }, [], undefined, [], { onQueueSession: queue })
+    assert.deepEqual([...steps()!.querySelectorAll("button")].map(button => button.textContent), ["Add tests", "Write the docs"])
+  }
+  // A checkpoint in progress refuses a send, from a chip as from the composer.
+  await render(false, { ...session, id: "next-saving", status: "checkpointing" }, [], undefined, [], { onQueueSession: queue })
+  assert.equal(step("Add tests").disabled, true)
+  // While the agent works, the suggestions step aside.
+  await render(false, { ...session, status: "running" }, [], undefined, [], { onQueueSession: queue })
+  assert.equal(steps(), null)
+})
+
 function computerHarness(id: string): HarnessEntry {
   return HarnessEntrySchema.parse({ id, slug: id, name: id, version: "1", command: id, capabilities: { supportsComputerUse: true } })
 }
@@ -3689,6 +3773,259 @@ test("Bots opens the last bot, and with none yet a ready-made one starts with it
   assert.deepEqual(created.map(({ name, visibility, incognito, description, mcpAccess }) => [name, visibility, incognito, description, mcpAccess]), [["Support Bot", "private", false, undefined, []]])
   assert.equal(opened.length, 1)
   assert.match(JSON.stringify(opened[0]), /chat-made.*Answer support questions in Slack/)
+})
+
+test("Bots opens a chat the session list holds at once, before the bot list arrives and without asking for the chat", async t => {
+  const { bot, chat } = botChat()
+  const second = { ...bot, id: "second", name: "Second" }
+  const requests: string[] = []
+  let arrive!: () => void
+  const arrived = new Promise<void>(resolve => { arrive = resolve })
+  let refuse = false
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    requests.push(`${init?.method ?? "GET"} ${path}`)
+    const asked = /^\/api\/bots\/(\w+)\/chat$/.exec(path)
+    if (asked) return refuse ? Response.json({ error: "Try again later" }, { status: 503 }) : Response.json({ session: { id: `made-${asked[1]}` } })
+    await arrived
+    return Response.json({ bots: [bot, second] })
+  })
+  const { window, container, renderBots, renderBotSidebar } = await sessionView(t)
+  window.localStorage.setItem("moyai.last-bot", "second")
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: window.localStorage })
+  t.after(() => { Reflect.deleteProperty(globalThis, "localStorage") })
+  const opened: unknown[] = []
+  const onOpenSession = (id: string, options?: object) => { opened.push([id, options]) }
+  const sessions = [{ ...chat("alex"), id: "first-chat" }, { ...chat("alex"), id: "second-chat", botId: "second", title: "Second" }]
+  await renderBots({ sessions, onOpenSession })
+  assert.deepEqual(opened, [["second-chat", { replace: true }]], "opened while the bot list is still on its way")
+  arrive()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.deepEqual(requests, ["GET /api/bots"])
+  assert.equal(opened.length, 1, "the list arriving does not open it again")
+
+  // Coming back to Bots has the list from the last visit, and chooses from it as before.
+  window.localStorage.removeItem("moyai.last-bot")
+  await renderBotSidebar({ sessions })
+  opened.length = 0
+  await renderBots({ sessions, onOpenSession })
+  assert.deepEqual(opened, [["first-chat", { replace: true }]])
+  assert.deepEqual(requests, ["GET /api/bots"], "read moments ago, so not read again")
+
+  // A chat the list does not hold is still asked for.
+  await renderBotSidebar({ sessions })
+  opened.length = 0
+  await renderBots({ sessions: [sessions[1]], onOpenSession })
+  assert.deepEqual(opened, [["made-scout", { replace: true }]])
+  assert.deepEqual(requests.slice(1), ["POST /api/bots/scout/chat"])
+
+  // A chat that could not be opened is tried again on Retry, though the list it reads again is the same one.
+  await renderBotSidebar({ sessions })
+  opened.length = 0
+  refuse = true
+  await renderBots({ sessions: [], onOpenSession })
+  assert.match(container.textContent, /Try again later.*Retry/)
+  assert.deepEqual(opened, [])
+  refuse = false
+  await clickButton(container, "Retry")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.deepEqual(opened, [["made-scout", { replace: true }]])
+})
+
+test("the left bar opens a listed chat without a request, and one list serves the chat, its outcome and the left bar", async t => {
+  const { bot, chat } = botChat()
+  const requests: string[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    requests.push(`${init?.method ?? "GET"} ${path}`)
+    if (path === "/api/sharing-groups") return Response.json(sharingGroups)
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path.endsWith("/chat")) return Response.json({ session: { id: "made" } })
+    if (path.endsWith("/slack")) return Response.json({ available: false })
+    return Response.json({ outcomes: [] })
+  })
+  const { container, render, renderBotSidebar } = await sessionView(t)
+  const opened: string[] = []
+  await renderBotSidebar({ sessions: [chat("alex")], onOpenSession: id => opened.push(id) })
+  await clickButton(container, "Scout")
+  assert.deepEqual(opened, ["alex"])
+  assert.deepEqual(requests, ["GET /api/bots"])
+
+  await render(false, chat("alex"))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.deepEqual(requests.filter(request => request === "GET /api/bots" || request === "GET /api/outcomes"), ["GET /api/bots", "GET /api/outcomes"])
+  assert.deepEqual(requests.filter(request => request.startsWith("POST")), [], "its title is its bot's name, so there is nothing to ask for")
+})
+
+test("a chat opened without asking for it asks once when its bot was renamed, and never for a title edited by hand", async t => {
+  const { bot, chat } = botChat()
+  const requests: string[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (init?.method) requests.push(`${init.method} ${path}`)
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path.endsWith("/chat")) return Response.json({ session: chat("alex") })
+    return Response.json({ outcomes: [], available: false })
+  })
+  const { render } = await sessionView(t)
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  await render(false, { ...chat("alex"), title: "An older name", titleEdited: true })
+  await settle()
+  assert.deepEqual(requests, [])
+  await render(false, { ...chat("sam"), title: "An older name", sharedBy: "alex" })
+  await settle()
+  assert.deepEqual(requests, [], "someone else's chat is not this person's to rename")
+  await render(false, { ...chat("alex"), title: "An older name" })
+  await settle()
+  await render(false, { ...chat("alex"), title: "An older name", status: "running" })
+  await settle()
+  assert.deepEqual(requests, ["POST /api/bots/scout/chat"])
+})
+
+test("Bots stops opening a bot once its old chat has itself read a list that has it archived or gone", async t => {
+  const { bot, chat } = botChat()
+  let bots: object[] = [{ ...bot, enabled: false }]
+  let reads = 0
+  let failing = false
+  let held: Promise<void> | undefined
+  // Answers for the coming reads, ahead of `bots`.
+  const queued: object[][] = []
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path !== "/api/bots") return Response.json({ outcomes: [], available: false })
+    reads++
+    const answer = failing ? Response.json({ error: "List unavailable" }, { status: 500 }) : Response.json({ bots: queued.shift() ?? bots })
+    await held
+    return answer
+  })
+  const { window, container, render, renderBotSidebar } = await sessionView(t)
+  const stored = () => window.localStorage.getItem("moyai.last-bot")
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  window.localStorage.setItem("moyai.last-bot", "scout")
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: window.localStorage })
+  t.after(() => { Reflect.deleteProperty(globalThis, "localStorage") })
+  await render(false, chat("alex"))
+  assert.equal(stored(), null)
+
+  bots = [bot]
+  await act(async () => { window.dispatchEvent(new window.Event("moyai:bots-updated")) })
+  assert.equal(stored(), "scout", "a restored bot is where Bots opens again")
+  bots = []
+  await act(async () => { window.dispatchEvent(new window.Event("moyai:bots-updated")) })
+  await settle()
+  assert.equal(stored(), null)
+
+  // A list read before the chat opened may be older than its bot: here the bot comes back moments after the left bar's read.
+  await renderBotSidebar()
+  window.localStorage.setItem("moyai.last-bot", "scout")
+  bots = [bot]
+  reads = 0
+  await render(false, chat("alex"))
+  await settle()
+  assert.equal(reads, 1, "read again before the chat calls its bot gone")
+  assert.match(container.textContent, /What should Scout do\?/)
+  assert.equal(stored(), "scout")
+
+  // A read that fails says nothing about the bot.
+  await renderBotSidebar()
+  bots = []
+  await act(async () => { window.dispatchEvent(new window.Event("moyai:bots-updated")) })
+  window.localStorage.setItem("moyai.last-bot", "scout")
+  failing = true
+  reads = 0
+  await render(false, { ...chat("alex"), id: "later" })
+  await settle()
+  assert.equal(reads, 1)
+  assert.equal(stored(), "scout")
+  failing = false
+
+  // Nor does a read that was already on its way when the chat opened: it left before the bot came back.
+  await renderBotSidebar()
+  let arrive!: () => void
+  held = new Promise(resolve => { arrive = resolve })
+  await act(async () => { window.dispatchEvent(new window.Event("moyai:bots-updated")) })
+  bots = [bot]
+  reads = 0
+  await render(false, { ...chat("alex"), id: "latest" })
+  held = undefined
+  arrive()
+  await settle()
+  assert.match(container.textContent, /What should Scout do\?/)
+  assert.equal(stored(), "scout")
+
+  // Having read the list itself earlier, for the bot's settings, does not make a later list the chat's own.
+  await clickButton(container, "Settings")
+  await settle()
+  queued.push([])
+  reads = 0
+  await act(async () => { window.dispatchEvent(new window.Event("moyai:bots-updated")) })
+  await settle()
+  assert.equal(reads, 2, "the list that left the bot out, then the chat's own")
+  assert.equal(stored(), "scout")
+})
+
+test("an outcome's page shows what was last read while it reads again, but never a deleted outcome", async t => {
+  const { bot, chat } = botChat()
+  let held: Promise<void> | undefined
+  let listHeld: Promise<void> | undefined
+  let reads = 0
+  let deleted = false
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (init?.method === "DELETE") { deleted = true; return Response.json({ ok: true }) }
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path === "/api/outcomes") {
+      // The answer is the list as it was when the read left.
+      const outcomes = deleted ? [] : [{ ...outcomeOf(bot), botName: bot.name, primary: null, lastPostAt: null }]
+      await listHeld
+      return Response.json({ outcomes })
+    }
+    if (path !== "/api/outcomes/goal") return Response.json({ available: false, automations: [] })
+    reads++
+    await held
+    return deleted ? Response.json({ error: "Outcome not found" }, { status: 404 })
+      : Response.json({ outcome: outcomeOf(bot), botName: bot.name, sessions: [], nextRunAt: null, feed: [], data: { dashboards: [], metrics: [] } })
+  })
+  const { container, render, renderOutcomePage } = await sessionView(t)
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  const offered = () => [...container.querySelectorAll("button")].some(item => item.textContent === "Outcome")
+  await renderOutcomePage("goal")
+  assert.match(container.textContent, /Support questions answered per day/)
+  await renderOutcomePage()
+  assert.equal(container.textContent, "")
+  let arrive!: () => void
+  held = new Promise(resolve => { arrive = resolve })
+  await renderOutcomePage("goal")
+  assert.match(container.textContent, /Support questions answered per day/)
+  assert.doesNotMatch(container.textContent, /Loading outcome/)
+  assert.equal(reads, 2)
+  held = undefined
+  arrive()
+  await settle()
+
+  // The bot's chat offers the outcome, and a turn ending sends a read of the list that is slow to answer.
+  await render(false, { ...chat("alex"), status: "running" })
+  await settle()
+  assert.equal(offered(), true)
+  let listArrives!: () => void
+  listHeld = new Promise(resolve => { listArrives = resolve })
+  await render(false, chat("alex"))
+
+  await renderOutcomePage("goal")
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Delete outcome"]')!.click())
+  await clickButton(document.querySelector('[role="dialog"]')!, "Delete outcome")
+  assert.equal(deleted, true)
+  await renderOutcomePage()
+  // The browser's Back button returns to the page of the outcome that is gone.
+  await renderOutcomePage("goal")
+  await settle()
+  assert.doesNotMatch(container.textContent, /Support questions answered per day/)
+  assert.match(container.textContent, /Outcome not found/)
+
+  // The slow read answers now with the list from before the delete. The chat does not offer the outcome again,
+  // even before its own next read of the list has answered.
+  listHeld = undefined
+  listArrives()
+  await settle()
+  listHeld = new Promise(() => {})
+  await render(false, chat("alex"))
+  await settle()
+  assert.equal(offered(), false)
 })
 
 test("a new bot shared with specific people adds each one, and trying again doesn't make a second bot", async t => {
