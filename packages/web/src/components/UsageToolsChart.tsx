@@ -29,9 +29,11 @@ export function UsageToolsChart({ rows, daily, kind }: {
   daily: UsageAnalyticsToolDailyPoint[]
   kind: UsageToolKind
 }) {
-  const [hovered, setHovered] = useState<number | null>(null)
+  const [hoveredIndex, setHovered] = useState<number | null>(null)
   const { series, hasOther, days, maxTotal } = usageToolChart(rows, daily, kind)
   if (rows.length === 0 || days.length === 0) return null
+  // The range can shrink while a day of the old, longer one is still hovered.
+  const hovered = hoveredIndex !== null && hoveredIndex < days.length ? hoveredIndex : null
 
   const mcp = kind === "mcp"
   const noun = mcp ? "MCP servers" : "skills"

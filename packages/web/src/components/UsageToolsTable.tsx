@@ -3,7 +3,7 @@ import type { UsageAnalyticsToolRow } from "@moyai/shared"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
 import liteLLMWhite from "../assets/litellm-logo-white.png"
 import moyaiMark from "../assets/moyai-mark.png"
-import { monogram, usageToolLogo, type UsageToolKind } from "../usageTools"
+import { filterUsageTools, monogram, usageToolLogo, type UsageToolKind } from "../usageTools"
 import { EmptyState } from "./ManagementUI"
 import { ConnectorIcon } from "./Mention"
 
@@ -22,8 +22,10 @@ export function ToolLogo({ row, kind, size = LOGO_SIZE }: { row: UsageAnalyticsT
 }
 
 /** MCP servers or skills, most used first. */
-export function UsageToolsTable({ rows, kind, icon, note }: {
+export function UsageToolsTable({ rows, search, kind, icon, note }: {
+  /** Every row of the period. `search` narrows what is listed. */
   rows: UsageAnalyticsToolRow[]
+  search: string
   kind: UsageToolKind
   icon: LucideIcon
   note: string
@@ -34,7 +36,15 @@ export function UsageToolsTable({ rows, kind, icon, note }: {
     title={mcp ? "No MCP tool calls in this period" : "No skill loads in this period"}
     description={note}
   />
-  const top = Math.max(...rows.map(row => row.callsCount))
+  const all = rows
+  rows = filterUsageTools(all, search)
+  if (rows.length === 0) return <EmptyState
+    icon={icon}
+    title={mcp ? "No MCP servers match your search" : "No skills match your search"}
+    description={`${all.length.toLocaleString("en-US")} ${mcp ? "MCP servers" : "skills"} were used in this period. Clear the search to see them.`}
+  />
+  const top = Math.max(...all.map(row => row.callsCount))
+  const rank = new Map(all.map((row, index) => [row.key, index + 1]))
   return (
     <>
       <div className="an-table-scroll">
@@ -50,11 +60,11 @@ export function UsageToolsTable({ rows, kind, icon, note }: {
             </tr>
           </thead>
           <tbody>
-            {rows.map((row, index) => (
+            {rows.map(row => (
               <tr key={row.key}>
                 <td>
                   <div className="an-tool-cell">
-                    <span className="an-tool-rank">{index + 1}</span>
+                    <span className="an-tool-rank">{rank.get(row.key)}</span>
                     <span className="an-tool-logo"><ToolLogo row={row} kind={kind} /></span>
                     <span className="an-tool-name">{row.name}</span>
                     {row.source === "builtin" && <span className="an-area-pill">Built in</span>}

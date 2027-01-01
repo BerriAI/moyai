@@ -318,7 +318,8 @@ export interface Store {
   listPublications(sessionIds: string[]): Promise<Pick<SessionEvent, "sessionId" | "kind" | "payload">[]>
   /**
    * How often each of these sessions called each tool and loaded each skill on each day since `since`.
-   * Days are in `timeZone`, a valid IANA zone. Copied transcripts are not counted.
+   * Days are in `timeZone`, a valid IANA zone. A call counts once, on the day and under the name
+   * it was first stored with. Copied transcripts are not counted.
    */
   countToolUse(sessionIds: string[], since: Date, timeZone: string): Promise<ToolUseCount[]>
   latestAnswers(sessionIds: string[]): Promise<Map<string, string>>
@@ -1824,15 +1825,20 @@ export class PostgresStore implements Store {
 
   async countToolUse(sessionIds: string[], since: Date, timeZone: string) {
     if (!sessionIds.length) return []
-    // A tool call is stored again when its details update, so count call IDs, not events.
+    // A tool call is stored again when its details update, possibly on a later day or under a new
+    // name. Its first event decides the day and the name, so it counts once.
     const { rows } = await this.db.execute<ToolUseCount>(sql`
-      SELECT session_id AS "sessionId", kind, payload->>'name' AS name,
-        to_char(created_at AT TIME ZONE ${timeZone}, 'YYYY-MM-DD') AS day,
-        count(DISTINCT COALESCE(payload->>'callId', id))::int AS count
-      FROM session_events WHERE session_id = ANY(${sql.param(sessionIds)}::text[])
-        AND kind IN ('tool_call', 'skill_loaded') AND payload->>'name' IS NOT NULL
-        AND payload->'sourceRunId' IS NULL AND created_at >= ${since.toISOString()}::timestamptz
-      GROUP BY session_id, kind, payload->>'name', day`)
+      SELECT "sessionId", kind, name, to_char(created_at AT TIME ZONE ${timeZone}, 'YYYY-MM-DD') AS day, count(*)::int AS count
+      FROM (
+        SELECT DISTINCT ON (session_id, kind, COALESCE(payload->>'callId', id))
+          session_id AS "sessionId", kind, payload->>'name' AS name, created_at
+        FROM session_events WHERE session_id = ANY(${sql.param(sessionIds)}::text[])
+          AND kind IN ('tool_call', 'skill_loaded') AND payload->>'name' IS NOT NULL
+          AND payload->'sourceRunId' IS NULL
+        ORDER BY session_id, kind, COALESCE(payload->>'callId', id), seq
+      ) first_events
+      WHERE created_at >= ${since.toISOString()}::timestamptz
+      GROUP BY "sessionId", kind, name, day`)
     return rows.map(row => ({ ...row, count: Number(row.count) }))
   }
 
@@ -2696,20 +2702,27 @@ export class MemoryStore implements Store {
       .map(({ sessionId, kind, payload }) => ({ sessionId, kind, payload }))
   }
   async countToolUse(sessionIds: string[], since: Date, timeZone: string) {
-    const calls = new Map<string, ToolUseCount & { ids: Set<string> }>()
+    const counts = new Map<string, ToolUseCount>()
     const dayOf = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
-    for (const sessionId of new Set(sessionIds)) for (const event of this.events.get(sessionId) ?? []) {
-      const { kind, payload } = event
-      if ((kind !== "tool_call" && kind !== "skill_loaded") || typeof payload.name !== "string" || payload.sourceRunId !== undefined) continue
-      const at = new Date(event.createdAt)
-      if (at < since) continue
-      const day = dayOf.format(at)
-      const key = JSON.stringify([sessionId, kind, payload.name, day])
-      const entry = calls.get(key) ?? { sessionId, kind, name: payload.name, day, count: 0, ids: new Set<string>() }
-      entry.ids.add(typeof payload.callId === "string" ? payload.callId : event.id)
-      calls.set(key, entry)
+    for (const sessionId of new Set(sessionIds)) {
+      // A call counts once, on the day and under the name of its first event.
+      const seen = new Set<string>()
+      for (const event of this.events.get(sessionId) ?? []) {
+        const { kind, payload } = event
+        if ((kind !== "tool_call" && kind !== "skill_loaded") || typeof payload.name !== "string" || payload.sourceRunId !== undefined) continue
+        const call = JSON.stringify([kind, typeof payload.callId === "string" ? payload.callId : event.id])
+        if (seen.has(call)) continue
+        seen.add(call)
+        const at = new Date(event.createdAt)
+        if (at < since) continue
+        const day = dayOf.format(at)
+        const key = JSON.stringify([sessionId, kind, payload.name, day])
+        const entry = counts.get(key) ?? { sessionId, kind, name: payload.name, day, count: 0 }
+        entry.count += 1
+        counts.set(key, entry)
+      }
     }
-    return [...calls.values()].map(({ ids, ...row }) => ({ ...row, count: ids.size }))
+    return [...counts.values()]
   }
   async latestAnswers(sessionIds: string[]) {
     const answers = new Map<string, string>()

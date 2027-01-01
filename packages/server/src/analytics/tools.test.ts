@@ -130,6 +130,17 @@ describe("rankToolUse", () => {
     ])
   })
 
+  it("counts skills and servers whose names are inherited object properties", () => {
+    const ranked = rankToolUse([
+      { sessionId: "s", kind: "skill_loaded", name: "constructor", day: "2026-04-01", count: 2 },
+      { sessionId: "s", kind: "skill_loaded", name: "constructor", day: "2026-04-01", count: 1 },
+      { sessionId: "s", kind: "tool_call", name: "mcp__litellm__toString-run", day: "2026-04-01", count: 4 },
+    ], new Map([["s", "user-1"]]), ["2026-04-01"])
+    assert.deepEqual(ranked.daily[0].skillLoads, { constructor: 3 })
+    assert.deepEqual(ranked.daily[0].mcpCalls, { tostring: 4 })
+    assert.equal(ranked.skills[0].callsCount, 3)
+  })
+
   it("keeps a connector apart from a built-in server of the same name", () => {
     const ranked = rankToolUse([
       { sessionId: "s", kind: "tool_call", name: "mcp__litellm__slack-post_message", day: "2026-04-01", count: 3 },

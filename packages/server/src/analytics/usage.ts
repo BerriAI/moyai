@@ -702,17 +702,14 @@ export class UsageAnalyticsService {
    * grouped with the same list. Only the names are stored.
    */
   private async hyphenatedMcpPrefixes(servers: GatewayMcpServer[]): Promise<string[]> {
-    try {
-      const saved = (await this.store.getSetting(MCP_PREFIXES_KEY))?.value.prefixes
-      const known = Array.isArray(saved) ? saved.filter((prefix): prefix is string => typeof prefix === "string") : []
-      const added = hyphenatedPrefixes(servers).filter(prefix => !known.includes(prefix))
-      if (!added.length) return known
-      const all = [...known, ...added].slice(-MCP_PREFIXES_LIMIT)
-      await this.store.putSetting(MCP_PREFIXES_KEY, { prefixes: all })
-      return all
-    } catch {
-      return hyphenatedPrefixes(servers)
-    }
+    const saved = (await this.store.getSetting(MCP_PREFIXES_KEY).catch(() => null))?.value.prefixes
+    const known = Array.isArray(saved) ? saved.filter((prefix): prefix is string => typeof prefix === "string") : []
+    const added = hyphenatedPrefixes(servers).filter(prefix => !known.includes(prefix))
+    if (!added.length) return known
+    const all = [...known, ...added].slice(-MCP_PREFIXES_LIMIT)
+    // A failed save only delays sharing the new names. This response still uses the shared list.
+    await this.store.putSetting(MCP_PREFIXES_KEY, { prefixes: all }).catch(() => {})
+    return all
   }
 
   private isMoyaiLog(entry: GatewaySpendEntry): boolean {

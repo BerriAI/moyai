@@ -41,7 +41,8 @@ export function filterUsageTools(rows: UsageAnalyticsToolRow[], search: string):
 
 /** How many MCP servers or skills get their own colour in the daily chart. The rest fold into "Other". */
 export const USAGE_TOOL_SERIES_LIMIT = 6
-export const USAGE_TOOL_OTHER = "other"
+/** The combined "Other" series. Empty, so it can never equal a real server or skill key. */
+export const USAGE_TOOL_OTHER = ""
 
 export interface UsageToolChartDay {
   date: string
@@ -65,11 +66,12 @@ export function usageToolChart(
   const own = new Set(series.map(row => row.key))
   let hasOther = false
   const days = daily.map(point => {
-    const counts = kind === "mcp" ? point.mcpCalls : point.skillLoads
-    const total = Object.values(counts).reduce((sum, value) => sum + value, 0)
-    const other = Object.entries(counts).reduce((sum, [key, value]) => own.has(key) ? sum : sum + value, 0)
+    // Entries, not lookups: a skill may be named `constructor`.
+    const counts = new Map(Object.entries(kind === "mcp" ? point.mcpCalls : point.skillLoads))
+    const total = [...counts.values()].reduce((sum, value) => sum + value, 0)
+    const other = [...counts].reduce((sum, [key, value]) => own.has(key) ? sum : sum + value, 0)
     if (other > 0) hasOther = true
-    const segments = series.map(row => ({ key: row.key, value: counts[row.key] ?? 0 }))
+    const segments = series.map(row => ({ key: row.key, value: counts.get(row.key) ?? 0 }))
     if (other > 0) segments.push({ key: USAGE_TOOL_OTHER, value: other })
     return { date: point.date, total, toDate: kind === "mcp" ? point.mcpsToDate : point.skillsToDate, segments: segments.filter(segment => segment.value > 0) }
   })

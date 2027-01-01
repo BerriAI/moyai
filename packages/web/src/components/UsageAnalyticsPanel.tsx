@@ -33,7 +33,6 @@ import { EmptyState, ErrorNotice, PanelHeader, SearchField } from "./ManagementU
 import { HarnessLogo } from "./HarnessLogo"
 import { UsageToolsChart } from "./UsageToolsChart"
 import { UsageToolsTable } from "./UsageToolsTable"
-import { filterUsageTools } from "../usageTools"
 import "./management.css"
 import "./analytics.css"
 
@@ -1017,7 +1016,8 @@ export default function UsageAnalyticsPanel({
               {tab === "mcps" && <UsageToolsChart rows={data.mcps} daily={data.toolsDaily} kind="mcp" />}
               {tab === "mcps" && (
                 <UsageToolsTable
-                  rows={filterUsageTools(data.mcps, search)}
+                  rows={data.mcps}
+                  search={search}
                   kind="mcp"
                   icon={Plug}
                   note="MCP tool calls made in this period, grouped by server."
@@ -1027,7 +1027,8 @@ export default function UsageAnalyticsPanel({
               {tab === "skills" && <UsageToolsChart rows={data.skills} daily={data.toolsDaily} kind="skill" />}
               {tab === "skills" && (
                 <UsageToolsTable
-                  rows={filterUsageTools(data.skills, search)}
+                  rows={data.skills}
+                  search={search}
                   kind="skill"
                   icon={BookOpen}
                   note="Skills Hub loads in this period, from the tool or the composer. Counting began when this view shipped, and built-in skills are not counted."

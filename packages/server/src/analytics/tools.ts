@@ -106,7 +106,8 @@ export function rankToolUse(
 ): { mcps: UsageAnalyticsToolRow[]; skills: UsageAnalyticsToolRow[]; daily: UsageAnalyticsToolDailyPoint[] } {
   const mcps = new Map<string, Bucket>()
   const skills = new Map<string, Bucket>()
-  const days = new Map(dateKeys.map(date => [date, { mcpCalls: {} as Record<string, number>, skillLoads: {} as Record<string, number> }]))
+  // Maps, not objects: a skill may be named `constructor`.
+  const days = new Map(dateKeys.map(date => [date, { mcpCalls: new Map<string, number>(), skillLoads: new Map<string, number>() }]))
   for (const { sessionId, kind, name, day, count } of counts) {
     const userId = userBySession.get(sessionId)
     const point = days.get(day)
@@ -124,15 +125,21 @@ export function rankToolUse(
     bucket.users.add(userId)
     into.set(key, bucket)
     const perDay = server ? point.mcpCalls : point.skillLoads
-    perDay[key] = (perDay[key] ?? 0) + count
+    perDay.set(key, (perDay.get(key) ?? 0) + count)
   }
   const seenMcps = new Set<string>()
   const seenSkills = new Set<string>()
   const daily = dateKeys.map(date => {
     const point = days.get(date)!
-    for (const key of Object.keys(point.mcpCalls)) seenMcps.add(key)
-    for (const key of Object.keys(point.skillLoads)) seenSkills.add(key)
-    return { date, ...point, mcpsToDate: seenMcps.size, skillsToDate: seenSkills.size }
+    for (const key of point.mcpCalls.keys()) seenMcps.add(key)
+    for (const key of point.skillLoads.keys()) seenSkills.add(key)
+    return {
+      date,
+      mcpCalls: Object.fromEntries(point.mcpCalls),
+      skillLoads: Object.fromEntries(point.skillLoads),
+      mcpsToDate: seenMcps.size,
+      skillsToDate: seenSkills.size,
+    }
   })
   return { mcps: ranked(mcps.values()), skills: ranked(skills.values()), daily }
 }

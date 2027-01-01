@@ -51,7 +51,7 @@ test("the daily chart keeps the busiest rows as series and folds the rest into O
   assert.equal(chart.maxTotal, 11)
   assert.deepEqual(chart.days, [
     { date: "2026-04-01", total: 0, toDate: 0, segments: [] },
-    { date: "2026-04-02", total: 11, toDate: 4, segments: [{ key: "a", value: 5 }, { key: "b", value: 2 }, { key: "other", value: 4 }] },
+    { date: "2026-04-02", total: 11, toDate: 4, segments: [{ key: "a", value: 5 }, { key: "b", value: 2 }, { key: "", value: 4 }] },
   ])
   const skills = usageToolChart(rows.slice(0, 2), [day("2026-04-02", { b: 2 }, 1)], "skill")
   assert.deepEqual(skills.days, [{ date: "2026-04-02", total: 9, toDate: 1, segments: [{ key: "a", value: 9 }] }])
@@ -60,4 +60,13 @@ test("the daily chart keeps the busiest rows as series and folds the rest into O
 
 test("axis maximums are round and split into four whole steps", () => {
   assert.deepEqual([0, 3, 4, 5, 11, 37, 80, 444, 1200].map(niceAxisMax), [4, 4, 4, 8, 12, 40, 80, 600, 1200])
+})
+
+test("a row named other or constructor keeps its own series, apart from the combined Other", () => {
+  const rows = ["other", "constructor", "c", "d", "e", "f", "g"].map(id => row(id))
+  const day = { date: "2026-04-02", mcpCalls: {}, skillLoads: { other: 2, g: 1 }, mcpsToDate: 0, skillsToDate: 2 }
+  const chart = usageToolChart(rows, [day], "skill")
+  assert.deepEqual(chart.days[0].segments, [{ key: "other", value: 2 }, { key: "", value: 1 }])
+  assert.equal(chart.days[0].total, 3)
+  assert.equal(new Set(chart.days[0].segments.map(segment => segment.key)).size, 2)
 })

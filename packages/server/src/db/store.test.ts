@@ -50,6 +50,19 @@ for (const backend of ["memory", "postgres"]) {
     assert.deepEqual(await store.countToolUse([], since, "UTC"), [])
     assert.equal((await store.countToolUse([id, other], since, "UTC")).length, 4)
     assert.deepEqual(await store.countToolUse([id, other], new Date(Date.now() + 3_600_000), "UTC"), [], "nothing since a later time")
+    // A call whose details update a day later, under a new name, still counts once, on its first day.
+    const pin = async (event: Promise<{ id: string }>, at: string) => {
+      const { id: eventId } = await event
+      if (pool) await pool.query("UPDATE session_events SET created_at = $2 WHERE id = $1", [eventId, at])
+      else (await store.listEvents(other)).find(item => item.id === eventId)!.createdAt = at
+    }
+    await pin(store.appendEvent(other, null, "tool_call", { callId: "late", name: "mcp__litellm__notion-search", input: {} }), "2026-04-10T23:59:00.000Z")
+    await pin(store.appendEvent(other, null, "tool_call", { callId: "late", name: "Notion search", input: {} }), "2026-04-11T00:01:00.000Z")
+    const late = (from: string) => store.countToolUse([other], new Date(from), "UTC").then(rows => rows.filter(row => row.kind === "tool_call"))
+    assert.deepEqual(await late("2026-04-01T00:00:00.000Z"), [
+      { sessionId: other, kind: "tool_call", name: "mcp__litellm__notion-search", day: "2026-04-10", count: 1 },
+    ])
+    assert.deepEqual(await late("2026-04-11T00:00:00.000Z"), [], "an update in range does not pull in a call that started before it")
     // Days follow the viewer's zone: these two are a day apart for most of the day.
     const zoned = new Set([...await store.countToolUse([id], since, "Pacific/Kiritimati"), ...await store.countToolUse([id], since, "Pacific/Niue")].map(row => row.day))
     assert.equal(zoned.size, 2)
