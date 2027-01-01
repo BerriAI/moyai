@@ -216,6 +216,8 @@ export interface Store {
   /** Storage a feature owns. Inside a transaction, its calls run in that transaction. */
   slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
+  /** Runs the callback once this store's transaction commits, or at once outside one. A rolled-back transaction drops it. */
+  afterCommit(callback: () => void): void
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
   updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
@@ -2609,6 +2611,10 @@ function savedSliceFields(slice: MemorySlice, fields: Record<string, unknown>): 
 }
 
 export class MemoryStore implements Store {
+  afterCommit(callback: () => void): void {
+    callback()
+  }
+
   private readonly slices = new Map<{ memory(): MemorySlice }, MemorySlice>()
   // Restored fields of slices nothing has asked for yet. They are saved back unchanged.
   private detached: Record<string, unknown> = {}
