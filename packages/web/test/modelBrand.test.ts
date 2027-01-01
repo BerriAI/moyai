@@ -25,6 +25,17 @@ test("a model shows its gateway provider's logo, else its family's", () => {
     "local/phi-4-GPTQ": undefined,
     "my-ollama/phi-4": undefined,
     "codellama-13b": "meta",
+    // OpenAI's reasoning models have no "gpt" in the name.
+    "o3-pro": "openai",
+    "team/o4-mini": "openai",
+    "gpt-4o": "openai",
+    "gpt-3.5-turbo": "openai",
+    // Other makers' models that only start with "gpt".
+    "nomic/gpt4all-j": undefined,
+    "EleutherAI/gpt-neo-2.7B": undefined,
+    // Only the name counts, not a family word in an unknown prefix.
+    "openai-team/claude-opus-latest": "claude",
+    "claude-proxy/mistral-large": "mistral",
     "fal_ai/fal-ai/flux-2/turbo": undefined,
     "test-model": undefined,
     [NATIVE_DEFAULT_MODEL]: undefined,

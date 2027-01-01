@@ -15,8 +15,10 @@ const providers: Record<string, ModelBrand> = {
 // Model families, for IDs whose prefix names no provider we know ("claude-auto", "team/gpt-6").
 // Each name must start a word, so "GPTQ" is not GPT and "ollama" is not Llama.
 const word = (names: string) => new RegExp(`(?:^|[^a-z0-9])(?:${names})`)
+// OpenAI's own names only: "gpt-6", "gpt-4o" and "o3-pro", but not "gpt4all" or "gpt-neo".
+const openai = "gpt-?\\d+(?:\\.\\d+)?o?(?![a-z0-9])|o[134](?![a-z0-9])|chatgpt|openai|codex"
 const families: [RegExp, ModelBrand][] = [
-  [word("claude|anthropic"), "claude"], [word("gpt(?![a-z])|chatgpt|openai|codex"), "openai"],
+  [word("claude|anthropic"), "claude"], [word(openai), "openai"],
   [word("gemini|gemma"), "gemini"], [word("(?:code)?llama"), "meta"],
   [word("mistral|mixtral|codestral"), "mistral"], [word("deepseek"), "deepseek"],
 ]
@@ -26,5 +28,8 @@ export function modelBrand(id: string): ModelBrand | undefined {
   if (id === NATIVE_DEFAULT_MODEL) return undefined
   const slash = id.indexOf("/")
   const provider = slash < 0 ? undefined : providers[id.slice(0, slash).toLowerCase()]
-  return provider ?? families.find(([family]) => family.test(id.toLowerCase()))?.[1]
+  if (provider) return provider
+  // The name is the last segment. An unknown prefix such as "openai-team/" says nothing about the model.
+  const name = id.slice(id.lastIndexOf("/") + 1).toLowerCase()
+  return families.find(([family]) => family.test(name))?.[1]
 }
