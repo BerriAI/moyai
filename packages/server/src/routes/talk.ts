@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
-import { getRequestUser } from "../auth/auth.js"
+import { directoryId } from "../auth/accounts.js"
+import { getRequestUser, type AuthUser } from "../auth/auth.js"
 import { allowsAdminRoute } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -20,7 +21,7 @@ const RECORDING_BYTES = 12 * 1024 * 1024
  * Work still goes through the session's own message route, so nothing here can start or steer a turn.
  */
 export function registerTalkRoutes(
-  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
+  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting" | "initSetting" | "getUser" | "findUserByGrant">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
 ) {
   const limited = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }
   // An admin's choice wins. Left blank, the gateway's own model list decides, so nothing has to be set.
@@ -38,13 +39,20 @@ export function registerTalkRoutes(
     return { talk: named.talk ?? found.talk, dictation: named.dictation ?? found.dictation }
   }
 
-  // What the web app can offer this person.
+  // Kept per person like their other preferences, so it follows them to every browser they sign in from.
+  const usedKey = async (user: AuthUser) => {
+    const id = directoryId(user)
+    return `talk_used:${((await store.getUser(id)) ?? await store.findUserByGrant(id))?.id ?? id}`
+  }
+
+  // What the web app can offer this person, and whether they have ever started a call, so Home stops inviting them to.
   app.get("/api/speech", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
-    const models = await speechModels(user.id, "talk", "dictation")
+    // A lookup that fails reads as used, so speech is still offered and nobody is invited by mistake.
+    const [models, talkUsed] = await Promise.all([speechModels(user.id, "talk", "dictation"), usedKey(user).then(key => store.getSetting(key)).then(Boolean, () => true)])
     reply.header("cache-control", "private, no-store")
-    return { talk: Boolean(models.talk), dictation: Boolean(models.dictation) }
+    return { talk: Boolean(models.talk), dictation: Boolean(models.dictation), talkUsed }
   })
 
   const settingsPath = "/api/admin/settings/speech"
@@ -76,7 +84,12 @@ export function registerTalkRoutes(
     }
     const { sdp } = Offer.parse(request.body)
     reply.header("cache-control", "private, no-store")
-    return { sdp: await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title)) }
+    // Looked up while the gateway is asked, so remembering the call adds one write to starting it.
+    const key = usedKey(user).catch(() => undefined)
+    const answer = await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title))
+    // The gateway answered, so the call has started. Only the first one is written, and a call is never lost to it.
+    await key.then(found => found ? store.initSetting(found, { at: new Date().toISOString() }) : undefined).catch(() => {})
+    return { sdp: answer }
   }
   // From Home the call has no session yet. The first spoken request starts one, as the first typed one does.
   app.post("/api/talk", { bodyLimit: 32768, ...limited }, (request, reply) => talk(request, reply))

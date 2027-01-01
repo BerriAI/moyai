@@ -3408,3 +3408,44 @@ test("local model choices follow the harness in personal defaults and presets", 
   await clickButton(document.body, "openai/gpt-5.4")
   assert.deepEqual([...document.querySelectorAll('[role="option"]')].map(option => option.textContent), ["openai/gpt-5.4"])
 })
+
+test("Home invites someone who has never talked to Moyai to start a call", async t => {
+  const { container, render } = await sessionView(t)
+  const start = t.mock.fn()
+  const talk = { on: false, phase: "off", start, end() {}, mute() {} } as unknown as NonNullable<React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["talk"]>
+  const speech = { talk: true, dictation: true, talkUsed: false }
+  const invited = () => container.querySelectorAll(".home .talk-invite").length
+  await render(false, null, [], undefined, [], { talk, speech })
+  assert.equal(invited(), 1)
+  await act(async () => container.querySelector<HTMLButtonElement>(".talk-invite-start")!.click())
+  assert.equal(start.mock.callCount(), 1)
+
+  // Not before the server has answered, not once they have talked, and not in an incognito chat.
+  await render(false, null, [], undefined, [], { talk, speech: {} })
+  assert.equal(invited(), 0)
+  await render(false, null, [], undefined, [], { talk, speech: { ...speech, talkUsed: true } })
+  assert.equal(invited(), 0)
+  await render(false, null, [], undefined, [], { talk, speech, incognito: "personalized", onChangeIncognito: () => {} })
+  assert.equal(invited(), 0)
+  await render(false, null, [], undefined, [], { talk, speech })
+  assert.equal(invited(), 1)
+})
+
+test("nobody is invited to talk where a call cannot be started, or inside a session", async t => {
+  const { container, render } = await sessionView(t)
+  const talk = { on: false, phase: "off", start() {}, end() {}, mute() {} } as unknown as NonNullable<React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["talk"]>
+  const speech = { talk: true, dictation: true, talkUsed: false }
+  await render(false, null, [], undefined, [], { speech })
+  assert.ok(container.querySelector(".home"))
+  assert.equal(container.querySelector(".talk-invite"), null)
+
+  const session = SessionSchema.parse({
+    id: "spoken", userId: "alex", title: "Spoken", harnessId: "claude-code", modelId: "test-model", blueprintId: "portable-default",
+    status: "idle", sandboxId: "sandbox", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", lastActiveAt: "2026-01-01T00:00:00.000Z",
+  })
+  await render(false, session, [], undefined, [session], { talk, speech })
+  assert.equal(container.querySelector(".home"), null)
+  // The session still has its own button to talk with.
+  assert.ok(container.querySelector(".talk-button"))
+  assert.equal(container.querySelector(".talk-invite"), null)
+})
