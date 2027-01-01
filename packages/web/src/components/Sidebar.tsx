@@ -247,6 +247,12 @@ export function Sidebar({
     if (mobileOpen && mobileGroup) { setSearch(""); filter?.onClear() }
   }
   const running = onlyWorking && !term ? workingFamilies(rows).flat() : undefined
+  // A Home link asks for a group by name, so it opens even if it was closed by hand earlier.
+  // The working link lists running work that is pinned under Pinned, so that opens with it.
+  React.useEffect(() => {
+    if (!mobileOpen || !mobileGroup) return
+    for (const label of mobileGroup === "Working" ? ["Working", "Pinned"] : [mobileGroup]) setSidebarOpen(`group:${label}`, true)
+  }, [mobileOpen, mobileGroup])
 
   function open(id: string | null) {
     setSearch("")
@@ -408,8 +414,6 @@ export function Sidebar({
           event.preventDefault()
           const scroll = mobileScroll.current
           scroll?.focus()
-          // A link that asks for a group by name opens it, even if it was closed by hand earlier.
-          if (mobileGroup && !onlyWorking) setSidebarOpen(`group:${mobileGroup}`, true)
           const group = mobileGroup && scroll?.querySelector(onlyWorking ? ".recent-sessions" : `[data-group="${mobileGroup}"]`)
           if (scroll && group) scroll.scrollTop = group.getBoundingClientRect().top - scroll.getBoundingClientRect().top
         }}
