@@ -26,22 +26,23 @@ async function fixture(
 ) {
   const database = `moyai_recovery_contract_${randomUUID().replaceAll("-", "")}`
   const admin = new pg.Pool({ connectionString: databaseUrl })
-  await admin.query(`CREATE DATABASE "${database}"`)
   const isolatedUrl = new URL(databaseUrl!)
   isolatedUrl.pathname = `/${database}`
   const pool = new pg.Pool({ connectionString: isolatedUrl.toString() })
   const store = new PostgresStore(pool)
+  // Registered before anything can fail, so a setup error still releases both pools.
   t.after(async () => {
     try {
       await store.close()
     } finally {
       try {
-        await admin.query(`DROP DATABASE "${database}"`)
+        await admin.query(`DROP DATABASE IF EXISTS "${database}"`)
       } finally {
         await admin.end()
       }
     }
   })
+  await admin.query(`CREATE DATABASE "${database}"`)
   await store.init()
 
   const requests: string[] = []

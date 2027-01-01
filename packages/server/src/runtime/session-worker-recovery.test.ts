@@ -62,33 +62,43 @@ const untilCancelled: Attempt = signal => new Promise<void>((_, reject) => {
 async function fixture(t: TestContext) {
   const database = `moyai_worker_recovery_${randomUUID().replaceAll("-", "")}`
   const admin = new pg.Pool({ connectionString: databaseUrl })
-  await admin.query(`CREATE DATABASE "${database}"`)
   const isolatedUrl = new URL(databaseUrl!)
   isolatedUrl.pathname = `/${database}`
-  const store = new PostgresStore(isolatedUrl.toString())
-  const connection = await Connection.connect({ address: temporalAddress })
-  const client = new Client({ connection })
   const sessionIds: string[] = []
   const lifetime = new AbortController()
+  let store: PostgresStore | undefined
+  let connection: Connection | undefined
+  let client: Client | undefined
   let stopWorker: (() => Promise<void>) | undefined
+  // Registered before anything can fail, so a setup error or a failed assertion
+  // still releases every resource. Aborting `lifetime` first settles any turn a
+  // test left blocked; otherwise the worker could not drain.
   t.after(async () => {
     lifetime.abort(new Error("Test finished"))
     try {
-      for (const id of sessionIds) await client.workflow.getHandle(id).terminate().catch(() => {})
+      for (const id of sessionIds) await client?.workflow.getHandle(id).terminate().catch(() => {})
       await stopWorker?.()
     } finally {
       try {
-        await Promise.all([store.close(), connection.close()])
+        await Promise.all([store?.close(), connection?.close()])
       } finally {
         try {
-          await admin.query(`DROP DATABASE "${database}"`)
+          await admin.query(`DROP DATABASE IF EXISTS "${database}"`)
         } finally {
           await admin.end()
         }
       }
     }
   })
-  await store.init()
+  await admin.query(`CREATE DATABASE "${database}"`)
+  const db = store = new PostgresStore(isolatedUrl.toString())
+  await db.init()
+  connection = await Connection.connect({ address: temporalAddress })
+  const temporal = client = new Client({ connection })
+  const testFinished = new Promise<never>((_, reject) => {
+    lifetime.signal.addEventListener("abort", () => reject(lifetime.signal.reason), { once: true })
+  })
+  testFinished.catch(() => {})
 
   const scripts = new Map<string, Attempt[]>()
   const attempts: string[] = []
@@ -108,9 +118,9 @@ async function fixture(t: TestContext) {
       const onCancel = () => cancelledAttempts.push(command.runId)
       signal.addEventListener("abort", onCancel, { once: true })
       try {
-        await attempt?.(AbortSignal.any([signal, lifetime.signal]))
+        await Promise.race([attempt?.(signal), testFinished])
         // The real orchestrator deletes a turn's commands when it records the outcome.
-        await store.finishTurn(command.runId)
+        await db.finishTurn(command.runId)
         finished.push(command.runId)
       } finally {
         signal.removeEventListener("abort", onCancel)
@@ -119,15 +129,15 @@ async function fixture(t: TestContext) {
     },
     async failDisconnectedTurn(command: SessionCommand, workerId: string) {
       disconnected.push([command.runId, workerId])
-      await store.finishTurn(command.runId)
+      await db.finishTurn(command.runId)
     },
     async failInterruptedTurn(command: SessionCommand, timedOut: boolean) {
       interrupted.push([command.runId, timedOut])
-      await store.finishTurn(command.runId)
+      await db.finishTurn(command.runId)
     },
     async deliverControl(command: SessionCommand) {
       controls.push(command.id)
-      if (stopFinalizes) await store.finishTurn(command.runId)
+      if (stopFinalizes) await db.finishTurn(command.runId)
       return stopFinalizes
     },
     async failClosedWorkflowTurn() {},
@@ -140,7 +150,7 @@ async function fixture(t: TestContext) {
       MOYAI_TEMPORAL_TASK_QUEUE: `test-${randomUUID()}`,
       MOYAI_TEMPORAL_WORKFLOW_BUNDLE: await prebundledWorkflows(),
     }),
-    store, orchestrator,
+    db, orchestrator,
     { fire: async () => assert.fail("Unexpected automation") } as never,
     {} as never,
     lifetime.signal,
@@ -150,7 +160,7 @@ async function fixture(t: TestContext) {
   const now = () => new Date().toISOString()
   async function session() {
     const id = `sess-${randomUUID()}`
-    await store.createSession(SessionSchema.parse({
+    await db.createSession(SessionSchema.parse({
       id, title: "Worker recovery", userId: "owner", harnessId: "claude-code", blueprintId: "default", modelId: "test",
       status: "idle", writerEpoch: 0, createdAt: now(), updatedAt: now(), lastActiveAt: now(),
     }))
@@ -161,20 +171,38 @@ async function fixture(t: TestContext) {
   async function queueTurn(sessionId: string, ...script: Attempt[]) {
     const runId = `run-${randomUUID()}`
     scripts.set(runId, script)
-    await store.createRun(RunSchema.parse({
+    await db.createRun(RunSchema.parse({
       id: runId, sessionId, operationKey: `op-${runId}`, status: "queued", prompt: "Turn",
       harnessId: "claude-code", modelId: "test", writerEpoch: 0, startedAt: now(),
     }))
-    await store.enqueue({ id: runId, sessionId, runId, kind: "turn" }, "owner", null)
+    await db.enqueue({ id: runId, sessionId, runId, kind: "turn" }, "owner", null)
     return runId
   }
   async function queueStop(sessionId: string, runId: string) {
     const id = `interrupt-${runId}`
-    await store.enqueue({ id, sessionId, runId, kind: "interrupt" }, "owner", null)
+    await db.enqueue({ id, sessionId, runId, kind: "interrupt" }, "owner", null)
     return id
   }
+  /** The session workflow's history as event kinds, with the activity's name where the event concerns one. */
+  async function history(sessionId: string) {
+    const { events } = await temporal.workflow.getHandle(sessionId).fetchHistory()
+    const activities = new Map<string, string>()
+    return (events ?? []).map(event => {
+      const scheduled = event.activityTaskScheduledEventAttributes
+      if (scheduled) {
+        const name = scheduled.activityType?.name ?? "unknown"
+        activities.set(String(event.eventId), name)
+        return `scheduled:${name}`
+      }
+      const completed = event.activityTaskCompletedEventAttributes
+      if (completed) return `completed:${activities.get(String(completed.scheduledEventId))}`
+      const cancelRequested = event.activityTaskCancelRequestedEventAttributes
+      if (cancelRequested) return `cancelRequested:${activities.get(String(cancelRequested.scheduledEventId))}`
+      return event.workflowTaskCompletedEventAttributes ? "workflowTaskCompleted" : "other"
+    })
+  }
   return {
-    client, attempts, finished, cancelledAttempts, disconnected, interrupted, controls, session, queueTurn, queueStop,
+    client: temporal, history, attempts, finished, cancelledAttempts, disconnected, interrupted, controls, session, queueTurn, queueStop,
     mostRunning: () => mostRunning,
     finalizeOnStop: () => { stopFinalizes = true },
   }
@@ -190,7 +218,6 @@ it("runs one session's queued turns one at a time, in order, each exactly once",
   const { attempts, finished, mostRunning, session, queueTurn } = await fixture(t)
   const id = await session()
   const first = gate()
-  t.after(() => first.resolve())
   const runs = [
     await queueTurn(id, () => first.promise),
     await queueTurn(id, () => delay(50)),
@@ -266,17 +293,22 @@ it("a re-attachment interrupted by its worker returns to ordinary retries instea
 })
 
 it("delivers Stop while the turn is still running and keeps the turn going when Stop did not finalize it", { skip, timeout: 60_000 }, async t => {
-  const { attempts, finished, controls, cancelledAttempts, interrupted, session, queueTurn, queueStop } = await fixture(t)
+  const { history, attempts, finished, controls, cancelledAttempts, interrupted, session, queueTurn, queueStop } = await fixture(t)
   const id = await session()
   const release = gate()
-  t.after(() => release.resolve())
   const run = await queueTurn(id, () => release.promise)
   await until(() => attempts.length ? true : undefined)
 
   const stop = await queueStop(id, run)
-  await until(() => controls.length ? true : undefined)
+  // Hold the turn until the workflow has acted on Stop's result, so a wrong cancellation cannot be missed.
+  const decided = await until(async () => {
+    const events = await history(id)
+    const delivered = events.indexOf("completed:deliverControl")
+    return delivered !== -1 && events.includes("workflowTaskCompleted", delivered) ? events : undefined
+  })
   assert.deepEqual(controls, [stop], "the control bypassed the turn queue")
   assert.deepEqual(finished, [], "the turn was still in flight when Stop was delivered")
+  assert.deepEqual(decided.filter(event => event.startsWith("cancelRequested")), [], "the workflow did not cancel the turn")
 
   release.resolve()
   await until(() => finished.length ? true : undefined)
