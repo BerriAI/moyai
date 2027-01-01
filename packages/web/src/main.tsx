@@ -63,7 +63,7 @@ import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
 import { afterStartupList, runStartupFetches } from "./startup"
-import { followSessionList, keepPendingSessions, keepUnchanged, listRequestSettled, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "./sessionAlerts"
+import { followSessionList, keepPendingSessions, keepUnchanged, listRequestSettled, ownSessionIds, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, preloadChunk, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
@@ -513,7 +513,8 @@ function App({ account, onAccountChange }: {
 
   const lastAppliedSessionsGeneration = React.useRef(0)
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
-  // True while the list stream is open. It reports every change to the list, so nothing else has to reload it.
+  // True while the list stream is open. It reports every change to this person's own sessions, so their
+  // events do not have to reload the list.
   const sessionListLive = React.useRef(false)
 
   const sharedRetry = React.useRef<number | undefined>(undefined)
@@ -521,7 +522,8 @@ function App({ account, onAccountChange }: {
 
   // Settles when the newest whole-list request has, so a row refresh can land after it, on rows that list holds.
   const sessionListOut = React.useRef<Promise<unknown>>(Promise.resolve())
-  const listedSessionIds = React.useRef<ReadonlySet<string>>(new Set())
+  // The rows the list stream speaks for: this person's own. A teammate's shared session is not among them.
+  const ownSessions = React.useRef<ReadonlySet<string>>(new Set())
   const refreshSessions = React.useCallback(
     (accept: () => boolean = () => true) =>
       sessionListOut.current = refreshRecentSessions(
@@ -533,7 +535,7 @@ function App({ account, onAccountChange }: {
           setFolders(previous => keepSame(previous, nextFolders))
           setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
-          listedSessionIds.current = new Set(nextSessions.map(session => session.id))
+          ownSessions.current = ownSessionIds(nextSessions)
           // A session that comes back unchanged in a list that changed keeps its identity too, so its row is not built again.
           setSessions(previous => keepUnchanged(previous, keepPendingSessions(previous, nextSessions, pending)))
           window.clearTimeout(sharedRetry.current)
@@ -627,7 +629,7 @@ function App({ account, onAccountChange }: {
       },
       refreshRows: (ids, wanted) => refreshSessionRows(api.listSessionRows, ids, {
         issued: recentSessionsGeneration, applied: lastAppliedSessionsGeneration, out: sessionListOut,
-        has: id => listedSessionIds.current.has(id),
+        has: id => ownSessions.current.has(id),
       }, () => !cancelled && wanted(), rows => setSessions(previous => replaceSessionRows(previous, rows))),
     })
     const unsubscribeSessions = typeof EventSource === "undefined"
@@ -708,8 +710,9 @@ function App({ account, onAccountChange }: {
           if (expectFinishedRunId && revision > expectFinishedRevision) scheduleTerminalRetry()
         })
       },
-      // The list stream reports this session's row like any other. Without it the whole list is loaded, as before.
-      () => sessionListLive.current ? Promise.resolve() : refreshSessions().catch(() => {}),
+      // The list stream reports this person's own rows. A shared session's changes wake its owner's stream,
+      // not this one, so for those, and without the stream, the whole list is loaded as before.
+      () => sessionListLive.current && ownSessions.current.has(activeSessionId) ? Promise.resolve() : refreshSessions().catch(() => {}),
     ), () => cancelled)
 
     const initial = newSession.current

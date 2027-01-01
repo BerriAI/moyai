@@ -145,6 +145,14 @@ export async function refreshSessionRows<T extends { id: string }>(
 }
 
 /**
+ * The rows the list stream speaks for: the person's own sessions. A session a teammate shared is listed too,
+ * but its changes wake its owner's stream, so the viewer's stream cannot be relied on to report them.
+ */
+export function ownSessionIds(sessions: readonly { id: string; sharedBy?: string }[]): ReadonlySet<string> {
+  return new Set(sessions.filter(session => !session.sharedBy).map(session => session.id))
+}
+
+/**
  * The list with fresh rows in place. Returns the same list when no row differs, so a refresh that
  * found nothing new does not draw the whole list again.
  */

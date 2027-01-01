@@ -4,7 +4,7 @@ import test, { type TestContext } from "node:test"
 import { BOOT_REQUEST_MAX_AGE_MS, dropBootRequests, takeBootRequest } from "../src/bootRequests"
 import { afterStartupList, runStartupFetches, STARTUP_LIST_WAIT_MS } from "../src/startup"
 import { api } from "../src/v2-api"
-import { followSessionList, keepPendingSessions, keepUnchanged, listRequestSettled, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "../src/sessionAlerts"
+import { followSessionList, keepPendingSessions, keepUnchanged, listRequestSettled, ownSessionIds, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "../src/sessionAlerts"
 
 test("sessions failure preserves models and selection", async () => {
   let onModelErrorCalled = false
@@ -774,4 +774,10 @@ test("sign-in and consent entry points ask only for sign-in settings and the acc
     page.parsed()
     assert.deepEqual(page.asked(), ["/api/auth/config", "/api/me"], url)
   }
+})
+
+test("the list stream speaks only for the person's own sessions", () => {
+  // A teammate's shared session wakes its owner's list stream, not the viewer's, so its events still reload the list.
+  const own = ownSessionIds([{ id: "mine" }, { id: "theirs", sharedBy: "Sam" }, { id: "also-mine", sharedBy: undefined }])
+  assert.deepEqual([...own], ["mine", "also-mine"])
 })
