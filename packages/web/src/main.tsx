@@ -884,9 +884,20 @@ function App({ account, onAccountChange }: {
   const talk = useTalk({
     sessionId: activeSessionId ?? undefined, timeline, needsApproval: opened?.status === "waiting_approval",
     busy: Boolean(activeOrQueuedRunId(runs, activeSessionId)),
-    // An opened session that is still loading is not refused yet.
-    allowed: activeTab !== "sessions" || !activeSessionId || !opened || canTalk,
-    onSend: prompt => handleSubmitPrompt(prompt),
+    // The call ends when the person leaves for another page, so the microphone is never open without its controls
+    // in view. An opened session that is still loading is not refused yet.
+    allowed: activeTab === "sessions" && (!activeSessionId || !opened || canTalk),
+    onSend: async prompt => {
+      // A spoken request holds the composer's own send lock, so a typed one cannot start a second session beside it.
+      const draft = composerDrafts.open(activeSessionId)
+      if (draft.get().submitting) throw new Error("Another message is being sent. Say it again in a moment.")
+      draft.update(() => ({ submitting: true }))
+      try {
+        await handleSubmitPrompt(prompt)
+      } finally {
+        draft.update(() => ({ submitting: false }))
+      }
+    },
     onStop: async () => {
       // On Home nothing is running, and the voice must not say that it stopped something.
       if (!activeSessionId) throw new Error("Nothing is running.")

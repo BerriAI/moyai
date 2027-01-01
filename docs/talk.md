@@ -57,7 +57,7 @@ Moyai speaks with the `cedar` voice and a prompt that keeps it low, calm and unh
 - The person's own words are not captioned. That needs a transcription model beside the realtime one.
 - The desktop app has neither Talk nor dictation, because it does not grant the microphone yet.
 - One dictation is about ten minutes at most. A longer recording ends there with its words kept.
-- A call ends when the person opens a different session. There is no call that follows them across sessions.
+- A call ends when the person opens a different session or another page. There is no call that follows them around.
 - Dictation writes the words once, when the recording ends. They do not appear while speaking.
 - The voice cannot approve an action, switch models or open panels.
 - One voice for every deployment. Bots have no voice of their own.
