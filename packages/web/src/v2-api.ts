@@ -234,6 +234,8 @@ export const api = {
   changeSecret: (name: string, value: string | null) =>
     req<{ ok: true }>("/api/settings/secrets", { method: "PUT", body: JSON.stringify({ name, value }) }),
   authConfig: (signal?: AbortSignal) => req<AuthOptions>("/api/auth/config", { signal }),
+  /** Who is signed in, read again while the app is open. A login that ended is sent to sign-in, as for any other request. */
+  me: (signal?: AbortSignal) => req<Record<string, unknown> & { user: object }>("/api/me", { signal }),
   setup: (body: { name: string; email: string; password: string }) =>
     req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST", body: JSON.stringify(body) }),
   claimAdmin: () => req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST" }),

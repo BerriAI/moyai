@@ -42,6 +42,7 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
       if (input === "/api/me") return held(state.hold, state.authenticated
         ? Response.json({ user: { id: "local-user", email: "user@example.test", name: "Local user", role: state.role } })
         : Response.json({}, { status: 401 }))
+      if (input === "/api/auth/logout") return Response.json({})
       if (input === "/api/auth/litellm/start") return state.failStart
         ? Response.json({ error: "Gateway unavailable. Try again." }, { status: 503 })
         : Response.json({ url: "https://gateway.example.test/authorize?state=local" })
@@ -65,7 +66,8 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
   })
   const starts = () => calls.filter(path => path === "/api/auth/litellm/start").length
   const button = () => container.querySelector("button") as HTMLButtonElement
-  return { container, navigations, calls, state, starts, button, window }
+  const { api } = await server.ssrLoadModule("/v2-api.ts") as typeof import("../src/v2-api")
+  return { container, navigations, calls, state, starts, button, window, api }
 }
 
 test("local web sign-in opens gateway SSO immediately", async t => {
@@ -223,5 +225,22 @@ test("a read that started before the app changed the account does not put the ol
     page.window.document.dispatchEvent(new page.window.Event("visibilitychange"))
     await new Promise(resolve => setTimeout(resolve, 0))
   })
+  assert.match(page.container.textContent!, /Signed in as member/)
+})
+
+test("signing out while the tab comes back is not taken for a login that ended", async t => {
+  const app = signedInApp()
+  const page = await signIn(t, { localWorkspace: false, authenticated: true, children: app.children })
+  Object.defineProperty(page.window.document, "visibilityState", { configurable: true, get: () => "visible" })
+  // The person chose Sign out. The app leaves for the signed-out page once the server has answered.
+  await act(() => page.api.logout())
+  page.state.authenticated = false
+  await act(async () => {
+    page.window.document.dispatchEvent(new page.window.Event("visibilitychange"))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.equal(page.calls.filter(path => path === "/api/me").length, 2)
+  assert.equal(page.starts(), 0)
+  assert.deepEqual(page.navigations, [])
   assert.match(page.container.textContent!, /Signed in as member/)
 })

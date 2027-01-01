@@ -174,18 +174,16 @@ export function GatewaySignIn({ children }: {
     // A role, a team or a login can change while the tab is away, so the account is read again on the way back.
     // The same answer changes nothing, a failed read keeps what is shown, and a login that ended goes to sign-in.
     // An answer asked for before the app saved a change of its own is dropped: it would put the old value back.
-    if (status !== "ready" || !mode) return
+    // Only a deployment with accounts has a login to lose or a role to change.
+    if (status !== "ready" || (mode !== "accounts" && mode !== "litellm" && mode !== "proxy")) return
     let request: AbortController | undefined
     const refresh = async () => {
       if (document.visibilityState !== "visible") return
       request?.abort()
       const { signal } = request = new AbortController()
       const edits = accountEdits.current
-      const response = await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
-      if (signal.aborted || !response) return
-      // Only a deployment with accounts has a login to lose.
-      if (response.status === 401 && (mode === "accounts" || mode === "litellm" || mode === "proxy")) return void window.dispatchEvent(new Event("moyai-session-ended"))
-      const me = response.ok ? await response.json().catch(() => null) : null
+      // Asked like any other request, so an ended login is handled in one place and signing out is not mistaken for one.
+      const me = await api.me(signal).catch(() => null)
       if (me && !signal.aborted && edits === accountEdits.current) setAccount(known => known && keepSame(known, accountFrom(me, mode)))
     }
     document.addEventListener("visibilitychange", refresh)
