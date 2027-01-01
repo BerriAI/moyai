@@ -6,11 +6,13 @@ import {
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { Initials, MoyaiBrand, SidebarLogo } from "../brand"
+import { MoyaiBrand, SidebarLogo } from "../brand"
 import { api } from "../v2-api"
+import { AccountAvatar } from "./AccountAvatar"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
+import { setSidebarOpen } from "../sidebarOpenState"
 import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, personalSessions, SessionHistory, sessionBotId, workingFamilies, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
 import { usePhone } from "../phone"
@@ -95,7 +97,7 @@ function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onO
     {failed && <p role="alert">Couldn’t sign out. Try again.</p>}
     <DropdownMenu.Root>
       <DropdownMenu.Trigger className="account-menu" aria-label={`Account, ${account.name}`}>
-        <Initials name={account.name} />
+        <AccountAvatar name={account.name} />
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content className="menu account-actions" side="top" sideOffset={6} align="start" collisionPadding={10}>
@@ -248,6 +250,12 @@ export function Sidebar({
     if (mobileOpen && mobileGroup) { setSearch(""); filter?.onClear() }
   }
   const running = onlyWorking && !term ? workingFamilies(rows).flat() : undefined
+  // A Home link asks for a group by name, so it opens even if it was closed by hand earlier.
+  // The working link lists running work that is pinned under Pinned, so that opens with it.
+  React.useEffect(() => {
+    if (!mobileOpen || !mobileGroup) return
+    for (const label of mobileGroup === "Working" ? ["Working", "Pinned"] : [mobileGroup]) setSidebarOpen(`group:${label}`, true)
+  }, [mobileOpen, mobileGroup])
 
   function open(id: string | null) {
     setSearch("")

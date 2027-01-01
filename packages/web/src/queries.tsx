@@ -26,6 +26,7 @@ export function AccountQueries({ children }: { children: React.ReactNode }) {
     const refresh = () => {
       void client.invalidateQueries({ queryKey: ["slack-channel"] })
       void client.invalidateQueries({ queryKey: ["slack-user"] })
+      void client.invalidateQueries({ queryKey: ["slack-avatar"] })
     }
     window.addEventListener("moyai-slack-changed", refresh)
     return () => window.removeEventListener("moyai-slack-changed", refresh)
