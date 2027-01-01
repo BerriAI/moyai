@@ -13,6 +13,7 @@ import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
 import { setSidebarOpen } from "../sidebarOpenState"
+import { useSidebarScroll } from "../sidebarScrollState"
 import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, personalSessions, PHONE_FIRST_ROWS, SessionHistory, sessionBotId, workingFamilies, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
 import { usePhone } from "../phone"
@@ -26,10 +27,10 @@ import "./sidebar.css"
 
 /* Holds the shared minute clock while the pointer is over the list, so rows don't relabel or regroup mid-click.
    The hold lives with the list itself: swapping the list out (bot pane, collapse) releases it even without a leave event. */
-function SessionList({ children }: { children: React.ReactNode }) {
+function SessionList({ scrollKey, children }: { scrollKey?: string; children: React.ReactNode }) {
   const release = React.useRef<(() => void) | null>(null)
   React.useEffect(() => () => { release.current?.(); release.current = null }, [])
-  return <div className="session-list"
+  return <div className="session-list" ref={useSidebarScroll(scrollKey)}
     onPointerEnter={() => { release.current ??= holdClock() }}
     onPointerLeave={() => { release.current?.(); release.current = null }}>
     {children}
@@ -253,8 +254,11 @@ export function Sidebar({
   const [wasOpen, setWasOpen] = React.useState(mobileOpen)
   // Running work can be pinned or in a closed project, so its link lists just those sessions.
   const [onlyWorking, setOnlyWorking] = React.useState(false)
+  // An opening that asks for a group goes to that group and not to the place the menu was left at.
+  const [atGroup, setAtGroup] = React.useState(false)
   if (mobileOpen !== wasOpen) {
     setWasOpen(mobileOpen)
+    setAtGroup(mobileOpen && Boolean(mobileGroup))
     setOnlyWorking(mobileOpen && mobileGroup === "Working")
     if (mobileOpen && mobileGroup) { setSearch(""); filter?.onClear() }
   }
@@ -300,6 +304,18 @@ export function Sidebar({
 
   const selected = sessions.find(item => item.id === activeSessionId)
   const botChat = activeTab === "sessions" ? botSession(selected, personal) : null
+  // On a phone the whole menu scrolls as one. It comes back where it was left, unless this opening asks for a group.
+  // Search results (sessions or bots) and the running-only list are other lists, so they neither move that place nor start from it.
+  const [botSearching, setBotSearching] = React.useState(false)
+  // The group has been shown by the time a search starts, so clearing that search returns to where the menu was before it.
+  // The running-only list never had a place of its own, so a search over it leaves Show all where it is.
+  if (atGroup && !onlyWorking && (term || botSearching)) setAtGroup(false)
+  const rememberMobileScroll = useSidebarScroll(term || onlyWorking || botSearching ? undefined : botChat ? "menu:bots" : "menu", !atGroup)
+  const mobileScrollRef = React.useCallback((node: HTMLDivElement | null) => {
+    mobileScroll.current = node
+    const forget = rememberMobileScroll(node)
+    return () => { mobileScroll.current = null; forget?.() }
+  }, [rememberMobileScroll])
   const botId = botChat ? sessionBotId(botChat, sessions) : undefined
   const botRows = historyRows(botSessions(botId, sessions), slack).map(row => ({ ...row, title: row.title.replace(/^\[Auto\] /, "") })).sort((a, b) => b.session.lastActiveAt.localeCompare(a.session.lastActiveAt))
   const openRow = botRows.findIndex(row => row.session.id === activeSessionId)
@@ -325,7 +341,7 @@ export function Sidebar({
   </div>
   const sessionList = <>
     {folderError && <p role="alert">{folderError}</p>}
-    <SessionList>
+    <SessionList scrollKey={phone || term ? undefined : "sessions"}>
       {running && <p role="status">{running.length ? "Showing running sessions." : "Nothing is running now."}{" "}
         <button className="session-filter-clear" onClick={() => setOnlyWorking(false)}>Show all</button></p>}
       {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
@@ -349,8 +365,8 @@ export function Sidebar({
   </>
   const shownBotRows = allBotSessions ? botRows : botRows.slice(0, Math.max(botSessionsShown, openRow + 1))
   const botPane = botChat && <BotSidebar botId={botId} inChat={botChat.isBotChat === true} sessions={sessions} accountId={account?.id}
-    toolsEnabled={account?.skillsEnabled} onOpenSession={onOpenBotSession}>
-    {!botRows.length ? <p role="status">None yet. Work this bot starts shows up here.</p> : <SessionList>
+    toolsEnabled={account?.skillsEnabled} onOpenSession={onOpenBotSession} onSearching={setBotSearching}>
+    {!botRows.length ? <p role="status">None yet. Work this bot starts shows up here.</p> : <SessionList scrollKey={phone ? undefined : `bot:${botId}`}>
       <SessionHistory flat unlabeled folders={folders} rows={shownBotRows} selected={activeSessionId} onAction={setAction} onOpen={open} onDelete={setDeleting}
         onTogglePin={session => void onTogglePinSession(session)} onAcknowledge={sessions => void onAcknowledgeSessions(sessions)}
         onToggleDefault={folder => void toggleDefaultFolder(folder)} />
@@ -437,7 +453,7 @@ export function Sidebar({
         <PageBehindMenu />
         <Dialog.Title className="sr-only">Navigation</Dialog.Title>
         <div className="mobile-sidebar-head"><SidebarLogo expanded onToggle={closeMobileMenu} /></div>
-        <div className="mobile-sidebar-scroll" tabIndex={-1} ref={mobileScroll}>
+        <div className="mobile-sidebar-scroll" tabIndex={-1} ref={mobileScrollRef}>
           {!botChat && searchRow}
           {!term && <nav aria-label="Main navigation" className="mobile-places">
             {place("New session", SquarePen, activeTab === "sessions" && !activeSessionId, () => open(null))}
