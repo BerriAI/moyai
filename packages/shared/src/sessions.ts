@@ -110,6 +110,8 @@ export const SessionSchema = z.object({
   needsYou: z.string().nullable().optional(),
   // Follow-up tasks the agent suggested when its turn ended. The user's next message clears them.
   nextSteps: z.array(z.string()).nullable().optional(),
+  /** What the agent is doing now: the short label of its latest tool call. Cleared by the next message and when the run that named it finishes. */
+  activity: z.string().nullable().optional(),
   pullRequests: z.array(SessionPullRequestSummarySchema).optional(),
   backlogDraft: z.object({ content: z.string(), mentions: Mentions.optional() }).nullable().optional(),
   nativeSessionId: z.string().nullable().default(null),

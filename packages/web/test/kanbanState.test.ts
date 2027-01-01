@@ -17,6 +17,15 @@ import {
   summarizeBoard,
 } from "../src/components/kanbanState"
 
+/** Runs `work` and says how many relative times ("4 days ago") were formatted meanwhile. */
+function relativeTimesFormatted(work: () => void) {
+  const format = Intl.RelativeTimeFormat.prototype.format
+  let count = 0
+  Intl.RelativeTimeFormat.prototype.format = function (value: number, unit: Intl.RelativeTimeFormatUnit) { count++; return format.call(this, value, unit) }
+  try { work() } finally { Intl.RelativeTimeFormat.prototype.format = format }
+  return count
+}
+
 const base = SessionSchema.parse({
   id: "s-1",
   title: "Add rate limiting to the public API",
@@ -364,6 +373,15 @@ test("cards say what their column alone would hide, and search finds it", () => 
 
   const tasks = boardTasks([{ ...base, ...ran, needsYou: "Pick a region" }, { ...base, ...ran, id: "other" }], [], new Set())
   assert.deepEqual(filterBoardTasks(tasks, { kind: "all" }, "region", null).map(task => task.session.id), [base.id])
+})
+
+test("placing a long-quiet session on the board formats no time for it", () => {
+  const quiet = new Date(Date.now() - 4 * 24 * 3600_000).toISOString()
+  const old = Array.from({ length: 30 }, (_, index) => ({ ...base, id: `old-${index}`, latestEventSeq: 3, lastActiveAt: quiet, lastUserMessage: { at: quiet, text: "Go" } }))
+  let tasks: ReturnType<typeof boardTasks> = []
+  // A card's relative time is written when the card is drawn. Most of a long history is archived and never is.
+  assert.equal(relativeTimesFormatted(() => { tasks = boardTasks(old, [], new Set()) }), 0)
+  assert.deepEqual([...new Set(tasks.map(task => task.column))], ["archived"])
 })
 
 test("a task a list update left as it was is the same card, and a change to anything the card shows is not", () => {

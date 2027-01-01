@@ -22,6 +22,8 @@ interface Opened {
   store: Store
   /** Removes what the tests created. Runs and events do not all go away with their session. */
   purge(sessionIds: string[]): Promise<void>
+  /** Runs `fn` while no other process changes the schema. Only a database shared with other test files needs it. */
+  withStableSchema?<T>(fn: () => Promise<T>): Promise<T>
 }
 interface Backend {
   name: BackendName
@@ -53,6 +55,19 @@ const backends: Backend[] = [
           await pool.query("DELETE FROM session_events WHERE session_id = ANY($1::text[])", [ids])
           await pool.query("DELETE FROM runs WHERE session_id = ANY($1::text[])", [ids])
           for (const id of ids) await store.deleteSession(id)
+        },
+        // Every test file that opens this database runs the schema bootstrap, which takes this advisory lock and
+        // then runs ALTER TABLE sessions. That statement waits for any open transaction on sessions, and every
+        // later query on sessions waits behind it. Holding the lock keeps the bootstrap out for as long as `fn` runs.
+        async withStableSchema(fn) {
+          const client = await pool.connect()
+          try {
+            await client.query("SELECT pg_advisory_lock(hashtextextended('moyai:schema-bootstrap', 0))")
+            return await fn()
+          } finally {
+            // Closing the connection releases the lock.
+            client.release(true)
+          }
         },
       }
     },
@@ -216,6 +231,19 @@ for (const backend of backends) {
         assert.equal(await store.updateSession(randomUUID(), { title: "Nobody" }), null)
       })
 
+      it("clears the step a sidebar row names when the run that named it finishes, and not for another run", async () => {
+        const session = await newSession()
+        const older = await newRun(session.id), newer = await newRun(session.id)
+        const activity = async () => (await store.getSession(session.id))?.activity ?? null
+        await append(session.id, older.id, "tool_call", { callId: "a", name: "Bash" })
+        await append(session.id, newer.id, "tool_call", { callId: "b", name: "mcp__images__generate_image" })
+        await store.updateRun(older.id, { status: "failed", finishedAt: at(1) })
+        assert.equal(await activity(), "Generate image", "a late finish leaves the newer run's step alone")
+        await store.updateRun(newer.id, { status: "completed", finishedAt: at(2) })
+        assert.equal(await activity(), null, "a turn queued behind this one starts with no step")
+        assert.equal("activityRunId" in ((await store.getSession(session.id)) ?? {}), false)
+      })
+
       it("clears what the agent asked for only while that is still the current ask", async () => {
         const session = await newSession()
         await store.updateSession(session.id, { needsYou: "Pick a branch" })
@@ -316,19 +344,41 @@ for (const backend of backends) {
 
       it("does not make one session wait for another", async () => {
         const [held, free] = [await newSession(), await newSession()]
+        const written = "Written while the other session was locked"
+        const order: string[] = []
+        let locked!: () => void
         let release!: () => void
+        const lockTaken = new Promise<void>(resolve => { locked = resolve })
         const gate = new Promise<void>(resolve => { release = resolve })
-        const holding = store.withSession(held.id, () => gate)
-        // Bounded, so a store that shares one lock fails here and still releases the first callback.
-        let timer!: NodeJS.Timeout
-        const stalled = new Promise<string>(resolve => { timer = setTimeout(resolve, 5_000, "waited for the other session") })
-        try {
-          assert.equal(await Promise.race([store.withSession(free.id, async () => "free"), stalled]), "free")
-        } finally {
-          clearTimeout(timer)
-          release()
-          await holding
-        }
+        const stableSchema = opened.withStableSchema ?? (<T>(fn: () => Promise<T>) => fn())
+        await stableSchema(async () => {
+          // A store that shared one lock would wait here for ever, so a watchdog ends that wait and lets the first
+          // callback go. It only decides how a broken store fails. What passes is decided by `order`.
+          let watchdog!: NodeJS.Timeout
+          const stuck = new Promise<never>((_, reject) => {
+            watchdog = setTimeout(reject, 30_000, new Error("the second session never got its lock while the first was held"))
+          })
+          const holding = store.withSession(held.id, async () => {
+            order.push("first session locked")
+            locked()
+            await gate
+            order.push("first session released")
+          })
+          try {
+            await Promise.race([lockTaken, holding, stuck])
+            await Promise.race([stuck, store.withSession(free.id, async tx => {
+              await tx.updateSession(free.id, { title: written })
+              order.push("second session wrote")
+            })])
+            order.push("second session committed")
+          } finally {
+            clearTimeout(watchdog)
+            release()
+            await holding
+          }
+        })
+        assert.deepEqual(order, ["first session locked", "second session wrote", "second session committed", "first session released"])
+        assert.equal((await store.getSession(free.id))?.title, written)
       })
 
       it("finds sessions by title or conversation text, most recently active first", async () => {
