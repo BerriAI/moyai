@@ -402,7 +402,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   function moved(node: HTMLDivElement) {
     const { top, height } = seen.current
     if (node.scrollTop === top && node.clientHeight === height) return false
-    if (follow.current && node.clientHeight !== height && node.scrollTop >= top) {
+    // Losing or gaining room moves the view by no more than the room itself. Further than that is the reader.
+    if (follow.current && Math.abs(node.scrollTop - top) <= Math.abs(node.clientHeight - height)) {
       jump()
       return false
     }
