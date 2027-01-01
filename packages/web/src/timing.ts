@@ -50,7 +50,7 @@ export type TimingEntry =
   | { kind: "slow_input"; at: number; ms: number; event: string; doing: Doing }
   | { kind: "long_task"; at: number; ms: number; doing: Doing }
 
-export interface LoadTimes { paint?: number; content?: number; usable?: number; list?: number }
+export interface LoadTimes { paint?: number; content?: number; usable?: number }
 
 export interface TimingSnapshot {
   load: LoadTimes
@@ -90,9 +90,9 @@ export function createTiming(clock: Clock) {
   let sessions: number | undefined
   let worstInput = 0, slowInputs = 0, longTasks = 0, worstTask = 0
   let lastInput: { type: Input; at: number; used: boolean } | undefined
-  let lastHidden: number | undefined
+  let hiddenFrom: number | undefined, hiddenUntil: number | undefined
   let usableAt: number | undefined
-  let shell = false, listed = false, opened = false
+  let shell = false, opened = false
   let opening: Opening | undefined
   let drawnId: string | undefined
   let pendingMenu: number | undefined
@@ -105,9 +105,10 @@ export function createTiming(clock: Clock) {
     if (kept.length > KEPT) kept.shift()
   }
 
-  // A page in the background is not painted, so a timing that spans one says nothing about speed. Going to the
-  // background and coming back are both noted, which also covers what starts while the page is hidden.
-  const hiddenSince = (start: number) => lastHidden !== undefined && lastHidden >= start
+  // A page in the background is not painted and its work is held back, so a timing that touches the last time it
+  // was there says nothing about speed. That covers what starts while the page is hidden, too.
+  const hiddenDuring = (start: number, end: number) => hiddenFrom !== undefined && end >= hiddenFrom && start <= (hiddenUntil ?? Infinity)
+  const hiddenSince = (start: number) => hiddenDuring(start, Infinity)
 
   /** The input that caused what is starting now, used once. Without a recent one the change starts now. */
   function cause(): { at: number; from: Input | "route" } {
@@ -171,8 +172,11 @@ export function createTiming(clock: Clock) {
       pendingSend = lastInput && lastInput.at > 0 && lastInput.at <= now && now - lastInput.at <= 1000 ? lastInput.at : now
     },
 
-    /** The page went to the background or came back from it. */
-    visibilityChanged() { lastHidden = clock.now() },
+    /** The page went to the background, or came back from it. */
+    visibilityChanged(hidden: boolean) {
+      if (!hidden) hiddenUntil = clock.now()
+      else if (hiddenFrom === undefined || hiddenUntil !== undefined) { hiddenFrom = clock.now(); hiddenUntil = undefined }
+    },
 
     paint(name: string, at: number) {
       // A page opened in the background paints when it is first looked at, which is not how long it took to load.
@@ -191,13 +195,9 @@ export function createTiming(clock: Clock) {
       })
     },
 
-    /** The session list reached the app: timed to the frame after it. A phone draws none of it until the menu opens. */
+    /** How many sessions the list holds, which explains a slow menu. None until the list arrives. */
     sessionsListed(count: number) {
-      // Before the list arrives there are none to count, which is not the same as having none.
-      if (count || listed) sessions = count
-      if (listed || !count) return
-      listed = true
-      clock.afterPaint(at => { if (!hiddenSince(0)) load.list = whole(at) })
+      if (count || sessions !== undefined) sessions = count
     },
 
     menuOpened() {
@@ -273,7 +273,7 @@ export function createTiming(clock: Clock) {
 
     /** An input and the time until the page next painted. The events of one interaction share an id. */
     slowInput(id: number, event: string, start: number, ms: number) {
-      if (ms < SLOW_MS) return
+      if (ms < SLOW_MS || hiddenDuring(start, start + ms)) return
       worstInput = Math.max(worstInput, whole(ms))
       if (id && slowest?.id === id) {
         if (ms > slowest.entry.ms) { slowest.entry.ms = whole(ms); slowest.entry.event = event }
@@ -286,7 +286,7 @@ export function createTiming(clock: Clock) {
     },
 
     longTask(start: number, ms: number) {
-      if (ms < SLOW_MS) return
+      if (ms < SLOW_MS || hiddenDuring(start, start + ms)) return
       longTasks++
       worstTask = Math.max(worstTask, whole(ms))
       keep({ kind: "long_task", at: whole(start), ms: whole(ms), doing: doing(start, start + ms) })
@@ -329,7 +329,7 @@ export function timingReport({ load, sessions, worstInput, slowInputs, longTasks
   if (device.unmeasured.length) lines.push(`Not measured by this browser: ${device.unmeasured.join(", ")}`)
   const loaded = [
     load.paint !== undefined && `first paint ${load.paint} ms`, load.content !== undefined && `content ${load.content} ms`,
-    load.usable !== undefined && `usable ${load.usable} ms`, load.list !== undefined && `sessions loaded ${load.list} ms`,
+    load.usable !== undefined && `usable ${load.usable} ms`,
   ].filter(Boolean)
   lines.push(loaded.length ? `Load: ${loaded.join(", ")}` : "Load: not measured")
   // A browser that cannot measure inputs or tasks has none to report, which must not read as having had none.
@@ -357,28 +357,28 @@ export function timingReport({ load, sessions, worstInput, slowInputs, longTasks
   return lines.join("\n")
 }
 
-let painted: Array<(at: number) => void> = []
+let waiting: Array<(at: number) => void> = []
 
 const urgent = { priority: "user-blocking" } as const
 const ignore = () => {}
 
-function framePainted() {
-  const at = performance.now()
-  const ready = painted
-  painted = []
-  for (const call of ready) call(at)
-}
-
 // A frame callback runs before the frame is painted, and a task posted from it runs after. Work the app had already
 // queued would run first and be counted as painting, so the task is posted ahead of it where the browser allows.
 function afterPaint(done: (at: number) => void) {
-  if (painted.push(done) > 1) return
+  if (waiting.push(done) > 1) return
   requestAnimationFrame(() => {
+    // Taken now: what asks after this frame has started is painted by the next one.
+    const ready = waiting
+    waiting = []
+    const painted = () => {
+      const at = performance.now()
+      for (const call of ready) call(at)
+    }
     const ahead = (globalThis as { scheduler?: { postTask?(task: () => void, options: { priority: "user-blocking" }): Promise<unknown> } }).scheduler
-    if (ahead?.postTask) return void ahead.postTask(framePainted, urgent).catch(ignore)
+    if (ahead?.postTask) return void ahead.postTask(painted, urgent).catch(ignore)
     // Closed once it has fired: an open port would keep a test process from exiting.
     const channel = new MessageChannel()
-    channel.port1.onmessage = () => { channel.port1.close(); framePainted() }
+    channel.port1.onmessage = () => { channel.port1.close(); painted() }
     channel.port2.postMessage(0)
   })
 }
@@ -389,11 +389,10 @@ export const timing = createTiming({
   request(path, after, before) {
     try {
       const url = location.origin + path
-      for (const timed of performance.getEntriesByName(url, "resource") as PerformanceResourceTiming[]) {
-        if (timed.fetchStart >= after && timed.responseEnd <= before) {
-          return { start: timed.fetchStart, end: timed.responseEnd, bytes: timed.decodedBodySize, wireBytes: timed.transferSize }
-        }
-      }
+      // The last one in the window is the one whose answer was used: an earlier one failed or was asked again.
+      const timed = (performance.getEntriesByName(url, "resource") as PerformanceResourceTiming[])
+        .filter(entry => entry.fetchStart >= after && entry.responseEnd <= before).at(-1)
+      return timed && { start: timed.fetchStart, end: timed.responseEnd, bytes: timed.decodedBodySize, wireBytes: timed.transferSize }
     } catch { /* A browser that does not time requests still times the wait for the answer. */ }
   },
 })
@@ -411,8 +410,8 @@ function observe(type: string, label: string, options: PerformanceObserverInit, 
 
 /** Starts listening, once, when the page starts. */
 export function startTiming(): void {
-  if (document.visibilityState === "hidden") timing.visibilityChanged()
-  document.addEventListener("visibilitychange", () => timing.visibilityChanged())
+  if (document.visibilityState === "hidden") timing.visibilityChanged(true)
+  document.addEventListener("visibilitychange", () => timing.visibilityChanged(document.visibilityState === "hidden"))
   const passive = { capture: true, passive: true }
   document.addEventListener("click", event => timing.input("tap", event.timeStamp), passive)
   document.addEventListener("keydown", event => timing.input("key", event.timeStamp), passive)
@@ -459,7 +458,10 @@ export function transcriptStep(told: Told, rows: number, full: boolean): Told {
   return full || !rows ? "full" : "first"
 }
 
-/** Reports when a conversation's rows reach the page, and when a message this browser sent appears in it. */
+/**
+ * Reports when a conversation's rows reach the page, and when a message this browser sent appears in it. Pass no
+ * message id for a conversation other people write in: theirs could arrive first and be taken for the one sent.
+ */
 export function useTranscriptTiming(sessionId: string, rows: number, skipped: number, lastUserMessageId?: string): void {
   const full = skipped === 0
   // Kept with the conversation on the page, so one that is hidden and shown again is not taken for a new one.
@@ -484,5 +486,5 @@ export function useTranscriptTiming(sessionId: string, rows: number, skipped: nu
 export function useShellTiming(menuOpen: boolean, sessions: number): void {
   React.useLayoutEffect(() => { timing.shellDrawn() }, [])
   React.useLayoutEffect(() => { if (menuOpen) timing.menuOpened() }, [menuOpen])
-  React.useLayoutEffect(() => { timing.sessionsListed(sessions) }, [sessions])
+  React.useEffect(() => { timing.sessionsListed(sessions) }, [sessions])
 }

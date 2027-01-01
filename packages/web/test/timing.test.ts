@@ -11,7 +11,7 @@ function page() {
   const timing = createTiming({
     now: () => clock.time,
     afterPaint: done => { waiting.push(done) },
-    request: (path, after, before) => requests.get(path)?.find(timed => timed.start >= after && timed.end <= before),
+    request: (path, after, before) => requests.get(path)?.filter(timed => timed.start >= after && timed.end <= before).at(-1),
   })
   /** The browser paints at `time`, which is when everything waiting on a frame hears about it. */
   function paint(time: number) {
@@ -187,23 +187,39 @@ test("a timing that spans the page being in the background is dropped", () => {
   at(110)
   timing.menuOpened()
   at(150)
-  timing.visibilityChanged()
-  paint(60_000)
+  timing.visibilityChanged(true)
+  at(60_000)
+  timing.visibilityChanged(false)
+  paint(60_010)
   input("tap", 61_000)
   at(61_010)
   timing.menuOpened()
   paint(61_200)
   assert.deepEqual(entries(), [{ kind: "menu_open", at: 61_000, ms: 200 }])
   // What starts while the page is in the background is painted only once it is looked at again.
-  timing.visibilityChanged()
+  at(65_000)
+  timing.visibilityChanged(true)
   input("back", 70_000)
   at(70_010)
   timing.menuOpened()
   at(95_000)
-  timing.visibilityChanged()
+  timing.visibilityChanged(false)
   paint(95_050)
   assert.equal(entries().length, 1)
-  // A page opened in the background has no honest load time, first paint included.
+  // Work the browser held back in the background is not the app being slow, whenever it is reported.
+  timing.longTask(64_900, 400)
+  timing.longTask(80_000, 900)
+  timing.slowInput(4, "click", 94_900, 300)
+  timing.longTask(96_000, 250)
+  assert.deepEqual(entries().map(entry => [entry.kind, entry.at]), [["menu_open", 61_000], ["long_task", 96_000]])
+  assert.deepEqual([timing.snapshot().longTasks, timing.snapshot().slowInputs], [1, 0])
+})
+
+test("a page opened in the background has no honest load time", () => {
+  const { timing, at, paint } = page()
+  timing.visibilityChanged(true)
+  at(95_000)
+  timing.visibilityChanged(false)
   timing.shellDrawn()
   timing.paint("first-paint", 95_060)
   timing.paint("first-contentful-paint", 95_060)
@@ -211,7 +227,7 @@ test("a timing that spans the page being in the background is dropped", () => {
   assert.deepEqual(timing.snapshot().load, {})
 })
 
-test("loading records first paint, content, the usable frame and the session list", () => {
+test("loading records first paint, content and the usable frame, and the list's size once it arrives", () => {
   const { timing, paint } = page()
   timing.paint("first-paint", 410.4)
   timing.paint("first-contentful-paint", 433.6)
@@ -219,15 +235,13 @@ test("loading records first paint, content, the usable frame and the session lis
   timing.shellDrawn()
   paint(1200)
   timing.sessionsListed(0)
-  paint(1300)
   assert.equal(timing.snapshot().sessions, undefined, "the list has not arrived yet")
   timing.sessionsListed(340)
-  paint(1800)
   timing.shellDrawn()
-  timing.sessionsListed(341)
   paint(9000)
+  timing.sessionsListed(0)
   const { load, sessions } = timing.snapshot()
-  assert.deepEqual([load, sessions], [{ paint: 410, content: 434, usable: 1200, list: 1800 }, 341])
+  assert.deepEqual([load, sessions], [{ paint: 410, content: 434, usable: 1200 }, 0])
 })
 
 test("a sent message is timed until it shows, and only for a send from this browser", () => {
@@ -394,7 +408,7 @@ test("the report is numbers and fixed words, with nothing that names a session",
   assert.equal(report, [
     "Moyai speed on this device",
     "8 cores, 4 GB memory, 4g, phone layout, 342 sessions",
-    "Load: first paint 400 ms, content 420 ms, usable 900 ms, sessions loaded 1500 ms",
+    "Load: first paint 400 ms, content 420 ms, usable 900 ms",
     "Slowest input 1141 ms.",
     "Over 200 ms: 1 inputs, 1 long tasks, longest 812 ms.",
     "",
@@ -579,6 +593,8 @@ test("only a session that opens as the page loads counts from the start of the l
 test("a session opened by a link finds the request made before the app started", () => {
   const { timing, at, paint, entries, requested } = page()
   // The page asks for the session while the app's script is still downloading.
+  // An attempt that failed and was asked again is not the request whose answer was used.
+  requested("/api/sessions/a", 40, 90, 0, 0)
   requested("/api/sessions/a", 120, 900, 2048 * 1024, 300 * 1024)
   at(1500)
   const opening = timing.sessionOpening("a", false)
