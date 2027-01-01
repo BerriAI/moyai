@@ -31,6 +31,8 @@ async function setup(t: TestContext, { models = listed, mint = 200 }: { models?:
       response.writeHead(mint, { "content-type": "application/json" }).end(JSON.stringify({ value: "one-call-secret" }))
     } else if (request.url === "/v1/realtime/calls" && request.headers.authorization === "Bearer one-call-secret") {
       response.writeHead(201, { "content-type": "application/sdp" }).end("v=0 answer")
+    } else if (request.url === "/v1/audio/transcriptions" && keyed) {
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ text: " Run the auth tests. " }))
     } else response.writeHead(401).end()
   })
   await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
@@ -48,10 +50,17 @@ async function setup(t: TestContext, { models = listed, mint = 200 }: { models?:
   t.after(() => app.close())
   // As the server registers it: off unless a route asks for a limit.
   await app.register(rateLimit, { global: false, max: 600, timeWindow: "1 minute" })
-  registerTalkRoutes(app, config, { getSession: async id => (sessions[id] as Session | undefined) ?? null }, new LiteLLMGateway(config))
+  const saved = new Map<string, Record<string, unknown> | null>()
+  registerTalkRoutes(app, config, {
+    getSession: async id => (sessions[id] as Session | undefined) ?? null,
+    getSetting: async key => saved.get(key) ? { value: saved.get(key)!, updatedAt: "" } : null,
+    putSetting: async (key, value) => { saved.set(key, value) },
+  }, new LiteLLMGateway(config))
   const talk = (id?: string, payload: object = { sdp: "v=0 offer" }) =>
     app.inject({ method: "POST", url: id ? `/api/sessions/${id}/talk` : "/api/talk", payload })
-  return { app, talk, seen }
+  const dictate = (body: Buffer | string, type = "audio/webm;codecs=opus") =>
+    app.inject({ method: "POST", url: "/api/dictation", body, headers: { "content-type": type } })
+  return { app, talk, dictate, seen }
 }
 
 it("offers speech only when the gateway has the models, with nothing configured", async t => {
@@ -95,6 +104,7 @@ it("refuses a teammate's session, a bot's session and anything but an offer", as
 it("says so when the gateway has no voice model or refuses it", async t => {
   const none = await setup(t, { models: ["anthropic/claude-haiku-5-5"] })
   assert.equal((await none.talk("mine")).statusCode, 404)
+  assert.equal((await none.dictate(Buffer.from("audio"))).statusCode, 404)
   assert.equal(none.seen.length, 0)
   const refused = await setup(t, { mint: 403 })
   const response = await refused.talk("mine")
@@ -113,4 +123,45 @@ it("limits how often and how much a person can send to open a call", async t => 
   for (let call = 0; call < 21; call++) statuses.push((await talk("mine")).statusCode)
   assert.equal(statuses.filter(status => status === 200).length, 18)
   assert.deepEqual(statuses.slice(18), [429, 429, 429])
+})
+
+it("turns one recording into text", async t => {
+  const { dictate, seen } = await setup(t)
+  const response = await dictate(Buffer.from("opus bytes"))
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.json(), { text: "Run the auth tests." })
+  assert.equal(seen[0].path, "/v1/audio/transcriptions")
+  assert.match(seen[0].type ?? "", /^multipart\/form-data/)
+  const form = seen[0].body.toString("latin1")
+  assert.match(form, /name="model"\r\n\r\nopenai\/gpt-4o-mini-transcribe/)
+  assert.match(form, /filename="speech\.webm"\r\nContent-Type: audio\/webm/)
+  assert.ok(form.includes("opus bytes"))
+  // Nothing but a recording is read.
+  assert.notEqual((await dictate(JSON.stringify({ file: "x" }), "application/json")).statusCode, 200)
+  assert.equal((await dictate(Buffer.alloc(0))).statusCode, 400)
+  assert.equal(seen.length, 1)
+})
+
+it("lets an admin choose the models, and falls back to what the gateway lists when a field is cleared", async t => {
+  const { app, talk, seen } = await setup(t)
+  const path = "/api/admin/settings/speech"
+  assert.deepEqual((await app.inject({ url: path })).json(), {
+    talkModel: null, dictationModel: null, found: { talk: "openai/gpt-realtime-2.1", dictation: "openai/gpt-4o-mini-transcribe" },
+  })
+  const put = await app.inject({ method: "PUT", url: path, payload: { talkModel: " azure/my-realtime ", dictationModel: "" } })
+  assert.equal(put.statusCode, 200)
+  assert.equal(put.json().talkModel, "azure/my-realtime")
+  assert.equal(put.json().dictationModel, null)
+  await talk("mine")
+  assert.equal(JSON.parse(seen[0].body.toString()).session.model, "azure/my-realtime")
+  await app.inject({ method: "PUT", url: path, payload: { talkModel: null, dictationModel: null } })
+  await talk("mine")
+  assert.equal(JSON.parse(seen[2].body.toString()).session.model, "openai/gpt-realtime-2.1")
+})
+
+it("makes speech available on a gateway that lists no speech model once an admin names one", async t => {
+  const { app } = await setup(t, { models: ["anthropic/claude-haiku-5-5"] })
+  assert.deepEqual((await app.inject({ url: "/api/speech" })).json(), { talk: false, dictation: false })
+  await app.inject({ method: "PUT", url: "/api/admin/settings/speech", payload: { talkModel: "my-voice", dictationModel: "my-stt" } })
+  assert.deepEqual((await app.inject({ url: "/api/speech" })).json(), { talk: true, dictation: true })
 })
