@@ -59,7 +59,7 @@ import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
 import { afterStartupList, runStartupFetches } from "./startup"
-import { followSessionList, keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage } from "./sessionAlerts"
+import { followSessionList, keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
@@ -553,15 +553,16 @@ function App({ account, onAccountChange }: {
       if (cancelled) return
       clearRetry()
       const requiredGeneration = recentSessionsGeneration.current + 1
+      // A request that was overtaken retries only if the newer one did not bring the list up to date.
+      const retryIfBehind = async () => {
+        const list = { applied: lastAppliedSessionsGeneration, out: sessionListOut }
+        if (await sessionListBehind(requiredGeneration, list)) scheduleRetry(requiredGeneration)
+      }
       void refreshSessions(() => !cancelled).then(
-        () => {
-          if (lastAppliedSessionsGeneration.current < requiredGeneration) {
-            scheduleRetry(requiredGeneration)
-          }
-        },
+        retryIfBehind,
         (error) => {
           if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return
-          scheduleRetry(requiredGeneration)
+          return retryIfBehind()
         },
       )
     })

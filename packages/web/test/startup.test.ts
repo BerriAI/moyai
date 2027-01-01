@@ -4,7 +4,7 @@ import test, { type TestContext } from "node:test"
 import { BOOT_REQUEST_MAX_AGE_MS, dropBootRequests, takeBootRequest } from "../src/bootRequests"
 import { afterStartupList, runStartupFetches, STARTUP_LIST_WAIT_MS } from "../src/startup"
 import { api } from "../src/v2-api"
-import { followSessionList, keepPendingSessions, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage } from "../src/sessionAlerts"
+import { followSessionList, keepPendingSessions, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "../src/sessionAlerts"
 
 test("sessions failure preserves models and selection", async () => {
   let onModelErrorCalled = false
@@ -391,6 +391,42 @@ test("rows that stopped being wanted while they waited are neither fetched nor a
   rows.resolve({ partial: true, sessions: [{ id: "a" }] })
   assert.equal(await fetching, true)
   assert.deepEqual([asked, applied], [1, 0])
+})
+
+test("an overtaken list refresh waits for the newer request before it decides to retry", async () => {
+  // Request 4 was given up on after its wait and request 5 went out. Request 4 now answers, too late to apply.
+  const newer = deferred()
+  const list = { applied: { current: 3 }, out: { current: newer.promise as Promise<unknown> } }
+  let behind: boolean | undefined
+  void sessionListBehind(4, list).then(value => { behind = value })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(behind, undefined, "retrying now would discard the newer request's answer")
+  list.applied.current = 5
+  newer.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(behind, false)
+
+  // The newer request failed, so the list is still behind and the retry is due.
+  const failing = deferred()
+  const failed = { applied: { current: 3 }, out: { current: failing.promise as Promise<unknown> } }
+  const stillBehind = sessionListBehind(4, failed)
+  failing.reject(new Error("offline"))
+  assert.equal(await stillBehind, true)
+
+  // Another request went out while this one waited: it is waited for as well.
+  const first = deferred()
+  const second = deferred()
+  const chained = { applied: { current: 3 }, out: { current: first.promise as Promise<unknown> } }
+  const waiting = sessionListBehind(4, chained)
+  chained.out.current = second.promise
+  first.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  chained.applied.current = 6
+  second.resolve()
+  assert.equal(await waiting, false)
+
+  // A list that is already up to date needs nothing.
+  assert.equal(await sessionListBehind(3, { applied: { current: 3 }, out: { current: new Promise(() => {}) } }), false)
 })
 
 function heldList(ids: string[], generation = 3) {

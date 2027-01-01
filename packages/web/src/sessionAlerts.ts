@@ -54,6 +54,22 @@ export async function refreshSessionDetailAndList(
   ])
 }
 
+/**
+ * Whether the list is still behind `required` once the newest whole-list request has settled. A refresh
+ * that was overtaken asks this before it retries: retrying while the newer request is still out would
+ * discard that request's answer and download the list once more.
+ */
+export async function sessionListBehind(
+  required: number,
+  list: { applied: { current: number }; out: { current: Promise<unknown> } },
+) {
+  for (let out: Promise<unknown> | undefined; list.applied.current < required && out !== list.out.current;) {
+    out = list.out.current
+    await out.catch(() => {})
+  }
+  return list.applied.current < required
+}
+
 /** Past this many changed rows one whole-list request is cheaper than naming them. */
 const MAX_ROWS = 20
 /** A large list on a slow phone link can take most of this long. Past it the request is taken for dead. */
