@@ -5,7 +5,7 @@ import { errorMessage } from "./ManagementUI"
 import { closeMicrophone, openMicrophone } from "./microphone"
 import type { SessionTimeline } from "./sessionTimeline"
 import type { TalkTurn } from "@moyai/shared"
-import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, talkSaid, talkSent, talkSettled, talkUnheard, unheardTurns, type Said, type TalkPhase } from "./talkEvents"
+import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, talkBatches, talkSaid, talkSent, talkSettled, talkUnheard, unheardTurns, type Said, type TalkPhase } from "./talkEvents"
 import "./talk.css"
 
 interface Call {
@@ -47,6 +47,8 @@ interface Call {
   spoke: boolean
   /** The last thing being saved. Turns are saved one after another, so they stay in the order they were said. */
   saving: Promise<unknown>
+  /** The last request and what followed from it. Requests go one after another, each after what was said before it is saved. */
+  requests: Promise<unknown>
   /** Requests on their way to the agent. On Home one of them starts the session that keeps the call. */
   flying: number
   /** Something that was said could not be saved. Said once the call is over. */
@@ -57,8 +59,6 @@ interface Call {
 
 const LOST = "What was said in this call could not be saved."
 
-// How many turns one request carries: well under what a closing page is allowed to send.
-const BATCH = 50
 // How long a call that was ended waits, unheard, for the person's last words to be written down.
 const LAST_WORDS = 2500
 // How many open a new session. A call on Home that ran longer than this before asking for work keeps its newest.
@@ -196,9 +196,9 @@ export function useTalk(options: TalkOptions) {
   // Saves turns to a session, after whatever is already being saved, so they stay in the order they were said.
   // A closing page cannot wait its turn, so `now` sends them at once.
   const save = (current: Call, sessionId: string, turns: TalkTurn[], now = false) => {
-    for (let at = 0; at < turns.length; at += BATCH) {
-      const batch = turns.slice(at, at + BATCH)
-      if (now) void api.talkTurns(sessionId, batch, true).catch(() => {})
+    for (const [at, batch] of talkBatches(turns).entries()) {
+      // A closing page may send 64 KiB in all, so the first request is the one sure to leave with it.
+      if (now) void api.talkTurns(sessionId, batch, at === 0).catch(() => {})
       // A turn is told apart by its id, so one that is sent again after a failure is still kept once.
       else current.saving = current.saving.then(() => api.talkTurns(sessionId, batch, true))
         .catch(() => later().then(() => api.talkTurns(sessionId, batch))).catch(() => lost(current))
@@ -218,9 +218,11 @@ export function useTalk(options: TalkOptions) {
     current.said = rest
     take(current, turns)
     if (!current.spoke || !current.ready.length) return
+    // While a request is on its way nothing is saved, so what was said around it keeps its order. On Home the
+    // request may be starting the session, and its answer decides where these go. A closing page cannot wait.
+    if (current.flying && !(now && current.session)) return
     if (current.session) return save(current, current.session, current.ready.splice(0), now)
-    // A request that is on its way may be starting the session. Its answer decides where these go.
-    if (!over || current.flying) return
+    if (!over) return
     const ready = current.ready.splice(0)
     // Tried once: a second try could open a second session for the same call.
     void latest.current.onKeep(ready.slice(0, OPENING)).then(started => { if (started) save(current, started, ready.slice(OPENING)) }, () => lost(current))
@@ -340,7 +342,7 @@ export function useTalk(options: TalkOptions) {
         // finished turn does, so no answer has to be matched to the request that asked for it.
         // It goes to the session the person was in when they asked, whatever page is open once it is its turn.
         const { onSend } = latest.current
-        const sent = current.saving.then(() => {
+        const sent = current.requests.then(() => current.saving).then(() => {
           if (!home || !current.session) return onSend(action.message, before)
           // An earlier request of this call has started its session since, so this one belongs there, not in a
           // second new session. What was to open a session is kept the usual way.
@@ -348,9 +350,7 @@ export function useTalk(options: TalkOptions) {
           if (latest.current.sessionId !== current.session) throw new Error("The session this call started is not open.")
           return latest.current.onSend(action.message, [])
         })
-        // What is said next is kept after the request, which is what it answers.
-        current.saving = Promise.allSettled([current.saving, sent])
-        sent.then(started => {
+        current.requests = sent.then(started => {
           // No message was written, as when the words were a command, so the words are still what was said.
           settled(Boolean(started))
           // The session the request went to keeps the call from here, whether or not the call is still up.
@@ -384,7 +384,7 @@ export function useTalk(options: TalkOptions) {
     let meter: AudioContext | undefined
     try { meter = new AudioContext() } catch {}
     const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, starting: [], asked: false, replying: false, owed: false, muted: false, asking: new AbortController(), heard: finishedTurns(timeline.items).at(-1)?.id,
-      session: sessionId, said: [], ready: [], spoke: false, saving: Promise.resolve(), flying: 0 }
+      session: sessionId, said: [], ready: [], spoke: false, saving: Promise.resolve(), requests: Promise.resolve(), flying: 0 }
     call.current = current
     said.current = new Set()
     // The call is live at once. The line opens underneath, and the wait is only named when it runs long.

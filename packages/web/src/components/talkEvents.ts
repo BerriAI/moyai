@@ -147,6 +147,27 @@ export function talkSettled(said: Said[], all = false): { turns: TalkTurn[]; res
   }
 }
 
+/**
+ * Splits turns into requests, in order. Each carries at most `count` turns and `bytes` of JSON, which keeps it
+ * under the 64 KiB a browser lets a closing page send.
+ */
+export function talkBatches(turns: TalkTurn[], count = 50, bytes = 60_000): TalkTurn[][] {
+  const size = (turn: TalkTurn) => new TextEncoder().encode(JSON.stringify(turn)).length + 1
+  const batches: TalkTurn[][] = []
+  let room = 0
+  for (const turn of turns) {
+    const last = batches.at(-1)
+    if (!last || last.length >= count || size(turn) > room) {
+      batches.push([turn])
+      room = bytes - size(turn)
+    } else {
+      last.push(turn)
+      room -= size(turn)
+    }
+  }
+  return batches
+}
+
 /** The person's words are still being written down. */
 export const talkUnheard = (said: Said[]) => said.some(turn => turn.role === "user" && turn.open)
 

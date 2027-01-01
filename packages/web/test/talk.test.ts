@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { it } from "node:test"
 import { TALK_SEND, TALK_STOP, type SessionEvent } from "@moyai/shared"
 import { createSessionTimeline, sessionTimeline } from "../src/components/sessionTimeline"
-import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, talkSaid, talkSent, talkSettled, talkUnheard, unheardTurns, type Said } from "../src/components/talkEvents"
+import { finishedTurns, latestAnswer, talkActions, talkBatches, talkAnswer, talkNote, talkReplies, talkSaid, talkSent, talkSettled, talkUnheard, unheardTurns, type Said } from "../src/components/talkEvents"
 import { transcriptRows } from "../src/components/transcriptRows"
 
 const call = (name: string, args: string, call_id = "call-1") =>
@@ -252,6 +252,19 @@ it("ends only the reply that is over when a cut-off reply finishes after the nex
   assert.deepEqual(said.map(turn => [turn.id, turn.open]), [["u1", false], ["a1", false], ["u2", true], ["a2", true]])
   const done = hear([voice("a2", "stopping.", "r2"), heard("u2", "Stop, that is enough"), replied("r2")], said)
   assert.deepEqual(kept(done), ["How is it going?", "It is still", "Stop, that is enough", "Sure, stopping."])
+})
+
+it("splits what is saved into requests a closing page is allowed to send, keeping the order", () => {
+  const turn = (id: number, text: string) => ({ id: `item-${id}`, role: "user" as const, text })
+  assert.deepEqual(talkBatches([]), [])
+  // Fifty of the longest turns are far more than one such request may carry.
+  const long = Array.from({ length: 50 }, (_, index) => turn(index, "\u{1F600}".repeat(1000)))
+  const batches = talkBatches(long)
+  assert.ok(batches.length > 1)
+  assert.deepEqual(batches.flat(), long)
+  for (const batch of batches) assert.ok(new TextEncoder().encode(JSON.stringify({ turns: batch })).length < 64 * 1024)
+  // Short turns are still counted, so a request never carries more than the server takes.
+  assert.deepEqual(talkBatches(Array.from({ length: 120 }, (_, index) => turn(index, "Hi"))).map(batch => batch.length), [50, 50, 20])
 })
 
 it("gives up on words that are never written down, so they do not hold back the rest of the call", () => {
