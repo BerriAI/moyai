@@ -79,11 +79,12 @@ function fetchIndex(text) {
 }
 
 // True when a tar command extracts: old-style `tar xzf`, a short option cluster with `x`
-// anywhere among its options (`tar -C dir -xzf a`), or `--extract`/`--get`.
+// anywhere among its options (`tar -C dir -xzf a`, also with the archive attached as in
+// `-xzf/tmp/a.tgz`), or `--extract`/`--get`. Letters after `f` are a file name, not options.
 function tarExtracts(text) {
   for (const m of text.matchAll(TAR_CMD)) {
     const args = m[1].replace(/\\\n/g, " ")
-    if (/^\s+[A-Za-z]*x[A-Za-z]*(?=\s|$)/.test(args) || /\s-[A-Za-z]*x[A-Za-z]*(?=\s|$)/.test(args) || /\s--(?:extract|get)(?=\s|$)/.test(args)) return true
+    if (/^\s+[A-Za-z]*x[A-Za-z]*(?=\s|$)/.test(args) || /\s-[A-Za-eg-z]*x/.test(args) || /\s--(?:extract|get)(?=\s|$)/.test(args)) return true
   }
   return false
 }
@@ -116,22 +117,29 @@ function segmentFrom(text, index) {
   return end < 0 ? rest : rest.slice(0, end)
 }
 
+// Commands each tool knows. The first word of a command line that is one of these is the
+// subcommand; words before it are options and their values (`npm --prefix /x install`), and
+// words after it are arguments (`npm run install` runs a script named install).
+const TOOL_COMMANDS = {
+  npm: "install i add ci run run-script exec x test t start stop restart rebuild rb pack publish cache config c uninstall remove rm un update up upgrade link ln prune audit version view ls list root prefix init create dedupe outdated doctor explain fund login logout pkg query set get install-test it install-ci-test cit",
+  pnpm: "add install i run exec dlx remove rm uninstall un update up upgrade test t start store config fetch rebuild rb prune link ln import patch publish pack audit list ls outdated why create init setup env deploy",
+  pip: "install download uninstall freeze inspect list show check config search cache index wheel hash completion debug help",
+}
+
 function checkPackageInstalls(unit, add) {
-  // Each rule names a tool, the subcommands that install, and what makes the install unsafe.
-  // The subcommand is looked up among the command's words, so options before it, with or
-  // without separate values (`npm --prefix /x install -g`, `pip --cache-dir /x install`), are seen.
   const global = (s) => /\s(?:-g|--global|--location[= ]global)(?=\s|$)/.test(s)
   const rules = [
-    ["npm", ["install", "i", "add"], global, "global npm install"],
-    ["pnpm", ["add", "install", "i"], global, "global pnpm install"],
-    ["pip[0-9.]*", ["install"], (s) => !/\s--require-hashes(?=\s|$)/.test(s), "pip install without --require-hashes"],
+    ["npm", "npm", ["install", "i", "add"], global, "global npm install"],
+    ["pnpm", "pnpm", ["add", "install", "i"], global, "global pnpm install"],
+    ["pip[0-9.]*", "pip", ["install"], (s) => !/\s--require-hashes(?=\s|$)/.test(s), "pip install without --require-hashes"],
   ]
   const flag = (line, what) => add(line, "package-install", `${what}; install tools from a committed lockfile (npm ci) instead`)
-  for (const [tool, subcommands, bad, what] of rules) {
-    for (const m of unit.text.matchAll(new RegExp(String.raw`(?<![\w.-])${tool}(?![\w.-])`, "g"))) {
+  for (const [pattern, tool, installs, bad, what] of rules) {
+    const known = new Set(TOOL_COMMANDS[tool].split(" "))
+    for (const m of unit.text.matchAll(new RegExp(String.raw`(?<![\w.-])${pattern}(?![\w.-])`, "g"))) {
       const segment = segmentFrom(unit.text, m.index)
-      const words = segment.split(/\s+/).slice(1)
-      if (words.some((w) => subcommands.includes(w)) && bad(segment)) flag(lineOf(unit, m.index), what)
+      const subcommand = segment.split(/\s+/).slice(1).find((w) => known.has(w))
+      if (installs.includes(subcommand) && bad(segment)) flag(lineOf(unit, m.index), what)
     }
   }
   for (const m of unit.text.matchAll(/\byarn\s+global\s+add\b/g)) flag(lineOf(unit, m.index), "global yarn install")
@@ -178,12 +186,16 @@ export function checkDockerfile(file, text) {
     if (t && !t.startsWith("#")) break
   }
 
-  const args = new Map()
+  // Docker scopes ARGs: ones declared before the first FROM are global and are the only ones a
+  // FROM line sees. Inside a stage, `ARG NAME=value` is local to that stage and a bare
+  // `ARG NAME` brings the global default into scope.
+  const globals = new Map()
+  let stageArgs = null
   const stages = new Set(["scratch"])
-  const checkRef = (ref, line, what) => {
+  const checkRef = (ref, line, what, args = globals) => {
     if (!ref) return
     // $VAR, ${VAR}, ${VAR:-default} and ${VAR:+alternate}, as Docker expands them.
-    const vars = [...ref.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?([-+])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/g)]
+    const vars = [...ref.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?)([-+])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/g)]
     if (vars.length === 0) {
       if (stages.has(ref.toLowerCase()) || /^\d+$/.test(ref) || DIGEST.test(ref)) return
       add(line, "image-digest", `${what} ${ref} is not pinned by @sha256 digest`)
@@ -192,18 +204,21 @@ export function checkDockerfile(file, text) {
     let expanded = ref
     let argLine = line
     for (const v of vars) {
-      const name = v[1] ?? v[4]
-      const arg = args.get(name)
-      const set = arg?.value !== undefined && arg.value !== ""
+      const name = v[1] ?? v[5]
+      const arg = args.get(name) ?? globals.get(name)
+      // With a colon (`:-`, `:+`) an empty value counts as unset; without one it counts as set.
+      // An empty default is a value too, as in `ARG PREFIX=` used as `${PREFIX}node@sha256:...`.
+      const declared = arg?.value !== undefined
+      const set = declared && (v[2] === ":" ? arg.value !== "" : true)
       let value
-      if (v[2] === "+") value = set ? v[3] : ""
+      if (v[3] === "+") value = set ? v[4] : ""
       else if (set) value = arg.value
-      else if (v[2] === "-") value = v[3]
+      else if (v[3] === "-") value = v[4]
       else {
         add(line, "image-digest", `${what} uses ARG ${name} without a default; give it a digest-pinned default`)
         return
       }
-      if (set && v[2] !== "+" && argLine === line) argLine = arg.line
+      if (set && v[3] !== "+" && argLine === line) argLine = arg.line
       expanded = expanded.replace(v[0], value)
     }
     if (stages.has(expanded.toLowerCase()) || DIGEST.test(expanded)) return
@@ -215,22 +230,23 @@ export function checkDockerfile(file, text) {
       for (const tok of ins.args.split(/\s+/)) {
         const m = tok.match(/^([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$/)
         if (!m) continue
-        // A bare `ARG NAME` inside a stage brings the global default into scope; it does not clear it.
-        if (m[2] === undefined && args.has(m[1])) continue
-        args.set(m[1], { value: m[2]?.replace(/^(["'])(.*)\1$/, "$2"), line: ins.line })
+        const arg = { value: m[2]?.replace(/^(["'])(.*)\1$/, "$2"), line: ins.line }
+        if (!stageArgs) globals.set(m[1], arg)
+        else stageArgs.set(m[1], m[2] === undefined ? (globals.get(m[1]) ?? arg) : arg)
       }
     } else if (ins.keyword === "FROM") {
       const toks = ins.args.split(/\s+/).filter((t) => !t.startsWith("--"))
       checkRef(toks[0], ins.line, "FROM image")
+      stageArgs = new Map()
       if (toks[1]?.toUpperCase() === "AS" && toks[2]) stages.add(toks[2].toLowerCase())
     } else if (ins.keyword === "COPY" || ins.keyword === "ADD") {
       const from = ins.args.match(/(?:^|\s)--from=(\S+)/)
-      if (from) checkRef(from[1].replace(/^(["'])(.*)\1$/, "$2"), ins.line, "COPY --from image")
+      if (from) checkRef(from[1].replace(/^(["'])(.*)\1$/, "$2"), ins.line, "COPY --from image", stageArgs ?? globals)
       if (ins.keyword === "ADD" && /(?:^|\s)https?:\/\//.test(ins.args) && !/(?:^|\s)--checksum=sha256:[0-9a-f]{64}\b/.test(ins.args)) {
         add(ins.line, "remote-exec", "ADD of a remote URL without --checksum=sha256:")
       }
     } else if (ins.keyword === "RUN") {
-      for (const m of ins.args.matchAll(/--mount=\S*?\bfrom=([^,\s]+)/g)) checkRef(m[1], ins.line, "RUN --mount from image")
+      for (const m of ins.args.matchAll(/--mount=\S*?\bfrom=([^,\s]+)/g)) checkRef(m[1], ins.line, "RUN --mount from image", stageArgs ?? globals)
       let unit = ins
       // BuildKit flags (`--mount=...`, `--network=none`) may come before an exec-form array.
       const command = ins.args.replace(/^(?:--\S+\s+)+/, "")
@@ -349,6 +365,23 @@ export function checkShellScript(file, text) {
   return dedupe(findings)
 }
 
+// True when a one-line YAML flow list has `{}` as a direct entry.
+function flowListHasEmptyEntry(list) {
+  let depth = 0
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i]
+    if (c === "#" && /\s/.test(list[i - 1] ?? " ")) break
+    if (c === "[" || c === "{") {
+      if (c === "{" && depth === 1 && /^\{\s*\}/.test(list.slice(i))) return true
+      depth++
+    } else if (c === "]" || c === "}") {
+      depth--
+      if (depth === 0) break
+    }
+  }
+  return false
+}
+
 export function checkChartTemplate(file, text) {
   const findings = []
   const lines = text.split("\n")
@@ -360,8 +393,10 @@ export function checkChartTemplate(file, text) {
     if (isSandboxPolicy) {
       const flag = (j) => findings.push({ file, line: start + j + 1, rule: "sandbox-egress", message: "sandbox NetworkPolicy contains an allow-all `- {}` egress rule" })
       doc.forEach((l, j) => {
-        // Flow style: `egress: [{}]`.
-        if (/^\s*egress:\s*\[[^\]#]*\{\s*\}/.test(l)) return flag(j)
+        // Flow style: `egress: [{}]`. Only an empty object that is itself a list entry allows
+        // everything; an empty selector nested in a rule (`podSelector: {}`) does not.
+        const flow = l.match(/^\s*egress:\s*(\[.*)$/)
+        if (flow && flowListHasEmptyEntry(flow[1])) return flag(j)
         const m = l.match(/^(\s*)-\s*\{\s*\}\s*(?:#.*)?$/)
         if (!m) return
         // Only an allow-all entry in the egress list matters; walk up to the mapping key that

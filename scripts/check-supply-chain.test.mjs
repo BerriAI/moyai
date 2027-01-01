@@ -270,6 +270,51 @@ describe("review regressions, second round", () => {
   })
 })
 
+describe("review regressions, third round", () => {
+  it("sees a tar archive name attached to -f", () => {
+    assert.deepEqual(rules("Dockerfile", "FROM scratch\nRUN curl -fsSLo /tmp/a.tgz https://example.test/a.tgz && tar -xzf/tmp/a.tgz"), ["2:unverified-archive"])
+    // Letters after f are the file name, so creating `x.tar` is not an extraction.
+    assert.deepEqual(rules("Dockerfile", "FROM scratch\nRUN curl -fsSLo f https://example.test/f && tar -cfx.tar f"), [])
+  })
+
+  it("flags only an empty entry at the outer level of a flow-style egress list", () => {
+    const head = ["kind: NetworkPolicy", "metadata:", "  name: x-sandbox", "spec:"]
+    const check = (egress) => rules("charts/c/templates/np.yaml", [...head, `  egress: ${egress}`].join("\n"))
+    assert.deepEqual(check("[{to: [{podSelector: {}}]}]"), [])
+    assert.deepEqual(check("[{to: [{podSelector: {}}]}, {}]"), ["5:sandbox-egress"])
+    assert.deepEqual(check("[{ports: [{port: 53}]}, { }] # note {}"), ["5:sandbox-egress"])
+    assert.deepEqual(check("[] # {}"), [])
+  })
+
+  it("accepts an empty ARG as an optional image prefix", () => {
+    assert.deepEqual(rules("Dockerfile", `ARG PREFIX=\nFROM \${PREFIX}node${D}`), [])
+    assert.deepEqual(rules("Dockerfile", "ARG PREFIX=\nFROM ${PREFIX}node:22"), ["1:image-digest"])
+    // With a colon an empty value falls back to the default; without one it does not.
+    assert.deepEqual(rules("Dockerfile", `ARG IMG=\nFROM \${IMG:-node${D}}`), [])
+    assert.deepEqual(rules("Dockerfile", `ARG IMG\nFROM \${IMG-node${D}}`), [])
+  })
+
+  it("reads the real subcommand, not a script or package named install", () => {
+    const text = [
+      `FROM node${D}`,
+      "RUN npm run install -- -g",
+      "RUN npm exec install -g",
+      "RUN pip download install",
+      "RUN npm --prefix /tmp install -g some-cli",
+    ].join("\n")
+    assert.deepEqual(rules("Dockerfile", text), ["5:package-install"])
+  })
+
+  it("scopes ARGs the way Docker does", () => {
+    // A stage-local default is not visible to a later FROM; the global default is.
+    const local = [`ARG BASE=node${D}`, "FROM ${BASE} AS one", "ARG BASE=node:22", "FROM ${BASE} AS two"].join("\n")
+    assert.deepEqual(rules("Dockerfile", local), [])
+    // Inside a stage, a bare ARG restores the global default and a valued ARG overrides it.
+    const copy = [`ARG TOOLS=busybox${D}`, "FROM scratch AS one", "ARG TOOLS=busybox:1", "COPY --from=${TOOLS} /bin/sh /sh", "FROM scratch AS two", "ARG TOOLS", "COPY --from=${TOOLS} /bin/sh /sh"].join("\n")
+    assert.deepEqual(rules("Dockerfile", copy), ["3:image-digest"])
+  })
+})
+
 describe("unverified-archive", () => {
   it("flags a download piped into tar without a checksum in the same unit", () => {
     assert.deepEqual(rules("Dockerfile", "FROM scratch\nRUN curl -fsSL https://example.test/t.tgz | tar -xz -C /opt"), ["2:unverified-archive"])
