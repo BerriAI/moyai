@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { SessionSchema } from "@moyai/shared"
 import { dailyCounts, outcomeHeadline } from "../src/components/outcomeNumbers"
-import { botState } from "../src/components/botWorkState"
+import { anyBotNeedsYou, botState } from "../src/components/botWorkState"
 
 const at = "2026-12-01T12:00:00Z"
 const session = (change: object) => SessionSchema.parse({
@@ -20,6 +20,36 @@ test("a bot needs you when it or anything it started is waiting, ahead of runnin
   assert.equal(botState("bot", [{ ...chat, needsYou: "Pick a region" }]), "Needs you")
   assert.equal(botState("bot", [{ ...chat, needsYou: "Pick a region", sharedBy: "Sam" }]), undefined)
   assert.equal(botState("other", [chat, task]), undefined)
+})
+
+test("the Bots mark and a bot's state index a long list once, not once for every session on it", () => {
+  let reads = 0, shared = 0
+  const counted = (change: object) => new Proxy(session(change), {
+    get(target, key, receiver) {
+      if (key === "id") reads++
+      if (key === "sharedBy") shared++
+      return Reflect.get(target, key, receiver)
+    },
+  })
+  // Two bots, each with tasks that started sessions naming no bot, among a person's own sessions.
+  const sessions = Array.from({ length: 300 }, (_, index) => counted(
+    index % 50 === 0 ? { id: `s${index}`, isBotChat: false, botId: index % 100 ? "other" : "bot" }
+      : index % 50 < 5 ? { id: `s${index}`, isBotChat: false, botId: null, parentSessionId: `s${index - index % 50}` }
+      : { id: `s${index}`, isBotChat: false, botId: null }))
+  assert.equal(anyBotNeedsYou(sessions), false)
+  assert.equal(botState("bot", sessions), undefined)
+  assert.ok(reads < 20 * sessions.length, `${reads} reads of an id for ${sessions.length} sessions`)
+  // Started by the other bot's task, and naming no bot itself.
+  sessions[53] = counted({ id: "s53", isBotChat: false, botId: null, parentSessionId: "s50", needsYou: "Pick a region" })
+  assert.equal(anyBotNeedsYou(sessions), true)
+  assert.deepEqual([botState("bot", sessions), botState("other", sessions)], [undefined, "Needs you"])
+  assert.equal(anyBotNeedsYou([session({ needsYou: "Pick a region", sharedBy: "Sam" })]), false, "a teammate's bot is theirs to answer")
+  // With many bots and none of them waiting, the mark still looks at each session once, not once for every bot.
+  const crowd = Array.from({ length: 300 }, (_, index) => counted({ id: `c${index}`, isBotChat: false, botId: `bot-${index % 100}` }))
+  shared = 0
+  assert.equal(anyBotNeedsYou(crowd), false)
+  assert.ok(shared <= crowd.length, `${shared} looks at who shared a session for ${crowd.length} sessions`)
+  assert.equal(anyBotNeedsYou([...crowd, counted({ id: "asks", isBotChat: false, botId: "bot-7", status: "waiting_approval" })]), true)
 })
 
 const metric = (change: object) => ({

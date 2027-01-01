@@ -1,5 +1,5 @@
 import {
-  ArtifactPublication, PreviewPublication, GeneratedImageName, SharedFile, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, TalkTurnSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
+  ArtifactPublication, PreviewPublication, GeneratedImageName, SharedFile, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, TalkTurnSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema, toolLabel,
   type PlanEntry, type SessionEvent, type ToolActivityDetails,
 } from "@moyai/shared"
 
@@ -41,24 +41,7 @@ interface Turn {
   evictedTools?: Set<string>
 }
 
-// ACP titles may contain commands or arguments. Only display short tool identifiers.
-export function toolLabel(title: unknown, details?: ToolActivityDetails): string {
-  if (details?.command || (details?.kind === "execute" && !details.path)) return "Run command"
-  const fallback = details?.kind === "edit" ? "Edit file" : "Tool"
-  if (typeof title !== "string") return fallback
-  const name = title.replace(/^mcp__(?:slack|slack_files)__(?=[a-z_]+$)/i, "Slack ").replace(/^(?:mcp__)?(?:litellm|skills|images|moyai)(?::\s*|__|\.|\s+)/i, "")
-  if (/^Computer · (browser|desktop|capture|request_handoff)$/.test(name)) return name.replace("_", " ")
-  if (/^(run|exec|bash|shell|terminal)(?=$|[\s_:(-])/i.test(name)) return "Run command"
-  if (/^[a-z][a-z0-9]*(?:[_ -]{1,2}[a-z][a-z0-9]*){0,6}$/i.test(name) && name.length <= 52 && !/[a-z0-9]{20}/i.test(name)) {
-    const label = name.replace(/[_-]+/g, " ")
-    return label.charAt(0).toUpperCase() + label.slice(1)
-  }
-  if (/^(read|opened|cat|head|tail)\b/i.test(name)) return "Read file"
-  if (/^(list|ls)\b/i.test(name)) return "List files"
-  if (/^(edit|write|patch|apply_patch)\b/i.test(name)) return "Edit file"
-  if (/^(search|find|grep|rg)\b/i.test(name)) return "Search"
-  return fallback
-}
+export { toolLabel }
 
 function reasoningTokens(usage: unknown) {
   if (!usage || typeof usage !== "object" || !("thoughtTokens" in usage)) return

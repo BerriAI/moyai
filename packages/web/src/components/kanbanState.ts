@@ -114,7 +114,7 @@ export function columnForSession(session: Session, now = Date.now(), unseen: Rea
     if (awaitingChild) return "in_progress"
     // An unread update stays visible, mirroring the sidebar keeping unseen families out of its Archive.
     if (!unseen.has(session.id)
-      && autoArchived(session, new Date(session.lastUserMessage?.at ?? session.createdAt), now)) return "archived"
+      && autoArchived(session, now)) return "archived"
   }
   if (pullRequests?.some(pr => pr.status === "open")) return "in_review"
   if (pullRequests?.length && pullRequests.every(pr => pr.status === "merged")) return "done"
