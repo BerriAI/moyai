@@ -175,7 +175,7 @@ if (setupFingerprint && previousSetup?.value.fingerprint !== setupFingerprint &&
   await server.store.putSetting("local_harness_setup", { fingerprint: setupFingerprint })
 }
 server.orchestrator.startIdleReaper()
-await server.scheduler.syncAll()
+await server.plugins.start()
 await server.app.listen({ port, host: "127.0.0.1" })
 
 // Runners must never outlive this process, whichever way it ends.
