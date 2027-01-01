@@ -459,7 +459,16 @@ export function registerSessionRoutes(
       acting: Boolean(actingUser(request)),
     })
 
-    for (const turn of talk) await store.appendEvent(session.id, null, "talk_turn", turn)
+    // A chat that could not be opened as asked, by its spoken turns or its first message, is not left behind.
+    const discard = () => store.withSession(session.id, async (tx, current) => {
+      if (current.latestEventSeq <= talk.length) await tx.deleteSession(session.id)
+    }).catch(() => {})
+    try {
+      for (const turn of talk) await store.appendEvent(session.id, null, "talk_turn", turn)
+    } catch (error) {
+      await discard()
+      throw error
+    }
     const started = !backlog && input.prompt?.trim()
       ? await orchestrator.startTurn({
           interactive: true, uploads,
@@ -473,7 +482,7 @@ export function registerSessionRoutes(
           teamId: user.teamId,
         }).catch(async error => {
           // A refused first message leaves no empty chat behind.
-          await store.withSession(session.id, async (tx, current) => { if (current.latestEventSeq <= talk.length) await tx.deleteSession(session.id) }).catch(() => {})
+          await discard()
           throw error
         })
       : null

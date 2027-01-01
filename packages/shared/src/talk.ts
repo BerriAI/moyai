@@ -15,5 +15,5 @@ export const TalkTurnSchema = z.object({
 }).strict()
 export type TalkTurn = z.infer<typeof TalkTurnSchema>
 
-export const TalkTurns = z.array(TalkTurnSchema).min(1).max(50)
+export const TalkTurns = z.array(TalkTurnSchema).min(1).max(200)
 export const TalkTurnsInputSchema = z.object({ turns: TalkTurns }).strict()

@@ -136,7 +136,7 @@ it("keeps nothing for a session that cannot be spoken with, or for words it cann
   assert.equal((await said("mine", { turns }, as())).statusCode, 404)
   for (const bad of [{}, { turns: [] }, { turns: [{ id: "item-1", role: "system", text: "Hello" }] }, { turns: [{ id: "item-1", role: "user", text: "  " }] },
     { turns: [{ role: "user", text: "Hello" }] }, { turns: [{ id: "item-1", role: "user", text: "Hello", runId: "run-1" }] },
-    { turns: Array.from({ length: 51 }, (_, index) => ({ id: `item-${index}`, role: "user", text: "Hello" })) }]) {
+    { turns: Array.from({ length: 201 }, (_, index) => ({ id: `item-${index}`, role: "user", text: "Hello" })) }]) {
     assert.notEqual((await said("mine", bad)).statusCode, 201)
   }
   assert.equal(kept.length, 0)
