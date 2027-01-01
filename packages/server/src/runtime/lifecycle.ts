@@ -83,7 +83,7 @@ import { workspaceReply } from "../workspace/reply.js"
 import type { TurnActor, WorkspaceTools } from "../workspace/tools.js"
 import { chatContinuation } from "../agentchat/surfaces.js"
 import { SessionWakes, ownerTools, sessionKeepsAccess, wakeKeepsAccess, type SessionWake } from "./session-wakes.js"
-import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
+import { GoalManager, liveGoals } from "./goals.js"
 import { configuredProviders } from "../git-providers/index.js"
 import { GitRouter } from "../git-providers/router.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
@@ -787,7 +787,7 @@ export class SessionOrchestrator {
         // Sessions this person joined wake the client too. Its request checks access before listing them.
         const joined = await this.store.participatedSessions(state.userId, PARTICIPATED_LIMIT)
         const joinedIds = new Set(joined.map(session => session.id))
-        const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
+        const goals = (await liveGoals(this.store))
           .filter(goal => goal.userId === state.userId || joinedIds.has(goal.sessionId))
           .map(goal => [goal.sessionId, goal.updatedAt])
         // A timer that is set, moved or cancelled changes what the list says about a quiet session.
