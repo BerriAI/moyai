@@ -1,4 +1,6 @@
-import { builtinHarnesses } from "@moyai/core"
+import { access, constants } from "node:fs/promises"
+import { delimiter, isAbsolute, join } from "node:path"
+import { builtinHarnesses, type HarnessRegistry } from "@moyai/core"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 
 /** Every built-in harness, read from the catalog in harnesses.json. */
@@ -11,4 +13,42 @@ export function harnessInvocation(command: string): { executable: string; args: 
   if (registered) return { executable: registered.launch.executable, args: [...registered.launch.args] }
   // Claude Code's adapter under its upstream name, which the catalog does not list.
   if (command === "claude-agent-acp") return { executable: command, args: [] }
+}
+
+/** Harnesses added with `moyai.harness()`, on top of the built-in ones. */
+export type AddedHarnesses = Pick<HarnessRegistry, "get">
+
+function addedHarness(id: string, added: AddedHarnesses | undefined) {
+  // A built-in id keeps its built-in launch, so a registration cannot change what it starts.
+  return HARNESSES.get(id) ? undefined : added?.get(id)
+}
+
+/** How to launch the harness a turn names, or nothing when that launch is not allowed. */
+export function harnessLaunch(harness: { id: string; command: string }, added?: AddedHarnesses) {
+  const registered = addedHarness(harness.id, added)
+  if (!registered) return harnessInvocation(harness.command)
+  // The turn must name the registered executable, so it cannot swap in another one.
+  if (registered.launch.executable !== harness.command) return undefined
+  return { executable: registered.launch.executable, args: [...registered.launch.args] }
+}
+
+/** The environment an added harness registered. Anything the turn or the runner sets takes precedence. */
+export function addedHarnessEnv(id: string, added?: AddedHarnesses): Readonly<Record<string, string>> {
+  return addedHarness(id, added)?.env ?? {}
+}
+
+/** Whether the executable can be started: an absolute path, or a command found on PATH. */
+export async function isExecutableAvailable(executable: string | undefined): Promise<boolean> {
+  if (!executable) return false
+  const candidates = isAbsolute(executable) ? [executable]
+    : (process.env.PATH ?? "").split(delimiter).filter(Boolean).map(dir => join(dir, executable))
+  for (const candidate of candidates) {
+    try {
+      await access(candidate, constants.X_OK)
+      return true
+    } catch {
+      // continue checking PATH
+    }
+  }
+  return false
 }
