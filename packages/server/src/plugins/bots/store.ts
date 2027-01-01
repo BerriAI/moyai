@@ -2,7 +2,7 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres"
 import { desc, eq, sql } from "drizzle-orm"
 import type { Bot } from "@moyai/shared"
 import { botsTable } from "../../db/schema.js"
-import { defineStoreSlice, type MemorySlice } from "../../db/slice.js"
+import { defineStoreSlice, type MemoryOwner, type MemorySlice } from "../../db/slice.js"
 import type { Store } from "../../db/store.js"
 
 export interface BotStore {
@@ -79,7 +79,7 @@ class PostgresBots implements BotStore {
 class MemoryBots implements BotStore, MemorySlice {
   private bots = new Map<string, Bot>()
 
-  constructor(private readonly store: Store) {}
+  constructor(private readonly store: MemoryOwner) {}
 
   // This field name is the one the local store file already uses.
   snapshot() {
@@ -101,10 +101,11 @@ class MemoryBots implements BotStore, MemorySlice {
   async getBot(id: string): Promise<Bot | null> {
     return this.bots.get(id) ?? null
   }
-  // Postgres answers this with one query over sessions and automations. Here the owning store holds both.
+  // Postgres answers this with one query over sessions and automations. Here the owning store holds both, and
+  // both are read without waiting, so nothing can change between the two looks.
   async botInUse(id: string): Promise<boolean> {
-    for (const s of await this.store.listSessions()) if (s.botId === id && (s.isBotChat || s.taskKey != null)) return true
-    for (const a of await this.store.listAutomations()) if (a.botId === id) return true
+    for (const s of this.store.sessionsNow()) if (s.botId === id && (s.isBotChat || s.taskKey != null)) return true
+    for (const a of this.store.automationsNow()) if (a.botId === id) return true
     return false
   }
   async deleteBot(id: string): Promise<boolean> {
