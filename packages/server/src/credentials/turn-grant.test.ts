@@ -166,3 +166,27 @@ test("a worker that resumes a turn with no such hook registered still holds back
   assert.equal((await broker().turnBundle(session, run, "codex", { promptPrefix: "", workspaceFiles: {}, env: {}, repositories: [] } as never,
     { gatewayApiKey: "", gatewayBaseUrl: "https://gateway.example" }, undefined, undefined)).hasPersonalSecrets, false)
 })
+
+test("a turn that ends while its hook secret is still being saved leaves no sealed row", async () => {
+  const { store, broker, session, run, saved } = await fixture()
+  const credentials = broker()
+  credentials.hooks.register("vault", () => ({ secrets: { VAULT_TOKEN: vaultToken } }))
+  // Hold the save open after it has seen the run unfinished, the way a slow transaction would.
+  const update = store.updateGatewayGrant.bind(store)
+  let release = () => {}
+  const held = new Promise<void>(resolve => { release = resolve })
+  let saves = 0
+  store.updateGatewayGrant = (key, change) => update(key, async (raw, tx) => {
+    const next = await change(raw, tx)
+    if (saves++ === 0) await held
+    return next
+  })
+  const sealing = credentials.forTurn(session, run, actor, source, [])
+  for (let i = 0; i < 100 && !saves; i++) await delay(1)
+  await store.updateRun(run.id, { status: "failed", finishedAt: new Date().toISOString() })
+  credentials.turnEnded(store, run)
+  release()
+  await sealing
+  for (let i = 0; i < 100 && (await saved()).length; i++) await delay(5)
+  assert.deepEqual(await saved(), [])
+})
