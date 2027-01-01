@@ -190,7 +190,7 @@ function App({ account, onAccountChange }: {
   React.useEffect(() => {
     if (!phone || activeSessionId !== linkedSessionId || route.tab !== "sessions") listHold.release()
   }, [phone, activeSessionId, linkedSessionId, route.tab, listHold])
-  React.useEffect(() => whenMobileMenuOpens(listHold.release), [listHold])
+  React.useEffect(() => whenMobileMenuOpens(() => { listHold.release() }), [listHold])
   // Most visits open a session next, so Home fetches the transcript's code once it is idle instead of on the tap.
   React.useEffect(() => preloadTranscriptWhenIdle(), [])
   // A chosen session needs that code at once: it is requested alongside the session's events, not after they arrive.
@@ -811,7 +811,8 @@ function App({ account, onAccountChange }: {
       },
       onReconnect: () => { wasReconnecting = true },
       onError: (error) => {
-        listHold.release()
+        // Letting a held list go asks for it, so it is not asked for a second time below.
+        const listAsked = listHold.release()
         if (error instanceof ApiError && (error.status === 403 || error.status === 404 || error.status === 410)) {
           setSessionError(error.message)
           navigateSession(null, { replace: true, pendingSkill: pendingSkillRef.current })
@@ -820,7 +821,7 @@ function App({ account, onAccountChange }: {
           // The error and its Retry take the place of a session shown early, as they do on a first visit.
           if (shownEarly) setActiveSession(current => current?.id === activeSessionId ? null : current)
         }
-        void refreshSessions().catch(() => {})
+        if (!listAsked) void refreshSessions().catch(() => {})
       },
     })
     transcriptRef.current = transcript

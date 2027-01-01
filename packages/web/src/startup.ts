@@ -49,9 +49,17 @@ export const OPEN_SESSION_WAIT_MS = 30_000
 export function holdSessionList(
   hold: boolean,
   waitOver: Promise<unknown> = new Promise(resolve => setTimeout(resolve, OPEN_SESSION_WAIT_MS)),
-): { released: Promise<void>; release: () => void } {
-  let release!: () => void
-  const released = new Promise<void>(resolve => { release = resolve })
+): { released: Promise<void>; release: () => boolean } {
+  let open!: () => void
+  let held = true
+  const released = new Promise<void>(resolve => { open = resolve })
+  /** Whether this call is the one that let the list go, so its caller need not ask for the list as well. */
+  const release = () => {
+    if (!held) return false
+    held = false
+    open()
+    return true
+  }
   if (hold) void waitOver.then(release)
   else release()
   return { released, release }
