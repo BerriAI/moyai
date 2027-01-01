@@ -72,11 +72,14 @@ export declare function gatewayRoot(value: string, setting: string, { allowHttp 
 export type HarnessLaunch = {
     readonly executable: string;
     readonly args: readonly string[];
+    readonly aliases?: readonly string[];
 };
 export type HarnessDefinition = {
     readonly id: string;
     readonly launch: HarnessLaunch;
     readonly env?: Readonly<Record<string, string>>;
+    readonly reusable?: boolean;
+    readonly prewarm?: boolean;
 };
 export declare class HarnessRegistry {
     register(harness: HarnessDefinition): this;
@@ -90,6 +93,9 @@ export type HarnessCatalogEntry = {
     readonly defaults?: {
         readonly env?: Readonly<Record<string, string>>;
     };
+    readonly commandAliases?: readonly string[];
+    readonly reusable?: boolean;
+    readonly prewarm?: boolean;
 };
 export declare function builtinHarnesses(catalog: readonly HarnessCatalogEntry[]): HarnessRegistry;
 
