@@ -70,9 +70,8 @@ export function useConnectorSignIn(settled: (serverId: string, waiting: boolean)
   const start = React.useCallback((serverId: string) => {
     if (popup.current && !popup.current.closed) {
       if (pendingId.current === serverId) {
-        // Start over in the same window. It may be sitting on an error page that says to retry from here;
-        // on the provider's origin the browser refuses the navigation and the window is only brought forward.
-        try { popup.current.location.href = signInWindowPath(serverId) } catch { /* not ours to navigate */ }
+        // Never navigate the window from here: a sign-in may be under way in it, and what was typed would be
+        // lost. A failed attempt offers its own "Try again" on the error page the window is showing.
         popup.current.focus()
         return true
       }
