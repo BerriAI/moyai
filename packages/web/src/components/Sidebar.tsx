@@ -299,7 +299,8 @@ export function Sidebar({
   // Search results (sessions or bots) and the running-only list are other lists, so they neither move that place nor start from it.
   const [botSearching, setBotSearching] = React.useState(false)
   // The group has been shown by the time a search starts, so clearing that search returns to where the menu was before it.
-  if (atGroup && (term || botSearching)) setAtGroup(false)
+  // The running-only list never had a place of its own, so a search over it leaves Show all where it is.
+  if (atGroup && !onlyWorking && (term || botSearching)) setAtGroup(false)
   const rememberMobileScroll = useSidebarScroll(term || onlyWorking || botSearching ? undefined : botChat ? "menu:bots" : "menu", !atGroup)
   const mobileScrollRef = React.useCallback((node: HTMLDivElement | null) => {
     mobileScroll.current = node
