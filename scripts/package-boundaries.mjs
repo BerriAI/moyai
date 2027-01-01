@@ -75,8 +75,27 @@ function dependencyProblem(name, allowed, packageDir, manifestPath, dependency, 
     const byTarget = importProblem(name, allowed, packageDir, manifestPath, target)
     return byTarget ? `it is an alias for ${target}; ${byTarget}` : undefined
   }
-  const fromRegistry = !/[/\\:]/.test(spec) && !spec.startsWith(".")
+  // npm reads a spec as a local file when it looks like a path or ends in a tarball suffix.
+  const fromRegistry = !/[/\\:]/.test(spec) && !spec.startsWith(".") && !/\.(tgz|tar|tar\.gz)$/i.test(spec)
   return fromRegistry ? undefined : `"${spec}" is not a registry version; depend on a package by name and version`
+}
+
+// import() and require() calls whose target is built at run time, such as
+// import(new URL("../../server/src/routes/x.js", import.meta.url)). The check
+// cannot read where they point, so guarded packages may not use them.
+function computedImports(file, text) {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, /\.[cm]?[jt]sx$/.test(file) ? ts.ScriptKind.TSX : undefined)
+  const found = []
+  const visit = (node) => {
+    if (ts.isCallExpression(node)) {
+      const loads = node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require")
+      const target = node.arguments[0]
+      if (loads && target && !ts.isStringLiteralLike(target)) found.push(node.getText(source).replace(/\s+/g, " ").slice(0, 80))
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  return found
 }
 
 /** Returns one line per forbidden import under `<root>/packages/{core,durable}`. */
@@ -102,7 +121,11 @@ export function findBoundaryViolations(root) {
       if (segment) report(file, `app code (${segment}) may not live in @moyai/${name}`)
       // preProcessFile lists static imports, re-exports, type imports, dynamic
       // import() and require() without needing the program to typecheck.
-      const { importedFiles } = ts.preProcessFile(readFileSync(file, "utf8"), true, true)
+      const text = readFileSync(file, "utf8")
+      for (const call of computedImports(file, text)) {
+        report(file, `${call}: the import target is computed, so it cannot be checked; import a fixed module name`)
+      }
+      const { importedFiles } = ts.preProcessFile(text, true, true)
       for (const { fileName } of importedFiles) {
         const problem = importProblem(name, allowed, packageDir, file, fileName)
         if (problem) report(file, `import "${fileName}": ${problem}`)
