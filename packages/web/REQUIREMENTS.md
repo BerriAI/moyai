@@ -55,6 +55,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Opening or closing the menu on a small screen leaves the page behind it alone: the app around the menu does not render again and the page's elements are not restyled, however long the transcript is.
 - Nothing behind the open menu can be tapped, including alerts that float over the page. A tap outside the menu closes it.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
+- A button, link, summary, menu item or board card shows a pressed tint on the frame after a finger lands on it, without waiting for the finger to lift or for the result. Inside a list that can scroll it waits 40 ms, a touch that becomes a scroll in that time never shows it, and one that becomes a scroll later clears it at once. A quick tap keeps the tint for at least 100 ms. A mouse keeps hover.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
 
 ## Loading the app

@@ -128,7 +128,7 @@ Moyai is built in layers. Two packages are the base, and everything else is an a
 
 | Package | Description | Today |
 |---------|-------------|-------|
-| **[@moyai/core](packages/core)** | Thin. Runs one agent turn: `run()`, the harness registry, the LiteLLM gateway client and hooks | Has the hook runner with `before` hooks. Not on `main` yet: `after` hooks and the hook calls in the turn loop ([#2128](https://github.com/BerriAI/moyai/issues/2128) to [#2130](https://github.com/BerriAI/moyai/issues/2130)), the harness registry ([#2122](https://github.com/BerriAI/moyai/issues/2122)), the gateway client ([#2125](https://github.com/BerriAI/moyai/issues/2125)) and `run()` ([#2126](https://github.com/BerriAI/moyai/issues/2126)) |
+| **[@moyai/core](packages/core)** | Thin. Runs one agent turn: `run()`, the harness registry, the LiteLLM gateway client and hooks | Has the hook runner, with `before` and `after` hooks, and the gateway client modules. Not on `main` yet: the hook calls in the turn loop ([#2129](https://github.com/BerriAI/moyai/issues/2129), [#2130](https://github.com/BerriAI/moyai/issues/2130)), the harness registry ([#2122](https://github.com/BerriAI/moyai/issues/2122)), the rest of the gateway client ([#2125](https://github.com/BerriAI/moyai/issues/2125)) and `run()` ([#2126](https://github.com/BerriAI/moyai/issues/2126)) |
 | **[@moyai/durable](packages/durable)** | The server side: sessions and queue, sandboxes, credentials, recovery, the event log and the plugin host | Empty package. This code still lives in `packages/server` and is moving here ([#2114](https://github.com/BerriAI/moyai/issues/2114)). That includes the plugin host, which is at `packages/server/src/plugins/host.ts` today |
 | **[server](packages/server)** | The control plane: Fastify API, Temporal session worker, PostgreSQL store, sandboxes, credentials, Slack, Teams and GitHub | In use. Its durable parts are moving to `@moyai/durable`, and its features are becoming plugins ([#2139](https://github.com/BerriAI/moyai/issues/2139)) |
 | **[runner](packages/runner)** | Runs inside each sandbox. Launches the harness over ACP and checkpoints the workspace | In use. The harness switch is moving to the core registry ([#2122](https://github.com/BerriAI/moyai/issues/2122)) |
@@ -136,13 +136,13 @@ Moyai is built in layers. Two packages are the base, and everything else is an a
 | **[web](packages/web)** | The web app: React, Vite, Tailwind | In use. Planned to move to `interfaces/web` ([#2169](https://github.com/BerriAI/moyai/issues/2169)) |
 | **[cli](packages/cli)** | `moyai` in a terminal | In use. Planned to move to `interfaces/cli` ([#2169](https://github.com/BerriAI/moyai/issues/2169)) |
 | **[desktop](packages/desktop)** | The macOS desktop app | In use. Planned to move to `interfaces/desktop` ([#2169](https://github.com/BerriAI/moyai/issues/2169)) |
-| **[plugins](packages/server/src/plugins)** | Features that build on the two packages: Slack, Teams, GitHub, bots, automations, and your own | Plugins live in `packages/server/src/plugins` today. Automations and outcome storage are there, and automations load through the plugin host in `host.ts`. Slack, Teams and GitHub are still in other `packages/server` folders. Loading a plugin from its own repo is planned ([#2131](https://github.com/BerriAI/moyai/issues/2131)) |
+| **[plugins](packages/server/src/plugins)** | Features that build on the two packages: Slack, Teams, GitHub, bots, automations, and your own | Plugins live in `packages/server/src/plugins` today. Automations and outcome storage are there, and automations load through the plugin host in `host.ts`. Slack, Teams and GitHub are still in other `packages/server` folders. Loading a plugin from its own repo is not on `main` yet ([#2131](https://github.com/BerriAI/moyai/issues/2131)) |
 
 Each layer builds on the one below: `core` stands alone, `durable` builds on `core`, and apps and plugins build on both. Only `@moyai/core` and `@moyai/durable` are packages to build on. The rest are listed by folder.
 
 ```
 packages/
-  core/       # @moyai/core (hook runner so far, more moving in)
+  core/       # @moyai/core (hook runner and gateway client so far)
   durable/    # @moyai/durable (empty, code moving in)
   server/     # control plane, in use today
     src/plugins/   # plugins and the plugin host, for now

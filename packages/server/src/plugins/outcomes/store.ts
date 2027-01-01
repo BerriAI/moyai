@@ -1,6 +1,8 @@
 import type { NodePgDatabase } from "drizzle-orm/node-postgres"
 import { sql } from "drizzle-orm"
 import { OutcomeDataSchema, type Outcome, type OutcomeData, type OutcomePost } from "@moyai/shared"
+import { defineStoreSlice, type MemorySlice } from "../../db/slice.js"
+import type { Store } from "../../db/store.js"
 
 export interface OutcomeStore {
   listOutcomes(ownerId?: string): Promise<Outcome[]>
@@ -50,7 +52,7 @@ function mapOutcomePost(row: Record<string, unknown>): OutcomePost {
   }
 }
 
-export class PostgresOutcomes implements OutcomeStore {
+class PostgresOutcomes implements OutcomeStore {
   constructor(private readonly db: NodePgDatabase<Record<string, unknown>>) {}
 
   async listOutcomes(ownerId?: string): Promise<Outcome[]> {
@@ -113,4 +115,90 @@ export class PostgresOutcomes implements OutcomeStore {
           ORDER BY created_at DESC, id DESC LIMIT ${limit}`)
     return result.rows.map(mapOutcomePost)
   }
+}
+
+class MemoryOutcomes implements OutcomeStore, MemorySlice {
+  private outcomes = new Map<string, Outcome>()
+  private outcomeData = new Map<string, OutcomeData>()
+  private outcomeCounts = new Set<string>()
+  private outcomePosts: OutcomePost[] = []
+
+  // These field names are the ones the local store file already uses.
+  snapshot() {
+    return { outcomes: this.outcomes, outcomeData: this.outcomeData, outcomeCounts: this.outcomeCounts, outcomePosts: this.outcomePosts }
+  }
+
+  restore(snapshot: Record<string, unknown>) {
+    Object.assign(this, snapshot)
+  }
+
+  async listOutcomes(ownerId?: string): Promise<Outcome[]> {
+    return [...this.outcomes.values()].filter(o => !ownerId || o.ownerId === ownerId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  }
+
+  async getOutcome(id: string): Promise<Outcome | null> {
+    return this.outcomes.get(id) ?? null
+  }
+
+  async upsertOutcome(o: Outcome): Promise<Outcome> {
+    const current = this.outcomes.get(o.id)
+    this.outcomes.set(o.id, { ...o, createdAt: current?.createdAt ?? o.createdAt })
+    if (!this.outcomeData.has(o.id)) this.outcomeData.set(o.id, { metrics: [], dashboards: [] })
+    return o
+  }
+
+  async deleteOutcome(id: string): Promise<boolean> {
+    this.outcomeData.delete(id)
+    this.outcomePosts = this.outcomePosts.filter(post => post.outcomeId !== id)
+    return this.outcomes.delete(id)
+  }
+
+  async getOutcomeData(id: string): Promise<OutcomeData | null> {
+    const data = this.outcomeData.get(id)
+    return data ? structuredClone(data) : null
+  }
+
+  async updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null> {
+    const data = this.outcomeData.get(id)
+    if (!data) return null
+    const key = claim && JSON.stringify([id, claim(data)])
+    const next = OutcomeDataSchema.parse(update(structuredClone(data), !key || !this.outcomeCounts.has(key)))
+    if (key) this.outcomeCounts.add(key)
+    this.outcomeData.set(id, next)
+    return structuredClone(next)
+  }
+
+  async addOutcomePost(post: OutcomePost): Promise<OutcomePost> {
+    if (!this.outcomes.has(post.outcomeId)) throw new Error(`Outcome ${post.outcomeId} not found`)
+    this.outcomePosts.push(post)
+    return post
+  }
+
+  async listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]> {
+    return this.outcomePosts.filter(post => post.outcomeId === outcomeId && (!before || post.createdAt < before))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
+      .slice(0, limit)
+  }
+}
+
+export const outcomesSlice = defineStoreSlice<OutcomeStore>({
+  id: "outcomes",
+  operations: {
+    listOutcomes: "read",
+    getOutcome: "read",
+    upsertOutcome: "write",
+    deleteOutcome: "write",
+    getOutcomeData: "read",
+    updateOutcomeData: "write",
+    addOutcomePost: "write",
+    listOutcomePosts: "read",
+  },
+  postgres: db => new PostgresOutcomes(db),
+  memory: () => new MemoryOutcomes(),
+})
+
+/** The outcomes of this store. Inside a store transaction, pass the transaction's store. */
+export function outcomeStore(store: Pick<Store, "slice">): OutcomeStore {
+  return store.slice(outcomesSlice)
 }
