@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { describe, it, type TestContext } from "node:test"
 import type { Automation, Outcome, OutcomeDetail, OutcomePost, OutcomeSummary } from "@moyai/shared"
 import { OWNER, bot, orchestrationMcp, ownerTurn, seedFeedPost, seedOwnSchedule, testServer } from "./goals-outcomes.fixture.js"
+import { botStore } from "../plugins/bots/store.js"
 
 // Characterization tests for outcomes, written before outcomes move off the
 // shared Store into their own slice (#2114). They pin what the /api/outcomes
@@ -16,7 +17,7 @@ async function fixture(t: TestContext) {
   const server = await testServer()
   t.after(server.close)
   const { app, store, orchestrator } = server
-  await store.upsertBot(bot())
+  await botStore(store).upsertBot(bot())
   const mcp = orchestrationMcp(server)
   const api = async (method: "GET" | "POST" | "PATCH" | "DELETE", path: string, payload?: object) => {
     const response = await app.inject({ method, url: `/api/outcomes${path}`, ...(payload && { payload }) })
@@ -69,8 +70,8 @@ describe("outcomes: the /api/outcomes routes", () => {
 
   it("POST refuses a bad request with the status and message the form shows, and stores nothing", async t => {
     const f = await fixture(t)
-    await f.server.store.upsertBot(bot({ id: "bot-off", name: "off", enabled: false }))
-    await f.server.store.upsertBot(bot({ id: "bot-sam", name: "sams", ownerId: "sam" }))
+    await botStore(f.server.store).upsertBot(bot({ id: "bot-off", name: "off", enabled: false }))
+    await botStore(f.server.store).upsertBot(bot({ id: "bot-sam", name: "sams", ownerId: "sam" }))
     const cases: Array<[unknown, number, string]> = [
       [undefined, 400, "Required"],
       [{}, 400, "Required"],
@@ -96,7 +97,7 @@ describe("outcomes: the /api/outcomes routes", () => {
 
   it("a bot has one active outcome: a second is refused, and a finished one makes room for the next", async t => {
     const f = await fixture(t)
-    await f.server.store.upsertBot(bot({ id: "bot-docs", name: "docs" }))
+    await botStore(f.server.store).upsertBot(bot({ id: "bot-docs", name: "docs" }))
     const first = await f.create("Grow downloads")
     assert.deepEqual(await f.api("POST", "", { statement: "Another", botId: "bot-growth" }),
       { status: 409, body: { error: "This bot already has an outcome. Change it in the bot's chat." } })
@@ -169,7 +170,7 @@ describe("outcomes: the /api/outcomes routes", () => {
 
   it("keeps one owner's outcomes out of another owner's routes", async t => {
     const f = await fixture(t)
-    await f.server.store.upsertBot(bot({ id: "bot-sam", name: "sams", ownerId: "sam" }))
+    await botStore(f.server.store).upsertBot(bot({ id: "bot-sam", name: "sams", ownerId: "sam" }))
     const mine = await f.create("Grow downloads")
     // Sam's bot gets its outcome the only way another person's can be made here: from Sam's own chat with it.
     const sam = await f.botChat("bot-sam", "sam")
@@ -456,7 +457,7 @@ describe("outcomes: the bot's tools", () => {
 
   it("list_outcomes gives the owner's sessions the same summaries the list route does", async t => {
     const f = await fixture(t)
-    await f.server.store.upsertBot(bot({ id: "bot-docs", name: "docs" }))
+    await botStore(f.server.store).upsertBot(bot({ id: "bot-docs", name: "docs" }))
     await f.create("Grow downloads")
     await f.create("Docs never lag a release", "bot-docs")
     const chat = await f.botChat()
