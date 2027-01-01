@@ -138,10 +138,9 @@
     "colour": 4
   },
   "src/components/settings.css": {
-    "space": 32,
-    "font-size": 11,
-    "font-weight": 18,
-    "colour": 1
+    "space": 25,
+    "font-size": 9,
+    "font-weight": 13
   },
   "src/components/setup-picker.css": {
     "font-weight": 4,

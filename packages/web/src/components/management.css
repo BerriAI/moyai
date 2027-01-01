@@ -158,7 +158,7 @@
 .settings-switch[data-state="checked"] { background: var(--ui-primary); }
 .settings-switch:disabled { opacity: .45; cursor: default; }
 .settings-switch:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
-.settings-switch > span { display: block; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: translate var(--ui-duration-fast) var(--ui-ease-out); }
+.settings-switch > span { display: block; width: 16px; height: 16px; border-radius: 50%; background: var(--ui-primary-foreground); transition: translate var(--ui-duration-fast) var(--ui-ease-out); }
 .settings-switch > [data-state="checked"] { translate: 16px; }
 @media (prefers-reduced-motion: reduce) { .settings-switch, .settings-switch > span { transition: none; } }
 textarea.management-input { resize: vertical; }
