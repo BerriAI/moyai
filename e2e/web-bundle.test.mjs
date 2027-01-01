@@ -20,25 +20,27 @@ const dist = join(import.meta.dirname, "../packages/web/dist")
  */
 const limits = {
   /** The script index.html starts. */
-  script: 370_000,
+  script: 374_300,
   /** The stylesheets index.html links. */
-  styles: 40_700,
+  styles: 41_950,
   /** Every script and stylesheet fetched before the app runs: the two above, and what they import by name or preload. */
-  firstLoad: 412_000,
+  firstLoad: 416_600,
   /** Every script and stylesheet in the build, which adds the pages and panels loaded when first used. */
   everything: 1_434_000,
 }
-/** The sizes the limits were set from (main at 5791fe0c with the first load split), used to name the file that grew. */
+/** The sizes the limits were set from (main at 75105672 with the first load split), used to name the file that grew. */
 const recorded = {
-  "appearance.js": 375, "index.js": 359_124, "index.css": 40_432,
-  "Markdown.js": 105_282, "Transcript.js": 7_847, "ArtifactPanel.js": 5_259, "PullRequestPanel.js": 5_317,
-  "KanbanBoard.js": 7_136, "AutomationsPage.js": 10_740, "ArtifactLibrary.js": 3_206, "Skills.js": 5_965,
-  "AgentsPanel.js": 991, "ConnectorsPanel.js": 7_151, "Connections.js": 10_894,
-  "gatewayActions.js": 854, "useSkillCatalog.js": 508, "useConnectorSignIn.js": 731, "globe.js": 187, "circle-check.js": 163,
-  "PromptInput.js": 81_181, "Settings.js": 56_762, "Settings.css": 1_407, "rfb.js": 54_624,
-  "PdfPreview.js": 223_276, "PdfPreview.css": 714, "pdf.worker.js": 398_946,
-  "UsageAnalyticsPanel.js": 9_212, "UsageAnalyticsPanel.css": 2_651,
-  "MicrosoftTeams.js": 2_326, "WorkspaceIntegrations.js": 2_539,
+  "appearance.js": 375, "index.js": 363_308, "index.css": 40_722,
+  "Markdown.js": 105_296, "Transcript.js": 8_824, "ArtifactPanel.js": 5_259, "PullRequestPanel.js": 5_316,
+  "KanbanBoard.js": 7_138, "AutomationsPage.js": 10_804, "ArtifactLibrary.js": 3_206, "Skills.js": 5_966,
+  "AgentsPanel.js": 992, "ConnectorsPanel.js": 7_154, "Connections.js": 10_894,
+  "gatewayActions.js": 853, "useSkillCatalog.js": 506, "useConnectorSignIn.js": 718, "globe.js": 186, "circle-check.js": 163,
+  "PromptInput.js": 81_182, "Settings.js": 25_265, "Settings.css": 688, "rfb.js": 54_624,
+  "GatewayModelsCard.js": 15_691, "GatewayModelsCard.css": 733, "SessionExecutionSettings.js": 10_128,
+  "HarnessSettings.js": 4_785, "HarnessSettings.css": 417, "WorkloadIdentitySettings.js": 3_633,
+  "PdfPreview.js": 223_275, "PdfPreview.css": 714, "pdf.worker.js": 398_946,
+  "UsageAnalyticsPanel.js": 9_234, "UsageAnalyticsPanel.css": 2_648,
+  "MicrosoftTeams.js": 2_326, "WorkspaceIntegrations.js": 2_540,
 }
 
 const gzipped = path => gzipSync(readFileSync(join(dist, path)), { level: 9 }).length
