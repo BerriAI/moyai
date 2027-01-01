@@ -176,7 +176,7 @@ export function talkLive({ items, runQueueStates }: Pick<SessionTimeline, "items
   let plan: string | null | undefined
   let tool: string | undefined
   let said: string | undefined
-  for (let at = items.length - 1; at >= 0 && !(plan !== undefined && said); at--) {
+  for (let at = items.length - 1; at >= 0 && !(said && (plan || (plan === null && tool))); at--) {
     const item = items[at]
     if (item.kind === "activity" && item.runId === turn && !item.finished) {
       // The plan can sit on an earlier row than the newest tool, and it says more about where the work is.
@@ -239,9 +239,9 @@ export const PROGRESS_GAP = 30_000
 export const PROGRESS_GAP_MAX = 5 * 60_000
 
 /**
- * Decides what a call is told, in silence, as its session moves on: a note when a turn starts or changes state, and
- * now and then the step it is on. A turn that ends and an approval are news, which is spoken elsewhere, so they get
- * no note here. `wait` is how long until a step that was held back may be told.
+ * Decides what a call is told, in silence, as its session moves on: a note when a turn starts, changes state or
+ * ends, and now and then the step it is on. An answer and an approval are news, which is spoken elsewhere, so
+ * neither is repeated here. `wait` is how long until a step that was held back may be told.
  */
 export function talkUpdate(told: TalkTold, live: TalkLive, now: number): { told: TalkTold; note?: string; wait?: number } {
   const active = live.state === "working" || live.state === "queued"
@@ -251,7 +251,9 @@ export function talkUpdate(told: TalkTold, live: TalkLive, now: number): { told:
   const key = live.state === "idle" ? undefined : `${live.state}:${live.turn ?? ""}:${live.request ?? ""}`
   const doing = talkDoing(live)
   if (key !== told.key) {
-    const note = active ? [talkState(live), doing].filter(Boolean).join("\n") : undefined
+    // A turn can end with nothing to read out, so the end is noted too. Otherwise the voice would go on saying
+    // it is working.
+    const note = active ? [talkState(live), doing].filter(Boolean).join("\n") : live.state === "idle" ? "Nothing is running now." : undefined
     return { told: { key, doing, at: now, notes: 0 }, ...(note && { note }) }
   }
   if (live.state !== "working" || !doing || doing === told.doing) return { told }

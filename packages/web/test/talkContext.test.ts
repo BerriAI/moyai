@@ -99,6 +99,12 @@ it("shows the plan's current step ahead of the newest tool, and never the words 
     event("two", "tool_call", { name: "Bash", callId: "c", details: { kind: "execute", command: "npm test" } }),
   ]
   assert.equal(talkLive(timeline(replanned), true, false).step, "Run command: npm test")
+  // The newest tool is still found when it came before that plan and before something the agent wrote.
+  const toolFirst = [
+    ...working, event("two", "assistant_delta", { text: "Tests are running." }),
+    event("two", "plan", { entries: [{ content: "Run the suite", status: "pending" }] }), event("two", "assistant_delta", { text: "Wai" }),
+  ]
+  assert.equal(talkLive(timeline(toolFirst), true, false).step, "Run command: npm test -- login")
   const writing = [...asked, event("two", "assistant_delta", { text: "I will start wi" })]
   assert.equal(talkLive(timeline(writing), true, false).said, undefined)
 })
@@ -129,7 +135,7 @@ it("opens a call with where the session stands, as the voice's own memory", () =
   assert.match(talkOpening({ state: "waiting", turn: "two", request: "fix it" }), /\nYou are waiting for the person to allow an action\. The request is on their screen\. You were working on: fix it$/)
 })
 
-it("notes a turn that starts, once, and says nothing of one that ends or waits", () => {
+it("notes a turn that starts and one that ends, once each, and says nothing of one that waits", () => {
   const fresh: TalkTold = { at: 0, notes: 0 }
   const live: TalkLive = { state: "working", turn: "two", request: "fix the login test" }
   const started = talkUpdate(fresh, live, 1000)
@@ -141,8 +147,12 @@ it("notes a turn that starts, once, and says nothing of one that ends or waits",
   assert.equal(waiting.note, undefined)
   // Allowed, so it is working again, which the voice would otherwise not know.
   assert.equal(talkUpdate(waiting.told, live, 4000).note, "You are working right now on: fix the login test")
+  // The answer is spoken elsewhere. Here the voice only learns that the work is over, which an empty answer would not tell it.
   const ended = talkUpdate(started.told, { state: "idle" }, 5000)
-  assert.equal(ended.note, undefined)
+  assert.equal(ended.note, "Nothing is running now.")
+  assert.deepEqual(talkUpdate(ended.told, { state: "idle" }, 6000), { told: ended.told })
+  // A call that joined an idle session was told so as it joined.
+  assert.deepEqual(talkUpdate(fresh, { state: "idle" }, 1000), { told: fresh })
   assert.equal(talkUpdate(ended.told, { state: "queued", turn: "three", request: "open a pull request" }, 6000).note,
     "The person's request is queued and you have not started on it yet: open a pull request")
 })
@@ -340,9 +350,10 @@ it("tells a call in silence of a turn that starts and of its progress, and speak
   const done = timeline([...working, event("two", "tool_result", { callId: "a" }), event("two", "assistant_message", { text: "The login test is fixed." })])
   await call.show({ sessionId: "session", timeline: done, busy: false })
   const sent = call.take()
-  assert.equal(sent.length, 2)
+  assert.equal(sent.length, 3)
   assert.match(sent[0], /just answered/)
   assert.equal(sent[1], "response.create")
+  assert.equal(sent[2], "Nothing is running now.")
 })
 
 it("sends nothing about a session to a call from Home until the session is shown to be the one it started", async t => {
