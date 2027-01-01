@@ -38,13 +38,12 @@ export function useTalkInvite(talk: Talk | undefined, speech: Speech, accountId 
 
 function TalkInvite({ onStart, onClose }: { onStart: () => void; onClose: () => void }) {
   // The invitation leaves the page on either press, so the keyboard moves to the Talk button it was about.
-  const leave = (then: () => void, starts = false) => (event: React.MouseEvent<HTMLButtonElement>) => {
+  // On a phone that button sits in the composer, and gives its place to Send or the microphone when it is not offered.
+  const leave = (then: () => void) => (event: React.MouseEvent<HTMLButtonElement>) => {
     const home = event.currentTarget.closest(".home")
-    const top = home?.querySelector<HTMLElement>(":scope > .talk-button")
-    // On a phone Talk sits in the composer. Starting a call swaps that button for the call's own controls,
-    // so the keyboard waits for them instead of landing on a button that is about to go.
-    if (top || !starts) (top ?? home?.querySelector<HTMLElement>(".composer-talk"))?.focus()
-    else requestAnimationFrame(() => home?.querySelector<HTMLElement>(":scope > .talk-button, .talk-end")?.focus())
+    const button = home?.querySelector<HTMLElement>(":scope > .talk-button")
+      ?? home?.querySelector<HTMLElement>(".composer-talk, .composer-mic, .composer-send")
+    button?.focus()
     then()
   }
   return (
@@ -52,7 +51,7 @@ function TalkInvite({ onStart, onClose }: { onStart: () => void; onClose: () => 
       <AudioLines size={16} aria-hidden="true" />
       {/* The second sentence is the first thing to go when the pill runs out of room. */}
       <p>Talk to Moyai out loud<span>. Say what you need and it gets to work.</span></p>
-      <button type="button" className="talk-invite-start" onClick={leave(onStart, true)}>Start talking</button>
+      <button type="button" className="talk-invite-start" onClick={leave(onStart)}>Start talking</button>
       <button type="button" className="talk-invite-close" aria-label="Hide for now" title="Hide for now" onClick={leave(onClose)}><X size={14} aria-hidden="true" /></button>
     </aside>
   )

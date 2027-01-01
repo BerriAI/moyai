@@ -136,11 +136,13 @@
     .conversation .topbar > * { pointer-events: auto; }
     .conversation .workspace > .chat { margin-top: -60px; }
     .chat > :first-child:not(.transcript-wrap) { margin-top: 68px; }
+    /* A notice above the transcript already clears the top row, so the transcript does not clear it twice. */
+    .chat > :first-child:not(.transcript-wrap) ~ .transcript-wrap .transcript { padding-top: 12px; }
     /* The title piece is always 44px and clips what it cannot fit: the title on top, then one line that never wraps.
        On that line the state gives way last, after the crumb and the setup have shortened. */
     .session-heading { position: relative; flex: 1 1 0; flex-wrap: nowrap; align-items: flex-end; gap: 8px; height: 44px; overflow: hidden; padding: 0 16px 4px; border-radius: 22px; }
-    .session-heading h1 { position: absolute; top: 3px; right: 16px; left: 16px; font-size: 15px; line-height: 20px; }
-    .session-heading:not(:has(> :not(h1, [data-status=idle], .crumb-separator))) h1 { top: 11px; }
+    .session-heading h1 { position: absolute; top: var(--title-top, 3px); right: 16px; left: 16px; font-size: 15px; line-height: 20px; }
+    .session-heading:not(:has(> :not(h1, [data-status=idle], .crumb-separator))) { --title-top: 11px; }
     .session-heading > :not(h1) { font-size: 12px; line-height: 16px; }
     .session-heading > :not(h1, .stream-status), .session-setup > span { flex: 0 100 auto; min-width: 0; max-width: none; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .session-heading > .session-status { flex-shrink: 1; }
@@ -157,7 +159,7 @@
     .header-controls .session-toggles { margin: 0; }
     .header-controls :is(.session-toggles button, .talk-button) { border-radius: 50%; }
     .bot-chat-controls { flex-wrap: nowrap; gap: 0; }
-    .transcript { padding: 76px 24px 20px; }
+    .transcript { padding: 76px 24px 20px; scroll-padding-top: 76px; }
     .transcript-body { gap: 24px; }
     .message { font-size: 16px; line-height: 1.6; }
     .user-message { max-width: 85%; padding: 11px 16px; line-height: 1.5; }
@@ -228,7 +230,7 @@
     .customizations-layout .panel-content > .management-heading:first-child h1:not(:only-child) { display: none; }
     /* A lone icon action stays beside the description instead of taking a row of its own. */
     .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) { flex-wrap: nowrap; align-items: flex-start; }
-    .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) p { margin-top: 0; padding-block: 11px; }
+    .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) .management-heading-description { margin-top: 0; padding-block: 11px; }
     .customizations-layout .panel-content > .management-heading:first-child:has(p) > .management-heading-actions > [data-size="icon"]:only-child { width: 44px; height: 44px; }
     .settings-content { gap: 28px; }
     /* Blueprint and pool details read at the phone detail size, image names included. */
@@ -237,7 +239,7 @@
     :is(.settings-location + .management-heading, .settings-location + * > .management-heading:first-child):not(:has(p, .management-heading-actions)) { display: contents; }
 
     .management-check:has(code) { display: block; line-height: 24px; }
-    .management-check:has(code) input { margin-right: 9px; vertical-align: -2px; }
+    .management-check input:has(~ code, ~ * code) { margin-right: 9px; vertical-align: -2px; }
     /* Artifacts and Board put their controls beside the menu button too. */
     .artifact-list > :first-child { margin-left: 48px; }
     .kanban-panel, .kanban-header, .kanban-toolbar, .kanban-board-scroll { background: var(--ui-canvas); }
