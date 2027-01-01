@@ -4,7 +4,7 @@ import { assertSnapshot } from "./snapshot.js"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
-import type { MemorySlice, SliceMethods, SliceOperation, StoreSlice } from "./slice.js"
+import { sessionScopedSlices, type AnyStoreSlice, type MemorySlice, type SliceMethods, type SliceOperation, type StoreSlice } from "./slice.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -2649,11 +2649,15 @@ export class MemoryStore implements Store {
     callback()
   }
 
-  private readonly slices = new Map<{ memory(): MemorySlice }, MemorySlice>()
+  private readonly slices = new Map<AnyStoreSlice, MemorySlice>()
   // Restored fields of slices nothing has asked for yet. They are saved back unchanged.
   private detached: Record<string, unknown> = {}
 
   slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T {
+    return this.memorySlice(slice) as unknown as T
+  }
+
+  private memorySlice(slice: AnyStoreSlice): MemorySlice {
     let instance = this.slices.get(slice)
     if (!instance) {
       instance = slice.memory()
@@ -2668,7 +2672,7 @@ export class MemoryStore implements Store {
       this.slices.set(slice, instance)
       for (const name of Object.keys(saved ?? {})) delete this.detached[name]
     }
-    return instance as unknown as T
+    return instance
   }
 
   /** Called once for each new slice, before anything uses it. */
@@ -3151,6 +3155,16 @@ export class MemoryStore implements Store {
   }
   async deleteSession(id: string): Promise<boolean> {
     const existing = this.sessions.get(id)
+    // Every session-scoped slice is loaded, then told, before the store drops anything of its own. A slice that
+    // cannot load fails the delete with nothing changed, as a failed cascade aborts the transaction in Postgres:
+    // carrying on would leave its saved data for this session behind.
+    const scoped = sessionScopedSlices().map(slice => {
+      const loaded = this.memorySlice(slice)
+      // The type requires the hook. One built around the type is refused here, before anything is deleted.
+      if (!loaded.sessionDeleted) throw new Error(`Store slice ${slice.id} is session-scoped but cannot drop a deleted session's data.`)
+      return loaded.sessionDeleted.bind(loaded)
+    })
+    for (const sessionDeleted of scoped) sessionDeleted(id)
     for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
     this.goals.delete(id)
     this.sidebarMessages.delete(id)

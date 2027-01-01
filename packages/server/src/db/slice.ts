@@ -15,6 +15,11 @@ export interface MemorySlice {
   snapshot(): Record<string, MemorySliceField>
   /** Replaces the data with a snapshot that has already been checked against `snapshot()`. */
   restore(snapshot: Record<string, unknown>): void
+  /**
+   * Drops what the slice keeps for a deleted session, as `ON DELETE CASCADE` does in Postgres. It should not throw.
+   * Only a slice defined with `defineSessionScopedSlice` is told, and that requires this.
+   */
+  sessionDeleted?(sessionId: string): void
 }
 
 /**
@@ -29,6 +34,30 @@ export interface StoreSlice<T extends SliceMethods<T>> {
   memory(): T & MemorySlice
 }
 
+/** A slice whose methods the holder does not need to know. */
+export type AnyStoreSlice = StoreSlice<Record<never, never>>
+
+const sessionScoped: AnyStoreSlice[] = []
+
+/** Every slice defined with `defineSessionScopedSlice`. */
+export function sessionScopedSlices(): readonly AnyStoreSlice[] {
+  return sessionScoped
+}
+
 export function defineStoreSlice<T extends SliceMethods<T>>(slice: StoreSlice<T>): StoreSlice<T> {
+  return slice
+}
+
+/** The in-memory half of a slice that keeps data per session. It has to say how to drop a deleted session's data. */
+export type SessionScopedMemory = MemorySlice & Required<Pick<MemorySlice, "sessionDeleted">>
+
+/**
+ * Defines a slice that keeps data per session. Its in-memory half is told when a session is deleted, even
+ * before anything has asked for the slice, so saved data never outlives its session.
+ */
+export function defineSessionScopedSlice<T extends SliceMethods<T>>(
+  slice: StoreSlice<T> & { memory(...args: never[]): T & SessionScopedMemory },
+): StoreSlice<T> {
+  sessionScoped.push(slice)
   return slice
 }
