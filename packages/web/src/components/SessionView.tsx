@@ -139,7 +139,7 @@ interface SessionViewProps {
   onSwitchHarness: (harnessId: string) => Promise<void>
   onDecideApproval: (approvalId: string, approved: boolean, always?: boolean) => Promise<void>
   onGoalChange?: (goal: Session["goal"]) => void
-  onSendNow?: (activeRunId: string, queuedRunId: string) => void
+  onSendNow?: (activeRunId: string, queuedRunId: string) => void | Promise<void>
 }
 
 export function SessionView({
