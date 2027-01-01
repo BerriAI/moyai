@@ -85,6 +85,8 @@ describe("PluginHost loadAll", () => {
       "never-finishes": "export default api => { api.say('early'); return new Promise(() => {}) }\n",
       "stalls-on-import": "await new Promise(() => {})\nexport default api => api.say('late')\n",
       "no-setup": "export const setup = () => {}\n",
+      "throws-odd-value": "export default () => { throw Object.create(null) }\n",
+      "throws-symbol": "throw Symbol('boom')\n",
       "syntax-error": "export default function (\n",
     }
     const store = new MemoryStore()
@@ -106,6 +108,8 @@ describe("PluginHost loadAll", () => {
     assert.match(byId["never-finishes"]!.error!, /did not finish within 100 ms/)
     assert.match(byId["stalls-on-import"]!.error!, /did not finish within 100 ms/)
     assert.match(byId["no-setup"]!.error!, /must default-export a setup function/)
+    assert.match(byId["throws-odd-value"]!.error!, /threw a value that cannot be shown/)
+    assert.match(byId["throws-symbol"]!.error!, /Symbol\(boom\)/)
     assert.ok(byId["syntax-error"]!.error)
     assert.match(byId["repo-gone"]!.error!, /Failed to fetch plugin repo/)
     for (const id of failing) {

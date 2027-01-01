@@ -24,10 +24,11 @@ function parseSourceUrl(raw: string): PluginSource | null {
  * typo stops the server instead of silently allowing nothing or too much.
  */
 export function parsePluginSources(raw: string | undefined): PluginSource[] {
-  return (raw ?? "").split(/[,\n]/).map(entry => entry.trim()).filter(Boolean).map(entry => {
+  return (raw ?? "").split(/[,\n]/).map(entry => entry.trim()).filter(Boolean).map((entry, index) => {
     const source = parseSourceUrl(entry)
+    // The entry is not echoed: a refused one may be a clone URL with a password in it.
     if (!source) {
-      throw new Error(`MOYAI_PLUGIN_SOURCES has an entry that is not https://host/owner or https://host/owner/repo: ${entry}`)
+      throw new Error(`MOYAI_PLUGIN_SOURCES entry ${index + 1} is not https://host/owner or https://host/owner/repo.`)
     }
     return source
   })
@@ -43,9 +44,16 @@ export function pluginSourceAllowed(sources: readonly PluginSource[], repoUrl: s
   return sources.some(source => source.host === repo.host && (repo.path === source.path || repo.path.startsWith(`${source.path}/`)))
 }
 
-/** Git settings for fetching plugin code: a source that redirects is refused, not followed. */
-export const PLUGIN_GIT_ENV: Record<string, string> = {
-  GIT_CONFIG_COUNT: "1",
-  GIT_CONFIG_KEY_0: "http.followRedirects",
-  GIT_CONFIG_VALUE_0: "false",
+/**
+ * Git settings for fetching plugin code: a source that redirects is refused, not followed. The
+ * setting is added after any `GIT_CONFIG_*` entries the server already runs with, so those are kept.
+ */
+export function pluginGitEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const existing = Number.parseInt(env.GIT_CONFIG_COUNT ?? "", 10)
+  const index = Number.isInteger(existing) && existing > 0 ? existing : 0
+  return {
+    GIT_CONFIG_COUNT: String(index + 1),
+    [`GIT_CONFIG_KEY_${index}`]: "http.followRedirects",
+    [`GIT_CONFIG_VALUE_${index}`]: "false",
+  }
 }
