@@ -161,18 +161,22 @@ type Outcome = { ok: true; value: unknown } | { ok: false; reason: HookFailure; 
 
 async function settle<T>(entry: Entry<(payload: T, context: HookContext) => unknown>, payload: T): Promise<Outcome> {
   const controller = new AbortController();
+  const timeout = (): Outcome => {
+    const error = new HookTimeoutError(entry.name, entry.timeoutMs);
+    controller.abort(error);
+    return { ok: false, reason: "timeout", error };
+  };
+  const startedAt = performance.now();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<Outcome>((resolve) => {
-    timer = setTimeout(() => {
-      const error = new HookTimeoutError(entry.name, entry.timeoutMs);
-      resolve({ ok: false, reason: "timeout", error });
-      controller.abort(error);
-    }, entry.timeoutMs);
+    timer = setTimeout(() => resolve(timeout()), entry.timeoutMs);
   });
   // The async wrapper turns a synchronous throw into a rejection, and the
   // handlers here also absorb a rejection that lands after the timeout.
   const ran = (async () => entry.fn(payload, { signal: controller.signal }))().then(
-    (value): Outcome => ({ ok: true, value }),
+    // A hook that blocks the event loop past its deadline keeps the timer from
+    // firing, so the deadline is checked again when the hook returns.
+    (value): Outcome => (performance.now() - startedAt >= entry.timeoutMs ? timeout() : { ok: true, value }),
     (error: unknown): Outcome => ({ ok: false, reason: "threw", error }),
   );
   try {

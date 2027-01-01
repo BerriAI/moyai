@@ -130,6 +130,21 @@ test("the runner timeout applies when a hook sets none", async () => {
   assert.equal(result.blocked && result.reason, "timeout");
 });
 
+test("a synchronous hook that overruns its timeout blocks", async () => {
+  const { runner } = collect();
+  let signal: AbortSignal | undefined;
+  runner.before("turn", (_p, ctx) => {
+    signal = ctx.signal;
+    const until = performance.now() + 30;
+    while (performance.now() < until);
+  }, { name: "busy", timeoutMs: 5 });
+  const result = await runner.runBefore("turn", { prompt: "hi" });
+  assert.ok(result.blocked);
+  assert.equal(result.hook, "busy");
+  assert.equal(result.reason, "timeout");
+  assert.equal(signal?.aborted, true);
+});
+
 test("a hook that rejects after its timeout leaves no unhandled rejection", async () => {
   const { runner } = collect();
   const unhandled: unknown[] = [];
