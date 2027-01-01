@@ -2,7 +2,7 @@ import { slackMessageUrl } from "@moyai/shared"
 import React from "react"
 import { Slack } from "lucide-react"
 import { Attachment } from "./Attachment"
-import { Markdown } from "./Markdown"
+import { Markdown } from "./LazyMarkdown"
 import type { Session, SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { api } from "../v2-api"
 import { accessDenied, slackHistory } from "./slackHistory"
@@ -50,7 +50,9 @@ export function useSlackSessions(sessions: Session[], activeSessionId: string | 
       const { signal } = request
       void api.slackSessions(signal).then(result => {
         if (signal.aborted) return
-        setIds(new Set(result.sessions))
+        // Asked again every minute and on every return to the tab. The same answer must not redraw every list that reads it.
+        const ids = new Set(result.sessions)
+        setIds(known => known.size === ids.size && [...ids].every(id => known.has(id)) ? known : ids)
         // Unlinking from a Slack DM can happen outside this tab.
         timer = setTimeout(sync, 60_000)
       }).catch(error => {
