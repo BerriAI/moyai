@@ -17,6 +17,8 @@ interface Call {
   waiting: string[]
   /** The newest finished turn already handed to the voice. */
   heard?: string
+  /** A request said on Home is starting a session, which this call then belongs to. */
+  starting: boolean
   /** The model is composing a reply. It refuses a second one until this one is done. */
   replying: boolean
   /** Something arrived mid-reply that still has to be spoken. */
@@ -42,6 +44,8 @@ interface TalkOptions {
   /** The session being spoken with. None on Home, where the first request starts one. */
   sessionId?: string
   timeline: SessionTimeline
+  /** This page can be spoken with. A call ends when the person moves to one that cannot. */
+  allowed: boolean
   /** The agent is waiting for an approval on screen. */
   needsApproval: boolean
   onSend: (message: string) => Promise<void>
@@ -146,6 +150,7 @@ export function useTalk(options: TalkOptions) {
       else if (action.type === "reply") tell(talkReplies([action]))
       else if (action.type === "send") {
         current.waiting.push(action.callId)
+        if (!latest.current.sessionId) current.starting = true
         setState(now => ({ ...now, working: true }))
         latest.current.onSend(action.message).catch(error => {
           current.waiting = current.waiting.filter(id => id !== action.callId)
@@ -173,7 +178,7 @@ export function useTalk(options: TalkOptions) {
     const peer = new RTCPeerConnection()
     const speaker = new Audio()
     speaker.autoplay = true
-    const current: Call = { peer, speaker, events: peer.createDataChannel("oai-events"), waiting: [], replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id }
+    const current: Call = { peer, speaker, events: peer.createDataChannel("oai-events"), waiting: [], starting: false, replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id }
     call.current = current
     setState({ ...off, phase: "connecting" })
     try {
@@ -230,35 +235,60 @@ export function useTalk(options: TalkOptions) {
     if (options.needsApproval) tell(approval)
   }, [options.needsApproval])
 
-  // A call belongs to one session. It carries over from Home into the session its first request starts.
+  // A call belongs to one session. From Home it carries over only into the session its own first request starts.
   const spokenWith = React.useRef(options.sessionId)
   React.useEffect(() => {
-    if (spokenWith.current && spokenWith.current !== options.sessionId) end()
+    const current = call.current
+    const previous = spokenWith.current
     spokenWith.current = options.sessionId
+    if (!current || previous === options.sessionId) return
+    if (!previous && options.sessionId && current.starting) current.starting = false
+    else end()
   }, [end, options.sessionId])
+  React.useEffect(() => {
+    if (!options.allowed) end()
+  }, [end, options.allowed])
   React.useEffect(() => () => end(), [end])
 
   return { ...state, on: state.phase !== "off", orb, start: () => void start(), end: () => end(), mute }
 }
 
 /** Whether this person's gateway has a voice to talk with and a model to take dictation. */
-export function useSpeech(accountId?: string) {
+export function useSpeech(accountId?: string, revision = 0) {
   const [speech, setSpeech] = React.useState<{ talk?: boolean; dictation?: boolean }>({})
   React.useEffect(() => {
     let current = true
-    setSpeech({})
-    api.speech().then(found => { if (current) setSpeech(found) }, () => {})
-    return () => { current = false }
-  }, [accountId])
+    const load = () => api.speech().then(found => { if (current) setSpeech(found) }, () => { if (current) setSpeech({}) })
+    void load()
+    // A lookup that failed, or a gateway that gained a model since, is asked again when the person comes back to the tab.
+    const retry = () => { if (document.visibilityState === "visible") void load() }
+    document.addEventListener("visibilitychange", retry)
+    return () => {
+      current = false
+      document.removeEventListener("visibilitychange", retry)
+    }
+  }, [accountId, revision])
   return speech
 }
 
+/** Said when someone reaches for speech their gateway cannot serve yet, so they know who can fix it and where. */
+export function SpeechMissing({ kind, admin, onOpenSettings, onDismiss }: {
+  kind: "talk" | "dictation"; admin?: boolean; onOpenSettings?: () => void; onDismiss: () => void
+}) {
+  const need = kind === "talk" ? "Voice needs a realtime model" : "Dictation needs a speech-to-text model"
+  return <p className="composer-hint speech-missing" role="status">
+    {need} on your AI gateway. {admin && onOpenSettings ? "Add one there, or name one in settings." : "Ask an admin to add one."}
+    {admin && onOpenSettings && <button type="button" onClick={onOpenSettings}>Open settings</button>}
+    <button type="button" onClick={onDismiss}>Dismiss</button>
+  </p>
+}
+
 /** The round button that starts and ends a call, at the top right of Home and of a session. */
-export function TalkButton({ talk }: { talk: Talk }) {
+export function TalkButton({ talk, onUnavailable }: { talk: Talk; onUnavailable?: () => void }) {
   return (
     <button type="button" className="talk-button" aria-pressed={talk.on} aria-label={talk.on ? "End voice" : "Talk to Moyai"}
-      title={talk.on ? "End voice" : "Talk to Moyai"} onClick={talk.on ? talk.end : talk.start}>
-      <AudioLines size={18} />
+      title={talk.on ? "End voice" : "Talk to Moyai"} onClick={talk.on ? talk.end : onUnavailable ?? talk.start}>
+      <AudioLines size={16} />
     </button>
   )
 }

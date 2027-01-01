@@ -874,14 +874,22 @@ function App({ account, onAccountChange }: {
   }
 
   // The call lives here, above the page, so it carries over from Home into the session its first request starts.
-  const speech = useSpeech(accountId)
+  const [speechRevision, setSpeechRevision] = React.useState(0)
+  const speech = useSpeech(accountId, speechRevision)
   const opened = activeSession?.id === activeSessionId ? activeSession : null
+  // A bot speaks for itself and a teammate's session belongs to its owner, so only Home and a person's own session can be spoken with.
+  const canTalk = activeSessionId ? Boolean(opened && !opened.sharedBy && !opened.botId) : true
   const talk = useTalk({
     sessionId: activeSessionId ?? undefined, timeline, needsApproval: opened?.status === "waiting_approval",
-    onSend: prompt => handleSubmitPrompt(prompt), onStop: handleInterrupt,
+    // An opened session that is still loading is not refused yet.
+    allowed: activeTab !== "sessions" || !activeSessionId || !opened || canTalk,
+    onSend: prompt => handleSubmitPrompt(prompt),
+    onStop: async () => {
+      // On Home nothing is running, and the voice must not say that it stopped something.
+      if (!activeSessionId) throw new Error("Nothing is running.")
+      await handleInterrupt()
+    },
   })
-  // A bot speaks for itself and a teammate's session belongs to its owner, so only Home and a person's own session can be spoken with.
-  const canTalk = speech.talk === true && (activeSessionId ? Boolean(opened && !opened.sharedBy && !opened.botId) : true)
   const listed = sessions.find(item => item.id === activeSession?.id)
   const syncedListedRef = React.useRef<Session | undefined>(undefined)
   React.useEffect(() => {
@@ -1049,7 +1057,7 @@ function App({ account, onAccountChange }: {
             queuesFollowUps={queuesFollowUps}
             yoloAllowed={yoloAllowed}
             talk={canTalk ? talk : undefined}
-            dictationEnabled={speech.dictation === true}
+            speech={speech}
             followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
             runningRunId={interruptibleRunId(runs, activeSessionId)}
             compactionStartedAt={activeSessionId ? selectCompactionStartedAt(timeline, activeSessionId) : undefined}
@@ -1211,8 +1219,13 @@ function App({ account, onAccountChange }: {
               defaultError={harnessCatalogFailed}
               models={models} modelsError={modelError} modelLoadFailed={modelLoadFailed}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
-              onCatalogChange={refreshHarnessCatalog}
+              onCatalogChange={async () => {
+                // An admin may have just named a voice or dictation model.
+                setSpeechRevision(revision => revision + 1)
+                await refreshHarnessCatalog()
+              }}
               onGatewayChange={settings => {
+                setSpeechRevision(revision => revision + 1)
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
                   gatewaySignIn: Boolean(account?.subject && settings.method === "token-exchange"),

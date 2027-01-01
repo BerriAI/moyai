@@ -47,7 +47,12 @@ async function setup(t: TestContext, { models = listed, mint = 200 }: { models?:
   }
   const app = Fastify()
   t.after(() => app.close())
-  registerTalkRoutes(app, config, { getSession: async id => (sessions[id] as Session | undefined) ?? null }, new LiteLLMGateway(config))
+  const saved = new Map<string, Record<string, unknown> | null>()
+  registerTalkRoutes(app, config, {
+    getSession: async id => (sessions[id] as Session | undefined) ?? null,
+    getSetting: async key => saved.get(key) ? { value: saved.get(key)!, updatedAt: "" } : null,
+    putSetting: async (key, value) => { saved.set(key, value) },
+  }, new LiteLLMGateway(config))
   const talk = (id?: string, payload: object = { sdp: "v=0 offer" }) =>
     app.inject({ method: "POST", url: id ? `/api/sessions/${id}/talk` : "/api/talk", payload })
   const dictate = (body: Buffer | string, type = "audio/webm;codecs=opus") =>
@@ -126,4 +131,28 @@ it("turns one recording into text", async t => {
   assert.notEqual((await dictate(JSON.stringify({ file: "x" }), "application/json")).statusCode, 200)
   assert.equal((await dictate(Buffer.alloc(0))).statusCode, 400)
   assert.equal(seen.length, 1)
+})
+
+it("lets an admin choose the models, and falls back to what the gateway lists when a field is cleared", async t => {
+  const { app, talk, seen } = await setup(t)
+  const path = "/api/admin/settings/speech"
+  assert.deepEqual((await app.inject({ url: path })).json(), {
+    talkModel: null, dictationModel: null, found: { talk: "openai/gpt-realtime-2.1", dictation: "openai/gpt-4o-mini-transcribe" },
+  })
+  const put = await app.inject({ method: "PUT", url: path, payload: { talkModel: " azure/my-realtime ", dictationModel: "" } })
+  assert.equal(put.statusCode, 200)
+  assert.equal(put.json().talkModel, "azure/my-realtime")
+  assert.equal(put.json().dictationModel, null)
+  await talk("mine")
+  assert.equal(JSON.parse(seen[0].body.toString()).session.model, "azure/my-realtime")
+  await app.inject({ method: "PUT", url: path, payload: { talkModel: null, dictationModel: null } })
+  await talk("mine")
+  assert.equal(JSON.parse(seen[2].body.toString()).session.model, "openai/gpt-realtime-2.1")
+})
+
+it("makes speech available on a gateway that lists no speech model once an admin names one", async t => {
+  const { app } = await setup(t, { models: ["anthropic/claude-haiku-5-5"] })
+  assert.deepEqual((await app.inject({ url: "/api/speech" })).json(), { talk: false, dictation: false })
+  await app.inject({ method: "PUT", url: "/api/admin/settings/speech", payload: { talkModel: "my-voice", dictationModel: "my-stt" } })
+  assert.deepEqual((await app.inject({ url: "/api/speech" })).json(), { talk: true, dictation: true })
 })

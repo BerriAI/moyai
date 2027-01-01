@@ -23,6 +23,7 @@ import { A2AGatewayCard } from "./A2AGatewayCard"
 import { SsoSettings } from "./SsoSettings"
 import { McpCallbackSettings } from "./McpCallbackSettings"
 import { PostHogSettings } from "./PostHogSettings"
+import { SpeechSettings } from "./SpeechSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { resolveSettingsSection, type PeopleAccessTab, type SettingsSection } from "../appRoute"
@@ -226,8 +227,8 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
               onOpenUsersForRole={openUsersForRole} onPermissionsChanged={refreshSignedInAccount} />}
           </Tabs.Content>)}
         </Tabs.Root>}
-        {active === "gateway" && canDo("gateway.manage") && (
-          account?.mode === "accounts"
+        {active === "gateway" && canDo("gateway.manage") && <>
+          {account?.mode === "accounts"
             ? <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />
             : <section className="settings-section">
                 <PanelHeader title="AI Gateway"
@@ -236,8 +237,9 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
                     : "Configure LiteLLM Admin MCP and request tags for this deployment."} />
                 <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
                 <A2AGatewayCard />
-              </section>
-        )}
+              </section>}
+          <SpeechSettings onSave={onCatalogChange} />
+        </>}
         {active === "harnesses" && <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
           defaults={<>
             {canDo("defaults.manage") && <SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />}

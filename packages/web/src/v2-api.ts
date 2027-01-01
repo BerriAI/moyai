@@ -118,6 +118,13 @@ export interface ModelItem {
   isAutoRouter?: boolean
 }
 
+export interface SpeechSettingsView {
+  talkModel: string | null
+  dictationModel: string | null
+  /** The models used while a field is blank. Null when the gateway lists none. */
+  found: { talk: string | null; dictation: string | null }
+}
+
 export interface TelemetrySettingsView {
   enabled: boolean
   /** False when this server can't run the daily heartbeat (no DATABASE_URL). */
@@ -442,6 +449,9 @@ export const api = {
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
   speech: () => req<{ talk: boolean; dictation: boolean }>("/api/speech"),
+  speechSettings: () => req<SpeechSettingsView>("/api/admin/settings/speech"),
+  saveSpeechSettings: (body: { talkModel: string | null; dictationModel: string | null }) =>
+    req<SpeechSettingsView>("/api/admin/settings/speech", { method: "PUT", body: JSON.stringify(body) }),
   /** Trades a WebRTC offer for the voice model's answer. Without a session the call starts one. */
   talk: (id: string | undefined, sdp: string) =>
     req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }) }),

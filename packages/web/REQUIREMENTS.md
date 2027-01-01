@@ -63,9 +63,12 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 ## Talk and dictation
 
-- Nothing is configured. The Talk button and the composer microphone each show only when the gateway lists a model for them.
+- Nothing has to be configured: the models come from the gateway's own list. An admin can name either one under Settings, AI Gateway, and clearing the field goes back to the one found.
+- When the gateway has no model for a control, pressing it starts nothing and says a model is needed. Members are told to ask an admin. Admins get a link to the setting.
+- One microphone at a time: starting a call discards a recording, and the composer microphone is replaced by Mute and End during a call.
+- Discard drops a recording at any point, including while its words are being written. A dictated Send that the composer would refuse, or that fails, leaves the words in the composer.
 - The Talk button sits at the top right of Home and of a person's own session. Bot chats and shared sessions have none.
-- A call started on Home continues in the session its first request starts. Opening a different session ends it and releases the microphone.
+- A call started on Home continues only in the session its own first request starts. Opening any other session ends it and releases the microphone.
 - While a call is up the orb shows Connecting, Listening, Speaking, Working on it, Muted or Microphone is off, with the words being spoken under it. Mute and End take the microphone's place in the composer.
 - A spoken request is sent as the person's message through the usual route and shows in the transcript. "Stop" interrupts the running turn, and the voice says it stopped only after the server accepted the stop.
 - Every turn that ends during a call is spoken once and in order, whether it was asked aloud or typed, including one that ends while the call is connecting. Turns from before the call are not read out.
