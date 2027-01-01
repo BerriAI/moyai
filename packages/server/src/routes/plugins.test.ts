@@ -65,7 +65,7 @@ describe("plugin routes", () => {
     console.warn = (...args: unknown[]) => warnings.push(args.join(" "))
     t.after(() => { console.warn = warn })
     const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
-    const server = await createServer({ config, store, sandboxes, storage, plugins: new PluginHost(store, { allowSource: () => true }) })
+    const server = await createServer({ config, store, sandboxes, storage, installedPlugins: new PluginHost(store, { allowSource: () => true }) })
     t.after(() => server.close())
     assert.ok(warnings.includes("Moyai plugin 'broken' was skipped: boom"), warnings.join("\n"))
     assert.equal((globalThis as { __moyaiRouteTestRuns?: number }).__moyaiRouteTestRuns, 1)
@@ -103,7 +103,7 @@ describe("plugin routes", () => {
     // Installed while running: recorded, but not loaded into this process.
     const after = (await server.app.inject({ url })).json().plugins
     assert.equal(after.find((plugin: { id: string }) => plugin.id === "added").load, null)
-    assert.equal(server.plugins.report("added"), null)
+    assert.equal(server.installedPlugins.report("added"), null)
 
     // Moving the pin of a loaded plugin: its old load report no longer describes what is installed.
     const moved = commitFiles(good.dir, { "README.md": "next\n" })

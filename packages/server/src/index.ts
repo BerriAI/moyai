@@ -24,7 +24,8 @@ import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoin
 import { createSandboxProvider, waitForSandboxController, type SandboxProvider } from "./runtime/opensandbox.js"
 import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
-import { PluginHost } from "./runtime/plugin-host.js"
+// Not the in-process PluginHost from ./plugins/host.js: this one keeps the plugins an admin installed from Git.
+import { PluginHost as InstalledPlugins } from "./runtime/plugin-host.js"
 import { pluginSourceAllowed } from "./runtime/plugin-sources.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
@@ -113,7 +114,7 @@ export interface ServerDeps {
   localHarnessEnv?: Record<string, string>
   sandboxes?: SandboxProvider
   /** Tests pass a host that allows local repositories. */
-  plugins?: PluginHost
+  installedPlugins?: InstalledPlugins
   storage?: CheckpointStorage
   github?: GitHubAccess
 }
@@ -124,7 +125,7 @@ export interface MoyaiServer {
   config: AppConfig
   store: Store
   sandboxes: SandboxProvider
-  plugins: PluginHost
+  installedPlugins: InstalledPlugins
   orchestrator: SessionOrchestrator
   scheduler: AutomationScheduler
   plugins: PluginHost
@@ -213,10 +214,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const sandboxRegistry = new SandboxRegistry(store)
   await sandboxRegistry.load().catch(() => {})
   // Off unless the operator set MOYAI_PLUGIN_SOURCES and an admin installed a plugin. A broken plugin is skipped, never fatal.
-  const plugins = deps.plugins ?? new PluginHost(store, {
+  const installedPlugins = deps.installedPlugins ?? new InstalledPlugins(store, {
     allowSource: repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl),
   })
-  await plugins.loadAll()
+  await installedPlugins.loadAll()
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings, gatewayOptions)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const workloadIdentity = createWorkloadIdentity(config, store)
@@ -406,7 +407,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerTalkRoutes(app, config, store, gateway)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
-  registerPluginRoutes(app, config, plugins)
+  registerPluginRoutes(app, config, installedPlugins)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
   if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
     gateway.botKnowledge = new BotKnowledge(store, botSettings, gatewayLogin)
@@ -567,7 +568,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }
     await stopWorker?.()
     await sandboxes.close()
-    await plugins.close()
+    await installedPlugins.close()
     await store.close()
     await shutdownTelemetry()
   }
@@ -578,7 +579,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     config,
     store,
     sandboxes,
-    plugins,
+    installedPlugins,
     orchestrator,
     scheduler,
     plugins,
