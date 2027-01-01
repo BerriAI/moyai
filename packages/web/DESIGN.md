@@ -69,6 +69,12 @@ The outcome opens beside the chat only when asked for, and takes the chat's plac
 
 Keep the prompt and response readable during long runs. Group tool outcomes in closed disclosures, and fold them into one "Worked for" row once the turn has an answer. Show the reasoning count only when reported. Keep arguments, raw results and token accounting out of the transcript. Put proposed changes and commands in the approval request so the user can review them before acting.
 
+Talk is a voice for the session, so it adds no second transcript. A top bar toggle starts the call and turns accent while it is up. On Home a large blue orb takes the heading's place, and in a session a small one sits above the composer so the transcript stays in view. The orb moves with whoever is speaking and the words appear under it. Mute and End sit where Send does and look like Stop. What is said becomes an ordinary message, and the answer is read aloud and shown as usual.
+
+The composer microphone is dictation, not a call. While it records, the composer shows only four things: discard, the last few seconds of sound as muted dots and accent bars, stop and the usual send.
+
+Speech gets one large element, plenty of space and slow motion, and otherwise uses the same tokens, sizes and controls as the rest of the interface.
+
 Use `/` for Skills and `@` for connectors. Opening a picker leaves the draft alone. Sending a message is always explicit, including after sign-in.
 
 ## Review a change
