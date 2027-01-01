@@ -69,7 +69,7 @@ import { followSessionList, keepPendingSessions, keepUnchanged, listRequestSettl
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, preloadChunk, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
-import { loadMarkdown } from "./components/LazyMarkdown"
+import { loadMarkdown, warmMarkdownIn } from "./components/LazyMarkdown"
 import { lazyChunk } from "./lazyChunk"
 import { installPressFeedback } from "./press"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
@@ -265,6 +265,11 @@ function App({ account, onAccountChange }: {
   const [approvals, setApprovals] = React.useState<Approval[]>([])
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
+  // Requests for earlier history that wait until the session's loaded conversation is drawn.
+  const transcriptWaits = React.useRef(new Set<{ sessionId: string; run: () => void }>())
+  const transcriptDrawn = React.useCallback((sessionId: string) => {
+    for (const waiting of [...transcriptWaits.current]) if (waiting.sessionId === sessionId) waiting.run()
+  }, [])
   const slackSessions = useSlackSessions(sessions, activeSessionId)
   const slackSessionsRef = React.useRef(slackSessions)
   slackSessionsRef.current = slackSessions
@@ -739,6 +744,15 @@ function App({ account, onAccountChange }: {
           return detail
         })
       },
+      getHistory: api.getSessionHistory,
+      whenDrawn: (callback) => {
+        // The transcript says when what is loaded is on screen. A session that shows none still gets its history, later.
+        const waiting = { sessionId: activeSessionId, run: () => { cancel(); callback() } }
+        const timer = setTimeout(waiting.run, 10_000)
+        const cancel = () => { clearTimeout(timer); transcriptWaits.current.delete(waiting) }
+        transcriptWaits.current.add(waiting)
+        return cancel
+      },
       subscribe: subscribeSessionEvents,
       requestFrame: frames.request,
       cancelFrame: frames.cancel,
@@ -773,6 +787,8 @@ function App({ account, onAccountChange }: {
       },
       onMissingRuns: () => { void syncSession() },
       onTimeline: setTimeline,
+      // Rows above the ones on screen can wait for a keystroke or a touch.
+      onHistory: (next) => React.startTransition(() => setTimeline(next)),
       onEvent: (evt) => {
         changed(evt)
         if ((evt.kind === "approval_decision" || evt.kind === "approval_expired") && typeof evt.payload.approvalId === "string") {
@@ -1383,6 +1399,7 @@ function App({ account, onAccountChange }: {
               dismissApproval(approvalId)
             }}
             onGoalChange={goal => activeSessionId && handleGoalChange(activeSessionId, goal ?? null)}
+            onTranscriptDrawn={transcriptDrawn}
             onSendNow={queuesFollowUps && !activeSession?.sharedBy ? async (activeRunId, queuedRunId) => {
               if (!activeSessionId) return
               try {
@@ -1574,6 +1591,7 @@ const chunkReloadDeps: ChunkReloadDeps = {
   build: import.meta.url,
 }
 installChunkReloadHandlers(window, chunkReloadDeps)
+warmMarkdownIn(window)
 installPressFeedback(window)
 
 // Opening a Slack link over an existing home tab changes only the fragment.

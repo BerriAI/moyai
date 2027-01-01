@@ -124,6 +124,7 @@ async function openApp(t: TestContext) {
     readyState = 1; closed = false
     onmessage?: (message: { data: string }) => void; onopen?: () => void; onerror?: () => void
     constructor(readonly url: string) { streams.push(this) }
+    addEventListener() {}
     close() { this.closed = true; this.readyState = 2 }
   }
   const push = (path: string, data: object) => {
