@@ -894,6 +894,8 @@ export class PostgresStore implements Store {
         `)
         if (!rows.length) return
         for (const { id: runId } of rows) {
+          // The lock updateGatewayGrant takes: a request still sealing this run's secrets finishes first, or sees the run ended.
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${turnSecretsKey(runId)}, 0))`)
           await tx.execute(sql`DELETE FROM gateway_grants WHERE user_id = ${turnSecretsKey(runId)}`)
           await recoveryStore.appendEvent(id, runId, "error", { message: "Interrupted by server restart", status: "failed" })
         }
