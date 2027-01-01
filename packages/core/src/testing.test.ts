@@ -7,11 +7,14 @@ import { client, methods, ndJsonStream, PROTOCOL_VERSION, type SessionUpdate } f
 import { fakeHarness, type FakeHarness } from "./testing.js"
 
 /** Starts the fake the way any ACP client would, sends one prompt and returns what came back. */
-async function prompt(fake: FakeHarness, text: string, model?: string) {
+async function prompt(fake: FakeHarness, text: string, model?: string, cancelOnFirstUpdate = false) {
   const child = spawn(fake.launch.executable, fake.launch.args, { stdio: ["pipe", "pipe", "inherit"] })
   const updates: SessionUpdate[] = []
   const connection = client({ name: "test" })
-    .onNotification(methods.client.session.update, ({ params }) => { updates.push(params.update) })
+    .onNotification(methods.client.session.update, ({ params }) => {
+      if (cancelOnFirstUpdate && updates.length === 0) void connection.agent.notify(methods.agent.session.cancel, { sessionId: params.sessionId })
+      updates.push(params.update)
+    })
     .onRequest(methods.client.session.requestPermission, ({ params }) =>
       ({ outcome: { outcome: "selected" as const, optionId: params.options[0]!.optionId } }))
     .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
@@ -19,9 +22,11 @@ async function prompt(fake: FakeHarness, text: string, model?: string) {
     await connection.agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} })
     const { sessionId, configOptions } = await connection.agent.request(methods.agent.session.new, { cwd: process.cwd(), mcpServers: [] })
     const option = configOptions?.find(candidate => candidate.category === "model")
-    if (model && option) await connection.agent.request(methods.agent.session.setConfigOption, { sessionId, configId: option.id, value: model })
+    const selected = model && option
+      ? await connection.agent.request(methods.agent.session.setConfigOption, { sessionId, configId: option.id, value: model })
+      : undefined
     const { stopReason } = await connection.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text }] })
-    return { updates, stopReason }
+    return { updates, stopReason, ...(selected && { selected }) }
   } finally {
     connection.close()
     child.kill()
@@ -74,8 +79,10 @@ it("gives two processes prompted at once different turns", async () => {
 it("offers a model option when given models and records the one the client selects", async () => {
   const fake = fakeHarness({ turns: [{ steps: ["ok"] }], models: ["small", "large"] })
 
-  await prompt(fake, "go", "large")
+  const { selected: answer } = await prompt(fake, "go", "large")
 
+  // The answer still lists the option, now with the selected model as current.
+  assert.deepEqual(answer?.configOptions.map(option => [option.id, option.currentValue]), [["model", "large"]])
   const selected = fake.requests().find(request => request.method === "session/set_config_option")
   assert.deepEqual(selected?.params, { sessionId: "fake-session", configId: "model", value: "large" })
 })
@@ -92,8 +99,8 @@ it("removes its temporary files on close", () => {
 })
 
 it("restores a session in a new process and plays the next turn there", async () => {
-  const fake = fakeHarness({ turns: [{ steps: ["first"] }, { steps: ["second"] }] })
-  await prompt(fake, "one")
+  const fake = fakeHarness({ turns: [{ steps: ["first"] }, { steps: ["second"] }], models: ["small", "large"] })
+  await prompt(fake, "one", "large")
 
   const child = spawn(fake.launch.executable, fake.launch.args, { stdio: ["pipe", "pipe", "inherit"] })
   const updates: SessionUpdate[] = []
@@ -103,7 +110,9 @@ it("restores a session in a new process and plays the next turn there", async ()
   try {
     const { agentCapabilities } = await connection.agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} })
     assert.equal(agentCapabilities?.loadSession, true)
-    await connection.agent.request(methods.agent.session.load, { sessionId: "fake-session", cwd: process.cwd(), mcpServers: [] })
+    const loaded = await connection.agent.request(methods.agent.session.load, { sessionId: "fake-session", cwd: process.cwd(), mcpServers: [] })
+    // The model selected in the first process is still the current one.
+    assert.deepEqual(loaded.configOptions?.map(option => [option.id, option.currentValue]), [["model", "large"]])
     await connection.agent.request(methods.agent.session.prompt, { sessionId: "fake-session", prompt: [{ type: "text", text: "two" }] })
   } finally {
     connection.close()
@@ -118,4 +127,15 @@ it("keeps one exit listener however many fakes are opened and closed", () => {
   const before = process.listenerCount("exit")
   for (let count = 0; count < 20; count++) fakeHarness({ turns: [] }).close()
   assert.ok(process.listenerCount("exit") <= before + 1)
+})
+
+it("stops a turn the client cancels and answers cancelled", async () => {
+  const steps = Array.from({ length: 2000 }, (_, index) => `chunk-${index}`)
+  const fake = fakeHarness({ turns: [{ steps }] })
+
+  const { updates, stopReason } = await prompt(fake, "go", undefined, true)
+
+  assert.equal(stopReason, "cancelled")
+  assert.ok(updates.length < steps.length, `the turn ran to the end: ${updates.length} updates`)
+  assert.equal(fake.requests().some(request => request.method === "session/cancel"), true)
 })
