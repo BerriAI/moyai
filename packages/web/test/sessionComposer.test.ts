@@ -2019,6 +2019,17 @@ test("a suggested next step sends in this session or starts a new one with one c
   await act(async () => step("Add tests").click())
   assert.deepEqual(submit.mock.calls.map(call => call.arguments.slice(0, 2)), [["Add tests", []]])
   assert.equal(queue.mock.callCount(), 1)
+  // A refresh hands over a new array with the same steps, and the started one stays started.
+  await render(false, { ...session, nextSteps: [...session.nextSteps!] }, [], undefined, [], { onQueueSession: queue })
+  assert.match(steps()!.textContent!, /Write the docsStarted as a new session/)
+  // A session that asks before tools, or runs as a bot, only sends here: a new session would do neither.
+  for (const extra of [{ permissionMode: "ask" as const }, { botId: "scout" }]) {
+    await render(false, { ...session, id: `next-${Object.keys(extra)[0]}`, ...extra }, [], undefined, [], { onQueueSession: queue })
+    assert.deepEqual([...steps()!.querySelectorAll("button")].map(button => button.textContent), ["Add tests", "Write the docs"])
+  }
+  // A checkpoint in progress refuses a send, from a chip as from the composer.
+  await render(false, { ...session, id: "next-saving", status: "checkpointing" }, [], undefined, [], { onQueueSession: queue })
+  assert.equal(step("Add tests").disabled, true)
   // While the agent works, the suggestions step aside.
   await render(false, { ...session, status: "running" }, [], undefined, [], { onQueueSession: queue })
   assert.equal(steps(), null)

@@ -1059,8 +1059,15 @@ function App({ account, onAccountChange }: {
             onChangeIncognito={setIncognito}
             onSubmitPrompt={handleSubmitPrompt}
             onQueueSession={async (prompt, from) => {
-              await api.createSession({ prompt, harnessId: from.harnessId, modelId: from.modelId, folderId: from.folderId, operationKey: `op-${crypto.randomUUID()}` })
-              await refreshSessions()
+              // The follow-up keeps everything chosen for the session it came from, its privacy above all.
+              await api.createSession({
+                prompt, harnessId: from.harnessId, modelId: from.modelId, blueprintId: from.blueprintId, folderId: from.folderId,
+                ...(from.reasoningEffort && { reasoningEffort: from.reasoningEffort }),
+                ...(from.incognito && { incognito: true, unpersonalized: from.unpersonalized === true }),
+                operationKey: `op-${crypto.randomUUID()}`,
+              })
+              // The session exists by now, so a failed list refresh must not read as a failed start.
+              void refreshSessions().catch(() => {})
             }}
             hasRuns={runs.some(run => run.sessionId === activeSessionId)}
             onStartBacklog={async draft => {

@@ -368,7 +368,9 @@ export function SessionView({
 
   // Next steps this session already started as their own sessions.
   const [startedSteps, setStartedSteps] = React.useState<string[]>([])
-  React.useEffect(() => setStartedSteps([]), [session?.id, session?.nextSteps])
+  // A refreshed session carries a new array with the same steps, which must not make a started step clickable again.
+  const nextStepsKey = session?.nextSteps?.join("\n") ?? ""
+  React.useEffect(() => setStartedSteps([]), [session?.id, nextStepsKey])
   const submit = async (e?: React.FormEvent) => {
     e?.preventDefault()
     if (awaitingModels) return
@@ -482,16 +484,18 @@ export function SessionView({
     {dictation.error && <ErrorNotice>{dictation.error}</ErrorNotice>}
     {missing && !speech[missing] && <SpeechMissing kind={missing} admin={canManageGateway} onOpenSettings={onOpenGatewaySettings} onDismiss={() => setMissing(null)} />}
     {session?.goal && !shared && <SessionGoal key={session.id} goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
-    {session && !running && !prompt && !shared && onQueueSession && (session.nextSteps?.length ?? 0) > 0 &&
+    {session && !running && !prompt && !shared && !uploads.hasFiles && onQueueSession && (session.nextSteps?.length ?? 0) > 0 &&
       <div className="next-steps" role="group" aria-label="Suggested next steps">
         <span>Queue next</span>
         {session.nextSteps!.map(step => startedSteps.includes(step)
           ? <span key={step} className="next-step" data-started><span>{step}</span><em>Started as a new session</em></span>
           : <span key={step} className="next-step">
-            <button type="button" title="Send in this session" disabled={busy || submitting}
+            <button type="button" title="Send in this session" disabled={busy || !acceptsSubmission(step, flags)}
               onClick={() => void perform(() => onSubmitPrompt(step, []))}>{step}</button>
-            <button type="button" aria-label={`Start "${step}" as a new session`} title="Start as a new session" disabled={busy || submitting}
-              onClick={() => void perform(async () => { await onQueueSession(step, session); setStartedSteps(steps => [...steps, step]) })}><SquarePen size={13} aria-hidden /></button>
+            {/* A new session would not ask before tools or run as this bot, so those sessions only send here. */}
+            {session.permissionMode !== "ask" && !session.botId && !session.isBotChat &&
+              <button type="button" aria-label={`Start "${step}" as a new session`} title="Start as a new session" disabled={busy || submitting}
+                onClick={() => void perform(async () => { await onQueueSession(step, session); setStartedSteps(steps => [...steps, step]) })}><SquarePen size={13} aria-hidden /></button>}
           </span>)}
       </div>}
     <form className="composer" data-dictating={dictation.on || undefined} data-rest={phone && session && !composing && !prompt && !uploads.hasFiles && !dictation.on || undefined}
