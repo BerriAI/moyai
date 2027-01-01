@@ -2,14 +2,10 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type AccountScope, type DelegatedGatewayLogin } from "../gateway/login.js"
-import { gatewayBearerExpiry } from "../gateway/errors.js"
-import { gatewayRoot, signInEndpoint } from "../gateway/url.js"
-import { isDirectProvider } from "../gateway/identity.js"
-import { withUpstreamRequest, type UpstreamRequestHook } from "../gateway/upstream.js"
+import { gatewayBearerExpiry, gatewayRoot, signInEndpoint, isDirectProvider, withUpstreamRequest, type UpstreamRequestHook, InferenceKeys } from "@moyai/core"
 import type { AuthUser } from "./auth.js"
 import { AccountError, directoryId, findDirectoryUser } from "./accounts.js"
 import type { GatewaySettings } from "../gateway/settings.js"
-import { InferenceKeys } from "../gateway/inference-keys.js"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 

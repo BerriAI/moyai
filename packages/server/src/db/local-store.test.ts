@@ -12,6 +12,7 @@ import { RunSchema, SessionSchema } from "@moyai/shared"
 import { LocalStore } from "./local-store.js"
 import { MemoryStore } from "./store.js"
 import { defineStoreSlice } from "./slice.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "moyai-local-store-test-"))
@@ -214,6 +215,18 @@ it("saves a slice's fields beside the store's own and keeps those of a slice not
   assert.throws(() => unloaded.slice(failing), /cannot load/)
   assert.deepEqual(unloaded.snapshot(), store.snapshot())
   assert.deepEqual(await unloaded.slice(notesSlice).listNotes(), ["first"])
+})
+
+it("keeps outcomes under the field names the local store file already uses", async () => {
+  const store = new MemoryStore()
+  const before = Object.keys(store.snapshot())
+  await outcomeStore(store).upsertOutcome({ id: "outcome", ownerId: "owner", botId: "bot", statement: "Grow downloads", state: "active",
+    automationId: null, cronExpression: null, timezone: "UTC", createdAt: now, updatedAt: now })
+  assert.deepEqual(Object.keys(store.snapshot()).filter(key => !before.includes(key)).sort(),
+    ["outcomeCounts", "outcomeData", "outcomePosts", "outcomes"])
+  const copy = new MemoryStore()
+  copy.restore(store.snapshot())
+  assert.equal((await outcomeStore(copy).getOutcome("outcome"))?.statement, "Grow downloads")
 })
 
 it("persists a slice across restart and rolls it back with a failed transaction", async t => {

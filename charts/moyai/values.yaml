@@ -254,7 +254,7 @@ auth:
     teamClaim: ""
     audience: ""
 
-# The spoken Moyai voice for narrated demo videos and voice notes. Empty keeps the default.
+# The spoken Moyai voice for Talk, narrated demo videos and voice notes. Empty keeps the default.
 # See docs/spoken-voice.md.
 voice:
   model: ""  # Gateway speech model, such as openai/tts-1-hd

@@ -48,7 +48,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   window.HTMLElement.prototype.scrollIntoView = () => {}
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   cleanup.push(() => server.close())
-  const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  const { SessionView, preloadPromptInput } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
   const { BotsHome, BotSidebar } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
@@ -144,16 +144,24 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
     await act(() => root.render(React.createElement(MemoryRouter, null,
       React.createElement(Customizations, { section: "knowledge", hasAccount, children }))))
   }
-  const renderSidebar = async (props: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
-    & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "mobileOpen" | "mobileGroup" | "sessions" | "folders">>) => {
+  // The phone menu's state lives outside the Sidebar's props, as in the app, so these two set it before the render.
+  const renderSidebar = async ({ mobileOpen = false, mobileGroup, ...props }: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
+    & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "sessions" | "folders">>
+    & { mobileOpen?: boolean; mobileGroup?: string }) => {
     const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
     const { AccountQueries } = await server.ssrLoadModule("/queries.tsx") as typeof import("../src/queries")
-    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(AccountQueries, null, React.createElement(Sidebar, {
-      collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
-      folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop, onOpenBotSession: noop,
-      onDeleteSession: async () => {}, onTogglePinSession: async () => {}, onAcknowledgeSessions: async () => {},
-      onMoveSessionToFolder: async () => {}, ...props,
-    })))))
+    const menu = await server.ssrLoadModule("/mobileMenu.ts") as typeof import("../src/mobileMenu")
+    await act(() => {
+      if (mobileOpen) menu.openMobileMenu(mobileGroup)
+      else menu.closeMobileMenu()
+      root.render(React.createElement(MemoryRouter, null, React.createElement(AccountQueries, null, React.createElement(Sidebar, {
+        collapsed: true, onToggle: noop, onOpenSlackConnection: noop,
+        folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop, onOpenBotSession: noop,
+        onDeleteSession: async () => {}, onTogglePinSession: async () => {}, onAcknowledgeSessions: async () => {},
+        onMoveSessionToFolder: async () => {}, ...props,
+      }))))
+    })
+    return menu
   }
   const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "account" | "section" | "peopleTab" | "onSelectSection">) => {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
@@ -173,7 +181,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
       ...props,
     }))))
   }
-  return { show, window, container, form, render, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
+  return { show, window, container, form, render, preloadPromptInput, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -270,6 +278,33 @@ test("the mobile drawer offers every destination and does not raise the keyboard
   assert.notEqual(window.document.activeElement?.tagName, "INPUT")
   await act(() => drawer.querySelector<HTMLButtonElement>('.mobile-sidebar-foot [aria-label="Settings"]')!.click())
   assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments[0]), ["settings"])
+})
+
+test("opening and closing the phone menu leaves the page behind it alone", async t => {
+  const { window, renderSidebar } = await sessionView(t)
+  const menu = await renderSidebar({ activeTab: "sessions", onSelectTab() {} })
+  const page = window.document.querySelector<HTMLElement>("#root")!
+  const drawer = () => window.document.querySelector(".mobile-sidebar")
+  assert.equal(drawer(), null)
+  // The menu opens without its parent rendering again: the app above it holds none of this state.
+  await act(() => menu.openMobileMenu())
+  assert.ok(drawer())
+  // The dialog turns pointer events off on body, which everything inherits. The page is marked to keep its own value.
+  assert.equal(window.document.body.style.pointerEvents, "none")
+  assert.ok(page.classList.contains("behind-menu"))
+  // The mark must outlast body's change on the way out, or the whole page would be restyled once more.
+  const bodyWhenUnmarked: string[] = []
+  const remove = page.classList.remove.bind(page.classList)
+  page.classList.remove = (...names: string[]) => { bodyWhenUnmarked.push(window.document.body.style.pointerEvents); remove(...names) }
+  await act(() => menu.closeMobileMenu())
+  assert.equal(drawer(), null)
+  assert.deepEqual(bodyWhenUnmarked, [""])
+  assert.equal(page.classList.contains("behind-menu"), false)
+
+  const css = readFileSync(new URL("../src/components/sidebar.css", import.meta.url), "utf8")
+  assert.match(css, /#root\.behind-menu \{ pointer-events: auto; \}/, "the marked page keeps its pointer events")
+  assert.match(css, /#root\.behind-menu :is\(\.app-alerts, \.action-toast\) \{ pointer-events: none; \}/, "alerts stack above the scrim, so they are turned off by name")
+  assert.match(css, /\.mobile-sidebar \{[^}]*pointer-events: auto;/, "the menu does not inherit body's value either")
 })
 
 test("on a phone the closed menu draws no session rows, and opening it draws them all", async t => {
@@ -1728,6 +1763,11 @@ async function draftScenario(t: TestContext) {
   const text = () => form().querySelector("textarea")!.value
   return {
     ...view, requests, abort, text, a: session("a"), b: session("b"),
+    /** The mention editor, once its chunk has arrived. */
+    editor: async () => {
+      await act(() => view.preloadPromptInput())
+      return form().querySelector<HTMLElement>("[contenteditable]")
+    },
     files: () => form().querySelectorAll(".draft-file").length,
     alert: () => container.querySelector('[role="alert"]')?.textContent,
     type: (value: string) => act(() => {
@@ -1801,6 +1841,98 @@ test("opening another page does not cancel an upload", async t => {
   v.show("visible")
   await v.render(false, v.a)
   assert.equal(v.files(), 0)
+})
+
+/** A draft scenario whose mention editor can load. Lexical's development build refuses nodes without JSON import,
+    which the composer never uses, so the editor's chunk is read as a production build. */
+async function mentionScenario(t: TestContext) {
+  const v = await draftScenario(t)
+  const mode = process.env.NODE_ENV
+  process.env.NODE_ENV = "production"
+  t.after(() => {
+    if (mode === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = mode
+  })
+  // jsdom cannot focus an editable element, so the editor taking focus is read from the request it is sent.
+  const { createEditor } = await import("lexical")
+  const focus = t.mock.method(Object.getPrototypeOf(createEditor()) as { focus(): void }, "focus")
+  return { ...v, mentions: { mentionsEnabled: true }, editorFocused: () => focus.mock.callCount() > 0 }
+}
+
+test("the composer takes words while the mention editor loads, then hands them and the typing to it", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  assert.equal(plain.disabled, false)
+  plain.focus()
+  await v.type("half typed")
+  const editor = await v.editor()
+  assert.equal(editor?.textContent, "half typed")
+  assert.equal(v.form().querySelector("textarea"), null)
+  assert.equal(v.editorFocused(), true)
+})
+
+test("a mention editor does not take focus from a box that was left before it arrived", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  // Compared by identity: a failed comparison of two elements would print both documents.
+  assert.ok(document.activeElement === plain)
+  v.show("hidden")
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  // A browser takes focus off a box that is no longer drawn.
+  plain.blur()
+  v.show("visible")
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  assert.ok(await v.editor())
+  assert.equal(v.editorFocused(), false)
+})
+
+test("a skill chosen for the message holds the plain box until the editor has put it in", async t => {
+  const v = await mentionScenario(t)
+  const inserted = t.mock.fn()
+  const skill = { id: "skill-1", name: "release-notes", version: null, updatedAt: null }
+  // Words left from an earlier visit must not go out without the skill either.
+  await v.render(false, null)
+  await v.type("write them up")
+  const waiting = { ...v.mentions, pendingSkill: skill, onSkillInserted: inserted }
+  await v.render(false, null, [], undefined, [], waiting)
+  assert.equal(v.form().querySelector("textarea")!.disabled, true)
+  const send = () => v.form().querySelector<HTMLButtonElement>('button[type="submit"]')!
+  assert.equal(send().disabled, true)
+  await act(async () => v.form().dispatchEvent(new v.window.Event("submit", { bubbles: true, cancelable: true })))
+  assert.equal(v.submit.mock.callCount(), 0)
+  const editor = await v.editor()
+  assert.match(editor?.textContent ?? "", /write them up.*release-notes/)
+  assert.equal(inserted.mock.callCount(), 1)
+  // The page clears the skill once it is in, and the message can go.
+  await v.render(false, null, [], undefined, [], v.mentions)
+  assert.equal(send().disabled, false)
+})
+
+test("on Home the plain box grows with a long draft while it stands in for the mention editor", async t => {
+  const v = await mentionScenario(t)
+  t.mock.getter(v.window.HTMLTextAreaElement.prototype, "scrollHeight", () => 180)
+  await v.render(false, null, [], undefined, [], v.mentions)
+  await v.type("one\ntwo\nthree\nfour\nfive\nsix")
+  assert.equal(v.form().querySelector("textarea")!.style.height, "180px")
+  // Without mentions, Home keeps its four rows.
+  await v.render(false, null)
+  assert.equal(v.form().querySelector("textarea")!.style.height, "")
+})
+
+test("a mention editor fetched ahead is in the composer's first draw, with the draft and no focus", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a)
+  await v.type("kept draft")
+  await v.preloadPromptInput()
+  await v.render(false, v.b, [], undefined, [], v.mentions)
+  assert.equal(v.form().querySelector("textarea"), null)
+  assert.ok(v.form().querySelector("[contenteditable]"))
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  assert.equal(v.form().querySelector("[contenteditable]")?.textContent, "kept draft")
+  assert.equal(v.editorFocused(), false)
 })
 
 test("a send that fails after the person leaves keeps its text and error", async t => {
