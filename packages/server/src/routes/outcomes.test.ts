@@ -314,4 +314,74 @@ describe("outcomes", () => {
       assert.ok(!tools.includes("create_automation"), run)
     }
   })
+
+  it("PATCH refuses an invalid timezone with the same message as POST, and stores nothing", async t => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    await store.upsertBot(bot())
+    const invalid = "Enter a valid IANA timezone, for example America/Los_Angeles."
+    const created = await app.inject({ method: "POST", url: "/api/outcomes", payload: { statement: "Grow downloads", botId: "bot-growth", timezone: "America/Los_Angeles" } })
+    assert.equal(created.statusCode, 201, created.body)
+    const outcome = created.json().outcome as Outcome
+    const patch = (payload: object) => app.inject({ method: "PATCH", url: `/api/outcomes/${outcome.id}`, payload })
+    const detail = async () => (await app.inject({ method: "GET", url: `/api/outcomes/${outcome.id}` })).json().outcome as Outcome
+
+    assert.equal((await app.inject({ method: "POST", url: "/api/outcomes", payload: { statement: "x", botId: "bot-growth", timezone: "Mars/Base" } })).statusCode, 400)
+    assert.equal((await app.inject({ method: "POST", url: "/api/outcomes", payload: { statement: "x", botId: "bot-growth", timezone: "Mars/Base" } })).json().error, invalid)
+
+    const rejected = await patch({ timezone: "Mars/Base" })
+    assert.equal(rejected.statusCode, 400, rejected.body)
+    assert.equal(rejected.json().error, invalid)
+    assert.equal((await detail()).timezone, "America/Los_Angeles")
+
+    for (const timezone of ["", "   ", "America/Los Angeles", "GMT+25"]) {
+      const refused = await patch({ timezone })
+      assert.equal(refused.statusCode, 400, `${JSON.stringify(timezone)}: ${refused.body}`)
+      if (timezone.trim()) assert.equal(refused.json().error, invalid)
+    }
+    assert.equal((await detail()).timezone, "America/Los_Angeles")
+
+    const mixed = await patch({ statement: "Changed", state: "paused", timezone: "Mars/Base" })
+    assert.equal(mixed.statusCode, 400, mixed.body)
+    assert.equal(mixed.json().error, invalid)
+    assert.deepEqual(
+      (({ statement, state, timezone }) => ({ statement, state, timezone }))(await detail()),
+      { statement: "Grow downloads", state: "active", timezone: "America/Los_Angeles" },
+      "an invalid timezone rejects the whole PATCH",
+    )
+
+    const singapore = await patch({ timezone: "Asia/Singapore" })
+    assert.equal(singapore.statusCode, 200, singapore.body)
+    assert.equal(singapore.json().outcome.timezone, "Asia/Singapore")
+    const padded = await patch({ timezone: " UTC " })
+    assert.equal(padded.statusCode, 200, padded.body)
+    assert.equal(padded.json().outcome.timezone, "UTC")
+    const renamed = await patch({ statement: "Grow downloads 10% MoM", state: "paused" })
+    assert.equal(renamed.statusCode, 200, renamed.body)
+    assert.deepEqual(
+      (({ statement, state, timezone }) => ({ statement, state, timezone }))(renamed.json().outcome),
+      { statement: "Grow downloads 10% MoM", state: "paused", timezone: "UTC" },
+    )
+
+    const scheduled = await scheduledOutcome({ app, store }, "Keep the schedule")
+    const before = (await store.getAutomation(scheduled.automationId))!
+    const refusedSchedule = await app.inject({ method: "PATCH", url: `/api/outcomes/${scheduled.id}`, payload: { timezone: "Mars/Base", statement: "Moved" } })
+    assert.equal(refusedSchedule.statusCode, 400, refusedSchedule.body)
+    assert.equal(refusedSchedule.json().error, invalid)
+    assert.equal((await store.getOutcome(scheduled.id))!.timezone, "UTC")
+    assert.equal((await store.getOutcome(scheduled.id))!.statement, "Keep the schedule")
+    assert.equal((await store.getAutomation(scheduled.automationId))!.timezone, before.timezone)
+
+    const call = mcp(app, config, store)
+    const chat = await orchestrator.createSession({ userId: OWNER, botId: "bot-growth", isBotChat: true, title: "Growth" })
+    await activeRun(store, chat.id, "run-chat")
+    const refusedSet = (await call("run-chat", "tools/call", {
+      name: "set_outcome",
+      arguments: { statement: "x", timezone: "Mars/Base", metric: { id: "merged", name: "PRs merged", kind: "count", howComputed: "merged PRs" } },
+    })).result
+    assert.equal(refusedSet?.isError, true)
+    const refusedBody = JSON.parse(refusedSet!.content.at(-1)!.text) as { error: string; field?: string }
+    assert.equal(refusedBody.error, invalid)
+    assert.equal(refusedBody.field, "timezone")
+  })
 })
