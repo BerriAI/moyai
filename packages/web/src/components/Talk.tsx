@@ -318,8 +318,10 @@ export function useTalk(options: TalkOptions) {
         if (asked > 0) {
           const earlier = current.said.slice(0, asked)
           const unheard = (turn: Said) => turn.role === "user" && turn.open
-          take(current, talkSettled(earlier.filter(turn => !unheard(turn)), true).turns)
-          current.said = [...earlier.filter(unheard), ...current.said.slice(asked)]
+          const { turns, rest } = talkSettled(earlier.filter(turn => !unheard(turn)), true)
+          take(current, turns)
+          // An earlier request that is still being sent stays too, with what was said after it.
+          current.said = [...earlier.filter(turn => unheard(turn) || rest.includes(turn)), ...current.said.slice(asked)]
         }
         // What was said on Home before this request opens the session it starts, ahead of the request itself.
         const home = !current.session && !latest.current.sessionId

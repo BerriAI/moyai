@@ -880,7 +880,7 @@ function App({ account, onAccountChange }: {
 
   // `call` is a voice call's words from Home. They open the new session, ahead of the prompt or without one.
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles,
-    call?: { said: TalkTurn[]; /** Told the session a message was written to. */ started: (sessionId: string) => void; quiet?: boolean }) => {
+    call?: { said: TalkTurn[]; /** Told the session a message was written to. */ started: (sessionId: string) => void; /** Asked when the session is ready: true keeps it from opening. */ quiet?: () => boolean }) => {
     const said = call?.said
     // !flag sends feedback instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
@@ -923,7 +923,7 @@ function App({ account, onAccountChange }: {
         return created
       },
       // This send may have waited for uploads. Don't open its session over a page the person has since moved to.
-      () => !call?.quiet && composerExits.current === composerVisit ? activeSessionIdRef.current : undefined, (detail) => {
+      () => !call?.quiet?.() && composerExits.current === composerVisit ? activeSessionIdRef.current : undefined, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
         // Spoken turns come before the prompt, so a session that opens with them is read in full instead.
         if (detail.events.length && !said?.length) {
@@ -940,6 +940,7 @@ function App({ account, onAccountChange }: {
         setIncognito(undefined)
         setSessionChoice({ harnessId: detail.session.harnessId, modelId: detail.session.modelId })
         navigateSession(detail.session.id)
+      // A kept call is not a message from the composer, so it neither cancels one nor is cancelled by one.
       }, call?.quiet ? { current: 0 } : creationGeneration)
       void refreshSessions().catch(() => {})
     } else {
@@ -978,10 +979,11 @@ function App({ account, onAccountChange }: {
       }
     },
     // A call that asked for no work still becomes a session, so it can be read back. It opens if Home is still in view,
-    // and never over another page or a typed message that is on its way to a session of its own.
+    // and never over another page, a newer call, or a typed message that is on its way to a session of its own.
     onKeep: async said => {
       let started: string | undefined
-      const quiet = composerDrafts.open(activeSessionId).get().submitting || activeTab !== "sessions"
+      // Asked once the session exists: by then a new call may be up, which the old one must not take the page from.
+      const quiet = () => composerDrafts.open(activeSessionId).get().submitting || activeTab !== "sessions" || talkOn.current
       await handleSubmitPrompt("", undefined, undefined, { said, quiet, started: id => { started = id } })
       return started
     },
@@ -991,6 +993,8 @@ function App({ account, onAccountChange }: {
       await handleInterrupt()
     },
   })
+  const talkOn = React.useRef(false)
+  React.useEffect(() => { talkOn.current = talk.on })
   // What is said in a call is not written out while the call is up. Its turns join the transcript when it is over.
   const shownTimeline = React.useMemo(() => !talk.on ? timeline : { ...timeline, items: timeline.items.filter(item =>
     !(item.kind === "message" && item.event.kind === "talk_turn" && talk.said.has(String(item.event.payload.id)))) }, [timeline, talk.on, talk.said])
