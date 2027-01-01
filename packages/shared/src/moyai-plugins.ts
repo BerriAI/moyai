@@ -135,3 +135,11 @@ export const InstalledMoyaiPluginSchema = z.object({
   updatedAt: z.string(),
 })
 export type InstalledMoyaiPlugin = z.infer<typeof InstalledMoyaiPluginSchema>
+
+/** What happened when this server process tried to load an installed plugin. */
+export interface MoyaiPluginLoadReport {
+  id: string
+  status: "loaded" | "failed"
+  commitSha: string
+  error?: string
+}

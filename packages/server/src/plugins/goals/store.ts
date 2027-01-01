@@ -1,6 +1,6 @@
 import type { NodePgDatabase } from "drizzle-orm/node-postgres"
 import { sql } from "drizzle-orm"
-import { defineStoreSlice, type MemorySlice } from "../../db/slice.js"
+import { defineSessionScopedSlice, type MemorySlice } from "../../db/slice.js"
 import type { Store } from "../../db/store.js"
 import type { Goal, GoalState } from "../../runtime/goals.js"
 
@@ -69,10 +69,9 @@ class MemoryGoals implements GoalStore, MemorySlice {
   }
 }
 
-export const goalsSlice = defineStoreSlice<GoalStore>({
+export const goalsSlice = defineSessionScopedSlice<GoalStore>({
   id: "goals",
   operations: { sessionGoal: "read", saveGoal: "write", removeGoal: "write", listGoals: "read" },
-  sessionScoped: true,
   postgres: db => new PostgresGoals(db),
   memory: () => new MemoryGoals(),
 })
