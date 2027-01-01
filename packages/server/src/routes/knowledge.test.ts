@@ -482,11 +482,33 @@ it("binds the four MCP tools to the current bot, principal and active turn", asy
   outage = undefined
   const rejected = (await call("tools/call", { name: "search_knowledge", arguments: { scope_id: "anything" } })).json().result
   assert.ok(rejected.content[0].text.startsWith("Moyai tool error: knowledge.invalid_arguments\n"), rejected.content[0].text)
+  // Every mid-turn refusal is the same empty 403 to the agent, so the span says which one it was.
+  const refused = async (method: string, params = {}) => {
+    const recorded: Record<string, unknown> = {}
+    const span = t.mock.method(trace, "getActiveSpan", () => ({
+      setAttribute(key: string, value: unknown) { recorded[key] = value },
+      setAttributes(values: Record<string, unknown>) { Object.assign(recorded, values) },
+    }))
+    const response = await call(method, params)
+    span.mock.restore()
+    assert.equal(response.statusCode, 403)
+    assert.equal(response.body, "")
+    return recorded
+  }
   await store.upsertBot({ ...bot, visibility: "private" })
-  assert.equal((await call("tools/call", save)).statusCode, 403)
+  assert.deepEqual(await refused("tools/call", save), { "moyai.knowledge.outcome": "not_offered" })
   await store.upsertBot(bot)
-  await store.updateSession(session.id, { writerEpoch: 1 })
-  assert.equal((await call("tools/list")).statusCode, 403)
+  const account = login.account
+  login.account = async () => { throw new SignInRequired() }
+  assert.deepEqual(await refused("tools/call", save), { "moyai.knowledge.outcome": "sign_in_required" })
+  login.account = async () => { throw new Error("socket hang up") }
+  assert.deepEqual(await refused("tools/call", save), { "moyai.knowledge.outcome": "unreachable" })
+  login.account = account
+  assert.equal((await call("tools/list")).statusCode, 200)
+  await store.updateSession(session.id, { botId: null })
+  assert.deepEqual(await refused("tools/list"), { "moyai.knowledge.outcome": "bot_changed" })
+  await store.updateSession(session.id, { botId: bot.id, writerEpoch: 1 })
+  assert.deepEqual(await refused("tools/list"), { "moyai.knowledge.outcome": "grant_inactive" })
 })
 
 it("saves to the person's team by default and personal when the gateway lists no such team", async () => {
