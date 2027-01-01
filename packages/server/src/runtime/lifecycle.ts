@@ -57,7 +57,7 @@ import {
   workspacePreparationPayload,
   type Mention,
   type WorkloadIdentityDenial,
-  NATIVE_DEFAULT_MODEL, currentOutcome, missingOutcomePrompt, outcomePrompt, primaryMetric, sharedCountPrompt,
+  NATIVE_DEFAULT_MODEL, missingOutcomePrompt, outcomePrompt, sharedCountPrompt,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import { gatewayDefaultModel, localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
@@ -102,6 +102,7 @@ import {
   readYoloAllowed, YoloDisabledError, type HarnessSubject,
 } from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
+import { currentBotOutcome } from "./outcomes.js"
 
 interface NewSession extends HarnessSubject {
   title?: string
@@ -2171,14 +2172,10 @@ export class SessionOrchestrator {
   private async botOutcomePrompt(session: Session, run: Run, ownerChat: boolean) {
     const bot = session.botId ? await this.store.getBot(session.botId) : null
     if (!bot?.enabled) return
-    const outcomes = (await this.store.listOutcomes(bot.ownerId)).filter(outcome => outcome.botId === bot.id)
-    const outcome = currentOutcome(outcomes)
-    if (outcome) {
-      const metric = primaryMetric(await this.store.getOutcomeData(outcome.id) ?? { metrics: [], dashboards: [] })
-      return bot.ownerId === session.userId ? outcomePrompt(outcome, metric) : sharedCountPrompt(metric)
-    }
+    const { any, outcome, metric } = await currentBotOutcome(this.store, bot)
+    if (outcome) return bot.ownerId === session.userId ? outcomePrompt(outcome, metric) : sharedCountPrompt(metric)
     // A paused or finished outcome was the owner's choice, so don't ask again.
-    return !outcomes.length && ownerChat && session.isBotChat
+    return !any && ownerChat && session.isBotChat
       && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
       ? missingOutcomePrompt : undefined
   }
