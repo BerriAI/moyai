@@ -192,3 +192,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - An outcome's page shows what was last read, by itself or by the outcome beside the chat, while it reads again. A deleted outcome is not shown again from what was read before.
 - A bot chat calls its bot gone only on the word of a list it read itself. A list read before the chat opened, one already on its way then, and a read that failed do not count.
 - The Automations list writes its times in the viewer's time zone, read once for the page, and its rows share their date formatters.
+
+## Third-party plugin panels
+
+[docs/plugin-security.md](../../docs/plugin-security.md) is the standard. These are the parts the web app holds.
+
+- A third-party panel registers on the `session.sidePanel` slot with a title and gets a row with that title in the session details card, on desktop and phone. The top bar gains no button. It is drawn in a frame whose `sandbox` is exactly `allow-scripts`.
+- The frame loads the panel's page from the plugin's own origin. A page on Moyai's origin is not framed and the panel says so. HTTPS is required, except for a local plugin host at `http://localhost` or `http://127.0.0.1`. Nothing about the session or the person is in the address.
+- The frame cannot read Moyai's page, cookies or storage, and the plugin origin's policy lets it load only its own files and refuses fetch, XHR, WebSocket, beacons and forms. It cannot block WebRTC, so the data an admin approved is the real boundary. `e2e/plugin-frame.test.mjs` tries each of these in a real browser.
+- A plugin receives data only for a permission its manifest asks for and an admin approved. `session.read.meta` gives the open session's ID, title, status, harness and model. A permission Moyai does not define grants nothing, and each permission copies named fields, so nothing else on the session can reach a plugin.
+- The app and the frame check each other before talking: the app answers only its own frame with an opaque origin, and the frame answers only the app that framed it. Data travels on a channel handed once to the first page in the frame. A page the frame opens later gets no channel, and the channel closes when the frame loads again.
+- The toolbar around the frame is Moyai's: the panel's title, a Sandboxed label that says what the plugin can read, expand and close.

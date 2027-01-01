@@ -219,6 +219,13 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .session-media-panel dialog img { max-height: 78dvh; max-width: 92vw; }
 .session-media-preview-bar { display: flex; align-items: center; gap: 4px; padding: 10px 12px; }
 .session-media-preview-bar > span { margin-right: auto; font-weight: 500; overflow-wrap: anywhere; }
+
+/* A third-party plugin's panel. The frame is the plugin's; everything around it is Moyai's. */
+.plugin-panel-toolbar { gap: var(--ui-space-4); padding-left: var(--ui-space-5); border-bottom: 1px solid var(--ui-border); }
+.plugin-panel-title { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: var(--ui-weight-medium); }
+.plugin-panel-sandboxed { display: inline-flex; align-items: center; gap: var(--ui-space-2); margin-right: auto; font-size: var(--ui-text-xs); color: var(--ui-muted); white-space: nowrap; }
+.plugin-frame { flex: 1; min-height: 0; width: 100%; border: 0; }
+.plugin-panel-state { margin: 0; padding: var(--ui-space-7); color: var(--ui-muted); }
 .approval-request {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px 12px 10px 14px;
   border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-background); outline: 0;

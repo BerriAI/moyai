@@ -324,7 +324,8 @@ export function SessionView({
   const loadingMedia = Boolean(!shared && session?.sandboxId && !computer.state && (!session.botId || session.botPersonalTools))
   const hasSessionItems = loadingMedia || Boolean(computer.state?.media?.length || session?.pullRequests?.length)
   // The open panel comes from the session.sidePanel slot. Shared layout reads openPanel; these name the built-in ones the header toggles.
-  const panelAvailable = Boolean(panel && sessionSidePanel.get(panel)?.available({ canShowFiles, hasSessionItems, pullRequests }))
+  const panelState = { canShowFiles, hasSessionItems, pullRequests }
+  const panelAvailable = Boolean(panel && sessionSidePanel.get(panel)?.available(panelState))
   const openPanel = !computer.open && panelAvailable ? panel : null
   const filesOpen = openPanel === "files"
   const mediaOpen = openPanel === "media"
@@ -741,7 +742,11 @@ export function SessionView({
   const viewerOpen = Boolean(artifact && !panelOpen)
   const media = computer.state?.media ?? []
   const otherPullRequests = (session.pullRequests?.length ?? 0) - pullRequests.length
-  const detailRows = rows ?? (phone && (latest || pullRequests.length || media.length || otherPullRequests) ? noDetailRows : null)
+  // Third-party panels the slot holds beyond the built-in ones. Each is opened from a row in the details card.
+  const extraPanels = sessionSidePanel.list().flatMap(({ id, title, available }) =>
+    title && available(panelState) ? [{ id, title, onOpen: () => selectPanel(id) }] : [])
+  // A session with nothing else to show still needs the card when a plugin has a panel to open.
+  const detailRows = rows ?? (extraPanels.length || (phone && (latest || pullRequests.length || media.length || otherPullRequests)) ? noDetailRows : null)
   const showDetails = Boolean(detailRows && detailsOpen && !panelOpen && !artifact && botChat.view !== "settings")
   // Work the bot started runs in its own session, so say here when one is waiting for an approval.
   const awaiting = session.isBotChat && !shared ? botSessions(session.botId ?? undefined, sessions).filter(item => item.status === "waiting_approval") : []
@@ -878,6 +883,7 @@ export function SessionView({
         {phone && showDetails && <button type="button" className="details-shade" aria-label="Close session details" onClick={toggleDetails} />}
         {detailRows && <React.Activity mode={showDetails ? "visible" : "hidden"}>
           <SessionDetails session={session} rows={detailRows}
+            panels={extraPanels}
             links={phone && (latest || pullRequests.length > 0 || media.length > 0 || otherPullRequests > 0) && <>
               {latest && <DetailsLink icon={<FileText size={16} aria-hidden />} label="Artifacts" value={timeline.artifacts.length}
                 onClick={() => { selectPanel(null); setArtifact(latest[0]) }} />}
