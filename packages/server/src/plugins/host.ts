@@ -1,37 +1,158 @@
 import type { FastifyInstance } from "fastify"
-import type { Plugin, Trigger } from "./api.js"
+import type { Plugin, PluginApi, Trigger } from "./api.js"
+
+/** One plugin's view of the host. What it registers is held back until `commit`. */
+export interface PluginScope {
+  api: PluginApi
+  /** Makes the plugin's registrations real, all of them or none: takes its trigger ids and mounts their routes. */
+  commit(): void
+}
 
 export interface PluginHost {
   /** Runs the plugin's register and mounts the routes of each trigger it registers. */
   load(plugin: Plugin): void
+  /**
+   * For a plugin that can fail, such as one installed from Git. Nothing it registers takes effect
+   * unless the caller commits, its routes are mounted only if every one can be, and a trigger of
+   * its that fails to start or stop is logged and skipped instead of stopping the server.
+   */
+  scope(pluginId: string): PluginScope
   /** Starts every registered trigger, in registration order. */
   start(): Promise<void>
   /** Stops every registered trigger. */
   stop(): void
 }
 
-// The server gets its plugin host only from here. This in-process host stands in
-// until the manifest loader (#2131) lands; swap it in by changing this function.
-export function createPluginHost(app: FastifyInstance): PluginHost {
+export interface PluginHostOptions {
+  /** How long a scoped plugin's trigger may take to start. Default 10 seconds. */
+  startTimeoutMs?: number
+  log?: (message: string) => void
+}
+
+const ROUTE_METHODS = ["get", "head", "post", "put", "patch", "delete", "options"] as const
+type RouteCall = { method: typeof ROUTE_METHODS[number] | "route"; args: unknown[]; verbs: string[]; url: string }
+
+function errorText(error: unknown): string {
+  try {
+    const text: unknown = error instanceof Error ? error.message : error
+    return typeof text === "string" ? text : String(text)
+  } catch {
+    return "a value that cannot be shown"
+  }
+}
+
+// Stands in for the app while a scoped plugin declares routes. It only writes the declarations down,
+// so a plugin that throws halfway has mounted nothing, and it offers nothing but route declarations.
+function recordRoutes(trigger: Trigger, calls: RouteCall[]): void {
+  const recorder: Record<string, unknown> = {
+    route(options: { method: string | string[]; url: string }) {
+      calls.push({ method: "route", args: [options], verbs: [options.method].flat().map(verb => verb.toUpperCase()), url: options.url })
+    },
+  }
+  for (const method of ROUTE_METHODS) {
+    recorder[method] = (url: string, ...rest: unknown[]) => void calls.push({ method, args: [url, ...rest], verbs: [method.toUpperCase()], url })
+  }
+  trigger.routes?.(new Proxy(recorder, {
+    get(target, name) {
+      if (typeof name === "string" && !(name in target)) {
+        throw new Error(`Trigger '${trigger.id}' used app.${name}. An installed plugin's routes may only declare routes (get, post, put, patch, delete, head, options, route).`)
+      }
+      return Reflect.get(target, name)
+    },
+  }) as unknown as FastifyInstance)
+}
+
+// The server gets its plugin host only from here. First-party plugins register with `load`; the
+// manifest loader (#2131) hands each plugin installed from Git a `scope`.
+export function createPluginHost(app: FastifyInstance, options: PluginHostOptions = {}): PluginHost {
+  const startTimeoutMs = options.startTimeoutMs ?? 10_000
+  const log = options.log ?? (message => console.warn(message))
   const owners = new Map<string, string>()
-  const triggers: Trigger[] = []
+  const triggers: Array<{ trigger: Trigger; pluginId: string; scoped: boolean }> = []
+  const clash = (pluginId: string, id: string, owner: string) =>
+    new Error(`Plugin '${pluginId}' registered trigger '${id}', which plugin '${owner}' already registered.`)
+  const take = (pluginId: string, trigger: Trigger, scoped: boolean): void => {
+    owners.set(trigger.id, pluginId)
+    triggers.push({ trigger, pluginId, scoped })
+  }
   return {
     load(plugin) {
       plugin.register({
         trigger(trigger) {
           const owner = owners.get(trigger.id)
-          if (owner) throw new Error(`Plugin '${plugin.id}' registered trigger '${trigger.id}', which plugin '${owner}' already registered.`)
-          owners.set(trigger.id, plugin.id)
-          triggers.push(trigger)
+          if (owner) throw clash(plugin.id, trigger.id, owner)
+          take(plugin.id, trigger, false)
           trigger.routes?.(app)
         },
       })
     },
+    scope(pluginId) {
+      const pending: Trigger[] = []
+      return {
+        api: {
+          trigger(trigger) {
+            const owner = owners.get(trigger.id) ?? (pending.some(({ id }) => id === trigger.id) ? pluginId : undefined)
+            if (owner) throw clash(pluginId, trigger.id, owner)
+            pending.push(trigger)
+          },
+        },
+        commit() {
+          const mine = pending.splice(0)
+          // Everything that can refuse the plugin is checked before anything is taken or mounted.
+          const calls: RouteCall[] = []
+          for (const trigger of mine) {
+            const owner = owners.get(trigger.id)
+            if (owner) throw clash(pluginId, trigger.id, owner)
+            recordRoutes(trigger, calls)
+          }
+          const declared = new Set<string>()
+          for (const { verbs, url } of calls) {
+            for (const verb of verbs) {
+              const key = `${verb} ${url}`
+              if (declared.has(key) || app.hasRoute({ method: verb as "GET", url })) {
+                throw new Error(`Plugin '${pluginId}' declared route ${key}, which is already taken.`)
+              }
+              declared.add(key)
+            }
+          }
+          for (const trigger of mine) take(pluginId, trigger, true)
+          for (const { method, args } of calls) (app[method] as (...args: unknown[]) => unknown)(...args)
+        },
+      }
+    },
     async start() {
-      for (const trigger of triggers) await trigger.start?.()
+      for (const { trigger, pluginId, scoped } of triggers) {
+        if (!scoped) {
+          await trigger.start?.()
+          continue
+        }
+        let timer: NodeJS.Timeout | undefined
+        try {
+          await Promise.race([
+            Promise.resolve().then(() => trigger.start?.()),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`it did not finish within ${startTimeoutMs} ms`)), startTimeoutMs)
+            }),
+          ])
+        } catch (error) {
+          log(`Plugin '${pluginId}' trigger '${trigger.id}' did not start: ${errorText(error)}`)
+        } finally {
+          clearTimeout(timer)
+        }
+      }
     },
     stop() {
-      for (const trigger of triggers) trigger.stop?.()
+      for (const { trigger, pluginId, scoped } of triggers) {
+        if (!scoped) {
+          trigger.stop?.()
+          continue
+        }
+        try {
+          trigger.stop?.()
+        } catch (error) {
+          log(`Plugin '${pluginId}' trigger '${trigger.id}' did not stop: ${errorText(error)}`)
+        }
+      }
     },
   }
 }
