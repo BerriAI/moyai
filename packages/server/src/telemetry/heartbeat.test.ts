@@ -12,9 +12,14 @@ const DAY = 86_400_000
 async function ownDatabase(url: string) {
   const name = `moyai_heartbeat_${randomUUID().replaceAll("-", "")}`
   const admin = new pg.Pool({ connectionString: url, max: 1 })
-  await admin.query(`CREATE DATABASE "${name}"`)
+  await admin.query(`CREATE DATABASE "${name}"`).catch(async error => {
+    await admin.end()
+    throw error
+  })
   const own = new URL(url)
-  own.pathname = `/${name}`
+  // A socket address keeps its directory in the path and names the database in the query.
+  if (own.protocol === "socket:") own.searchParams.set("db", name)
+  else own.pathname = `/${name}`
   const pool = new pg.Pool({ connectionString: own.toString(), max: 2 })
   const drop = async () => {
     try {
