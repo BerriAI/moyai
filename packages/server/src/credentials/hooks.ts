@@ -102,7 +102,9 @@ export class CredentialHooks {
    */
   async run(request: CredentialRequest, redactions: string[]): Promise<{ workspace?: WorkspaceGrant; secrets: Record<string, string> }> {
     const entries = [...this.entries]
-    const outcomes = await Promise.all(entries.map(entry => settle(entry, request)))
+    // Every hook is started before any deadline runs, so one hook's synchronous start is not charged to another.
+    const begun = entries.map(entry => begin(entry, request))
+    const outcomes = await Promise.all(entries.map((entry, index) => settle(entry, begun[index])))
     let workspace: WorkspaceGrant | undefined
     const secrets: Record<string, string> = {}
     // A built-in hook's own error is the one thrown, wherever it sits among the failures: callers tell it apart by class.
@@ -132,11 +134,11 @@ export class CredentialHooks {
 /** Reads a grant once and checks it. A grant whose own getters throw is as unusable as a malformed one. */
 function usable(grant: CredentialGrant, builtIn: boolean): { workspace?: WorkspaceGrant; named: [string, string][] } | undefined {
   try {
-    if (!grant || typeof grant !== "object" || Array.isArray(grant)) return
+    if (!plain(grant)) return
     if (Object.keys(grant).some(key => key !== "workspace" && key !== "secrets")) return
     const { workspace, secrets } = grant
     if (workspace !== undefined && (!builtIn || !workspace || typeof workspace !== "object")) return
-    if (secrets !== undefined && (!secrets || typeof secrets !== "object" || Array.isArray(secrets))) return
+    if (secrets !== undefined && !plain(secrets)) return
     const named = Object.entries(secrets ?? {})
     return named.every(([name, value]) => secretName.test(name) && typeof value === "string"
       && value.length >= minSecretLength && value.length <= maxSecretLength && !value.includes("\0")) ? { workspace, named } : undefined
@@ -145,20 +147,35 @@ function usable(grant: CredentialGrant, builtIn: boolean): { workspace?: Workspa
   }
 }
 
-async function settle(entry: Entry, request: CredentialRequest): Promise<Outcome> {
+/** A Map, a class instance or an array holds no secrets this code would find, so only a plain object is read. */
+function plain(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false
+  const prototype: unknown = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
+type Begun = { ran: Promise<CredentialGrant | undefined | void>; tookMs: number }
+
+/** Calls the hook and times its synchronous start. A hook that is not built in gets a copy, so it cannot change the turn. */
+function begin(entry: Entry, request: CredentialRequest): Begun {
   const startedAt = performance.now()
-  // The async wrapper turns a synchronous throw into a rejection. A hook that is not built in gets a copy,
-  // so it cannot change the turn the request is built from.
+  // The async wrapper turns a synchronous throw into a rejection.
   const ran = (async () => entry.hook(entry.builtIn ? request : structuredClone(request)))()
+  return { ran, tookMs: performance.now() - startedAt }
+}
+
+async function settle(entry: Entry, { ran, tookMs }: Begun): Promise<Outcome> {
   if (entry.builtIn) return ran.then(grant => ({ grant: grant ?? undefined }), error => ({ error }))
   const late = (): Outcome => ({ error: new CredentialHookBlocked(entry.name, "timeout") })
+  const left = entry.timeoutMs - tookMs
+  const startedAt = performance.now()
   let timer: ReturnType<typeof setTimeout> | undefined
   const timedOut = new Promise<Outcome>(resolve => {
-    timer = setTimeout(() => resolve(late()), entry.timeoutMs)
+    timer = setTimeout(() => resolve(late()), Math.max(left, 0))
   })
   // A hook that blocks the event loop past its deadline keeps the timer from firing, so the deadline is
   // checked again when the hook returns or throws.
-  const overdue = () => performance.now() - startedAt >= entry.timeoutMs
+  const overdue = () => performance.now() - startedAt >= left
   try {
     return await Promise.race([
       ran.then((grant): Outcome => overdue() ? late() : { grant: grant ?? undefined },
