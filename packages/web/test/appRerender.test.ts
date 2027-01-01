@@ -81,6 +81,8 @@ async function openApp(t: TestContext) {
     runs: [] as Run[],
     profiles: {} as Record<string, { harnessId: string; modelId: string }>,
     slack: { sessions: [] as string[], thread: undefined as object | undefined },
+    // The name the server gives its list, when it gives one.
+    stamp: undefined as string | undefined,
     requests: [] as { method: string; path: string; body?: unknown }[],
   }
   const events = [
@@ -93,7 +95,7 @@ async function openApp(t: TestContext) {
     if (path === "/api/sessions/three") return { session: sessionRow("three"), events: [], runs: [], approvals: [] }
     if (path === "/api/auth/config") return { mode: "accounts", setupRequired: false }
     if (path === "/api/me") return { user: { id: "alex", name: "Alex", email: "alex@example.com", role: "member" }, skillsEnabled: false }
-    if (path === "/api/sessions") return { sessions: server.sessions, folders: [] }
+    if (path === "/api/sessions") return { sessions: server.sessions, folders: [], ...(server.stamp && { stamp: server.stamp }) }
     if (path === "/api/sessions/one") return { session: server.detail, events, runs: server.runs, approvals: [] }
     if (path === "/api/sessions/two") return { session: sessionRow("two"), events: [], runs: [], approvals: [] }
     if (path === "/api/harnesses") return {
@@ -121,6 +123,8 @@ async function openApp(t: TestContext) {
     readyState = 1; closed = false
     onmessage?: (message: { data: string }) => void; onopen?: () => void; onerror?: () => void
     constructor(readonly url: string) { streams.push(this) }
+    // The list stream's pings are listened for by name. This server sends none.
+    addEventListener() {}
     close() { this.closed = true; this.readyState = 2 }
   }
   const push = (path: string, data: object) => {
@@ -168,11 +172,13 @@ async function openApp(t: TestContext) {
   return { window, page, server, vite, reading,
     /** An event arriving on the open session's stream. */
     stream: (kind: SessionEvent["kind"], payload: object = {}, runId: string | null = null) => push("/api/sessions/one/events", event(++seq, kind, payload, runId)),
-    refreshList: () => push("/api/sessions/stream", { sessions: [] }) }
+    refreshList: () => push("/api/sessions/stream", { sessions: [] }),
+    /** A message on the list stream from a server that sends what changed. */
+    listChanged: (frame: { sessions: Session[]; removed: string[]; stamp?: string; refetch?: true }) => push("/api/sessions/stream", frame) }
 }
 
 test("the app redraws only what an event changed", async t => {
-  const { window, page, server, vite, reading, stream, refreshList } = await openApp(t)
+  const { window, page, server, vite, reading, stream, refreshList, listChanged } = await openApp(t)
   const heading = () => page.querySelector(".session-heading")?.textContent ?? ""
   const chat = () => page.querySelector(".chat")?.textContent ?? ""
   const composer = () => page.querySelector<HTMLTextAreaElement>(".composer textarea")!
@@ -305,6 +311,45 @@ test("the app redraws only what an event changed", async t => {
     })
     assert.ok(server.requests.some(request => request.method === "POST" && request.path === "/api/sessions"), "the session was started")
     assert.equal(window.location.pathname, "/automations")
+  })
+
+  await t.test("what the list stream says changed reaches the menu without the list being read, and a followed stream spares the read after an event", async () => {
+    const rows = () => [...page.querySelectorAll<HTMLElement>(".mobile-sidebar .sidebar-session-link")]
+    const listed = (title: RegExp) => rows().find(row => title.test(row.textContent ?? ""))
+    const listReads = () => server.requests.filter(request => request.method === "GET" && request.path === "/api/sessions").length
+    // Changes wait a moment, so that a burst of them draws the list once.
+    const until = async (done: () => unknown) => { for (let tries = 0; tries < 60 && !done(); tries++) await drawn(() => {}) }
+    await drawn(() => page.querySelector<HTMLButtonElement>(".mobile-menu button")!.click())
+    assert.ok(listed(/Session two/))
+    server.requests.length = 0
+    await drawn(() => listChanged({ sessions: [sessionRow("two", { title: "Renamed elsewhere", updatedAt: "2027-01-01T10:10:00.000Z" })], removed: [], stamp: "s1" }))
+    await until(() => listed(/Renamed elsewhere/))
+    assert.ok(listed(/Renamed elsewhere/), "the renamed row is in the menu")
+    assert.ok(listed(/Renamed by the agent/), "and the row that did not change still is")
+    await drawn(() => listChanged({ sessions: [], removed: ["two"], stamp: "s2" }))
+    await until(() => !listed(/Renamed elsewhere/))
+    assert.ok(!listed(/Renamed elsewhere/), "a session that is gone leaves the menu")
+    assert.equal(listReads(), 0, "none of that read the whole list")
+
+    // The stream names the list it holds. The page reads the list once to hold that one too.
+    server.sessions = [sessionRow("one", { ...open, status: "paused" })]
+    server.stamp = "s3"
+    await drawn(() => listChanged({ sessions: [], removed: [], stamp: "s3", refetch: true }))
+    assert.equal(listReads(), 1)
+    await drawn(() => listed(/Renamed by the agent/)!.click())
+    for (let tries = 0; tries < 50 && !page.querySelector(".assistant-message"); tries++) await drawn(() => {})
+    assert.equal(window.location.pathname, "/sessions/one")
+    // From then on an event on the open session reads the session, and the stream is trusted for the list.
+    await reading("/api/sessions/one", readAgain)
+    assert.equal(listReads(), 0)
+    // A session this person joined changed: only a request lists those, so the page is told to read the list.
+    server.requests.length = 0
+    await drawn(() => listChanged({ sessions: [], removed: [], stamp: "s4", refetch: true }))
+    assert.equal(listReads(), 1)
+    // A list that comes back without a name cannot be followed, so events read it again as they always did.
+    server.stamp = undefined
+    await drawn(() => listChanged({ sessions: [], removed: [], stamp: "s5", refetch: true }))
+    await reading("/api/sessions", readAgain)
   })
 
   await t.test("a memoized component handed new handlers is not drawn again, and the one it holds runs the newest on screen", async () => {
