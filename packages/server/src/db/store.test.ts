@@ -208,6 +208,41 @@ for (const backend of ["memory", "postgres"]) {
     assert.equal(summaries.get("sess-first")?.[0]?.prNumber, 7)
   })
 
+  it(`finds a large sidebar's pull requests without unpacking its session list for every row (${backend})`, { skip: backend !== "postgres" || !databaseUrl }, async t => {
+    const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 })
+    const store = new PostgresStore(pool)
+    const repository = `example/sidebar-${randomUUID()}`
+    t.after(async () => {
+      try {
+        await pool.query("DELETE FROM session_pull_requests WHERE repository = $1", [repository])
+      } finally {
+        await store.close()
+      }
+    })
+    await store.init()
+    await pool.query(`INSERT INTO session_pull_requests (repository, pr_number, session_id, session_ids, branch, head_sha)
+      SELECT $1, n, 'sess-other-' || n, ARRAY['sess-other-' || n], 'feature', 'a' FROM generate_series(1, 3000) n`, [repository])
+    const listed = Array.from({ length: 3000 }, (_, n) => `sess-${repository}-${n}`)
+    // One pull request came from a listed session, and one was taken over from a listed session.
+    await pool.query(`UPDATE session_pull_requests SET session_id = $2, session_ids = ARRAY[$2] WHERE repository = $1 AND pr_number = 7`, [repository, listed[7]])
+    await pool.query(`UPDATE session_pull_requests SET session_ids = ARRAY[$2, session_id] WHERE repository = $1 AND pr_number = 9`, [repository, listed[9]])
+    const fastest = async (lookup: () => Promise<number[]>) => {
+      let best = Infinity
+      for (let round = 0; round < 5; round++) {
+        const started = performance.now()
+        assert.deepEqual((await lookup()).sort((a, b) => a - b), [7, 9])
+        best = Math.min(best, performance.now() - started)
+      }
+      return best
+    }
+    // Both read the whole table, so rows other tests left behind cost each side the same.
+    const overlap = await fastest(async () => (await pool.query<{ pr_number: number }>(`SELECT pr_number FROM session_pull_requests
+      WHERE session_id = ANY($1::text[]) OR session_ids && $1::text[]`, [listed])).rows.map(row => row.pr_number))
+    const lookup = await fastest(async () => (await store.listSessionPullRequests(listed)).map(row => row.prNumber))
+    // The array overlap costs rows times sessions. Measured on the same machine, it is tens of times slower.
+    assert.ok(lookup * 5 < overlap, `lookup took ${lookup.toFixed(1)} ms, the array overlap ${overlap.toFixed(1)} ms`)
+  })
+
   it(`verifies individual watches after a close races a delayed reopen (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()
