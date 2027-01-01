@@ -45,6 +45,8 @@ async function mountLibrary(t: TestContext, { wide = true, path = "/artifacts", 
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true, hmr: false }, appType: "custom" })
   cleanup.push(() => server.close())
   const { ArtifactLibrary } = await server.ssrLoadModule("/components/ArtifactLibrary.tsx") as typeof import("../src/components/ArtifactLibrary")
+  // The app fetches the Markdown renderer together with the library, so a page is drawn as soon as it opens.
+  await (await server.ssrLoadModule("/components/LazyMarkdown.tsx") as typeof import("../src/components/LazyMarkdown")).loadMarkdown()
   const { useAppRoute } = await server.ssrLoadModule("/routing/index.ts") as typeof import("../src/routing")
   const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query")
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
