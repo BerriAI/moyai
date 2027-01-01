@@ -277,8 +277,14 @@ export function SessionView({
     focusOnMount.current = false
     input.focus()
   }, [])
+  // Dictated words that came back while the mention editor was away with its page. They go in when it returns.
+  const unwritten = React.useRef("")
   const setEditor = React.useCallback((input: PromptEditor | null) => {
     editor.current = input
+    if (input && unwritten.current) {
+      input.append(unwritten.current)
+      unwritten.current = ""
+    }
     if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
   }, [approvalTarget.active, botChat.view, focusComposer])
   const setPrompt = React.useCallback((input: HTMLTextAreaElement | null) => {
@@ -417,6 +423,7 @@ export function SessionView({
       const { message: held } = composerDraft.get()
       // The mention editor holds its own text, so the words are written into it and it updates the draft.
       if (editor.current) editor.current.append(text)
+      else if (mentionsEnabled) unwritten.current = unwritten.current ? `${unwritten.current} ${text}` : text
       else composerDraft.setMessage({ text: held.text.trim() ? `${held.text.trimEnd()} ${text}` : text, mentions: held.mentions })
       requestAnimationFrame(() => (editor.current ?? promptRef.current)?.focus())
     }

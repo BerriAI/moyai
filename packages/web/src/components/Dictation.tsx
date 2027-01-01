@@ -160,11 +160,9 @@ export function useDictation(onText: (text: string, send: boolean, wanted: () =>
     setState({ phase: "off", error: "" })
   }
 
-  // Leaving the page ends the turn even mid-send, so a send that fails later does not write into a composer that is gone.
-  React.useEffect(() => () => {
-    sending.current = false
-    cancel()
-  }, [])
+  // A page that is hidden or left drops a recording. Words already being sent stay wanted, so a send that fails
+  // while the page is away still gives them back.
+  React.useEffect(() => cancel, [])
 
   return { ...state, on: state.phase !== "off", wave, start: () => void start(), stop: () => finish(false), send: () => finish(true), cancel }
 }
