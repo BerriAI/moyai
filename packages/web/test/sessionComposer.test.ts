@@ -45,7 +45,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   window.HTMLElement.prototype.scrollIntoView = () => {}
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   cleanup.push(() => server.close())
-  const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  const { SessionView, preloadPromptInput } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
   const { BotsHome, BotSidebar } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
@@ -170,7 +170,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { show, window, container, form, render, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
+  return { show, window, container, form, render, preloadPromptInput, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -1499,6 +1499,11 @@ async function draftScenario(t: TestContext) {
   const text = () => form().querySelector("textarea")!.value
   return {
     ...view, requests, abort, text, a: session("a"), b: session("b"),
+    /** The mention editor, once its chunk has arrived. */
+    editor: async () => {
+      await act(() => view.preloadPromptInput())
+      return form().querySelector<HTMLElement>("[contenteditable]")
+    },
     files: () => form().querySelectorAll(".draft-file").length,
     alert: () => container.querySelector('[role="alert"]')?.textContent,
     type: (value: string) => act(() => {
@@ -1572,6 +1577,65 @@ test("opening another page does not cancel an upload", async t => {
   v.show("visible")
   await v.render(false, v.a)
   assert.equal(v.files(), 0)
+})
+
+/** A draft scenario whose mention editor can load. Lexical's development build refuses nodes without JSON import,
+    which the composer never uses, so the editor's chunk is read as a production build. */
+async function mentionScenario(t: TestContext) {
+  const v = await draftScenario(t)
+  const mode = process.env.NODE_ENV
+  process.env.NODE_ENV = "production"
+  t.after(() => {
+    if (mode === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = mode
+  })
+  // jsdom cannot focus an editable element, so the editor taking focus is read from the request it is sent.
+  const { createEditor } = await import("lexical")
+  const focus = t.mock.method(Object.getPrototypeOf(createEditor()) as { focus(): void }, "focus")
+  return { ...v, mentions: { mentionsEnabled: true }, editorFocused: () => focus.mock.callCount() > 0 }
+}
+
+test("the composer takes words while the mention editor loads, then hands them and the typing to it", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  assert.equal(plain.disabled, false)
+  plain.focus()
+  await v.type("half typed")
+  const editor = await v.editor()
+  assert.equal(editor?.textContent, "half typed")
+  assert.equal(v.form().querySelector("textarea"), null)
+  assert.equal(v.editorFocused(), true)
+})
+
+test("a mention editor does not take focus from a box that was left before it arrived", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  // Compared by identity: a failed comparison of two elements would print both documents.
+  assert.ok(document.activeElement === plain)
+  v.show("hidden")
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  // A browser takes focus off a box that is no longer drawn.
+  plain.blur()
+  v.show("visible")
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  assert.ok(await v.editor())
+  assert.equal(v.editorFocused(), false)
+})
+
+test("a mention editor fetched ahead is in the composer's first draw, with the draft and no focus", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a)
+  await v.type("kept draft")
+  await v.preloadPromptInput()
+  await v.render(false, v.b, [], undefined, [], v.mentions)
+  assert.equal(v.form().querySelector("textarea"), null)
+  assert.ok(v.form().querySelector("[contenteditable]"))
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  assert.equal(v.form().querySelector("[contenteditable]")?.textContent, "kept draft")
+  assert.equal(v.editorFocused(), false)
 })
 
 test("a send that fails after the person leaves keeps its text and error", async t => {

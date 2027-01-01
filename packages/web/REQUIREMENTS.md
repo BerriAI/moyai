@@ -53,6 +53,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
+- The composer can be written in as soon as it is drawn. Where skills are on, the mention editor is fetched while the session loads. If it is still on its way, a plain box of the same height takes the words, and the editor takes them over when it arrives, with the caret at their end if the box was being typed in. Drawing a long history does not hold the editor back.
 - A finished reply is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer replies have taken its place.
 
 ## Navigation

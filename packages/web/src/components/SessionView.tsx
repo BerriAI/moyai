@@ -52,7 +52,38 @@ import { ComposerBots, ComposerMenu } from "./ComposerMenu"
 import { HomeActivity } from "./HomeActivity"
 import { usePhone } from "../phone"
 
-const PromptInput = React.lazy(() => import("./PromptInput"))
+type PromptInputComponent = typeof import("./PromptInput").default
+let promptInput: PromptInputComponent | undefined
+let promptInputLoad: Promise<PromptInputComponent> | undefined
+
+/** Fetches the mention editor, a chunk of its own. A failed fetch is tried again by the next caller. */
+function loadPromptInput() {
+  return promptInputLoad ??= import("./PromptInput").then(module => promptInput = module.default).catch(error => {
+    promptInputLoad = undefined
+    throw error
+  })
+}
+
+/** Starts the fetch before a composer needs it, so a session that is still loading opens with its editor in place. */
+export function preloadPromptInput() {
+  return loadPromptInput().then(() => {}, () => {})
+}
+
+/** The mention editor, with the plain box in its place while its chunk is on the way. It is not suspended: a Suspense
+    retry ranks below the transitions that draw a long transcript's history, so the editor arrived only when they ended. */
+function MentionInput({ plain, ...props }: React.ComponentProps<PromptInputComponent> & { plain: React.ReactNode }) {
+  const [Input, setInput] = React.useState(() => promptInput)
+  const [failure, setFailure] = React.useState<{ error: unknown }>()
+  React.useEffect(() => {
+    if (Input) return
+    let current = true
+    loadPromptInput().then(loaded => { if (current) setInput(() => loaded) }, error => { if (current) setFailure({ error }) })
+    return () => { current = false }
+  }, [Input])
+  // The page's error boundary reloads once when a chunk of an older deploy is gone.
+  if (failure) throw failure.error
+  return Input ? <Input {...props} /> : plain
+}
 
 /** The form being written in. A phone composer rests on one line until it is tapped, and again after a tap elsewhere.
     Focus alone can't decide: iOS moves it away as soon as a button in the composer is tapped. */
@@ -280,11 +311,20 @@ export function SessionView({
     focusOnMount.current = false
     input.focus()
   }, [])
+  // The plain box is written in while the mention editor loads. When the editor takes its place, whoever was typing
+  // carries on in it. Both refs change in that one commit, so the claim is dropped right after it: a box that only
+  // left the screen while focused, because its page was hidden, must not move focus to an editor that arrives later.
+  const typing = React.useRef(false)
   const setEditor = React.useCallback((input: PromptEditor | null) => {
     editor.current = input
-    if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
+    if (input && typing.current) input.focus()
+    else if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
   }, [approvalTarget.active, botChat.view, focusComposer])
   const setPrompt = React.useCallback((input: HTMLTextAreaElement | null) => {
+    if (!input && promptRef.current && promptRef.current === document.activeElement) {
+      typing.current = true
+      queueMicrotask(() => { typing.current = false })
+    }
     promptRef.current = input
     if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
   }, [approvalTarget.active, botChat.view, focusComposer])
@@ -449,13 +489,9 @@ export function SessionView({
   const label = session ? "Follow-up message" : "Message"
   const placeholder = !session ? "Describe a task or ask a question…"
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
-  const input = mentionsEnabled ? (
-    <React.Suspense fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
-      <PromptInput ref={setEditor} botId={session?.botId ?? undefined} value={draft} placement={session ? "top" : "bottom"} onChange={composerDraft.setMessage} onSend={() => void submit()}
-        pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
-    </React.Suspense>
-  ) : (
-    <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session ? 1 : 4}
+  // Standing in for the mention editor, the box takes the editor's height, so nothing moves when the editor arrives.
+  const plain = (
+    <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session || mentionsEnabled ? 1 : 4}
       onChange={e => composerDraft.setMessage({ text: e.target.value, mentions: [] })}
       onKeyDown={e => {
         if (e.nativeEvent.isComposing) return
@@ -469,6 +505,10 @@ export function SessionView({
         }
       }} />
   )
+  const input = mentionsEnabled
+    ? <MentionInput plain={plain} ref={setEditor} botId={session?.botId ?? undefined} value={draft} placement={session ? "top" : "bottom"} onChange={composerDraft.setMessage} onSend={() => void submit()}
+        pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
+    : plain
 
   const currentRefusal = reconcileQueueRefusal(refusal, activeRunId, flags)
   if (currentRefusal !== refusal) setRefusal(currentRefusal)
