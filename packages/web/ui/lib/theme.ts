@@ -39,8 +39,8 @@ const hexColor = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i
 // No nested functions, so var(), url() and color-mix() never get through.
 const functionColor = new RegExp(String.raw`^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\(\s*${channel}(?:\s*[,/\s]\s*${channel}){2,3}\s*\)$`, "i")
 // A family is a double-quoted name or one made of bare words, in any script.
-const word = String.raw`-?[\p{L}_][\p{L}\p{N}_-]*`
-const family = String.raw`(?:"[\p{L}\p{N} ._'-]+"|${word}(?: ${word})*)`
+const word = String.raw`-?[\p{L}_][\p{L}\p{M}\p{N}_-]*`
+const family = String.raw`(?:"[\p{L}\p{M}\p{N} ._'-]+"|${word}(?: ${word})*)`
 const fontList = new RegExp(String.raw`^${family}(?:\s*,\s*${family})*$`, "u")
 // Bare, these reset the property instead of naming a family, which breaks the `font` shorthand that reads the token.
 const cssWide = new Set(["inherit", "initial", "unset", "revert", "revert-layer", "default"])

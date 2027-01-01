@@ -161,8 +161,8 @@ test("every accepted colour, font and radius form reaches the page unchanged", (
     assert.equal(token("--ui-font-mono"), "JetBrains Mono, ui-monospace, monospace")
     assert.equal(token("--ui-radius"), "0")
     remove()
-    // System font names, names in other scripts, and quoted names with an apostrophe or the word "inherit".
-    for (const value of ['-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif', "\u6e38\u30b4\u30b7\u30c3\u30af, \"Noto Sans JP\", sans-serif", `"Baskerville's Old Face", serif`, '"inherit", serif']) {
+    // System font names, names in other scripts (with combining marks), and quoted names with an apostrophe or the word "inherit".
+    for (const value of ["\u0928\u094b\u091f\u094b \u0938\u0948\u0928\u094d\u0938, sans-serif", '"\u0e2a\u0e32\u0e23\u0e1a\u0e23\u0e23\u0e13 \u0e01\u0e33\u0e01\u0e31\u0e1a", serif', '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif', "\u6e38\u30b4\u30b7\u30c3\u30af, \"Noto Sans JP\", sans-serif", `"Baskerville's Old Face", serif`, '"inherit", serif']) {
       const removeFont = ui.theme({ "--ui-font": value })
       assert.equal(token("--ui-font"), value)
       removeFont()
