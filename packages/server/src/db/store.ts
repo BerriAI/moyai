@@ -3038,8 +3038,13 @@ export class MemoryStore implements Store {
     // Every session-scoped slice is loaded, then told, before the store drops anything of its own. A slice that
     // cannot load fails the delete with nothing changed, as a failed cascade aborts the transaction in Postgres:
     // carrying on would leave its saved data for this session behind.
-    const scoped = sessionScopedSlices().map(slice => this.memorySlice(slice))
-    for (const slice of scoped) slice.sessionDeleted?.(id)
+    const scoped = sessionScopedSlices().map(slice => {
+      const loaded = this.memorySlice(slice)
+      // The type requires the hook. One built around the type is refused here, before anything is deleted.
+      if (!loaded.sessionDeleted) throw new Error(`Store slice ${slice.id} is session-scoped but cannot drop a deleted session's data.`)
+      return loaded.sessionDeleted.bind(loaded)
+    })
+    for (const sessionDeleted of scoped) sessionDeleted(id)
     for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
     this.sidebarMessages.delete(id)
     for (const pins of this.memberPins.values()) pins.delete(id)

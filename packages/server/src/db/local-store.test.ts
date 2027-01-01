@@ -11,7 +11,7 @@ import { serialize } from "node:v8"
 import { AutomationSchema, RunSchema, SessionSchema, type Bot } from "@moyai/shared"
 import { LocalStore } from "./local-store.js"
 import { MemoryStore } from "./store.js"
-import { defineStoreSlice } from "./slice.js"
+import { defineSessionScopedSlice, defineStoreSlice } from "./slice.js"
 import { botStore } from "../plugins/bots/store.js"
 import { goalStore } from "../plugins/goals/store.js"
 import type { Goal } from "../runtime/goals.js"
@@ -234,25 +234,35 @@ it("keeps outcomes under the field names the local store file already uses", asy
 
 interface Marks { mark(sessionId: string): Promise<void>; marked(): Promise<string[]> }
 let refuseMarks = false
-const marksSlice = defineStoreSlice<Marks>({
+let marksWithoutHook = false
+const marksSlice = defineSessionScopedSlice<Marks>({
   id: "test-marks",
   operations: { mark: "write", marked: "read" },
-  sessionScoped: true,
   postgres: () => { throw new Error("memory only") },
   memory: () => {
     let testMarks = new Set<string>()
-    return {
+    const slice = {
       snapshot: () => ({ testMarks }),
-      restore: snapshot => { testMarks = snapshot.testMarks as Set<string> },
-      sessionDeleted: sessionId => {
+      restore: (snapshot: Record<string, unknown>) => { testMarks = snapshot.testMarks as Set<string> },
+      sessionDeleted: (sessionId: string) => {
         if (refuseMarks) throw new Error("cannot drop")
         testMarks.delete(sessionId)
       },
-      mark: async sessionId => { testMarks.add(sessionId) },
+      mark: async (sessionId: string) => { testMarks.add(sessionId) },
       marked: async () => [...testMarks],
     }
+    // A slice built around the type, to show the store refuses it.
+    if (marksWithoutHook) delete (slice as Partial<typeof slice>).sessionDeleted
+    return slice
   },
 })
+
+// A session-scoped slice that cannot drop a deleted session's data does not compile. Never called: defining one registers it.
+export function sliceWithoutHook() {
+  return defineSessionScopedSlice<Marks>({ ...marksSlice, id: "test-marks-without-hook",
+    // @ts-expect-error a session-scoped slice must provide sessionDeleted
+    memory: () => ({ snapshot: () => ({}), restore: () => {}, mark: async () => {}, marked: async () => [] }) })
+}
 
 it("tells a session-scoped slice when a session is deleted, even one nothing has asked for yet", async t => {
   const store = new MemoryStore()
@@ -272,6 +282,14 @@ it("tells a session-scoped slice when a session is deleted, even one nothing has
   damaged.restore({ ...structuredClone(store.snapshot()), testMarks: [] })
   await assert.rejects(damaged.deleteSession("other"), /Invalid local store set/, "a slice that cannot load fails the delete")
   assert.equal(await damaged.sessionExists("other"), true, "with nothing changed")
+
+  marksWithoutHook = true
+  t.after(() => { marksWithoutHook = false })
+  const unhooked = new MemoryStore()
+  unhooked.restore(structuredClone(store.snapshot()))
+  await assert.rejects(unhooked.deleteSession("other"), /is session-scoped but cannot drop/, "a slice without the hook fails the delete")
+  assert.equal(await unhooked.sessionExists("other"), true, "with nothing changed")
+  marksWithoutHook = false
 
   refuseMarks = true
   t.after(() => { refuseMarks = false })
