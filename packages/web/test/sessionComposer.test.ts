@@ -24,8 +24,10 @@ const queryTimers = {
   setInterval: (run: () => void, delay?: number) => setInterval(run, delay), clearInterval: (id?: NodeJS.Timeout) => clearInterval(id),
 }
 
-async function sessionView(t: TestContext, initialPath = "/") {
+async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
+  // The app reads the phone width once, as it loads.
+  if (phone) Object.assign(window, { matchMedia: (query: string) => ({ matches: query === "(max-width: 720px)", addEventListener() {}, removeEventListener() {} }) })
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
   t.after(async () => {
     for (const close of cleanup.reverse()) await close()
@@ -156,7 +158,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
     await act(() => root.render(React.createElement(AccountQueries, null, React.createElement(Settings, {
       onAccountChange: noop, onGatewayChange: noop, harnesses: [], models: [], modelsError: "", profileError: "",
-      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onModelsChange: async () => {},
+      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onModelsChange: async () => {}, onOpenSession: noop,
       collapsed: false, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
     }))))
   }
@@ -267,6 +269,25 @@ test("the mobile drawer offers every destination and does not raise the keyboard
   assert.notEqual(window.document.activeElement?.tagName, "INPUT")
   await act(() => drawer.querySelector<HTMLButtonElement>('.mobile-sidebar-foot [aria-label="Settings"]')!.click())
   assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments[0]), ["settings"])
+})
+
+test("on a phone the closed menu draws no session rows, and opening it draws them all", async t => {
+  const { window, container, renderSidebar } = await sessionView(t, "/", true)
+  const now = new Date().toISOString()
+  const sessions = Array.from({ length: 300 }, (_, index) => SessionSchema.parse({
+    id: `session-${index}`, userId: "alex", title: `Session ${index}`, harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "portable-default", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  }))
+  const props = { activeTab: "sessions" as const, onSelectTab() {}, sessions, collapsed: false }
+  const rows = () => window.document.querySelectorAll(".session-title").length
+  await renderSidebar({ ...props, mobileOpen: false })
+  assert.equal(rows(), 0)
+  // The closed menu is an empty landmark. Today that is 1 element: raise the limit only for something every page needs.
+  assert.ok(container.querySelectorAll("*").length <= 5, `the closed menu drew ${container.querySelectorAll("*").length} elements`)
+  await renderSidebar({ ...props, mobileOpen: true })
+  assert.equal(rows(), sessions.length)
+  await renderSidebar({ ...props, mobileOpen: false })
+  assert.equal(rows(), 0, "closing the menu takes its rows away again")
 })
 
 test("a Home link opens the menu on its group even after an unrelated search", async t => {
@@ -581,6 +602,46 @@ test("a shared video fetches nothing until it is within a screen of the view", a
   region.scrollTop = 700
   await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })
   assert.equal(region.scrollTop, 900)
+})
+
+test("opening a long conversation parses each finished reply once, reopening parses none, and a streaming reply parses only itself", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  const { createRoot } = await import("react-dom/client")
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "parse-once", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const event = (index: number, kind: SessionEvent["kind"], text: string): SessionEvent =>
+    ({ id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now, kind, payload: { text } })
+  // Every reply links one capture. The link is looked up in the session's media while the reply is parsed and at
+  // no other time, so the lookups count the parses.
+  const replies = 150
+  const events = Array.from({ length: replies * 2 }, (_, index) =>
+    event(index, index % 2 ? "assistant_message" : "user_message", `Message ${index + 1}. [capture](sandbox:/workspace/shot-${index}.png)`))
+  let parses = 0
+  const media = Object.assign([] as NonNullable<React.ComponentProps<typeof Transcript>["media"]>, { find() { parses++; return undefined } })
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const open = async (shown: SessionEvent[], root = createRoot(host)) => {
+    await act(async () => root.render(React.createElement(Transcript, {
+      session, sessions: [], timeline: createSessionTimeline(shown).snapshot(), approvals: [], harnesses: [], media, running: false,
+      onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+    })))
+    return root
+  }
+  const first = await open(events)
+  assert.equal(host.querySelectorAll(".transcript .message").length, replies * 2, "the whole history ends up drawn")
+  // The history above the latest messages arrives in steps, and each step draws the transcript again.
+  assert.equal(parses, replies, "each reply is parsed once however many steps the history takes")
+  await act(async () => first.unmount())
+  const second = await open(events)
+  assert.equal(host.querySelectorAll(".transcript .message").length, replies * 2)
+  assert.equal(parses, replies, "opening the conversation again parses nothing")
+  // A reply still being written is parsed as it grows, and the finished ones above it are left alone.
+  await open([...events, event(events.length, "assistant_delta", "Writing [a capture](sandbox:/workspace/new.png)")], second)
+  await open([...events, event(events.length, "assistant_delta", "Writing [a capture](sandbox:/workspace/new.png) and more")], second)
+  assert.equal(parses, replies + 2)
+  await act(async () => second.unmount())
 })
 
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {
