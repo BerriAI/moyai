@@ -3,6 +3,7 @@ import { Mentions } from "./skills.js"
 import { PermissionModeSchema, RuntimeProfileSchema } from "./catalog.js"
 import { ReasoningEffortSchema } from "./model-policy.js"
 import { UploadIds } from "./uploads.js"
+import { TalkTurns } from "./talk.js"
 
 export const SessionStatusSchema = z.enum([
   "idle",
@@ -107,6 +108,8 @@ export const SessionSchema = z.object({
   boardStage: BoardStageSchema.nullable().optional(),
   // One line the agent wrote about what it is waiting on the user for. The user's next message clears it.
   needsYou: z.string().nullable().optional(),
+  // Follow-up tasks the agent suggested when its turn ended. The user's next message clears them.
+  nextSteps: z.array(z.string()).nullable().optional(),
   pullRequests: z.array(SessionPullRequestSummarySchema).optional(),
   backlogDraft: z.object({ content: z.string(), mentions: Mentions.optional() }).nullable().optional(),
   nativeSessionId: z.string().nullable().default(null),
@@ -179,6 +182,7 @@ export const SessionEventKindSchema = z.enum([
   "thought_delta",
   "plan",
   "assistant_message",
+  "talk_turn",
   "tool_call",
   "tool_result",
   "generated_image",
@@ -186,6 +190,7 @@ export const SessionEventKindSchema = z.enum([
   "shared_file",
   "preview_published",
   "gateway_artifact",
+  "skill_loaded",
   "approval_request",
   "approval_decision",
   "approval_expired",
@@ -247,6 +252,8 @@ export const CreateSessionInputSchema = z.object({
   incognito: z.boolean().optional(),
   unpersonalized: z.boolean().optional(),
   uploadIds: UploadIds,
+  /** What was said in a call on Home before this session existed. It opens the session, ahead of the prompt. */
+  talk: TalkTurns.optional(),
 })
 export type CreateSessionInput = z.infer<typeof CreateSessionInputSchema>
 

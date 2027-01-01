@@ -263,7 +263,7 @@ for (const phase of ["reserve readiness", "Temporal connection", "Temporal worke
 }
 
 describe("built web delivery", () => {
-  async function fixture(t: TestContext, previewDomain?: string) {
+  async function fixture(t: TestContext, previewDomain?: string, env: Record<string, string> = {}) {
     const dir = await mkdtemp(join(tmpdir(), "moyai-static-"))
     const html = "<!doctype html><title>Moyai</title>"
     const script = "console.log('Built Moyai');\n".repeat(100)
@@ -280,11 +280,13 @@ describe("built web delivery", () => {
         writeFile(join(dir, "assets", "index-C592Uv4Q.css.gz"), gzipSync(css)),
         writeFile(join(dir, "assets", "appearance.js"), "document.documentElement.dataset.theme = 'dark'"),
         writeFile(join(dir, "api"), html),
+        writeFile(join(dir, "apple-touch-icon.png"), "png"),
+        writeFile(join(dir, "manifest.webmanifest"), "{}"),
       ])
       const server = await createServer({ config: loadConfig({
         MOYAI_STATIC_DIR: dir, MOYAI_CHECKPOINT_STORAGE: "local",
         MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
-        MOYAI_PREVIEW_DOMAIN: previewDomain, MOYAI_SESSION_SECRET: crypto.randomUUID(),
+        MOYAI_PREVIEW_DOMAIN: previewDomain, MOYAI_SESSION_SECRET: crypto.randomUUID(), ...env,
       }) })
       t.after(async () => {
         await server.close()
@@ -402,6 +404,20 @@ describe("built web delivery", () => {
     assert.equal(appearance.headers["cache-control"], "public, max-age=0")
   })
 
+  it("serves the Home Screen icon and manifest to a signed-out request", async t => {
+    // iOS fetches these without the session cookie when adding the app to the Home Screen.
+    const { server } = await fixture(t, undefined, { MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "s".repeat(32) })
+    assert.equal((await server.app.inject({ url: "/api/sessions" })).statusCode, 401)
+    for (const [url, type] of [
+      ["/apple-touch-icon.png", "image/png"], ["/manifest.webmanifest", "application/manifest+json"],
+    ]) {
+      const response = await server.app.inject({ url })
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.headers["content-type"], type)
+      assert.equal(response.headers["cache-control"], "public, max-age=0")
+    }
+  })
+
   it("allows frames only from the configured preview subdomains", async t => {
     const { server } = await fixture(t, "preview.example.test")
     const response = await server.app.inject({ url: "/sessions/sess-example", headers: { "accept-encoding": "br" } })
@@ -465,7 +481,7 @@ describe("built web delivery", () => {
     for (const url of [
       "/board?view=attention", "/bots", "/automations?filter=paused", "/skills", "/integrations?tab=triggers",
       "/connectors?q=tickets", "/settings/automation-triggers", "/connections", "/settings/connections?provider=github&view=account",
-      "/settings/harnesses", "/sessions/", "/sessions/sess.with%2Fslash.1", "/skills/v1.0-helper", "/sessions/sess.gz",
+      "/settings/harnesses", "/sessions/", "/sessions/sess.with%2Fslash.1", "/skills/v1.0-helper", "/sessions/sess.gz", "/plugin/report.v2",
     ]) {
       const response = await server.app.inject({ url })
       assert.equal(response.statusCode, 200, url)
@@ -1597,6 +1613,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
   for (const failure of ["archive deadline", "disconnect", "upload timeout", "transport timeout", "generic 500"] as const) {
     it(`uses the appropriate idle checkpoint backoff after ${failure}`, async t => {
       let attempts = 0
+      let timeOut = () => {}
       const { server, createSource } = await harnessSwitchFixture(t, async reply => {
         attempts++
         switch (failure) {
@@ -1610,6 +1627,9 @@ describe("@moyai/server end-to-end lifecycle", () => {
           case "upload timeout":
             throw new Error("Checkpoint upload failed (408): Checkpoint upload timed out.")
           case "transport timeout":
+            // The runner has the request and never answers. The deadline passes now, not on a real clock
+            // that a slow machine can run out before the request arrives.
+            timeOut()
             return new Promise<void>(() => {})
           default:
             throw new Error("Workspace archive timed out")
@@ -1622,8 +1642,9 @@ describe("@moyai/server end-to-end lifecycle", () => {
       if (failure === "transport timeout") {
         t.mock.method(AbortSignal, "timeout", (ms: number) => {
           const controller = new AbortController()
-          const time = ms === 90_000 ? 20 : ms
-          setTimeout(() => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), time).unref()
+          const abort = () => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"))
+          if (ms === 90_000) timeOut = abort
+          else setTimeout(abort, ms).unref()
           return controller.signal
         })
       }
@@ -3328,9 +3349,9 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
     const input = { path: "repo", repository: "org/repo", branch: "feature", commit: "a".repeat(40),
       baseBranch: "main", title: "Change", body: "", asOriginalRequester: true }
-    const first = await server.orchestrator.openPullRequestFromRun(run, input)
+    const first = await server.orchestrator.git.pullRequests.openFromRun(run, input)
     assert.ok("actionId" in first)
-    assert.deepEqual(await server.orchestrator.openPullRequestFromRun(run, input), first)
+    assert.deepEqual(await server.orchestrator.git.pullRequests.openFromRun(run, input), first)
     assert.equal(notices.length, 2)
     assert.equal(notices[1], notices[0])
     assert.ok(notices[1].endsWith(`approve pr ${first.actionId}`))
@@ -3361,7 +3382,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       ...run, id: "other-participant", operationKey: "other-participant", initiatorUserId: "other-user", initiatorSource: "slack",
       startedAt: new Date(Date.parse(run.startedAt) + 1).toISOString(),
     })]) {
-      await assert.rejects(server.orchestrator.openPullRequestFromRun(caller, input),
+      await assert.rejects(server.orchestrator.git.pullRequests.openFromRun(caller, input),
         { statusCode: 403, message: "The original requester could not be verified." })
     }
     assert.equal(open.mock.callCount(), 0)

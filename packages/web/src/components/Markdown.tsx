@@ -1,5 +1,5 @@
 import React from "react"
-import ReactMarkdown, { type Components, type UrlTransform } from "react-markdown"
+import ReactMarkdown, { type Components, type Options, type UrlTransform } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import remarkBreaks from "remark-breaks"
 import rehypeRaw from "rehype-raw"
@@ -9,6 +9,7 @@ import { Check, Copy } from "lucide-react"
 import { useQuery } from "@tanstack/react-query"
 import { slackChannelUrl } from "@moyai/shared"
 import { api } from "../v2-api"
+import { SlackNames } from "./slackNames"
 
 function CopyCodeButton({ getText }: { getText: () => string }) {
   const [copied, setCopied] = React.useState(false)
@@ -69,10 +70,14 @@ function SlackChannel({ id, name }: { id: string; name?: string }) {
 
 // Replies mention people as <@U123>, which only Slack itself turns into a name.
 function SlackUser({ id, name }: { id: string; name?: string }) {
+  // The open thread names the people in it, so only someone it leaves out is asked for.
+  const thread = React.useContext(SlackNames)
+  const known = name || thread.users?.[id]
   const { data } = useQuery({
-    queryKey: ["slack-user", id], queryFn: ({ signal }) => api.slackUser(id, signal), staleTime: 5 * 60_000, enabled: !name,
+    queryKey: ["slack-user", id], queryFn: ({ signal }) => api.slackUser(id, signal), staleTime: 5 * 60_000,
+    enabled: !known && !thread.pending,
   })
-  return <span className="slack-user">{name || data?.name ? `@${name || data?.name}` : "Slack user"}</span>
+  return <span className="slack-user">{known || data?.name ? `@${known || data?.name}` : "Slack user"}</span>
 }
 
 type TextNode = { type: string; value?: string; children?: TextNode[]; data?: unknown }
@@ -124,24 +129,52 @@ function documentHeadings() {
   }
 }
 
+/** How much parsed text stays ready to draw again, in characters. */
+const KEPT_CHARACTERS = 1_000_000
+// Newest last: a map lists its entries in the order they were set.
+const kept = new Map<string, { tree: React.ReactNode; size: number }>()
+let keptSize = 0
+
+/** Parses once per text and settings, so reopening a conversation does not parse its replies again. */
+function parsedOnce(key: string, size: number, parse: () => React.ReactNode) {
+  let entry = kept.get(key)
+  if (entry) kept.delete(key)
+  else {
+    entry = { tree: parse(), size }
+    keptSize += size
+  }
+  kept.set(key, entry)
+  for (const [oldest, { size }] of kept) {
+    if (keptSize <= KEPT_CHARACTERS || oldest === key) break
+    kept.delete(oldest)
+    keptSize -= size
+  }
+  return entry.tree
+}
+
 /**
  * Shared Markdown renderer: GFM (tables, task lists, strikethrough,
  * autolinks) plus the primitives above. `breaks` treats single newlines as
  * hard breaks for chat-style text such as Slack messages. `mentions` names
  * the Slack channels and people in Moyai's replies, as `breaks` does.
  */
-export const Markdown = React.memo(function Markdown({ text, urlTransform, breaks = false, mentions = false, document = false }: {
+export const Markdown = React.memo(function Markdown({ text, urlTransform, breaks = false, mentions = false, document = false, reuse }: {
   text: string
   urlTransform?: UrlTransform
   breaks?: boolean
   mentions?: boolean
   document?: boolean
+  /** Names everything besides the text that `urlTransform` depends on. With it, text that was parsed before is not parsed again. */
+  reuse?: string
 }) {
-  return <div className="markdown">
-    <ReactMarkdown remarkPlugins={breaks ? chatPlugins : mentions ? replyPlugins : plugins} urlTransform={urlTransform}
-      rehypePlugins={document ? [rehypeRaw, [rehypeSanitize, documentSchema], documentHeadings] : undefined}
-      components={primitives}>{text}</ReactMarkdown>
-  </div>
+  const options = {
+    remarkPlugins: breaks ? chatPlugins : mentions ? replyPlugins : plugins, urlTransform,
+    rehypePlugins: document ? [rehypeRaw, [rehypeSanitize, documentSchema], documentHeadings] as Options["rehypePlugins"] : undefined,
+    components: primitives, children: text,
+  }
+  // ReactMarkdown is one synchronous function without hooks, so its result can be kept and drawn again.
+  const key = reuse === undefined ? undefined : [Number(breaks), Number(mentions), Number(document), reuse, text].join("\n")
+  return <div className="markdown">{key === undefined ? <ReactMarkdown {...options} /> : parsedOnce(key, text.length, () => ReactMarkdown(options))}</div>
 })
 
 const githubSchema = {

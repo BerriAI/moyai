@@ -175,7 +175,8 @@ if (setupFingerprint && previousSetup?.value.fingerprint !== setupFingerprint &&
   await server.store.putSetting("local_harness_setup", { fingerprint: setupFingerprint })
 }
 server.orchestrator.startIdleReaper()
-await server.scheduler.syncAll()
+// A checkout keeps the server bundle it built until the next build, and one from before the plugin host has no plugins.
+await (server.plugins ? server.plugins.start() : server.scheduler.syncAll())
 await server.app.listen({ port, host: "127.0.0.1" })
 
 // Runners must never outlive this process, whichever way it ends.

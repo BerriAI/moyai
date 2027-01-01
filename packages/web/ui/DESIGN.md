@@ -34,9 +34,11 @@ A dense, quiet workspace for watching agents work. Near-black (dark) or white (l
 | `--ui-warning` | `#fbbf24` | `#b45309` | Needs the user: approval, review |
 | `--ui-danger` | `#f87171` | `#b91c1c` | Failed, diff deletions |
 
-`#0117be` is the LiteLLM brand blue. Dark mode lifts it to `#8794ff` for text and dots so it passes contrast on near-black, and uses `#3a4cff` for fills. Do not introduce other blues, purples or gradients.
+`#0117be` is the LiteLLM brand blue. Dark mode lifts it to `#8794ff` for text and dots so it passes contrast on near-black, and uses `#3a4cff` for fills. Do not introduce other blues, purples or gradients. The one gradient is the Talk orb, and it is made of these same blues: brand at the top, through primary, to accent.
 
 Status colors always travel with a word or icon. Color alone never carries state.
+
+Plugins can override these tokens at runtime with `ui.theme()`. The tokens it accepts are listed in [Theme tokens](../../../docs/theme-tokens.md); a token added to `theme.css` must be added there or marked as fixed.
 
 ## Type
 

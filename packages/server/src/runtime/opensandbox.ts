@@ -662,6 +662,7 @@ export class OpenSandboxProvider implements SandboxProvider {
               OTEL_SERVICE_NAME: "moyai-runner",
             }
           : {}),
+        ...this.config.voiceEnv,
         ...blueprint.env,
         ...(blueprint.computerUseEnabled !== undefined
           ? { MOYAI_COMPUTER_ENABLED: String(blueprint.computerUseEnabled) }

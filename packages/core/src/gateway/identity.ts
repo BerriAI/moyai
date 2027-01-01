@@ -1,6 +1,7 @@
-import type { AppConfig } from "../config.js"
-
-export type GatewayIdentityOptions = Pick<AppConfig, "gatewayRequestTagsEnabled" | "gatewayExtraRequestTags">
+export interface GatewayIdentityOptions {
+  gatewayRequestTagsEnabled: boolean
+  gatewayExtraRequestTags: string[]
+}
 
 export function gatewayIdentityHeaders(config: GatewayIdentityOptions, harnessId?: string, sessionId?: string): Record<string, string> {
   if (!config.gatewayRequestTagsEnabled) return {}

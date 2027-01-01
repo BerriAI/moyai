@@ -34,6 +34,7 @@ export const sessionsTable = pgTable("sessions", {
   status: text("status").notNull().default("idle"),
   boardStage: text("board_stage").$type<BoardStage>(),
   needsYou: text("needs_you"),
+  nextSteps: jsonb("next_steps").$type<string[]>(),
   backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
   nativeSessionId: text("native_session_id"),
   sandboxId: text("sandbox_id"),
@@ -329,6 +330,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS board_stage TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS needs_you TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS next_steps JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
@@ -597,6 +599,8 @@ WHERE kind IN ('artifact_published', 'preview_published')`,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `ALTER TABLE approvals ADD COLUMN IF NOT EXISTS always BOOLEAN NOT NULL DEFAULT FALSE`,
+// Opening a session lists its approvals. The table holds every session's, so it is found by session.
+`CREATE INDEX IF NOT EXISTS approvals_session ON approvals (session_id)`,
 `CREATE TABLE IF NOT EXISTS bots (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,

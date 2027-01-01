@@ -2,7 +2,9 @@
 @font-face { font-family: "Geist Mono"; src: url("./assets/fonts/geist-mono-variable.woff2") format("woff2"); font-weight: 100 900; font-style: normal; font-display: swap; }
 
 @layer base {
-  *, ::before, ::after { box-sizing: border-box; border: 0 solid var(--ui-border); }
+  /* Elements only. A rule that every ::before and ::after matches makes Safari work out two more styles for each element,
+     over a third of its style work on a long conversation. A pseudo-element with a size and a border or padding sets box-sizing itself. */
+  * { box-sizing: border-box; border: 0 solid var(--ui-border); }
   /* Overscroll at the root pans the whole shell, moving the sidebar off-screen. */
   html, body { overscroll-behavior: none; }
   html:has(#root > .app) { overflow: hidden; }
@@ -13,6 +15,8 @@
     font: 400 14px/1.5 var(--ui-font);
     letter-spacing: -.008em;
     -webkit-font-smoothing: antialiased;
+    /* A menu or dialog sets this while it is open. Starting at the value it gets here keeps that from restyling the whole page. */
+    --removed-body-scroll-bar-size: 0px;
   }
   button, input, textarea { font: inherit; letter-spacing: inherit; color: inherit; }
   button { appearance: none; background: transparent; padding: 0; }
@@ -38,6 +42,9 @@
 
 /* Clip, not hidden: a hidden box still scrolls from script, so scrollIntoView() inside an artifact frame moved the whole app. */
 .app { height: 100dvh; grid-template-rows: minmax(0, 1fr); display: grid; grid-template-columns: auto minmax(0, 1fr); overflow: clip; }
+/* press.ts marks the control under a finger as it lands. The tint is a see-through layer over the control's own fill, so it reads the same on a row and on a filled button, and no fill shorthand can hide it. Made from the text color, it follows any theme. */
+html { --press-tint: color-mix(in srgb, var(--ui-foreground) 8%, transparent); }
+[data-pressed] { background-image: linear-gradient(var(--press-tint), var(--press-tint)) !important; }
 @keyframes spin-icon { to { transform: rotate(360deg); } }
 @keyframes appear { from { opacity: 0; transform: translateY(3px); } }
 .spinning, .session-status:is([data-status="running"], [data-status="allocating"], [data-status="checkpointing"]) svg {
@@ -64,7 +71,8 @@
   .app { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  /* The pseudo-elements that move are named, since matching every one of them costs Safari the same as in the reset above. */
+  *, .talk-orb::before, .talk-orb::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
 @media (forced-colors: active) {
   button, input, textarea, [role="dialog"], [role="menu"] { border: 1px solid ButtonText; }

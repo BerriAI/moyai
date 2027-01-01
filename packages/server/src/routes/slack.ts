@@ -5,7 +5,7 @@ import { can } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
-import { stripTrailingSlashes } from "../gateway/url.js"
+import { stripTrailingSlashes } from "@moyai/core"
 import { serveAttachment } from "../slack/files.js"
 import { slackInteractionBodyLimit } from "../slack/profiles.js"
 import { slackDecision, type SlackEventTelemetry } from "../slack/telemetry.js"
@@ -323,6 +323,10 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     routes.get<{ Params: { id: string } }>("/api/integrations/slack/users/:id", async (request, reply) => {
       reply.header("cache-control", "no-store")
       return { name: await slack.mentionedUserName(getRequestUser(request, config)!, request.params.id) }
+    })
+    routes.get("/api/integrations/slack/avatar", async (request, reply) => {
+      reply.header("cache-control", "no-store")
+      return { avatarUrl: await slack.viewerAvatar(getRequestUser(request, config)!) }
     })
     routes.get("/api/integrations/slack/threads/:id/files/:messageId/:fileId", (request, reply) => {
       const { id, messageId, fileId } = request.params as Record<string, string>

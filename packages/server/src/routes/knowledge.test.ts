@@ -14,7 +14,8 @@ import { Knowledge, knowledgeFor } from "../gateway/knowledge.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired, type DelegatedGatewayLogin } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
-import { readKnowledgeSkips, writeKnowledgeSkip } from "../response-preferences.js"
+import { readKnowledgeSkips, readResponsePreference, responsePreferencePrompt, writeKnowledgeSkip, writeResponsePreference } from "../response-preferences.js"
+import { wakePrefix } from "../runtime/tasks.js"
 import { SecretBox } from "../workspace/messages.js"
 import { KNOWLEDGE_DIR, knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt, knowledgeUnavailablePrompt, registerKnowledge } from "./knowledge.js"
 
@@ -803,4 +804,73 @@ it("moves a fact to another space by saving a copy there and removing the origin
   await assert.rejects(() => knowledge.change(fact.memory_id, "new", "team", team.scope_id), { statusCode: 502, message: /both spaces/ })
   assert.deepEqual(written().map(([method, path]) => [method, path]), [["POST", "/v1/memory"], ["DELETE", "/v1/memory/fact/" + fact.memory_id]])
   await assert.rejects(() => knowledge.change(fact.memory_id, "new", undefined, team.scope_id), { statusCode: 400 })
+})
+
+it("lets a person make a preference always on from a message they typed in their own chat", async t => {
+  const app = Fastify()
+  t.after(() => app.close())
+  const store = new MemoryStore()
+  const gateway = new LiteLLMGateway(config, {
+    account: async (id: string) => ({ user: { id, teamId: null }, revision: "one" }),
+    connectorRequest: async () => page([personal]),
+  } as unknown as DelegatedGatewayLogin)
+  registerKnowledge(app, config, gateway, store)
+  const session = await store.createSession(SessionSchema.parse({
+    id: "session", title: "", userId: "owner", sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  }))
+  const turn = async (id: string, operationKey: string, taskOrigin?: object) => {
+    const run = await store.createRun(RunSchema.parse({
+      id, initiatorUserId: "owner", initiatorSource: "web", sessionId: session.id, sandboxId: "box",
+      writerEpoch: 0, prompt: "", operationKey, status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
+    }))
+    await store.appendEvent(session.id, run.id, "user_message", { text: "hello", taskOrigin })
+    const access = await knowledgeAccess(config, store, gateway, session, run)
+    assert.ok(access && "token" in access)
+    return async (method: string, params = {}) => (await app.inject({
+      method: "POST", url: new URL(access.url).pathname,
+      headers: { authorization: "Bearer " + access.token, accept: "application/json, text/event-stream" },
+      payload: { jsonrpc: "2.0", id: 1, method, params },
+    })).json().result
+  }
+  const names = async (call: Awaited<ReturnType<typeof turn>>) => (await call("tools/list")).tools.map((tool: { name: string }) => tool.name)
+  const typed = await turn("run-typed", "message-1")
+  assert.ok((await names(typed)).includes("set_always_on"))
+  const set = async (content: string, on?: boolean) => {
+    const result = await typed("tools/call", { name: "set_always_on", arguments: { content, on } })
+    return result.isError ? result.content[0].text as string : JSON.parse(result.content[0].text)
+  }
+
+  await writeResponsePreference(store, "owner", "Lead with the verdict.")
+  assert.deepEqual(await set("Drive every fix\nto a merged PR."), { ok: true, always_on: true, changed: true })
+  // It lands where the turn prompt reads standing preferences from, after what the person wrote themselves.
+  assert.equal(await readResponsePreference(store, "owner"), "Lead with the verdict.\nDrive every fix to a merged PR.")
+  assert.match(await responsePreferencePrompt(store, "owner") ?? "", /Standing preferences saved by the person[^\n]*\nLead with the verdict\.\nDrive every fix to a merged PR\.$/)
+  assert.deepEqual(await set("Drive every fix to a merged PR."), { ok: true, always_on: true, changed: false })
+  assert.equal(await readResponsePreference(store, "owner"), "Lead with the verdict.\nDrive every fix to a merged PR.")
+
+  // One that does not fit changes nothing and says so.
+  assert.deepEqual(await set("x".repeat(2000)), { ok: true, always_on: true, changed: true })
+  assert.match(await set("y".repeat(2000)), /^Moyai tool error: knowledge\.invalid_arguments\n.*4000 characters/s)
+  assert.doesNotMatch(await readResponsePreference(store, "owner") ?? "", /yyy/)
+  assert.deepEqual(await set("x".repeat(2000), false), { ok: true, always_on: false, changed: true })
+
+  assert.deepEqual(await set("Drive every fix to a merged PR.", false), { ok: true, always_on: false, changed: true })
+  assert.deepEqual(await set("Never set.", false), { ok: true, always_on: false, changed: false })
+  assert.equal(await readResponsePreference(store, "owner"), "Lead with the verdict.")
+  assert.deepEqual(await set("Lead with the verdict.", false), { ok: true, always_on: false, changed: true })
+  assert.equal(await readResponsePreference(store, "owner"), null)
+
+  // A line typed in Settings is found whatever its spacing or length, and the lines around it keep theirs.
+  const long = "z".repeat(2500)
+  await writeResponsePreference(store, "owner", `Use  short\treplies.\nKeep  this  one.\n${long}`)
+  assert.deepEqual(await set("Use short replies."), { ok: true, always_on: true, changed: false })
+  assert.deepEqual(await set("Use short replies.", false), { ok: true, always_on: false, changed: true })
+  assert.deepEqual(await set(long, false), { ok: true, always_on: false, changed: true })
+  assert.equal(await readResponsePreference(store, "owner"), "Keep  this  one.")
+  await writeResponsePreference(store, "owner", null)
+
+  // Text the person did not type cannot leave a standing instruction behind: a wake, or a turn another agent started.
+  assert.ok(!(await names(await turn("run-wake", wakePrefix + "later"))).includes("set_always_on"))
+  assert.ok(!(await names(await turn("run-agent", "message-2", { agentStarted: true }))).includes("set_always_on"))
 })

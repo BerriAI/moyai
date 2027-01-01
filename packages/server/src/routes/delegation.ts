@@ -169,7 +169,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         ? "This turn is handoff-only for GitHub pull requests. To request approval from the original requester, pass asOriginalRequester: true and an explicit baseBranch."
         : Array.isArray(grant.repositories) && grant.repositories.length === 0
           ? "No GitHub repositories are granted on this turn, so open_pull_request calls will be rejected."
-          : "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session. If it keeps failing, write your unpushed commits to a patch (git format-patch --stdout <base>..HEAD > work.patch) and attach_file it before you finish, so a parent session or the user can apply it instead of redoing the work.",
+          : "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session. If it keeps failing, write your unpushed commits to a patch (git format-patch --stdout <base>..HEAD > work.patch) and attach_file it before you finish, so a parent session or the user can apply it instead of redoing the work. format-patch leaves out merge commits, so when your commits include one, attach a bundle instead (git bundle create work.bundle <base>..HEAD).",
       inputSchema: {
         ...openPullRequestInputSchema,
         baseBranch: openPullRequestInputSchema.baseBranch.describe(grant.handoffOnly
@@ -197,7 +197,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         }
         // Only grants issued before repository scoping omitted this field.
         const scope = grant.handoffOnly ? "handoff-only" : grant.repositories ?? "legacy"
-        const result = await sessions.openPullRequestFromRun(run, parsed.data, scope)
+        const result = await sessions.git.pullRequests.openFromRun(run, parsed.data, scope)
         if ("code" in result) {
           span.setAttribute("moyai.pull_request.failure_reason", result.code)
           span.setAttribute("moyai.pull_request.error_class", "CredentialHandoffRequired")

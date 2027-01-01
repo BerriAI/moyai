@@ -44,6 +44,8 @@ interface OAuthState {
   verifier: string
   nonce: string
   expires: number
+  /** Started from the web app's sign-in window, which the result page may close. */
+  popup?: boolean
 }
 
 /**
@@ -125,7 +127,7 @@ export class ConnectorOAuth {
    * Starts the OAuth hand-off and returns the upstream authorization URL for
    * the person's browser. The state is sealed server-side and single-use.
    */
-  async begin(userId: string, serverId: string): Promise<string> {
+  async begin(userId: string, serverId: string, popup = false): Promise<string> {
     const server = await this.visibleServer(userId, serverId)
     if (!server) throw new ConnectorOAuthError("No such connector is available to this account.", 404)
     if (!mcpAuthTypeNeedsUserOAuth(server.authType)) {
@@ -137,7 +139,7 @@ export class ConnectorOAuth {
     if (serverId === "." || serverId === "..") throw new ConnectorOAuthError("Invalid connector ID.")
     const verifier = randomBytes(32).toString("base64url")
     const state: OAuthState = {
-      userId, serverId, verifier, nonce: randomUUID(), expires: Date.now() + stateTtlMs,
+      userId, serverId, verifier, nonce: randomUUID(), expires: Date.now() + stateTtlMs, ...(popup && { popup }),
     }
     return this.gateway.mcpAuthorizeLocation(userId, serverId, {
       redirectUri: this.publicUrl + this.callbackPath,
@@ -147,10 +149,21 @@ export class ConnectorOAuth {
   }
 
   /**
+   * Which sign-in a callback belongs to, without using the state up. Null when it cannot be read or was
+   * started by another account. A signed-out browser may ask: the state only ever travels in the browser
+   * that started the sign-in, and the answer leads to a start that asks for a sign-in first.
+   */
+  describe(userId: string | undefined, sealedState: string): { serverId: string; popup: boolean } | null {
+    const state = this.login.open<OAuthState>(statePurpose, sealedState)
+    if (!state || (userId !== undefined && state.userId !== userId) || typeof state.serverId !== "string") return null
+    return { serverId: state.serverId, popup: state.popup === true }
+  }
+
+  /**
    * Finishes the hand-off for the signed-in person: exchanges the code,
    * stores the credential on the gateway, then notifies completion handlers.
    */
-  async complete(userId: string, code: string, sealedState: string): Promise<{ server: Pick<GatewayMcpServer, "id" | "name"> }> {
+  async complete(userId: string, code: string, sealedState: string): Promise<{ server: Pick<GatewayMcpServer, "id" | "name">; popup: boolean }> {
     const state = this.login.open<OAuthState>(statePurpose, sealedState)
     if (!state || typeof state.expires !== "number" || state.expires <= Date.now()) {
       throw new ConnectorOAuthError("This connector sign-in link expired. Start again from the Connect button.")
@@ -172,7 +185,7 @@ export class ConnectorOAuth {
     // Honor cards that were still live when the user started this sign-in.
     const pending = await this.finishCards(userId, server.id, state.expires - stateTtlMs)
     await this.notify({ userId, server: { id: server.id, name: server.name }, pending })
-    return { server: { id: server.id, name: server.name } }
+    return { server: { id: server.id, name: server.name }, popup: state.popup === true }
   }
 
   private async notify(event: ConnectorConnected) {

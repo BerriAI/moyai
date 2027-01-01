@@ -29,7 +29,8 @@ test.after(() => window.close())
 const at = "2026-11-22T12:00:00Z"
 const session = SessionSchema.parse({
   id: "mine", title: "Fix billing", userId: "person", modelId: "test", harnessId: "test", blueprintId: "test",
-  createdAt: at, updatedAt: at, lastActiveAt: at,
+  // Active recently, so its row is in Recent and not behind the closed Archive.
+  createdAt: at, updatedAt: at, lastActiveAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
 })
 
 /** Opens a session's menu, lists its items and chooses the first one. */

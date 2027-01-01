@@ -2851,6 +2851,24 @@ for (const operationKey of ["delegation-result:child", "session-wake:timer"]) {
   })
 }
 
+test("a turn in a session that started in Slack is told how a file reaches the reader", async t => {
+  const { start, store, tools } = await fixture(t, undefined, "dm")
+  const { sessionId, runId } = await start()
+  const session = (await store.getSession(sessionId))!
+  const run = (await store.getRun(runId))!
+  const { source } = (await store.turnStart(sessionId, runId))!
+  // Every reply delivered to the conversation, including a goal check with no Slack tools.
+  assert.match(workspaceReply(source)!.instructions, /A file is in this conversation only when a send_file result confirms it was posted here\. attach_file shows a file only in the Moyai web chat and returns a link to it: .* put that link in your reply\. Never call a file attached without one of the two\./)
+  // A goal check or web follow-up that runs as a private chat, while the requester reads in Slack.
+  const web = await tools.forTurn(session, { ...run, initiatorSource: "web" }, { ...actor, interactive: true }, undefined)
+  assert.match(web!.instructions, /private Moyai chat/)
+  assert.match(web!.instructions, /linked to a Slack conversation, where the requester may read your reply\. attach_file does not post there: upload a file they need with send_file, or put the link attach_file returns in your reply\. Never call a file attached without one of the two\./)
+  // A scheduled wake in a DM has no Slack file tool, so the link is all the reader can get.
+  const wake = await tools.forTurn(session, { ...run, operationKey: "session-wake:timer" }, { ...actor, interactive: false }, source as Record<string, string>)
+  assert.equal(wake!.slackToken, undefined)
+  assert.match(wake!.instructions, /Files can't be shared in Slack on this turn: .* and give the link attach_file returns\./)
+})
+
 test("sentence punctuation after a named channel still reads as a request", async t => {
   const { start, call, controls, sends } = await fixture(t)
   controls.channels.set("C5", { name: "team-eng" })

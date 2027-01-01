@@ -9,12 +9,11 @@ import type { AttributionHeaders, CatalogEntry, GatewayMcpServer, ModelPolicy, R
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { SkillsHub } from "./skills.js"
-import { stripTrailingSlashes } from "./url.js"
+import { GatewayClient, gatewayIdentityHeaders, isDirectProvider, pickSpeechModels, stripTrailingSlashes, type SpeechModels } from "@moyai/core"
 import type { GatewaySettings } from "./settings.js"
 import type { AppConfig } from "../config.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
-import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
 import type { GatewayAppOptions } from "./app-options.js"
 
 export interface ModelEntry {
@@ -187,7 +186,9 @@ export class LiteLLMGateway {
   private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
+  private modelCatalogGeneration = 0
   private readonly pendingMcpScopes = new Map<string, Promise<string | undefined>>()
+  private readonly speech = new Map<string, { until: number; models: Promise<SpeechModels> }>()
 
   constructor(
     private readonly config: AppConfig,
@@ -204,6 +205,11 @@ export class LiteLLMGateway {
   }
 
   get enabled() { return !this.config.localWorkspace || this.config.localGatewayEnabled }
+
+  /** Calls made with the deployment's own gateway key, where nobody signs in to the gateway. */
+  private get client() {
+    return new GatewayClient({ gateway: this.baseUrl, apiKey: this.config.litellmApiKey })
+  }
 
   private identityHeaders(harnessId?: string, sessionId?: string): Record<string, string> {
     return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.options?.snapshot() ?? this.config, harnessId, sessionId)
@@ -226,7 +232,7 @@ export class LiteLLMGateway {
   private async gatewayUiRoot(): Promise<string | undefined> {
     if (this.settings) return (await this.settings.current().catch(() => null))?.url ?? undefined
     if (this.login) return this.login.gatewayUiRoot
-    return stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
+    return this.client.root
   }
 
   async adminMcpEnabled() {
@@ -309,6 +315,115 @@ export class LiteLLMGateway {
     return fetch(base + path, { ...init, headers, redirect: "error" })
   }
 
+  /**
+   * Opens a WebRTC call with a realtime model and returns the SDP answer. The
+   * person's own credential only mints a one-call secret, and that secret is
+   * the only thing the call route accepts. Neither reaches the browser.
+   */
+  async realtimeCall(userId: string | undefined, offer: string, session: object, gone?: AbortSignal): Promise<string> {
+    const unavailable = (status: number) => new AccountError(status === 401 || status === 403 || status === 404
+      ? "The AI gateway refused the voice model. Check that it is deployed and that you can use it."
+      : "Could not start a voice call through the AI gateway. Try again.", 502)
+    const root = await this.speechRoot()
+    const minted = await this.speechRequest(userId, root, "/v1/realtime/client_secrets",
+      JSON.stringify({ session }), { "content-type": "application/json" })
+    if (!minted.ok) {
+      await minted.body?.cancel()
+      throw unavailable(minted.status)
+    }
+    const secret = z.object({ value: z.string().min(1) }).safeParse(await minted.json().catch(() => null))
+    if (!secret.success) throw unavailable(502)
+    // Someone who has already hung up gets no call opened for them.
+    gone?.throwIfAborted()
+    const answer = await fetch(root + "/v1/realtime/calls", {
+      method: "POST", redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(15000), ...(gone ? [gone] : [])]), body: offer,
+      headers: { authorization: `Bearer ${secret.data.value}`, "content-type": "application/sdp" },
+    })
+    if (!answer.ok) {
+      await answer.body?.cancel()
+      throw unavailable(answer.status)
+    }
+    return answer.text()
+  }
+
+  /** Turns a short recording into text with a speech-to-text model. */
+  async transcribe(userId: string | undefined, model: string, audio: Buffer, type: string): Promise<string> {
+    const form = new FormData()
+    form.set("model", model)
+    form.set("file", new Blob([new Uint8Array(audio)], { type }), `speech.${/mp4|m4a|aac/.test(type) ? "mp4" : /ogg/.test(type) ? "ogg" : /wav/.test(type) ? "wav" : /mpeg|mp3/.test(type) ? "mp3" : "webm"}`)
+    const response = await this.speechRequest(userId, await this.speechRoot(), "/v1/audio/transcriptions", form)
+    const result = response.ok ? z.object({ text: z.string() }).safeParse(await response.json().catch(() => null)) : undefined
+    if (!result?.success) {
+      if (!response.ok) await response.body?.cancel()
+      throw new AccountError([401, 403, 404].includes(response.status)
+        ? "The AI gateway refused the speech-to-text model. Check that it is deployed and that you can use it."
+        : "Could not turn the recording into text. Try again.", 502)
+    }
+    return result.data.text.trim()
+  }
+
+  /** The speech models this person's gateway offers. Empty when it has none, is off, or cannot be asked. */
+  async speechModels(userId: string | undefined): Promise<SpeechModels> {
+    if (!this.enabled) return {}
+    const connection = await this.settings?.current().catch(() => null)
+    if (this.settings && !connection) return {}
+    // A changed gateway, sign-in or personal key must not answer with the old one's models.
+    const account = this.login && userId ? await this.login.account(userId).catch(() => undefined) : undefined
+    if (this.login && !account) return {}
+    // A replaced gateway key keeps the connection's revision, so the key itself is part of what is remembered.
+    const credential = connection?.token ?? this.config.litellmApiKey
+    const fingerprint = credential ? createHash("sha256").update(credential).digest("hex") : undefined
+    const key = JSON.stringify([userId, account?.revision, connection?.url ?? this.baseUrl, connection?.revision, fingerprint])
+    const now = Date.now()
+    for (const [id, entry] of this.speech) if (entry.until <= now) this.speech.delete(id)
+    const saved = this.speech.get(key)
+    if (saved) return saved.models
+    // Every caller gets the same answer, including the ones that arrive while the gateway is being asked.
+    const models: Promise<SpeechModels> = (async () => {
+      const headers = new Headers(injectTraceHeaders(this.identityHeaders()))
+      const init = { headers, signal: AbortSignal.timeout(8000) }
+      let response: Response
+      if (this.login) {
+        if (!userId) return {}
+        response = await this.login.request(userId, "/v1/models", init)
+      } else {
+        if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
+        response = await fetch(await this.speechRoot() + "/v1/models", { ...init, redirect: "error" })
+      }
+      if (!response.ok) {
+        await response.body?.cancel()
+        throw new Error("The gateway did not list its models.")
+      }
+      const list = z.object({ data: z.array(z.object({ id: z.string() })) }).parse(await response.json())
+      return pickSpeechModels(list.data.map(model => model.id))
+    })().catch(() => {
+      // A gateway that could not answer is asked again next time.
+      if (this.speech.get(key)?.models === models) this.speech.delete(key)
+      return {}
+    })
+    this.speech.set(key, { until: now + 10 * 60_000, models })
+    return models
+  }
+
+  private async speechRoot() {
+    if (!this.enabled) throw new AccountError("The AI gateway is turned off for this workspace.", 503)
+    const connection = await this.settings?.current()
+    if (this.settings && !connection) throw new AccountError("An administrator has not configured the AI gateway.", 503)
+    return connection?.url ?? this.client.root
+  }
+
+  /** A speech call made as the person, or with the deployment key where nobody signs in to the gateway. */
+  private speechRequest(userId: string | undefined, root: string, path: string, body: string | FormData, extra: Record<string, string> = {}) {
+    const headers = new Headers({ ...injectTraceHeaders(this.identityHeaders()), ...extra })
+    const init = { method: "POST", headers, body, signal: AbortSignal.timeout(30000) }
+    if (this.login) {
+      if (!userId) throw new SignInRequired()
+      return this.login.request(userId, path, init)
+    }
+    if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
+    return fetch(root + path, { ...init, redirect: "error" })
+  }
+
   private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void, metadataTimeoutMs = 1000) {
     const metadata = path === "/model/info"
     const signal = metadata ? undefined : AbortSignal.timeout(4000)
@@ -321,11 +436,9 @@ export class LiteLLMGateway {
       if (!userId) throw new SignInRequired()
       return this.login.request(userId, path, { headers, signal }, revision, beforeRequest)
     }
-    const base = stripTrailingSlashes(this.baseUrl.trim())
-    const url = path === "/v1/models" ? `${base}/models` : base.replace(/\/v1$/, "") + path
-    if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
     const requestSignal = beforeRequest?.() ?? signal
-    return fetch(url, { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) })
+    const init: RequestInit = { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) }
+    return path === "/v1/models" ? this.client.models(init) : this.client.request(path, init)
   }
 
   private async modelMetadata(userId?: string | null, revision?: string, waitForMetadata = true) {
@@ -432,6 +545,21 @@ export class LiteLLMGateway {
     }
   }
 
+  /**
+   * Drop cached model lists after the gateway's models change, so pickers show the change at once.
+   * With a user id only that person's lists are dropped. Loads already running are not reused or cached.
+   */
+  forgetModelCatalogs(userId?: string) {
+    this.modelCatalogGeneration++
+    const owned = (key: string, index: number) => {
+      if (!userId) return true
+      try { return (JSON.parse(key) as unknown[])[index] === userId } catch { return false }
+    }
+    for (const key of [...this.modelCatalogs.keys()]) if (owned(key, 0)) this.modelCatalogs.delete(key)
+    for (const key of [...this.modelCatalogLoads.keys()]) if (owned(key, 0)) this.modelCatalogLoads.delete(key)
+    for (const key of [...this.metadata.keys()]) if (owned(key, 3)) this.metadata.delete(key)
+  }
+
   private async cachedModelCatalog(key: string, load: (preventCaching: () => void) => Promise<ModelEntry[]>): Promise<ModelEntry[]> {
     const cached = this.modelCatalogs.get(key)
     if (cached && cached.until > Date.now()) return cached.models
@@ -439,17 +567,19 @@ export class LiteLLMGateway {
     const pending = this.modelCatalogLoads.get(key)
     if (pending) return pending
     let cacheable = true
+    const generation = this.modelCatalogGeneration
     const result = load(() => { cacheable = false })
     this.modelCatalogLoads.set(key, result)
     try {
       const models = await result
-      if (cacheable) {
+      // A list read before a model change must not be cached after it.
+      if (cacheable && generation === this.modelCatalogGeneration) {
         if (this.modelCatalogs.size >= 256) this.modelCatalogs.delete(this.modelCatalogs.keys().next().value!)
         this.modelCatalogs.set(key, { until: Date.now() + 30_000, models })
       }
       return models
     } finally {
-      this.modelCatalogLoads.delete(key)
+      if (this.modelCatalogLoads.get(key) === result) this.modelCatalogLoads.delete(key)
     }
   }
 

@@ -1,7 +1,7 @@
 import pg from "pg"
 import { z } from "zod"
 import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema, ephemeralStorageRequestExceedsLimit, memoryQuantityPattern, memoryRequestExceedsLimit } from "@moyai/shared"
-import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
+import { gatewayRoot, signInEndpoint } from "@moyai/core"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
 const CpuQuantity = z.union([z.number(), z.string()])
@@ -232,6 +232,9 @@ const ConfigSchema = z.object({
   // Workload identity: per-session OIDC tokens for cloud federation (AWS STS, GCP WIF, Vault).
   workloadIdentity: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
 
+  // The spoken Moyai voice, handed to every runner. See docs/spoken-voice.md.
+  voiceEnv: z.record(z.string()).default({}),
+
   // OpenTelemetry
   otelEndpoint: z.string().optional(),
   otelServiceName: z.string().default("moyai-server"),
@@ -354,6 +357,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sessionSecret: env.MOYAI_SESSION_SECRET,
     ssoSeed: env.MOYAI_AUTH_MODE === "accounts" ? ssoSeed(env) : undefined,
     workloadIdentity: env.MOYAI_WORKLOAD_IDENTITY?.trim().toLowerCase() || undefined,
+    voiceEnv: Object.fromEntries(["MOYAI_VOICE_MODEL", "MOYAI_VOICE", "MOYAI_VOICE_STYLE"]
+      .flatMap(name => env[name]?.trim() ? [[name, env[name].trim()]] : [])),
     otelEndpoint: env.OTEL_EXPORTER_OTLP_ENDPOINT,
     otelServiceName: env.OTEL_SERVICE_NAME,
     staticDir: env.MOYAI_STATIC_DIR,

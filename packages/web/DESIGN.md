@@ -26,6 +26,7 @@ At 720px and below, move navigation into the drawer. Adapt each panel to its ava
 - Home shows up to two sessions that need the user and a count of running ones. Its message box stays full size at the bottom.
 - In a session the composer rests on one line until tapped. The details card is the only top bar button and opens Files, Computer, pull requests and artifacts.
 - The + button holds files, skills, connectors and, on Home, bots. Pickers and dialogs rise from the bottom edge.
+- A finger on a control tints it with 8% of the text color on the next frame, before the tap's result is ready. Inside a list that scrolls it waits 40 ms first, so most scrolls do not flash a row. [press.ts](src/press.ts) does this for every button, link, summary and menu item; add `data-pressable` to anything else that opens on a tap, and `data-press-parent` to a control inside it that only repeats it, such as a card's title. Do not style `:active` for touch: the browser applies it too late to be seen.
 
 ## Session chrome
 
@@ -68,6 +69,12 @@ The outcome opens beside the chat only when asked for, and takes the chat's plac
 ## Chat
 
 Keep the prompt and response readable during long runs. Group tool outcomes in closed disclosures, and fold them into one "Worked for" row once the turn has an answer. Show the reasoning count only when reported. Keep arguments, raw results and token accounting out of the transcript. Put proposed changes and commands in the approval request so the user can review them before acting.
+
+Talk is a voice for the session, so it adds no second transcript. A top bar toggle starts the call and turns accent while it is up. On Home a large blue orb takes the heading's place, and in a session a small one sits above the composer so the transcript stays in view. On a phone the orb is at the middle of the screen on both. In a session it takes the transcript's place until the call ends, and goes back above the composer while an approval is waiting. It is blue and moving from the moment Talk is pressed, before the call is up. The orb moves with whoever is speaking and the words appear under it. Mute and End sit where Send does and look like Stop. What is said becomes an ordinary message, and the answer is read aloud and shown as usual.
+
+The composer microphone is dictation, not a call. While it records, the composer shows only four things: discard, the last few seconds of sound as muted dots and accent bars, stop and the usual send.
+
+Speech gets one large element, plenty of space and slow motion, and otherwise uses the same tokens, sizes and controls as the rest of the interface.
 
 Use `/` for Skills and `@` for connectors. Opening a picker leaves the draft alone. Sending a message is always explicit, including after sign-in.
 

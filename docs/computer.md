@@ -36,7 +36,7 @@ Ask for a video in the same message as the task. For example, with your app runn
 
 > Open my app, record a short demo of adding a task and marking it complete, and save the video for me.
 
-Watch the steps in **Computer**. When the harness finishes, open the recording below the desktop to play it or choose **Download** to save the MP4. The video contains the visible sandbox screen without audio. **Stop task** saves the portion recorded so far. If you started the recording yourself, use **Stop recording** to finish it.
+Watch the steps in **Computer**. When the harness finishes, open the recording below the desktop to play it or choose **Download** to save the MP4. The video shows the visible sandbox screen, with the harness's spoken narration in the [Moyai voice](spoken-voice.md) on its audio track. If the gateway has no speech model the video is silent, and the harness says so. **Stop task** saves the portion recorded so far. If you started the recording yourself, use **Stop recording** to finish it. A recording you start yourself has no narration.
 
 ## Try a handoff
 

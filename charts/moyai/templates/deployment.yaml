@@ -196,6 +196,12 @@ spec:
               value: {{ .Values.otel.endpoint | quote }}
             - name: OTEL_SERVICE_NAME
               value: {{ .Values.otel.serviceName | quote }}
+            {{- range $name, $value := dict "MOYAI_VOICE_MODEL" .Values.voice.model "MOYAI_VOICE" .Values.voice.name "MOYAI_VOICE_STYLE" .Values.voice.style }}
+            {{- if $value }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.opensandbox.domain }}
             - name: OPENSANDBOX_DOMAIN
               value: {{ .Values.opensandbox.domain | quote }}

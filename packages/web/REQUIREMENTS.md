@@ -10,6 +10,9 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Child sessions nest under their listed parent; orphaned children stay top-level. Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
 - A child group starts collapsed behind a toggle that counts its sessions and says how many are working, need the user or are blocked. It opens when the user toggles it or opens a session inside it, and never on its own because work inside changed state.
 - Within each section and project, two or more runs of one automation collect in a group headed by the automation's name, placed where its newest run sits. Groups start closed in Recent, Archive and projects, and open under Pinned, Needs you and Working; opening one of its sessions opens the group. Search results are not grouped.
+- A closed section shows its count and draws none of its rows. The Archive starts closed, so its rows are first drawn when it is opened.
+- Opening or closing a section (Pinned, Needs you, Working, Recent, Archive), a project, a child or related group, or an automation group by hand is remembered per browser: it holds when the sidebar closes and reopens, when the list remounts, after a reload, and in other tabs. Only choices made by hand are saved, the most recent 300 of them; anything never toggled keeps its default.
+- Opening a session inside a closed project or group reveals it, and a project chosen by the filter reveals its section, for as long as the page stays open. One closed by hand around the open session stays closed until a different session opens inside it. Search results keep their own choice, so a closed Recent cannot hide them.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
 
@@ -28,6 +31,12 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - It clears only the ask on screen, so one the agent has since replaced stays in Needs you.
 - The next time the agent asks, the session returns to Needs you.
 
+## Board
+
+- A column draws its first 16 cards and adds more as the reader scrolls toward the last one drawn. Its count is of every card, drawn or not, and a screen reader is told how many are still to come. Search looks through every card. A browser without IntersectionObserver draws them all.
+- A card's actions menu is built the first time it is opened. Enter, Space and the down arrow open it on its first item, and closing it returns focus to its button.
+- A list update redraws only the cards whose session changed.
+
 ## Search
 
 - Search matches the session title and last user message; Enter opens the first result.
@@ -42,8 +51,37 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 ## Mobile and accessibility
 
 - The sidebar opens as a modal dialog on small screens.
+- On small screens the closed menu draws no session rows. Opening it draws the first screenful at once and the rest right after.
+- Opening or closing the menu on a small screen leaves the page behind it alone: the app around the menu does not render again and the page's elements are not restyled, however long the transcript is.
+- Nothing behind the open menu can be tapped, including alerts that float over the page. A tap outside the menu closes it.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
+- A button, link, summary, menu item or board card shows a pressed tint on the frame after a finger lands on it, without waiting for the finger to lift or for the result. Inside a list that can scroll it waits 40 ms, a touch that becomes a scroll in that time never shows it, and one that becomes a scroll later clears it at once. A quick tap keeps the tint for at least 100 ms. A mouse keeps hover.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
+
+## Loading the app
+
+- The page shows the loading screen as soon as its stylesheet arrives, before the app's script has downloaded. It is the same screen the app shows while it checks the account.
+- The sign-in settings and the account are requested while the app's script downloads. Once that script has downloaded, so that they never slow it, Home requests the session list and a session link requests its session. A link with a fragment and every other page request neither early.
+- An answer fetched this early is used once, only if it succeeded and was requested under 30 seconds ago. A refusal or failure is asked again by the app, so sign-in, SSO redirects and session expiry behave as they do for a request made late. Showing the sign-in, setup or error screen, or leaving the page, discards the rest.
+- The first session list to arrive is shown. A refresh the session stream asks for while that list is still loading runs after it, not alongside it, or after 10 seconds if the list has not arrived.
+
+## Opening a session
+
+- The composer can be written in as soon as it is drawn. Where skills are on, the mention editor is fetched while the session loads. If it is still on its way, a plain box of the same height takes the words, and the editor takes them over when it arrives, with the caret at their end if the box was being typed in. Drawing a long history does not hold the editor back.
+- A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
+- History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
+- A finished turn's steps, a group of tool calls and a tool call's output are each drawn when their row is first opened, and stay as they were left after that. Until then they are not in the page, so the browser's find does not reach them. A long turn shows its first steps with the tap and the rest right after.
+- A running turn keeps its steps in view, its current step says what it is doing, and an opened step follows its live output.
+- A finished reply or Slack message is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer ones have taken its place.
+- A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
+- A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.
+
+## A reply that is streaming
+
+- Only the unfinished end of a reply is parsed when more of it arrives. Blocks that are complete keep their drawn form.
+- What is on screen always equals the text so far parsed once: across open code fences, tables and lists, and once a link or footnote definition arrives. The finished reply is one parsed text.
+- Rows above the reply are not drawn again as it grows.
+- Draws are spaced by what the last one cost, a quarter of a second at most, so a long reply on a slow phone leaves about half of the main thread to touches and typing.
 
 ## Navigation
 
@@ -54,6 +92,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.
 
+## Settings
+
+- Profile draws without the code for the Usage dashboard and the Administration sections (Session execution, Harnesses, the AI Gateway model list, Cloud access). Each is its own chunk, fetched when its section is first opened.
+- Once the signed-in page is idle it fetches the Settings code, and open Settings fetches those sections the account can open. A section whose code is already there draws in the same step as the tap, with no loading line.
+- Switching to a section whose code has not arrived says so inside the Settings frame: the section list and the page title stay. Settings opened straight on Usage, Session execution or Harnesses waits for that code behind the loading line already showing and draws once. A link to a section the account may not open lands on Profile without waiting for that section's code.
+- Code fetched ahead of need never reloads the page when the fetch fails. Opening that page later reloads once, as for any missing chunk.
+- Home on a phone builds its session rows when the session list changes, not each time the app draws. It stays mounted behind Settings and Customizations, where each letter typed in a search box draws the app again.
+
 ## Connecting an MCP client
 
 - `/connect/mcp` shows the app's name and the address it returns to, and nothing is granted until the person chooses Allow access. Cancel returns to the app with a refusal.
@@ -61,3 +107,17 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - The page refuses to work inside a frame, and an incomplete link says so instead of opening Moyai.
 - Admins list the HTTPS callbacks of hosted MCP apps under Settings → Security & privacy, one per line. Apps on a person’s own computer and the AI gateway need no entry.
 - Settings → Connections lists Connected apps only when there is one or when loading them failed. Disconnect asks for confirmation and names the app. A paused approval says so in place of its date, and can still be disconnected.
+
+## Talk and dictation
+
+- Nothing has to be configured: the models come from the gateway's own list. An admin can name either one under Settings, AI Gateway, and clearing the field goes back to the one found.
+- When the gateway has no model for a control, pressing it starts nothing and says a model is needed. Members are told to ask an admin. Admins get a link to the setting.
+- One microphone at a time: starting a call discards a recording, and the composer microphone is replaced by Mute and End during a call.
+- Discard drops a recording at any point, including while its words are being written, but not once they are being sent. A dictated Send that the composer would refuse, or that fails, leaves the words in the composer. A recording that ends by itself, from an unplugged microphone or at its length limit, still becomes words.
+- The Talk button sits at the top right of Home and of a person's own session. Bot chats and shared sessions have none. The desktop app has no speech controls until it grants the microphone.
+- A call started on Home continues only in the session its own first request starts. Opening any other session, or leaving for another page such as Settings, ends it and releases the microphone.
+- While a call is up the orb shows Connecting, Listening, Speaking, Working on it, Muted or Microphone is off, with the words being spoken under it. Mute and End take the microphone's place in the composer.
+- A spoken request is sent as the person's message through the usual route and shows in the transcript. "Stop" interrupts the running turn, and the voice says it stopped when the stopped turn arrives, never on its own guess.
+- Every turn that ends during a call is spoken once and in order, whether it was asked aloud or typed, including one that ends while the call is connecting. Turns from before the call are not read out.
+- A refused microphone does not end a call: answers are still read aloud. A call that fails to start or drops says why where the orb was.
+- The composer microphone records with a moving waveform. Discard drops the recording, Stop puts the words in the composer after any draft, and Send sends them unless a draft is already there.

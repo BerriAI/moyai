@@ -46,7 +46,7 @@ export const ATTACHED_FILE_CHUNK_BYTES = 63 * 1024
 
 const CHILD_WITHOUT_OWNER_ACCESS = "This child runs with the bot's own access, not the owner's GitHub account or connectors. "
   + "It may be unable to push, open or merge pull requests, or call the owner's tools, so do not make those the child's last step. "
-  + "Ask it to commit locally and attach a git format-patch with attach_file, then apply that here with read_attached_file and publish from a turn that can."
+  + "Ask it to commit locally and attach a git format-patch with attach_file (a git bundle when its commits include a merge, which format-patch leaves out), then apply that here with read_attached_file and publish from a turn that can."
 
 /** Read from the started run, not the caller: a retried call can return a run an earlier turn started with other access. */
 const botChildAccess = (run: Run) => run.initiatorUserId ? {} : { ownerAccess: false, note: CHILD_WITHOUT_OWNER_ACCESS }
@@ -66,6 +66,8 @@ const ORCHESTRATION_INSTRUCTIONS = [
 const TITLE_INSTRUCTIONS = "Once you understand a new session's task, after reading any linked issue or PR, call set_session_title with a 2 to 6 word title that says what the work is, such as \"Fix Slack session titles\". Keep it current: call it again when the goal of the work changes, for example when a question turns into a fix or the user redirects the session. Do not rename for progress updates, and never more than once per turn."
 
 const NEEDS_YOU_INSTRUCTIONS = "Before you end a turn that leaves the user something to do before you can continue, such as answering a question, making a choice or granting access, call set_needs_you with one short line saying what, such as \"Pick whether removed members stay removed\". It shows on their board, and their next message clears it. Skip it when the work is done, when an open pull request only awaits review or merge, or when your result goes to a parent session. If a later turn settles it without them, call it with an empty reason."
+
+const NEXT_STEPS_INSTRUCTIONS = "When you end a turn with the work done and clear follow-up work remains, call set_next_steps with up to three tasks the user could start next, each a short instruction you could act on as written, such as \"Add tests for the retry path\". They show as one-tap suggestions above the composer until the user's next message. Skip it when nothing obvious follows or when you called set_needs_you."
 
 const OUTCOME_INSTRUCTIONS = "A bot has one outcome: what it is for, tracked as one number over time. Use set_outcome to choose or change it when its owner asks, count_metric when a piece of work is finished, record_metric for a reading such as a total or a level, and outcome_state to see how it is going."
 
@@ -200,6 +202,7 @@ const BLOCKED_API_ROUTES: Array<{ method?: string, pattern: RegExp }> = [
   // the acting identity doesn't carry, so they stay in the web app.
   { pattern: /^\/api\/settings\/gateway-key$/ },
   { pattern: /^\/api\/management$/ },
+  { pattern: /^\/api\/integrations\/gateway-(models|providers|model-catalog)(\/|$)/ },
   // Counts pages people open, so agents must not add to it.
   { pattern: /^\/api\/usage\/page$/ },
   { method: "POST", pattern: /^\/api\/approvals\/[^/]+\/decide$/ },
@@ -386,6 +389,7 @@ export function registerOrchestration(
           : "",
         registry.allows("set_session_title") ? TITLE_INSTRUCTIONS : "",
         registry.allows("set_needs_you") ? NEEDS_YOU_INSTRUCTIONS : "",
+        registry.allows("set_next_steps") ? NEXT_STEPS_INSTRUCTIONS : "",
         outcomes && caller.botId && registry.allows("count_metric") ? OUTCOME_INSTRUCTIONS : "",
       ].filter(Boolean).join(" ") },
     ))
@@ -645,7 +649,7 @@ export function registerOrchestration(
         maxTicks: z.number().int().positive().optional()
           .describe("Optional budget: maximum working turns. Only set it when the user asked for a cap; otherwise the goal runs until met."),
         maxHours: z.number().positive().optional()
-          .describe("Optional budget: hours before the goal expires. Set it when the user asked to work for a stated amount of time (\"work on this for 3 hours\"); otherwise the goal runs until met."),
+          .describe("Optional budget: hours before the goal expires. Set it when the user asked to work for a stated amount of time (\"work on this for 3 hours\"); otherwise the goal runs until met. A time box is a request for that much work: use it, and do not report done minutes in because the criteria passed."),
       },
     }, async (params) => scheduled(() => goals.create(caller, run, params)))
 
@@ -879,6 +883,19 @@ export function registerOrchestration(
       return textResult({ needsYou })
     })
 
+    registerTool("set_next_steps", {
+      title: "Suggest what the user could start next",
+      description: "Suggest up to three follow-up tasks when this turn's work is done. Each shows above the composer as a one-tap suggestion the user can send here or start as a new session, until their next message. An empty list clears them.",
+      inputSchema: {
+        steps: z.array(z.string().trim().min(1).max(80).regex(/^[^\x00-\x1f]*$/)).max(3)
+          .describe("Short instructions you could act on as written, for example \"Add tests for the retry path\". Empty clears them."),
+      },
+    }, async ({ steps }) => {
+      const nextSteps = steps.length ? [...new Set(steps)] : null
+      if (!await store.updateSession(caller.id, { nextSteps })) return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+      return textResult({ nextSteps })
+    })
+
     registerTool("get_session", {
       title: "Get session details",
       description: "Get a session's status, active run, direct children, and sandbox-to-sandbox ACP adapter endpoint when running. A not_found_or_inaccessible result is final; do not retry or poll that session ID.",
@@ -1060,7 +1077,7 @@ export function registerOrchestration(
 
     registerTool("read_attached_file", {
       title: "Read attached file",
-      description: "List the files a session in your scope attached with attach_file, or read one by fileId. Attached files outlive the session's sandbox, so this works while it is paused. Use it to pick up a child's unpushed commits from an attached git format-patch file and apply them with git am instead of redoing the work. Large files come back in chunks: when nextOffset is set, call again with that offset and concatenate the content.",
+      description: "List the files a session in your scope attached with attach_file, or read one by fileId. Attached files outlive the session's sandbox, so this works while it is paused. Use it to pick up a child's unpushed commits from an attached git format-patch file and apply them with git am instead of redoing the work (an attached git bundle, used when the commits include a merge, comes back base64: decode it to a file and git fetch from it, which moves no branch by itself; then, if the branch exists here, check it out and git merge --ff-only FETCH_HEAD, and if it does not, create it with git checkout -b <branch> FETCH_HEAD). Large files come back in chunks: when nextOffset is set, call again with that offset and concatenate the content.",
       inputSchema: {
         sessionId: z.string().trim().min(1).describe("Target session id."),
         fileId: z.string().uuid().optional().describe("Attached file id from the listing. Omit to list the session's attached files."),
