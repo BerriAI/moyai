@@ -280,17 +280,21 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     ? new PostgresCheckpointStore(checkpointPool, { maxBytes: () => runtimeSettings.snapshot().checkpointMaxBytes })
     : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
+  // Recovery can dispatch turns, and a turn must not run before installed plugins have registered their hooks. So it
+  // starts once they have loaded, further down, like the session worker.
+  let startRecovery: (() => Promise<void>) | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
-    await orchestrator.recoverAbandonedRuns()
-    abandonedTimer = setInterval(() => void orchestrator.recoverAbandonedRuns().catch(() => {}), 60_000)
-    abandonedTimer.unref()
+    startRecovery = async () => {
+      await orchestrator.recoverAbandonedRuns()
+      abandonedTimer = setInterval(() => void orchestrator.recoverAbandonedRuns().catch(() => {}), 60_000)
+      abandonedTimer.unref()
+    }
   }
   sandboxes.warmup?.(orchestrator.getBlueprint())
   const isReady = async () => await sandboxes.controllerReady?.().catch(() => false) ?? true
   const workerStartup = new AbortController()
   let stopWorker: (() => Promise<void>) | undefined
-  // The worker runs turns, and a turn must not run before installed plugins have registered their hooks. So the
-  // worker starts once they have loaded, further down.
+  // The worker runs turns too, so it also starts once plugins have loaded.
   let pluginsLoaded = (): void => {}
   const afterPlugins = new Promise<void>(resolve => { pluginsLoaded = resolve })
   let startWorker: (() => Promise<void>) | undefined
@@ -572,6 +576,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPluginRoutes(app, config, pluginRegistry, () => loadedPlugins, id => plugins.removeHooks(id))
   await pluginRegistry.loadAll()
   pluginsLoaded()
+  await startRecovery?.()
   await startWorker?.()
 
   let closing: Promise<void> | undefined
