@@ -87,14 +87,15 @@
 }
 /* In a session on a phone the call takes the page, as it does on Home: the transcript steps out and the stage gets
    its room under the 60px top bar. It stays in the flow and comes first, so a notice or a growing composer takes its
-   space from above the orb and never lands on the words. A waiting approval has to be answered on screen, and a
-   shorter screen has no room for both, so then the orb stays above the composer. */
+   space from above the orb and never lands on the words. It keeps room for the orb and its words, so an open
+   goal gives way instead. An approval, waiting or just handled, has to be read on screen, and a shorter screen has
+   no room for both, so then the orb stays above the composer. */
 @media (max-width: 720px) and (min-height: 480px) {
-  .chat:has(.talk-stage):not(:has(.approval-request)) > .transcript-wrap { flex: 0 0 0; min-height: 0; overflow: hidden; visibility: hidden; }
-  .chat:has(.talk-stage):not(:has(.approval-request)) > .composer-wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-  .chat:not(:has(.approval-request)) .talk-stage[data-size=small] {
+  .chat:has(.talk-stage):not(:has(.approval-request, .bot-approval-notice)) > .transcript-wrap { flex: 0 0 0; min-height: 0; overflow: hidden; visibility: hidden; }
+  .chat:has(.talk-stage):not(:has(.approval-request, .bot-approval-notice)) > .composer-wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .chat:not(:has(.approval-request, .bot-approval-notice)) .talk-stage[data-size=small] {
     --orb: clamp(140px, 26dvh, 220px); --talk-top: 68px; --talk-gap: 10px;
-    order: -1; flex: 1 1 0; min-height: 0; overflow: hidden; gap: var(--talk-gap); padding: 0;
+    order: -1; flex: 1 1 0; min-height: calc(var(--orb) * 1.08 + 3em + 50px); overflow: hidden; gap: var(--talk-gap); padding: 0;
   }
-  .chat:not(:has(.approval-request)) .talk-stage[data-size=small]::before { content: ""; flex: 0 1000 calc(50dvh - var(--talk-top) - var(--orb) / 2 - var(--talk-gap)); min-height: 0; }
+  .chat:not(:has(.approval-request, .bot-approval-notice)) .talk-stage[data-size=small]::before { content: ""; flex: 0 1000 calc(50dvh - var(--talk-top) - var(--orb) / 2 - var(--talk-gap)); min-height: 0; }
 }
