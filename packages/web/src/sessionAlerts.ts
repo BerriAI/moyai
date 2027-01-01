@@ -115,8 +115,11 @@ export function replaceSessionRows<T extends { id: string }>(previous: T[], rows
  */
 export function followSessionList(options: {
   refreshAll: () => Promise<unknown> | undefined
-  /** Resolves false when the rows could not be applied and the whole list is needed. */
-  refreshRows: (ids: string[]) => Promise<boolean>
+  /**
+   * Resolves false when the rows could not be applied and the whole list is needed. `wanted` turns false
+   * once the wait for these rows is over: from then on they must not be fetched or applied.
+   */
+  refreshRows: (ids: string[], wanted: () => boolean) => Promise<boolean>
   /** How long one request may hold up the changes behind it. */
   waitMs?: number
 }) {
@@ -124,13 +127,18 @@ export function followSessionList(options: {
   const rows = new Set<string>()
   let waiting: Array<() => void> = []
   let busy = false
-  // A request on a dead connection may never answer. The changes behind it go ahead without it: rows it
-  // answers late are refused because a whole-list request has started since, and a late whole list applies
-  // only while no newer one has been asked for.
-  const within = <T>(work: Promise<T>, late: T) => new Promise<T>(resolve => {
-    const timer = setTimeout(() => resolve(late), options.waitMs ?? LIST_REQUEST_WAIT_MS)
-    const settle = (value: T) => { clearTimeout(timer); resolve(value) }
-    work.then(settle, () => settle(late))
+  // A request on a dead connection may never answer. The changes behind it go ahead without it: the rows
+  // it was for are no longer wanted, so they cannot land later over newer ones, and a late whole list
+  // applies only while no newer one has been asked for.
+  const within = <T>(start: (wanted: () => boolean) => Promise<T>, late: T) => new Promise<T>(resolve => {
+    let wanted = true
+    const settle = (value: T) => {
+      wanted = false
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => settle(late), options.waitMs ?? LIST_REQUEST_WAIT_MS)
+    start(() => wanted).then(settle, () => settle(late))
   })
   const drain = async () => {
     try {
@@ -140,8 +148,8 @@ export function followSessionList(options: {
         all = false
         rows.clear()
         waiting = []
-        const applied = ids !== null && await within(options.refreshRows(ids), false)
-        if (!applied) await within(Promise.resolve(options.refreshAll()), undefined)
+        const applied = ids !== null && await within(wanted => options.refreshRows(ids, wanted), false)
+        if (!applied) await within(() => Promise.resolve(options.refreshAll()), undefined)
         for (const done of carried) done()
       }
     } finally {

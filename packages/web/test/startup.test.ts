@@ -337,9 +337,10 @@ test("a list request that never answers does not stop later changes from being f
   const never = new Promise<never>(() => {})
   let rows: Promise<boolean> = never
   let whole: Promise<void> = never
+  const wanted: Array<() => boolean> = []
   const changed = followSessionList({
     refreshAll: () => { calls.push("all"); return whole },
-    refreshRows: ids => { calls.push(ids); return rows },
+    refreshRows: (ids, stillWanted) => { calls.push(ids); wanted.push(stillWanted); return rows },
   })
   // The phone changed network under this row request: its connection is dead and no error ever comes.
   const stalled = changed(["a"])
@@ -349,10 +350,12 @@ test("a list request that never answers does not stop later changes from being f
   t.mock.timers.tick(29_999)
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(calls, [["a"]])
+  assert.equal(wanted[0](), true)
   // Past the wait the rows are given up for the whole list, which is dead too.
   t.mock.timers.tick(1)
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(calls, [["a"], "all"])
+  assert.equal(wanted[0](), false, "rows given up on must not land later, over newer ones")
   // The connection works again. The change that arrived meanwhile is followed as soon as the wait is over.
   rows = Promise.resolve(true)
   whole = Promise.resolve()
@@ -360,8 +363,34 @@ test("a list request that never answers does not stop later changes from being f
   await stalled
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(calls, [["a"], "all", ["b"]])
+  assert.equal(wanted[1](), false, "rows that were applied are done")
   await changed(null)
   assert.deepEqual(calls, [["a"], "all", ["b"], "all"])
+})
+
+test("rows that stopped being wanted while they waited are neither fetched nor applied", async () => {
+  // The rows wait for a whole-list request that is still out. The wait for them ends meanwhile.
+  const list = heldList(["a"])
+  const whole = deferred()
+  list.out.current = whole.promise
+  let wanted = true
+  let asked = 0
+  let applied = 0
+  const waiting = refreshSessionRows(async () => { asked += 1; return { partial: true, sessions: [{ id: "a" }] } }, ["a"], list, () => wanted, () => { applied += 1 })
+  wanted = false
+  whole.resolve()
+  assert.equal(await waiting, true)
+  assert.deepEqual([asked, applied], [0, 0])
+
+  // The wait ends while the row request itself is out: its answer is dropped.
+  const rows = deferred<{ partial: boolean; sessions: { id: string }[] }>()
+  wanted = true
+  const fetching = refreshSessionRows(() => { asked += 1; return rows.promise }, ["a"], heldList(["a"]), () => wanted, () => { applied += 1 })
+  await new Promise(resolve => setImmediate(resolve))
+  wanted = false
+  rows.resolve({ partial: true, sessions: [{ id: "a" }] })
+  assert.equal(await fetching, true)
+  assert.deepEqual([asked, applied], [1, 0])
 })
 
 function heldList(ids: string[], generation = 3) {

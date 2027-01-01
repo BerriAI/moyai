@@ -549,10 +549,10 @@ function App({ account, onAccountChange }: {
         syncSessionsFromStream()
         return sessionListOut.current
       },
-      refreshRows: ids => refreshSessionRows(api.listSessionRows, ids, {
+      refreshRows: (ids, wanted) => refreshSessionRows(api.listSessionRows, ids, {
         issued: recentSessionsGeneration, applied: lastAppliedSessionsGeneration, out: sessionListOut,
         has: id => listedSessionIds.current.has(id),
-      }, () => !cancelled, rows => setSessions(previous => replaceSessionRows(previous, rows))),
+      }, () => !cancelled && wanted(), rows => setSessions(previous => replaceSessionRows(previous, rows))),
     })
     const unsubscribeSessions = typeof EventSource === "undefined"
       ? undefined
