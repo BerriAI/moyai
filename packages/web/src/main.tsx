@@ -905,7 +905,11 @@ function App({ account, onAccountChange }: {
     }
     // A call kept after it ended has no prompt, and is a session of its own wherever the person is by then.
     if (!activeSessionId || (said?.length && !prompt)) {
-      const options = draftSessionOptions(models, selectedModel, draft, composerDefaults, Boolean(account), modelError, preferenceCatalogStatus)
+      // A call kept without a prompt asks the agent for nothing, so it is saved even when no coding model can be
+      // chosen. The server uses its own defaults for the session.
+      const choose = () => draftSessionOptions(models, selectedModel, draft, composerDefaults, Boolean(account), modelError, preferenceCatalogStatus)
+      let options: Partial<ReturnType<typeof choose>> = {}
+      try { options = choose() } catch (error) { if (prompt) throw error }
       await openCreatedSession(async () => {
         const created = await api.createSession({
         ...(prompt && { prompt }), ...(said?.length && { talk: said }), mentions: incognito === "unpersonalized" ? undefined : mentions,

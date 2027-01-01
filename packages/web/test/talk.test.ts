@@ -244,6 +244,16 @@ it("counts the person as speaking from their first sound, so a call ended mid-se
   assert.deepEqual(kept(again), ["Hello?", "Hi."])
 })
 
+it("ends only the reply that is over when a cut-off reply finishes after the next has begun", () => {
+  // The person cuts in. The next reply starts, and only then does the first one report that it ended.
+  const said = hear([committed("u1"), heard("u1", "How is it going?"), begun(), voice("a1", "It is still"), committed("u2"),
+    begun("r2"), voice("a2", "Sure, ", "r2"), replied("r1")])
+  // The new reply is still being spoken and the interruption is still being written down: neither is lost.
+  assert.deepEqual(said.map(turn => [turn.id, turn.open]), [["u1", false], ["a1", false], ["u2", true], ["a2", true]])
+  const done = hear([voice("a2", "stopping.", "r2"), heard("u2", "Stop, that is enough"), replied("r2")], said)
+  assert.deepEqual(kept(done), ["How is it going?", "It is still", "Stop, that is enough", "Sure, stopping."])
+})
+
 it("gives up on words that are never written down, so they do not hold back the rest of the call", () => {
   const stuck = hear([committed("u1"), begun(), voice("a1", "Sorry?"), replied()])
   // One reply later they may still arrive.

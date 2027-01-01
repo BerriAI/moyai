@@ -50,6 +50,8 @@ interface Call {
   flying: number
   /** Something that was said could not be saved. Said once the call is over. */
   lost?: boolean
+  /** The line is closed, so nothing more will be heard. A call can be ended and still wait for its last words. */
+  over?: boolean
 }
 
 const LOST = "What was said in this call could not be saved."
@@ -210,7 +212,7 @@ export function useTalk(options: TalkOptions) {
   // Gives the session the turns that are ready, in order. On Home they wait for the session a request starts. Once
   // the call is over everything left is kept, in a session of its own if the call never started one.
   const keep = (current: Call, now = false) => {
-    const over = call.current !== current
+    const over = Boolean(current.over)
     const { turns, rest } = talkSettled(current.said, over)
     current.said = rest
     take(current, turns)
@@ -240,7 +242,7 @@ export function useTalk(options: TalkOptions) {
     const hangUp = (now: boolean) => {
       if (leaving.current === hangUp) leaving.current = null
       if (hungUp) return
-      hungUp = true
+      hungUp = current.over = true
       clearTimeout(timer)
       current.events.onmessage = current.events.onclose = null
       current.events.close()

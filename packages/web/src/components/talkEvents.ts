@@ -59,7 +59,7 @@ export interface Said extends TalkTurn {
   open: boolean
   /** The person has finished saying it. Until then it is only known that they are speaking. */
   committed?: boolean
-  /** The reply to the person's words: the first one the voice began after they were said. */
+  /** The reply to the person's words: the first one the voice began after they were said. For the voice, the reply it spoke in. */
   reply?: string
   /** That reply is over, so it is known whether the words were a request for the agent. */
   answered?: boolean
@@ -102,7 +102,7 @@ export function talkSaid(said: Said[], input: unknown): Said[] {
       const delta = text(event.delta)
       if (!id || !delta) return said
       return said.some(turn => turn.id === id) ? said.map(turn => turn.id === id ? { ...turn, text: turn.text + delta } : turn)
-        : [...said, { id, role: "assistant", text: delta, open: true }]
+        : [...said, { id, role: "assistant", text: delta, open: true, reply: text(event.response_id) || undefined }]
     }
     case "response.output_audio_transcript.done": {
       const whole = text(event.transcript)
@@ -115,11 +115,12 @@ export function talkSaid(said: Said[], input: unknown): Said[] {
       const send = talkActions(event).find(action => action.type === "send")
       const asked = send ? [...said].reverse().find(turn => turn.role === "user" && turn.reply === reply) : undefined
       return said.flatMap((turn): Said[] => {
-        // A reply cut short keeps the words it got out.
-        if (turn.role === "assistant") return [{ ...turn, open: false }]
+        // A reply cut short keeps the words it got out. Only this reply is over: one that was cut off can end after
+        // the next has begun.
+        if (turn.role === "assistant") return [!turn.reply || turn.reply === reply ? { ...turn, open: false } : turn]
         if (turn.reply === reply) return [{ ...turn, answered: true, ...(turn === asked && send?.type === "send" && { sent: send.callId }) }]
-        // Words that are still not written down a whole reply later are not coming.
-        return turn.open && turn.reply ? [] : [turn]
+        // Words that are still not written down after their own reply and a whole reply more are not coming.
+        return turn.open && turn.answered ? [] : [turn]
       })
     }
     default: return said
