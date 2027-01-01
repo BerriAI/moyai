@@ -46,6 +46,8 @@ import { GitHubAccessError } from "../github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
 import { keepTalkTurns } from "./talk.js"
+import { goalStore } from "../plugins/goals/store.js"
+import { sessionThumbnail } from "./session-thumbnail.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -127,7 +129,7 @@ export function registerSessionRoutes(
   // Goals still in flight ride the session list and its live stream so the
   // sidebar can show them; finished goals stay on the session page only.
   async function attachGoals(sessions: Session[]): Promise<Session[]> {
-    const goals = await store.listGoals(LIVE_GOAL_STATES)
+    const goals = await goalStore(store).listGoals(LIVE_GOAL_STATES)
     if (!goals.length) return sessions
     const bySession = new Map(goals.map(goal => [goal.sessionId, goal]))
     return sessions.map(session => {
@@ -159,7 +161,7 @@ export function registerSessionRoutes(
   async function sharedFields(session: Session): Promise<Partial<Session>> {
     const owner = await findDirectoryUser(store, session.userId)
     return { sharedBy: owner?.name || owner?.email || "a teammate",
-      folderId: null, boardStage: null, needsYou: null, nextSteps: null, activity: null, backlogDraft: null }
+      folderId: null, boardStage: null, needsYou: null, nextSteps: null, activity: null, proof: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
   async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: string[] }> {
@@ -292,18 +294,20 @@ export function registerSessionRoutes(
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    // A client the stream told which rows changed asks for those alone, and only those are read: the stream
+    // speaks for the person's own sessions, and their list can hold thousands.
+    const { ids } = request.query as { ids?: string }
+    if (typeof ids === "string") {
+      const wanted = await store.listSessions(user.id, { sidebar: true, ids: [...new Set(ids.split(","))].slice(0, MAX_SIGNALLED_ROWS) })
+      const sessions = await attachReports(await attachCheckIns(user, await attachGoals(wanted.filter(session => !session.incognito || !actingUser(request)))))
+      return { partial: true, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
+    }
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
     const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
       .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id)))))
     const rows = sessions.map(session => ({ ...session, sandboxEndpoint: null }))
-    // A client the stream told which rows changed asks for those alone.
-    const { ids } = request.query as { ids?: string }
-    if (typeof ids === "string") {
-      const wanted = new Set(ids.split(","))
-      return { partial: true, sessions: rows.filter(session => wanted.has(session.id)) }
-    }
     const body = JSON.stringify({ folders, sessions: rows,
       // Slack was slow about these. The client asks again shortly.
       ...(shared.pending.length && { sharedPending: shared.pending }) })
@@ -337,23 +341,32 @@ export function registerSessionRoutes(
     }
     // A client that asks for signals is told which rows changed and fetches them, so a change to one
     // session does not send the whole list. Without the flag every frame carries the whole list, as before.
-    const signals = (request.query as { signal?: string }).signal === "1"
+    const { signal, rows: placesRows } = request.query as { signal?: string; rows?: string }
+    const signals = signal === "1"
+    // A client that also sends `rows=1` can place a new row and drop a removed one, so a session that appears
+    // or goes away is named like any other change. Agents start sessions all the time, and without this each
+    // one sends the whole list again.
+    const places = placesRows === "1"
     let sentRows: Map<string, string> | null = null
     let sentRest: string | null = null
-    const changedRows = (sessions: Session[], rest: string): string[] | "all" => {
+    const changedRows = (sessions: Session[], rest: string): { changed: string[] | "all"; added?: string[]; removed?: string[] } => {
       const rows = new Map(sessions.map(session => [session.id, createHash("sha1").update(JSON.stringify(session)).digest("base64")]))
       const previous = sentRows
-      const sameList = previous !== null && rest === sentRest && rows.size === previous.size
+      const sameRest = previous !== null && rest === sentRest
       sentRows = rows
       sentRest = rest
-      if (!sameList) return "all"
+      if (!sameRest || (!places && rows.size !== previous.size)) return { changed: "all" }
       const changed: string[] = []
+      const added: string[] = []
       for (const [id, row] of rows) {
         const before = previous.get(id)
-        if (before === undefined) return "all"
-        if (before !== row) changed.push(id)
+        if (before === undefined) added.push(id)
+        else if (before !== row) changed.push(id)
       }
-      return changed.length && changed.length <= MAX_SIGNALLED_ROWS ? changed : "all"
+      const removed = [...previous.keys()].filter(id => !rows.has(id))
+      const named = changed.length + added.length + removed.length
+      if (!named || named > MAX_SIGNALLED_ROWS || (!places && added.length + removed.length)) return { changed: "all" }
+      return { changed, ...(added.length && { added }), ...(removed.length && { removed }) }
     }
 
     let closed = false
@@ -398,7 +411,7 @@ export function registerSessionRoutes(
           if (closed || reply.raw.writableEnded) return
           // A snapshot without goals, check-ins or report-back flags is still worth sending.
           const sessions = await attachReports(await attachCheckIns(user, await attachGoals(next.sessions).catch(() => next.sessions)))
-          sendSse(signals ? { changed: changedRows(sessions, next.rest) } : { sessions })
+          sendSse(signals ? changedRows(sessions, next.rest) : { sessions })
         }
       } finally {
         flushing = false
@@ -556,7 +569,7 @@ export function registerSessionRoutes(
       store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
       BotPolicy.load(store, session),
-      store.sessionGoal(id),
+      goalStore(store).sessionGoal(id),
       shared ? undefined : store.listLocalHandoffs(id),
     ])
     return {
@@ -598,6 +611,29 @@ export function registerSessionRoutes(
       .send(bytes)
   })
 
+  // A small still of a picture the session showed, for its sidebar row. The name never changes what it holds,
+  // so a browser keeps it. Videos have no still.
+  app.get<{ Params: { id: string; source: string; name: string } }>("/api/sessions/:id/thumbnails/:source/:name", async (request, reply) => {
+    const { id, source, name } = request.params
+    reply.header("cache-control", "private, no-store")
+    if (request.headers["sec-fetch-site"] === "cross-site") return reply.code(404).send()
+    let bytes: Buffer | undefined
+    if (source === "images" && GeneratedImageName.safeParse(name).success) {
+      bytes = await store.getImage(id, name)
+    } else if (source === "media" && SharedMediaName.safeParse(name).success) {
+      const media = await store.media.get(id, name)
+      const body = media?.mimeType.startsWith("image/") && await store.media.read(id, name, 0, media.size - 1)
+      if (body) bytes = Buffer.concat(await body.toArray())
+    }
+    const thumbnail = bytes && await sessionThumbnail(bytes)
+    if (!thumbnail) return reply.code(404).send()
+    return reply.type("image/webp")
+      .header("cache-control", "private, max-age=86400, immutable")
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .send(thumbnail)
+  })
+
   app.route<{ Params: { id: string; name: string } }>({
     method: ["GET", "HEAD"], url: "/api/sessions/:id/media/:name",
     async handler(request, reply) {
@@ -637,7 +673,7 @@ export function registerSessionRoutes(
     // A live goal is a standing commitment; deleting the session ends it silently.
     const { force } = request.query as { force?: string }
     if (force !== "true") {
-      const goal = await store.sessionGoal(id)
+      const goal = await goalStore(store).sessionGoal(id)
       if (goal && LIVE_GOAL_STATES.includes(goal.state)) {
         return reply.status(409).send({ error: `This session has a ${goal.state} goal. Cancel it first, or delete with ?force=true.` })
       }

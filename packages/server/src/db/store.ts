@@ -4,15 +4,16 @@ import { assertSnapshot } from "./snapshot.js"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
-import type { MemorySlice, SliceMethods, SliceOperation, StoreSlice } from "./slice.js"
+import { sessionScopedSlices, type AnyStoreSlice, type MemorySlice, type SliceMethods, type SliceOperation, type StoreSlice } from "./slice.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
-import type { Goal, GoalState } from "../runtime/goals.js"
 import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import {
   SandboxPluginSchema,
+  GeneratedImageName,
+  SharedMediaName,
   slackVisibleText,
   toolActivity,
   type Approval,
@@ -167,6 +168,12 @@ function sidebarActivity(kind: SessionEventKind, payload: Record<string, unknown
   if (kind === "user_message") return null
 }
 
+/** The picture or video a session last showed, which its sidebar row shows small. */
+function sidebarProof(kind: SessionEventKind, payload: Record<string, unknown>) {
+  if (kind === "generated_image" && GeneratedImageName.safeParse(payload.name).success) return `images/${payload.name}`
+  if (kind === "shared_file" && SharedMediaName.safeParse(payload.name).success) return `media/${payload.name}`
+}
+
 // Project only the authored event text. Run prompts can include private thread context.
 function sidebarMessage(kind: SessionEventKind, payload: Record<string, unknown>, options?: PreviewOptions) {
   if (kind !== "user_message" || !options?.userAuthored || typeof payload.text !== "string") return
@@ -240,12 +247,6 @@ export interface Store {
   saveWake(wake: SessionWake): Promise<void>
   removeWake(sessionId: string, id: string): Promise<void>
 
-  // Persistent goals, one per session, serialized with the owning session.
-  sessionGoal(sessionId: string): Promise<Goal | null>
-  saveGoal(goal: Goal): Promise<void>
-  removeGoal(sessionId: string): Promise<void>
-  listGoals(states: GoalState[]): Promise<Goal[]>
-
   // Sessions
   createSession(session: Session): Promise<Session>
   reuseBotChat(userId: string, botId: string, title: string): Promise<Session | null>
@@ -256,7 +257,8 @@ export interface Store {
   saveFolder(userId: string, name: string, id?: string): Promise<SessionFolder | null>
   deleteFolder(userId: string, id: string): Promise<boolean>
   moveSession(userId: string, id: string, folderId: string | null): Promise<boolean>
-  listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]>
+  /** `ids` narrows a sidebar list to those of the person's sessions, so a few rows are read without the rest. */
+  listSessions(userId?: string, options?: { sidebar: boolean; ids?: string[] }): Promise<Session[]>
   /**
    * Sessions `userId` has messaged or pinned but does not own, with their own pin: pinned first, then most recently updated.
    * The caller checks current access.
@@ -1233,29 +1235,6 @@ export class PostgresStore implements Store {
     await this.db.execute(sql`DELETE FROM session_wakeups WHERE id = ${id} AND session_id = ${sessionId}`)
   }
 
-  async sessionGoal(sessionId: string) {
-    const { rows } = await this.db.execute<{ payload: Goal }>(
-      sql`SELECT payload FROM session_goals WHERE session_id = ${sessionId}`)
-    return rows[0]?.payload ?? null
-  }
-
-  async saveGoal(goal: Goal) {
-    await this.db.execute(sql`INSERT INTO session_goals(session_id, state, payload)
-      VALUES (${goal.sessionId}, ${goal.state}, ${JSON.stringify(goal)}::jsonb)
-      ON CONFLICT (session_id) DO UPDATE SET state = excluded.state, payload = excluded.payload`)
-  }
-
-  async removeGoal(sessionId: string) {
-    await this.db.execute(sql`DELETE FROM session_goals WHERE session_id = ${sessionId}`)
-  }
-
-  async listGoals(states: GoalState[]) {
-    if (!states.length) return []
-    const { rows } = await this.db.execute<{ payload: Goal }>(
-      sql`SELECT payload FROM session_goals WHERE state IN (${sql.join(states.map(state => sql`${state}`), sql`, `)}) ORDER BY session_id`)
-    return rows.map(row => row.payload)
-  }
-
   async createSession(s: Session): Promise<Session> {
     if (!s.folderId) return this.insertSession(s)
     return this.db.transaction(async tx => {
@@ -1409,8 +1388,11 @@ export class PostgresStore implements Store {
     }))
   }
 
-  async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
-    if (userId && options?.sidebar) return this.sidebarSessions(eq(sessionsTable.userId, userId))
+  async listSessions(userId?: string, options?: { sidebar: boolean; ids?: string[] }): Promise<Session[]> {
+    if (userId && options?.sidebar) {
+      if (options.ids && !options.ids.length) return []
+      return this.sidebarSessions(options.ids ? and(eq(sessionsTable.userId, userId), inArray(sessionsTable.id, options.ids)) : eq(sessionsTable.userId, userId))
+    }
     const rows = userId
       ? await this.db
           .select()
@@ -1773,14 +1755,16 @@ export class PostgresStore implements Store {
     // The row is locked before it is read, so the label this write replaces is the one it is compared with.
     const doing = sidebarActivity(kind, payload)
     const changed = doing === undefined ? sql`` : sql`, activity = ${doing}, activity_run_id = ${doing === null ? null : runId}`
-    const notify = message ? sql`true`
+    const proof = sidebarProof(kind, payload)
+    const shown = proof ? sql`, proof = ${proof}` : sql``
+    const notify = message || proof ? sql`true`
       : doing === undefined ? sql`false` : sql`(SELECT was FROM next) IS DISTINCT FROM ${doing}::text`
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
       WITH next AS (
         UPDATE sessions s SET latest_event_seq = s.latest_event_seq + 1,
-          ${activity} updated_at = now() ${preview} ${changed}
+          ${activity} updated_at = now() ${preview} ${changed} ${shown}
         FROM (SELECT id, activity FROM sessions WHERE id = ${sessionId} FOR UPDATE) prior
         WHERE s.id = prior.id
         RETURNING s.latest_event_seq, s.user_id, prior.activity AS was
@@ -1925,6 +1909,16 @@ export class PostgresStore implements Store {
       `)
     }
     if (copied.rowCount && kinds.includes("shared_file")) await this.media.copy(this.db, source.id, targetId)
+    // The copy does not go through appendEvent, so the linked session's sidebar row gets its still here.
+    if (copied.rowCount && (kinds.includes("generated_image") || kinds.includes("shared_file"))) {
+      await this.db.execute(sql`
+        UPDATE sessions SET proof = (
+          SELECT CASE kind WHEN 'generated_image' THEN 'images/' ELSE 'media/' END || (payload->>'name') FROM session_events
+          WHERE session_id = ${targetId} AND kind IN ('generated_image', 'shared_file') AND payload->>'name' IS NOT NULL
+          ORDER BY seq DESC LIMIT 1
+        ) WHERE id = ${targetId}
+      `)
+    }
     if (copied.rowCount) await this.updateSession(targetId, { latestEventSeq: copied.rowCount })
   }
 
@@ -2629,11 +2623,15 @@ export class MemoryStore implements Store {
     callback()
   }
 
-  private readonly slices = new Map<{ memory(): MemorySlice }, MemorySlice>()
+  private readonly slices = new Map<AnyStoreSlice, MemorySlice>()
   // Restored fields of slices nothing has asked for yet. They are saved back unchanged.
   private detached: Record<string, unknown> = {}
 
   slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T {
+    return this.memorySlice(slice) as unknown as T
+  }
+
+  private memorySlice(slice: AnyStoreSlice): MemorySlice {
     let instance = this.slices.get(slice)
     if (!instance) {
       instance = slice.memory()
@@ -2648,7 +2646,7 @@ export class MemoryStore implements Store {
       this.slices.set(slice, instance)
       for (const name of Object.keys(saved ?? {})) delete this.detached[name]
     }
-    return instance as unknown as T
+    return instance
   }
 
   /** Called once for each new slice, before anything uses it. */
@@ -2685,7 +2683,6 @@ export class MemoryStore implements Store {
       sandboxPlugins: this.sandboxPlugins,
       webhooks: this.webhooks,
       wakes: this.wakes,
-      goals: this.goals,
       pullRequests: this.pullRequests,
       users: this.users,
       settings: this.settings,
@@ -2986,21 +2983,6 @@ export class MemoryStore implements Store {
     if (this.wakes.get(id)?.sessionId === sessionId) this.wakes.delete(id)
   }
 
-  private goals = new Map<string, Goal>()
-
-  async sessionGoal(sessionId: string) {
-    const goal = this.goals.get(sessionId)
-    return goal ? structuredClone(goal) : null
-  }
-
-  async saveGoal(goal: Goal) { this.goals.set(goal.sessionId, structuredClone(goal)) }
-
-  async removeGoal(sessionId: string) { this.goals.delete(sessionId) }
-
-  async listGoals(states: GoalState[]) {
-    return [...this.goals.values()].filter(goal => states.includes(goal.state)).map(goal => structuredClone(goal))
-  }
-
   async createSession(s: Session): Promise<Session> {
     if (s.folderId && this.folders.get(s.folderId)?.userId !== s.userId) s = { ...s, folderId: null }
     if (s.isBotChat) {
@@ -3031,8 +3013,9 @@ export class MemoryStore implements Store {
   async sessionExists(id: string): Promise<boolean> {
     return this.sessions.has(id)
   }
-  async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
-    const sessions = [...this.sessions.values()]
+  async listSessions(userId?: string, options?: { sidebar: boolean; ids?: string[] }): Promise<Session[]> {
+    const named = userId && options?.sidebar ? options.ids : undefined
+    const sessions = (named ? named.flatMap(id => this.sessions.get(id) ?? []) : [...this.sessions.values()])
       .filter((s) => !userId || s.userId === userId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     return userId && options?.sidebar ? this.sidebarSessions(sessions) : sessions
@@ -3131,8 +3114,17 @@ export class MemoryStore implements Store {
   }
   async deleteSession(id: string): Promise<boolean> {
     const existing = this.sessions.get(id)
+    // Every session-scoped slice is loaded, then told, before the store drops anything of its own. A slice that
+    // cannot load fails the delete with nothing changed, as a failed cascade aborts the transaction in Postgres:
+    // carrying on would leave its saved data for this session behind.
+    const scoped = sessionScopedSlices().map(slice => {
+      const loaded = this.memorySlice(slice)
+      // The type requires the hook. One built around the type is refused here, before anything is deleted.
+      if (!loaded.sessionDeleted) throw new Error(`Store slice ${slice.id} is session-scoped but cannot drop a deleted session's data.`)
+      return loaded.sessionDeleted.bind(loaded)
+    })
+    for (const sessionDeleted of scoped) sessionDeleted(id)
     for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
-    this.goals.delete(id)
     this.sidebarMessages.delete(id)
     for (const pins of this.memberPins.values()) pins.delete(id)
     this.events.delete(id)
@@ -3345,12 +3337,14 @@ export class MemoryStore implements Store {
     const doing = sidebarActivity(kind, payload)
     const changed = doing !== undefined && doing !== (session.activity ?? null)
     if (doing !== undefined) session.activity = doing
+    const proof = sidebarProof(kind, payload)
+    if (proof) session.proof = proof
     if (message) {
       this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
       session.needsYou = null
       session.nextSteps = null
     }
-    if (message || changed) this.notifyUserSessions(session.userId)
+    if (message || changed || proof) this.notifyUserSessions(session.userId)
     return evt
   }
   async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {
@@ -3384,7 +3378,9 @@ export class MemoryStore implements Store {
         payload = { ...payload, handoffCompleted: true }
       }
       transcript.push({ ...event, id: `${targetId}:${event.seq}`, sessionId: targetId, runId: null, seq, payload })
+      target.proof = sidebarProof(event.kind, payload) ?? target.proof
     }
+    if (target.proof) this.notifyUserSessions(target.userId)
   }
 
   async latestSwitch(sessionId: string) {

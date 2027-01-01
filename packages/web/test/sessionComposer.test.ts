@@ -8,7 +8,7 @@ import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import { ComposerDraft, useComposerDrafts } from "../src/components/composerDraft"
 import type { KanbanBoard } from "../src/components/KanbanBoard"
 import type { PersonalSessionDefaults } from "../src/components/PersonalSessionDefaults"
@@ -951,16 +951,23 @@ test("history that loads above a reader who scrolled up joins the conversation w
   // The conversation opens on its last event, an answer, before the reader's own messages have loaded.
   await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events.slice(39)).snapshot() })
   assert.deepEqual(shown(), ["Message 40."])
-  // The reader scrolls up. From here only a message they send may bring the view back down.
+  // The view gets a size and rests on the latest message, 600 tall at the end of 2000.
   const viewport = container.querySelector<HTMLElement>(".transcript")!
+  const scrolled = () => act(async () => { viewport.dispatchEvent(new (viewport.ownerDocument.defaultView!.Event)("scroll")) })
   let jumps = 0
+  let top = 1400
   Object.defineProperties(viewport, {
     scrollHeight: { value: 2000 }, clientHeight: { value: 600 },
     // Going to the latest message sets the full height. Holding the reader's place adds how far their row moved.
-    scrollTop: { get: () => 0, set: (top: number) => { if (top === 2000) jumps++ } },
+    scrollTop: { get: () => top, set: (next: number) => { if (next === 2000) jumps++ } },
   })
-  await act(async () => { viewport.dispatchEvent(new (viewport.ownerDocument.defaultView!.Event)("scroll")) })
+  await scrolled()
+  assert.equal(container.querySelector(".jump-to-latest"), null, "a view resting on the latest message is following it")
+  // The reader scrolls up. From here only a message they send may bring the view back down.
+  top = 0
+  await scrolled()
   assert.ok(container.querySelector(".jump-to-latest"), "the reader is away from the latest message")
+  assert.equal(jumps, 0, "scrolling up is not undone")
   await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot() })
   assert.deepEqual(shown(), events.map(event => event.payload.text))
   assert.equal(jumps, 0, "an earlier message of theirs is not one they just sent")
