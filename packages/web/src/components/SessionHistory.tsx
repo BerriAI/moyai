@@ -127,7 +127,9 @@ function rowTone(session: Session, now: number): RowTone {
 function toneAndLabel(session: Session, now: number, sent?: Date): { tone: RowTone; label: string } {
   const status = settledStatus(session)
   switch (status) {
-    case "allocating": case "running": return { tone: "working", label: "Working" }
+    case "allocating": return { tone: "working", label: "Working" }
+    // While it runs, the row says what the agent is doing right now instead of only that it is busy.
+    case "running": return { tone: "working", label: session.activity || "Working" }
     case "waiting_approval": return { tone: "attention", label: "Needs approval" }
     case "failed": return { tone: "failed", label: "Failed" }
     case "archived": return { tone: "quiet", label: "Archived" }
@@ -335,6 +337,8 @@ function ActionsMenu({ name, children, open: chosen, onOpenChange }: {
 
 /** How far a resting finger may drift before a hold counts as a scroll. */
 const HOLD_SLOP = 10
+/** How long a finger rests before the press is a hold for the row's actions, not a tap. */
+const HOLD_MS = 450
 
 /** Press and hold, or right-click, for a row's actions. iOS sends no contextmenu event, so a timer covers touch. */
 function useHold(open: () => void) {
@@ -348,7 +352,7 @@ function useHold(open: () => void) {
     fired.current = false
     stop()
     from.current = { x: touch.clientX, y: touch.clientY }
-    timer.current = window.setTimeout(() => { fired.current = true; open() }, 450)
+    timer.current = window.setTimeout(() => { fired.current = true; open() }, HOLD_MS)
   }
   const move = (event: React.TouchEvent) => {
     const touch = event.touches[0]
@@ -366,6 +370,12 @@ function useHold(open: () => void) {
     },
   }
 }
+
+/**
+ * Told when a press on a session's row is about to open it, and when that press is called off, so the session
+ * can load ahead of the click. The app sets it while it is mounted.
+ */
+export const sessionPress: { current: { start: (id: string) => void; cancel: (id: string) => void } | null } = { current: null }
 
 const unseenDot = <span className="session-unseen" role="img" aria-label="Unread update" />
 
@@ -409,8 +419,16 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
   const phone = usePhone()
   const [menuOpen, setMenuOpen] = React.useState(false)
   const { held, ...touch } = useHold(() => setMenuOpen(true))
+  // A mouse press is already a choice. A finger may be starting a scroll or a hold, so a touch counts once it lifts as a tap.
+  const pressedAt = React.useRef(0)
   return <div className="sidebar-session" data-tone={tone}>
     <button className="sidebar-session-link" {...(phone && touch)} onClick={() => { if (!held()) onOpen(session.id) }}
+      onPointerDown={event => {
+        pressedAt.current = event.timeStamp
+        if (event.pointerType === "mouse" && event.button === 0) sessionPress.current?.start(session.id)
+      }}
+      onPointerUp={event => { if (event.pointerType !== "mouse" && event.timeStamp - pressedAt.current < HOLD_MS) sessionPress.current?.start(session.id) }}
+      onPointerCancel={() => sessionPress.current?.cancel(session.id)}
       aria-current={selected === session.id ? "page" : undefined}
       title={[session.title, needsYou(session) && session.needsYou, preview, sessionStatus[session.status], day, clock].filter(Boolean).join(" · ")}>
       <span className="sidebar-session-heading">
