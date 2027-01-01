@@ -16,3 +16,11 @@ export const chatSurfaces: Record<ChatSurfaceId, AgentChatDefinition> = {
 export function chatReplyStyle(kind: string, context: ReplyContext): string[] {
   return chatSurfaces[kind as ChatSurfaceId]?.replyStyle(context) ?? []
 }
+
+/** The continuation of whichever surface started the turn, if any did. */
+export async function chatContinuation(...args: Parameters<NonNullable<AgentChatDefinition["continuation"]>>) {
+  for (const surface of Object.values(chatSurfaces)) {
+    const continuation = await surface.continuation?.(...args)
+    if (continuation) return continuation
+  }
+}
