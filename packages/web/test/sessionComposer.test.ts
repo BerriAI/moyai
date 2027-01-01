@@ -616,6 +616,142 @@ test("an attachment chip opens rendered Markdown and switches to the source", as
   assert.ok(container.querySelector(".artifact-panel-slot:not([hidden]) .artifact-panel"))
 })
 
+test("a shared video fetches nothing until it is within a screen of the view, and taking its size moves no one's place", async t => {
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const near: { node: Element; options?: IntersectionObserverInit; notify: (entries: object[]) => void }[] = []
+  const sized: { node: Element; notify: () => void; watching: boolean }[] = []
+  Object.assign(globalThis, {
+    ResizeObserver: class {
+      private entries: typeof sized = []
+      constructor(private notify: () => void) {}
+      observe(node: Element) { const entry = { node, notify: this.notify, watching: true }; this.entries.push(entry); sized.push(entry) }
+      disconnect() { for (const entry of this.entries) entry.watching = false }
+    },
+    IntersectionObserver: class {
+      constructor(private notify: (entries: object[]) => void, private options?: IntersectionObserverInit) {}
+      observe(node: Element) { near.push({ node, options: this.options, notify: this.notify }) }
+      disconnect() {}
+    },
+  })
+  t.after(() => { Reflect.deleteProperty(globalThis, "ResizeObserver"); Reflect.deleteProperty(globalThis, "IntersectionObserver") })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "shared-video", userId: "alex", title: "Demo", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const files = Array.from({ length: 8 }, () => ({ name: `${crypto.randomUUID()}.mp4`, kind: "video", mimeType: "video/mp4", size: 2048, filename: "demo.mp4" }))
+  const events: SessionEvent[] = [
+    ...files.map((file, index): SessionEvent => ({ id: `shown-${index}`, sessionId: session.id, runId: "run", seq: index + 1, createdAt: now, kind: "shared_file", payload: file })),
+    { id: "answer", sessionId: session.id, runId: "run", seq: 9, createdAt: now, kind: "assistant_message", payload: { text: "Here they are." } },
+  ]
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot() })
+  const videos = [...container.querySelectorAll<HTMLVideoElement>(".transcript video")]
+  assert.deepEqual(videos.map(video => video.getAttribute("src")), files.map(file => `/api/sessions/shared-video/media/${file.name}`))
+  assert.deepEqual(videos.map(video => video.getAttribute("preload")), files.map(() => "none"))
+  const region = container.querySelector<HTMLElement>(".transcript")!
+  region.getBoundingClientRect = () => ({ top: 0 }) as DOMRect
+  // A region 400px tall over 1300px of conversation rests on the latest message at 900.
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 400 })
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  let top = 0
+  Object.defineProperty(region, "scrollTop", { configurable: true, get: () => top,
+    set: (value: number) => { top = Math.max(0, Math.min(value, region.scrollHeight - region.clientHeight)) } })
+  const scrollTo = async (top: number) => {
+    region.scrollTop = top
+    await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
+  }
+  /** Brings a video near at one height, then gives it its real size at another. */
+  const load = async (video: HTMLVideoElement, top: number, before: number, after: number, arrive = async () => {}) => {
+    let box = { top, height: before }
+    video.getBoundingClientRect = () => box as DOMRect
+    // The conversation scrolls inside its own region, so nearness is judged against that region, a screen either way.
+    const watch = near.find(entry => entry.node === video)!
+    assert.equal(watch.options?.root, region)
+    assert.equal(watch.options?.rootMargin, "100% 0px")
+    await act(async () => watch.notify([{ isIntersecting: false }]))
+    assert.equal(video.getAttribute("preload"), "none")
+    await act(async () => watch.notify([{ isIntersecting: true }]))
+    assert.equal(video.getAttribute("preload"), "metadata")
+    const size = sized.find(entry => entry.node === video)!
+    await act(async () => size.notify())
+    await arrive()
+    Object.defineProperty(video, "readyState", { configurable: true, value: 1 })
+    box = { top, height: after }
+    await act(async () => size.notify())
+    return size
+  }
+
+  // The view starts out resting on the latest message.
+  await scrollTo(900)
+  // A video that cannot be played gives way to a short notice. Above a reader, the view follows by what that took away.
+  await scrollTo(500)
+  videos[6].closest("figure")!.getBoundingClientRect = () => ({ top: -300, height: 250 }) as DOMRect
+  window.HTMLSpanElement.prototype.getBoundingClientRect = () => ({ top: -300, height: 20 }) as DOMRect
+  await act(async () => { videos[6].dispatchEvent(new window.Event("error")) })
+  Reflect.deleteProperty(window.HTMLSpanElement.prototype, "getBoundingClientRect")
+  assert.match(container.querySelector(".transcript-body")!.textContent!, /Video unavailable/)
+  assert.equal(region.scrollTop, 270)
+  // Above a reader who has scrolled up, the view follows by as much as the video grew, since this page has no
+  // scroll anchoring of its own. It is told once.
+  await scrollTo(100)
+  const first = await load(videos[0], -300, 150, 205)
+  assert.equal(region.scrollTop, 155)
+  assert.equal(first.watching, false)
+  // A reader a little above the end is still reading, even when a shorter video brings the end within reach.
+  await scrollTo(800)
+  await load(videos[1], -300, 150, 115, async () => { Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1210 }) })
+  assert.equal(region.scrollTop, 765)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  // On screen it moves nothing above the reader, and neither does one that reaches into the view from above.
+  await load(videos[2], 40, 150, 260)
+  assert.equal(region.scrollTop, 765)
+  await load(videos[7], -100, 150, 205)
+  assert.equal(region.scrollTop, 765)
+  // Its size can arrive while the conversation is hidden. The place is kept when it is drawn again.
+  await scrollTo(300)
+  const hidden = await load(videos[3], -300, 150, 0)
+  assert.equal(region.scrollTop, 300)
+  assert.equal(hidden.watching, true)
+  videos[3].getBoundingClientRect = () => ({ top: -300, height: 205 }) as DOMRect
+  await act(async () => hidden.notify())
+  assert.equal(region.scrollTop, 355)
+  // A view resting on the latest message stays there, whichever way the video changed.
+  await scrollTo(900)
+  region.scrollTop = 700
+  await load(videos[4], -300, 150, 60)
+  assert.equal(region.scrollTop, 900)
+  // That holds for a video first measured while hidden, whose earlier height is not known.
+  region.scrollTop = 700
+  await load(videos[5], -300, 0, 205)
+  assert.equal(region.scrollTop, 900)
+  // A video on screen is followed the moment its size arrives, ahead of any scroll event, unless the conversation is hidden.
+  region.scrollTop = 700
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 900)
+  // The page can grow under a resting view before a scroll event on its way is read. The view is short of the
+  // end then, but no higher than it was put, so the reader has not moved up and it is still followed.
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1355 })
+  await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 955)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  // A scroll event from a hidden conversation, which has no height, says nothing about where the reader is.
+  await scrollTo(300)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 0 })
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 0 })
+  await scrollTo(0)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 400 })
+  region.scrollTop = 300
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 300)
+  await scrollTo(900)
+  region.scrollTop = 700
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 0 })
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 700)
+})
+
 test("artifact links in the conversation open the viewer beside it", async t => {
   const [own, other] = [crypto.randomUUID(), crypto.randomUUID()]
   t.mock.method(globalThis, "fetch", async (input: string) => {

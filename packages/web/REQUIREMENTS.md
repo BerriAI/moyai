@@ -66,6 +66,12 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - An answer fetched this early is used once, only if it succeeded and was requested under 30 seconds ago. A refusal or failure is asked again by the app, so sign-in, SSO redirects and session expiry behave as they do for a request made late. Showing the sign-in, setup or error screen, or leaving the page, discards the rest.
 - The first session list to arrive is shown. A refresh the session stream asks for while that list is still loading runs after it, not alongside it, or after 10 seconds if the list has not arrived.
 
+## Videos in a conversation
+
+- A video shared in the conversation downloads nothing until it is within a screen of the view, so videos far up in the history do not load when the session opens.
+- A video that takes its real height once it loads does not move a view resting on the latest message, nor the place of a reader who has scrolled up, including when its size arrived while the conversation was hidden.
+- A view resting on the latest message keeps following it when the page grows under it. The reader counts as having scrolled up only once the view has moved up from where it rested.
+
 ## Opening a session
 
 - The composer can be written in as soon as it is drawn. Where skills are on, the mention editor is fetched while the session loads. If it is still on its way, a plain box of the same height takes the words, and the editor takes them over when it arrives, with the caret at their end if the box was being typed in. Drawing a long history does not hold the editor back.
