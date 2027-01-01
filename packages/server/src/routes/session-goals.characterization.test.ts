@@ -269,9 +269,9 @@ describe("session goals: reporting with goal_update", () => {
     const locked = { error: "Only the scheduled verification turn can update this claim. Finish your turn and wait for verification." }
     assert.deepEqual(await f.mcp.refused(run, "goal_update", { status: "done", note: "really", criteria: EVIDENCE }), locked)
     assert.deepEqual(await f.mcp.refused(run, "goal_update", { status: "continue", note: "never mind" }), locked)
-    await endTurn(f.server, run)
 
-    const [verifier] = await deliverDueWakes(f.server, session.id, new Date(Date.now() + 1000))
+    // The claiming turn ends, and the verification turn is delivered.
+    const [verifier] = await deliverDueWakes(f.server, session.id, new Date(Date.now() + 1000), () => endTurn(f.server, run))
     assert.ok(verifier, "the verification turn is queued")
     assert.match(verifier.prompt, /Independent verification of this session's persistent goal\./)
     assert.equal(await f.check(session.id), undefined, "delivering the check consumes it")
@@ -316,8 +316,7 @@ describe("session goals: reporting with goal_update", () => {
     const { session, run } = await f.start()
     await f.mcp.ok(run, "goal_create", GOAL)
     await f.mcp.ok(run, "goal_update", { status: "done", note: "everything passes", criteria: EVIDENCE })
-    await endTurn(f.server, run)
-    const [verifier] = await deliverDueWakes(f.server, session.id, new Date(Date.now() + 1000))
+    const [verifier] = await deliverDueWakes(f.server, session.id, new Date(Date.now() + 1000), () => endTurn(f.server, run))
 
     const rejected = await f.mcp.ok(verifier.id, "goal_update", {
       status: "continue", note: "main went red again", criteria: [{ index: 1, status: "failed", evidence: "run 814 failed" }],
@@ -621,9 +620,12 @@ describe("session goals: budgets and the watchdog", () => {
     assert.equal(await f.check(session.id), undefined)
 
     // The owner's resume clears the notice and starts the count again.
-    const resumed = (await f.control(session.id, "resume")).json().goal as SessionGoal
+    let resumed!: SessionGoal
+    const [retry] = await deliverDueWakes(f.server, session.id, new Date(Date.now() + 5000), async () => {
+      resumed = (await f.control(session.id, "resume")).json().goal
+    })
     assert.deepEqual([resumed.state, resumed.note, resumed.ticks], ["active", "working", 5])
-    const [retry] = await deliverDueWakes(f.server, session.id, new Date(Date.parse(resumed.updatedAt) + 1000))
+    assert.ok(retry, "the resumed goal's check is delivered")
     await endTurn(f.server, retry.id)
     await sweep(new Date(at.getTime() + GRACE))
     assert.deepEqual([(await f.page(session.id))!.state, (await f.page(session.id))!.ticks], ["active", 6], "one more miss re-arms instead of pausing")

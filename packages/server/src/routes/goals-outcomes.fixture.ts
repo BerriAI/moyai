@@ -23,9 +23,13 @@ export const OWNER = "user-dev"
 type ServerDeps = NonNullable<Parameters<typeof createServer>[0]>
 export type TestServer = Awaited<ReturnType<typeof createServer>>
 
-/** A dev-auth server whose every request is the owner's. Pass `localDataDir` or `databaseUrl` to pick the backend. */
-export function testServer(deps: Pick<ServerDeps, "localDataDir"> & { databaseUrl?: string; secret?: string } = {}) {
-  return createServer({
+/**
+ * A dev-auth server whose every request is the owner's. Pass `localDataDir` or
+ * `databaseUrl` to pick the backend. Turns the server queues are never started:
+ * there is no sandbox to run them in, so a test plays the turn itself.
+ */
+export async function testServer(deps: Pick<ServerDeps, "localDataDir"> & { databaseUrl?: string; secret?: string } = {}) {
+  const server = await createServer({
     config: loadConfig({
       MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_AUTH_MODE: "dev",
@@ -37,6 +41,10 @@ export function testServer(deps: Pick<ServerDeps, "localDataDir"> & { databaseUr
     ...(deps.localDataDir && { localDataDir: deps.localDataDir }),
     sandboxes: new WarmEndpointPoolProvider([]),
   })
+  // The server's own wake poller runs beside the tests. Whoever delivers a due
+  // check, the turn it queues stays queued for the test to play.
+  Object.assign(server.orchestrator, { dispatchTaskFollowup() {} })
+  return server
 }
 
 export function bot(patch: Partial<Bot> = {}): Bot {
@@ -80,12 +88,17 @@ export async function endTurn({ store }: Pick<TestServer, "store">, runId: strin
 }
 
 /**
- * Delivers every timer due at `at` the way the wake poller does, without
- * starting a sandbox. Returns the turns it queued, oldest first.
+ * Delivers every timer due at `at` the way the wake poller does, and returns
+ * the turns that were queued, oldest first, now running. `first` is the step
+ * that makes a check deliverable, such as ending the turn in front of it or
+ * the owner's resume. It runs after the existing turns are noted, so a check
+ * the server's own poller delivers in between is still counted.
  */
-export async function deliverDueWakes({ orchestrator, store }: Pick<TestServer, "orchestrator" | "store">, sessionId: string, at: Date) {
+export async function deliverDueWakes(
+  { orchestrator, store }: Pick<TestServer, "orchestrator" | "store">, sessionId: string, at: Date, first?: () => Promise<unknown>,
+) {
   const before = new Set((await store.listRuns(sessionId)).map(run => run.id))
-  Object.assign(orchestrator, { dispatchTaskFollowup() {} })
+  await first?.()
   await orchestrator.wakes.tick(at)
   const queued = (await store.listRuns(sessionId)).filter(run => !before.has(run.id)).reverse()
   for (const run of queued) assert.equal(run.status, "queued")

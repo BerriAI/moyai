@@ -430,8 +430,10 @@ describe("outcomes: the bot's tools", () => {
     const f = await fixture(t)
     const outcome = await f.create("Grow downloads")
     const chat = await f.botChat()
+    // Counts land on a calendar day: hold the clock at noon so midnight cannot fall between two of them.
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-06-15T12:00:00Z") })
     await f.mcp.ok(chat.run, "define_metric", metric({ kind: "count", isPrimary: true }))
-    await f.mcp.ok(chat.run, "count_metric", { key: "pr-1" })
+    assert.deepEqual(await f.mcp.ok(chat.run, "count_metric", { key: "pr-1" }), { counted: true, day: "2026-06-15", today: 1 })
     const before = (await f.detail(outcome.id)).data
 
     const none = { error: "This session isn't working on an outcome. Pass outcomeId, or call list_outcomes." }
@@ -449,7 +451,7 @@ describe("outcomes: the bot's tools", () => {
     assert.deepEqual((await f.detail(outcome.id)).data, before, "nothing was written while it was not active")
 
     await f.api("PATCH", `/${outcome.id}`, { state: "active" })
-    assert.deepEqual(await f.mcp.ok(chat.run, "count_metric", { key: "pr-2" }), { counted: true, day: before.metrics[0].points[0].date, today: 2 })
+    assert.deepEqual(await f.mcp.ok(chat.run, "count_metric", { key: "pr-2" }), { counted: true, day: "2026-06-15", today: 2 })
   })
 
   it("list_outcomes gives the owner's sessions the same summaries the list route does", async t => {
