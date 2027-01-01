@@ -818,13 +818,15 @@ export class SlackWorkspace extends AgentChatSurface {
     }
     // The thread is ready, so a slow name may hold it up only briefly.
     const name = channelName && await Promise.race([channelName, delay(750)])
+    // The room check is Slack I/O too, so its answer is in hand before the last access check.
+    const shared = await base()
     // A reconnect, unlink or team change during Slack I/O invalidates the result.
     const conversation = managedBotId ? managedConversation(managedBotId, channel, threadTs) : `${channel}:${threadTs}`
     if ((await this.current())?.installation !== installation ||
         !await this.messages.ownsConversation(installation, senderId, conversation, session)) {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
-    return { ...await base(), ...(name && { channelName: name }), threadTs, messages: page.messages, nextCursor: page.nextCursor,
+    return { ...shared, ...(name && { channelName: name }), threadTs, messages: page.messages, nextCursor: page.nextCursor,
       ...(Object.keys(users).length ? { users } : {}), ...(Object.keys(avatars).length ? { avatars } : {}) }
   }
 

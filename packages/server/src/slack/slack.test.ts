@@ -4030,6 +4030,39 @@ test("opening a Slack thread checks the room beside the read and asks for each p
   assert.equal(again.people, 0)
 })
 
+test("a Slack thread is not returned when its owner unlinks while the room check is still out", async t => {
+  const { send, signIn, link, workspace, starts } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await send(slackEvent("run checks", "channel", "U2", { ts: "1700.100" }))
+  const id = starts[0].sessionId
+  let members = 0
+  let room!: () => void
+  const asked = new Promise<void>(resolve => {
+    t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+      if (method === "conversations.info") {
+        return { ok: true, channel: { id: body.channel, name: "release", is_member: true, is_channel: true, is_archived: false,
+          is_private: false, context_team_id: "T1" } }
+      }
+      // The reader's own membership answers at once. The room's members, asked for after its details, stay out.
+      if (method === "conversations.members" && ++members === 2) {
+        resolve()
+        await new Promise<void>(release => { room = release })
+      }
+      if (method === "conversations.members") return { ok: true, members: ["U2"] }
+      return { ok: true, messages: [{ ts: "1700.100", user: "U2", text: "run checks" }] }
+    })
+  })
+  const reading = workspace.sessionThread(user, id)
+  await asked
+  // The replies are read and every other check has passed by now.
+  for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve))
+  await send(slackEvent("unlink"))
+  room()
+  await assert.rejects(reading, /not found/)
+})
+
 test("a late mention retains recent context across long history without exposing the execution suffix", async t => {
   const { send, signIn, link, workspace, starts } = await setup()
   t.after(() => workspace.close())
