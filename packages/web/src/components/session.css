@@ -253,12 +253,13 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .approval-menu small { color: var(--ui-muted); font-size: 12px; }
 
 /* A queued prompt keeps its state and Send now in the gap below it, so that gap grows to hold a real button. */
-.user-message:has(> .queue-badge) { margin-block-end: 26px; }
+:is(.user-message, .shared-message):has(> .queue-badge) { margin-block-end: 26px; }
 .queue-badge {
   position: absolute; inset-inline-end: 0; inset-block-start: calc(100% + 6px);
   display: inline-flex; align-items: center; gap: 8px;
   font-size: 12px; line-height: 16px; color: var(--ui-muted); white-space: nowrap; font-variant-numeric: tabular-nums;
 }
+.shared-message > .queue-badge { inset-inline: 0 auto; }
 .queue-state { display: inline-flex; align-items: center; gap: 5px; }
 .queue-badge .send-now-action { position: relative; min-height: 24px; color: var(--ui-foreground); }
 /* The chip stays small; its touch area does not. */
