@@ -76,10 +76,13 @@ export function findingsIn(file: string, source: string): Finding[] {
         if (!rule.allowed(Number(number[1]), unit)) findings.push({ file, line, rule: rule.name, text, use: rule.use })
       }
     }
-    if (/#[0-9a-f]{3,8}\b|(?<![\w-])(?:rgba?|hsla?|hwb|lab|lch|oklch|oklab|color)\(/i.test(raw.replace(/url\([^)]*\)/g, ""))
-      || (paints.test(property) && named.test(value.replace(/url\([^)]*\)|"[^"]*"|'[^']*'/g, "")))) {
-      findings.push({ file, line, rule: "colour", text, use: colourUse })
-    }
+    // One finding for each fixed colour, so a shadow or gradient that already has one cannot quietly gain another.
+    const bare = raw.replace(/url\([^)]*\)|"[^"]*"|'[^']*'/g, "")
+    let colours = [...bare.matchAll(/#[0-9a-f]{3,8}\b|(?<![\w-])(?:rgba?|hsla?|hwb|lab|lch|oklch|oklab|color)\(/gi)].length
+    if (paints.test(property)) colours += [...withoutFunctions(bare).matchAll(new RegExp(named.source, "gi"))].length
+    for (let count = 0; count < colours; count++) findings.push({ file, line, rule: "colour", text, use: colourUse })
+    // `bold` is 700 and the relative words depend on the parent: neither is a step.
+    if (property === "font-weight" && /(?<![\w-])(?:bold|bolder|lighter)(?![\w-])/.test(value)) findings.push({ file, line, rule: weight.name, text, use: weight.use })
   }
   return findings
 }
@@ -128,6 +131,8 @@ test("the scale check reads a stylesheet the way it is written", () => {
   assert.deepEqual(found(".a { animation: appear 140ms ease-out; }"), ["duration"])
   assert.deepEqual(found(".a { animation: appear 160ms var(--ui-ease-out); animation: spin 1s linear infinite; }"), [])
   assert.deepEqual(found(".a { background: white; border: 1px solid lightgray; color: lch(50% 40 20); }"), ["colour", "colour", "colour"])
+  assert.deepEqual(found(".a { box-shadow: 0 1px 2px #0003, 0 0 0 1px rgb(0 0 0 / .2); }"), ["colour", "colour"])
+  assert.deepEqual(found(".a { font-weight: bold; } .b { font-weight: normal; }"), ["font-weight"])
   assert.deepEqual(found(".a { white-space: nowrap; color: transparent; fill: currentColor; background: color-mix(in srgb, var(--ui-accent) 8%, transparent); }"), [])
 })
 

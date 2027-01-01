@@ -61,7 +61,7 @@
   },
   "src/components/effort-select.css": {
     "space": 2,
-    "colour": 5
+    "colour": 6
   },
   "src/components/gateway-models.css": {
     "colour": 3,
@@ -135,7 +135,7 @@
     "radius": 11,
     "font-weight": 13,
     "font-size": 4,
-    "colour": 3
+    "colour": 4
   },
   "src/components/settings.css": {
     "space": 32,
