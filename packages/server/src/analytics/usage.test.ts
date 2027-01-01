@@ -502,6 +502,26 @@ describe("UsageAnalyticsService", () => {
   })
 })
 
+describe("UsageAnalyticsService gateway reads", () => {
+  it("reads every session at once only when no filter narrows the workspace view", async () => {
+    const store = await seedAnalyticsFixture()
+    const admin = { id: "user-admin", email: "admin@example.com", name: "Alice Admin", role: "admin" as const, teamId: "team-core" }
+    const asked: Array<boolean | undefined> = []
+    const service = new UsageAnalyticsService(store, {
+      async fetchSpend(params) {
+        asked.push(params.allSessions)
+        return { source: "litellm", entries: [] }
+      },
+    }, () => NOW)
+
+    await service.getUsage(admin, { days: 7, scope: "all", refresh: false })
+    await service.getUsage(admin, { days: 7, scope: "all", feature: "automations", refresh: false })
+    await service.getUsage(admin, { days: 7, scope: "mine", refresh: false })
+
+    assert.deepEqual(asked, [true, false, false])
+  })
+})
+
 describe("GatewaySpendClient", () => {
   it("reads spend from LiteLLM daily tag rollups and attributes it per session", async () => {
     const paths: string[] = []
@@ -777,6 +797,164 @@ describe("GatewaySpendClient", () => {
 
     assert.equal(result.source, "unavailable")
     assert.equal(result.entries.length, 0)
+  })
+})
+
+describe("GatewaySpendClient all-session rollups", () => {
+  // Stands in for LiteLLM: the `moyai` tag's model totals, every tag's daily spend when no tag is named, and
+  // a named session's spend otherwise.
+  async function withGateway(
+    run: (client: GatewaySpendClient, requests: URLSearchParams[]) => Promise<void>,
+    options: { failUnfiltered?: () => boolean } = {},
+  ) {
+    const requests: URLSearchParams[] = []
+    const sessionSpend: Record<string, number> = { "sess-a": 4, "sess-b": 2, "sess-gone": 1 }
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1")
+      requests.push(url.searchParams)
+      const tags = url.searchParams.get("tags")?.split(",")
+      if (!tags && options.failUnfiltered?.()) {
+        res.writeHead(500).end()
+        return
+      }
+      res.writeHead(200, { "content-type": "application/json" })
+      const inRange = url.searchParams.get("start_date")! <= "2026-04-14" && "2026-04-14" <= url.searchParams.get("end_date")!
+      if (!inRange) {
+        res.end(JSON.stringify({ results: [] }))
+        return
+      }
+      if (tags?.includes("moyai")) {
+        res.end(JSON.stringify({ results: [{ date: "2026-04-14", breakdown: { model_groups: {
+          "anthropic/claude-opus-5-5": { metrics: { spend: 8, prompt_tokens: 800, completion_tokens: 200 } },
+          "openai/gpt-5.4": { metrics: { spend: 2, prompt_tokens: 150, completion_tokens: 50 } },
+        } } }] }))
+        return
+      }
+      const named = tags?.map(tag => tag.slice("moyai-session:".length)) ?? Object.keys(sessionSpend)
+      const entities = Object.fromEntries(named.filter(id => id in sessionSpend).map(id => [
+        `moyai-session:${id}`, { metrics: { spend: sessionSpend[id], prompt_tokens: sessionSpend[id] * 75, completion_tokens: sessionSpend[id] * 25 } },
+      ]))
+      const spend = named.reduce((sum, id) => sum + (sessionSpend[id] ?? 0), 0)
+      res.end(JSON.stringify({ results: [{ date: "2026-04-14", breakdown: {
+        // Without a tag filter the gateway also returns tags that are not sessions.
+        entities: tags ? entities : { ...entities, moyai: { metrics: { spend: 10 } }, "User-Agent: curl": { metrics: { spend: 99 } } },
+        model_groups: { "anthropic/claude-opus-5-5": { metrics: { spend: tags ? spend : 999, prompt_tokens: spend * 75, completion_tokens: spend * 25 } } },
+      } }] }))
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      await run(new GatewaySpendClient(loadConfig({ LITELLM_API_BASE: `http://127.0.0.1:${port}/v1` })), requests)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  }
+
+  const spendOf = (result: { entries: Array<{ sessionId: string | null; spendUsd: number }> }, sessionId: string | null) =>
+    result.entries.filter(entry => entry.sessionId === sessionId).reduce((sum, entry) => sum + entry.spendUsd, 0)
+  const range = { startDate: "2026-04-09", endDate: "2026-04-15" }
+
+  it("reads every session in one request per week and matches the spend of naming each session", async () => {
+    await withGateway(async (client, requests) => {
+      const all = await client.fetchSpend({ ...range, sessionIds: ["sess-a", "sess-b"], allSessions: true })
+
+      assert.equal(all.source, "litellm")
+      assert.deepEqual(requests.map(query => query.get("tags")).sort(), ["moyai", null])
+      assert.equal(spendOf(all, "sess-a"), 4)
+      assert.equal(spendOf(all, "sess-b"), 2)
+      // A session that was not asked for, such as a deleted one, stays in the workspace total.
+      assert.equal(spendOf(all, "sess-gone"), 0)
+      assert.equal(spendOf(all, null), 4)
+      assert.equal(all.entries.reduce((sum, entry) => sum + entry.totalTokens, 0), 1200)
+      assert.deepEqual(all.sessionModels?.map(row => [row.model, row.spendUsd]), [["anthropic/claude-opus-5-5", 8], ["openai/gpt-5.4", 2]])
+
+      const named = await client.fetchSpend({ ...range, sessionIds: ["sess-a", "sess-b"] })
+      for (const sessionId of ["sess-a", "sess-b", null]) assert.equal(spendOf(all, sessionId), spendOf(named, sessionId))
+      const total = (result: typeof all) => result.entries.reduce((sum, entry) => sum + entry.spendUsd, 0)
+      assert.equal(total(all), total(named))
+    })
+  })
+
+  it("serves a different set of sessions from the same cached rollup", async () => {
+    await withGateway(async (client, requests) => {
+      await client.fetchSpend({ ...range, sessionIds: ["sess-a"], allSessions: true })
+      requests.length = 0
+      const result = await client.fetchSpend({ ...range, sessionIds: ["sess-a", "sess-b", "sess-new"], allSessions: true })
+
+      assert.equal(requests.length, 0, "a new session must not cause another gateway read")
+      assert.equal(spendOf(result, "sess-b"), 2)
+      assert.equal(spendOf(result, null), 4)
+    })
+  })
+
+  it("asks once per week of the range however many sessions there are", async () => {
+    await withGateway(async (client, requests) => {
+      const sessionIds = Array.from({ length: 5000 }, (_, i) => `sess-${i}`)
+      await client.fetchSpend({ startDate: "2026-02-15", endDate: "2026-04-15", sessionIds, allSessions: true })
+
+      const unfiltered = requests.filter(query => !query.has("tags"))
+      assert.equal(requests.length - unfiltered.length, 1)
+      assert.equal(unfiltered.length, 9)
+      const days = unfiltered.map(query => [query.get("start_date")!, query.get("end_date")!]).sort()
+      assert.deepEqual(days[0], ["2026-02-15", "2026-02-21"])
+      assert.deepEqual(days.at(-1), ["2026-04-12", "2026-04-15"])
+      for (let i = 1; i < days.length; i++) assert.ok(days[i][0] > days[i - 1][1], "weeks must not overlap")
+    })
+  })
+
+  it("names the sessions when the gateway cannot list every tag, and does not retry on each load", async () => {
+    let failing = true
+    await withGateway(async (client, requests) => {
+      const first = await client.fetchSpend({ ...range, sessionIds: ["sess-a", "sess-b"], allSessions: true })
+      assert.equal(first.source, "litellm")
+      assert.equal(spendOf(first, "sess-a"), 4)
+      assert.equal(spendOf(first, null), 4)
+
+      failing = false
+      requests.length = 0
+      const other = await client.fetchSpend({ ...range, sessionIds: ["sess-b"], allSessions: true })
+      assert.ok(requests.every(query => query.has("tags")), "the failed request is not repeated straight away")
+      // The first result named two sessions, so it must not be served for a different set.
+      assert.equal(spendOf(other, "sess-a"), 0)
+      assert.equal(spendOf(other, null), 8)
+    }, { failUnfiltered: () => failing })
+  })
+
+  it("keeps serving the cached rollup after a refresh of it fails", async t => {
+    let failing = false
+    await withGateway(async (client, requests) => {
+      const params = { ...range, sessionIds: ["sess-a", "sess-b"], allSessions: true }
+      await client.fetchSpend(params)
+
+      failing = true
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * 60_000 })
+      await client.fetchSpend(params)
+      // Let the background refresh (two more requests) fail before the next load.
+      while (requests.length < 4) await new Promise(resolve => setImmediate(resolve))
+      await new Promise(resolve => setTimeout(resolve, 50))
+      requests.length = 0
+      const result = await client.fetchSpend(params)
+
+      assert.equal(requests.length, 0, "the cached rollup is served without naming the sessions")
+      assert.equal(spendOf(result, "sess-a"), 4)
+      assert.equal(spendOf(result, null), 4)
+    }, { failUnfiltered: () => failing })
+  })
+
+  it("gives overlapping loads their own sessions when the gateway cannot list every tag", async () => {
+    await withGateway(async client => {
+      const [both, one] = await Promise.all([
+        client.fetchSpend({ ...range, sessionIds: ["sess-a", "sess-b"], allSessions: true }),
+        client.fetchSpend({ ...range, sessionIds: ["sess-b"], allSessions: true }),
+      ])
+
+      assert.equal(spendOf(both, "sess-a"), 4)
+      assert.equal(spendOf(both, null), 4)
+      assert.equal(spendOf(one, "sess-a"), 0)
+      assert.equal(spendOf(one, "sess-b"), 2)
+      assert.equal(spendOf(one, null), 8)
+    }, { failUnfiltered: () => true })
   })
 })
 
