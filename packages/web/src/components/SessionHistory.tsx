@@ -265,10 +265,23 @@ type Actions = {
   onAction(action: OrganizationAction): void
 }
 
-function ActionsMenu({ name, children, open, onOpenChange }: {
+function ActionsMenu({ name, children, open: chosen, onOpenChange }: {
   name: string; children: React.ReactNode; open?: boolean; onOpenChange?(open: boolean): void
 }) {
-  return <DropdownMenu.Root open={open} onOpenChange={onOpenChange}>
+  const [own, setOwn] = React.useState(false)
+  const open = chosen ?? own
+  const change = onOpenChange ?? setOwn
+  // Every row has a menu and few are ever opened, so a row starts with only the button. The menu itself is built on first use.
+  const [used, setUsed] = React.useState(open)
+  if (open && !used) setUsed(true)
+  if (!used) return <button type="button" className="session-actions" aria-haspopup="menu" aria-expanded={false} aria-label={`Actions for ${name}`}
+    onClick={() => change(true)}
+    onKeyDown={event => {
+      if (event.key !== "Enter" && event.key !== " " && event.key !== "ArrowDown") return
+      event.preventDefault()
+      change(true)
+    }}><Ellipsis size={16} /></button>
+  return <DropdownMenu.Root open={open} onOpenChange={change}>
     <DropdownMenu.Trigger className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></DropdownMenu.Trigger>
     <DropdownMenu.Portal>
       <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>

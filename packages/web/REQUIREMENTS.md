@@ -50,6 +50,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
+- A finished reply is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer replies have taken its place.
 
 ## Navigation
 

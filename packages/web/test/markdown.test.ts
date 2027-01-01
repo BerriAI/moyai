@@ -70,3 +70,25 @@ test("markdown images of workspace files and captures resolve inside the session
   assert.match(html, new RegExp(`src="/api/sessions/s1/computer/media/${capture.id}"`))
   assert.doesNotMatch(html, /etc|passwd|javascript/)
 })
+
+test("text parsed once is drawn again without parsing, and only for the same settings", () => {
+  let parses = 0
+  const draw = (text: string, reuse?: string) => renderToStaticMarkup(createElement(Markdown, {
+    text, reuse, urlTransform: url => { parses++; return `${url}?${reuse}` },
+  }))
+  const text = "[the docs](https://example.com/docs)"
+  const first = draw(text, "session-1")
+  assert.match(first, /href="https:\/\/example.com\/docs\?session-1"/)
+  assert.equal(draw(text, "session-1"), first)
+  assert.equal(parses, 1, "the second draw reuses the first parse")
+  // Links resolve per session, so another session parses the same text for itself.
+  assert.match(draw(text, "session-2"), /docs\?session-2"/)
+  assert.equal(parses, 2)
+  draw(text)
+  draw(text)
+  assert.equal(parses, 4, "without a name for its settings, text is parsed every time")
+  // Old text makes room for new: a million characters stay, and the first reply is no longer among them.
+  for (let index = 0; index < 11; index++) draw(`${index} ${"word ".repeat(20_000)}`, "session-1")
+  draw(text, "session-1")
+  assert.equal(parses, 5)
+})

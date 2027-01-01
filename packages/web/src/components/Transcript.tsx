@@ -53,10 +53,13 @@ function MessageTime({ at }: { at: string }) {
 }
 
 // Avoid parsing the entire Markdown history on every streaming update.
-const ResponseText = React.memo(function ResponseText({ text, sessionId, media }: {
+const ResponseText = React.memo(function ResponseText({ text, sessionId, media, finished }: {
   text: string; sessionId: string; media?: ComputerMedia[]
+  /** A finished reply keeps its parsed form for the next time the conversation opens. One still streaming changes with every word. */
+  finished: boolean
 }) {
-  return <Markdown text={text} mentions urlTransform={captureLinks(sessionId, media)} />
+  return <Markdown text={text} mentions urlTransform={captureLinks(sessionId, media)}
+    reuse={finished ? [sessionId, ...(media ?? []).map(item => item.id)].join(" ") : undefined} />
 })
 
 function CompactionBanner({ startedAt }: { startedAt: string }) {
@@ -289,7 +292,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       const name = String(payload.harnessName ?? harnessNames.get(agentId) ?? agentId)
       return <article key={id} className="message assistant-message" aria-label={name}>
         {agentId !== session.harnessId && <small>{name}</small>}
-        <ResponseText sessionId={session.id} media={media} text={text} />
+        <ResponseText sessionId={session.id} media={media} text={text} finished={kind === "assistant_message"} />
         {kind === "assistant_message" && text && item.reasoningTokens && <span className="response-reasoning">
           {item.reasoningTokens.toLocaleString()} reasoning token{item.reasoningTokens === 1 ? "" : "s"}
         </span>}
