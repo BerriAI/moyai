@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
 import "fake-indexeddb/auto"
-import type { Session } from "@moyai/shared"
+import type { SessionEvent } from "@moyai/shared"
 import { DeviceSessions } from "../src/deviceSessions"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
@@ -113,28 +113,32 @@ test("hosted gateway sign-in keeps its existing button", async t => {
   assert.deepEqual(page.navigations, [])
 })
 
-async function deviceList() {
+async function deviceCopy() {
   const store = new DeviceSessions("owner")
-  store.saveList([{ id: "session", title: "Private title" } as Session], [])
+  const event: SessionEvent = {
+    id: "event-1", seq: 1, sessionId: "session", runId: null, kind: "user_message",
+    payload: { text: "private words" }, createdAt: new Date(0).toISOString(),
+  }
+  store.saveTranscript("session", [event])
   await store.flush()
-  assert.ok(await store.readList())
+  assert.ok(await store.readTranscript("session"))
   return store
 }
 
 test("a sign-in that has ended leaves nothing of it on the device", async t => {
-  const store = await deviceList()
+  const store = await deviceCopy()
   await t.test("a reload that is still signed in keeps the copy", async t => {
     const page = await signIn(t, { authenticated: true })
     assert.equal(page.container.textContent, "Signed in")
     for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve))
-    assert.ok(await store.readList())
+    assert.ok(await store.readTranscript("session"))
   })
   await t.test("an expired cookie removes it", async t => {
     // /api/me answers 401 and the sign-in screen shows.
     const page = await signIn(t, { localWorkspace: false })
     assert.equal(page.button().textContent, "Continue with LiteLLM")
-    for (let turn = 0; turn < 50 && await store.readList(); turn++) await new Promise(resolve => setImmediate(resolve))
-    assert.equal(await store.readList(), undefined)
+    for (let turn = 0; turn < 50 && await store.readTranscript("session"); turn++) await new Promise(resolve => setImmediate(resolve))
+    assert.equal(await store.readTranscript("session"), undefined)
   })
 })
 

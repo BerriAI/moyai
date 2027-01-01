@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import "fake-indexeddb/auto"
 import { IDBFactory, IDBObjectStore } from "fake-indexeddb"
-import type { Session, SessionEvent, SessionFolder } from "@moyai/shared"
+import type { Session, SessionEvent } from "@moyai/shared"
 import { clearDeviceSessions, DEVICE_SESSION_LIMITS, deviceOwner, DeviceSessions, keptOnDevice } from "../src/deviceSessions"
 
 const DAY = 24 * 60 * 60 * 1000
@@ -16,7 +16,8 @@ function event(sessionId: string, seq: number, text = `${sessionId}-${seq}`): Se
 const events = (sessionId: string, from: number, to: number) =>
   Array.from({ length: to - from + 1 }, (_, index) => event(sessionId, from + index))
 const session = (id: string, extra: Partial<Session> = {}) => ({ id, title: id, status: "idle", ...extra }) as Session
-const folder = { id: "folder", name: "Project" } as SessionFolder
+// Resolves once the store has opened its database and read what earlier visits left.
+const opened = (store: DeviceSessions) => store.readTranscript("nothing stored under this name")
 const seqs = (list?: SessionEvent[]) => list?.map(item => item.seq)
 
 // One browser profile: its IndexedDB and the localStorage beside it.
@@ -47,7 +48,10 @@ async function stored(factory: IDBFactory) {
       request.onerror = () => reject(request.error)
     })
     const [state, transcripts, chunks] = await Promise.all([all("state"), all("transcripts"), all("events")])
-    return { state, transcripts: (transcripts as { id: string }[]).map(record => record.id), events: chunks as string[] }
+    return {
+      state: (state as { owner: string }[]).map(record => record.owner),
+      transcripts: (transcripts as { id: string }[]).map(record => record.id), events: chunks as string[],
+    }
   } finally {
     db.close()
   }
@@ -62,50 +66,32 @@ async function save(store: DeviceSessions, id: string, list: SessionEvent[]) {
   await store.flush()
 }
 
-test("a reload finds the transcript and the session list that were saved", async () => {
+test("a reload finds the transcript that was saved", async () => {
   const indexedDB = new IDBFactory()
   const before = new DeviceSessions("owner", profile(indexedDB))
   await save(before, "a", events("a", 1, 600))
-  // The page learns which sessions came from Slack after the list, so it is asked when the list is written.
-  let slack = new Set<string>()
-  before.saveList([session("a"), session("b")], [folder], () => slack)
-  slack = new Set(["b", "not-listed"])
-  await before.flush()
 
   const after = new DeviceSessions("owner", profile(indexedDB))
   assert.equal(after.hasTranscript("a"), true, "known at once, before the database has opened")
   assert.equal(after.hasTranscript("b"), false)
   assert.deepEqual(await after.readTranscript("a"), events("a", 1, 600))
-  assert.deepEqual(await after.readList(), { sessions: [session("a"), session("b")], folders: [folder], slack: ["b"] })
   assert.equal((await stored(indexedDB)).events.length, 3, "600 events are stored 250 to a record")
 })
 
-test("nothing from an incognito, unpersonalized or shared session reaches the stored list", async () => {
+test("an incognito, unpersonalized or shared session may not be kept", () => {
   assert.equal(keptOnDevice(session("plain")), true)
   assert.equal(keptOnDevice(session("incognito", { incognito: true })), false)
   assert.equal(keptOnDevice(session("unpersonalized", { unpersonalized: true })), false)
   assert.equal(keptOnDevice(session("shared", { sharedBy: "Someone" })), false)
-
-  const indexedDB = new IDBFactory()
-  const store = new DeviceSessions("owner", profile(indexedDB))
-  store.saveList([
-    session("plain"), session("secret-incognito", { incognito: true }),
-    session("secret-unpersonalized", { incognito: true, unpersonalized: true }), session("secret-shared", { sharedBy: "Someone" }),
-  ], [], () => ["secret-incognito", "secret-shared", "plain"])
-  await store.flush()
-  assert.deepEqual((await store.readList())?.sessions.map(item => item.id), ["plain"])
-  assert.doesNotMatch(JSON.stringify(await stored(indexedDB)), /secret/)
 })
 
 test("nobody signed in stores nothing", async () => {
   const indexedDB = new IDBFactory()
   const store = new DeviceSessions(undefined, profile(indexedDB))
   await save(store, "a", events("a", 1, 3))
-  store.saveList([session("a")], [])
   await store.flush()
   assert.equal(await store.hasTranscript("a"), false)
   assert.equal(await store.readTranscript("a"), undefined)
-  assert.equal(await store.readList(), undefined)
   assert.equal(await holdsNothing(indexedDB), true)
   assert.equal(deviceOwner(undefined), undefined)
 })
@@ -114,17 +100,14 @@ test("signing out removes everything, and a tab left open on that account cannot
   const indexedDB = new IDBFactory()
   const tab = new DeviceSessions("owner", profile(indexedDB))
   await save(tab, "a", events("a", 1, 3))
-  tab.saveList([session("a")], [folder])
   await tab.flush()
 
   await clear(indexedDB)
   assert.equal(await holdsNothing(indexedDB), true)
 
   await save(tab, "a", events("a", 1, 4))
-  tab.saveList([session("a")], [folder])
   await tab.flush()
   assert.equal(await tab.readTranscript("a"), undefined)
-  assert.equal(await tab.readList(), undefined)
   assert.equal(await holdsNothing(indexedDB), true)
   assert.equal(profile(indexedDB).local.size, 0, "nor does it put back the note of what was stored")
 
@@ -135,11 +118,25 @@ test("signing out removes everything, and a tab left open on that account cannot
   profile(indexedDB).local.set("moyai-device-sessions", JSON.stringify({ owner: "owner", ids: ["a"] }))
   await save(other, "a", events("a", 1, 4))
   assert.equal(profile(indexedDB).local.size, 0)
+  // The same account signs in again. A tab that slept through the sign-out belongs to the old sign-in, and
+  // what it still holds is not written into the new one's store. The new sign-in's hint is not its to remove.
+  const sleeper = new DeviceSessions("owner", profile(indexedDB))
+  await save(sleeper, "a", events("a", 1, 3))
+  await clear(indexedDB)
+  const again = new DeviceSessions("owner", profile(indexedDB))
+  await save(again, "b", events("b", 1, 2))
+  await save(sleeper, "a", events("a", 1, 4))
+  assert.equal(await sleeper.readTranscript("b"), undefined)
+  assert.deepEqual((await stored(indexedDB)).transcripts, ["b"])
+  assert.deepEqual(JSON.parse(profile(indexedDB).local.get("moyai-device-sessions")!), { owner: "owner", ids: ["b"] })
+  assert.deepEqual(seqs(await again.readTranscript("b")), [1, 2])
+  await clear(indexedDB)
+
   // One that names a new owner is not this tab's to remove.
   const mine = new DeviceSessions("owner", profile(indexedDB))
-  await mine.readList()
+  await opened(mine)
   const theirs = new DeviceSessions("someone else", profile(indexedDB))
-  await theirs.readList()
+  await opened(theirs)
   await save(mine, "a", events("a", 1, 5))
   assert.deepEqual(JSON.parse(profile(indexedDB).local.get("moyai-device-sessions")!), { owner: "someone else", ids: [] })
 })
@@ -154,13 +151,11 @@ test("a different account or team starts empty and removes what the last one sto
   const indexedDB = new IDBFactory()
   const mine = new DeviceSessions(first, profile(indexedDB))
   await save(mine, "a", events("a", 1, 3))
-  mine.saveList([session("a")], [])
   await mine.flush()
 
   const theirs = new DeviceSessions(otherTeam, profile(indexedDB))
   assert.equal(theirs.hasTranscript("a"), false)
   assert.equal(await theirs.readTranscript("a"), undefined)
-  assert.equal(await theirs.readList(), undefined)
   assert.deepEqual(await stored(indexedDB), { state: [otherTeam], transcripts: [], events: [] })
 
   // The first account's tab is still open. It reads nothing of the new owner's and writes nothing.
@@ -262,7 +257,7 @@ test("the stored transcripts stay under the total size bound by dropping the old
   assert.ok(all.events.reduce((sum, json) => sum + json.length, 0) <= DEVICE_SESSION_LIMITS.totalChars)
 })
 
-test("a transcript or list over its size bound is not kept", async () => {
+test("a transcript over its size bound is not kept", async () => {
   const indexedDB = new IDBFactory()
   const store = new DeviceSessions("owner", profile(indexedDB))
   const transcript = events("huge", 1, 5)
@@ -272,13 +267,6 @@ test("a transcript or list over its size bound is not kept", async () => {
   await save(store, "huge", transcript)
   assert.equal(await store.hasTranscript("huge"), false)
   assert.deepEqual((await stored(indexedDB)).events, [])
-
-  store.saveList([session("a")], [])
-  await store.flush()
-  store.saveList([session("a", { title: "x".repeat(DEVICE_SESSION_LIMITS.listChars) })], [])
-  await store.flush()
-  assert.equal(await store.readList(), undefined)
-  assert.equal((await stored(indexedDB)).state.length, 1, "only the owner is left")
 })
 
 test("a copy older than a sign-in lasts is not shown and is removed at the next start", async () => {
@@ -286,17 +274,14 @@ test("a copy older than a sign-in lasts is not shown and is removed at the next 
   let now = 10 * DAY
   const store = new DeviceSessions("owner", { ...profile(indexedDB), now: () => now })
   await save(store, "a", events("a", 1, 3))
-  store.saveList([session("a")], [])
   await store.flush()
   now += 6 * DAY
   assert.deepEqual(seqs(await store.readTranscript("a")), [1, 2, 3])
-  assert.ok(await store.readList())
   now += 2 * DAY
   assert.equal(await store.readTranscript("a"), undefined)
-  assert.equal(await store.readList(), undefined)
 
   const next = new DeviceSessions("owner", { ...profile(indexedDB), now: () => now })
-  assert.equal(await next.readList(), undefined)
+  await opened(next)
   assert.equal(next.hasTranscript("a"), false)
   assert.deepEqual(await stored(indexedDB), { state: ["owner"], transcripts: [], events: [] })
 })
@@ -305,11 +290,9 @@ test("a storage failure reads as nothing stored and never throws", async t => {
   const broken = { open() { throw new DOMException("denied", "SecurityError") } } as unknown as IDBFactory
   const unavailable = new DeviceSessions("owner", { indexedDB: broken })
   await save(unavailable, "a", events("a", 1, 3))
-  unavailable.saveList([session("a")], [])
   await unavailable.flush()
   assert.equal(await unavailable.hasTranscript("a"), false)
   assert.equal(await unavailable.readTranscript("a"), undefined)
-  assert.equal(await unavailable.readList(), undefined)
   await unavailable.forgetTranscript("a")
   await clearDeviceSessions(broken)
 
@@ -319,11 +302,9 @@ test("a storage failure reads as nothing stored and never throws", async t => {
   await save(store, "kept", events("kept", 1, 2))
   const put = t.mock.method(IDBObjectStore.prototype, "put", () => { throw new DOMException("full", "QuotaExceededError") })
   await save(store, "a", events("a", 1, 600))
-  store.saveList([session("a")], [])
   await store.flush()
   assert.equal(await store.hasTranscript("a"), false)
   assert.equal(await store.readTranscript("a"), undefined)
-  assert.equal(await store.readList(), undefined)
   const attempts = put.mock.callCount()
   await save(store, "a", events("a", 1, 601))
   assert.equal(put.mock.callCount(), attempts)
@@ -337,10 +318,9 @@ test("saving and reading never leave the browser profile", async t => {
   const indexedDB = new IDBFactory()
   const store = new DeviceSessions("owner", profile(indexedDB))
   await save(store, "a", events("a", 1, 3))
-  store.saveList([session("a")], [])
   await store.flush()
   await store.readTranscript("a")
-  await store.readList()
+  await opened(store)
   await clear(indexedDB)
   assert.equal(fetch.mock.callCount(), 0)
 })
@@ -356,7 +336,6 @@ test("a store that never answers does not hold a session back", async () => {
   assert.equal(await never.readTranscript("a"), undefined)
   assert.equal(never.hasTranscript("a"), false, "one wait is enough: the page stops asking")
   assert.equal(hints.getItem("moyai-device-sessions"), null, "and so does the next page")
-  assert.equal(await never.readList(), undefined)
   // A page that asks for nothing gives the store up after the longer wait, and the next page is not misled.
   hints.setItem("moyai-device-sessions", JSON.stringify({ owner: "owner", ids: ["a"] }))
   const quiet = new DeviceSessions("owner", { indexedDB: stalled, hints, giveUpMs: 10 })
@@ -420,7 +399,7 @@ test("a transcript whose session left the server's list, or may no longer be kep
   const indexedDB = new IDBFactory()
   // This tab opened first, so it never saw what the other one stored after.
   const store = new DeviceSessions("owner", profile(indexedDB))
-  await store.readList()
+  await opened(store)
   const other = new DeviceSessions("owner", profile(indexedDB))
   for (const id of ["stays", "deleted", "hidden"]) await save(other, id, events(id, 1, 3))
   assert.equal(store.hasTranscript("deleted"), false)
@@ -471,7 +450,7 @@ test("a session missing from one list is stored again once a later list names it
 
   // A list that lacked the session is still being applied when the next one, which names it, arrives.
   const racing = new DeviceSessions("owner", profile(indexedDB))
-  await racing.readList()
+  await opened(racing)
   racing.keepOnly([session("old")])
   const applying = racing.flush()
   racing.keepOnly([session("old"), session("new")])
@@ -484,22 +463,10 @@ test("a session missing from one list is stored again once a later list names it
   const next = new DeviceSessions("owner", profile(indexedDB))
   next.keepOnly([session("old")])
   next.keepOnly([session("old"), session("new")])
-  await next.readList()
+  await opened(next)
   created.push(event("new", 5))
   await save(next, "new", created)
   assert.deepEqual(seqs(await next.readTranscript("new")), [1, 2, 3, 4, 5])
-})
-
-test("a list too long to keep is not serialized again on every refresh", async t => {
-  const store = new DeviceSessions("owner", profile(new IDBFactory()))
-  const long = [session("a", { title: "x".repeat(DEVICE_SESSION_LIMITS.listChars) })]
-  store.saveList(long, [])
-  await store.flush()
-  const stringify = t.mock.method(JSON, "stringify")
-  store.saveList(long, [])
-  await store.flush()
-  assert.equal(stringify.mock.callCount(), 0)
-  assert.equal(await store.readList(), undefined)
 })
 
 test("the hint of what is stored names no session that is not, and goes when the copy goes", async () => {
@@ -509,14 +476,13 @@ test("the hint of what is stored names no session that is not, and goes when the
   await save(store, "a", events("a", 1, 2))
   await save(store, "b", events("b", 1, 2))
   await store.forgetTranscript("b")
-  store.saveList([session("a"), session("secret", { incognito: true })], [])
   await store.flush()
   assert.deepEqual(JSON.parse(local.get("moyai-device-sessions")!), { owner: "owner", ids: ["a"] })
 
   // Another account reads nothing from it, and its own start replaces it.
   const other = new DeviceSessions("someone else", profile(indexedDB))
   assert.equal(other.hasTranscript("a"), false)
-  await other.readList()
+  await opened(other)
   assert.deepEqual(JSON.parse(local.get("moyai-device-sessions")!), { owner: "someone else", ids: [] })
 
   await save(other, "c", events("c", 1, 2))
@@ -537,51 +503,4 @@ test("the hint of what is stored names no session that is not, and goes when the
   await save(plain, "a", events("a", 1, 2))
   assert.deepEqual(seqs(await plain.readTranscript("a")), [1, 2])
   await clearDeviceSessions(indexedDB, undefined, refused)
-})
-
-test("a stored list that names a session the server no longer lists is removed, and none is kept off the phone", async () => {
-  const indexedDB = new IDBFactory()
-  const phone = new DeviceSessions("owner", profile(indexedDB))
-  const saveList = async (store: DeviceSessions, ...ids: string[]) => {
-    store.saveList(ids.map(id => session(id, { title: `title of ${id}` })), [])
-    await store.flush()
-  }
-  await saveList(phone, "a", "b")
-
-  // Every row is still listed, so the stored list stands between its own writes.
-  const same = new DeviceSessions("owner", profile(indexedDB))
-  same.keepOnly([session("a"), session("b"), session("c")], true)
-  await same.flush()
-  assert.deepEqual((await same.readList())?.sessions.map(item => item.id), ["a", "b"])
-
-  // "b" was deleted elsewhere, or turned incognito: its title may not wait on the device for the next write.
-  for (const list of [[session("a")], [session("a"), session("b", { incognito: true })]]) {
-    await saveList(phone, "a", "b")
-    const next = new DeviceSessions("owner", profile(indexedDB))
-    next.keepOnly(list, true)
-    await next.flush()
-    assert.equal(await next.readList(), undefined)
-    assert.doesNotMatch(JSON.stringify((await stored(indexedDB)).state), /title of b/)
-  }
-
-  // At desktop width nothing reads the list, so a visit there leaves none behind to go stale.
-  await saveList(phone, "a", "b")
-  const desktop = new DeviceSessions("owner", profile(indexedDB))
-  desktop.keepOnly([session("a"), session("b")])
-  await desktop.flush()
-  assert.equal(await desktop.readList(), undefined)
-  assert.deepEqual((await stored(indexedDB)).state, ["owner"])
-
-  // A list still waiting to be written when the window stopped being a phone's is not written afterwards.
-  const resized = new DeviceSessions("owner", profile(indexedDB))
-  resized.keepOnly([session("a"), session("b")], true)
-  resized.saveList([session("a"), session("b")], [])
-  resized.keepOnly([session("a"), session("b")], false)
-  await resized.flush()
-  assert.deepEqual((await stored(indexedDB)).state, ["owner"])
-  // Back at phone width the next list is kept again.
-  resized.keepOnly([session("a")], true)
-  resized.saveList([session("a")], [])
-  await resized.flush()
-  assert.deepEqual((await resized.readList())?.sessions.map(item => item.id), ["a"])
 })

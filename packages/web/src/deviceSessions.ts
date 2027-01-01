@@ -1,13 +1,13 @@
-import type { Session, SessionEvent, SessionFolder } from "@moyai/shared"
+import type { Session, SessionEvent } from "@moyai/shared"
 
 /**
- * A copy of the last few transcripts and of the session list, kept in this browser profile's IndexedDB.
- * A phone discards the tab all the time, and without a copy every reload downloads the whole session again.
+ * A copy of the last few transcripts, kept in this browser profile's IndexedDB. A phone discards the tab all
+ * the time, and without a copy every reload downloads the whole session again.
  *
  * The copy is never the source of truth: a transcript is shown only after the server has answered for the
- * session, and the list only until the server's list arrives. It belongs to one signed-in account at a time,
- * holds nothing from an incognito or shared session, is bounded in size and age, and leaves the device only
- * by being deleted. Every failure (no IndexedDB, a full disk, a blocked database) reads as "nothing stored".
+ * session. It belongs to one signed-in account at a time, holds nothing from an incognito or shared session,
+ * is bounded in size and age, and leaves the device only by being deleted. Every failure (no IndexedDB, a full
+ * disk, a blocked database) reads as "nothing stored".
  */
 
 const DATABASE = "moyai-device-sessions"
@@ -28,8 +28,6 @@ export const DEVICE_SESSION_LIMITS = {
   transcriptChars: 8_000_000,
   /** Characters of JSON all transcripts may take together. */
   totalChars: 20_000_000,
-  /** Characters of JSON the session list may take. A longer one is not kept. */
-  listChars: 4_000_000,
   /** A sign-in lasts seven days, so nothing older is worth showing. */
   maxAgeMs: 7 * 24 * 60 * 60 * 1000,
   /** A long transcript is stored in records of this many events, so a save writes only the new ones. */
@@ -42,12 +40,6 @@ const TRANSCRIPT_WRITE_DELAY_MS = 1_000
 const RECONCILE_DELAY_MS = 2_000
 /** A write waits for a quiet moment on the page, but not longer than this. */
 const IDLE_TIMEOUT_MS = 2_000
-/**
- * The list refreshes on every change anywhere and is rewritten whole. The first write follows the first list;
- * after that a write as the page is hidden is the one that matters, so the timed ones are far apart.
- */
-const LIST_WRITE_DELAY_MS = 5_000
-const LIST_WRITE_INTERVAL_MS = 30_000
 /**
  * A store that never answers (some browsers stall IndexedDB after a restore) must not hold a session back.
  * Past this wait the session loads from the server as if nothing were stored.
@@ -71,6 +63,15 @@ function within<T>(work: Promise<T>, ms: number, late: T, onLate?: () => void): 
   })
 }
 
+/**
+ * Who the stored copy belongs to. `signIn` is new each time the store is claimed empty, so a tab left over
+ * from before a sign-out cannot write into what the same account stores after signing in again.
+ */
+interface OwnerRecord {
+  owner: string
+  signIn: string
+}
+
 interface TranscriptRecord {
   id: string
   savedAt: number
@@ -78,18 +79,6 @@ interface TranscriptRecord {
   /** The stored events run from `first` to `cursor`. A later save continues them only if it overlaps that range. */
   first: number
   cursor: number
-}
-
-interface ListRecord {
-  savedAt: number
-  json: string
-}
-
-export interface DeviceSessionList {
-  sessions: Session[]
-  folders: SessionFolder[]
-  /** The sessions that came from Slack, which decides how their rows are titled. */
-  slack: string[]
 }
 
 /**
@@ -223,6 +212,7 @@ export function clearDeviceSessions(
 
 export class DeviceSessions {
   private owner: string | undefined
+  private signIn: string | undefined
   private readonly now: () => number
   private readonly hints: Hints | undefined
   /** What the hint named when the page started, used until the database has opened and says for itself. */
@@ -239,18 +229,13 @@ export class DeviceSessions {
   /** Sessions the server's list did not name. They are not written until a later list names them. */
   private readonly unlisted = new Set<string>()
   private readonly pending = new Map<string, readonly SessionEvent[]>()
-  private pendingList: { sessions: Session[]; folders: SessionFolder[]; slack: () => Iterable<string> } | undefined
   /** What the latest server list allows, until it has been applied to the database. */
-  private listed: { ids: ReadonlySet<string>; keepsList: boolean } | undefined
-  /** The sessions the latest server list allows, and whether this page keeps a list at all. */
+  private listed: ReadonlySet<string> | undefined
+  /** The sessions the latest server list allows. */
   private latest: ReadonlySet<string> = new Set()
-  private keepsList = true
   private reconciled = false
   private cancelReconcile: (() => void) | undefined
   private cancelTranscriptWrite: (() => void) | undefined
-  private cancelListWrite: (() => void) | undefined
-  private listWrittenAt = -Infinity
-  private listTooLarge = false
   /** Operations run one after another, so a removal always lands after the write it follows. */
   private queue: Promise<unknown> = Promise.resolve()
 
@@ -294,12 +279,10 @@ export class DeviceSessions {
     this.queue = Promise.resolve()
     this.stored.clear()
     this.pending.clear()
-    this.pendingList = undefined
     this.listed = undefined
     this.cancelReconcile?.()
     this.cancelTranscriptWrite?.()
-    this.cancelListWrite?.()
-    this.cancelReconcile = this.cancelTranscriptWrite = this.cancelListWrite = undefined
+    this.cancelReconcile = this.cancelTranscriptWrite = undefined
   }
 
   private readHint(): ReadonlySet<string> {
@@ -335,19 +318,17 @@ export class DeviceSessions {
     const db = await openDatabase(factory)
     await transact(db, "readwrite", async tx => {
       const state = tx.objectStore(STATE)
-      if (await request(state.get("owner")) !== owner) {
+      const record = await request(state.get("owner")) as OwnerRecord | undefined
+      if (record?.owner !== owner) {
         for (const store of STORES) tx.objectStore(store).clear()
-        state.put(owner, "owner")
+        this.signIn = `${this.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+        state.put({ owner, signIn: this.signIn } satisfies OwnerRecord, "owner")
         return
       }
+      this.signIn = record.signIn
       for (const record of await request(tx.objectStore(TRANSCRIPTS).getAll()) as TranscriptRecord[]) {
         if (this.expired(record.savedAt)) dropTranscript(tx, record.id)
         else this.stored.add(record.id)
-      }
-      const list = await request(state.get("sessions")) as ListRecord | undefined
-      if (list && this.expired(list.savedAt)) {
-        state.delete("sessions")
-        state.delete("sessionIds")
       }
     })
     return db
@@ -367,17 +348,18 @@ export class DeviceSessions {
     const next = this.queue.then(async () => {
       const db = await this.db
       if (!db || !this.owner) return undefined
-      let owner: unknown = null
+      let record: OwnerRecord | undefined | null = null
+      const mine = () => record?.owner === this.owner && record?.signIn === this.signIn
       try {
         return await transact(db, mode, async tx => {
-          owner = await request(tx.objectStore(STATE).get("owner"))
-          return owner === this.owner ? work(tx) : undefined
+          record = await request(tx.objectStore(STATE).get("owner")) as OwnerRecord | undefined
+          return mine() ? work(tx) : undefined
         })
       } catch {
         return undefined
       } finally {
         // No owner at all means the store was emptied (a sign-out), so nothing stands behind this page's hint.
-        if (owner !== this.owner) this.retire(owner === undefined)
+        if (!mine()) this.retire(record === undefined)
         else if (this.hintStale) this.writeHint()
       }
     })
@@ -494,12 +476,11 @@ export class DeviceSessions {
   }
 
   /**
-   * Brings what is stored in line with the server's session list. A transcript whose session is gone from the
+   * Brings the stored transcripts in line with the server's session list. One whose session is gone from the
    * list (deleted here or elsewhere) or may no longer be kept (it became incognito) is removed, whichever tab
-   * or earlier visit stored it, and so is a stored list that still names such a session. `keepsList` is false
-   * where nothing reads the stored list, so none is left behind to go stale.
+   * or earlier visit stored it.
    */
-  keepOnly(sessions: readonly Session[], keepsList = false) {
+  keepOnly(sessions: readonly Session[]) {
     if (!this.owner) return
     const listed = new Set<string>()
     for (const session of sessions) {
@@ -515,14 +496,7 @@ export class DeviceSessions {
       this.unlisted.add(id)
     }
     this.latest = listed
-    this.keepsList = keepsList
-    if (!keepsList) {
-      // A list saved a moment ago at phone width must not be written after this one removed it.
-      this.pendingList = undefined
-      this.cancelListWrite?.()
-      this.cancelListWrite = undefined
-    }
-    this.listed = { ids: listed, keepsList }
+    this.listed = listed
     // Lists arrive in bursts. The first is applied at once and the rest shortly after the last of a burst.
     this.cancelReconcile ??= later(() => {
       this.cancelReconcile = undefined
@@ -536,15 +510,9 @@ export class DeviceSessions {
     this.listed = undefined
     if (!listed) return
     void this.run("readwrite", async tx => {
-      const state = tx.objectStore(STATE)
       // The database is asked, not this tab's memory: another tab or an earlier visit may have stored these.
-      const gone = (await request(tx.objectStore(TRANSCRIPTS).getAllKeys()) as string[]).filter(id => !listed.ids.has(id))
+      const gone = (await request(tx.objectStore(TRANSCRIPTS).getAllKeys()) as string[]).filter(id => !listed.has(id))
       for (const id of gone) dropTranscript(tx, id)
-      const rows = await request(state.get("sessionIds")) as string[] | undefined
-      if (!listed.keepsList || rows?.some(id => !listed.ids.has(id))) {
-        state.delete("sessions")
-        state.delete("sessionIds")
-      }
       return gone
     }).then(gone => {
       for (const id of gone ?? []) {
@@ -569,60 +537,13 @@ export class DeviceSessions {
     return this.removeTranscript(id)
   }
 
-  readList(): Promise<DeviceSessionList | undefined> {
-    return within(this.run("readonly", async tx => {
-      const record = await request(tx.objectStore(STATE).get("sessions")) as ListRecord | undefined
-      if (!record || this.expired(record.savedAt)) return undefined
-      const list = JSON.parse(record.json) as DeviceSessionList
-      return Array.isArray(list.sessions) && Array.isArray(list.folders) && Array.isArray(list.slack) ? list : undefined
-    }), this.readDeadlineMs, undefined, () => this.retire(true))
-  }
-
-  /** Keeps the session list for the next start. The write happens shortly after, and once for a burst. */
-  saveList(sessions: readonly Session[], folders: readonly SessionFolder[], slack: () => Iterable<string> = () => []) {
-    if (!this.owner || this.listTooLarge || !this.keepsList) return
-    // Which sessions came from Slack is asked when the list is written: the page learns it after the list itself.
-    this.pendingList = { sessions: sessions.filter(keptOnDevice), folders: [...folders], slack }
-    this.cancelListWrite ??= later(() => {
-      this.cancelListWrite = undefined
-      this.writeList()
-    }, Math.max(LIST_WRITE_DELAY_MS, this.listWrittenAt + LIST_WRITE_INTERVAL_MS - Date.now()))
-  }
-
-  private writeList() {
-    const pending = this.pendingList
-    this.pendingList = undefined
-    if (!pending) return
-    this.listWrittenAt = Date.now()
-    void this.run("readwrite", async tx => {
-      const ids = new Set(pending.sessions.map(session => session.id))
-      const list: DeviceSessionList = {
-        sessions: pending.sessions, folders: pending.folders, slack: [...pending.slack()].filter(id => ids.has(id)),
-      }
-      const json = JSON.stringify(list)
-      const state = tx.objectStore(STATE)
-      if (json.length > DEVICE_SESSION_LIMITS.listChars) {
-        // A list this long is not worth serializing again on every refresh.
-        this.listTooLarge = true
-        state.delete("sessions")
-        state.delete("sessionIds")
-      } else {
-        state.put({ savedAt: this.now(), json } satisfies ListRecord, "sessions")
-        // Kept beside the list so a later server list can be checked against it without reading the list.
-        state.put([...ids], "sessionIds")
-      }
-    })
-  }
-
   /** Writes everything pending now. The page calls this as it is hidden, since a discarded tab gets no later chance. */
   flush(): Promise<void> {
     this.cancelReconcile?.()
     this.cancelTranscriptWrite?.()
-    this.cancelListWrite?.()
-    this.cancelReconcile = this.cancelTranscriptWrite = this.cancelListWrite = undefined
+    this.cancelReconcile = this.cancelTranscriptWrite = undefined
     this.reconcile()
     this.writeTranscripts()
-    this.writeList()
     return this.queue.then(() => {})
   }
 }

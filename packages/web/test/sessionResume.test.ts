@@ -737,7 +737,7 @@ const storedSeqs = async (indexedDB: IDBFactory, id: string) => (await kept(inde
 async function drain(cache: SessionTranscriptCache) {
   const device = cache.device as DeviceSessions
   for (let turn = 0; turn < 3; turn++) {
-    await device.readList()
+    await device.readTranscript("nothing stored under this name")
     await settle()
     await device.flush()
     await settle()

@@ -81,11 +81,10 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - After a reload, a session opened recently on this device draws from a copy kept in the browser instead of being downloaded again. Nothing from the copy is shown until the server has answered for the session and the copy holds every event the server had by then. The session's current state, runs and approvals always come from the server.
 - A copy more than 500 events behind, or one the stream does not complete within five seconds, gives way to the full download.
 - A link to a session kept on the device asks for the session's current state while the app's script is still downloading, and does not ask for the transcript.
-- On a phone, a menu opened before the server's session list has arrived lists the sessions this device last saw. The server's list replaces them when it arrives, and a failed list request leaves the menu empty under its alert.
-- Nothing from an incognito chat or from a session someone else shared is kept, neither its transcript nor its row.
+- Nothing from an incognito chat or from a session someone else shared is kept.
 - Signing out, a sign-in that has ended, and a different account or team signing in each remove everything kept.
-- A session's copy is removed when the session is deleted, when it is missing from the server's list, when it has become incognito, and when the server refuses it, whichever tab or visit stored it. None of these is shown from the copy. A stored list that names such a session is removed with it, and at any width other than a phone's no list is kept.
-- The device keeps the five most recently used transcripts, up to 8 million characters each and 20 million together, a session list of up to 4 million characters, and nothing older than seven days. The oldest goes first.
+- A session's copy is removed when the session is deleted, when it is missing from the server's list, when it has become incognito, and when the server refuses it, whichever tab or visit stored it. None of these is shown from the copy.
+- The device keeps the five most recently used transcripts, up to 8 million characters each and 20 million together, and nothing older than seven days. The oldest goes first.
 - A browser that cannot store (private browsing, a full disk, a store that does not answer) works as it did without the copy. The copy stays in the browser profile.
 
 ## A reply that is streaming

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import "fake-indexeddb/auto"
-import type { Session, SessionEvent } from "@moyai/shared"
+import type { SessionEvent } from "@moyai/shared"
 import { api, startBacklogTask } from "../src/v2-api"
 import { DeviceSessions } from "../src/deviceSessions"
 
@@ -86,7 +86,7 @@ test("startOidcLogin bypasses the browser HTTP cache and forwards its abort sign
   assert.equal(init?.signal, controller.signal)
 })
 
-/** A signed-in tab with a transcript and the session list on the device. */
+/** A signed-in tab with a transcript on the device. */
 async function deviceCopy() {
   const store = new DeviceSessions("owner")
   const event: SessionEvent = {
@@ -94,11 +94,9 @@ async function deviceCopy() {
     payload: { text: "private words" }, createdAt: new Date(0).toISOString(),
   }
   store.saveTranscript("session", [event])
-  store.saveList([{ id: "session", title: "Private title" } as Session], [])
   await store.flush()
   assert.ok(await store.readTranscript("session"))
-  assert.ok(await store.readList())
-  const empty = async () => !await store.readTranscript("session") && !await store.readList()
+  const empty = async () => !await store.readTranscript("session")
   return { store, empty }
 }
 
