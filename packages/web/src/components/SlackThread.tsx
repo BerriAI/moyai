@@ -5,6 +5,7 @@ import { Attachment } from "./Attachment"
 import { Markdown } from "./Markdown"
 import type { Session, SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { api } from "../v2-api"
+import { keepSame } from "../sameData"
 import { accessDenied, slackHistory } from "./slackHistory"
 import { slackTimeline, type SlackMessageView } from "./slackTimeline"
 
@@ -29,7 +30,9 @@ export function useSlackSessions(sessions: Session[], activeSessionId: string | 
       const { signal } = request
       void api.slackSessions(signal).then(result => {
         if (signal.aborted) return
-        setIds(new Set(result.sessions))
+        // Asked again every minute and on every return to the tab. The same answer must not redraw every list that reads it.
+        const ids = new Set(result.sessions)
+        setIds(known => known.size === ids.size && [...ids].every(id => known.has(id)) ? known : ids)
         // Unlinking from a Slack DM can happen outside this tab.
         timer = setTimeout(sync, 60_000)
       }).catch(error => {
@@ -62,7 +65,8 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
     const { signal } = controller
     reader.current = slackHistory(
       (cursor, oldest) => api.slackThread(sessionId, signal, cursor, oldest),
-      (page, failed) => setThread({ id: sessionId, page, failed }),
+      // Read again on every return to the tab. An unchanged thread must not rebuild the conversation it is merged into.
+      (page, failed) => setThread(known => keepSame(known, { id: sessionId, page, failed })),
       signal,
     )
     retry()

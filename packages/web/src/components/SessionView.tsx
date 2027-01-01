@@ -51,8 +51,11 @@ import { IncognitoBadge, IncognitoControls, IncognitoIntro, type IncognitoMode }
 import { ComposerBots, ComposerMenu } from "./ComposerMenu"
 import { HomeActivity } from "./HomeActivity"
 import { usePhone } from "../phone"
+import { withLatestHandlers } from "../latestHandlers"
 
 const PromptInput = React.lazy(() => import("./PromptInput"))
+// Typing or opening a panel redraws this view. The conversation is most of the page, so it redraws only when its own data changes.
+const Conversation = withLatestHandlers(Transcript)
 
 /** The form being written in. A phone composer rests on one line until it is tapped, and again after a tap elsewhere.
     Focus alone can't decide: iOS moves it away as soon as a button in the composer is tapped. */
@@ -680,7 +683,7 @@ export function SessionView({
                     onClick={() => { composerDraft.setMessage({ text: example.message, mentions: [] }); (editor.current ?? promptRef.current)?.focus() }}>{example.summary}</button>)}</div>}
                 </> : botChat.bot?.description && <p>{botChat.bot.description}</p>}
               </div>
-            : <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
+            : <Conversation key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
                 harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
