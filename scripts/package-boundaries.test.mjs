@@ -1,0 +1,64 @@
+import assert from "node:assert/strict"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import test from "node:test"
+import { fileURLToPath } from "node:url"
+import { findBoundaryViolations } from "./package-boundaries.mjs"
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..")
+
+function violationsFor(files) {
+  const root = mkdtempSync(join(tmpdir(), "moyai-boundaries-"))
+  try {
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true })
+      writeFileSync(join(root, path), content)
+    }
+    return findBoundaryViolations(root)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+test("@moyai/core and @moyai/durable import no app or plugin code", () => {
+  assert.deepEqual(findBoundaryViolations(repoRoot), [])
+})
+
+test("imports that point down are allowed", () => {
+  assert.deepEqual(
+    violationsFor({
+      "packages/core/src/index.ts": 'import { readFile } from "node:fs/promises"\nimport { z } from "zod"\nimport type { Run } from "@moyai/shared"\nexport * from "./run.js"\n',
+      "packages/core/src/run.ts": "export {}\n",
+      "packages/durable/package.json": JSON.stringify({ dependencies: { "@moyai/core": "*", pg: "^8.0.0" } }),
+      "packages/durable/src/index.ts": 'import "@moyai/core"\nimport "@moyai/shared/mcp-http"\nimport "@moyai/runner"\nimport "./sessions/team-aliases.js"\n'
+    }),
+    []
+  )
+})
+
+const forbidden = {
+  "core importing durable": ["packages/core/src/index.ts", 'import { sessions } from "@moyai/durable"\n'],
+  "core importing the server": ["packages/core/src/index.ts", 'import "@moyai/server"\n'],
+  "durable importing the web app": ["packages/durable/src/index.ts", 'export * from "@moyai/web"\n'],
+  "durable importing the Slack SDK": ["packages/durable/src/deep/file.ts", 'import { WebClient } from "@slack/web-api"\n'],
+  "core importing Octokit": ["packages/core/src/index.ts", 'const { Octokit } = await import("@octokit/rest")\n'],
+  "durable requiring the Teams SDK": ["packages/durable/src/index.cjs", 'const teams = require("@microsoft/teams-js")\n'],
+  "a type-only import of app code": ["packages/core/src/index.ts", 'import type { App } from "@moyai/server"\n'],
+  "a relative import of server Slack code": ["packages/durable/src/index.ts", 'import "../../server/src/slack/index.js"\n'],
+  "a relative import of server routes": ["packages/core/src/index.ts", 'import "../../server/src/routes/sessions.js"\n'],
+  "a local routes folder": ["packages/durable/src/index.ts", 'import "./routes/sessions.js"\n'],
+  "a local GitHub module": ["packages/durable/src/index.ts", 'import { pr } from "./github-pull-request.js"\n'],
+  "a local Teams folder": ["packages/core/src/index.ts", 'import "./teams/index.js"\n'],
+  "app code that nothing imports yet": ["packages/durable/src/slack/events.ts", "export {}\n"],
+  "an app dependency in package.json": ["packages/core/package.json", JSON.stringify({ dependencies: { "@slack/web-api": "^8.0.0" } })],
+  "durable listed as a core dependency": ["packages/core/package.json", JSON.stringify({ dependencies: { "@moyai/durable": "*" } })]
+}
+
+for (const [name, [path, content]] of Object.entries(forbidden)) {
+  test(`fails on ${name}`, () => {
+    const violations = violationsFor({ [path]: content })
+    assert.equal(violations.length, 1, violations.join("\n"))
+    assert.ok(violations[0].startsWith(`${path}: `), violations[0])
+  })
+}

@@ -78,7 +78,7 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Typecheck each workspace from clean build outputs
         run: |
-          for workspace in shared runner server web; do
+          for workspace in shared core durable runner server web; do
             npm exec -- tsc -b --clean
             npm run typecheck --workspace "@moyai/$workspace"
           done

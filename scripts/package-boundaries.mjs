@@ -1,0 +1,97 @@
+/**
+ * Import boundary for @moyai/core and @moyai/durable (#2114): imports only point
+ * down. Apps and plugins (Slack, Teams, GitHub, HTTP routes, the server and web
+ * packages) build on these two packages, never the other way round, and core
+ * never reaches up into durable.
+ */
+import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { isBuiltin } from "node:module"
+import { dirname, join, relative, resolve, sep } from "node:path"
+import ts from "typescript"
+
+/** Workspace packages each guarded package may import. Anything else is an app or plugin. */
+export const GUARDED_PACKAGES = {
+  core: ["@moyai/shared"],
+  durable: ["@moyai/core", "@moyai/shared", "@moyai/runner"]
+}
+
+// A file or folder inside a guarded package named for an app surface, such as
+// slack/, teams/, routes/, github.ts or github-pull-request.ts.
+const APP_PATH_SEGMENT = /^(slack|teams|github|routes)([-._]|$)/i
+// A third-party package that only an app surface needs, such as @slack/web-api.
+const APP_DEPENDENCY = /slack|teams|github|octokit|botbuilder/i
+const SOURCE_FILE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/
+
+function sourceFiles(directory) {
+  if (!existsSync(directory)) return []
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    if (entry.name === "node_modules" || entry.name === "dist") return []
+    const path = join(directory, entry.name)
+    if (entry.isDirectory()) return sourceFiles(path)
+    return SOURCE_FILE.test(entry.name) ? [path] : []
+  })
+}
+
+function packageName(specifier) {
+  const parts = specifier.split("/")
+  return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]
+}
+
+function appSegment(path) {
+  return path.split(/[\\/]/).find((segment) => APP_PATH_SEGMENT.test(segment))
+}
+
+function importProblem(name, allowed, packageDir, file, specifier) {
+  if (specifier.startsWith(".") || specifier.startsWith("/")) {
+    const target = resolve(dirname(file), specifier)
+    const inside = relative(packageDir, target)
+    if (inside.startsWith("..") || resolve(packageDir, inside) !== target) {
+      return "reaches outside the package; import a package by name instead"
+    }
+    const segment = appSegment(inside)
+    return segment ? `imports app code (${segment})` : undefined
+  }
+  if (isBuiltin(specifier)) return undefined
+  const dependency = packageName(specifier)
+  if (dependency === `@moyai/${name}`) return undefined
+  if (dependency.startsWith("@moyai/")) {
+    if (allowed.includes(dependency)) return undefined
+    return name === "core" && dependency === "@moyai/durable"
+      ? "core may not import durable; imports only point down"
+      : `${dependency} is an app or plugin package`
+  }
+  return APP_DEPENDENCY.test(dependency) ? `${dependency} belongs to an app or plugin` : undefined
+}
+
+/** Returns one line per forbidden import under `<root>/packages/{core,durable}`. */
+export function findBoundaryViolations(root) {
+  const violations = []
+  for (const [name, allowed] of Object.entries(GUARDED_PACKAGES)) {
+    const packageDir = join(root, "packages", name)
+    const report = (file, detail) => violations.push(`${relative(root, file).split(sep).join("/")}: ${detail}`)
+
+    const manifestPath = join(packageDir, "package.json")
+    if (existsSync(manifestPath)) {
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"))
+      for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
+        for (const dependency of Object.keys(manifest[field] ?? {})) {
+          const problem = importProblem(name, allowed, packageDir, manifestPath, dependency)
+          if (problem) report(manifestPath, `${field} lists "${dependency}": ${problem}`)
+        }
+      }
+    }
+
+    for (const file of sourceFiles(packageDir)) {
+      const segment = appSegment(relative(packageDir, file))
+      if (segment) report(file, `app code (${segment}) may not live in @moyai/${name}`)
+      // preProcessFile lists static imports, re-exports, type imports, dynamic
+      // import() and require() without needing the program to typecheck.
+      const { importedFiles } = ts.preProcessFile(readFileSync(file, "utf8"), true, true)
+      for (const { fileName } of importedFiles) {
+        const problem = importProblem(name, allowed, packageDir, file, fileName)
+        if (problem) report(file, `import "${fileName}": ${problem}`)
+      }
+    }
+  }
+  return violations
+}

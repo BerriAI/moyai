@@ -35,6 +35,8 @@ FROM node AS prod-deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY packages/shared/package.json ./packages/shared/
+COPY packages/core/package.json ./packages/core/
+COPY packages/durable/package.json ./packages/durable/
 COPY packages/runner/package.json ./packages/runner/
 COPY packages/server/package.json ./packages/server/
 COPY packages/web/package.json ./packages/web/
