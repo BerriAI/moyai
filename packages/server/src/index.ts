@@ -388,7 +388,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     slack ? async (viewer, sessions) => new Set((await slack.participating(viewer, sessions)).sessions.map(session => session.id)) : undefined)
   registerAnalyticsRoutes(app, config, analytics)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
-  registerTalkRoutes(app, config, store, gateway)
+  registerTalkRoutes(app, config, store, gateway, orchestrator)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())

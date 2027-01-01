@@ -1028,7 +1028,7 @@ export class SessionOrchestrator {
     }
   }
 
-  private async emitEvent(
+  async emitEvent(
     sessionId: string,
     runId: string | null,
     kind: SessionEventKind,

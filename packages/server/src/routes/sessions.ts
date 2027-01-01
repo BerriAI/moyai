@@ -459,7 +459,7 @@ export function registerSessionRoutes(
       if (made && current.latestEventSeq <= talk.length) await tx.deleteSession(session.id)
     }).catch(() => {})
     try {
-      await keepTalkTurns(store, session.id, talk)
+      await keepTalkTurns(store, orchestrator, session.id, talk)
     } catch (error) {
       await discard()
       throw error

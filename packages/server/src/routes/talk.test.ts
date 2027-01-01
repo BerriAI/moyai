@@ -61,12 +61,13 @@ async function setup(t: TestContext, { models = listed, mint = 200, env = {}, ch
     getSession: async id => (sessions[id] as Session | undefined) ?? null,
     getSetting: async key => saved.get(key) ? { value: saved.get(key)!, updatedAt: "" } : null,
     putSetting: async (key, value) => { saved.set(key, value) },
-    appendEvent: async (sessionId, runId, kind, payload) => {
+    lastPublication: async (sessionId, kind, id) => kept.find(event => event.sessionId === sessionId && event.kind === kind && event.payload.id === id)?.payload,
+  }, new LiteLLMGateway(config), {
+    emitEvent: async (sessionId, runId, kind, payload) => {
       kept.push({ sessionId, runId, kind, payload })
       return { id: `evt-${kept.length}`, sessionId, runId, seq: kept.length, kind, payload, createdAt: "" }
     },
-    lastPublication: async (sessionId, kind, id) => kept.find(event => event.sessionId === sessionId && event.kind === kind && event.payload.id === id)?.payload,
-  }, new LiteLLMGateway(config))
+  })
   const talk = (id?: string, payload: object = { sdp: "v=0 offer" }) =>
     app.inject({ method: "POST", url: id ? `/api/sessions/${id}/talk` : "/api/talk", payload })
   const dictate = (body: Buffer | string, type = "audio/webm;codecs=opus") =>
