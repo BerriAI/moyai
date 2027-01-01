@@ -415,19 +415,25 @@ export function SessionView({
     // Added after whatever is in the composer right now, which may be newer than this recording.
     const keep = () => {
       const { message: held } = composerDraft.get()
-      composerDraft.setMessage({ text: held.text.trim() ? `${held.text.trimEnd()} ${text}` : text, mentions: held.mentions })
+      // The mention editor holds its own text, so the words are written into it and it updates the draft.
+      if (editor.current) editor.current.append(text)
+      else composerDraft.setMessage({ text: held.text.trim() ? `${held.text.trimEnd()} ${text}` : text, mentions: held.mentions })
       requestAnimationFrame(() => (editor.current ?? promptRef.current)?.focus())
     }
     // Sent only when typing the same words and pressing Send would have sent them. Otherwise they wait in the composer.
     if (!send || prompt.trim() || uploads.hasFiles || awaitingModels || !acceptsSubmission(text, flags) || composerCommand(text, [], harnesses)) return keep()
+    // Held like a typed send, so nothing else is sent until this one has landed.
+    composerDraft.update(() => ({ submitting: true }))
     try {
       await onSubmitPrompt(text)
       sent.current = { sessionId: session?.id, text }
     } catch (error) {
-      // The words are not lost with the failed send, unless the person has discarded them since.
+      // The words are not lost with the failed send, unless the person has left since.
       if (!wanted()) return
       keep()
       throw error
+    } finally {
+      composerDraft.update(() => ({ submitting: false }))
     }
   })
 

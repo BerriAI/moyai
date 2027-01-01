@@ -7,6 +7,8 @@ import "./speech.css"
 const BARS = 64
 // One bar per slice of time, so the line reads as the last few seconds of speech.
 const SLICE_MS = 70
+// The server takes one recording of up to 12 MB, about ten minutes. A recording ends just short of that, with its words kept.
+const RECORDING_BYTES = 11 * 1024 * 1024
 
 interface Recording {
   recorder: MediaRecorder
@@ -14,6 +16,11 @@ interface Recording {
   meter: AudioContext
   frame: number
   chunks: Blob[]
+  bytes: number
+  /** What the person pressed. Unset when the recording ended by itself. */
+  send?: boolean
+  /** It ended by itself because it reached the longest recording the server takes. */
+  full?: boolean
 }
 
 export type Dictation = ReturnType<typeof useDictation>
@@ -23,7 +30,9 @@ export type Dictation = ReturnType<typeof useDictation>
  * Stop puts the words in the composer to edit, Send sends them as they are.
  */
 export function useDictation(onText: (text: string, send: boolean, wanted: () => boolean) => Promise<void> | void) {
-  const [state, setState] = React.useState<{ phase: "off" | "recording" | "writing"; error: string }>({ phase: "off", error: "" })
+  const [state, setState] = React.useState<{ phase: "off" | "recording" | "writing" | "sending"; error: string }>({ phase: "off", error: "" })
+  // Words that are being sent can no longer be discarded.
+  const sending = React.useRef(false)
   const recording = React.useRef<Recording | null>(null)
   const wave = React.useRef<HTMLDivElement>(null)
   const done = React.useRef(onText)
@@ -57,10 +66,20 @@ export function useDictation(onText: (text: string, send: boolean, wanted: () =>
       analyser.fftSize = 256
       meter.createMediaStreamSource(mic).connect(analyser)
       const samples = new Uint8Array(analyser.fftSize)
-      const current: Recording = { recorder, mic, meter, frame: 0, chunks: [] }
-      recorder.ondataavailable = event => { if (event.data.size) current.chunks.push(event.data) }
+      const current: Recording = { recorder, mic, meter, frame: 0, chunks: [], bytes: 0 }
+      recorder.ondataavailable = event => {
+        if (!event.data.size) return
+        current.chunks.push(event.data)
+        current.bytes += event.data.size
+        if (current.bytes < RECORDING_BYTES || recorder.state === "inactive") return
+        current.full = true
+        recorder.stop()
+      }
+      // Also runs when the recording ends by itself, such as an unplugged microphone, so its words are not stranded.
+      recorder.onstop = () => void write(current, mine)
       recording.current = current
-      recorder.start()
+      // In slices, so its size is known while it grows.
+      recorder.start(1000)
       // The newest slice enters on the right and older ones slide left. Quiet slices stay dots.
       const levels: number[] = []
       let peak = 0
@@ -91,35 +110,47 @@ export function useDictation(onText: (text: string, send: boolean, wanted: () =>
     }
   }
 
+  // Turns a finished recording into words and hands them over. Stop, Send and a recording that ended by itself all land here.
+  const write = async (current: Recording, mine: number) => {
+    if (recording.current === current) release()
+    if (turn.current !== mine) return
+    setState({ phase: "writing", error: "" })
+    try {
+      const { text } = await api.dictate(new Blob(current.chunks, { type: current.recorder.mimeType }))
+      if (turn.current !== mine) return
+      if (!text) throw new Error("Nothing was heard. Try again a little closer to the microphone.")
+      if (current.send) {
+        sending.current = true
+        setState({ phase: "sending", error: "" })
+      }
+      // `wanted` turns false once the person has left, so a slow send cannot put the words back somewhere else.
+      await done.current(text, current.send === true, () => turn.current === mine)
+      if (turn.current !== mine) return
+      turn.current++
+      setState({ phase: "off", error: current.full ? "That is the longest recording dictation takes. What you said is in the message." : "" })
+    } catch (error) {
+      if (turn.current !== mine) return
+      turn.current++
+      setState({ phase: "off", error: errorMessage(error) })
+    } finally {
+      if (current.send) sending.current = false
+    }
+  }
+
   const finish = (send: boolean) => {
     const current = recording.current
-    const mine = turn.current
+    // While the browser is still asking for the microphone nothing has been recorded, so either button ends it.
+    if (!current && state.phase === "recording") return cancel()
     // Only the first of Stop and Send decides what happens to the words.
     if (!current || current.recorder.state === "inactive") return
+    current.send = send
     setState({ phase: "writing", error: "" })
-    current.recorder.onstop = async () => {
-      release()
-      try {
-        const { text } = await api.dictate(new Blob(current.chunks, { type: current.recorder.mimeType }))
-        if (turn.current !== mine) return
-        if (!text) throw new Error("Nothing was heard. Try again a little closer to the microphone.")
-        // `wanted` turns false once the person discards, so a slow send cannot put the words back afterwards.
-        await done.current(text, send, () => turn.current === mine)
-        if (turn.current !== mine) return
-        turn.current++
-        setState({ phase: "off", error: "" })
-      } catch (error) {
-        if (turn.current !== mine) return
-        turn.current++
-        setState({ phase: "off", error: errorMessage(error) })
-      }
-    }
     current.recorder.stop()
   }
 
   // Works at any point: while the browser asks for the microphone, while recording, and while the words are being written.
   const cancel = () => {
-    if (!(turn.current % 2)) return
+    if (!(turn.current % 2) || sending.current) return
     turn.current++
     const current = release()
     if (current) {
@@ -136,18 +167,19 @@ export function useDictation(onText: (text: string, send: boolean, wanted: () =>
 
 /** Takes the composer's place while recording: discard, the sound of the last few seconds, stop, send. */
 export function DictationBar({ dictation }: { dictation: Dictation }) {
-  const writing = dictation.phase === "writing"
+  const sending = dictation.phase === "sending"
+  const writing = dictation.phase === "writing" || sending
   return (
     <div className="dictation" data-phase={dictation.phase} role="group" aria-label="Dictation">
-      <button type="button" className="dictation-cancel" aria-label="Discard recording" title="Discard recording" onClick={dictation.cancel}><X size={16} /></button>
+      <button type="button" className="dictation-cancel" aria-label="Discard recording" title="Discard recording" disabled={sending} onClick={dictation.cancel}><X size={16} /></button>
       <div className="dictation-wave" ref={dictation.wave} aria-hidden="true">
         {Array.from({ length: BARS }, (_, index) => <span key={index} />)}
       </div>
-      <span className="sr-only" role="status">{writing ? "Writing what you said…" : "Recording"}</span>
+      <span className="sr-only" role="status">{sending ? "Sending…" : writing ? "Writing what you said…" : "Recording"}</span>
       <button type="button" className="dictation-stop" aria-label="Stop and edit" title="Stop and edit" disabled={writing} onClick={dictation.stop}>
         <Square size={13} fill="currentColor" />
       </button>
-      <button type="button" className="composer-send" aria-label={writing ? "Writing what you said…" : "Send recording"} title="Send" disabled={writing} onClick={dictation.send}>
+      <button type="button" className="composer-send" aria-label={sending ? "Sending…" : writing ? "Writing what you said…" : "Send recording"} title="Send" disabled={writing} onClick={dictation.send}>
         {writing ? <LoaderCircle size={16} className="spinning" /> : <ArrowUp size={16} />}
       </button>
     </div>

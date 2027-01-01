@@ -15,7 +15,7 @@ import { SkillRefSchema, type MentionRef, type SkillRef } from "@moyai/shared"
 import { api } from "../v2-api"
 import { matchSlashCommands } from "./composerState"
 import { ConnectorIcon, type MessageDraft } from "./Mention"
-import { $readDraft, $writeDraft, MentionNode } from "./MentionNode"
+import { $appendText, $readDraft, $writeDraft, MentionNode } from "./MentionNode"
 import { useMcpCatalog } from "./useMcpCatalog"
 import { useSkillCatalog } from "./useSkillCatalog"
 
@@ -50,6 +50,8 @@ function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
 export interface PromptEditor {
   focus: () => void
   insertTrigger: (symbol: "/" | "@") => void
+  /** Adds words after what is already written. The editor holds its own text once mounted, so they go in here. */
+  append: (text: string) => void
 }
 
 interface PromptInputProps {
@@ -90,6 +92,9 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
         setMatch(undefined)
         setShortcut(symbol)
       })
+    },
+    append(text) {
+      editor.update(() => $appendText(text), { tag: HISTORY_PUSH_TAG, discrete: true })
     },
   }), [editor])
   const [match, setMatch] = React.useState<ReturnType<typeof $trigger>>()

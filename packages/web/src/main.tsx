@@ -1026,7 +1026,8 @@ function App({ account, onAccountChange }: {
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
             yoloAllowed={yoloAllowed}
-            speech={speech}
+            // The desktop app does not grant the microphone yet, so it offers no speech.
+            speech={desktop ? {} : speech}
             canManageGateway={account?.permissions ? account.permissions.includes("gateway.manage") : account?.role === "admin"}
             followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
             runningRunId={interruptibleRunId(runs, activeSessionId)}

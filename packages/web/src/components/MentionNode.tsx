@@ -32,6 +32,12 @@ export function $writeDraft({ text, mentions }: MessageDraft) {
   end.insertRawText(text.slice(cursor))
 }
 
+/** Adds words after what is already written, such as a dictated sentence. */
+export function $appendText(text: string) {
+  const held = $getRoot().getTextContent()
+  $getRoot().selectEnd().insertRawText(held.trim() && !/\s$/.test(held) ? ` ${text}` : text)
+}
+
 export function $readDraft(): MessageDraft {
   let text = ""
   const mentions: Mention[] = []
