@@ -113,6 +113,8 @@ export function createTiming(clock: Clock) {
   let acceptedAt = 0
   /** When the composer took the message being sent now, counted from the tap or key that submitted it. */
   let submitAt: number | undefined
+  /** The message of the submission in progress is already on the page. */
+  let submitShown = false
   let inputs = 0
   let openedAt = 0
   let othersWrite = false
@@ -200,25 +202,32 @@ export function createTiming(clock: Clock) {
     submitting(): number {
       const now = clock.now()
       // The composer submits from inside the tap or key itself, which a busy page can deliver late.
+      submitShown = false
       return submitAt = lastInput && lastInput.at > 0 && lastInput.at <= now && now - lastInput.at <= INPUT_FRESH_MS ? lastInput.at : now
     },
 
     /** The submission that began at `began` is over. A later one, from another session's composer, is left alone. */
-    submitted(began: number) { if (submitAt === began) submitAt = undefined },
+    submitted(began: number) {
+      if (submitAt !== began) return
+      submitAt = undefined
+      submitShown = false
+    },
 
     /** How many inputs have been handled. None can be while the page is busy putting something on screen. */
     inputsSeen: () => inputs,
 
     /**
      * A message is on its way. It counts from when the composer took it, so through the upload of its files. One
-     * that did not come through the composer, a spoken one, counts from now. Enter in the composer can also pick
+     * that did not come through the composer, a spoken one, counts from now. This is for a message that shows only
+     * once the server has it: one started from Home, or spoken. Enter in the composer can also pick
      * a skill or be refused, so an input alone never says a message is on its way.
      */
     sending() {
       const from = submitAt ?? clock.now()
       // After submitting, the person went to another session. The message shows in one no longer on the page, and
-      // the messages of the one that is are not it.
-      if (othersWrite || from < openedAt) return
+      // the messages of the one that is are not it. One the conversation showed at the tap has been timed already,
+      // and the recorded message that takes its place is not a second one.
+      if (othersWrite || submitShown || from < openedAt) return
       pendingSend = from
       acceptedAt = clock.now()
     },
@@ -344,12 +353,20 @@ export function createTiming(clock: Clock) {
 
     /** A new message from a person is on the page. Counted when this browser sent one just before. */
     messageShown() {
-      const start = pendingSend
+      let start = pendingSend
       pendingSend = undefined
-      if (start === undefined || clock.now() - acceptedAt > SEND_WAIT_MS) return
+      if (start !== undefined) {
+        if (clock.now() - acceptedAt > SEND_WAIT_MS) return
+      } else if (submitAt !== undefined && !submitShown && !othersWrite && submitAt >= openedAt) {
+        // A person's own session shows the message as it is submitted, ahead of the server.
+        start = submitAt
+        submitShown = true
+      }
+      if (start === undefined) return
+      const shownFrom = start
       clock.afterPaint(at => {
-        if (hiddenSince(start)) return
-        keep({ kind: "send", at: whole(start), ms: whole(at - start) })
+        if (hiddenSince(shownFrom)) return
+        keep({ kind: "send", at: whole(shownFrom), ms: whole(at - shownFrom) })
       })
     },
 

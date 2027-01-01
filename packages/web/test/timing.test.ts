@@ -821,3 +821,28 @@ test("a message accepted after the person went to another session is not timed t
   // That session's opening is kept, and its own last message is not taken for the one sent.
   assert.deepEqual(entries().map(entry => [entry.kind, entry.at]), [["session_open", 2000]])
 })
+
+test("a message shown at the tap, ahead of the server, is the send, and its recorded copy is not another", () => {
+  const { timing, at, paint, entries } = page()
+  at(1000)
+  timing.input("tap", 1000)
+  const began = timing.submitting()
+  // The files upload, then the conversation shows the message at once.
+  at(3000)
+  timing.messageShown()
+  paint(3040)
+  // The server takes it, and its recorded copy replaces the one on screen.
+  timing.sending()
+  at(3600)
+  timing.messageShown()
+  paint(3650)
+  timing.submitted(began)
+  assert.deepEqual(entries(), [{ kind: "send", at: 1000, ms: 2040 }])
+  // A message spoken afterwards is shown only once the server has it, and counts from its acceptance.
+  at(9000)
+  timing.sending()
+  at(9300)
+  timing.messageShown()
+  paint(9350)
+  assert.deepEqual(entries()[1], { kind: "send", at: 9000, ms: 350 })
+})

@@ -17,7 +17,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
 - Live streams come back without waiting: when the page returns to the front, is restored, or the network returns, a stream that dropped, was refused, was closed by the browser, or has been trying to connect for more than 10 seconds reconnects at once, and the session stream resumes after the last event it received, so no event is shown twice or skipped. A stream whose server heartbeats stop for more than 35 seconds is replaced even if the browser reported no error; a page that was put aside first gets a moment to receive what it missed, so a healthy stream is kept.
-- The list follows the server live without downloading it again and again. The list stream names the rows that changed and only those are fetched; a session that appears or goes away, a project, goal or timer change, and every new connection load the whole list. An unchanged whole list comes back as a 304, a whole-list refresh the stream asks for goes out after one that is still out (so it costs a 304, not a second download beside the first), and a row refresh waits for it so it never lands under older rows. No request is waited for longer than 30 seconds. While the list stream is open, the events of a session the person owns do not reload the list; those of a session a teammate shared, and all of them without the stream, load the whole list.
+- The list follows the server live without downloading it again and again. The list stream names the rows that changed and only those are fetched. A session that appears is named too: its row is fetched and placed among the person's own sessions, newest first. One that goes away is dropped without a request. A project, goal or timer change, and every new connection load the whole list. An unchanged whole list comes back as a 304, a whole-list refresh the stream asks for goes out after one that is still out (so it costs a 304, not a second download beside the first), and a row refresh waits for it so it never lands under older rows. No request is waited for longer than 30 seconds. While the list stream is open, the events of a session the person owns do not reload the list; those of a session a teammate shared, and all of them without the stream, load the whole list.
 
 ## Pinned sessions
 
@@ -57,6 +57,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - On small screens the closed menu draws no session rows. Opening it draws the first screenful at once and the rest right after.
 - Opening or closing the menu on a small screen leaves the page behind it alone: the app around the menu does not render again and the page's elements are not restyled, however long the transcript is.
 - Nothing behind the open menu can be tapped, including alerts that float over the page. A tap outside the menu closes it.
+- A dialog or an actions menu that opens over a page leaves that page alone in the same way: the page's elements are not restyled as it opens or closes, however long the conversation is. The page behind still cannot be clicked, hovered or scrolled, stays hidden from assistive technology, and a press outside a menu closes it.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - A button, link, summary, menu item or board card shows a pressed tint on the frame after a finger lands on it, without waiting for the finger to lift or for the result. Inside a list that can scroll it waits 40 ms, a touch that becomes a scroll in that time never shows it, and one that becomes a scroll later clears it at once. A quick tap keeps the tint for at least 100 ms. A mouse keeps hover.
 - Opening or closing the details card over a long conversation changes only the card: the workspace around it keeps its own position, so the conversation under it is not painted again from scratch.
@@ -66,7 +67,8 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - The page shows the loading screen as soon as its stylesheet arrives, before the app's script has downloaded. It is the same screen the app shows while it checks the account.
 - The sign-in settings and the account are requested while the app's script downloads. Once that script has downloaded, so that they never slow it, Home requests the session list and a session link requests its session. A link with a fragment and every other page request neither early.
-- An answer fetched this early is used once, only if it succeeded and was requested under 30 seconds ago. A refusal or failure is asked again by the app, so sign-in, SSO redirects and session expiry behave as they do for a request made late. Showing the sign-in, setup or error screen, or leaving the page, discards the rest.
+- An answer fetched this early is used once, only if it succeeded and was requested under 30 seconds ago. A refusal or failure is asked again by the app, so sign-in, SSO redirects and session expiry behave as they do for a request made late. Showing the sign-in, setup or error screen, or leaving the page, discards the rest. An answer that is discarded, refused or too old has its download cancelled, so it does not keep a connection. The address `/sessions/stream` is not a session and opens Home.
+- A session link opened on a phone asks for the session list only once that session has arrived or failed, the menu is opened, the reader goes elsewhere, the screen becomes wide, or 30 seconds have passed. The menu is closed until then, and the list would otherwise share the connection with the session.
 - The first session list to arrive is shown. A refresh the session stream asks for while that list is still loading runs after it, not alongside it, or after 10 seconds if the list has not arrived.
 
 ## Videos in a conversation
@@ -105,6 +107,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Rows above the reply are not drawn again as it grows.
 - Typing in the message box and a reply arriving do not restyle the conversation already on screen, however long it is.
 - Draws are spaced by what the last one cost, a quarter of a second at most, so a long reply on a slow phone leaves about half of the main thread to touches and typing.
+
+## Sending a message
+
+- A message sent in a session of one's own shows in the conversation and leaves the composer on the tap, before the server answers. Attached files are uploaded first.
+- The recorded message takes the shown one's place without a second copy, whichever of the recorded message and the server's answer comes first. It is known by the run the server names, never by its words, so the same words can be sent twice.
+- A send that fails takes the message out of the conversation and puts its words and files back in the composer, ahead of anything written since, with the error shown.
+- A message sent while a turn is running shows the same way, and is then queued or steered in as before.
+- Home, a command such as `!model`, a dictated Send and a teammate's shared session keep their words in the composer until the server has answered.
 
 ## Redrawing
 

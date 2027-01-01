@@ -25,7 +25,8 @@
         start("/api/me");
         // A fragment carries a Slack or Teams sign-in, which opens its own page instead of the app.
         if (location.hash) return;
-        const session = /^\/sessions\/([\w-]+)$/.exec(location.pathname);
+        // "stream" is the session list's event stream on the API, which never ends, and not a session.
+        const session = /^\/sessions\/(?!stream$)([\w-]+)$/.exec(location.pathname);
         if (!session && location.pathname !== "/") return;
         // A session and the session list can be large. They wait until the app's script has downloaded, so they
         // never slow that download. A session link asks only for its session, which is what the reader is waiting for,

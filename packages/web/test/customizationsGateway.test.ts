@@ -3,7 +3,7 @@ import test, { type TestContext } from "node:test"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import type { CustomizationsGateway } from "../src/components/CustomizationsGateway"
 
 async function customizations(t: TestContext) {

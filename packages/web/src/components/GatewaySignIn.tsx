@@ -109,7 +109,11 @@ export function GatewaySignIn({ children }: {
       setOptions(known => keepSame(known, config))
       const signedIn = config.mode === "accounts" || config.mode === "litellm" || config.mode === "proxy"
       const response = (await takeBootRequest("/api/me")) ?? await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
-      if (!isCurrent()) return
+      if (!isCurrent()) {
+        // An answer the page fetched early has no signal to stop it, so a load that was left cancels it here.
+        void response?.body?.cancel().catch(() => {})
+        return
+      }
       if (signedIn && response?.status === 401) {
         if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
         if (straightToSso(config, location.search)) {

@@ -8,10 +8,13 @@ import { PassThrough, Readable } from "node:stream"
 import { it, type TestContext } from "node:test"
 import { createHash } from "node:crypto"
 import { serialize } from "node:v8"
-import { RunSchema, SessionSchema } from "@moyai/shared"
+import { AutomationSchema, RunSchema, SessionSchema, type Bot } from "@moyai/shared"
 import { LocalStore } from "./local-store.js"
 import { MemoryStore } from "./store.js"
-import { defineStoreSlice } from "./slice.js"
+import { defineSessionScopedSlice, defineStoreSlice } from "./slice.js"
+import { botStore } from "../plugins/bots/store.js"
+import { goalStore } from "../plugins/goals/store.js"
+import type { Goal } from "../runtime/goals.js"
 import { outcomeStore } from "../plugins/outcomes/store.js"
 
 async function fixture(t: TestContext) {
@@ -182,7 +185,7 @@ defineStoreSlice<{ listNotes(): string[] }>
 defineStoreSlice<{ listNotes?(): Promise<string[]> }>
 defineStoreSlice<Notes>({ ...notesSlice,
   // @ts-expect-error a saved field must be a map, set, list or number
-  memory: () => ({ ...notesSlice.memory(), snapshot: () => ({ enabled: false }) }) })
+  memory: owner => ({ ...notesSlice.memory(owner), snapshot: () => ({ enabled: false }) }) })
 
 it("saves a slice's fields beside the store's own and keeps those of a slice nothing asked for", async () => {
   const store = new MemoryStore()
@@ -198,7 +201,7 @@ it("saves a slice's fields beside the store's own and keeps those of a slice not
   copy.restore(new MemoryStore().snapshot())
   assert.deepEqual(await copy.slice(notesSlice).listNotes(), [], "a snapshot without the slice empties it")
 
-  const clashing = defineStoreSlice<Notes>({ ...notesSlice, id: "test-clash", memory: () => ({ ...notesSlice.memory(), snapshot: () => ({ settings: new Map() }) }) })
+  const clashing = defineStoreSlice<Notes>({ ...notesSlice, id: "test-clash", memory: owner => ({ ...notesSlice.memory(owner), snapshot: () => ({ settings: new Map() }) }) })
   await store.putSetting("kept", { value: true })
   assert.throws(() => store.slice(clashing), /cannot save a field named settings/)
   const other = defineStoreSlice<Notes>({ ...notesSlice, id: "test-other" })
@@ -209,7 +212,7 @@ it("saves a slice's fields beside the store's own and keeps those of a slice not
   damaged.restore({ ...store.snapshot(), testNotes: new Map() })
   assert.throws(() => damaged.slice(notesSlice), /Invalid local store list/)
   assert.ok(damaged.snapshot().testNotes instanceof Map, "a slice that fails to load leaves its saved fields in place")
-  const failing = defineStoreSlice<Notes>({ ...notesSlice, id: "test-failing", memory: () => ({ ...notesSlice.memory(), restore: () => { throw new Error("cannot load") } }) })
+  const failing = defineStoreSlice<Notes>({ ...notesSlice, id: "test-failing", memory: owner => ({ ...notesSlice.memory(owner), restore: () => { throw new Error("cannot load") } }) })
   const unloaded = new MemoryStore()
   unloaded.restore(store.snapshot())
   assert.throws(() => unloaded.slice(failing), /cannot load/)
@@ -227,6 +230,123 @@ it("keeps outcomes under the field names the local store file already uses", asy
   const copy = new MemoryStore()
   copy.restore(store.snapshot())
   assert.equal((await outcomeStore(copy).getOutcome("outcome"))?.statement, "Grow downloads")
+})
+
+interface Marks { mark(sessionId: string): Promise<void>; marked(): Promise<string[]> }
+let refuseMarks = false
+let marksWithoutHook = false
+const marksSlice = defineSessionScopedSlice<Marks>({
+  id: "test-marks",
+  operations: { mark: "write", marked: "read" },
+  postgres: () => { throw new Error("memory only") },
+  memory: () => {
+    let testMarks = new Set<string>()
+    const slice = {
+      snapshot: () => ({ testMarks }),
+      restore: (snapshot: Record<string, unknown>) => { testMarks = snapshot.testMarks as Set<string> },
+      sessionDeleted: (sessionId: string) => {
+        if (refuseMarks) throw new Error("cannot drop")
+        testMarks.delete(sessionId)
+      },
+      mark: async (sessionId: string) => { testMarks.add(sessionId) },
+      marked: async () => [...testMarks],
+    }
+    // A slice built around the type, to show the store refuses it.
+    if (marksWithoutHook) delete (slice as Partial<typeof slice>).sessionDeleted
+    return slice
+  },
+})
+
+// A session-scoped slice that cannot drop a deleted session's data does not compile. Never called: defining one registers it.
+export function sliceWithoutHook() {
+  return defineSessionScopedSlice<Marks>({ ...marksSlice, id: "test-marks-without-hook",
+    // @ts-expect-error a session-scoped slice must provide sessionDeleted
+    memory: () => ({ snapshot: () => ({}), restore: () => {}, mark: async () => {}, marked: async () => [] }) })
+}
+
+it("tells a session-scoped slice when a session is deleted, even one nothing has asked for yet", async t => {
+  const store = new MemoryStore()
+  for (const id of ["chat", "other"]) {
+    await store.createSession({ ...session(), id })
+    await store.slice(marksSlice).mark(id)
+  }
+  const copy = new MemoryStore()
+  copy.restore(structuredClone(store.snapshot()))
+  await copy.deleteSession("chat")
+  assert.deepEqual(await copy.slice(marksSlice).marked(), ["other"], "the copy had not loaded the slice when the session went")
+  assert.deepEqual((await store.slice(marksSlice).marked()).sort(), ["chat", "other"])
+  await store.deleteSession("chat")
+  assert.deepEqual(await store.slice(marksSlice).marked(), ["other"])
+
+  const damaged = new MemoryStore()
+  damaged.restore({ ...structuredClone(store.snapshot()), testMarks: [] })
+  await assert.rejects(damaged.deleteSession("other"), /Invalid local store set/, "a slice that cannot load fails the delete")
+  assert.equal(await damaged.sessionExists("other"), true, "with nothing changed")
+
+  marksWithoutHook = true
+  t.after(() => { marksWithoutHook = false })
+  const unhooked = new MemoryStore()
+  unhooked.restore(structuredClone(store.snapshot()))
+  await assert.rejects(unhooked.deleteSession("other"), /is session-scoped but cannot drop/, "a slice without the hook fails the delete")
+  assert.equal(await unhooked.sessionExists("other"), true, "with nothing changed")
+  marksWithoutHook = false
+
+  refuseMarks = true
+  t.after(() => { refuseMarks = false })
+  await assert.rejects(store.deleteSession("other"), /cannot drop/, "a loaded slice that fails to drop its data fails the delete")
+  assert.equal(await store.sessionExists("other"), true, "and the session is left whole")
+})
+
+it("keeps goals under the field name the local store file already uses, and drops one with its session", async () => {
+  const store = new MemoryStore()
+  const before = Object.keys(store.snapshot())
+  await store.createSession(session())
+  await goalStore(store).saveGoal({ sessionId: "chat", state: "active" } as Goal)
+  assert.deepEqual(Object.keys(store.snapshot()).filter(key => !before.includes(key)), ["goals"])
+  const copy = new MemoryStore()
+  copy.restore(structuredClone(store.snapshot()))
+  await copy.deleteSession("chat")
+  assert.equal(await goalStore(copy).sessionGoal("chat"), null)
+  assert.equal((await goalStore(store).sessionGoal("chat"))?.state, "active")
+})
+
+it("gives an in-memory slice the store that owns it", async () => {
+  const titles = defineStoreSlice<{ title(sessionId: string): Promise<string | undefined> }>({
+    id: "test-owner-titles",
+    operations: { title: "read" },
+    postgres: () => { throw new Error("memory only") },
+    memory: owner => ({ snapshot: () => ({}), restore: () => {}, title: async sessionId => (await owner.getSession(sessionId))?.title }),
+  })
+  const store = new MemoryStore()
+  await store.createSession(session())
+  assert.equal(await store.slice(titles).title("chat"), "Saved chat")
+  assert.equal(await new MemoryStore().slice(titles).title("chat"), undefined)
+})
+
+it("keeps bots under the field name the local store file already uses, and sees a bot's sessions through its store", async () => {
+  const store = new MemoryStore()
+  const before = Object.keys(store.snapshot())
+  await botStore(store).upsertBot({ id: "bot" } as Bot)
+  assert.deepEqual(Object.keys(store.snapshot()).filter(key => !before.includes(key)), ["bots"])
+  assert.equal(await botStore(store).botInUse("bot"), false)
+  await store.createSession({ ...session(), botId: "bot", isBotChat: true })
+  assert.equal(await botStore(store).botInUse("bot"), true)
+  assert.equal(await botStore(store).botInUse("other"), false)
+})
+
+it("decides whether a bot is in use from one moment, whatever changes while the answer is awaited", async t => {
+  const store = new MemoryStore()
+  const now = new Date().toISOString()
+  await store.upsertAutomation(AutomationSchema.parse({ id: "auto", name: "Nightly", ownerId: "owner", botId: "bot", triggerType: "cron",
+    prompt: "work", createdAt: now, updatedAt: now }))
+  const lists = [t.mock.method(store, "listSessions"), t.mock.method(store, "listAutomations")]
+  // The bot's only use is removed right after the question is asked, before it is answered.
+  const asked = botStore(store).botInUse("bot")
+  const removed = store.deleteAutomation("auto")
+  assert.equal(await asked, true, "the answer is for the moment it was asked")
+  await removed
+  assert.equal(await botStore(store).botInUse("bot"), false)
+  assert.deepEqual(lists.map(list => list.mock.callCount()), [0, 0], "and it never waits on the store's lists")
 })
 
 it("persists a slice across restart and rolls it back with a failed transaction", async t => {
