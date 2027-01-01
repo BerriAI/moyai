@@ -4,7 +4,8 @@ import test from "node:test"
 import { createElement } from "react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { renderToStaticMarkup } from "react-dom/server"
-import { Markdown } from "../src/components/Markdown"
+import { Markdown, warmParser, warmParserWhenIdle } from "../src/components/Markdown"
+import { loadMarkdown, warmMarkdownIn } from "../src/components/LazyMarkdown"
 import { streamedParts, type StreamedParts } from "../src/components/StreamingMarkdown"
 import { slackMarkdown } from "../src/components/slackTimeline"
 import { captureLinks } from "../src/components/computerMedia"
@@ -218,4 +219,110 @@ test("the parts of a streaming reply lay out as one block list", () => {
   assert.match(css, /\.markdown-stream \{ display: flow-root; white-space: normal; \}/)
   // Each part's first block would otherwise lose the space above it, as the reply's first block does.
   assert.match(css, /\.markdown-stream > \.markdown ~ \.markdown > :first-child \{ margin-top: \.8em; \}/)
+})
+
+test("the parser warms up one short sample per idle step, and not while the reader is interacting", () => {
+  const waiting: Array<() => void> = []
+  const samples: string[] = []
+  let interacting = false
+  warmParser(step => waiting.push(step), () => interacting, text => samples.push(text))
+  assert.equal(samples.length, 0, "nothing is parsed before the page is idle")
+  waiting.shift()!()
+  assert.equal(samples.length, 1)
+  interacting = true
+  waiting.shift()!()
+  assert.equal(samples.length, 1, "a touch puts the next sample off")
+  assert.equal(waiting.length, 1, "and it is tried again later")
+  interacting = false
+  for (let steps = 0; waiting.length; steps++) {
+    assert.ok(steps < 200, "warming up ends")
+    waiting.shift()!()
+    assert.equal(waiting.length <= 1, true)
+  }
+  const total = samples.reduce((sum, text) => sum + text.length, 0)
+  assert.ok(total >= 8_000 && total < 9_000, `${total} characters bring the parser up to speed`)
+  assert.ok(samples.every(text => text.length < 600), "no sample is long enough to hold up a touch")
+  // Between them the samples use what replies use.
+  for (const construct of ["**", "## ", "](", "https://", "- ", "1. ", "[x]", "> ", "```", "| ---", "<@U", "<#C", "!["]) {
+    assert.ok(samples.some(text => text.includes(construct)), construct)
+  }
+})
+
+test("the samples go through the parser that replies use", () => {
+  let steps = 0
+  assert.doesNotThrow(() => warmParser(step => { steps++; step() }, () => false))
+  assert.ok(steps > 11)
+})
+
+test("warming up waits for the page to load and be idle, and for a second after it was last used", () => {
+  const page = (idleCallback: boolean, readyState = "loading") => {
+    const listeners = new Map<string, () => void>()
+    const timers: Array<{ run: () => void; after: number }> = []
+    const idle: Array<(period: { timeRemaining(): number }) => void> = []
+    const samples: string[] = []
+    const state = { now: 5000, used: -Infinity, listeners, timers, idle, samples, touch: () => { state.used = state.now } }
+    warmParserWhenIdle({
+      addEventListener: (type: string, listener: () => void) => { listeners.set(type, listener) },
+      setTimeout: (run: () => void, after: number) => timers.push({ run, after }),
+      performance: { now: () => state.now },
+      document: { readyState },
+      ...(idleCallback ? { requestIdleCallback: (run: (period: { timeRemaining(): number }) => void) => idle.push(run) } : {}),
+    } as never, () => state.used, text => samples.push(text))
+    return state
+  }
+  // An idle period with this many milliseconds left, of which each sample takes ten.
+  const period = (state: ReturnType<typeof page>, left: number) => state.idle.shift()!({ timeRemaining: () => left - state.samples.length * 10 })
+  const phone = page(true)
+  assert.equal(phone.idle.length + phone.timers.length, 0, "nothing is asked for while the page loads")
+  phone.listeners.get("load")!()
+  assert.equal(phone.idle.length, 1)
+  period(phone, 0)
+  assert.equal(phone.samples.length, 1)
+  phone.now += 5000
+  // The touch lands after the next step was asked for.
+  phone.touch()
+  period(phone, 50)
+  assert.equal(phone.samples.length, 1, "a touch puts the next sample off")
+  assert.deepEqual([phone.idle.length, phone.timers.map(timer => timer.after)], [0, [1000]], "and the page is left alone for a second")
+  phone.now += 999
+  phone.timers.shift()!.run()
+  assert.deepEqual([phone.idle.length, phone.timers.length], [0, 1], "a second counts from the last use")
+  phone.now += 1
+  phone.timers.shift()!.run()
+  assert.equal(phone.idle.length, 1)
+  period(phone, 70)
+  assert.deepEqual([phone.samples.length, phone.idle.length], [4, 1], "one idle period takes the samples that fit in it, and the next one the rest")
+  phone.touch()
+  const before = phone.samples.length
+  phone.idle.shift()!({ timeRemaining: () => 50 })
+  assert.deepEqual([phone.samples.length - before, phone.idle.length, phone.timers.length], [0, 0, 1], "a period that starts on a touch parses nothing")
+  phone.now += 1000
+  phone.timers.shift()!.run()
+  phone.idle.shift()!({ timeRemaining: () => { if (phone.samples.length === before + 2) phone.touch(); return 50 } })
+  assert.deepEqual([phone.samples.length - before, phone.idle.length, phone.timers.length], [2, 0, 1], "a touch during a period ends it")
+
+  // A browser without an idle callback, such as Safari, spaces the samples out with timers.
+  const safari = page(false, "complete")
+  assert.deepEqual(safari.timers.map(timer => timer.after), [50], "a page that has already loaded starts at once")
+  safari.timers.shift()!.run()
+  assert.deepEqual([safari.samples.length, safari.timers.map(timer => timer.after)], [1, [50]])
+})
+
+test("a touch made before the renderer arrived still puts the warm-up off", async () => {
+  const listeners = new Map<string, () => void>()
+  const timers: number[] = []
+  let idle = 0
+  let now = 5000
+  warmMarkdownIn({
+    addEventListener: (type: string, listener: () => void) => { listeners.set(type, listener) },
+    setTimeout: (_: () => void, after: number) => timers.push(after), requestIdleCallback: () => idle++,
+    performance: { now: () => now }, document: { readyState: "complete" },
+  } as never)
+  assert.deepEqual([...listeners.keys()], ["pointerdown", "touchstart", "touchmove", "keydown", "wheel", "scroll"], "the page is watched from the start")
+  assert.equal(idle + timers.length, 0, "nothing is parsed before the renderer is here")
+  // The tap that opens a conversation is what fetches the renderer here.
+  listeners.get("pointerdown")!()
+  now += 200
+  await loadMarkdown()
+  assert.deepEqual([idle, timers], [0, [1000]], "the renderer arrives inside the second after the tap, and the samples wait")
 })

@@ -62,7 +62,20 @@ function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof WebAPIRateLimitedError) return reply.code(429).send()
   if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") return reply.code(424).send()
   if (error instanceof SlackUploadError) reply.header("x-moyai-slack-upload-error", error.reason)
-  return reply.code(error instanceof WorkspaceError ? error.statusCode : 502).send()
+  if (error instanceof WorkspaceError) return reply.code(error.statusCode).send()
+  trace.getActiveSpan()?.setAttribute("moyai.slack.file_failure", failureCause(error))
+  return reply.code(502).send()
+}
+
+// An error these routes do not recognise becomes a bare 502. Name it on the
+// span by class and error code only: the message can carry a URL or a host.
+function failureCause(error: unknown) {
+  if (!(error instanceof Error)) return "unknown"
+  const name = /^\w{1,64}$/.test(error.name) ? error.name : "Error"
+  const code = [error, error.cause]
+    .map(source => (source as { code?: unknown } | undefined)?.code)
+    .find((code): code is string => typeof code === "string" && /^\w{1,64}$/.test(code))
+  return code ? name + ":" + code : name
 }
 
 function badUpload(reply: FastifyReply, reason: z.infer<typeof SlackUploadInvalid>) {
@@ -364,7 +377,7 @@ async function upload(
       if (definitelyRejected(error)) throw error
       throw new SlackUploadError("permission_check_failed")
     })
-    await access.checkThread(current)
+    await access.checkThread(current, current.publisher.managed)
     signal.throwIfAborted()
     // Completion waits for Slack to process the file. Use the upload's
     // cancellation signal instead of the short metadata request timeout.
@@ -383,7 +396,7 @@ async function upload(
       span?.setAttribute("moyai.slack.completion_uncertain", true)
     }
     return { channel, fileId: ticket.file_id }
-  }, check)
+  }, check, publisher.managed)
 
   // A file ID proves staging only. Verify the actual destination on every
   // attempt, including replays while Slack is still processing the upload.
@@ -424,6 +437,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
     })
     routes.post("/api/internal/slack/upload", {
       errorHandler(error, _request, reply) {
+        reply.header("connection", "close")
         if (error.statusCode === 400) return badUpload(reply, "invalid_framing")
         throw error
       },
@@ -442,6 +456,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
         if (!access) throw new SlackAccessDenied("invalid_grant", "File unavailable in this conversation.")
         return await upload(access, length, size, request.body, signal)
       } catch (error) {
+        reply.header("connection", "close")
         if (error instanceof WorkspaceError && error.statusCode === 400) {
           const reason = error instanceof SlackUploadBadRequest ? error.reason
             : error instanceof DeliveryConflict ? "request_id_conflict"

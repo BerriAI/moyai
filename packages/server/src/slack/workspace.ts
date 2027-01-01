@@ -90,6 +90,8 @@ interface SlackProfileLink {
   workspaceId: string
   slackUserId: string
   interactive?: boolean
+  /** Set when a managed bot offered the link, so the confirmation comes from that bot's own app. */
+  botId?: string
   nonce: string
   expiresAt: number
 }
@@ -1228,7 +1230,10 @@ export class SlackWorkspace extends AgentChatSurface {
     const event = slackRequestEvent(request)
     if (resume) slackDecision(event, "stored", "waiting_for_link")
     // Separately installed bots have no interactivity endpoint. Older links also used plain text.
-    const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: userId, interactive: !managed }
+    const data: SlackProfileLink = {
+      ...pending, installation, workspaceId, slackUserId: userId, interactive: !managed,
+      ...(request.managedBotId && { botId: request.managedBotId }),
+    }
     const payload = Buffer.from(JSON.stringify(data)).toString("base64url")
     const url = new URL(`${this.publicUrl}/`)
     url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
@@ -1268,7 +1273,7 @@ export class SlackWorkspace extends AgentChatSurface {
     if (confirmation) {
       const { resuming, responseUrl } = confirmation
       if (responseUrl) this.replaceSignInPrompt(responseUrl, resuming)
-      else if (!data.interactive) this.announceLink(data.installation, data.slackUserId)
+      else if (!data.interactive) this.announceLink(data.installation, data.slackUserId, undefined, data.botId)
       return { ...base, resuming }
     }
     const botToken = await this.activeBotToken(data.installation).catch(() => null)
@@ -1281,9 +1286,13 @@ export class SlackWorkspace extends AgentChatSurface {
       .catch(() => console.warn("Slack sign-in confirmation failed"))
   }
 
-  announceLink(installation: string, slackUserId: string, text = "✅ You’re successfully connected to Moyai.") {
-    void this.activeBotToken(installation)
-      .then(botToken => botToken && this.deliver(botToken, { channel: slackUserId, senderId: slackUserId }, text))
+  announceLink(installation: string, slackUserId: string, text = "✅ You’re successfully connected to Moyai.", managedBotId?: string) {
+    // A link a managed bot offered is confirmed by that bot's own app, never the
+    // workspace app: the person may only ever have talked to the bot.
+    void (managedBotId
+      ? this.managed.delivery(installation, managedBotId)
+      : this.activeBotToken(installation).then(token => token ? { token, author: undefined } : undefined))
+      .then(identity => identity && this.deliver(identity.token, { channel: slackUserId, senderId: slackUserId }, text, undefined, undefined, identity.author))
       .catch(() => console.warn("Slack link confirmation failed"))
   }
 

@@ -182,6 +182,11 @@ it("lets an incognito bot reach all of its own sessions and nothing else reach t
   assert.deepEqual(await names(secretChat.id), ["Plain", "Secret"])
   const refused = await call(ordinary.id, "orchestration", "delegate_to_bot", { botId: secret.id, prompt: "What do you remember?" })
   assert.equal(refused.error, "Bot not found or disabled.")
+  // The refusal is final and points at list_bots, so the agent does not repeat the same id.
+  assert.equal(refused.retryable, false)
+  assert.match(refused.message, /Do not retry this botId\. Call list_bots/)
+  const unknown = await call(ordinary.id, "orchestration", "delegate_to_bot", { botId: "stampbot", prompt: "Review" })
+  assert.deepEqual(unknown, refused)
 
   // Another bot's work for an incognito bot stays hidden from that other bot's own chats.
   const task = await orchestrator.startTask({ userId: owner, teamId: "team-default", parentSessionId: secretChat.id, parentRunId: `run-${secretChat.id}`, bot: plain, prompt: "Help" })
