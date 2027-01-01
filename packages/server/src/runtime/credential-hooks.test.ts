@@ -118,6 +118,7 @@ test("a failure that quotes a hook's secret is scrubbed, whether the runner or t
   assert.equal(refused.error, "gateway refused a request carrying [REDACTED]")
   assert.equal(turns.length, 1)
   // Spans are left out here: a span records the error it ends on as thrown, for every credential, built in or not.
+  // Tracked in #2353. Drop the `false` when that is fixed.
   await unseen(session.id, false)
 })
 
