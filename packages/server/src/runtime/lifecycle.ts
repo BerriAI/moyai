@@ -2261,7 +2261,7 @@ export class SessionOrchestrator {
     const [workspace, granted, handoff, knowledgeLookup, preferences, memories] = await Promise.all([
       withPreSubmitSpan("build_request.slack_auth", () =>
         withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () =>
-          session.unpersonalized ? undefined : this.credentials.slack.forTurn(session, run, actor, source))),
+          session.unpersonalized ? undefined : this.credentials.forTurn(session, run, actor, source, secrets))),
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
@@ -2308,7 +2308,6 @@ export class SessionOrchestrator {
       userId: userId ?? "moyai-system", teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
-    if (workspace?.slackToken) secrets.push(workspace.slackToken)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
     // OAuth changes the tool catalog even when the adapter still sees the same "litellm" server.
     const scope = connectorId ? { connectorId, runId: run.id } : manual
@@ -2679,6 +2678,7 @@ export class SessionOrchestrator {
     // e.g. an ACP setup timeout surfaced through a runner error event.
     const classified = failed ? classifyTerminalFailure(text) : undefined
     this.recordRunOutcome(store, run, status, failed ? (classified !== "unknown" ? classified : failureReason) : undefined, inAttempt)
+    this.credentials.turnEnded(store, run)
     afterTurn(this.turnHooks, store, run, status, text)
     return queued
   }

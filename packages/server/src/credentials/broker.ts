@@ -5,16 +5,21 @@ import { usesDirectory } from "../auth/auth.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { GitHubAccess, RepositoryWorkspaceContext } from "../github.js"
-import { SecretBox } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, SecretBox } from "../workspace/messages.js"
 import { GatewayCredentials } from "./gateway.js"
 import type { GitProviderRegistry } from "../git-providers/registry.js"
 import { GitHubCredentials } from "./github.js"
+import { CredentialHooks, type WorkspaceGrant } from "./hooks.js"
 import { humanRunPrincipal, inheritedTaskScope, runPrincipal, secretsBot } from "./grants.js"
 import { OnePasswordSecrets } from "./onepassword.js"
 import { botSecretsKey, SecretLists } from "./personal-secrets.js"
-import { SlackCredentials, type WorkspaceTools } from "./slack.js"
+import { SlackCredentials, type TurnActor, type WorkspaceTools } from "./slack.js"
 
 const fallbackRelaySecret = randomBytes(32).toString("base64url")
+const turnSecretsKey = (runId: string) => `turn-secrets:${runId}`
+
+/** What the credential hooks grant one turn: the workspace grant, plus the secrets the other hooks named. */
+export type TurnGrant = WorkspaceGrant & { secrets?: Record<string, string> }
 
 export class CredentialBroker {
   readonly github: GitHubCredentials
@@ -23,10 +28,13 @@ export class CredentialBroker {
   readonly personalSecrets: SecretLists
   readonly botSecrets: SecretLists
   readonly onePassword: OnePasswordSecrets
+  /** Where a credential is attached to a turn. Slack's workspace grant is the built-in one. */
+  readonly hooks = new CredentialHooks()
+  private readonly box: SecretBox
 
   constructor(private readonly config: AppConfig, private readonly store: Store, github: GitHubAccess, gateway: LiteLLMGateway,
     workspaceTools?: WorkspaceTools, providers?: GitProviderRegistry) {
-    const box = new SecretBox(config.sessionSecret)
+    const box = this.box = new SecretBox(config.sessionSecret)
     const gitBox = new SecretBox(config.sessionSecret.length >= 32 ? config.sessionSecret : fallbackRelaySecret, "moyai-git-relay-v1")
     this.github = new GitHubCredentials(config, store, github, box, gitBox, providers)
     this.gateway = new GatewayCredentials(store, gateway)
@@ -34,6 +42,35 @@ export class CredentialBroker {
     this.personalSecrets = new SecretLists(config, store, box, userId => `user-secrets:${userId}`)
     this.botSecrets = new SecretLists(config, store, box, botSecretsKey)
     this.onePassword = new OnePasswordSecrets(config, store, box)
+    this.hooks.register("slack", async ({ session, run, actor, source }) => {
+      const workspace = await this.slack.forTurn(session, run, actor, source)
+      return workspace && { workspace }
+    }, { builtIn: true })
+  }
+
+  /**
+   * Asks the credential hooks what this turn carries. Every granted value joins `redactions` at once. Secrets
+   * from hooks are also saved sealed before the request can be sent, so a turn picked up after a restart still
+   * redacts them.
+   */
+  async forTurn(session: Session, run: Run, actor: TurnActor, source: unknown, redactions: string[]): Promise<TurnGrant | undefined> {
+    const { workspace, secrets } = await this.hooks.run({ session, run, actor, source }, redactions)
+    const values = Object.values(secrets)
+    if (!values.length) return workspace
+    assertWorkspaceEncryptionSecret(this.config.sessionSecret)
+    const key = turnSecretsKey(run.id)
+    // A rebuilt request asks the hooks again and may get new values. The earlier ones stay redacted too.
+    // Nothing is saved for a turn another part of the request has already failed: turnEnded has run by then.
+    await this.store.updateGatewayGrant(key, async (raw, store) => (await store.getRun(run.id))?.finishedAt ? null
+      : this.box.seal(key, [...new Set([...this.box.open<string[]>(key, raw) ?? [], ...values])]))
+    return { instructions: "", ...workspace, secrets }
+  }
+
+  /** Drops the turn's saved hook secrets once its end is committed. */
+  turnEnded(store: Store, run: Run) {
+    if (!this.hooks.external) return
+    const key = turnSecretsKey(run.id)
+    store.afterCommit(() => void this.store.updateGatewayGrant(key, async () => null).catch(() => {}))
   }
 
   /**
@@ -46,22 +83,25 @@ export class CredentialBroker {
     const userId = humanRunPrincipal(run) ?? (run.initiatorSource === "automation" ? run.initiatorUserId : null)
     const session = await this.store.getSession(run.sessionId)
     const bot = session?.botId ? await this.store.getBot(session.botId) : null
+    const key = turnSecretsKey(run.id)
     return [
+      ...(this.box.open<string[]>(key, await this.store.getGatewayGrant(key)) ?? []),
       ...(userId ? Object.values(await this.personalSecrets.read(userId)) : []),
       ...(bot && bot.ownerId === run.initiatorUserId ? Object.values(await this.botSecrets.read(bot.id)) : []),
     ]
   }
 
   async turnBundle(session: Session, run: Run, harnessId: string, repositories: RepositoryWorkspaceContext,
-    gateway: Awaited<ReturnType<GatewayCredentials["forTurn"]>>, slack: Awaited<ReturnType<SlackCredentials["forTurn"]>>,
+    gateway: Awaited<ReturnType<GatewayCredentials["forTurn"]>>, slack: TurnGrant | undefined,
     gatewayMcpToken: typeof gateway.gatewayMcpToken) {
     const userId = await runPrincipal(this.store, run)
     const { env, redactions } = await this.github.workspaceEnv(session, run, repositories)
     const botId = await secretsBot(this.store, run, usesDirectory(this.config))
     const own = userId && !await inheritedTaskScope(this.store, run) ? await this.personalSecrets.read(userId) : {}
     const bots = botId ? await this.botSecrets.read(botId) : {}
-    // The runner takes one list. A bot's own secret wins over its owner's of the same name.
-    const personalSecrets = { ...own, ...bots }
+    const hooked = slack?.secrets ?? {}
+    // The runner takes one list. A bot's own secret wins over its owner's of the same name, and both win over a hook's.
+    const personalSecrets = { ...hooked, ...own, ...bots }
     const { sessionSecret } = this.config
     const nativeStateKey = userId && sessionSecret !== DEFAULT_SESSION_SECRET && sessionSecret.length >= 32
       ? createHmac("sha256", sessionSecret)
@@ -79,7 +119,7 @@ export class CredentialBroker {
       workspaceFiles: repositories.workspaceFiles,
       env,
       // Both values of a shared name: the workspace may still hold the other from an earlier turn.
-      redactions: [...Object.values(own), ...Object.values(bots), ...redactions, ...(nativeStateKey ? [nativeStateKey] : [])],
+      redactions: [...Object.values(hooked), ...Object.values(own), ...Object.values(bots), ...redactions, ...(nativeStateKey ? [nativeStateKey] : [])],
     }
   }
 }
