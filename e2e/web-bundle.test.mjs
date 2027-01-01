@@ -25,9 +25,10 @@ const limits = {
   styles: 41_000,
   /**
    * Every script and stylesheet fetched before the app runs: the two above, and what they import by name or preload.
-   * A cold Home load in Chromium asks for exactly these before the page is first idle. The pages fetched ahead once
-   * it is idle (the transcript, the Markdown parser, Settings) are left out on purpose: they wait for a free main
-   * thread, so they do not hold up the first draw or the first tap. They count toward `everything`.
+   * A cold Home load in Chromium asks for exactly these before its first idle callback. The pages fetched ahead
+   * after that (the transcript, the Markdown parser, Settings) are left out on purpose: the first draw does not
+   * wait for them. The app asks for them when the browser reports idle time, or after a few seconds at the latest,
+   * so they can still arrive while someone is tapping. They count toward `everything`.
    */
   firstLoad: 415_800,
   /** Every script and stylesheet in the build, which adds the pages and panels loaded when first used or when idle. */
