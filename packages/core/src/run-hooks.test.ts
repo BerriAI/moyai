@@ -142,12 +142,14 @@ it("only ever gives a one-time answer: with nothing but \"always\" on offer it c
   assert.deepEqual(outcomes, [{ outcome: { outcome: "cancelled" } }, { outcome: { outcome: "cancelled" } }])
 })
 
-it("gives the hook what earlier updates said about a tool call when the request carries only its id", async () => {
+it("gives the hook what earlier updates said about a tool call when the request carries only its id or null input", async () => {
   const { moyai, run } = setup([{
     steps: [
       { sessionUpdate: "tool_call", toolCallId: "call-7", title: "Delete build/", kind: "delete", rawInput: { path: "build" } },
       { sessionUpdate: "tool_call_update", toolCallId: "call-7", rawInput: { path: "build", recursive: true } },
       { requestPermission: { toolCall: { toolCallId: "call-7" }, options: [{ optionId: "yes", name: "Allow", kind: "allow_once" }] } },
+      // Some adapters send null input on the request for a call they already described.
+      { requestPermission: { toolCall: { toolCallId: "call-7", rawInput: null }, options: [{ optionId: "yes", name: "Allow", kind: "allow_once" }] } },
     ],
   }])
   const seen: unknown[] = []
@@ -155,7 +157,8 @@ it("gives the hook what earlier updates said about a tool call when the request 
 
   await collect(run("clean up"))
 
-  assert.deepEqual(seen, [{ toolCallId: "call-7", title: "Delete build/", kind: "delete", input: { path: "build", recursive: true } }])
+  const described = { toolCallId: "call-7", title: "Delete build/", kind: "delete", input: { path: "build", recursive: true } }
+  assert.deepEqual(seen, [described, described])
 })
 
 it("tells after hooks what was asked even when a before hook edits the turn in place, and reports a cancelled turn as interrupted", async () => {

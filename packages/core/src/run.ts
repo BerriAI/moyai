@@ -184,7 +184,9 @@ async function* harnessTurn(
   const describeTool = ({ toolCallId, title, kind, rawInput }: { toolCallId: string; title?: string | null; kind?: string | null; rawInput?: unknown }) => {
     const tool: ToolPayload = {
       ...tools.get(toolCallId), toolCallId,
-      ...(title && { title }), ...(kind && { kind }), ...(rawInput !== undefined && { input: rawInput }),
+      ...(title && { title }), ...(kind && { kind }),
+      // A request can carry null input for a call whose input an earlier update gave.
+      ...(rawInput != null && { input: rawInput }),
     }
     tools.set(toolCallId, tool)
     return { ...tool }
