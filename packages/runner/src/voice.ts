@@ -4,21 +4,17 @@ import { join } from "node:path"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { z } from "zod"
-import type { RunnerTurnRequest } from "@moyai/shared"
+import { moyaiVoiceIdentity, type RunnerTurnRequest } from "@moyai/shared"
 import { agentFileMode } from "./agent-isolation.js"
 import { configuredRelay, configuredServer } from "./relay.js"
 import { failedTool } from "./tool-errors.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 
-// The one Moyai voice. Video narration and every other spoken message use it, so
-// Moyai sounds the same everywhere. See docs/spoken-voice.md.
+// The one Moyai voice. Video narration and every other spoken message use it, and Talk
+// takes the same name and style from @moyai/shared. See docs/spoken-voice.md.
 export function moyaiVoice(env: NodeJS.ProcessEnv = process.env) {
-  return {
-    model: env.MOYAI_VOICE_MODEL?.trim() || "openai/gpt-4o-mini-tts",
-    voice: env.MOYAI_VOICE?.trim() || "ash",
-    instructions: env.MOYAI_VOICE_STYLE?.trim() ||
-      "Speak like a teammate giving a quick update out loud: calm, plain and direct, at an easy pace. No announcer or sales tone.",
-  }
+  const { voice, style } = moyaiVoiceIdentity(env)
+  return { model: env.MOYAI_VOICE_MODEL?.trim() || "openai/gpt-4o-mini-tts", voice, instructions: style }
 }
 
 // A line is a sentence or two. Longer text belongs in several lines or in writing.
