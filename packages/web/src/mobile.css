@@ -258,6 +258,8 @@
     .kanban-card-meta, .kanban-status-tag, .kanban-pr, .kanban-card-time { font-size: 13px; }
     .kanban-column-empty { padding: 48px 12px; font-size: 16px; text-align: center; }
     .kanban-harness-option { min-height: 44px; font-size: 15px; }
+    /* The Usage chart is drawn 360 wide on a phone, so these land near 11px on screen. */
+    .an-chart-axis { font-size: 14px; }
 
     /* Dialogs and pickers rise from the bottom edge, within reach of a thumb. */
     .management-dialog, .management-dialog-wide {

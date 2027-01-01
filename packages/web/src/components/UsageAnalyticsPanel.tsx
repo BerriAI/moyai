@@ -29,6 +29,7 @@ import {
 } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
+import { usePhone } from "../phone"
 import { EmptyState, ErrorNotice, PanelHeader, SearchField } from "./ManagementUI"
 import { HarnessLogo } from "./HarnessLogo"
 import { UsageToolsChart } from "./UsageToolsChart"
@@ -251,10 +252,12 @@ function StackedSpendChart({
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null)
   const visibleFeatures = selectedFeature ? [selectedFeature] : USAGE_ANALYTICS_FEATURES
 
-  const width = 920
-  const height = 248
-  const padLeft = 56
-  const padRight = 60
+  // A phone draws the chart on a narrower canvas, so the axis labels are not scaled down to a third of their size.
+  const phone = usePhone()
+  const width = phone ? 360 : 920
+  const height = phone ? 220 : 248
+  const padLeft = phone ? 52 : 56
+  const padRight = phone ? 24 : 60
   const padTop = 16
   const padBottom = 34
   const plotW = width - padLeft - padRight
@@ -265,9 +268,11 @@ function StackedSpendChart({
   const maxMerged = Math.max(4, Math.ceil(Math.max(...daily.map(d => d.prsMergedCount), 0) / 4) * 4)
   const mergedY = (point: UsageAnalyticsDailyPoint) => padTop + plotH - (point.prsMergedCount / maxMerged) * plotH
   const slotW = daily.length > 0 ? plotW / daily.length : plotW
-  const barW = Math.max(4, Math.min(24, slotW * 0.68))
+  const barW = Math.max(phone ? 1.5 : 4, Math.min(24, slotW * 0.68))
 
-  const labelInterval = daily.length <= 10 ? 1 : daily.length <= 31 ? 4 : 12
+  const labelInterval = phone
+    ? daily.length <= 10 ? 2 : daily.length <= 31 ? 7 : 30
+    : daily.length <= 10 ? 1 : daily.length <= 31 ? 4 : 12
   const activePoint = hoveredIndex !== null ? daily[hoveredIndex] : daily[daily.length - 1]
 
   const mergedPath = daily.map((point, index) => {
