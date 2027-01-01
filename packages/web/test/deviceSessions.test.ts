@@ -37,6 +37,14 @@ function note(indexedDB: IDBFactory) {
   return { owner, ids }
 }
 
+const held: { forgotten?: string[] } = {}
+/** The sessions the database names as removed for good. */
+async function forgottenIn(factory: IDBFactory) {
+  held.forgotten = undefined
+  await stored(factory)
+  return held.forgotten
+}
+
 /** Everything the database holds, read without going through the class under test. */
 async function stored(factory: IDBFactory) {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -53,8 +61,10 @@ async function stored(factory: IDBFactory) {
       request.onerror = () => reject(request.error)
     })
     const [state, transcripts, chunks] = await Promise.all([all("state"), all("transcripts"), all("events")])
+    held.forgotten = (state as unknown[]).find(record => Array.isArray(record)) as string[] | undefined
     return {
-      state: (state as { owner: string }[]).map(record => record.owner),
+      // The owner record. `forgottenIn` reads the other thing the state store holds.
+      state: (state as { owner?: string }[]).flatMap(record => record.owner ?? []),
       transcripts: (transcripts as { id: string }[]).map(record => record.id), events: chunks as string[],
     }
   } finally {
@@ -496,7 +506,7 @@ test("a session missing from one list is stored again once a later list names it
   const put = IDBObjectStore.prototype.put
   let writes = 0
   IDBObjectStore.prototype.put = function (...args: Parameters<typeof put>) {
-    writes += 1
+    if (this.name !== "state") writes += 1
     return put.apply(this, args)
   }
   try {
@@ -516,7 +526,7 @@ test("a session missing from one list is stored again once a later list names it
   const turn = waiting.flush()
   waiting.keepOnly([session("old")])
   IDBObjectStore.prototype.put = function (...args: Parameters<typeof put>) {
-    writes += 1
+    if (this.name !== "state") writes += 1
     return put.apply(this, args)
   }
   try {
@@ -615,4 +625,43 @@ test("a page still opening its store when the account signed out and in again do
   assert.equal(next.hasTranscript("b"), true)
   await save(next, "c", events("c", 1, 2))
   assert.deepEqual((await stored(indexedDB)).transcripts, ["b", "c"])
+})
+
+test("a tab that has not heard a copy was removed for good cannot write it back", async () => {
+  const indexedDB = new IDBFactory()
+  const first = new DeviceSessions("owner", profile(indexedDB))
+  await save(first, "bot", events("bot", 1, 3))
+  await save(first, "deleted", events("deleted", 1, 3))
+  // This tab still holds an older list, and has more of both sessions to write.
+  const behind = new DeviceSessions("owner", profile(indexedDB))
+  await opened(behind)
+  behind.keepOnly([session("bot"), session("deleted")])
+  await behind.flush()
+  behind.saveTranscript("bot", events("bot", 1, 4))
+  behind.saveTranscript("deleted", events("deleted", 1, 4))
+
+  // The first tab learns the bot went incognito, and deletes the other session.
+  first.keepOnly([session("bot", { incognito: true }), session("deleted")])
+  await first.forgetTranscript("deleted")
+  await first.flush()
+  assert.deepEqual((await stored(indexedDB)).transcripts, [])
+
+  await behind.flush()
+  const after = await stored(indexedDB)
+  assert.deepEqual(after.transcripts, [], "the older tab's pending events do not bring either copy back")
+  assert.deepEqual(after.events, [])
+  // Its later events are dropped too, without asking the database again.
+  await save(behind, "bot", events("bot", 1, 5))
+  assert.deepEqual((await stored(indexedDB)).transcripts, [])
+
+  // A session that never had a copy leaves no trace when it is forgotten, not even its name.
+  await first.forgetTranscript("secret-incognito-chat")
+  assert.doesNotMatch(JSON.stringify((await forgottenIn(indexedDB))), /secret/)
+  assert.deepEqual([...await forgottenIn(indexedDB) ?? []].sort(), ["bot", "deleted"])
+
+  // A later visit is told the same by the database before its own list arrives.
+  const later = new DeviceSessions("owner", profile(indexedDB))
+  await save(later, "bot", events("bot", 1, 6))
+  await save(later, "deleted", events("deleted", 1, 6))
+  assert.deepEqual((await stored(indexedDB)).transcripts, [])
 })

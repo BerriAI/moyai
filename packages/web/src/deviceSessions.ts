@@ -34,8 +34,11 @@ export const DEVICE_SESSION_LIMITS = {
   chunk: 250,
 } as const
 
-/** Streaming appends a few events at a time; one write a second covers them. */
-const TRANSCRIPT_WRITE_DELAY_MS = 1_000
+/**
+ * Streaming appends a few events at a time, and one write covers a burst. The wait also keeps the first write
+ * of a long transcript out of the moments in which its session is still being drawn.
+ */
+const TRANSCRIPT_WRITE_DELAY_MS = 2_000
 /** Server lists arrive in bursts while anything is running, and one check of the database covers a burst. */
 const RECONCILE_DELAY_MS = 2_000
 /** A write waits for a quiet moment on the page, but not longer than this. */
@@ -174,6 +177,19 @@ async function transact<T>(db: IDBDatabase, mode: IDBTransactionMode, run: (tx: 
   }
 }
 
+/**
+ * Sessions whose stored copy was removed for good (deleted here, refused, or no longer allowed on the device),
+ * kept in the database so a tab that has not heard yet cannot write the copy back. Only a session that had a
+ * copy is named. A session that is merely missing from one list is not: it may have been created a moment
+ * ago, and each tab's own list decides for it.
+ */
+const FORGOTTEN = "forgotten"
+const MAX_FORGOTTEN = 200
+
+async function forgotten(tx: IDBTransaction): Promise<string[]> {
+  return (await request(tx.objectStore(STATE).get(FORGOTTEN)) as string[] | undefined) ?? []
+}
+
 const eventsOf = (id: string) => IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER])
 
 function dropTranscript(tx: IDBTransaction, id: string) {
@@ -250,8 +266,8 @@ export class DeviceSessions {
   /** Sessions not written again from this page: deleted, not allowed, too large, or a write failed. */
   private readonly skipped = new Set<string>()
   private readonly pending = new Map<string, readonly SessionEvent[]>()
-  /** What the latest server list allows, until it has been applied to the database. */
-  private listed: ReadonlySet<string> | undefined
+  /** What the latest server list allows and what it names but bars, until it has been applied to the database. */
+  private listed: { ids: ReadonlySet<string>; barred: ReadonlySet<string> } | undefined
   /**
    * The sessions the latest server list allows. Once a list has arrived nothing else is written: a session
    * created a moment ago can be missing from a list requested before it, and is written once a later list names it.
@@ -467,6 +483,8 @@ export class DeviceSessions {
       if (this.skipped.has(id)) return undefined
       // The list may have changed while this write waited its turn.
       if (!this.allowed(id)) return []
+      // Another tab may know what this one has not heard yet: the session was deleted or may no longer be kept.
+      if ((await forgotten(tx)).includes(id)) return undefined
       const records = tx.objectStore(TRANSCRIPTS)
       const chunks = tx.objectStore(EVENTS)
       let record = await request(records.get(id)) as TranscriptRecord | undefined
@@ -532,14 +550,19 @@ export class DeviceSessions {
   keepOnly(sessions: readonly Session[]) {
     if (!this.owner) return
     const listed = new Set<string>()
+    const barred = new Set<string>()
     for (const session of sessions) {
-      if (keptOnDevice(session)) listed.add(session.id)
+      if (keptOnDevice(session)) {
+        listed.add(session.id)
+        continue
+      }
+      barred.add(session.id)
       // An older answer for this session may still be on its way, and must not store it again.
-      else this.skipped.add(session.id)
+      this.skipped.add(session.id)
     }
     this.latest = listed
     for (const id of [...this.pending.keys()]) if (!listed.has(id)) this.pending.delete(id)
-    this.listed = listed
+    this.listed = { ids: listed, barred }
     // Lists arrive in bursts. The first is applied at once and the rest shortly after the last of a burst.
     this.cancelReconcile ??= later(() => {
       this.cancelReconcile = undefined
@@ -554,8 +577,14 @@ export class DeviceSessions {
     if (!listed) return
     void this.run("readwrite", async tx => {
       // The database is asked, not this tab's memory: another tab or an earlier visit may have stored these.
-      const gone = (await request(tx.objectStore(TRANSCRIPTS).getAllKeys()) as string[]).filter(id => !listed.has(id))
+      const gone = (await request(tx.objectStore(TRANSCRIPTS).getAllKeys()) as string[]).filter(id => !listed.ids.has(id))
       for (const id of gone) dropTranscript(tx, id)
+      // A session the server still lists but no longer allows here stays removed for tabs with an older list.
+      const barred = gone.filter(id => listed.barred.has(id))
+      if (barred.length) {
+        const before = await forgotten(tx)
+        tx.objectStore(STATE).put([...before.filter(id => !barred.includes(id)), ...barred].slice(-MAX_FORGOTTEN), FORGOTTEN)
+      }
       return gone
     }).then(gone => {
       for (const id of gone ?? []) this.unremember(id)
@@ -570,10 +599,21 @@ export class DeviceSessions {
     return this.run("readwrite", async tx => dropTranscript(tx, id)).then(() => {})
   }
 
-  /** Deletes the stored transcript and never stores this session again from this page. */
+  /**
+   * Deletes the stored transcript and never stores this session again from this page, or from another tab
+   * that has not heard yet.
+   */
   forgetTranscript(id: string): Promise<void> {
     this.skipped.add(id)
-    return this.removeTranscript(id)
+    this.pending.delete(id)
+    this.unremember(id)
+    return this.run("readwrite", async tx => {
+      // A session that never had a copy leaves no trace here either, not even its name.
+      if (!await request(tx.objectStore(TRANSCRIPTS).getKey(id))) return
+      dropTranscript(tx, id)
+      const before = await forgotten(tx)
+      if (!before.includes(id)) tx.objectStore(STATE).put([...before, id].slice(-MAX_FORGOTTEN), FORGOTTEN)
+    }).then(() => {})
   }
 
   /** Writes everything pending now. The page calls this as it is hidden, since a discarded tab gets no later chance. */

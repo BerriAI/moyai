@@ -425,11 +425,17 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
   })
   const restore = async (keep: (detail: D) => boolean): Promise<D> => {
     const [state, events] = await Promise.all([options.getSession(id, true), cache.device.readTranscript(id)])
+    // The server's answer comes first: a session that may no longer be kept loses its copy whatever the
+    // device said, and whether or not the download that follows succeeds.
+    if (!keep(state)) {
+      void cache.device.forgetTranscript(id)
+      return options.getSession(id, false)
+    }
     // The device was only slow to answer. The transcript downloads this once and the copy stays for next time.
     if (events === "slow") return options.getSession(id, false)
     const latest = latestServerSeq(state)
     // A copy that cannot be read, or that runs past the server's own log, is not this session's history.
-    if (!events || !keep(state) || (latest !== undefined && transcriptCursor(events) > latest)) {
+    if (!events || (latest !== undefined && transcriptCursor(events) > latest)) {
       void cache.device.removeTranscript(id)
       return options.getSession(id, false)
     }

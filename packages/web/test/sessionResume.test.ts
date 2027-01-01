@@ -939,6 +939,30 @@ test("a device that is only slow to answer keeps its copy for the next reload", 
   assert.deepEqual(next.requests, [{ id: "A", metadataOnly: true }])
 })
 
+test("a copy the server no longer allows is removed even when the device is slow and the download fails", async () => {
+  const indexedDB = new IDBFactory()
+  const server = { A: [message("A", 1, "private words")] }
+  await visit(harness(server), indexedDB, "A")
+  const h = harness(server)
+  h.sessions.A = { incognito: true }
+  const cache = reloaded(indexedDB)
+  const device = cache.device as DeviceSessions
+  // The device does not answer in time, and by then the connection is gone: the download that follows fails.
+  device.readTranscript = async () => {
+    await settle()
+    h.refused.A = Object.assign(new Error("offline"), { status: 503 })
+    return "slow"
+  }
+  const view = h.open("A", cache)
+  await drain(cache)
+  assert.deepEqual(h.requests, [{ id: "A", metadataOnly: true }, { id: "A", metadataOnly: false }])
+  assert.equal(h.errors.length, 1)
+  assert.equal(h.timelines.length, 0)
+  view.close()
+  await drain(cache)
+  assert.equal(await kept(indexedDB, "A"), undefined, "the server had already said it may not be kept")
+})
+
 test("a stored transcript the server now refuses is removed without being shown", async () => {
   for (const status of [403, 404, 410]) {
     const indexedDB = new IDBFactory()
