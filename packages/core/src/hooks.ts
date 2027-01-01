@@ -96,11 +96,13 @@ export class HookRunner<P extends HookPayloads = HookPayloads> {
   /**
    * Runs the before hooks one at a time, in order. Fails closed: the first
    * throw or timeout stops the chain and returns a blocked result. Never rejects.
+   * Pass `signal` to stop waiting when the caller no longer needs the answer: the
+   * running hook's `context.signal` aborts and the result is blocked.
    */
-  async runBefore<K extends HookPoint>(point: K, payload: P[K]): Promise<BeforeResult<P[K]>> {
+  async runBefore<K extends HookPoint>(point: K, payload: P[K], signal?: AbortSignal): Promise<BeforeResult<P[K]>> {
     let current = payload;
     for (const entry of [...this.beforeHooks[checkPoint(point)]]) {
-      const outcome = await settle(entry, current);
+      const outcome = await settle(entry, current, signal);
       if (!outcome.ok) {
         return { blocked: true, hook: entry.name, reason: outcome.reason, error: outcome.error };
       }
@@ -160,8 +162,18 @@ function checkTimeout(timeoutMs: number): number {
 
 type Outcome = { ok: true; value: unknown } | { ok: false; reason: HookFailure; error: unknown };
 
-async function settle<T>(entry: Entry<(payload: T, context: HookContext) => unknown>, payload: T): Promise<Outcome> {
+async function settle<T>(entry: Entry<(payload: T, context: HookContext) => unknown>, payload: T, stop?: AbortSignal): Promise<Outcome> {
   const controller = new AbortController();
+  // The caller gave up. The hook is told through its signal, and the chain counts as blocked.
+  let give = () => {};
+  const stopped = new Promise<Outcome>((resolve) => {
+    give = () => {
+      controller.abort(stop?.reason);
+      resolve({ ok: false, reason: "threw", error: stop?.reason });
+    };
+    if (stop?.aborted) give();
+    else stop?.addEventListener("abort", give, { once: true });
+  });
   const timeout = (): Outcome => {
     const error = new HookTimeoutError(entry.name, entry.timeoutMs);
     controller.abort(error);
@@ -182,9 +194,10 @@ async function settle<T>(entry: Entry<(payload: T, context: HookContext) => unkn
     (error: unknown): Outcome => (late() ? timeout() : { ok: false, reason: "threw", error }),
   );
   try {
-    return await Promise.race([ran, timedOut]);
+    return await Promise.race([stopped, ran, timedOut]);
   } finally {
     clearTimeout(timer);
+    stop?.removeEventListener("abort", give);
   }
 }
 

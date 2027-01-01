@@ -181,3 +181,27 @@ it("tells after hooks what was asked even when a before hook edits the turn in p
     result: { status: "interrupted", text: "stopping" },
   }])
 })
+
+it("allows nothing once the turn is stopped, and tells a hook that is still deciding to give up", async () => {
+  const { fake, moyai, run } = setup([{ steps: ["working", asksPermission.steps![0]!, "unreachable"] }])
+  let deciding = () => {}
+  const started = new Promise<void>(resolve => { deciding = resolve })
+  let toldToStop = false
+  // Never answers by itself: it would allow the call, but only after the turn has gone.
+  moyai.before("tool", (_tool, { signal }) => new Promise<void>(resolve => {
+    signal.addEventListener("abort", () => { toldToStop = true; resolve() })
+    deciding()
+  }))
+
+  const began = Date.now()
+  for await (const event of run("go")) {
+    assert.equal(event.type, "update")
+    await started
+    break
+  }
+
+  assert.equal(toldToStop, true)
+  // Well inside the hook's 30 second timeout: the turn did not wait for it.
+  assert.ok(Date.now() - began < 10_000)
+  assert.deepEqual(answers(fake), [])
+})
