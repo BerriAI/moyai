@@ -197,6 +197,14 @@ test("what was said in a voice call is drawn as the reader's message and a reply
   none(shared, "article.user-message")
 })
 
+test("something said while the agent works does not stand in for the agent's latest step", () => {
+  const spoken = event("talk_turn", { id: "item-9", role: "assistant", text: "Still working." }, 3, null)
+  const stepping = draw([started(1), event("tool_call", { callId: "c1", name: "Read" }, 2), spoken], { running: true, activeRunId: "run-1" })
+  // The tool is still the live step, so no second "Working…" line is added under the spoken turn.
+  one(stepping, ".session-activity")
+  none(stepping, ".working")
+})
+
 test("a final assistant message is drawn as Markdown with a copy button and its time", () => {
   const body = draw([ask(), started(), answer("**Done.** See `app.ts`.", 9)])
   const reply = one(body, "article.message.assistant-message")

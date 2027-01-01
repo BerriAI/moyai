@@ -123,18 +123,21 @@ export function talkSent(said: Said[], callId: string, sent: boolean): Said[] {
 
 /**
  * Takes the turns that are ready to keep, oldest first, and leaves the rest. A turn waits for the ones before it,
- * so they are kept in the order they were said. When the call is over, `all` takes whatever has words, but for a
- * request that is still being sent.
+ * so they are kept in the order they were said. When the call is over, `all` takes whatever has words. A request
+ * that is still being sent holds back itself and what follows, until it is known whether its words are kept.
  */
 export function talkSettled(said: Said[], all = false): { turns: TalkTurn[]; rest: Said[] } {
   const ready = (turn: Said) => !turn.sent && (all || (!turn.open && (turn.role === "assistant" || Boolean(turn.answered))))
   const waiting = said.findIndex(turn => !ready(turn))
-  const settled = all ? said.filter(ready) : said.slice(0, waiting < 0 ? said.length : waiting)
+  const settled = said.slice(0, waiting < 0 ? said.length : waiting)
   return {
     turns: settled.flatMap(({ id, role, text }): TalkTurn[] => text.trim() ? [{ id, role, text: text.trim().slice(0, TALK_TURN_CHARS) }] : []),
-    rest: all ? said.filter(turn => !ready(turn)) : said.slice(settled.length),
+    rest: said.slice(settled.length),
   }
 }
+
+/** The person's words are still being written down. */
+export const talkUnheard = (said: Said[]) => said.some(turn => turn.role === "user" && turn.open)
 
 const speak = { type: "response.create" }
 const callOutput = (callId: string, output: string) =>

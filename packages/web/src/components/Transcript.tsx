@@ -188,7 +188,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const pending = approvals.filter(a => a.status === "pending")
   const [artifactCache] = React.useState<ArtifactCache>(() => new Map())
   // A published page can land while its tool is still running. Keep that activity live.
-  const last = items.filter(item => item.kind !== "page").at(-1)
+  // So can something said in a voice call, which is no part of the agent's turn.
+  const last = items.filter(item => item.kind !== "page" && !(item.kind === "message" && item.event.kind === "talk_turn")).at(-1)
   const live = running && !pending.length
   const active = selectLiveActivity(last, live, queued, compactionStartedAt)
   const streaming = last?.kind === "message" && last.event.kind === "assistant_delta"
