@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from "node:crypto"
 import type { Run, Session } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import { usesDirectory } from "../auth/auth.js"
-import type { Store } from "../db/store.js"
+import { turnSecretsKey, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { GitHubAccess, RepositoryWorkspaceContext } from "../github.js"
 import { assertWorkspaceEncryptionSecret, SecretBox } from "../workspace/messages.js"
@@ -16,7 +16,6 @@ import { botSecretsKey, SecretLists } from "./personal-secrets.js"
 import { SlackCredentials, type TurnActor, type WorkspaceTools } from "./slack.js"
 
 const fallbackRelaySecret = randomBytes(32).toString("base64url")
-const turnSecretsKey = (runId: string) => `turn-secrets:${runId}`
 
 /** What the credential hooks grant one turn: the workspace grant, plus the secrets the other hooks named. */
 export type TurnGrant = WorkspaceGrant & { secrets?: Record<string, string> }
@@ -66,7 +65,7 @@ export class CredentialBroker {
     return { instructions: "", ...workspace, secrets }
   }
 
-  /** Drops the turn's saved hook secrets once its end is committed. */
+  /** Drops the turn's saved hook secrets once its end is committed. A run ended by a restart drops them where it is ended. */
   turnEnded(store: Store, run: Run) {
     if (!this.hooks.external) return
     const key = turnSecretsKey(run.id)

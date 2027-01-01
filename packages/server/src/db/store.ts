@@ -65,6 +65,8 @@ const MAX_RUN_API_DENIALS = 128
 const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
 /** How the error of a run that a before("turn") hook blocked starts. Such a run is left out of later transcripts. */
 export const blockedTurnError = "Turn blocked by "
+/** Where the secrets that credential hooks granted a run are sealed until it ends, so a resumed turn still redacts them. */
+export const turnSecretsKey = (runId: string) => `turn-secrets:${runId}`
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
 type TranscriptContext = { events: TranscriptEntry[]; truncated: boolean }
 
@@ -884,6 +886,7 @@ export class PostgresStore implements Store {
         `)
         if (!rows.length) return
         for (const { id: runId } of rows) {
+          await tx.execute(sql`DELETE FROM gateway_grants WHERE user_id = ${turnSecretsKey(runId)}`)
           await recoveryStore.appendEvent(id, runId, "error", { message: "Interrupted by server restart", status: "failed" })
         }
         const updated = await tx.execute(sql`
