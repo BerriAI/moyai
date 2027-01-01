@@ -9,13 +9,15 @@ function sameValues(a: Record<string, unknown>, b: Record<string, unknown>) {
 
 /**
  * The same values, with each function swapped for one that keeps its identity across renders and runs the
- * version from the latest render. Handlers written inline can then go to a memoized component without
- * redrawing it, and one called later acts on the state of the latest render. The returned object is the
- * previous one for as long as nothing in it changed. Only for functions called after rendering, such as event handlers.
+ * version from the last render React put on screen. Handlers written inline can then go to a memoized
+ * component without redrawing it. The returned object is the previous one for as long as nothing in it
+ * changed. Only for functions called after rendering, such as event handlers.
  */
 export function useLatestHandlers<T extends object | undefined>(values: T): T {
-  const latest = React.useRef<Record<string, unknown> | undefined>(undefined)
-  latest.current = values as Record<string, unknown> | undefined
+  const latest = React.useRef<Record<string, unknown> | undefined>(values as Record<string, unknown> | undefined)
+  // Taken up once the render is on screen. One that React sets aside, throws away or keeps hidden must not change
+  // what a handler does: a send still waiting in a page the person left has to act for the page it was sent from.
+  React.useLayoutEffect(() => { latest.current = values as Record<string, unknown> | undefined })
   const [handlers] = React.useState(() => new Map<string, Handler>())
   const held = React.useRef<Record<string, unknown> | undefined>(undefined)
   if (!values) return values

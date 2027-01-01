@@ -87,7 +87,10 @@ async function openApp(t: TestContext) {
     event(1, "user_message", { text: "Fix the flaky test", userId: "alex", userAuthored: true }),
     event(2, "assistant_message", { text: "The test now waits for the server." }),
   ]
-  const answer = (path: string) => {
+  const answer = (path: string, method: string) => {
+    // A new session, as the server answers the request that creates one.
+    if (path === "/api/sessions" && method === "POST") return { session: sessionRow("three"), event: null, run: null }
+    if (path === "/api/sessions/three") return { session: sessionRow("three"), events: [], runs: [], approvals: [] }
     if (path === "/api/auth/config") return { mode: "accounts", setupRequired: false }
     if (path === "/api/me") return { user: { id: "alex", name: "Alex", email: "alex@example.com", role: "member" }, skillsEnabled: false }
     if (path === "/api/sessions") return { sessions: server.sessions, folders: [] }
@@ -109,7 +112,7 @@ async function openApp(t: TestContext) {
     const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url, "http://localhost")
     const method = init?.method ?? "GET"
     server.requests.push({ method, path: url.pathname, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined })
-    const body = answer(url.pathname)
+    const body = answer(url.pathname, method)
     return new Response(JSON.stringify(body ?? { error: "Not found" }), { status: body ? 200 : 404, headers: { "content-type": "application/json" } })
   }
   const streams: { url: string; onmessage?: (message: { data: string }) => void; closed: boolean }[] = []
@@ -275,7 +278,36 @@ test("the app redraws only what an event changed", async t => {
     assert.deepEqual(await reading("/api/integrations/slack/threads/one", () => page.dispatchEvent(new window.Event("visibilitychange"))), [])
   })
 
-  await t.test("a memoized component handed new handlers is not drawn again, and the one it holds runs the newest", async () => {
+  await t.test("a send that waited on an upload acts for the page it was sent from, not the one the person moved to", async s => {
+    const place = (name: string) => [...page.querySelectorAll<HTMLButtonElement>(".mobile-places button")].find(button => button.textContent === name)!
+    await drawn(() => page.querySelector<HTMLButtonElement>(".mobile-menu button")!.click())
+    await drawn(() => place("New session").click())
+    assert.equal(window.location.pathname, "/")
+    assert.deepEqual(await reading("/api/sessions", refreshList), [])
+    const uploads: XMLHttpRequest[] = []
+    s.mock.method(window.XMLHttpRequest.prototype, "send", function (this: XMLHttpRequest) { uploads.push(this) })
+    await drawn(() => type("start it"))
+    await drawn(() => {
+      const picker = page.querySelector<HTMLInputElement>('form.composer input[type="file"]')!
+      Object.defineProperty(picker, "files", { value: [new window.File(["a"], "a.txt")] })
+      picker.dispatchEvent(new window.Event("change", { bubbles: true }))
+    })
+    await drawn(() => page.querySelector<HTMLButtonElement>('form.composer button[type="submit"]')!.click())
+    assert.equal(uploads.length, 1)
+    // Home stays mounted but hidden, and the app goes on rendering with handlers made for the new page.
+    await drawn(() => page.querySelector<HTMLButtonElement>(".mobile-menu button")!.click())
+    await drawn(() => place("Automations").click())
+    assert.equal(window.location.pathname, "/automations")
+    server.requests.length = 0
+    await drawn(() => {
+      Object.defineProperties(uploads[0], { status: { value: 201 }, response: { value: { id: "file-a", name: "a.txt", size: 1 } } })
+      uploads[0].dispatchEvent(new window.Event("loadend"))
+    })
+    assert.ok(server.requests.some(request => request.method === "POST" && request.path === "/api/sessions"), "the session was started")
+    assert.equal(window.location.pathname, "/automations")
+  })
+
+  await t.test("a memoized component handed new handlers is not drawn again, and the one it holds runs the newest on screen", async () => {
     const { withLatestHandlers } = await vite.ssrLoadModule("/latestHandlers.ts") as typeof import("../src/latestHandlers")
     const { createRoot } = await import("react-dom/client")
     let draws = 0
@@ -285,8 +317,13 @@ test("the app redraws only what an event changed", async t => {
       held = onPress
       return React.createElement("p", null, label)
     })
+    const pending = new Promise<never>(() => {})
+    function Waiting(): never { throw pending }
     const root = createRoot(page.body.appendChild(page.createElement("div")))
-    const render = (label: string, onPress?: () => string) => act(() => root.render(React.createElement(Row, { label, onPress })))
+    const tree = (label: string, onPress?: () => string, mode: "visible" | "hidden" = "visible", waiting = false) =>
+      React.createElement(React.Suspense, { fallback: null },
+        React.createElement(React.Activity, { mode, children: React.createElement(Row, { label, onPress }) }), waiting && React.createElement(Waiting))
+    const render = (...props: Parameters<typeof tree>) => act(() => root.render(tree(...props)))
     await render("Save", () => "first")
     const first = held!
     await render("Save", () => "second")
@@ -295,9 +332,19 @@ test("the app redraws only what an event changed", async t => {
     await render("Saved", () => "third")
     assert.equal(draws, 2)
     assert.equal(held, first)
+    // A render that is waiting on something is not on screen yet, so what is on screen keeps its handler.
+    await act(async () => React.startTransition(() => root.render(tree("Saved", () => "never shown", "visible", true))))
+    assert.equal(first(), "third")
+    // A hidden page is rendered with what comes next but keeps acting as it did when it was last shown.
+    await render("Saved", () => "third", "hidden")
+    await render("Saved", () => "while hidden", "hidden")
+    assert.equal(first(), "third")
+    await render("Saved", () => "shown again")
+    assert.equal(first(), "shown again")
     // Taking a handler away is a change the component must see, and the one it held does nothing from then on.
+    const before = draws
     await render("Saved")
-    assert.equal(draws, 3)
+    assert.equal(draws, before + 1)
     assert.equal(held, undefined)
     assert.equal(first(), undefined)
     await act(() => root.unmount())
