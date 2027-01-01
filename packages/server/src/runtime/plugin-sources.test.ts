@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net"
 import { describe, it } from "node:test"
 import { loadConfig } from "../config.js"
 import { GitPluginLoader } from "./git-plugin-loader.js"
-import { parsePluginSources, PLUGIN_GIT_ENV, pluginSourceAllowed } from "./plugin-sources.js"
+import { parsePluginSources, pluginGitEnv, pluginSourceAllowed } from "./plugin-sources.js"
 
 describe("plugin sources", () => {
   it("is empty by default, so no repository is allowed", () => {
@@ -31,9 +31,14 @@ describe("plugin sources", () => {
       "https://github.com/ac me", "https://*.github.com/acme",
     ]
     for (const entry of bad) {
-      assert.throws(() => parsePluginSources(entry), /MOYAI_PLUGIN_SOURCES has an entry/, entry)
-      assert.throws(() => loadConfig({ MOYAI_PLUGIN_SOURCES: `https://github.com/ok,${entry}` }), /MOYAI_PLUGIN_SOURCES/, entry)
+      assert.throws(() => parsePluginSources(entry), /MOYAI_PLUGIN_SOURCES entry 1 is not/, entry)
+      assert.throws(() => loadConfig({ MOYAI_PLUGIN_SOURCES: `https://github.com/ok,${entry}` }), /MOYAI_PLUGIN_SOURCES entry 2 is not/, entry)
     }
+    // A refused entry can be a clone URL with a password, so the message never repeats it.
+    assert.throws(
+      () => parsePluginSources("https://user:hunter2@github.com/acme"),
+      (error: Error) => !error.message.includes("hunter2") && !error.message.includes("github.com/acme"),
+    )
   })
 
   it("allows a repository only at or under a source, matched on the parsed URL", () => {
@@ -61,10 +66,19 @@ describe("plugin sources", () => {
     t.after(() => server.close())
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/acme/tool`
 
-    await assert.rejects(new GitPluginLoader({ env: PLUGIN_GIT_ENV }).loadMoyaiPlugin({ repoUrl: url }), /Failed to fetch plugin repo/)
+    await assert.rejects(new GitPluginLoader({ env: pluginGitEnv({}) }).loadMoyaiPlugin({ repoUrl: url }), /Failed to fetch plugin repo/)
     assert.deepEqual(hits.filter(hit => hit.startsWith("/moved/")), [])
     // Without the setting Git does follow it, which is what the check above guards against.
     await assert.rejects(new GitPluginLoader().loadMoyaiPlugin({ repoUrl: url }), /Failed to fetch plugin repo/)
     assert.ok(hits.some(hit => hit.startsWith("/moved/")), hits.join("\n"))
+  })
+
+  it("adds the redirect setting after Git settings the server already has", () => {
+    assert.deepEqual(pluginGitEnv({}), { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.followRedirects", GIT_CONFIG_VALUE_0: "false" })
+    assert.deepEqual(
+      pluginGitEnv({ GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "http.proxy", GIT_CONFIG_VALUE_0: "http://proxy:3128", GIT_CONFIG_KEY_1: "http.followRedirects", GIT_CONFIG_VALUE_1: "true" }),
+      { GIT_CONFIG_COUNT: "3", GIT_CONFIG_KEY_2: "http.followRedirects", GIT_CONFIG_VALUE_2: "false" },
+    )
+    for (const count of ["", "0", "-1", "many"]) assert.equal(pluginGitEnv({ GIT_CONFIG_COUNT: count }).GIT_CONFIG_COUNT, "1", count)
   })
 })
