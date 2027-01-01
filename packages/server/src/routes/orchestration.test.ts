@@ -884,8 +884,16 @@ describe("control plane orchestration MCP", () => {
       assert.equal((await store.listRuns(target.id)).length, 0)
     }
     assert.match(parseJson(await send("run-owner", automated.id)).error, /automation run/)
-    // A child is reached through its parent, which the error names.
-    assert.ok(parseJson(await send("run-owner", worker.id)).message.includes(coordinator.id))
+    // A child is reached through the top of its tree, which the error names, however deep the child is.
+    const nested = await orchestrator.createSession({ userId, parentSessionId: worker.id })
+    for (const target of [worker, nested]) {
+      assert.ok(parseJson(await send("run-owner", target.id)).message.includes(`session ${coordinator.id}, the top of its tree`))
+    }
+    // No route is named when the top of the tree would be refused too.
+    const automatedChild = await orchestrator.createSession({ userId, parentSessionId: automated.id })
+    const noRoute = parseJson(await send("run-owner", automatedChild.id))
+    assert.doesNotMatch(noRoute.message, /top of its tree/)
+    assert.match(noRoute.message, /ask the owner to message that session directly/)
 
     // The route the error names works: the parent's turn passes the owner's access to its child.
     const relayed = parseJson(await send("run-owner", coordinator.id))
@@ -902,12 +910,22 @@ describe("control plane orchestration MCP", () => {
     assert.equal(viaParent.delivery, "started")
     assert.equal(viaParent.notice, undefined)
     assert.equal(await githubPrincipal(store, (await store.getRun(viaParent.run.id))!), userId)
+    const viaTop = parseJson(await send("run-coordinator", nested.id))
+    assert.equal(viaTop.notice, undefined)
+    assert.equal(await githubPrincipal(store, (await store.getRun(viaTop.run.id))!), userId)
 
     // Work that needs none of the owner's tools can still be sent on purpose, without gaining access.
     const accepted = parseJson(await send("run-owner", automated.id, { allowWithoutOwnerAccess: true }))
     assert.equal(accepted.delivery, "started")
     assert.match(accepted.notice, /without the owner's access/)
     assert.equal(await githubPrincipal(store, (await store.getRun(accepted.run.id))!), null)
+
+    // A retry under the key of a message that was already sent is not reported as refused.
+    const keyed = { operationKey: "drive-pr-1" }
+    const first = parseJson(await send("run-owner", automated.id, { ...keyed, allowWithoutOwnerAccess: true }))
+    const retried = await send("run-owner", automated.id, keyed)
+    assert.doesNotMatch(JSON.stringify(parseJson(retried)), /Not started/)
+    assert.equal((await store.listRuns(automated.id)).filter(run => run.id === first.run.id).length, 1)
   })
 
   it("reports each turn the parent starts in a plain child back to the parent", async (t) => {
