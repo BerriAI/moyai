@@ -108,6 +108,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Typing in the message box and a reply arriving do not restyle the conversation already on screen, however long it is.
 - Draws are spaced by what the last one cost, a quarter of a second at most, so a long reply on a slow phone leaves about half of the main thread to touches and typing.
 
+## Sending a message
+
+- A message sent in a session of one's own shows in the conversation and leaves the composer on the tap, before the server answers. Attached files are uploaded first.
+- The recorded message takes the shown one's place without a second copy, whichever of the recorded message and the server's answer comes first. It is known by the run the server names, never by its words, so the same words can be sent twice.
+- A send that fails takes the message out of the conversation and puts its words and files back in the composer, ahead of anything written since, with the error shown.
+- A message sent while a turn is running shows the same way, and is then queued or steered in as before.
+- Home, a command such as `!model`, a dictated Send and a teammate's shared session keep their words in the composer until the server has answered.
+
 ## Redrawing
 
 - Typing does not redraw the conversation, and a streamed reply does not redraw the session list.

@@ -1119,10 +1119,17 @@ function App({ account, onAccountChange }: {
       void refreshSessions().catch(() => {})
     } else {
       const sessionId = activeSessionId
-      await submitSessionMessage(sessionId, () =>
-        shared ? api.sendMessage(sessionId, prompt)
+      // The composer shows the message before this answers, and knows the recorded one by the run named here.
+      let runId: string | undefined
+      await submitSessionMessage(sessionId, async () => {
+        const answer = await (shared ? api.sendMessage(sessionId, prompt)
           : api.sendMessage(sessionId, prompt, messageModel(initializedSessionSelection, activeSession?.isBotChat, selectedModel), mentions, uploads, undefined, pendingEffort))
+        // A repeated send is answered with the run it started the first time, whose message is already recorded.
+        if (!answer.deduplicated) runId = answer.run?.id
+        return answer
+      })
       call?.started(sessionId)
+      return { runId }
     }
   }
 
