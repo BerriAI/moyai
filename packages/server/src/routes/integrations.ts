@@ -10,7 +10,7 @@ import { AccountError } from "../auth/accounts.js"
 import type { A2AGatewayOptions } from "../gateway/a2a-gateway.js"
 import { listGatewayAgents } from "../gateway/agents.js"
 import { SignInRequired } from "../gateway/login.js"
-import { stripTrailingSlashes } from "../gateway/url.js"
+import { stripTrailingSlashes } from "@moyai/core"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
 import { equalSecret } from "../git-providers/secret.js"
@@ -53,8 +53,10 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 // The page a connector OAuth hand-off lands on. Plain HTML with no external
 // resources: from Slack the person just closes the tab, from the web app the
-// link leads back.
-function connectorResultPage(heading: string, detail: string, ok: boolean, backUrl: string): string {
+// link leads back. With `connectedId` it also tells any open Moyai tab that
+// the sign-in finished. Only the web app's own sign-in window is closed: a
+// fresh tab with one history entry would close too and hide this page.
+function connectorResultPage(heading: string, detail: string, ok: boolean, backUrl: string, connectedId?: string, close = false): string {
   const esc = (value: string) => value.replace(/[&<>"']/g, c =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!)
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(heading)}</title>
@@ -65,7 +67,8 @@ main{text-align:center;max-width:26rem;padding:2rem}
 p{color:#9a9ba1;font-size:.92rem;line-height:1.5}
 a{display:inline-block;margin-top:1.1rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;font-size:.92rem;padding:.6rem 1.2rem;border-radius:.5rem}</style></head>
 <body><main><div class="badge">${ok ? "✓" : "✕"}</div><h1>${esc(heading)}</h1><p>${esc(detail)}</p>
-<a href="${esc(backUrl)}">Back to Connectors</a></main></body></html>`
+<a href="${esc(backUrl)}">Back to Connectors</a></main>${connectedId === undefined ? "" : `<script>
+try{new BroadcastChannel("moyai-connector").postMessage({serverId:${JSON.stringify(connectedId).replace(/</g, "\\u003c")}})}catch{}${close ? "\nwindow.close()" : ""}</script>`}</body></html>`
 }
 
 function collectStringValues(value: unknown, out: string[] = []): string[] {
@@ -118,7 +121,6 @@ export function registerIntegrationRoutes(
   app: FastifyInstance,
   config: AppConfig,
   store: Store,
-  scheduler: AutomationScheduler,
   gateway: LiteLLMGateway,
   connectorFlow?: ConnectorOAuth,
   a2aGateway?: A2AGatewayOptions,
@@ -189,8 +191,8 @@ export function registerIntegrationRoutes(
       }
     })
 
-    const page = (heading: string, detail: string, ok: boolean) =>
-      connectorResultPage(heading, detail, ok, `${stripTrailingSlashes(config.publicUrl)}/connectors`)
+    const page = (heading: string, detail: string, ok: boolean, connectedId?: string, close = false) =>
+      connectorResultPage(heading, detail, ok, `${stripTrailingSlashes(config.publicUrl)}/connectors`, connectedId, close)
     // Browser routes for a connector's per-user OAuth. The person must already
     // be signed in to Moyai; the sealed state binds the flow to their account.
     app.get("/api/integrations/connectors/:serverId/oauth/start", async (request, reply) => {
@@ -201,7 +203,8 @@ export function registerIntegrationRoutes(
       }
       const { serverId } = request.params as { serverId: string }
       try {
-        return await reply.redirect(await connectorFlow.begin(user.id, serverId))
+        const popup = (request.query as Record<string, unknown>).popup === "1"
+        return await reply.redirect(await connectorFlow.begin(user.id, serverId, popup))
       } catch (error) {
         if (error instanceof SignInRequired) throw error
         const known = error instanceof ConnectorOAuthError || error instanceof AccountError
@@ -229,9 +232,9 @@ export function registerIntegrationRoutes(
         return sendError(400, "The sign-in response was incomplete. Start again from the Connect button.")
       }
       try {
-        const { server } = await connectorFlow.complete(user.id, query.code, query.state)
+        const { server, popup } = await connectorFlow.complete(user.id, query.code, query.state)
         return reply.type("text/html").send(page(
-          `${server.name} connected`, "You can close this tab and head back to your conversation.", true))
+          `${server.name} connected`, "You can close this tab and head back to your conversation.", true, server.id, popup))
       } catch (error) {
         if (error instanceof SignInRequired) throw error
         const known = error instanceof ConnectorOAuthError || error instanceof AccountError
@@ -296,12 +299,19 @@ export function registerIntegrationRoutes(
     const ok = await store.deleteConnection(id)
     return reply.status(ok ? 200 : 404).send({ ok })
   })
+}
 
-  /**
-   * Deduplicated trigger hooks for agents:
-   * - POST /hooks/slack   (Slack URL verification + app_mention events)
-   * - POST /hooks/webhook (generic webhook trigger)
-   */
+/**
+ * Deduplicated trigger hooks for agents:
+ * - POST /hooks/slack   (Slack URL verification + app_mention events)
+ * - POST /hooks/webhook (generic webhook trigger)
+ */
+export function registerWebhookTrigger(
+  app: FastifyInstance,
+  config: AppConfig,
+  store: Store,
+  scheduler: AutomationScheduler,
+): void {
   // Keep raw-body parsing local to hooks; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
     const rawBodies = captureWebhookBodies(hooks)

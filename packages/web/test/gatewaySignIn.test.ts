@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
 import React, { act } from "react"
@@ -9,8 +10,14 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
 }
 
-async function signIn(t: TestContext, { localWorkspace = true, search = "", failStart = false, authenticated = false } = {}) {
+async function signIn(t: TestContext, { localWorkspace = true, search = "", failStart = false, authenticated = false, early }: {
+  localWorkspace?: boolean; search?: string; failStart?: boolean; authenticated?: boolean
+  /** Answers the page fetched before the app's script arrived, by path. */
+  early?: Record<string, Response>
+} = {}) {
   const { window } = new JSDOM('<div id="root"></div>', { url: `http://localhost/${search}` })
+  if (early) Object.assign(window, { moyaiBoot: { requests: Object.fromEntries(Object.entries(early)
+    .map(([path, response]) => [path, { at: Date.now(), response: Promise.resolve(response) }])) } })
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
   const navigations: string[] = []
@@ -101,4 +108,41 @@ test("hosted gateway sign-in keeps its existing button", async t => {
   assert.equal(page.starts(), 0)
   assert.equal(page.button().textContent, "Continue with LiteLLM")
   assert.deepEqual(page.navigations, [])
+})
+
+const config = { mode: "litellm", localWorkspace: false, setupRequired: false, passwordSignIn: false, ssoSignIn: true }
+const me = { user: { id: "local-user", email: "user@example.test", name: "Local user" } }
+
+test("answers fetched while the app downloaded open it without asking again, and leaving the page discards the rest", async t => {
+  const page = await signIn(t, { early: {
+    "/api/auth/config": Response.json(config), "/api/me": Response.json(me), "/api/sessions": Response.json({ sessions: [] }),
+  } })
+  const early = () => Object.keys((page.window as unknown as { moyaiBoot: { requests: object } }).moyaiBoot.requests)
+  assert.equal(page.container.textContent, "Signed in")
+  assert.deepEqual(page.calls, [])
+  assert.deepEqual(early(), ["/api/sessions"], "the app takes the list when it mounts")
+  await act(async () => { page.window.dispatchEvent(new page.window.PageTransitionEvent("pagehide")) })
+  assert.deepEqual(early(), [], "a page restored later asks again")
+})
+
+test("a signed-out early answer is checked live and leaves nothing for the next account", async t => {
+  const page = await signIn(t, { localWorkspace: false, early: {
+    "/api/auth/config": Response.json(config),
+    "/api/me": Response.json({}, { status: 401 }),
+    "/api/sessions": Response.json({}, { status: 401 }),
+    "/api/sessions/sess-1": Response.json({ session: { id: "sess-1" } }),
+  } })
+  assert.deepEqual(page.calls, ["/api/me"])
+  assert.equal(page.button().textContent, "Continue with LiteLLM")
+  assert.deepEqual(page.navigations, [])
+  assert.deepEqual((page.window as unknown as { moyaiBoot: { requests: object } }).moyaiBoot.requests, {})
+})
+
+test("the page shows the loading screen before the app's script arrives", async t => {
+  const page = await signIn(t)
+  const html = await readFile(new URL("../src/index.html", import.meta.url), "utf8")
+  const root = /<div id="root">(.*)<\/div><script type="module"/.exec(html)?.[1]
+  const markup = (text: string) => text.replace(/ src="[^"]*"/, "").replace(/ ?\/>/g, ">")
+  assert.ok(page.container.querySelector("[aria-busy=true]"))
+  assert.equal(markup(root ?? ""), markup(page.container.innerHTML))
 })

@@ -1,13 +1,15 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import test from "node:test"
-import type { SessionEvent } from "@moyai/shared"
+import { TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema, type SessionEvent } from "@moyai/shared"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
-import { SessionActivity } from "../src/components/SessionActivity"
+import { EditPreview } from "../src/components/SessionActivity"
 import { TaskNotice, taskDuration } from "../src/components/TaskNotice"
 import { createSessionTimeline, lastUserPrompt, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
 import { subscribeSessionEvents, subscribeSessions, type StreamState } from "../src/v2-api"
 import { previewAddress, relativeDocumentPath, tabFromHash, tabHref } from "../src/components/artifactTabs"
+import { hasOtherSpeakers, stoppedReplies, transcriptRows } from "../src/components/transcriptRows"
 
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], runId: string | null = "run"): SessionEvent {
   return { id: crypto.randomUUID(), kind, payload, runId, sessionId: "sample", seq: 1, createdAt: new Date().toISOString() }
@@ -197,7 +199,8 @@ test("renders an edit window for a change after 4 KB and does not claim clipped 
     ] } }),
   ])
   assert.ok(activity.kind === "activity")
-  const html = renderToStaticMarkup(createElement(SessionActivity, { ...activity, running: false }))
+  // The previews are drawn when the step is opened, so they are rendered here as the opened step draws them.
+  const html = activity.tools[0].details!.edits!.map(edit => renderToStaticMarkup(createElement(EditPreview, edit))).join("")
   assert.match(html, /context before/)
   assert.match(html, /data-change="-">- old value/)
   assert.match(html, /data-change="\+">\+ new value/)
@@ -934,4 +937,206 @@ test("narration from a turn without deltas stays between its tool calls", () => 
     event("assistant_segment", { text: "Checking." }), tool("b"),
     event("assistant_segment", { text: "Done." }), done(["Checking.", "Checking.", "Done."]),
   ]), ["Checking.", "activity", "Checking.", "activity", "Done."])
+})
+
+test("tool details as the server sends them skip the schema and read exactly as it reads them", () => {
+  const schema = ToolActivityDetailsSchema as { safeParse: typeof ToolActivityDetailsSchema.safeParse }
+  const parse = schema.safeParse
+  let parsed = 0
+  schema.safeParse = value => {
+    parsed++
+    return parse(value)
+  }
+  const read = (details: unknown) => {
+    const [row] = sessionTimeline([event("tool_call", { callId: "a", name: "Tool", details })])
+    return row.kind === "activity" ? row.tools[0].details : assert.fail("no tool row")
+  }
+  try {
+    const edit = { path: "src/a.ts", oldText: null, newText: "b" }
+    for (const details of [{ kind: "execute", command: "npm test", output: "ok", stderr: "", exitCode: 0 }, { kind: "edit", path: "src/a.ts" },
+      { kind: "edit", path: "src/a.ts", edits: [edit, { ...edit, oldText: "a", truncated: true }], editsTruncated: false }, {}]) {
+      assert.deepEqual(read(details), details)
+    }
+    assert.equal(parsed, 0)
+
+    // Everything else has to come out as the schema alone would give it, one field at a time and then together.
+    const text = (length: number) => "x".repeat(length)
+    const values: unknown[] = [undefined, null, "", "x", "execute", "edit", 0, -1, 1.5, NaN, Infinity, 2 ** 53, true, false, {}, [], [edit],
+      ...Object.values(TOOL_ACTIVITY_LIMITS).flatMap(limit => [text(limit), text(limit + 1)])]
+    const cases: unknown[] = [null, "text", 5, [], [{ command: "ls" }], new Date(0), new Map(), Object.assign(Object.create(null), { command: "ls" }),
+      new (class { command = "ls" })(), { command: "ls", then() {}, catch() {} }, { command: "ls", then: 1 }, { command: "ls", extra: true, edits: undefined },
+      { edits: Array.from({ length: TOOL_ACTIVITY_LIMITS.edits }, () => edit) }, { edits: Array.from({ length: TOOL_ACTIVITY_LIMITS.edits + 1 }, () => edit) },
+      { edits: [edit, null] }, { edits: [edit, "text"] }, { edits: [[]] }, { edits: [Object.assign(Object.create(null), edit)] }, { edits: new Array(2) }]
+    for (const value of values) {
+      for (const key of Object.keys(ToolActivityDetailsSchema.shape)) cases.push({ [key]: value }, { kind: "execute", command: "ls", [key]: value })
+      for (const key of ["path", "oldText", "newText", "truncated", "extra"]) cases.push({ edits: [{ ...edit, [key]: value }] })
+    }
+    for (const details of cases) {
+      const expected = parse(details)
+      const actual = read(details)
+      assert.deepEqual(actual, expected.success ? expected.data : undefined)
+      // Key order is part of what the schema gives.
+      assert.equal(JSON.stringify(actual), JSON.stringify(expected.success ? expected.data : undefined))
+    }
+  } finally {
+    schema.safeParse = parse
+  }
+})
+
+test("a reply is searched for page links once, not again for every later snapshot", () => {
+  const page = crypto.randomUUID()
+  const replies = Array.from({ length: 30 }, (_, i) => event("assistant_message", { text: `Reply ${i}.` }, `run-${i}`))
+  const linking = event("assistant_message", { text: `See /artifacts/${page}` }, "linking")
+  // An older reply can link a page that none of its rows show, so the search for its place never ends.
+  const unplaced = event("assistant_message", { text: `Done. /artifacts/${crypto.randomUUID()}`, segments: ["Done."] }, "unplaced")
+  const timeline = createSessionTimeline([...replies, linking, unplaced])
+  const matchAll = String.prototype.matchAll
+  let searches = 0
+  String.prototype.matchAll = function (this: string, pattern: RegExp) {
+    searches++
+    return matchAll.call(this, pattern)
+  }
+  try {
+    const shape = () => timeline.snapshot().items.map(item => item.kind === "page" ? item.artifactId : item.kind)
+    const first = shape()
+    assert.deepEqual(first.slice(-3), ["message", page, "message"])
+    assert.equal(searches, replies.length + 2)
+    // Each frame of a later reply reads that reply alone, as it has changed. Before, it read the whole conversation again.
+    searches = 0
+    for (const word of ["Still ", "working ", "on it."]) {
+      timeline.append(event("assistant_delta", { text: word }, "later"))
+      assert.deepEqual(shape(), [...first, "message"])
+    }
+    assert.equal(searches, 3)
+    // A link split by a steer is still found across its two rows.
+    const split = crypto.randomUUID()
+    timeline.append(event("tool_call", { callId: "a", name: "Read" }, "later"))
+    timeline.append(event("assistant_delta", { text: `Done. /artifacts/${split.slice(0, 18)}` }, "later"))
+    timeline.append(event("user_message", { text: "And then?", steered: true }, "later"))
+    timeline.append(event("assistant_delta", { text: split.slice(18) }, "later"))
+    timeline.append(event("assistant_message", { text: `Done. /artifacts/${split}` }, "later"))
+    assert.deepEqual(shape().slice(first.length), ["message", "activity", "message", "message", "message", split])
+  } finally {
+    String.prototype.matchAll = matchAll
+  }
+})
+
+// Events with few distinct runs and tool calls, so they collide, plus the payloads the timeline has to turn away.
+function generatedSession(seed: number, count: number): SessionEvent[] {
+  let state = seed >>> 0
+  const random = () => {
+    state = (state + 0x6D2B79F5) >>> 0
+    let t = state
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+  const pick = <T,>(list: readonly T[]) => list[Math.floor(random() * list.length)]
+  const chance = (odds: number) => random() < odds
+  const hex = (length: number) => Array.from({ length }, () => Math.floor(random() * 16).toString(16)).join("")
+  const pages = Array.from({ length: 4 }, () => `${hex(8)}-${hex(4)}-${hex(4)}-${hex(4)}-${hex(12)}`)
+  const runs = [null, "r1", "r2", "r3", "r4"]
+  // Every third session gives each tool call its own ID, so it runs past the cap on tool cards.
+  const distinct = seed % 3 === 0
+  const texts = ["", " ", "\n", "Hello", "Hello world. ", "Done.", "One\n\nTwo", `See /artifacts/${pages[0]} now`, `/ui/artifact?id=${pages[1].toUpperCase()}`,
+    "tail /artif", `acts/${pages[2]}`, "x".repeat(70)]
+  const edits = (path: string) => [{ path, oldText: "a", newText: "b" }]
+  const details = [undefined, undefined, null, "text", [], {}, { kind: "execute", command: "ls -la" }, { kind: "execute" }, { kind: "edit", path: "src/a.ts" },
+    { kind: "execute", output: "out", stderr: "err", exitCode: 1 }, { output: "x".repeat(TOOL_ACTIVITY_LIMITS.output + 1) }, { kind: "other" }, { path: "" },
+    { exitCode: 1.5 }, { command: 5 }, { extra: true, command: "keep" }, { kind: undefined, command: "c" }, { editsTruncated: true },
+    { kind: "edit", edits: edits("src/a.ts") }, { kind: "edit", edits: [{ path: "src/b.ts", oldText: null, newText: "b", truncated: true }], editsTruncated: true },
+    { edits: Array.from({ length: 9 }, (_, i) => edits(`f${i}`)[0]) }, { edits: edits("") }, { edits: "text" },
+    { kind: "edit", edits: Array.from({ length: 8 }, (_, i) => edits(`many/${Math.floor(random() * 300)}-${i}.ts`)[0]) }]
+  const names = ["bash", "Read", "Edit", "mcp__slack__post_message", "Compact conversation", "Computer · browser", "run_tests", 7, undefined, "a title with (arguments) and /a/path"]
+  const events: SessionEvent[] = []
+  let at = Date.UTC(2026, 0, 1)
+  let current: string | null = "r1"
+  const callId = () => distinct ? `c${Math.floor(random() * 2000)}` : pick(["c1", "c2", "c3", "c4", "c5", "", 3])
+  while (events.length < count) {
+    if (chance(0.1)) current = pick(runs)
+    const runId = chance(0.75) ? current : pick(runs)
+    const roll = random()
+    const [kind, payload]: [string, Record<string, unknown>] =
+      roll < 0.26 ? ["tool_call", { callId: callId(), name: pick(names), details: pick(details) }]
+      : roll < 0.44 ? ["tool_result", { callId: callId(), isError: pick([false, false, true, undefined]), details: pick(details) }]
+      : roll < 0.54 ? ["assistant_delta", { text: pick(texts) }]
+      : roll < 0.60 ? ["assistant_segment", { text: pick(texts) }]
+      : roll < 0.66 ? ["thought_delta", { text: pick([...texts, 5, "y".repeat(3000)]) }]
+      : roll < 0.70 ? ["assistant_message", { text: pick([...texts, undefined]),
+        ...(chance(0.4) && { segments: pick([[], ["Hello", "Hello world. "], ["Hello world. ", "Done."], [" ", "Done."], ["One", 5, ""], "text"]) }),
+        ...(chance(0.4) && { usage: pick([{ thoughtTokens: 12 }, { thoughtTokens: 0 }, { thoughtTokens: "x" }, null]) }),
+        ...(chance(0.2) && { harnessId: "pi" }), ...(chance(0.1) && { sourceRunId: "copied" }) }]
+      : roll < 0.75 ? ["user_message", { text: pick(texts), ...(chance(0.15) && { automatic: true, scheduled: chance(0.5) }), ...(chance(0.15) && { steered: true }),
+        ...(chance(0.15) && { source: "slack" }), ...(chance(0.2) && { slack: pick([{ mine: false, senderId: "U1" }, { mine: true, senderId: "U2" }, { senderId: "U3" }, "raw"]) }),
+        ...(chance(0.1) && { sourceRunId: "copied" }) }]
+      : roll < 0.82 ? ["status", { status: pick(["queued", "running", "idle", "error", "interrupted", "waiting", undefined]), ...(chance(0.3) && { message: pick(texts) }),
+        ...(chance(0.1) && { botChatPreviousHarness: pick(["codex", "claude-code", 4]) }) }]
+      : roll < 0.85 ? ["plan", { entries: pick([[], [{ content: "Step", status: "pending" }], [{ content: "", status: "pending" }],
+        [{ content: "A", status: "completed", priority: "high" }, { other: 1 }], "text", Array.from({ length: 33 }, () => ({ content: "x", status: "pending" }))]) }]
+      : roll < 0.87 ? ["error", { message: pick(texts) }]
+      : roll < 0.90 ? ["task_started", { taskId: pick(["t1", "t2", "t3", undefined]), text: "Task started" }]
+      : roll < 0.93 ? ["task_result", { taskId: pick(["t1", "t2", "t3", undefined]), text: "Task finished" }]
+      : roll < 0.95 ? ["gateway_artifact", { artifactId: pick([...pages, pages[0].toUpperCase(), 5]) }]
+      : roll < 0.96 ? ["generated_image", { name: pick([`image-${pages[0]}.png`, "../private"]), ...(chance(0.3) && { sourceSession: "original" }) }]
+      : roll < 0.97 ? ["shared_file", { name: pick([`${pages[1]}.mp4`, `${pages[2]}.mp4`, "../x.mp4"]), kind: "video", mimeType: "video/mp4", size: 100, filename: "demo.mp4" }]
+      : roll < 0.98 ? ["artifact_published", pick([{ id: pages[3], name: "notes.md", path: "reports/notes.md", size: 12 }, { id: 4 }])]
+      : roll < 0.985 ? ["preview_published", pick([{ id: `${"a".repeat(32)}-${"b".repeat(16)}`, name: "App", port: 3000 }, {}])]
+      : [pick(["harness_switched", "approval_request", "sandbox_resumed", "conversation_changed"]), { text: pick(texts), message: "Switched" }]
+    at += 1 + Math.floor(random() * 5000)
+    const seq = events.length + 1
+    // A few events repeat an earlier ID or have none.
+    const id = chance(0.02) ? "" : chance(0.03) ? `e${1 + Math.floor(random() * seq)}` : `e${seq}`
+    events.push({ id, seq, sessionId: pick(["session", "session", "session", "other"]), runId, kind, payload, createdAt: new Date(at).toISOString() } as SessionEvent)
+  }
+  return events
+}
+
+test("generated sessions read as they did before activities were built in place, and rows handed out never change", () => {
+  type Snapshot = ReturnType<ReturnType<typeof createSessionTimeline>["snapshot"]>
+  // Maps, sets and keys that hold undefined all count, and key order does not.
+  const canonical = (value: unknown) => JSON.stringify(value, (_key, part: unknown) => {
+    if (part === undefined) return "#undefined"
+    if (part instanceof Map) return { "#map": [...part] }
+    if (part instanceof Set) return { "#set": [...part] }
+    if (!part || typeof part !== "object" || Array.isArray(part)) return part
+    return Object.fromEntries(Object.entries(part).sort(([a], [b]) => a < b ? -1 : 1))
+  })
+  // Which rows, tool lists and tools of a snapshot are the very objects the one before it held. React redraws by this.
+  const reused = (before: Snapshot, after: Snapshot) => {
+    const rows = new Map(before.items.map((item, index) => [item, index]))
+    const lists = new Set(before.items.flatMap(item => item.kind === "activity" ? [item.tools] : []))
+    const tools = new Set(before.items.flatMap(item => item.kind === "activity" ? item.tools : []))
+    return after.items.map(item => [rows.get(item) ?? -1, ...(item.kind === "activity" ? [lists.has(item.tools), ...item.tools.map(tool => tools.has(tool))] : [])])
+  }
+  let omitted = 0
+  const digests = Array.from({ length: 12 }, (_, index) => {
+    const seed = index + 1
+    const events = generatedSession(seed, 60 + (seed * 97) % 300 + (seed % 3 === 0 ? 1200 : 0))
+    const loaded = seed % 4 === 0 ? 0 : Math.floor(events.length * ((seed * 7) % 10) / 10)
+    const timeline = createSessionTimeline(events.slice(0, loaded))
+    const hash = createHash("sha256")
+    const kept: [Snapshot["items"], Snapshot["items"]][] = []
+    let previous = timeline.snapshot()
+    const check = () => {
+      const snapshot = timeline.snapshot()
+      hash.update(canonical([snapshot, reused(previous, snapshot), transcriptRows(snapshot, { shared: false }),
+        transcriptRows(snapshot, { shared: true, activeRunId: "r1" }), stoppedReplies(snapshot), hasOtherSpeakers(snapshot.items), lastUserPrompt(snapshot)]))
+      if (kept.length < 40) kept.push([snapshot.items, structuredClone(snapshot.items)])
+      previous = snapshot
+    }
+    check()
+    for (let i = loaded; i < events.length; i++) {
+      hash.update(String(timeline.append(events[i])))
+      // Several events can land between two frames, so snapshots come at uneven steps.
+      if ((i * 2654435761 + seed) % (seed % 3 === 0 ? 29 : 2 + seed % 9) === 0) check()
+    }
+    check()
+    for (const [items, copy] of kept) assert.deepEqual(items, copy)
+    omitted += previous.items.reduce((sum, item) => sum + (item.kind === "activity" ? item.omitted : 0), 0)
+    return hash.digest("hex").slice(0, 12)
+  })
+  assert.ok(omitted > 0)
+  // Recorded on main at 2c50780b, before this file's timeline changed. A different digest means a session reads differently.
+  assert.deepEqual(digests, ["31d844614feb", "a43463d9bda2", "b5e8eb93919c", "d4fd2985ef8a", "87c822e86656", "1cf5e7a19aeb",
+    "7bb1eb35d31a", "2e370a8380bc", "433c3c40ab8f", "35231a981916", "d30b39e6aad0", "907e0c204a8a"])
 })
