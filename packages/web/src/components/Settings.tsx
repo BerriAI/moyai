@@ -15,6 +15,7 @@ import { HarnessSettings } from "./HarnessSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
 import { OrganizationInstructions, PersonalResponsePreferences, TeamInstructions } from "./ResponsePreferences"
+import { ModelLogo } from "./ModelLogo"
 import { SearchSelect } from "./SearchSelect"
 import { SecretList } from "./SecretList"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
@@ -936,9 +937,9 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
   const chosenHarness = (draft.harnessId === undefined ? data?.harnessId : draft.harnessId) || data?.fallback.harnessId || ""
   const chosenModel = (draft.modelId === undefined ? data?.modelId : draft.modelId) ?? ""
   const offered = modelsForHarness(models, chosenHarness)
-  const modelOptions = offered.map(({ id, isAutoRouter }) => ({ value: id, label: isAutoRouter ? `${modelLabel(id)} (auto router)` : modelLabel(id) }))
+  const modelOptions = offered.map(({ id, isAutoRouter }) => ({ value: id, label: isAutoRouter ? `${modelLabel(id)} (auto router)` : modelLabel(id), icon: <ModelLogo modelId={id} /> }))
   if (chosenModel && !offered.some(model => model.id === chosenModel)) {
-    modelOptions.push({ value: chosenModel, label: modelLabel(chosenModel) + " (unavailable)" })
+    modelOptions.push({ value: chosenModel, label: modelLabel(chosenModel) + " (unavailable)", icon: <ModelLogo modelId={chosenModel} /> })
   }
 
   return <div className="settings-section-group">
