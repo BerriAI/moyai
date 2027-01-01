@@ -400,11 +400,12 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     if (held) setSkipped(start)
   })
   // Reading earlier history competes with drawing what is already here, so it is asked for only once that is done.
+  // What counts is where this draw started: rows held back can still all be drawn, when a run of pages reaches the top.
   const drawnAll = React.useRef(onDrawn)
   React.useLayoutEffect(() => { drawnAll.current = onDrawn })
   React.useEffect(() => {
-    if (!skipped && !held) drawnAll.current?.()
-  }, [skipped, rows])
+    if (!start) drawnAll.current?.()
+  }, [start, rows])
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)

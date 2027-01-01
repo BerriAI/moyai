@@ -908,6 +908,35 @@ test("a long conversation ends up with its whole history in order, after drawing
   assert.deepEqual(drawn, [40])
 })
 
+test("pages that load above a run of pages still say when everything is drawn", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Not found" }, { status: 404 }))
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const observer = (entry: object) => class {
+    constructor(private notify: (entries: object[]) => void) {}
+    observe() { this.notify([entry]) }
+    disconnect() {}
+  }
+  Object.assign(globalThis, { ResizeObserver: observer({ contentRect: { width: 480 } }), IntersectionObserver: observer({ isIntersecting: false }) })
+  t.after(() => { Reflect.deleteProperty(globalThis, "ResizeObserver"); Reflect.deleteProperty(globalThis, "IntersectionObserver") })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "page-history", userId: "alex", title: "Pages", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 12 }, (_, index): SessionEvent => ({
+    id: `page-${index}`, sessionId: session.id, runId: "run", seq: index + 1, createdAt: now,
+    kind: "gateway_artifact", payload: { artifactId: crypto.randomUUID() } }))
+  let drawn = 0
+  const show = (from: number) => render(false, session, [], undefined, [], {
+    timeline: createSessionTimeline(events.slice(from)).snapshot(), onTranscriptDrawn: () => { drawn++ } })
+  await show(10)
+  assert.equal(drawn, 1)
+  // Pages next to each other share one grid, so the earlier ones are drawn with it at once and no step follows.
+  await show(0)
+  assert.equal(container.querySelectorAll(".inline-artifacts").length, 1)
+  assert.equal(drawn, 2, "the next page of history is not left waiting")
+})
+
 test("history that loads above a reader who scrolled up joins the conversation without moving them", async t => {
   const { container, render, createSessionTimeline } = await sessionView(t)
   const now = new Date().toISOString()
