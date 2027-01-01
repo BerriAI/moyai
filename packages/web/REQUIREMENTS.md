@@ -61,6 +61,8 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
 - A video shared in the conversation downloads nothing until it is within a screen of the view, so videos far up in the history do not load when the session opens.
 - A video that takes its real height once it loads does not move a view resting on the latest message, nor the place of a reader who has scrolled up, including when its size arrived while the conversation was hidden.
+- A finished turn's steps, a group of tool calls and a tool call's output are each drawn when their row is first opened, and stay as they were left after that. Until then they are not in the page, so the browser's find does not reach them. A long turn shows its first steps with the tap and the rest right after.
+- A running turn keeps its steps in view, its current step says what it is doing, and an opened step follows its live output.
 - A finished reply or Slack message is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer ones have taken its place.
 - A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
 - A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.

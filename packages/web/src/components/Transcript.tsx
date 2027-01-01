@@ -7,7 +7,7 @@ import { ImagePreview } from "./ImagePreview"
 import { Markdown } from "./Markdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
-import { SessionActivity, type OpenFile } from "./SessionActivity"
+import { Disclosure, SessionActivity, type OpenFile } from "./SessionActivity"
 import { TaskNotice, taskDuration } from "./TaskNotice"
 import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
@@ -110,13 +110,25 @@ function WorkingFor({ startedAt }: { startedAt: string }) {
   return <span>Working for {taskDuration(startedAt, now) ?? "0s"}</span>
 }
 
-function TurnWork({ row, children }: { row: WorkRow; children: React.ReactNode }) {
+/** The steps an opened turn draws at once, about two screens of them, and how many each later step adds. */
+const TURN_STEPS = 40
+
+/** A long turn can hold hundreds of steps. The first ones show with the tap and the rest follow without holding up the next touch. */
+function TurnSteps({ items, draw }: { items: WorkRow["items"]; draw: (item: TranscriptRow, index: number, items: TranscriptRow[]) => React.ReactNode }) {
+  const [shown, setShown] = React.useState(TURN_STEPS)
+  React.useEffect(() => {
+    if (shown < items.length) React.startTransition(() => setShown(count => count + TURN_STEPS))
+  }, [shown, items.length])
+  return <div className="turn-steps">{(shown < items.length ? items.slice(0, shown) : items).map(draw)}</div>
+}
+
+function TurnWork({ row, draw }: { row: WorkRow; draw: React.ComponentProps<typeof TurnSteps>["draw"] }) {
   if (!row.items.length) return <div className="turn-work">{row.byline && <MoyaiByline />}<WorkingFor startedAt={row.startedAt!} /></div>
   const duration = row.endedAt && taskDuration(row.startedAt, row.endedAt)
-  return <details className="turn-work">
-    <summary>{row.byline && <MoyaiByline />}<span>{duration ? `Worked for ${duration}` : "Worked"}</span><ChevronRight size={14} aria-hidden /></summary>
-    <div className="turn-steps">{children}</div>
-  </details>
+  return <Disclosure className="turn-work"
+    summary={<>{row.byline && <MoyaiByline />}<span>{duration ? `Worked for ${duration}` : "Worked"}</span><ChevronRight size={14} aria-hidden /></>}>
+    {() => <TurnSteps items={row.items} draw={draw} />}
+  </Disclosure>
 }
 
 /** How a row tells the conversation it changed height after it was drawn, and by how much. */
@@ -194,7 +206,7 @@ function event<Row extends TranscriptRow>(id: string, match: EventSlot<Row>["mat
 // before the ones for a kind of message, and a Slack message after the plain one it is a kind of.
 event("heading", row("heading"), ({ row, view: { bot, session } }) => <MessageHeading row={row} name={bot?.name ?? session.title} bot={bot} />)
 event("byline", row("byline"), () => <MoyaiByline />)
-event("work", row("work"), ({ row, view }) => <TurnWork row={row}>{row.items.map(view.render)}</TurnWork>)
+event("work", row("work"), ({ row, view }) => <TurnWork row={row} draw={view.render} />)
 event("activity", row("activity"), ({ row: item, view: { active, running, onOpenFile } }) => <SessionActivity
   active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
   reasoningTokens={item.reasoningTokens} running={running && !item.finished} onOpenFile={onOpenFile} />)
