@@ -599,7 +599,7 @@ test("subscribeSessionEvents reports connecting, open, reconnecting, and closed 
   }
 })
 
-test("subscribeSessions streams session snapshots, ignores malformed frames, and cleans up on unsubscribe", () => {
+test("subscribeSessions reports which rows changed, ignores malformed frames, and cleans up on unsubscribe", () => {
   const originalEventSource = globalThis.EventSource
   class FakeEventSource {
     static readonly CONNECTING = 0
@@ -622,28 +622,33 @@ test("subscribeSessions streams session snapshots, ignores malformed frames, and
   ;(globalThis as unknown as { EventSource: typeof FakeEventSource }).EventSource = FakeEventSource
   try {
     const states: StreamState[] = []
-    const snapshots: Array<Array<{ id: string }>> = []
-    const unsub = subscribeSessions(sessions => snapshots.push(sessions), s => states.push(s))
+    const changes: Array<string[] | null> = []
+    const unsub = subscribeSessions(ids => changes.push(ids), s => states.push(s))
     const es = FakeEventSource.last!
-    assert.equal(es.url, "/api/sessions/stream")
+    // The flag asks the server to name changed rows instead of sending the whole list in every frame.
+    assert.equal(es.url, "/api/sessions/stream?signal=1")
 
     es.readyState = FakeEventSource.OPEN
     es.onopen?.()
+    es.onmessage?.({ data: JSON.stringify({ changed: "all" }) })
+    es.onmessage?.({ data: JSON.stringify({ changed: ["sess-1", "sess-2"] }) })
+    // A server that predates signals still sends the whole list, which means load it again.
     es.onmessage?.({ data: JSON.stringify({ sessions: [{ id: "sess-1" }, { id: "sess-2" }] }) })
     es.onmessage?.({ data: "not-json" })
     es.onmessage?.({ data: JSON.stringify({ other: true }) })
+    es.onmessage?.({ data: JSON.stringify({ changed: [1, "sess-1"] }) })
     es.readyState = FakeEventSource.CONNECTING
     es.onerror?.()
     es.readyState = FakeEventSource.CLOSED
     es.onerror?.()
 
     assert.deepEqual(states, ["connecting", "open", "reconnecting", "closed"])
-    assert.deepEqual(snapshots, [[{ id: "sess-1" }, { id: "sess-2" }]])
+    assert.deepEqual(changes, [null, ["sess-1", "sess-2"], null])
 
     unsub()
     assert.equal(es.closed, true)
-    es.onmessage?.({ data: JSON.stringify({ sessions: [{ id: "sess-3" }] }) })
-    assert.equal(snapshots.length, 1)
+    es.onmessage?.({ data: JSON.stringify({ changed: ["sess-3"] }) })
+    assert.equal(changes.length, 3)
   } finally {
     ;(globalThis as unknown as { EventSource: typeof originalEventSource }).EventSource = originalEventSource
   }
