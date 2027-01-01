@@ -24,12 +24,14 @@ type Observed = {
   method: string
   servers: Array<{ name: string; type: string; url: string; headers: string[] }>
   // For each server the test asks about: the HTTP status of an MCP initialize with and without its credential.
+  // `tokens` holds the Authorization value of every server that came with one.
   probes: Record<string, { granted: number; anonymous?: number; wrongToken?: number }>
   tokens: Record<string, string>
 }
 
-// The adapter records the servers it is given and, at prompt time, calls each one that
-// lives on the runner. It reports through a file so the stream's redaction cannot hide a name.
+// The adapter records the servers it is given and, at prompt time, calls the ones the test
+// names. It reports through a file so the stream's redaction cannot hide a name, and repeats
+// every credential it holds in its reply so the test can see the stream redact them.
 const adapter = `#!${process.execPath}
 const fs = require("node:fs")
 const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }))
@@ -55,13 +57,13 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", as
     const probes = {}, tokens = {}
     const probed = (process.env.RECORDER_PROBE || "").split(",")
     for (const server of observed.mcpServers) {
-      if (!probed.includes(server.name)) continue
       const authorization = server.headers.find(header => header.name === "Authorization")?.value
+      if (authorization) tokens[server.name] = authorization
+      if (!probed.includes(server.name)) continue
       probes[server.name] = { granted: (await initialize(server.url, authorization)).status }
       if (!authorization) continue
       probes[server.name].anonymous = (await initialize(server.url)).status
       probes[server.name].wrongToken = (await initialize(server.url, "Bearer " + "0".repeat(64))).status
-      tokens[server.name] = authorization
     }
     fs.writeFileSync(process.env.RECORDER_FILE, JSON.stringify({
       method: observed.method, probes, tokens,
@@ -70,7 +72,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", as
       })),
     }))
     send({ method: "session/update", params: { sessionId: params.sessionId, update: {
-      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recorded" },
+      // Echoing every credential makes the stream's redaction observable.
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: ["recorded", ...Object.values(tokens)].join(" ") },
     } } })
     return send({ id, result: { stopReason: "end_turn" } })
   }
@@ -123,10 +126,10 @@ async function recordingRunner(t: TestContext, internalUrl: string | undefined =
       },
     })
     assert.equal(response.statusCode, 200, response.body)
-    const events = response.body.trim().split("\n").map(line => JSON.parse(line) as { type: string; message?: string })
+    const events = response.body.trim().split("\n").map(line => JSON.parse(line) as { type: string; text?: string })
     assert.equal(events.at(-1)?.type, "complete", response.body)
     const observed = JSON.parse(await readFile(file, "utf8")) as Observed
-    return { ...observed, names: observed.servers.map(entry => entry.name), body: response.body }
+    return { ...observed, names: observed.servers.map(entry => entry.name), events, body: response.body }
   }
   return { app, turn, local }
 }
@@ -200,8 +203,21 @@ it("hands the harness every granted server in a stable order, each with one bear
     { name: "knowledge", type: "http", url: grants.knowledge.url, headers },
     { name: "orchestration", type: "http", url: grants.orchestration.url, headers },
   ])
-  // No grant reaches the transcript stream.
-  for (const secret of grantValues) assert.ok(!observed.body.includes(secret), secret)
+  // Servers outside the runner get the turn's own grant; runner-hosted ones get a token minted for the turn.
+  const upstream = {
+    litellm: "Bearer example-mcp-grant", litellm_admin: "Bearer example-mcp-grant", slack: "Bearer example-slack-grant",
+    moyai: "Bearer example-delegation-grant", sessions: "Bearer example-lookup-grant",
+    knowledge: "Bearer example-knowledge-grant", orchestration: "Bearer example-orchestration-grant",
+  }
+  assert.deepEqual(Object.keys(observed.tokens), observed.names)
+  for (const [name, token] of Object.entries(observed.tokens)) {
+    if (name in upstream) assert.equal(token, upstream[name as keyof typeof upstream], name)
+    else assert.match(token, /^Bearer [0-9a-f]{64}$/, name)
+  }
+  // The adapter repeats all thirteen credentials in its reply, and the stream redacts each one.
+  const reply = observed.events.filter(event => event.type === "delta").map(event => event.text).join("")
+  assert.equal(reply, ["recorded", ...observed.names.map(() => "Bearer [REDACTED]")].join(" "))
+  for (const token of Object.values(observed.tokens)) assert.ok(!observed.body.includes(token.slice("Bearer ".length)))
 })
 
 it("routes every server through a loopback relay, with no credentials, once the turn has a script grant", async t => {
@@ -220,7 +236,7 @@ it("routes every server through a loopback relay, with no credentials, once the 
   }
   // The relay holds the credentials: the harness reaches a runner-hosted server with none of its own.
   assert.deepEqual(observed.probes, { images: { granted: 200 }, wait: { granted: 200 }, voice: { granted: 200 } })
-  for (const secret of grantValues) assert.ok(!observed.body.includes(secret), secret)
+  assert.deepEqual(observed.tokens, {})
   // The relay addresses stop working when the turn ends.
   const voice = observed.servers.find(entry => entry.name === "voice")!.url
   assert.notEqual(await initialize(voice).catch(() => "closed"), 200)
@@ -233,8 +249,7 @@ it("serves each runner-hosted server only to the holder of that turn's credentia
   assert.deepEqual(first.names, ["skills", "onepassword", "slack", "slack_files", "images", "publications", "wait"])
   for (const name of hosted) assert.deepEqual(first.probes[name], { granted: 200, anonymous: 403, wrongToken: 403 }, name)
   // Each server has a credential of its own, so one leaked token opens one server.
-  assert.equal(new Set(Object.values(first.tokens)).size, hosted.length)
-  for (const token of Object.values(first.tokens)) assert.ok(!first.body.includes(token.slice("Bearer ".length)))
+  assert.equal(new Set(hosted.map(name => first.tokens[name])).size, hosted.length)
 
   // Once the turn is over its credentials open nothing, and the next turn gets fresh ones.
   const urls = Object.fromEntries(first.servers.map(entry => [entry.name, entry.url]))
