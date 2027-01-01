@@ -163,6 +163,8 @@ function checkTimeout(timeoutMs: number): number {
 type Outcome = { ok: true; value: unknown } | { ok: false; reason: HookFailure; error: unknown };
 
 async function settle<T>(entry: Entry<(payload: T, context: HookContext) => unknown>, payload: T, stop?: AbortSignal): Promise<Outcome> {
+  // Already given up: block without starting the hook, so it opens no prompt and does no work.
+  if (stop?.aborted) return { ok: false, reason: "threw", error: stop.reason };
   const controller = new AbortController();
   // The caller gave up. The hook is told through its signal, and the chain counts as blocked.
   let give = () => {};
@@ -171,8 +173,7 @@ async function settle<T>(entry: Entry<(payload: T, context: HookContext) => unkn
       controller.abort(stop?.reason);
       resolve({ ok: false, reason: "threw", error: stop?.reason });
     };
-    if (stop?.aborted) give();
-    else stop?.addEventListener("abort", give, { once: true });
+    stop?.addEventListener("abort", give, { once: true });
   });
   const timeout = (): Outcome => {
     const error = new HookTimeoutError(entry.name, entry.timeoutMs);
