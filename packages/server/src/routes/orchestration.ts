@@ -26,8 +26,9 @@ import { CountMetricInput, SetOutcomeInput, type OutcomeService } from "../runti
 import { isChatSurfaceId } from "../agentchat/types.js"
 import { ownerTools, SessionWakeError } from "../runtime/session-wakes.js"
 import { injectAsUser, usesDirectory, type AuthUser } from "../auth/auth.js"
-import { findDirectoryUser } from "../auth/accounts.js"
+import { findDirectoryUser, isActiveDirectoryUser } from "../auth/accounts.js"
 import { getActiveRecordingSpan } from "../telemetry.js"
+import { createAutomationInput, updateAutomationInput } from "./automation-inputs.js"
 import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
 
 const MAX_LIST_LIMIT = 50
@@ -189,9 +190,12 @@ function apiDenialKey(runId: string, method: string, url: string, body?: Record<
 const BLOCKED_API_ROUTES: Array<{ method?: string, pattern: RegExp }> = [
   { pattern: /^\/api\/internal(\/|$)/ },
   { pattern: /^\/api\/auth(\/|$)/ },
+  // Approving an MCP client gives it lasting access, so only the owner can do it.
+  { pattern: /^\/api\/mcp(\/|$)/ },
   { pattern: /^\/api\/github\/(oauth|install)\// },
   { pattern: /^\/api\/integrations\/connectors\/[^/]+\/oauth\// },
   { method: "PUT", pattern: /^\/api\/integrations\/mcps\/[^/]+\/(credential|oauth-client)$/ },
+  { method: "PUT", pattern: /^\/api\/bots\/[^/]+\/secrets$/ },
   // These branch on how the owner signed in (SSO subject vs password), which
   // the acting identity doesn't carry, so they stay in the web app.
   { pattern: /^\/api\/settings\/gateway-key$/ },
@@ -213,7 +217,10 @@ export function apiTarget(method: string, path: string): { url: string } | { err
   const pathname = url.pathname.toLowerCase()
   if (url.origin !== "http://moyai.invalid" || !pathname.startsWith("/api/")) return { error: "Path must start with /api/." }
   if (/%2e|%2f|%5c|\/\//.test(pathname)) return { error: "Path must not contain encoded separators." }
-  if (blockedApiRoute(method, pathname)) return { error: "This route isn't available to agents. Ask the owner to use the Moyai web app." }
+  // The router decodes the path, so /%73ecrets reaches the same route as /secrets.
+  let decoded = pathname
+  try { decoded = decodeURIComponent(pathname).toLowerCase() } catch { return { error: "Invalid path." } }
+  if (blockedApiRoute(method, decoded)) return { error: "This route isn't available to agents. Ask the owner to use the Moyai web app." }
   return { url: `${url.pathname}${url.search}` }
 }
 
@@ -283,6 +290,9 @@ export function registerOrchestration(
     const { run, session: caller } = live
     const principal = run.initiatorUserId
     if (!caller || !principal || caller.userId !== principal) return reply.code(403).send()
+    // A turn can outlive its person's account. Scheduled runs go on without the owner's credentials.
+    const active = !usesDirectory(config) || await isActiveDirectoryUser(store, principal)
+    if (!active && run.initiatorSource !== "automation") return reply.code(403).send()
 
     // A background turn can delegate, but cannot borrow another session's
     // interactive permissions through steering, peer ACP or a nested child.
@@ -299,6 +309,9 @@ export function registerOrchestration(
     const restricted = background || !!caller.botId || delegated
     // The web API reads the owner's saved memory and past sessions, which an unpersonalized chat leaves out.
     const canCallApi = !!turn && !restricted && !caller.unpersonalized
+    // Work someone else wrote for a bot's automation sees that bot, not the owner's other bots, automations and outcomes.
+    // Archiving the bot leaves the run going, so this doesn't depend on the bot being enabled.
+    const seesBot = await BotPolicy.botsInSight(store, caller)
     // A child session works with the same permissions as the turn that spawned
     // it. A calling turn that holds the owner's gateway MCP grant — the
     // owner's live turn anywhere in the tree, an owner-authorized interactive
@@ -394,6 +407,7 @@ export function registerOrchestration(
             const message = "Fix the rejected input before calling this tool again. Do not retry the unchanged call."
             return textResult({ error: detail, retryable: false, message }, "orchestration.invalid_input", detail)
           }
+          if (status === 403) return textResult({ error: detail, retryable: false }, "orchestration.scope_denied", detail)
           if (status === 404) return textResult({ error: detail, retryable: false }, "orchestration.not_found_or_inaccessible", detail)
           if (status === 409) return textResult({ error: detail }, "orchestration.operation_conflict", detail)
           return textResult({ error: detail }, "orchestration.operation_failed")
@@ -431,12 +445,13 @@ export function registerOrchestration(
     if (automations && turn) {
       registerTool("list_automations", {
         title: "List automations",
-        description: "List the session owner's standalone automations with schedule, timezone, next run, and last run status.",
+        description: "List the standalone automations the session owner owns or that are shared with them, with schedule, timezone, next run, and last run status.",
         inputSchema: {},
       }, async () => scheduled(async () => {
-        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller))
+        const result = await automations.listForUser(caller.userId, await reachableSessions(store, caller), await hiddenBots(store, caller), caller.teamId)
         return {
-          automations: result.automations.map((auto) => ({
+          // What others share ends with the account, even for a run that goes on.
+          automations: result.automations.filter((auto) => (active || auto.ownerId === caller.userId) && seesBot(auto.botId)).map((auto) => ({
             // A turn that can edit automations may read what it edits.
             ...(restricted && !ownerAutomationWake && !(ownBotChat && auto.botId === caller.botId) ? {
               id: auto.id, name: auto.name, enabled: auto.enabled, triggerType: auto.triggerType,
@@ -458,26 +473,7 @@ export function registerOrchestration(
       registerTool("create_automation", {
         title: "Create automation",
         description: "Create a standalone scheduled (five-field cronExpression + IANA timezone), webhook, Slack or GitHub event automation that spawns a fresh session on each run.",
-        inputSchema: {
-          name: z.string().trim().min(1).max(160).describe("Short descriptive name for the automation."),
-          prompt: z.string().trim().min(1).describe("Self-contained instructions to run on each trigger. Each run starts in an empty sandbox and can message only sessions it creates itself: it cannot see this session's files or unpushed commits, or steer this session or its children. Name pushed branches, PR or issue numbers, not session IDs or local commits, and say where a run records progress for the next one."),
-          conditionScript: z.string().trim().min(1).max(8192).nullable().optional().describe("Optional bash script run in the sandbox before the agent starts. Exit 0 runs the agent; any other exit skips the run without an LLM call."),
-          triggerType: z.enum(["cron", "webhook"]).optional().describe("Trigger type: 'cron' (default) or 'webhook'."),
-          cronExpression: z.string().trim().min(1).optional().describe("Five-field cron expression, e.g. '0 9 * * 1-5' for weekdays at 9am."),
-          timezone: z.string().trim().min(1).optional().describe("IANA timezone for cron, e.g. 'America/Los_Angeles' or 'UTC' (default 'UTC')."),
-          webhookProvider: z.enum(["slack", "webhook", "github"]).optional().describe("Required when triggerType is 'webhook'. 'github' runs on Moyai GitHub App events for triggerFilter.repository."),
-          triggerFilter: z.object({
-            channelId: z.string().trim().min(1).optional().describe("Optional Slack channel ID to scope this trigger."),
-            eventType: z.string().trim().min(1).optional().describe("Optional event type filter. For GitHub, a comma-separated list of event or event.action names, e.g. 'pull_request.opened, pull_request_review.submitted, check_suite.completed'."),
-            textContains: z.string().trim().min(1).optional().describe("Optional case-insensitive text substring filter."),
-            repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional().describe("GitHub owner/name repository. Required for GitHub triggers."),
-          }).nullable().optional().describe("Optional filter to scope Slack, webhook or GitHub events instead of matching all events."),
-          botId: z.string().trim().min(1).nullable().optional().describe("Optional enabled bot ID to run the automation with."),
-          harnessId: z.string().trim().min(1).optional().describe("Harness for each run, e.g. 'claude-code' or 'codex' (default: this session's harness). Ignored with botId, since a bot brings its own."),
-          modelId: z.string().trim().min(1).max(512).nullable().optional().describe("Gateway model ID for each run (default: the workspace default model). Ignored with botId, since a bot brings its own."),
-          maxConcurrency: z.number().int().min(1).optional().describe("Max concurrent runs (default 1)."),
-          enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
-        },
+        inputSchema: createAutomationInput,
       }, async ({ botId, ...args }) => scheduled(async () => {
         // Here "no bot" can only mean this one.
         await assertBotReach(ownBotChat ? botId ?? undefined : botId)
@@ -494,49 +490,29 @@ export function registerOrchestration(
 
       registerTool("update_automation", {
         title: "Update automation",
-        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it.",
-        inputSchema: {
-          id: z.string().trim().min(1).describe("Automation ID from list_automations or create_automation."),
-          name: z.string().trim().min(1).max(160).optional(),
-          prompt: z.string().trim().min(1).optional(),
-          conditionScript: z.string().trim().min(1).max(8192).nullable().optional().describe("Bash script run in the sandbox before the agent starts; exit 0 runs the agent, any other exit skips the run. Null removes it."),
-          triggerType: z.enum(["cron", "webhook"]).optional(),
-          cronExpression: z.string().trim().min(1).nullable().optional(),
-          timezone: z.string().trim().min(1).optional(),
-          webhookProvider: z.enum(["slack", "webhook", "github"]).nullable().optional(),
-          triggerFilter: z.object({
-            channelId: z.string().trim().min(1).optional(),
-            eventType: z.string().trim().min(1).optional(),
-            textContains: z.string().trim().min(1).optional(),
-            repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional(),
-          }).nullable().optional(),
-          botId: z.string().trim().min(1).nullable().optional(),
-          harnessId: z.string().trim().min(1).optional().describe("Harness for each run. Ignored while a bot is set."),
-          modelId: z.string().trim().min(1).max(512).nullable().optional().describe("Gateway model ID for each run. Null uses the workspace default model. Ignored while a bot is set."),
-          maxConcurrency: z.number().int().min(1).optional(),
-          enabled: z.boolean().optional(),
-        },
+        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, harness, model, or pause/resume it. On an automation shared by someone else (another ownerId), changing anything beyond its name, schedule, concurrency or pause makes later runs use this user's access instead, so confirm that with them first, read the prompt and condition script you would take on, and send expectedUpdatedAt. The exception is one that runs a bot its owner lends: there the prompt, condition script, trigger and filter can change while runs keep using that bot.",
+        inputSchema: updateAutomationInput,
       }, async ({ id, ...patch }) => scheduled(async () => {
         await assertAutomation(id)
         await assertBotReach(patch.botId)
-        const automation = await automations.update(caller.userId, id, patch)
+        const automation = await automations.update(caller.userId, id, patch, caller.teamId)
         return { automation, webhookUrl: automation.webhookToken ? automations.webhookUrl(automation) : null }
       }, true))
 
       registerTool("delete_automation", {
         title: "Delete automation",
-        description: "Delete a standalone automation owned by this user.",
+        description: "Delete a standalone automation this user owns or shared.",
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to delete."),
         },
       }, async ({ id }) => scheduled(async () => {
         await assertAutomation(id)
-        return { deleted: await automations.remove(caller.userId, id), id }
+        return { deleted: await automations.remove(caller.userId, id, caller.teamId), id }
       }))
 
       registerTool("run_automation", {
         title: "Run automation now",
-        description: "Trigger a standalone automation immediately and return the started session ID so you can verify it works.",
+        description: "Trigger a standalone automation immediately and return the started session ID so you can verify it works. The session ID is null for one that runs as someone else.",
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID to run now."),
         },
@@ -558,7 +534,7 @@ export function registerOrchestration(
 
       registerTool("moyai_api", {
         title: "Call Moyai API",
-        description: "Call a Moyai web API route as the session owner, exactly as the web app would. Use moyai_api_routes to discover routes. For example, POST /api/bots with {name, description, systemPrompt, modelId} creates a bot.",
+        description: "Call a Moyai web API route as the session owner, exactly as the web app would. Use moyai_api_routes to discover routes. For example, POST /api/bots with {name, description, systemPrompt, modelId} creates a bot. A new bot has no connectors unless you send mcpAccess, and its automations use the Moyai GitHub App unless you send githubIdentity.",
         inputSchema: {
           method: z.enum(MOYAI_API_METHODS),
           path: z.string().trim().min(1).describe("Route path starting with /api/, with any query string, e.g. /api/bots?scope=mine."),
@@ -1190,11 +1166,11 @@ export function registerOrchestration(
       }
     })
 
-    const callerGateway = async () => {
+    const callerGateway = async (targetBotId?: string) => {
       if (!grant.revision || shared || caller.incognito || caller.unpersonalized || !await activeCredentialGrant(store, grant)) return
       if (caller.botId) {
         const policy = await BotPolicy.load(store, caller)
-        if (!policy?.canDelegateAcrossBots || !policy.isOwnedBy(principal) || policy.bot.incognito) return
+        if (!policy?.canUseGatewayFor(targetBotId) || !policy.isOwnedBy(principal) || policy.bot.incognito) return
       } else if (restricted) return
       return orchestrator.credentials.gateway.delegationRequest(principal, grant.revision)
     }
@@ -1205,7 +1181,7 @@ export function registerOrchestration(
       inputSchema: {},
     }, async () => {
       const bots = (await store.listBots())
-        .filter((bot) => bot.enabled && bot.ownerId === caller.userId && canReachBot(caller, bot))
+        .filter((bot) => bot.enabled && bot.ownerId === caller.userId && canReachBot(caller, bot) && seesBot(bot.id))
         .map((bot) => ({
           id: bot.id,
           name: bot.name,
@@ -1284,7 +1260,7 @@ export function registerOrchestration(
           return textResult({ error: `The delegation was not started. ${reason}` }, "orchestration.operation_failed")
         }
         if (gateway) {
-          const request = await callerGateway()
+          const request = await callerGateway(bot.id)
           if (!request) {
             return textResult({ error: "The delegation was not started. This turn has no personal gateway access." }, "orchestration.operation_failed")
           }
@@ -1391,7 +1367,7 @@ export function registerOrchestration(
         try {
           const target = id ? await store.getOutcome(id) : await service.forSession(caller)
           if (!target) return reject(id ? "orchestration.target_not_found" : "orchestration.no_session_outcome")
-          if (id && (target.ownerId !== caller.userId || (await hiddenBots(store, caller)).has(target.botId))) {
+          if (id && (target.ownerId !== caller.userId || !seesBot(target.botId) || (await hiddenBots(store, caller)).has(target.botId))) {
             return reject("orchestration.target_access_denied")
           }
           outcome = target
@@ -1408,7 +1384,7 @@ export function registerOrchestration(
         inputSchema: {},
       }, async () => outcomeTool(async () => {
         const hidden = await hiddenBots(store, caller)
-        return { outcomes: (await service.list(caller.userId)).filter(outcome => !hidden.has(outcome.botId)) }
+        return { outcomes: (await service.list(caller.userId)).filter(outcome => !hidden.has(outcome.botId) && seesBot(outcome.botId)) }
       }))
 
       registerTool("outcome_state", {

@@ -1,4 +1,4 @@
-import { createHmac, hkdfSync, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto"
+import { createHash, createHmac, hkdfSync, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto"
 import { promisify } from "node:util"
 import type { MoyaiUser, TeamView, UserRole } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
@@ -7,6 +7,7 @@ import { SESSION_SECONDS } from "../gateway/login.js"
 import { teamAlias } from "../team-aliases.js"
 import { isUserScopedAuth, type AuthUser } from "./auth.js"
 import { resolveRolePermissions } from "./roles.js"
+import { assignTeam, expireGroups, groupsKey } from "./saved-groups.js"
 
 const scryptAsync = promisify(scrypt) as (password: string, salt: Buffer, keylen: number, options: object) => Promise<Buffer>
 const SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }
@@ -65,6 +66,10 @@ export interface UserChange { name?: string; role?: UserRole; teamId?: string | 
 export function directoryId(identity: AuthUser): string {
   return identity.subject ?? identity.id
 }
+
+/** MCP client approvals are stored under this prefix, then the person who gave them, then the approval's own ID. */
+export const MCP_APPROVALS = "mcp-oauth:"
+export const mcpOwner = (id: string) => createHash("sha256").update(id).digest("base64url")
 
 export async function isActiveDirectoryUser(store: Store, id: string): Promise<boolean> {
   const user = await findDirectoryUser(store, id)
@@ -223,6 +228,7 @@ export class Accounts {
         merged = (await store.updateUser(account.id, { addGrantId: grantId })) ?? merged
       }
       await store.deleteUser(duplicate.id)
+      await store.putSetting(groupsKey(duplicate.id), null)
       return { user: merged, removed: account.disabled ? duplicate : null }
     })
     // The duplicate's sessions must not outlive the disabled account it merged into.
@@ -287,6 +293,9 @@ export class Accounts {
     }
     const updated = await store.updateUser(id, patch)
     if (!updated) throw new AccountError("User not found.", 404)
+    // The user editor sends the team with every save, so an unchanged one is not an assignment.
+    if (change.teamId !== undefined && change.teamId !== current.teamId) await assignTeam(store, id, change.teamId)
+    if (change.disabled) await expireGroups(store, id)
     return updated
   }
 
@@ -297,6 +306,7 @@ export class Accounts {
       await authorize?.(current, store)
       if (isActiveAdmin(current)) await this.keepReachableAdmin(store, id)
       if (!(await store.deleteUser(id))) throw new AccountError("User not found.", 404)
+      await store.putSetting(groupsKey(id), null)
       return current
     })
     await this.revokeGrants(removed)
@@ -320,6 +330,9 @@ export class Accounts {
   private async revokeGrants(user: DirectoryUser) {
     for (const grantId of new Set([user.id, personalKey(user.id), ...user.grantIds])) {
       await this.store.updateGatewayGrant(grantId, async () => null)
+    }
+    for (const { key } of await this.store.listGatewayGrants(`${MCP_APPROVALS}${mcpOwner(user.id)}:`)) {
+      await this.store.updateGatewayGrant(key, async () => null)
     }
   }
 

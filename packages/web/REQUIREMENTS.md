@@ -8,6 +8,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Sessions group by day (Today, Yesterday, then dates), newest first within a group.
 - A row's time is the last user message time, falling back to creation time; background activity must not reorder history.
 - Child sessions nest under their listed parent; orphaned children stay top-level. Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
+- A child group starts collapsed behind a toggle that counts its sessions and says how many are working, need the user or are blocked. It opens when the user toggles it or opens a session inside it, and never on its own because work inside changed state.
 - Within each section and project, two or more runs of one automation collect in a group headed by the automation's name, placed where its newest run sits. Groups start closed in Recent, Archive and projects, and open under Pinned, Needs you and Working; opening one of its sessions opens the group. Search results are not grouped.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
@@ -52,3 +53,11 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - SSO redirects and session-expiry bounces save the full in-app route and restore it after sign-in instead of landing on Home.
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.
+
+## Connecting an MCP client
+
+- `/connect/mcp` shows the app's name and the address it returns to, and nothing is granted until the person chooses Allow access. Cancel returns to the app with a refusal.
+- The request survives a sign-in redirect in the same tab for ten minutes, then the page opens Moyai as usual.
+- The page refuses to work inside a frame, and an incomplete link says so instead of opening Moyai.
+- Admins list the HTTPS callbacks of hosted MCP apps under Settings → Security & privacy, one per line. Apps on a person’s own computer and the AI gateway need no entry.
+- Settings → Connections lists Connected apps only when there is one or when loading them failed. Disconnect asks for confirmation and names the app. A paused approval says so in place of its date, and can still be disconnected.

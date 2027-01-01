@@ -585,7 +585,7 @@ function BlueprintRow({
           <span className="settings-tag">{pool?.runtimeClassName ?? plugin?.placement.runtimeClassName}</span>}
       </div>
       {(plugin?.description || runtimeBlueprint?.description) && <p>{plugin?.description || runtimeBlueprint?.description}</p>}
-      <p className="management-muted" style={{ fontSize: 12 }}>
+      <p className="management-muted execution-facts">
         Pool: {pool ? pool.name : "Default placement"}
         {!pool && blueprint.nodePool && <> (uses <code>{blueprint.nodePool}</code>)</>}
         {" · "}Image: <code>{blueprint.imageRef}</code>{imageOverridden && " (overridden)"}

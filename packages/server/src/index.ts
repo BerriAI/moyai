@@ -59,6 +59,7 @@ import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerSandboxRoutes } from "./routes/sandboxes.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
+import { createMcpOAuth, registerManagementMcp, mcpCallbacks } from "./routes/management-mcp.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { registerIncognitoGuard } from "./runtime/incognito.js"
@@ -68,6 +69,7 @@ import { AutomationScheduler, registerAutomationRoutes } from "./routes/automati
 import { registerA2ARoutes } from "./routes/a2a.js"
 import { AutomationService } from "./runtime/automation-service.js"
 import { registerPlatformToolCatalogRoutes } from "./runtime/platform-tools.js"
+import { gatewayGroupSource, useGroupSource } from "./runtime/sharing-groups.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
@@ -398,6 +400,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
     app.addHook("onClose", async () => clearInterval(timer))
   }
+  const groupSource = gatewayGroupSource(config, store, gateway)
+  if (groupSource) useGroupSource(store, groupSource)
   registerIncognitoGuard(app, store)
   registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
   const automationService = new AutomationService(config, store, scheduler)
@@ -408,6 +412,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     a2aGateway)
   registerOutcomeRoutes(app, config, store, outcomeService)
   registerSessionLookup(app, config, store)
+  registerManagementMcp(app, config, store, createMcpOAuth(config, store, async () => {
+    const gateway = (await botSettings.botConnection())?.url ?? config.litellmApiBase
+    return [...await mcpCallbacks(store), `${stripTrailingSlashes(gateway).replace(/\/v1$/, "")}/callback`]
+  }, gatewayLogin))
   registerAutomationRoutes(app, config, store, scheduler, automationService)
   registerPlatformToolCatalogRoutes(app, config, orchestrator.git)
   registerA2ARoutes(app, config, store, orchestrator, authenticate)
