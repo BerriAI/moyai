@@ -191,8 +191,16 @@ async function forgotten(tx: IDBTransaction): Promise<number[]> {
   return (await request(tx.objectStore(STATE).get(FORGOTTEN)) as number[] | undefined) ?? []
 }
 
-
-const newSignIn = (now: number) => `${now.toString(36)}-${Math.random().toString(36).slice(2)}`
+/**
+ * Records the marks. Answers false when the record has no room for them: a mark dropped to make room would let
+ * a tab that never heard of that removal write its copy, so the caller empties the store instead.
+ */
+function forget(tx: IDBTransaction, before: readonly number[], marks: readonly number[]): boolean {
+  const added = marks.filter(mark => !before.includes(mark))
+  if (before.length + added.length > MAX_FORGOTTEN) return false
+  if (added.length) tx.objectStore(STATE).put([...before, ...added], FORGOTTEN)
+  return true
+}
 
 /** A 53-bit hash (cyrb53). Two sessions sharing one would only cost the second its copy. */
 function markOf(signIn: string | undefined, id: string): number {
@@ -392,7 +400,7 @@ export class DeviceSessions {
       // ended sign-in left behind is removed here, by the next page that opens the store.
       if (record?.owner !== owner || !this.startedUnder) {
         for (const store of STORES) tx.objectStore(store).clear()
-        this.signIn = newSignIn(this.now())
+        this.signIn = `${this.now().toString(36)}-${Math.random().toString(36).slice(2)}`
         state.put({ owner, signIn: this.signIn } satisfies OwnerRecord, "owner")
         return
       }
@@ -411,26 +419,13 @@ export class DeviceSessions {
   }
 
   /**
-   * Records sessions as removed for good. The record has a bound, and a mark that made room for a newer one
-   * would let a tab that never heard of the removal write its copy. So when the record is full this page
-   * starts a new sign-in generation instead: every other tab open on the old one stops storing for the rest
-   * of its page, and the record starts over with these sessions.
+   * Records sessions as removed for good. When the record is full the whole store is emptied, as a sign-out
+   * would: every page open on it, this one included, stops storing, and the next page to load starts a new one.
    */
   private async forget(tx: IDBTransaction, ids: readonly string[]) {
-    const state = tx.objectStore(STATE)
-    const before = await forgotten(tx)
-    if (!this.owner) return
-    const added = ids.map(id => markOf(this.signIn, id)).filter(mark => !before.includes(mark))
-    if (!added.length) return
-    if (before.length + added.length <= MAX_FORGOTTEN) {
-      state.put([...before, ...added], FORGOTTEN)
-      return
-    }
-    this.signIn = newSignIn(this.now())
-    state.put({ owner: this.owner, signIn: this.signIn } satisfies OwnerRecord, "owner")
-    state.put(ids.slice(-MAX_FORGOTTEN).map(id => markOf(this.signIn, id)), FORGOTTEN)
-    // The note beside the database names the generation a later page may take over.
-    this.hintStale = true
+    if (forget(tx, await forgotten(tx), ids.map(id => markOf(this.signIn, id)))) return
+    for (const store of STORES) tx.objectStore(store).clear()
+    this.retire(true)
   }
 
   private expired(savedAt: number) {
@@ -448,22 +443,20 @@ export class DeviceSessions {
       const db = await this.db
       if (!db || !this.owner) return undefined
       let record: OwnerRecord | undefined | null = null
-      // Whether the store was this page's when the transaction read it. The work may start a new generation.
-      let mine = false
+      const mine = () => record?.owner === this.owner && record?.signIn === this.signIn
       // A transaction that never ends would hold up everything queued behind it for the rest of the page.
       const stalled = setTimeout(() => this.retire(true), this.giveUpMs)
       try {
         return await transact(db, mode, async tx => {
           record = await request(tx.objectStore(STATE).get("owner")) as OwnerRecord | undefined
-          mine = record?.owner === this.owner && record?.signIn === this.signIn
-          return mine ? work(tx) : undefined
+          return mine() ? work(tx) : undefined
         })
       } catch {
         return undefined
       } finally {
         clearTimeout(stalled)
         // No owner at all means the store was emptied (a sign-out), so nothing stands behind this page's hint.
-        if (!mine) this.retire(record === undefined)
+        if (!mine()) this.retire(record === undefined)
         else if (this.hintStale) this.writeHint()
       }
     })

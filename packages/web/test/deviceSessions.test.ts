@@ -677,7 +677,7 @@ test("a tab that has not heard a session was removed for good cannot write it ba
   assert.deepEqual((await stored(indexedDB)).transcripts, ["deleted"])
 })
 
-test("a full record of removed sessions stops older tabs instead of letting one write a removed copy back", async () => {
+test("a full record of removed sessions empties the store instead of letting an older tab write a removed copy back", async () => {
   const indexedDB = new IDBFactory()
   const first = new DeviceSessions("owner", profile(indexedDB))
   await save(first, "kept", events("kept", 1, 3))
@@ -688,20 +688,19 @@ test("a full record of removed sessions stops older tabs instead of letting one 
   await first.forgetTranscript("private")
   // The record of removed sessions has a bound. This many later removals would push the first one out.
   for (let index = 0; index < 200; index += 1) await first.forgetTranscript(`removed-${index}`)
-  assert.ok((await forgottenIn(indexedDB))!.length <= 200, "the record stays bounded")
 
   await behind.flush()
-  assert.deepEqual((await stored(indexedDB)).transcripts, ["kept"], "the older tab writes nothing")
-  assert.equal(behind.hasTranscript("kept"), false, "and has stopped using the store")
-  // The tab that removed them goes on storing, and a reload takes its copies over.
+  assert.ok(await holdsNothing(indexedDB), "nothing is left, and the older tab writes nothing")
+  assert.equal(profile(indexedDB).local.has("moyai-device-sessions"), false, "no note names a copy that is gone")
+  // Both pages have stopped storing, as after a sign-out.
   await save(first, "kept", events("kept", 1, 5))
-  await save(first, "next", events("next", 1, 2))
+  await save(behind, "private", events("private", 1, 5))
+  assert.ok(await holdsNothing(indexedDB))
+  assert.equal(first.hasTranscript("kept"), false)
+  // The next page to load starts a new store and keeps copies again.
   const reloaded = new DeviceSessions("owner", profile(indexedDB))
+  await save(reloaded, "kept", events("kept", 1, 5))
   assert.deepEqual(seqs(await reloaded.readTranscript("kept")), [1, 2, 3, 4, 5])
-  assert.deepEqual(seqs(await reloaded.readTranscript("next")), [1, 2])
-  // The sessions removed last are still refused after the record started over.
-  await save(reloaded, "removed-199", events("removed-199", 1, 2))
-  assert.deepEqual((await stored(indexedDB)).transcripts.sort(), ["kept", "next"])
 })
 
 test("a page that gave up on a slow store does not empty it when the store opens at last", async () => {
