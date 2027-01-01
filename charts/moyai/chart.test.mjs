@@ -611,7 +611,7 @@ describe("Moyai Helm chart rolling availability", () => {
   })
 
   it("keeps the load balancer idle timeout above silent model thinking and preserves operator attributes", () => {
-    const sets = ["ingress.enabled=true", "ingress.host=moyai.example.test"]
+    const sets = ["auth.mode=accounts", "ingress.enabled=true", "ingress.host=moyai.example.test"]
     const annotation = "ingress.annotations.alb\\.ingress\\.kubernetes\\.io/load-balancer-attributes"
     const ingress = renderTemplate("ingress", [...sets, "ingress.alb.idleTimeoutSeconds=900"],
       ["--set-string", `${annotation}=routing.http2.enabled=true\\, idle_timeout.timeout_seconds=60`])
