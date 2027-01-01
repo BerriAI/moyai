@@ -7,7 +7,7 @@ import { ImagePreview } from "./ImagePreview"
 import { Markdown } from "./Markdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
-import { SessionActivity, type OpenFile } from "./SessionActivity"
+import { Disclosure, SessionActivity, type OpenFile } from "./SessionActivity"
 import { TaskNotice, taskDuration } from "./TaskNotice"
 import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
@@ -109,13 +109,13 @@ function WorkingFor({ startedAt }: { startedAt: string }) {
   return <span>Working for {taskDuration(startedAt, now) ?? "0s"}</span>
 }
 
-function TurnWork({ row, children }: { row: WorkRow; children: React.ReactNode }) {
+function TurnWork({ row, steps }: { row: WorkRow; steps: () => React.ReactNode }) {
   if (!row.items.length) return <div className="turn-work">{row.byline && <MoyaiByline />}<WorkingFor startedAt={row.startedAt!} /></div>
   const duration = row.endedAt && taskDuration(row.startedAt, row.endedAt)
-  return <details className="turn-work">
-    <summary>{row.byline && <MoyaiByline />}<span>{duration ? `Worked for ${duration}` : "Worked"}</span><ChevronRight size={14} aria-hidden /></summary>
-    <div className="turn-steps">{children}</div>
-  </details>
+  return <Disclosure className="turn-work"
+    summary={<>{row.byline && <MoyaiByline />}<span>{duration ? `Worked for ${duration}` : "Worked"}</span><ChevronRight size={14} aria-hidden /></>}>
+    {() => <div className="turn-steps">{steps()}</div>}
+  </Disclosure>
 }
 
 // An image or video the agent showed in chat: a relay-generated image, or a file shared with send_file.
@@ -241,7 +241,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   function renderRow(item: TranscriptRow, index: number, items: TranscriptRow[]): React.ReactNode {
     if (item.kind === "heading") return <MessageHeading key={`heading-${item.id}`} row={item} name={bot?.name ?? session.title} bot={bot} />
     if (item.kind === "byline") return <MoyaiByline key={`byline-${item.id}`} />
-    if (item.kind === "work") return <TurnWork key={`work-${item.id}`} row={item}>{item.items.map(renderRow)}</TurnWork>
+    if (item.kind === "work") return <TurnWork key={`work-${item.id}`} row={item} steps={() => item.items.map(renderRow)} />
     if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
       active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
       reasoningTokens={item.reasoningTokens} running={running && !item.finished} onOpenFile={openFile} />

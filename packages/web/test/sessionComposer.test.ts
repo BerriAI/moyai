@@ -525,6 +525,50 @@ test("a long conversation ends up with its whole history in order, after drawing
   assert.deepEqual(shown, events.map(event => event.payload.text))
 })
 
+test("a finished turn draws its steps only when its row is opened, and a running turn keeps its current step in view", async t => {
+  const { container, render, createSessionTimeline, Transcript } = await sessionView(t)
+  const start = Date.parse("2026-11-22T12:00:00Z")
+  const now = new Date(start).toISOString()
+  const session = SessionSchema.parse({
+    id: "tool-history", userId: "alex", title: "Tools", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const event = (seq: number, kind: SessionEvent["kind"], payload: SessionEvent["payload"], runId = "run"): SessionEvent =>
+    ({ id: `event-${seq}`, sessionId: session.id, runId, seq, createdAt: new Date(start + seq * 1000).toISOString(), kind, payload })
+  const finished = [event(1, "user_message", { text: "Fix it." }), event(2, "status", { status: "running" }),
+    event(3, "assistant_segment", { text: "Looking at the handler." }),
+    event(4, "tool_call", { callId: "a", name: "Run command", details: { command: "npm test" } }),
+    event(5, "tool_result", { callId: "a", isError: false, details: { command: "npm test", output: "41 passed" } }),
+    event(6, "assistant_message", { text: "Fixed." })]
+  const draw = (events: SessionEvent[], props: Partial<React.ComponentProps<typeof Transcript>> = {}) => renderToStaticMarkup(React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(events).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {}, ...props,
+  }))
+  // Opening the conversation builds the closed row and the answer, and none of the steps behind the row.
+  const first = draw(finished)
+  assert.match(first, /Worked for 4s/)
+  assert.match(first, /Fixed\./)
+  assert.doesNotMatch(first, /turn-steps|Looking at the handler|npm test/)
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(finished).snapshot() })
+  const work = container.querySelector<HTMLDetailsElement>("details.turn-work")!
+  assert.ok(!work.querySelector(".turn-steps"), "a closed turn has none of its steps in the page")
+  await act(async () => work.querySelector("summary")!.click())
+  assert.equal(work.open, true)
+  assert.match(work.querySelector(".turn-steps")!.textContent!, /Looking at the handler\.Ran npm test/)
+  const step = work.querySelector<HTMLDetailsElement>("details.session-activity")!
+  await act(async () => step.querySelector("summary")!.click())
+  assert.equal(step.querySelector("pre[aria-label=Output]")?.textContent, "41 passed")
+  // Closing the row keeps its steps, so the opened one is as it was left.
+  await act(async () => work.querySelector("summary")!.click())
+  assert.equal(work.open, false)
+  assert.equal(step.isConnected && step.open, true)
+  // A turn still running has no row to open: its steps are in view and the current one says what it is doing.
+  const live = draw([...finished, event(7, "user_message", { text: "Again." }, "next"), event(8, "status", { status: "running" }, "next"),
+    event(9, "tool_call", { callId: "b", name: "Run command", details: { command: "npm run build" } }, "next")], { running: true, activeRunId: "next" })
+  assert.match(live, /Working for/)
+  assert.match(live, /role="status"[^>]*>(<svg[^]*?<\/svg>)?<span class="tool-title">Running <code>npm run build/)
+})
+
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {
   const artifactId = crypto.randomUUID()
   t.mock.method(globalThis, "fetch", async (input: string) => input.endsWith("/api/artifacts/" + artifactId)
