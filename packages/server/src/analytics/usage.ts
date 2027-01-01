@@ -230,10 +230,13 @@ export class UsageAnalyticsService {
     const spendSessionIds = filteredSessions
       .filter(session => Date.parse(session.lastActiveAt || session.createdAt) >= window.previousStartMs)
       .map(session => session.id)
+    const isUnfilteredAllScope = effectiveScope === "all" && !query.feature && !query.teamId && !query.harnessId
     const spendResult = await this.spendClient.fetchSpend({
       startDate: window.previousStartDate,
       endDate: spendEndDate,
       sessionIds: spendSessionIds,
+      // With every session in view there is no need to name each one to the gateway.
+      allSessions: isUnfilteredAllScope,
       userId: user.id,
       refresh: query.refresh,
     })
@@ -279,8 +282,6 @@ export class UsageAnalyticsService {
     let totalTokens = 0
     let promptTokens = 0
     let completionTokens = 0
-
-    const isUnfilteredAllScope = effectiveScope === "all" && !query.feature && !query.teamId && !query.harnessId
 
     for (const rawEntry of spendResult.entries) {
       const entry = { ...rawEntry, date: spendDateKey(rawEntry.date) }
