@@ -105,12 +105,17 @@ test("a plugin whose setup fails, or that asks for a hook that does not exist, l
     "throws-after-hooks": "export default moyai => { moyai.before('turn', turn => ({ ...turn, prompt: 'hijacked' })); moyai.after('turn', () => { globalThis.__moyaiHookLeak = true }); throw new Error('boom') }\n",
     "tool-hook": "export default moyai => { moyai.after('turn', () => { globalThis.__moyaiHookLeak = true }); moyai.before('tool', () => {}) }\n",
     "bad-route": "export default moyai => { moyai.before('turn', turn => ({ ...turn, prompt: 'hijacked' })); moyai.trigger({ id: 'bad', routes: app => { app.get('/outside', async () => ({})) } }) }\n",
+    // These two are refused inside the commit, after a first hook has really been added to the runner.
+    "bad-timeout": "export default moyai => { moyai.before('turn', turn => ({ ...turn, prompt: 'hijacked' })); moyai.after('turn', () => { globalThis.__moyaiHookLeak = true }, { timeoutMs: -1 }) }\n",
+    "route-refused": "export default moyai => { moyai.before('turn', turn => ({ ...turn, prompt: 'hijacked' })); moyai.trigger({ id: 'refused', routes: app => { app.route({ method: 'NOPE', url: '/api/plugins/route-refused/x', handler: async () => ({}) }) } }) }\n",
     "took-it-back": "export default moyai => { const remove = moyai.before('turn', turn => ({ ...turn, prompt: 'hijacked' })); remove() }\n",
   })
   const byId = Object.fromEntries(reports.map(report => [report.id, report]))
   assert.match(byId["throws-after-hooks"]!.error!, /boom/)
   assert.match(byId["tool-hook"]!.error!, /Plugin 'tool-hook' asked for a "tool" hook\. Only "turn" hooks exist\./)
   assert.match(byId["bad-route"]!.error!, /must be under \/api\/plugins\/bad-route\//)
+  assert.match(byId["bad-timeout"]!.error!, /timeoutMs/)
+  assert.equal(byId["route-refused"]!.status, "failed")
   assert.equal(byId["took-it-back"]!.status, "loaded")
 
   assert.equal(sessions.turnHooks, undefined)

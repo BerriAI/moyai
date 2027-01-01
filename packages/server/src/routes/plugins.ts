@@ -25,6 +25,7 @@ export function registerPluginRoutes(
   /** Drops what the removed plugin has running in this process that can be dropped at once: its hooks. */
   onRemoved: (id: string) => void = () => {},
 ): void {
+  const removedHere = new Set<string>()
   app.get("/api/admin/plugins", async (request, reply) => {
     const auth = requireAdmin(getRequestUser(request, config))
     if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
@@ -36,7 +37,7 @@ export function registerPluginRoutes(
       plugins: installed.map(plugin => {
         const running = loaded.some(was =>
           was.id === plugin.id && was.repoUrl === plugin.repoUrl && was.subpath === plugin.subpath && was.commitSha === plugin.commitSha)
-        return { ...plugin, load: running ? plugins.report(plugin.id) : null }
+        return { ...plugin, load: running && !removedHere.has(plugin.id) ? plugins.report(plugin.id) : null }
       }),
     }
   })
@@ -56,6 +57,8 @@ export function registerPluginRoutes(
     const removed = await plugins.remove(request.params.id)
     if (removed) {
       logChange("Moyai plugin removed", auth.id, removed)
+      // Its hooks are gone from this process, so even the same record installed again is not what is running.
+      removedHere.add(removed.id)
       onRemoved(removed.id)
     }
     const ok = removed !== null

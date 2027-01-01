@@ -169,6 +169,11 @@ describe("plugin routes", () => {
     assert.ok(server.orchestrator.turnHooks)
     assert.equal((await server.app.inject({ method: "DELETE", url: `${url}/good` })).statusCode, 200)
     assert.equal(server.orchestrator.turnHooks, undefined)
+    // Installing the very same record again does not bring the hook back, so it must not read as loaded.
+    const again = await server.app.inject({ method: "POST", url: `${url}/install`, payload: { repoUrl: good.url } })
+    assert.equal(again.statusCode, 201, again.body)
+    assert.equal((await server.app.inject({ url })).json().plugins.find((plugin: { id: string }) => plugin.id === "good").load, null)
+    assert.equal(server.orchestrator.turnHooks, undefined)
     console.log = log
     // The admin, the repository and the commit are written to the process log for both changes, and a miss logs nothing.
     const change = { actor: "user-dev", plugin: "added", repoUrl: added.url, commitSha: added.sha }

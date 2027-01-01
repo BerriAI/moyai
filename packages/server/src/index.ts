@@ -289,12 +289,18 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const isReady = async () => await sandboxes.controllerReady?.().catch(() => false) ?? true
   const workerStartup = new AbortController()
   let stopWorker: (() => Promise<void>) | undefined
+  // The worker runs turns, and a turn must not run before installed plugins have registered their hooks. So the
+  // worker starts once they have loaded, further down.
+  let pluginsLoaded = (): void => {}
+  const afterPlugins = new Promise<void>(resolve => { pluginsLoaded = resolve })
+  let startWorker: (() => Promise<void>) | undefined
   const deferWorkerStart = config.temporalEnabled && store instanceof PostgresStore && Boolean(config.openSandboxReadyReserve)
   if (config.temporalEnabled && store instanceof PostgresStore) {
     const { startSessionWorker } = await import("./runtime/temporal.js")
     const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes, workerStartup.signal)
     if (deferWorkerStart) {
       void (async () => {
+        await afterPlugins
         if (!await waitForSandboxController(sandboxes, workerStartup.signal, 200)) return
         const stop = await start()
         if (workerStartup.signal.aborted) await stop?.()
@@ -309,7 +315,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
         process.kill(process.pid, "SIGTERM")
       })
     } else {
-      stopWorker = await start()
+      startWorker = async () => { stopWorker = await start() }
     }
   }
 
@@ -565,6 +571,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const loadedPlugins = await pluginRegistry.list().catch(() => [])
   registerPluginRoutes(app, config, pluginRegistry, () => loadedPlugins, id => plugins.removeHooks(id))
   await pluginRegistry.loadAll()
+  pluginsLoaded()
+  await startWorker?.()
 
   let closing: Promise<void> | undefined
   async function close() {
