@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, gatewayUsageUrl, modelAvailableForHarness, resolveSessionPreference } from "@moyai/shared"
-import type { Approval, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, GatewaySettingsView, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./desktop.css"
@@ -10,6 +10,7 @@ import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
 import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
+import { SlackNames } from "./components/slackNames"
 import { DesktopSignIn } from "./components/DesktopSignIn"
 import { McpConsentPage } from "./components/McpConsent"
 import { readMcpRequest } from "./mcpRequest"
@@ -23,6 +24,7 @@ import { AutomationsPage } from "./components/AutomationsPage"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
 import { AgentsPanel } from "./components/AgentsPanel"
 import { Customizations } from "./components/Customizations"
+import { GatewayConnect } from "./components/CustomizationsGateway"
 import { SkillsPanel } from "./components/Skills"
 import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
@@ -43,7 +45,7 @@ import {
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
-import { canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
+import { appRouteUrl, canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { usePageUsage } from "./pageUsage"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
@@ -212,9 +214,10 @@ function App({ account, onAccountChange }: {
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
   const slackSessions = useSlackSessions(sessions, activeSessionId)
-  const { project, changed, channelName, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
+  const { project, changed, names: slackNames, channelName, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
     activeSessionId, Boolean(activeSessionId && (slackSessions.has(activeSessionId)
       || (activeSession?.id === activeSessionId && activeSession.sharedBy))),
+    account?.id,
   )
   // A session refresh started before a decision may still list it as pending.
   const decidedApprovals = React.useRef(new Set<string>())
@@ -271,6 +274,30 @@ function App({ account, onAccountChange }: {
       window.removeEventListener("focus", refreshProfiles)
     }
   }, [activeTab, refreshProfiles])
+  // An admin can connect the gateway from another session, so a page still offering to connect asks again.
+  const gatewayMissing = activeTab === "customizations" && account?.gatewayConnected === false
+  React.useEffect(() => {
+    if (!gatewayMissing) return
+    let current = true
+    const check = async () => {
+      try {
+        const response = await fetch("/api/me", { cache: "no-store" })
+        if (!response.ok) return
+        const { gatewayConnected, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl } = await response.json() as Partial<GatewayAccount>
+        if (!current || !gatewayConnected) return
+        onAccountChange({ gatewayConnected, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl })
+        // What was loaded without a gateway is stale too: models and voices.
+        setGatewayRevision(new Date().toISOString())
+        setSpeechRevision(revision => revision + 1)
+      } catch { /* Keep the current state if the check fails. */ }
+    }
+    void check()
+    window.addEventListener("focus", check)
+    return () => {
+      current = false
+      window.removeEventListener("focus", check)
+    }
+  }, [gatewayMissing, onAccountChange])
   const onProfilesChange = (profiles: SessionProfiles) => {
     ++profileRequest.current
     setProfileState({ owner: accountId, profiles })
@@ -378,6 +405,19 @@ function App({ account, onAccountChange }: {
     void refreshSessions().catch(() => {})
   }
 
+  const canManageGateway = Boolean(account?.permissions?.includes("gateway.manage"))
+  function applyGatewaySettings(settings: GatewaySettingsView) {
+    setSpeechRevision(revision => revision + 1)
+    setGatewayRevision(settings.updatedAt)
+    onAccountChange({
+      gatewaySignIn: Boolean(account?.subject && settings.method === "token-exchange"),
+      personalGateway: settings.method === "personal-key" && !account?.subject,
+      skillsEnabled: account?.signIn === "sso" ? settings.method !== "personal-key" : settings.supportsPasswordSkills,
+      skillsHubUrl: settings.url + "/ui/skills",
+      gatewayConnected: Boolean(settings.url),
+      usageUrl: gatewayUsageUrl(settings.url) ?? undefined,
+    })
+  }
   function openSettings(section: SettingsSection, peopleTab?: SettingsRoute["peopleTab"]) {
     navigate({ tab: "settings", section, peopleTab })
   }
@@ -944,7 +984,7 @@ function App({ account, onAccountChange }: {
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
-    <SlackSessions.Provider value={slackSessions}><UnseenSessions.Provider value={unseen}><div className="app">
+    <SlackSessions.Provider value={slackSessions}><SlackNames.Provider value={slackNames}><UnseenSessions.Provider value={unseen}><div className="app">
       <Sidebar
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
@@ -1080,6 +1120,7 @@ function App({ account, onAccountChange }: {
             // The desktop app does not grant the microphone yet, so it offers no speech.
             talk={canTalk && !desktop ? talk : undefined}
             speech={desktop ? {} : speech}
+            accountId={accountId}
             canManageGateway={account?.permissions ? account.permissions.includes("gateway.manage") : account?.role === "admin"}
             followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
             runningRunId={interruptibleRunId(runs, activeSessionId)}
@@ -1194,7 +1235,16 @@ function App({ account, onAccountChange }: {
           onRunStarted={() => void refreshSessions().catch(() => {})} />}
         {route.tab === "artifacts" && <ArtifactLibrary route={route} navigate={navigate} />}
         {route.tab === "customizations" && (
-          <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}>
+          <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}
+            gateway={account?.gatewayConnected === undefined ? undefined : {
+              connected: account.gatewayConnected,
+              modelsUrl: appRouteUrl({ tab: "settings", section: "session-preferences" }),
+              ...(canManageGateway && { settingsUrl: appRouteUrl({ tab: "settings", section: "gateway" }) }),
+              // Only accounts mode keeps the gateway connection in Settings; elsewhere it is deployment configuration.
+              ...(canManageGateway && account.mode === "accounts" && {
+                connect: <GatewayConnect signedInWithSso={account.signIn === "sso"} onSave={applyGatewaySettings} />,
+              }),
+            }}>
             {route.section === "knowledge" && account && <KnowledgePanel key={account.id} query={route.q}
               onQueryChange={q => navigate({ ...route, q }, { replace: true })}
               isAdmin={account.role === "admin"}
@@ -1266,22 +1316,12 @@ function App({ account, onAccountChange }: {
                 }
               }}
               onSpeechChange={() => setSpeechRevision(revision => revision + 1)}
-              onGatewayChange={settings => {
-                setSpeechRevision(revision => revision + 1)
-                setGatewayRevision(settings.updatedAt)
-                onAccountChange({
-                  gatewaySignIn: Boolean(account?.subject && settings.method === "token-exchange"),
-                  personalGateway: settings.method === "personal-key" && !account?.subject,
-                  skillsEnabled: account?.signIn === "sso" ? settings.method !== "personal-key" : settings.supportsPasswordSkills,
-                  skillsHubUrl: settings.url + "/ui/skills",
-                  usageUrl: gatewayUsageUrl(settings.url) ?? undefined,
-                })
-              }}
+              onGatewayChange={applyGatewaySettings}
               collapsed={settingsCollapsed} />
           </React.Suspense>
         )}
       </main>
-    </div></UnseenSessions.Provider></SlackSessions.Provider>
+    </div></UnseenSessions.Provider></SlackNames.Provider></SlackSessions.Provider>
   )
 }
 
