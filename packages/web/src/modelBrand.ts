@@ -15,10 +15,11 @@ const providers: Record<string, ModelBrand> = {
 // Model families, for IDs whose prefix names no provider we know ("claude-auto", "team/gpt-6").
 // Each name must start a word, so "GPTQ" is not GPT and "ollama" is not Llama.
 const word = (names: string) => new RegExp(`(?:^|[^a-z0-9])(?:${names})`)
-// OpenAI's own names only: "gpt-6", "gpt-4o" and "o3-pro", but not "gpt4all" or "gpt-neo".
-const openai = "gpt-?\\d+(?:\\.\\d+)?o?(?![a-z0-9])|o[134](?![a-z0-9])|chatgpt|openai|codex"
+// OpenAI's short names only count at the start of the model name: "gpt-sol-latest", "gpt4o" and "o3-pro",
+// but not "gpt4all", "marco-o1" or "Mini-o3-7B".
+const openai = /^(?:gpt(?:-|\d+(?:\.\d+)?o?(?:-|$))|o[134](?:-|$))|(?:^|[^a-z0-9])(?:chatgpt|openai|codex)/
 const families: [RegExp, ModelBrand][] = [
-  [word("claude|anthropic"), "claude"], [word(openai), "openai"],
+  [word("claude|anthropic"), "claude"], [openai, "openai"],
   [word("gemini|gemma"), "gemini"], [word("(?:code)?llama"), "meta"],
   [word("mistral|mixtral|codestral"), "mistral"], [word("deepseek"), "deepseek"],
 ]

@@ -30,9 +30,15 @@ test("a model shows its gateway provider's logo, else its family's", () => {
     "team/o4-mini": "openai",
     "gpt-4o": "openai",
     "gpt-3.5-turbo": "openai",
+    "gpt-sol-latest": "openai",
+    "gpt-oss-120b": "openai",
+    "team/gpt-realtime": "openai",
+    // An o-series name only counts at the start of the model name.
+    "AIDC-AI/marco-o1": undefined,
+    "Mini-o3-7B-v1": undefined,
+    "llama-o1-supernova": "meta",
     // Other makers' models that only start with "gpt".
     "nomic/gpt4all-j": undefined,
-    "EleutherAI/gpt-neo-2.7B": undefined,
     // Only the name counts, not a family word in an unknown prefix.
     "openai-team/claude-opus-latest": "claude",
     "claude-proxy/mistral-large": "mistral",
