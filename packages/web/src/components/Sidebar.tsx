@@ -296,8 +296,8 @@ export function Sidebar({
   const paneStyle = paneWidth ? { width: paneWidth } : undefined
   // An open bot chat is a session, but it belongs to Bots.
   const shownTab = botChat ? "bots" : activeTab
-  const place = (label: string, Icon: typeof SquarePen, active: boolean, onClick: () => void, attention = false) =>
-    <button key={label} type="button" onClick={onClick} aria-label={attention ? `${label}, needs you` : undefined} aria-current={active ? "page" : undefined}><Icon size={20} aria-hidden />{label}{attention && <i className="rail-attention" aria-hidden />}</button>
+  const place = (label: string, Icon: typeof SquarePen, active: boolean, onClick: () => void, attention = false, key = label) =>
+    <button key={key} type="button" onClick={onClick} aria-label={attention ? `${label}, needs you` : undefined} aria-current={active ? "page" : undefined}><Icon size={20} aria-hidden />{label}{attention && <i className="rail-attention" aria-hidden />}</button>
   const searchRow = <div className="sidebar-search-row">
     <label className="sidebar-link sidebar-search">
       <Search size={14} />
@@ -430,7 +430,7 @@ export function Sidebar({
           {!term && <nav aria-label="Main navigation" className="mobile-places">
             {place("New session", SquarePen, activeTab === "sessions" && !activeSessionId, () => open(null))}
             {mobileTabs().map(({ id, label, icon }) =>
-              place(label, icon, shownTab === id, () => onSelectTab(id), id === "bots" && botAsking))}
+              place(label, icon, shownTab === id, () => onSelectTab(id), id === "bots" && botAsking, id))}
           </nav>}
           {botChat ? <div className="bot-sidebar">{botPane}</div> : <nav aria-label="Sessions" className="recent-sessions">{sessionList}</nav>}
         </div>

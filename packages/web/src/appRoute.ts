@@ -32,7 +32,7 @@ export type AppRoute =
   | SettingsRoute
   | PluginRoute
 
-/** A tab a plugin added to the `nav.tab` slot, at `/<id>`. */
+/** A tab a plugin added to the `nav.tab` slot, at `/plugin/<id>`. */
 export type PluginRoute = { tab: "plugin"; id: string }
 
 /** The built-in tabs. */
@@ -135,6 +135,12 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
       return { tab: page, section }
     }
     case "automations": return { tab: page, automationId: decodeSegment(segment), q }
+    case "plugin": {
+      // Its own prefix keeps a plugin's tab clear of every built-in and former address.
+      const id = decodeSegment(segment)
+      if (id && navTab.get(id) && defaultRoute(id).tab === "plugin") return { tab: page, id }
+      break
+    }
     case "artifacts": {
       // Old links picked a section with ?view= and a person with ?owner=; the one list and its from: filter replace them.
       const owner = params.get("owner")
@@ -164,9 +170,6 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
     case "integrations": return params.get("tab") === "triggers" ? defaultRoute("automations")
       : params.has("q") || params.get("tab") === "connectors" ? { tab: "customizations", section: "mcp", q } : connectionsRoute()
   }
-  // Every built-in page has returned by here, so a plugin cannot take a built-in or a former address.
-  const id = decodeSegment(page)
-  if (id && !segment && navTab.get(id)) return { tab: "plugin", id }
   return defaultRoute("sessions")
 }
 
@@ -212,7 +215,7 @@ export function appRouteUrl(
       if (route.scope.kind === "project") params.set("project", route.scope.folderId)
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
       break
-    case "plugin": path = "/" + encodeURIComponent(route.id); break
+    case "plugin": path += "/" + encodeURIComponent(route.id); break
   }
   if ("q" in route && route.q && !(route.tab === "customizations" && route.section === "skills" && route.skillName)) params.set("q", route.q)
   if (route.tab === "board" && route.harnessId) params.set("harness", route.harnessId)

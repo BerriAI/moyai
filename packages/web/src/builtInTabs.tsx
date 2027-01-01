@@ -19,8 +19,10 @@ function builtInTab<T extends NavTab>(tab: T): React.ComponentType {
 
 /** The open tab's page. */
 export function NavTabView({ route, views }: { route: AppRoute; views: BuiltInTabViews }) {
-  const Tab = navTab.get(routeTabId(route))?.component
-  return <TabViews.Provider value={{ route, views }}>{Tab && <Tab />}</TabViews.Provider>
+  const id = routeTabId(route)
+  const Tab = navTab.get(id)?.component
+  // Keyed by tab, so two tabs that share a component do not share its state.
+  return <TabViews.Provider value={{ route, views }}>{Tab && <Tab key={id} />}</TabViews.Provider>
 }
 
 /** The tabs the desktop rail lists in `place`. */

@@ -14,5 +14,5 @@ export interface NavTabEntry extends SlotEntry {
   mobile?: boolean
 }
 
-/** The app's pages. One a plugin adds opens at `/<id>`. */
+/** The app's pages. One a plugin adds opens at `/plugin/<id>`. */
 export const navTab = createSlot<NavTabEntry>("nav.tab")
