@@ -59,7 +59,8 @@ describe("gateway error mapping", () => {
     const cases: [string, string][] = [
       ["\n\n  first line  \nTraceback: second line", "first line"],
       ["rejected Bearer abc.def.ghi for this route", "rejected [REDACTED] for this route"],
-      ["rejected Basic dXNlcjpwYXNz today", "rejected [REDACTED] today"],
+      // Encoded at runtime: a literal Basic header in the source trips secret scanning.
+      [`rejected Basic ${Buffer.from("user:pass").toString("base64")} today`, "rejected [REDACTED] today"],
       ["key sk-abcdefgh12345678 is over budget", "key [REDACTED] is over budget"],
       ["bad request api_key=sk-1 token: abc password='p w' secret=\"s s\" end", "bad request [REDACTED] [REDACTED] [REDACTED] [REDACTED] end"],
       ["control\u0000\u0007chars\u007fhere", "control chars here"],
