@@ -706,7 +706,9 @@ export class UsageAnalyticsService {
       const saved = (await store.getSetting(MCP_PREFIXES_KEY))?.value.prefixes
       return Array.isArray(saved) ? saved.filter((prefix): prefix is string => typeof prefix === "string") : []
     }
-    const known = await read(this.store).catch((): string[] => [])
+    // A failed read fails the report, like any other store read: ranking without the shared list
+    // would quietly regroup servers for this one response.
+    const known = await read(this.store)
     const fresh = hyphenatedPrefixes(servers)
     if (fresh.every(prefix => known.includes(prefix))) return known
     const merge = (current: string[]) => [...current, ...fresh.filter(prefix => !current.includes(prefix))].slice(-MCP_PREFIXES_LIMIT)

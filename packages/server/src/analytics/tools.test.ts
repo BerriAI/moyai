@@ -272,6 +272,10 @@ describe("UsageAnalyticsService MCP and skill rankings", () => {
     const report = await seeing("my-tool").getUsage(admin, query)
     assert.deepEqual(report.mcps.map(row => row.id).filter(id => /^(google-|my)/.test(id)).sort(), ["google-drive", "my-tool"])
     assert.deepEqual(await saved(), ["google-calendar", "google-drive"])
+
+    // Without the shared list the groups would differ, so a failed read is an error, not an empty list.
+    store.getSetting = async key => { if (key === MCP_PREFIXES_KEY) throw new Error("database down"); return null }
+    await assert.rejects(seeing("my-tool").getUsage(admin, query), /database down/)
   })
 
   it("counts one person once across their sign-in IDs", async () => {
