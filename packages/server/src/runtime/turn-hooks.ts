@@ -62,6 +62,16 @@ async function contribute(hooks: TurnHooks, run: Run): Promise<TurnContribution>
   }
 }
 
+/**
+ * Whether before("turn") hooks let this text join a running turn as it is. A steered message skips the request
+ * build, so one that a hook blocks or changes is queued as a turn of its own, where the hooks apply in full.
+ */
+export async function steerable(hooks: TurnHooks | undefined, run: Run, prompt: string): Promise<boolean> {
+  if (!hooks) return true
+  const result = await hooks.runBefore("turn", turnPayload({ ...run, prompt }))
+  return !result.blocked && result.payload?.prompt === prompt && !result.payload.instructions?.some(Boolean)
+}
+
 /** Runs after("turn") hooks once the turn's end is saved. Fails open: the turn's outcome never depends on them. */
 export function afterTurn(hooks: TurnHooks | undefined, store: Store, run: Run, status: NonNullable<TurnPayload["result"]>["status"], text: string) {
   if (!hooks) return

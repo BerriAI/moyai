@@ -5,6 +5,7 @@ import { BotPolicy } from "./bot-policy.js"
 import type { Store } from "../db/store.js"
 import { workspaceInputs, type SecretBox } from "../workspace/messages.js"
 import type { RunnerEndpoint } from "./opensandbox.js"
+import { steerable, type TurnHooks } from "./turn-hooks.js"
 
 export interface Direction {
   userAuthored?: boolean
@@ -20,6 +21,8 @@ export interface Direction {
   /** Runs with a web follow-up's event. A workspace turn's own watch already covers its corrections. */
   onQueued?(store: Store, runId: string, cursor: number): Promise<void>
   expectedRunId?: string
+  /** before("turn") hooks the message must pass unchanged to be steered, as it would if it were queued. */
+  turnHooks?: TurnHooks
   /** Limit the running turn's tools before its harness can act on new input. */
   beforeSubmit?(runId: string): Promise<() => Promise<void>>
 }
@@ -80,6 +83,7 @@ export async function steer(
     return undefined
   })
   if (!target) return previous ? "uncertain" : "pending"
+  if (!await steerable(input.turnHooks, active, prompt)) return previous ? "uncertain" : "pending"
   const inputFiles = message.source ? workspaceInputs(message.source, box) : undefined
   const attempt = { runId: active.id, digest: hash(inputFiles ? JSON.stringify([prompt, inputFiles]) : prompt) }
   let admitted = false

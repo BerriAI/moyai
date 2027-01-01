@@ -1814,7 +1814,7 @@ export class SessionOrchestrator {
   }
 
   async steerTurn(input: Direction) {
-    return steer(this.store, this.box, input, async (session, runId) => {
+    return steer(this.store, this.box, { ...input, turnHooks: this.turnHooks }, async (session, runId) => {
       const key = this.steeringKey(session, runId)
       if (!key) return
       const { endpoint, headers } = await this.runner(session)
@@ -1842,7 +1842,7 @@ export class SessionOrchestrator {
     if (effort !== (turn.run.reasoningEffort ?? null) || effort !== (session.reasoningEffort ?? null)) return
     const outcome = await steer(
       this.store, this.box,
-      { ...params, initiatorUserId: params.userId, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id },
+      { ...params, initiatorUserId: params.userId, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id, turnHooks: this.turnHooks },
       async (session, runId) => {
         const key = this.steeringKey(session, runId)
         if (!key) return
