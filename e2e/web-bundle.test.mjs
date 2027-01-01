@@ -19,8 +19,8 @@ const dist = join(import.meta.dirname, "../packages/web/dist")
  * shrinks the app, lower the limits the same way so the gain is kept.
  */
 const limits = {
-  /** The script index.html starts. */
-  script: 374_300,
+  /** The script index.html starts. It and `firstLoad` were raised by 4,100 for the device copy of recent transcripts. */
+  script: 378_400,
   /** The stylesheets index.html links. */
   styles: 41_000,
   /**
@@ -30,7 +30,7 @@ const limits = {
    * wait for them. The app asks for them when the browser reports idle time, or after a few seconds at the latest,
    * so they can still arrive while someone is tapping. They count toward `everything`.
    */
-  firstLoad: 415_800,
+  firstLoad: 419_900,
   /** Every script and stylesheet in the build, which adds the pages and panels loaded when first used or when idle. */
   everything: 1_454_500,
 }

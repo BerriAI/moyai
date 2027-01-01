@@ -677,6 +677,33 @@ test("a tab that has not heard a session was removed for good cannot write it ba
   assert.deepEqual((await stored(indexedDB)).transcripts, ["deleted"])
 })
 
+test("a full record of removed sessions stops older tabs instead of letting one write a removed copy back", async () => {
+  const indexedDB = new IDBFactory()
+  const first = new DeviceSessions("owner", profile(indexedDB))
+  await save(first, "kept", events("kept", 1, 3))
+  // This tab opened a session a moment before the first tab removed it for good, and has not heard.
+  const behind = new DeviceSessions("owner", profile(indexedDB))
+  await opened(behind)
+  behind.saveTranscript("private", events("private", 1, 4))
+  await first.forgetTranscript("private")
+  // The record of removed sessions has a bound. This many later removals would push the first one out.
+  for (let index = 0; index < 200; index += 1) await first.forgetTranscript(`removed-${index}`)
+  assert.ok((await forgottenIn(indexedDB))!.length <= 200, "the record stays bounded")
+
+  await behind.flush()
+  assert.deepEqual((await stored(indexedDB)).transcripts, ["kept"], "the older tab writes nothing")
+  assert.equal(behind.hasTranscript("kept"), false, "and has stopped using the store")
+  // The tab that removed them goes on storing, and a reload takes its copies over.
+  await save(first, "kept", events("kept", 1, 5))
+  await save(first, "next", events("next", 1, 2))
+  const reloaded = new DeviceSessions("owner", profile(indexedDB))
+  assert.deepEqual(seqs(await reloaded.readTranscript("kept")), [1, 2, 3, 4, 5])
+  assert.deepEqual(seqs(await reloaded.readTranscript("next")), [1, 2])
+  // The sessions removed last are still refused after the record started over.
+  await save(reloaded, "removed-199", events("removed-199", 1, 2))
+  assert.deepEqual((await stored(indexedDB)).transcripts.sort(), ["kept", "next"])
+})
+
 test("a page that gave up on a slow store does not empty it when the store opens at last", async () => {
   const indexedDB = new IDBFactory()
   const { factory, release } = delayedOpen(indexedDB)
