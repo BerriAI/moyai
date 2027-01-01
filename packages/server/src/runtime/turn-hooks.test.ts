@@ -93,6 +93,29 @@ test("a before hook that throws, times out or leaves no prompt fails the turn be
   assert.equal(turns.length, 1)
 })
 
+test("what a blocked turn said does not reach the agent through a later turn's history", async t => {
+  const replies = [{ type: "complete", text: "first reply" }, { type: "error", message: "harness crashed" }, { type: "complete", text: "done" }]
+  let turn = 0
+  const { sessions, session, store, turns, run } = await fixture(t, () => replies[turn++])
+  const hooks: TurnHooks = new HookRunner()
+  hooks.before("turn", function policy(payload) {
+    if (payload.prompt.includes("launch code")) throw new Error("prompts may not mention launch codes")
+  })
+  sessions.turnHooks = hooks
+
+  await run("an ordinary first message")
+  assert.equal((await run("the launch code is 0000")).status, "failed")
+  assert.equal((await run("a message whose turn crashes")).status, "failed")
+  // A fresh harness session is given the chat so far as history.
+  await store.updateSession(session.id, { nativeSessionId: null })
+  assert.equal((await run("carry on")).status, "completed")
+  const sent = JSON.stringify(turns.at(-1))
+  assert.ok(sent.includes("an ordinary first message") && sent.includes("a message whose turn crashes"))
+  assert.ok(!sent.includes("launch code"))
+  // The chat still shows what was written.
+  assert.ok(JSON.stringify(await store.listEvents(session.id)).includes("the launch code is 0000"))
+})
+
 test("a turn with hooks set takes no direct steering from another session's agent", async t => {
   const { sessions, session, store, turns } = await fixture(t)
   const start = async (prompt: string) => {

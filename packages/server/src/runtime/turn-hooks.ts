@@ -1,5 +1,5 @@
 import type { HookRunner } from "@moyai/core"
-import type { Run } from "@moyai/shared"
+import type { Run, SessionEvent } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 
 /** A turn, as before("turn") and after("turn") hooks see it. */
@@ -33,6 +33,8 @@ export interface TurnContribution {
   instructions?: string
 }
 
+const blockedPrefix = "Turn blocked by "
+
 // A request rebuilt for the same attempt (a workspace restore) reuses the hooks' answer.
 const contributions = new WeakMap<Run, Promise<TurnContribution>>()
 
@@ -48,7 +50,7 @@ export function beforeTurn(hooks: TurnHooks | undefined, run: Run): TurnContribu
 }
 
 async function contribute(hooks: TurnHooks, run: Run): Promise<TurnContribution> {
-  const blocked = (reason: string, hook?: string) => new Error(`Turn blocked by ${hook ? `hook "${hook}"` : "its hooks"}: ${reason}`)
+  const blocked = (reason: string, hook?: string) => new Error(`${blockedPrefix}${hook ? `hook "${hook}"` : "its hooks"}: ${reason}`)
   const result = await hooks.runBefore("turn", turnPayload(run))
   if (result.blocked) {
     const { error, hook, reason } = result
@@ -60,6 +62,21 @@ async function contribute(hooks: TurnHooks, run: Run): Promise<TurnContribution>
     run: prompt === run.prompt ? run : { ...run, prompt },
     instructions: instructions?.filter(Boolean).join("\n\n") || undefined,
   }
+}
+
+/**
+ * Leaves what was written in turns a before hook blocked out of a later turn's model history or handoff. The
+ * chat still shows it. Without this the blocked text would reach the agent with the next message that passes.
+ */
+export async function withoutBlockedTurns<T extends { events: Pick<SessionEvent, "kind" | "payload">[] }>(
+  hooks: TurnHooks | undefined, store: Store, sessionId: string, transcript: T,
+): Promise<T> {
+  if (!hooks) return transcript
+  const blocked = (await store.listRuns(sessionId)).filter(run => run.status === "failed" && run.error?.startsWith(blockedPrefix))
+  if (!blocked.length) return transcript
+  const prompts = new Set(blocked.map(run => run.prompt)), runs = new Set(blocked.map(run => run.id))
+  return { ...transcript, events: transcript.events.filter(({ kind, payload }) => kind !== "user_message"
+    || !(prompts.has(String(payload.text)) || runs.has(String(payload.sourceRunId)))) }
 }
 
 /**

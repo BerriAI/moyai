@@ -95,7 +95,7 @@ import { learnsFromTurn, voicePrompt } from "./voice.js"
 import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
-import { afterTurn, beforeTurn, steeringAllowed, type TurnHooks } from "./turn-hooks.js"
+import { afterTurn, beforeTurn, steeringAllowed, withoutBlockedTurns, type TurnHooks } from "./turn-hooks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import {
   assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses, readHarnessPolicy,
@@ -3574,7 +3574,7 @@ export class SessionOrchestrator {
     const mentions = prompt?.mentions ? Mentions.parse(prompt.mentions) : undefined
     const history: Array<{ role: "user" | "assistant"; content: string }> = []
     let remaining = contextCharLimit
-    const { events } = await this.store.recentTranscript(run.sessionId, before, conversationKinds, contextCharLimit, "history")
+    const { events } = await withoutBlockedTurns(this.turnHooks, this.store, run.sessionId, await this.store.recentTranscript(run.sessionId, before, conversationKinds, contextCharLimit, "history"))
     for (let i = events.length - 1; i >= 0; i--) {
       const { kind, payload } = events[i]
       if (typeof payload.text !== "string") continue
@@ -4375,9 +4375,9 @@ export class SessionOrchestrator {
     const sourceHarness = this.harnesses.get(source.harnessId)
     const sourceHarnessName = sourceHarness?.name ?? source.harnessId
     const statePaths = sourceHarness?.nativeStatePaths ?? []
-    const { events, truncated } = await this.store.recentTranscript(
+    const { events, truncated } = await withoutBlockedTurns(this.turnHooks, this.store, session.id, await this.store.recentTranscript(
       session.id, before, handoffKinds, contextCharLimit, previousBotHarness ? "in-place-handoff" : "handoff",
-    )
+    ))
     const transcriptLines: string[] = [
       `# Prior Session Handoff`,
       ``,
