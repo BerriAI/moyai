@@ -726,7 +726,9 @@ function App({ account, onAccountChange }: {
       },
       // The list stream reports this person's own rows. A shared session's changes wake its owner's stream,
       // not this one, so for those, and without the stream, the whole list is loaded as before.
-      () => sessionListLive.current && ownSessions.current.has(activeSessionId) ? Promise.resolve() : refreshSessions().catch(() => {}),
+      // A list still held for the session is asked for as soon as the session is drawn, so not here as well.
+      () => listHold.holding() || (sessionListLive.current && ownSessions.current.has(activeSessionId))
+        ? Promise.resolve() : refreshSessions().catch(() => {}),
     ), () => cancelled)
 
     const initial = newSession.current

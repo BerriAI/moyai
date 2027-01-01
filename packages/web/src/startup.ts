@@ -49,7 +49,7 @@ export const OPEN_SESSION_WAIT_MS = 30_000
 export function holdSessionList(
   hold: boolean,
   waitOver: Promise<unknown> = new Promise(resolve => setTimeout(resolve, OPEN_SESSION_WAIT_MS)),
-): { released: Promise<void>; release: () => boolean } {
+): { released: Promise<void>; release: () => boolean; holding: () => boolean } {
   let open!: () => void
   let held = true
   const released = new Promise<void>(resolve => { open = resolve })
@@ -62,5 +62,6 @@ export function holdSessionList(
   }
   if (hold) void waitOver.then(release)
   else release()
-  return { released, release }
+  // While this is true the list is about to be asked for, so nothing else needs to ask.
+  return { released, release, holding: () => held }
 }
