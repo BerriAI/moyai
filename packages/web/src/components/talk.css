@@ -72,11 +72,11 @@
   .talk-button, .home > .talk-button { width: 44px; height: 44px; }
   .home > .talk-button { top: 4px; right: 8px; }
   .home:has(> .talk-button) > .incognito-controls { right: 56px; }
-  .talk-stage[data-size=large] { --orb: clamp(150px, 28dvh, 240px); }
+  .talk-stage[data-size=large] { --orb: clamp(96px, 28dvh, 240px); }
   /* On a phone the orb is at the middle of the screen, on Home and in a session. The space above it is what puts
      it there, and gives way first when the screen is too short for the orb and its words. Home lays its content out
      as a column here, so the stage takes what the composer leaves. */
-  .home-content > .talk-stage { --talk-top: 56px; --talk-gap: 12px; align-self: stretch; flex: 1 1 0; min-height: 0; padding: var(--talk-top) 0 0; }
+  .home-content > .talk-stage { --talk-top: 24px; --talk-gap: 12px; align-self: stretch; flex: 1 1 0; min-height: 0; padding: var(--talk-top) 0 0; }
   .home-content > .talk-stage::before { content: ""; flex: 0 1000 calc(50dvh - var(--talk-top) - var(--orb) / 2 - var(--talk-gap)); min-height: 0; }
   /* The composer steps back to one line, so the middle of the screen is free for the orb. A plain textarea keeps
      its four rows unless it is sized by its content, or given the height where a browser cannot do that. */
