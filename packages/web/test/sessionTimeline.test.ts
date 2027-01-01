@@ -6,7 +6,7 @@ import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { EditPreview } from "../src/components/SessionActivity"
 import { TaskNotice, taskDuration } from "../src/components/TaskNotice"
-import { createSessionTimeline, lastUserPrompt, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
+import { createSessionTimeline, lastSentSeq, lastUserPrompt, MAX_TOOL_CARDS, recordedSends, sessionTimeline, toolLabel, unrecordedSends, withPendingSends } from "../src/components/sessionTimeline"
 import { subscribeSessionEvents, subscribeSessions, type StreamState } from "../src/v2-api"
 import { previewAddress, relativeDocumentPath, tabFromHash, tabHref } from "../src/components/artifactTabs"
 import { hasOtherSpeakers, stoppedReplies, transcriptRows } from "../src/components/transcriptRows"
@@ -1377,4 +1377,34 @@ test("generated sessions read as they did before activities were built in place,
   // Recorded on main at 2c50780b, before this file's timeline changed. A different digest means a session reads differently.
   assert.deepEqual(digests, ["31d844614feb", "a43463d9bda2", "b5e8eb93919c", "d4fd2985ef8a", "87c822e86656", "1cf5e7a19aeb",
     "7bb1eb35d31a", "2e370a8380bc", "433c3c40ab8f", "35231a981916", "d30b39e6aad0", "907e0c204a8a"])
+})
+
+test("a sent message is known in the conversation by its run and its place, never by its words", () => {
+  const said = (seq: number, runId: string, payload: SessionEvent["payload"] = {}): SessionEvent =>
+    ({ ...event("user_message", { text: "same words", userAuthored: true, ...payload }, runId), id: `event-${seq}`, seq })
+  const timeline = (...events: SessionEvent[]) => createSessionTimeline(events).snapshot()
+  const send = (key: string, after: number, runId?: string) => ({ key, after, runId, text: "same words", mentions: [], at: new Date(0).toISOString() })
+  // Before the server answers, the first message written in this UI after the tap is the one. Slack's and the server's own are not.
+  const early = timeline(said(1, "run-0"), said(2, "run-s", { source: { kind: "slack" } }), said(3, "run-w", { automatic: true }), said(4, "run-1"))
+  assert.deepEqual([...recordedSends(early, [send("a", 1)])], [["a", 4]])
+  assert.deepEqual([...recordedSends(timeline(said(1, "run-0")), [send("a", 1)])], [])
+  // Once it has, only a message of that run will do, and a steered one shares its run with an earlier message.
+  assert.deepEqual([...recordedSends(early, [send("a", 1, "run-2")])], [])
+  const steered = timeline(said(1, "run-0"), said(2, "run-0", { steered: true }))
+  assert.deepEqual([...recordedSends(steered, [send("a", 1, "run-0")])], [["a", 2]])
+  assert.deepEqual([...recordedSends(steered, [send("a", 2, "run-0")])], [])
+  // Two sends from before the same message: the first takes it, and once it is done with, the second cannot.
+  const two = [send("a", 1, "run-1"), send("b", 1)]
+  assert.deepEqual([...recordedSends(early, two)], [["a", 4]])
+  assert.deepEqual(unrecordedSends(early, two), [{ ...send("b", 1), after: 4 }])
+  assert.equal(unrecordedSends(early, [send("b", 4)]).length, 1)
+  // A message read from a Slack thread has no place of its own and can be drawn last.
+  const thread = timeline(said(5, "run-0"))
+  const fromSlack = { ...thread, items: [...thread.items, { kind: "message" as const, text: "from Slack", event: { ...said(0, "run-s"), id: "slack" } }] }
+  assert.equal(lastSentSeq(fromSlack), 5)
+  // What is still on its way is drawn last, as the person's newest message.
+  const shown = withPendingSends(early, "sample", [send("a", 1, "run-1"), send("b", 4)])
+  assert.deepEqual(shown.items.slice(-1).map(item => item.kind === "message" && item.event.id), ["pending-b"])
+  assert.equal(shown.lastUserMessageId, "pending-b")
+  assert.equal(withPendingSends(early, "sample", [send("a", 1, "run-1")]), early)
 })

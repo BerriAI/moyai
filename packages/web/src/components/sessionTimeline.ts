@@ -643,6 +643,59 @@ export function selectCompactionStartedAt(timeline: SessionTimeline, sessionId: 
   return undefined
 }
 
+/** The newest message in the conversation from a person, as its place in the session's events. A message read from a
+    Slack thread has no place of its own and may be drawn last, so every message is looked at. */
+export function lastSentSeq({ items }: SessionTimeline) {
+  let last = 0
+  for (const item of items) if (item.kind === "message" && item.event.kind === "user_message") last = Math.max(last, item.event.seq)
+  return last
+}
+
+type Sent = { key: string; after: number; runId?: string }
+
+/** Which messages the person has sent are now recorded in the conversation, and at which place in its events.
+    A recorded message is known by the run the server named for it. Until the server has answered, it is the first
+    message written in this UI after the tap. The words are never compared: the same ones may be sent twice. */
+export function recordedSends(timeline: SessionTimeline, sends: readonly Sent[]) {
+  const recorded = new Map<string, number>(), claimed = new Set<string>()
+  for (const send of sends) {
+    const found = timeline.items.find(item => {
+      if (item.kind !== "message" || item.event.kind !== "user_message" || item.event.seq <= send.after || claimed.has(item.event.id)) return false
+      // A message from Slack or another agent names where it came from, and one the server wrote itself says so.
+      const { source, automatic, background, scheduled, taskOrigin } = item.event.payload
+      if (source) return false
+      return send.runId ? item.event.runId === send.runId : !automatic && !background && !scheduled && !taskOrigin
+    })
+    if (found?.kind !== "message") continue
+    claimed.add(found.event.id)
+    recorded.set(send.key, found.event.seq)
+  }
+  return recorded
+}
+
+/** The sends to keep showing once the server has named their runs and those recorded are in the conversation. Each
+    one left comes after the recorded ones, so it cannot take a message that was another send's. */
+export function unrecordedSends<Send extends Sent>(timeline: SessionTimeline, sends: readonly Send[]): readonly Send[] {
+  const recorded = recordedSends(timeline, sends)
+  const done = sends.filter(send => send.runId && recorded.has(send.key))
+  if (!done.length) return sends
+  const after = Math.max(...done.map(send => recorded.get(send.key)!))
+  return sends.filter(send => !done.includes(send)).map(send => send.after >= after ? send : { ...send, after })
+}
+
+/** The conversation with the messages still on their way to the server at its end. */
+export function withPendingSends(timeline: SessionTimeline, sessionId: string,
+  sends: readonly { key: string; text: string; mentions: unknown[]; at: string; after: number; runId?: string }[]): SessionTimeline {
+  const recorded = recordedSends(timeline, sends)
+  const waiting = sends.filter(send => !recorded.has(send.key))
+  if (!waiting.length) return timeline
+  const items = waiting.map((send): Message => ({ kind: "message", text: send.text, event: {
+    id: `pending-${send.key}`, sessionId, runId: null, seq: Number.MAX_SAFE_INTEGER, kind: "user_message", createdAt: send.at,
+    payload: { text: send.text, ...(send.mentions.length && { mentions: send.mentions }), userAuthored: true },
+  } }))
+  return { ...timeline, items: [...timeline.items, ...items], lastUserMessageId: items[items.length - 1].event.id }
+}
+
 // Text of the newest message the user sent from this UI, for composer recall.
 export function lastUserPrompt({ items, lastUserMessageId }: SessionTimeline): string | undefined {
   if (!lastUserMessageId) return
