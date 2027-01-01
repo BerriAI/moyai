@@ -35,10 +35,10 @@ export type TimingEntry =
     from: Input | "route" | "load"
     /** The events were already in memory, so only the session's details were requested. */
     cached: boolean
-    /** From the input to the request leaving. */
-    request: number
+    /** From the input to the request leaving. Missing, with the two below, when the session was drawn from memory without waiting for it. */
+    request?: number
     /** The request, as the browser timed it. Without that, until the answer reached the app. */
-    network: number
+    network?: number
     /** From the last byte to the answer reaching the app. Missing when the browser did not time the request. */
     parse?: number
     /** From the input until the latest messages were painted. */
@@ -78,6 +78,8 @@ interface Opening {
   /** Asked for while its conversation was already on the page, which is a refresh unless a new one is drawn. */
   again: boolean
   loaded?: number; events?: number; first?: number; rows?: number; asked?: "first" | "full"
+  /** Drawn from memory before the answer arrived, so the request was no part of the wait. */
+  ahead?: boolean
 }
 
 export interface Fetched { start: number; end: number; bytes: number; wireBytes: number }
@@ -143,17 +145,21 @@ export function createTiming(clock: Clock) {
 
   function finishOpening(span: Opening, fullAt?: number) {
     if (opening === span) opening = undefined
-    if (span.first === undefined || span.loaded === undefined || hiddenSince(span.start)) return
+    if (span.first === undefined || hiddenSince(span.start)) return
+    const waited = !span.ahead && span.loaded !== undefined ? { loaded: span.loaded } : undefined
+    if (!waited && !span.ahead) return
     // Every refresh asks for the same address, so the request is picked by when it ran. It is looked up here, after
     // the conversation is on screen, to keep the lookup out of the time being measured. A session opened by a link
     // may have been asked for while the app's script was still downloading, at any time since the page started,
     // and one opened by a tap as the finger came down, a moment before the tap.
-    const request = clock.request?.(sessionPath(span.id, span.cached), span.from === "load" ? 0 : span.start - PRESS_MS, span.loaded + 5)
+    const request = waited && clock.request?.(sessionPath(span.id, span.cached), span.from === "load" ? 0 : span.start - PRESS_MS, waited.loaded + 5)
     keep({
       kind: "session_open", at: whole(span.start), from: span.from, cached: span.cached,
-      request: whole((request ? request.start : span.requested) - span.start),
-      network: whole(request ? request.end - request.start : span.loaded - span.requested),
-      ...(request && { parse: whole(span.loaded - request.end), kb: whole(request.bytes / 1024), wireKb: whole(request.wireBytes / 1024) }),
+      ...(waited && {
+        request: whole((request ? request.start : span.requested) - span.start),
+        network: whole(request ? request.end - request.start : waited.loaded - span.requested),
+      }),
+      ...(waited && request && { parse: whole(waited.loaded - request.end), kb: whole(request.bytes / 1024), wireKb: whole(request.wireBytes / 1024) }),
       first: whole(span.first),
       ...(fullAt !== undefined && { full: whole(fullAt - span.start) }),
       ...(span.cached ? {} : { events: span.events }),
@@ -242,13 +248,17 @@ export function createTiming(clock: Clock) {
     transcriptDrawn(id: string, rows: number, full: boolean, mounted: boolean) {
       if (mounted) drawnId = id
       const span = opening
-      if (!span || span.id !== id || span.loaded === undefined) return
+      // Only a remembered session can be drawn before its answer arrives.
+      if (!span || span.id !== id || (span.loaded === undefined && !span.cached)) return
       if (mounted) {
         // With nothing to draw, a row that arrives later is a reply and not the session opening. Neither is a
         // conversation drawn after the person did something else: an empty chat shows a welcome and no conversation
         // until its first message is sent, and a session that loaded behind another tab is drawn on coming back.
-        const acted = lastInput !== undefined && lastInput.at > span.loaded
-        if (!rows || acted || clock.now() - span.loaded > DRAW_WAIT_MS) { opening = undefined; return }
+        // A remembered session is drawn at once, without waiting. Then the bound counts from the asking.
+        const since = span.loaded ?? span.requested
+        const acted = lastInput !== undefined && lastInput.at > since
+        if (!rows || acted || clock.now() - since > DRAW_WAIT_MS) { opening = undefined; return }
+        span.ahead = span.loaded === undefined
         span.asked = "first"
         clock.afterPaint(at => { span.first = at - span.start })
       }
@@ -356,10 +366,12 @@ export function timingReport({ load, sessions, worstInput, slowInputs, longTasks
   for (const entry of entries) {
     const at = `+${(entry.at / 1000).toFixed(1)}s`
     if (entry.kind === "session_open") {
-      const draw = entry.first - entry.request - entry.network - (entry.parse ?? 0)
+      const waited = entry.request !== undefined && entry.network !== undefined
+        ? `: request ${entry.request}, network ${entry.network}${entry.parse === undefined ? "" : `, parse ${entry.parse}`}, `
+          + `draw ${Math.max(0, entry.first - entry.request - entry.network - (entry.parse ?? 0))}`
+        : ""
       lines.push(`${at} open session (${entry.from}${entry.cached ? ", cached" : ""}) first message ${entry.first} ms, `
-        + `${entry.full === undefined ? "left before all was drawn" : `all ${entry.full} ms`}: `
-        + `request ${entry.request}, network ${entry.network}${entry.parse === undefined ? "" : `, parse ${entry.parse}`}, draw ${Math.max(0, draw)}`
+        + `${entry.full === undefined ? "left before all was drawn" : `all ${entry.full} ms`}${waited}`
         + [
           entry.kb !== undefined && `${entry.kb} KB (${entry.wireKb} KB sent)`,
           entry.events !== undefined && `${entry.events} events`, entry.rows !== undefined && `${entry.rows} rows`,

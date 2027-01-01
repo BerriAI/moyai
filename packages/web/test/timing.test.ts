@@ -647,3 +647,32 @@ test("a request the press started before the tap is still this opening's", () =>
     request: 0, network: 270, parse: 50, kb: 2048, wireKb: 300, first: 600, full: 600, events: 500, rows: 60,
   }])
 })
+
+test("a remembered session drawn at once, before its answer arrives, is timed without the request", () => {
+  const { timing, at, paint, ready, entries, input } = page()
+  ready()
+  input("tap", 1000)
+  at(1010)
+  const opening = timing.sessionOpening("a", true)
+  // The conversation is drawn from memory in the same breath. The answer comes later and changes nothing on screen.
+  timing.transcriptDrawn("a", 180, false, true)
+  timing.longTask(1020, 250)
+  paint(1320)
+  at(1500)
+  opening.loaded(0)
+  timing.transcriptDrawn("a", 180, true, false)
+  paint(2620)
+  assert.deepEqual(entries(), [
+    { kind: "session_open", at: 1000, from: "tap", cached: true, first: 320, full: 1620, rows: 180 },
+    { kind: "long_task", at: 1020, ms: 250, doing: "session_open" },
+  ])
+  assert.match(timingReport(timing.snapshot(), phone), /\+1\.0s open session \(tap, cached\) first message 320 ms, all 1620 ms; 180 rows\n/)
+  // One that is not drawn soon after it was asked for was not opened by that asking.
+  input("tap", 50_000)
+  at(50_010)
+  timing.sessionOpening("b", true)
+  at(70_000)
+  timing.transcriptDrawn("b", 9, true, true)
+  paint(70_100)
+  assert.equal(entries().length, 2)
+})
