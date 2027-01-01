@@ -141,7 +141,8 @@ test("a turn picked up after a restart still redacts the secret its hook granted
   const admin = new pg.Pool({ connectionString: databaseUrl })
   await admin.query(`CREATE DATABASE "${database}"`)
   const isolatedUrl = new URL(databaseUrl!)
-  isolatedUrl.pathname = `/${database}`
+  if (isolatedUrl.protocol === "socket:") isolatedUrl.searchParams.set("db", database)
+  else isolatedUrl.pathname = `/${database}`
   const store = new PostgresStore(isolatedUrl.toString())
   t.after(async () => {
     await store.close().catch(() => {})
