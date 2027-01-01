@@ -763,6 +763,37 @@ test("early answers are dropped before someone else signs in", async t => {
   assert.equal(await takeBootRequest("/api/sessions/sess-1", 1_000), undefined)
 })
 
+test("an early answer nobody reads is cancelled, and one that is read is left whole", async t => {
+  const cancelled: string[] = []
+  const answer = (name: string, status = 200) => {
+    const response = Response.json({ name }, { status })
+    const cancel = response.body!.cancel.bind(response.body)
+    response.body!.cancel = reason => { cancelled.push(name); return cancel(reason) }
+    return Promise.resolve(response)
+  }
+  // The page's script quiets a request that failed, as here.
+  const failed = Promise.reject<Response>(new TypeError("Failed to fetch"))
+  failed.catch(() => {})
+  bootWindow(t, {
+    "/api/me": { at: 1_000, response: answer("refused", 401) },
+    "/api/sessions": { at: 1_000, response: answer("old") },
+    "/api/sessions/sess-1": { at: 1_000, response: answer("read") },
+    "/api/sessions/sess-2": { at: 1_000, response: answer("left behind") },
+    "/api/auth/config": { at: 1_000, response: failed },
+  })
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  assert.equal(await takeBootRequest("/api/me", 2_000), undefined)
+  assert.equal(await takeBootRequest("/api/sessions", 1_000 + BOOT_REQUEST_MAX_AGE_MS + 1), undefined)
+  const read = await takeBootRequest("/api/sessions/sess-1", 2_000)
+  await tick()
+  assert.deepEqual(cancelled.sort(), ["old", "refused"])
+  // Leaving the page or showing the sign-in screen drops what is left, including a request that failed.
+  dropBootRequests()
+  await tick()
+  assert.deepEqual(cancelled.sort(), ["left behind", "old", "refused"])
+  assert.deepEqual(await read?.json(), { name: "read" })
+})
+
 /** Runs the script at the top of index.html against a fake page and reports what it asked for. */
 async function bootPage(url: string, { tag = true } = {}) {
   const html = await readFile(new URL("../src/index.html", import.meta.url), "utf8")
@@ -859,6 +890,8 @@ test("sign-in and consent entry points ask only for sign-in settings and the acc
     "http://localhost/#slack_sign_in=token", "http://localhost/sessions/sess-1#slack_profile_link=token",
     "http://localhost/connect/mcp?client_id=app", "http://localhost/desktop/sign-in?port=1", "http://localhost/settings/profile",
     "http://localhost/sessions/a%2Fb", "http://localhost/sessions/sess-1/extra",
+    // The list's event stream lives at this name on the API. Fetched as a session, it would never end.
+    "http://localhost/sessions/stream",
   ]) {
     const page = await bootPage(url)
     page.downloaded(page.app.src)

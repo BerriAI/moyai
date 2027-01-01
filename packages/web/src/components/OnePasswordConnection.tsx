@@ -1,6 +1,7 @@
 import React from "react"
 import { Check, ChevronDown, ExternalLink, LockKeyhole } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
+import { MenuTrigger } from "./MenuTrigger"
 import { PageBehind } from "./PageBehind"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -72,7 +73,7 @@ export function OnePasswordConnection() {
           </ul>
           <div className="onepassword-actions">
             <DropdownMenu.Root>
-              <DropdownMenu.Trigger asChild><Button ref={actionButton} variant="outline">Manage connection <ChevronDown /></Button></DropdownMenu.Trigger>
+              <MenuTrigger asChild><Button ref={actionButton} variant="outline">Manage connection <ChevronDown /></Button></MenuTrigger>
               <DropdownMenu.Portal>
                 <DropdownMenu.Content className="menu settings-menu" align="start" sideOffset={4}
                   onCloseAutoFocus={event => { if (dialog) event.preventDefault() }}>

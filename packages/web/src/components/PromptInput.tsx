@@ -15,7 +15,7 @@ import { SkillRefSchema, type MentionRef, type SkillRef } from "@moyai/shared"
 import { api } from "../v2-api"
 import { matchSlashCommands } from "./composerState"
 import { ConnectorIcon, type MessageDraft } from "./Mention"
-import { $appendText, $readDraft, $writeDraft, MentionNode } from "./MentionNode"
+import { $appendText, $readDraft, $selectDraft, $writeDraft, MentionNode } from "./MentionNode"
 import { useMcpCatalog } from "./useMcpCatalog"
 import { canSignInHere, connectorStartPath, useConnectorSignIn } from "./useConnectorSignIn"
 import { useSkillCatalog } from "./useSkillCatalog"
@@ -49,7 +49,8 @@ function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
 }
 
 export interface PromptEditor {
-  focus: () => void
+  /** Takes focus. Given the caret or selection a plain box held, it carries on there, as $readDraft counts the text. */
+  focus: (at?: { anchor: number; focus: number }) => void
   insertTrigger: (symbol: "/" | "@") => void
   /** Adds words after what is already written. The editor holds its own text once mounted, so they go in here. */
   append: (text: string) => void
@@ -88,7 +89,15 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   const written = React.useRef(value.text)
   const [shortcut, setShortcut] = React.useState<"/" | "@">()
   React.useImperativeHandle(ref, () => ({
-    focus: () => editor.focus(),
+    focus(at) {
+      if (!at) return editor.focus()
+      editor.update(() => $selectDraft(at.anchor, at.focus), { discrete: true })
+      // The words may end in / or @, written before the editor was here. That opens its picker, as typing it here does.
+      editor.focus(() => {
+        setActive(0)
+        setMatch(editor.getEditorState().read($trigger))
+      })
+    },
     insertTrigger(symbol) {
       editor.focus(() => {
         setActive(0)
