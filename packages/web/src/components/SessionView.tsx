@@ -75,7 +75,11 @@ export function preloadPromptInput() {
 
 /** The mention editor, with the plain box in its place while its chunk is on the way. It is not suspended: a Suspense
     retry ranks below the transitions that draw a long transcript's history, so the editor arrived only when they ended. */
-function MentionInput({ plain, ...props }: React.ComponentProps<PromptInputComponent> & { plain: React.ReactNode }) {
+function MentionInput({ plain, hold, ...props }: React.ComponentProps<PromptInputComponent> & {
+  plain: React.ReactNode
+  /** Keeps the plain box while it must not be taken away, as in the middle of an IME composition. */
+  hold: boolean
+}) {
   const [Input, setInput] = React.useState(() => promptInput)
   const [failure, setFailure] = React.useState<{ error: unknown }>()
   React.useEffect(() => {
@@ -86,7 +90,7 @@ function MentionInput({ plain, ...props }: React.ComponentProps<PromptInputCompo
   }, [Input])
   // The page's error boundary reloads once when a chunk of an older deploy is gone.
   if (failure) throw failure.error
-  return Input ? <Input {...props} /> : plain
+  return Input && !hold ? <Input {...props} /> : plain
 }
 
 // The transcript and the Markdown it draws. Home needs neither, so they load when a session is first chosen.
@@ -371,24 +375,27 @@ export function SessionView({
   const editor = React.useRef<PromptEditor>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
   const focusOnMount = React.useRef(Boolean(session?.isBotChat && !phone && !approvalTarget.active && !returningFromSlack(search)))
-  const focusComposer = React.useCallback((input: Pick<PromptEditor, "focus"> | null) => {
+  const focusComposer = React.useCallback((input: { focus(): void } | null) => {
     if (!input || !focusOnMount.current) return
     focusOnMount.current = false
     input.focus()
   }, [])
   // The plain box is written in while the mention editor loads. When the editor takes its place, whoever was typing
-  // carries on in it. Both refs change in that one commit, so the claim is dropped right after it: a box that only
-  // left the screen while focused, because its page was hidden, must not move focus to an editor that arrives later.
-  const typing = React.useRef(false)
+  // carries on in it, at the caret or selection the box held. Both refs change in that one commit, so the claim is
+  // dropped right after it: a box that only left the screen while focused, because its page was hidden, must not
+  // move focus to an editor that arrives later.
+  const typing = React.useRef<{ start: number; end: number }>(undefined)
+  // A composition in the plain box would be cut short if the editor took its place, so the editor waits for its end.
+  const [composingText, setComposingText] = React.useState(false)
   const setEditor = React.useCallback((input: PromptEditor | null) => {
     editor.current = input
-    if (input && typing.current) input.focus()
+    if (input && typing.current) input.focus(typing.current)
     else if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
   }, [approvalTarget.active, botChat.view, focusComposer])
   const setPrompt = React.useCallback((input: HTMLTextAreaElement | null) => {
     if (!input && promptRef.current && promptRef.current === document.activeElement) {
-      typing.current = true
-      queueMicrotask(() => { typing.current = false })
+      typing.current = { start: promptRef.current.selectionStart, end: promptRef.current.selectionEnd }
+      queueMicrotask(() => { typing.current = undefined })
     }
     promptRef.current = input
     if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
@@ -566,6 +573,14 @@ export function SessionView({
     <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session || mentionsEnabled ? 1 : 4}
       disabled={awaitingSkill}
       onChange={e => composerDraft.setMessage({ text: e.target.value, mentions: [] })}
+      onCompositionStart={() => setComposingText(true)}
+      onCompositionEnd={e => {
+        // Some browsers report the composed words only after this, which would be after the box is gone.
+        composerDraft.setMessage({ text: e.currentTarget.value, mentions: [] })
+        setComposingText(false)
+      }}
+      // A composition ends when the box is left, and not every browser says so when the box was hidden.
+      onBlur={() => setComposingText(false)}
       onKeyDown={e => {
         if (e.nativeEvent.isComposing) return
         if (e.key === "Enter" && !e.shiftKey) {
@@ -579,7 +594,7 @@ export function SessionView({
       }} />
   )
   const input = mentionsEnabled
-    ? <MentionInput plain={plain} ref={setEditor} botId={session?.botId ?? undefined} value={draft} placement={session ? "top" : "bottom"} onChange={composerDraft.setMessage} onSend={() => void submit()}
+    ? <MentionInput plain={plain} hold={composingText} ref={setEditor} botId={session?.botId ?? undefined} value={draft} placement={session ? "top" : "bottom"} onChange={composerDraft.setMessage} onSend={() => void submit()}
         pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
     : plain
 

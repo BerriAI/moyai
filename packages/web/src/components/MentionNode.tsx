@@ -1,5 +1,5 @@
 import React from "react"
-import { $getRoot, $isElementNode, DecoratorNode, type NodeKey } from "lexical"
+import { $createRangeSelection, $getRoot, $isElementNode, $isTextNode, $setSelection, DecoratorNode, type NodeKey } from "lexical"
 import { mentionText, type Mention, type MentionRef } from "@moyai/shared"
 import { InlineMention, type MessageDraft } from "./Mention"
 
@@ -36,6 +36,34 @@ export function $writeDraft({ text, mentions }: MessageDraft) {
 export function $appendText(text: string) {
   const held = $getRoot().getTextContent()
   $getRoot().selectEnd().insertRawText(held.trim() && !/\s$/.test(held) ? ` ${text}` : text)
+}
+
+/** Puts the caret, or a selection, where a plain box had it: at these places in the text $readDraft gives. */
+export function $selectDraft(start: number, end: number) {
+  const blocks = $getRoot().getChildren()
+  const point = (offset: number) => {
+    let at = 0
+    for (const [index, block] of blocks.entries()) {
+      // Blocks are a line apart in the text.
+      if (index) at++
+      if (!$isElementNode(block)) continue
+      const nodes = block.getChildren()
+      for (const [position, node] of nodes.entries()) {
+        const length = node.getTextContent().length
+        if ($isTextNode(node) && offset <= at + length) return { key: node.getKey(), offset: Math.max(0, offset - at), type: "text" as const }
+        // A line break or a mention is one unit, so the caret goes before it or after it.
+        if (offset <= at) return { key: block.getKey(), offset: position, type: "element" as const }
+        at += length
+      }
+      if (offset <= at || index === blocks.length - 1) return { key: block.getKey(), offset: nodes.length, type: "element" as const }
+    }
+  }
+  const anchor = point(Math.min(start, end)), focus = point(Math.max(start, end))
+  if (!anchor || !focus) return void $getRoot().selectEnd()
+  const selection = $createRangeSelection()
+  selection.anchor.set(anchor.key, anchor.offset, anchor.type)
+  selection.focus.set(focus.key, focus.offset, focus.type)
+  $setSelection(selection)
 }
 
 export function $readDraft(): MessageDraft {

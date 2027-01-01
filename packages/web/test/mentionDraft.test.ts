@@ -5,7 +5,8 @@ import type { MessageDraft } from "../src/components/Mention"
 // Lexical's development build refuses nodes without JSON import, which the composer never uses.
 process.env.NODE_ENV = "production"
 const { createEditor } = await import("lexical")
-const { $appendText, $readDraft, $writeDraft, MentionNode } = await import("../src/components/MentionNode")
+const { $getSelection } = await import("lexical")
+const { $appendText, $readDraft, $selectDraft, $writeDraft, MentionNode } = await import("../src/components/MentionNode")
 
 const connector = { kind: "connector", name: "github" } as const
 
@@ -29,4 +30,29 @@ test("dictated words go after what is written, mentions kept", () => {
   mentioned.update(() => $writeDraft({ text: "ask @github ", mentions: [{ ...connector, start: 4 }] }), { discrete: true })
   mentioned.update(() => $appendText("about the build"), { discrete: true })
   assert.deepEqual(mentioned.read($readDraft), { text: "ask @github about the build", mentions: [{ ...connector, start: 4 }] })
+})
+
+test("a caret or selection from a plain box lands at the same place in the editor", () => {
+  // What typing does next shows where the caret is: the words go in there, over any selection.
+  const typed = (draft: MessageDraft, start: number, end = start) => {
+    const editor = createEditor({ nodes: [MentionNode], onError: error => { throw error } })
+    editor.update(() => $writeDraft(draft), { discrete: true })
+    editor.update(() => {
+      $selectDraft(start, end)
+      $getSelection()!.insertText("|")
+    }, { discrete: true })
+    return editor.read($readDraft).text
+  }
+  const plain = { text: "first\n\n  third\tend", mentions: [] }
+  for (let at = 0; at <= plain.text.length; at++) {
+    assert.equal(typed(plain, at), `${plain.text.slice(0, at)}|${plain.text.slice(at)}`, `caret at ${at}`)
+  }
+  assert.equal(typed(plain, 2, 9), "fi|third\tend")
+  assert.equal(typed(plain, 9, 2), "fi|third\tend")
+  assert.equal(typed({ text: "", mentions: [] }, 0), "|")
+  // A mention is one unit, so a caret is only ever before it or after it.
+  const mentioned = { text: "ask @github now", mentions: [{ ...connector, start: 4 }] }
+  assert.equal(typed(mentioned, 4), "ask |@github now")
+  assert.equal(typed(mentioned, 11), "ask @github| now")
+  assert.equal(typed(mentioned, 13), "ask @github n|ow")
 })
