@@ -5,7 +5,7 @@ import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import type { MemorySlice, SliceMethods, SliceOperation, StoreSlice } from "./slice.js"
-import { PostgresOutcomes } from "../plugins/outcomes/store.js"
+import { outcomesSlice } from "../plugins/outcomes/store.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -22,7 +22,6 @@ import {
   type Outcome,
   type OutcomeData,
   type OutcomePost,
-  OutcomeDataSchema,
   type LocalHandoff,
   type SandboxPlugin,
   type UserRole,
@@ -2137,7 +2136,7 @@ export class PostgresStore implements Store {
   }
 
   // Outcome storage lives in plugins/outcomes. These stay until every caller asks it directly.
-  private get outcomes() { return new PostgresOutcomes(this.db) }
+  private get outcomes() { return this.slice(outcomesSlice) }
   listOutcomes(ownerId?: string) { return this.outcomes.listOutcomes(ownerId) }
   getOutcome(id: string) { return this.outcomes.getOutcome(id) }
   upsertOutcome(outcome: Outcome) { return this.outcomes.upsertOutcome(outcome) }
@@ -2627,10 +2626,6 @@ export class MemoryStore implements Store {
       localHandoffs: this.localHandoffs,
       approvals: this.approvals,
       bots: this.bots,
-      outcomes: this.outcomes,
-      outcomeData: this.outcomeData,
-      outcomeCounts: this.outcomeCounts,
-      outcomePosts: this.outcomePosts,
       automations: this.automations,
       connections: this.connections,
       sandboxPlugins: this.sandboxPlugins,
@@ -2851,10 +2846,6 @@ export class MemoryStore implements Store {
   private localHandoffs = new Map<string, Map<string, { handoff: LocalHandoff; bytes: Buffer }>>()
   private approvals = new Map<string, Approval>()
   private bots = new Map<string, Bot>()
-  private outcomes = new Map<string, Outcome>()
-  private outcomeData = new Map<string, OutcomeData>()
-  private readonly outcomeCounts = new Set<string>()
-  private outcomePosts: OutcomePost[] = []
   private automations = new Map<string, Automation>()
   private connections = new Map<string, Connection>()
   private sandboxPlugins = new Map<string, SandboxPlugin>()
@@ -3480,54 +3471,17 @@ export class MemoryStore implements Store {
     return this.bots.delete(id)
   }
 
-  async listOutcomes(ownerId?: string): Promise<Outcome[]> {
-    return [...this.outcomes.values()].filter(o => !ownerId || o.ownerId === ownerId)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  // Outcome storage lives in plugins/outcomes. These stay until every caller asks it directly.
+  listOutcomes(ownerId?: string) { return this.slice(outcomesSlice).listOutcomes(ownerId) }
+  getOutcome(id: string) { return this.slice(outcomesSlice).getOutcome(id) }
+  upsertOutcome(outcome: Outcome) { return this.slice(outcomesSlice).upsertOutcome(outcome) }
+  deleteOutcome(id: string) { return this.slice(outcomesSlice).deleteOutcome(id) }
+  getOutcomeData(id: string) { return this.slice(outcomesSlice).getOutcomeData(id) }
+  updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string) {
+    return this.slice(outcomesSlice).updateOutcomeData(id, update, claim)
   }
-
-  async getOutcome(id: string): Promise<Outcome | null> {
-    return this.outcomes.get(id) ?? null
-  }
-
-  async upsertOutcome(o: Outcome): Promise<Outcome> {
-    const current = this.outcomes.get(o.id)
-    this.outcomes.set(o.id, { ...o, createdAt: current?.createdAt ?? o.createdAt })
-    if (!this.outcomeData.has(o.id)) this.outcomeData.set(o.id, { metrics: [], dashboards: [] })
-    return o
-  }
-
-  async deleteOutcome(id: string): Promise<boolean> {
-    this.outcomeData.delete(id)
-    this.outcomePosts = this.outcomePosts.filter(post => post.outcomeId !== id)
-    return this.outcomes.delete(id)
-  }
-
-  async getOutcomeData(id: string): Promise<OutcomeData | null> {
-    const data = this.outcomeData.get(id)
-    return data ? structuredClone(data) : null
-  }
-
-  async updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null> {
-    const data = this.outcomeData.get(id)
-    if (!data) return null
-    const key = claim && JSON.stringify([id, claim(data)])
-    const next = OutcomeDataSchema.parse(update(structuredClone(data), !key || !this.outcomeCounts.has(key)))
-    if (key) this.outcomeCounts.add(key)
-    this.outcomeData.set(id, next)
-    return structuredClone(next)
-  }
-
-  async addOutcomePost(post: OutcomePost): Promise<OutcomePost> {
-    if (!this.outcomes.has(post.outcomeId)) throw new Error(`Outcome ${post.outcomeId} not found`)
-    this.outcomePosts.push(post)
-    return post
-  }
-
-  async listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]> {
-    return this.outcomePosts.filter(post => post.outcomeId === outcomeId && (!before || post.createdAt < before))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
-      .slice(0, limit)
-  }
+  addOutcomePost(post: OutcomePost) { return this.slice(outcomesSlice).addOutcomePost(post) }
+  listOutcomePosts(outcomeId: string, limit: number, before?: string) { return this.slice(outcomesSlice).listOutcomePosts(outcomeId, limit, before) }
 
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     const current = this.automations.get(a.id)
