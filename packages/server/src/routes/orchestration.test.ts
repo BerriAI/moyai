@@ -740,6 +740,34 @@ describe("control plane orchestration MCP", () => {
     assert.equal(await saved(), null)
   })
 
+  it("lets a session name its result and cover, and the user's next message clears them", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const session = await orchestrator.createSession({ userId: "alex", title: "Add budget alerts" })
+    await activeRun(store, session.id, "run-result")
+    const set = (input: { summary: string; cover?: string }) => call("run-result", undefined, "set_result", input)
+    const saved = async () => (await store.getSession(session.id))!.result ?? null
+    assert.deepEqual(parseJson((await set({ summary: " Budget alerts page " })).result), { result: { summary: "Budget alerts page" } })
+    // A cover is kept by file name only, whatever path the agent knew it by.
+    const named = { summary: "Budget alerts page", cover: "alerts.png" }
+    assert.deepEqual(parseJson((await set({ summary: "Budget alerts page", cover: "/workspace/out/alerts.png" })).result), { result: named })
+    assert.deepEqual(await saved(), named)
+    // An overlong or multi-line summary leaves what was there.
+    assert.equal((await set({ summary: "a".repeat(81) })).result?.isError, true)
+    assert.equal((await set({ summary: "two\nlines" })).result?.isError, true)
+    assert.deepEqual(await saved(), named)
+    // An agent's own message and an automatic one keep it; the user's reply makes it stale.
+    await store.appendEvent(session.id, null, "assistant_message", { text: "Done." })
+    await store.appendEvent(session.id, null, "user_message", { automatic: true, text: "CI finished" })
+    assert.deepEqual(await saved(), named)
+    await store.appendEvent(session.id, null, "user_message", { text: "Now add email" }, { userAuthored: true })
+    assert.equal(await saved(), null)
+    await set(named)
+    assert.deepEqual(parseJson((await set({ summary: "" })).result), { result: null })
+    assert.equal(await saved(), null)
+  })
+
   it("hands an agent-started child the parent turn's permissions and allows steering it", async (t) => {
     const turns: RunnerTurnRequest[] = []
     const steeredTexts: string[] = []

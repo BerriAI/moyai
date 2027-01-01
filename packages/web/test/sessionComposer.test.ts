@@ -2493,6 +2493,79 @@ test("opening an unstarted backlog task shows its full draft and starts it only 
   assert.equal(banner(), null)
 })
 
+test("an idle chat ends on what the session made: the agent's line and a cover it already holds", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  const { createRoot } = await import("react-dom/client")
+  const at = (second: number) => new Date(Date.UTC(2026, 11, 17, 10, 0, second)).toISOString()
+  const session = SessionSchema.parse({
+    id: "made", userId: "alex", title: "Budget alerts", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", createdAt: at(0), updatedAt: at(0), lastActiveAt: at(0),
+  })
+  let seq = 0
+  const event = (kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent =>
+    ({ id: `event-${++seq}`, sessionId: session.id, runId: "run", seq, createdAt: at(seq), kind, payload })
+  const file = (filename: string, extension = "png") => event("shared_file", { name: `${crypto.randomUUID()}.${extension}`,
+    kind: extension === "mp4" ? "video" : "image", mimeType: extension === "mp4" ? "video/mp4" : "image/png", size: 2048, filename })
+  const earlier = [event("user_message", { text: "Build it" }), file("draft.png"), event("assistant_message", { text: "Draft" })]
+  const prompt = event("user_message", { text: "Finish it" })
+  const full = file("full.png")
+  const close = file("close.png")
+  const demo = file("demo.mp4", "mp4")
+  const answer = event("assistant_message", { text: "Done." })
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  type Props = React.ComponentProps<typeof Transcript>
+  const draw = (events: SessionEvent[], props: Partial<Props> = {}) => act(async () => root.render(React.createElement(Transcript, {
+    session, sessions: [session], timeline: createSessionTimeline(events).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {}, ...props,
+  })))
+  const block = () => host.querySelector(".session-result")
+  const cover = () => block()?.querySelector("img, video")?.getAttribute("src")?.split("/").slice(-2).join("/")
+  const shown = (event: SessionEvent) => `media/${event.payload.name}`
+  const named = (cover?: string): Partial<Props> => ({ session: { ...session, result: { summary: "Budget alerts page", ...(cover && { cover }) } } })
+
+  // Nothing named and nothing saved this turn: no block, and an earlier turn's picture is not borrowed.
+  await draw([...earlier, prompt, answer])
+  assert.equal(block(), null)
+  // A line with no media is the line alone.
+  await draw([...earlier, prompt, answer], named())
+  assert.equal(block()!.textContent, "DoneBudget alerts page")
+  assert.equal(cover(), undefined)
+  // The named cover wins, by the name the agent saved it under, and opens the existing preview.
+  await draw([...earlier, prompt, full, close, answer], named("full.png"))
+  assert.equal(cover(), shown(full))
+  assert.ok(block()!.querySelector("button.image-preview-trigger img"))
+  // No cover named, or a name that matches nothing: the newest one from this turn. A recording plays in place.
+  for (const name of [undefined, "missing.png"]) {
+    await draw([...earlier, prompt, full, close, answer], named(name))
+    assert.equal(cover(), shown(close))
+  }
+  await draw([...earlier, prompt, full, demo, answer], named())
+  assert.equal(block()!.querySelector("video")?.getAttribute("src")?.endsWith(shown(demo)), true)
+  // Nothing named at all still shows this turn's newest picture, unless the chat already ends on it.
+  await draw([...earlier, prompt, full, answer])
+  assert.equal(cover(), shown(full))
+  await draw([...earlier, prompt, answer, full])
+  assert.equal(block(), null)
+  await draw([...earlier, prompt, answer, full], named())
+  assert.equal(block()!.textContent, "DoneBudget alerts page")
+  assert.equal(cover(), undefined)
+  // A capture saved this turn stands in when the agent showed nothing; one from before the turn does not.
+  const media: Props["media"] = [{ id: "old", kind: "screenshot", createdAt: at(0) }, { id: "shot", kind: "screenshot", createdAt: at(30) }, { id: "clip", kind: "recording", createdAt: at(40) }]
+  await draw([...earlier, prompt, answer], { media })
+  assert.equal(cover(), "media/clip")
+  await draw([...earlier, prompt, answer], { media: media.slice(0, 1) })
+  assert.equal(block(), null)
+  await draw([...earlier, prompt, answer], { media, ...named("shot.png") })
+  assert.equal(cover(), "media/shot")
+  // While the agent works, or after a failure, there is no result to show.
+  await draw([...earlier, prompt, full, answer], { ...named(), running: true })
+  assert.equal(block(), null)
+  await draw([...earlier, prompt, full, answer], { session: { ...named().session!, status: "failed" } })
+  assert.equal(block(), null)
+  await act(async () => root.unmount())
+})
+
 test("a suggested next step sends in this session or starts a new one with one click", async t => {
   const now = "2026-12-17T10:00:00Z"
   const session = SessionSchema.parse({

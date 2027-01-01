@@ -69,6 +69,8 @@ const NEEDS_YOU_INSTRUCTIONS = "Before you end a turn that leaves the user somet
 
 const NEXT_STEPS_INSTRUCTIONS = "When you end a turn with the work done and clear follow-up work remains, call set_next_steps with up to three tasks the user could start next, each a short instruction you could act on as written, such as \"Add tests for the retry path\". They show as one-tap suggestions above the composer until the user's next message. Skip it when nothing obvious follows or when you called set_needs_you."
 
+const RESULT_INSTRUCTIONS = "When you end a turn with the work finished, call set_result with one short line naming what you made, such as \"Budget alerts page with a weekly digest\", and as cover the file name of an image or recording you already showed or captured if one shows it."
+
 const OUTCOME_INSTRUCTIONS = "A bot has one outcome: what it is for, tracked as one number over time. Use set_outcome to choose or change it when its owner asks, count_metric when a piece of work is finished, record_metric for a reading such as a total or a level, and outcome_state to see how it is going."
 
 function textResult(data: unknown, failure?: OrchestrationToolErrorClass | `orchestration.moyai_api.${string}`, message = "") {
@@ -390,6 +392,7 @@ export function registerOrchestration(
         registry.allows("set_session_title") ? TITLE_INSTRUCTIONS : "",
         registry.allows("set_needs_you") ? NEEDS_YOU_INSTRUCTIONS : "",
         registry.allows("set_next_steps") ? NEXT_STEPS_INSTRUCTIONS : "",
+        registry.allows("set_result") ? RESULT_INSTRUCTIONS : "",
         outcomes && caller.botId && registry.allows("count_metric") ? OUTCOME_INSTRUCTIONS : "",
       ].filter(Boolean).join(" ") },
     ))
@@ -894,6 +897,22 @@ export function registerOrchestration(
       const nextSteps = steps.length ? [...new Set(steps)] : null
       if (!await store.updateSession(caller.id, { nextSteps })) return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       return textResult({ nextSteps })
+    })
+
+    registerTool("set_result", {
+      title: "Name what this session made",
+      description: "Say in one line what this session made when its work is finished. It shows at the end of the chat and in the session list until the user's next message, with the cover when one is named and otherwise the newest image or recording saved this turn. An empty summary clears it.",
+      inputSchema: {
+        summary: z.string().trim().max(80).regex(/^[^\x00-\x1f]*$/).describe("What was made, for example \"Budget alerts page with a weekly digest\". Empty clears it."),
+        cover: z.string().trim().min(1).max(1024).regex(/^[^\x00-\x1f]*$/).optional()
+          .describe("File name or path of an image or recording this session already showed with send_file, generated or captured. Never a new picture."),
+      },
+    }, async ({ summary, cover }) => {
+      // Only the file name is kept: the web matches it against media the reader can already open.
+      const name = cover?.split(/[\\/]/).at(-1)
+      const result = summary ? { summary, ...(name && { cover: name }) } : null
+      if (!await store.updateSession(caller.id, { result })) return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+      return textResult({ result })
     })
 
     registerTool("get_session", {

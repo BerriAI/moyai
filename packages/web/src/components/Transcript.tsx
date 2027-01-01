@@ -1,7 +1,7 @@
 import React from "react"
 import { ArrowDown, Check, ChevronRight, Copy, Download, FileText, Globe, LoaderCircle } from "lucide-react"
 import type { Approval, Bot, ComputerMedia, HarnessEntry, Session, SessionEventKind } from "@moyai/shared"
-import { captureLinks } from "./computerMedia"
+import { captureLinks, resultCover, type ResultCover } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
 import { ImagePreview } from "./ImagePreview"
 import { Markdown } from "./Markdown"
@@ -151,6 +151,19 @@ function SharedMedia({ url, kind, filename, text, label = filename }: {
       </ImagePreview>}
     {text && <figcaption>{text}</figcaption>}
     <a href={url} download={filename} className="copy-response"><Download size={15} />Download</a>
+  </figure>
+}
+
+/** What the session made, at the end of an idle chat: the agent's line and one picture the session already holds. */
+function SessionResult({ summary, cover }: { summary?: string; cover?: ResultCover }) {
+  const [failed, setFailed] = React.useState<string>()
+  return <figure className="session-result" aria-label="Result">
+    <figcaption><span>Done</span>{summary}</figcaption>
+    {cover && failed !== cover.url && (cover.kind === "video"
+      ? <video src={cover.url} controls preload="metadata" playsInline aria-label={cover.name} onError={() => setFailed(cover.url)} />
+      : <ImagePreview src={cover.url} name={cover.name}>
+        <img src={cover.url} alt={cover.name} loading="lazy" onError={() => setFailed(cover.url)} />
+      </ImagePreview>)}
   </figure>
 }
 
@@ -333,6 +346,11 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // list already in use, so a poll alone draws nothing again.
   const captured = JSON.stringify(media)
   const captures = React.useMemo(() => media, [captured])
+  // The result shows once the turn is over. A cover the chat already ends on is not drawn a second time.
+  const settled = !running && !pending.length && (session.status === "idle" || (session.status === "checkpointing" && !session.checkpointAfterFailure))
+  const cover = React.useMemo(() => settled ? resultCover(session.id, items, captures, session.result?.cover) : undefined,
+    [settled, session.id, items, captures, session.result?.cover])
+  const result = settled && (session.result || (cover && !cover.shown))
 
   // A row that reads the same as last time keeps the element it was drawn with, so React passes over it: a reply
   // streaming in below does not draw the history above it again on every chunk. `around` is everything in the
@@ -426,6 +444,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             {queued ? "Queued…" : session.status === "allocating" ? "Starting session…" : "Working…"}</div>}
         {compactionStartedAt && <CompactionBanner key={compactionStartedAt} startedAt={compactionStartedAt} />}
         {pending.map(a => <ApprovalRequest key={a.id} approval={a} onDecide={onDecideApproval} yoloAllowed={yoloAllowed} />)}
+        {result && <SessionResult summary={session.result?.summary} cover={cover?.shown ? undefined : cover} />}
       </div>
     </div>
     {showJump && <button className="jump-to-latest" onClick={jump} aria-label="Jump to latest message"><ArrowDown size={16} /></button>}

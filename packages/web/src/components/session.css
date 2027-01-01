@@ -116,7 +116,11 @@
 button.task-notice:hover { color: var(--ui-foreground); }
 /* Markdown body styles live in markdown.css (Markdown.tsx primitives). */
 .generated-image { margin: 0; width: fit-content; max-width: 100%; }
-.generated-image img, .generated-image video { display: block; max-width: 100%; height: auto; border-radius: 8px; max-height: min(40vh, 380px); object-fit: contain; }
+.generated-image img, .generated-image video, .session-result img, .session-result video { display: block; max-width: 100%; height: auto; border-radius: 8px; max-height: min(40vh, 380px); object-fit: contain; }
+/* What the session made: one hairline, the agent's line and the cover, after the last turn. */
+.session-result { display: grid; justify-items: start; gap: 10px; margin: 0; padding-top: 14px; border-top: 1px solid var(--ui-border); }
+.session-result figcaption { font-weight: 500; overflow-wrap: anywhere; }
+.session-result figcaption span { margin-right: 8px; color: var(--ui-muted); font-size: 12px; font-weight: 400; }
 .generated-image figcaption { margin-top: 6px; color: var(--ui-muted); font-size: 13px; }
 .copy-response {
   display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 6px 8px;

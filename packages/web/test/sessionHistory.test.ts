@@ -245,6 +245,9 @@ test("rows say whether work is in progress, needs you, or just finished", () => 
   assert.deepEqual(state({ status: "failed" }), { tone: "failed", label: "Failed" })
   assert.deepEqual(state({ status: "idle", latestEventSeq: 4 }), { tone: "finished", label: "Finished" })
   assert.deepEqual(state({ status: "idle", latestEventSeq: 4, lastUserMessage: undefined }), { tone: "finished", label: "Finished" })
+  // A named result takes the place of the word, and nothing else in the row changes.
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 4, result: { summary: "Budget alerts page" } }), { tone: "finished", label: "Done · Budget alerts page" })
+  assert.equal(state({ status: "running", result: { summary: "Budget alerts page" } }).label, "Working")
   assert.deepEqual(state({ status: "archived" }), { tone: "quiet", label: "Archived" })
   const goal = { objective: "Ship", criteria: [], state: "paused" as const, note: "", ticks: 1, maxTicks: null, expiresAt: null, updatedAt: original }
   assert.deepEqual(state({ status: "idle", latestEventSeq: 4, goal }), { tone: "quiet", label: "Goal paused" })
