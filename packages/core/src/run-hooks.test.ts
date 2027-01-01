@@ -1,0 +1,119 @@
+import { it } from "node:test"
+import assert from "node:assert/strict"
+import { mkdtempSync, realpathSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { Moyai, type RunEvent, type TurnPayload } from "./index.js"
+import { fakeHarness, type FakeTurn } from "./testing.js"
+
+const workspace = realpathSync(mkdtempSync(join(tmpdir(), "moyai-core-hooks-")))
+
+function setup(turns: FakeTurn[]) {
+  const fake = fakeHarness({ turns })
+  const moyai = new Moyai({ gateway: "http://gateway.test", apiKey: "sk-test" }).harness(fake)
+  const run = (prompt: string) => moyai.run({ harness: "fake", model: "test-model", prompt, workspace }).events
+  return { fake, moyai, run }
+}
+
+async function collect(events: AsyncIterable<RunEvent>): Promise<RunEvent[]> {
+  const all: RunEvent[] = []
+  for await (const event of events) all.push(event)
+  return all
+}
+
+const asksPermission: FakeTurn = {
+  steps: [{
+    requestPermission: {
+      toolCall: { toolCallId: "call-1", title: "Run npm test", kind: "execute", rawInput: { command: "npm test" } },
+      options: [
+        { optionId: "yes", name: "Allow", kind: "allow_once" },
+        { optionId: "no", name: "Reject", kind: "reject_once" },
+      ],
+    },
+  }, "carried on"],
+}
+const answers = (fake: { requests(): { method: string; params: unknown }[] }) =>
+  fake.requests().filter(request => request.method === "permission").map(request => (request.params as { outcome: { optionId: string } }).outcome.optionId)
+
+it("refuses a permission request when no before(\"tool\") hook is set, and the turn carries on", async () => {
+  const { fake, run } = setup([asksPermission])
+
+  const events = await collect(run("run the tests"))
+
+  assert.deepEqual(answers(fake), ["no"])
+  assert.deepEqual(events.at(-1), { type: "done", stopReason: "end_turn" })
+})
+
+it("lets a before(\"tool\") hook decide: it sees the tool call, allows by returning and refuses by throwing", async () => {
+  const { fake, moyai, run } = setup([asksPermission, asksPermission, asksPermission])
+  const seen: unknown[] = []
+  const remove = moyai.before("tool", tool => {
+    seen.push(tool)
+    if (seen.length === 2) throw new Error("not on a Friday")
+  })
+
+  await collect(run("one"))
+  await collect(run("two"))
+  remove()
+  await collect(run("three"))
+
+  assert.deepEqual(seen[0], { toolCallId: "call-1", title: "Run npm test", kind: "execute", input: { command: "npm test" } })
+  // Allowed, blocked by the hook, then refused again once the only policy was removed.
+  assert.deepEqual(answers(fake), ["yes", "no", "no"])
+})
+
+it("runs before(\"turn\") hooks on the prompt and gives after(\"turn\") hooks what was asked and how it ended", async () => {
+  const { fake, moyai, run } = setup([{ steps: ["All ", "done."] }])
+  const ended: TurnPayload[] = []
+  moyai.before("turn", turn => ({ ...turn, prompt: `${turn.prompt}, please`, instructions: ["Be brief."] }))
+  moyai.after("turn", turn => { ended.push(turn) })
+
+  await collect(run("fix the test"))
+
+  const sent = fake.requests().find(request => request.method === "session/prompt")?.params as { prompt: unknown }
+  assert.deepEqual(sent.prompt, [{ type: "text", text: "Be brief.\n\nfix the test, please" }])
+  assert.deepEqual(ended, [{
+    harness: "fake", model: "test-model", workspace, prompt: "fix the test",
+    result: { status: "completed", text: "All done." },
+  }])
+})
+
+it("never starts the harness when a before(\"turn\") hook throws, and tells after hooks the turn failed", async () => {
+  const { fake, moyai, run } = setup([{ steps: ["unreachable"] }])
+  const ended: TurnPayload[] = []
+  moyai.before("turn", function guard() { throw new Error("no secrets in prompts") })
+  moyai.after("turn", turn => { ended.push(turn) })
+
+  await assert.rejects(collect(run("here is my password")), /Turn blocked by hook "guard": no secrets in prompts/)
+
+  assert.deepEqual(fake.requests(), [])
+  assert.deepEqual(ended.map(turn => turn.result), [{ status: "failed", text: 'Turn blocked by hook "guard": no secrets in prompts' }])
+})
+
+it("blocks a turn whose hooks leave no prompt", async () => {
+  const { fake, moyai, run } = setup([{ steps: ["unreachable"] }])
+  moyai.before("turn", turn => ({ ...turn, prompt: "  " }))
+
+  await assert.rejects(collect(run("go")), /they left no prompt/)
+  assert.deepEqual(fake.requests(), [])
+})
+
+it("reports an interrupted turn and a failed one to after hooks, and a throwing after hook changes nothing", async () => {
+  const { moyai, run } = setup([{ steps: ["one", "two"] }, { steps: ["partial"], error: "model overloaded" }])
+  const results: unknown[] = []
+  moyai.after("turn", () => { throw new Error("reporter is down") }, { name: "broken" })
+  moyai.after("turn", turn => { results.push(turn.result) })
+  const warn = console.warn
+  console.warn = () => {}
+  try {
+    for await (const event of run("go")) { assert.equal(event.type, "update"); break }
+    await assert.rejects(collect(run("again")), /model overloaded/)
+  } finally {
+    console.warn = warn
+  }
+
+  assert.deepEqual(results, [
+    { status: "interrupted", text: "one" },
+    { status: "failed", text: "Internal error: model overloaded" },
+  ])
+})
