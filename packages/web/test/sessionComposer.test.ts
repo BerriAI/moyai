@@ -28,7 +28,7 @@ const queryTimers = {
 // The dev server behind a test's window, for a test that asks which modules were loaded.
 const testServers = new WeakMap<object, Awaited<ReturnType<typeof createServer>>>()
 
-async function sessionView(t: TestContext, initialPath = "/", phone = false) {
+async function sessionView(t: TestContext, initialPath = "/", phone = false, transcriptLoaded = true) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   // The app reads the phone width once, as it loads.
   if (phone) Object.assign(window, { matchMedia: (query: string) => ({ matches: query === "(max-width: 720px)", addEventListener() {}, removeEventListener() {} }) })
@@ -52,8 +52,13 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   cleanup.push(() => server.close())
   testServers.set(window, server)
-  const { SessionView, preloadPromptInput } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  const { SessionView, loadTranscript, preloadPromptInput } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
+  // SessionView fetches the transcript when a session is chosen and these panels when they first open. Loading them
+  // here lets a test see a session or a panel as soon as it is drawn.
+  if (transcriptLoaded) await loadTranscript()
+  await server.ssrLoadModule("/components/ArtifactPanel.tsx")
+  await server.ssrLoadModule("/components/PullRequestPanel.tsx")
   const { BotsHome, BotSidebar } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { OutcomeDetailPanel } = await server.ssrLoadModule("/components/OutcomesPanel.tsx") as typeof import("../src/components/OutcomesPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
@@ -82,7 +87,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   const show = (next: typeof mode) => { mode = next }
   const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, sessions: Session[] = [],
     overrides?: Partial<React.ComponentProps<typeof SessionView>>) => act(() => root.render(React.createElement(AccountQueries, null,
-    React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(React.Activity, { mode, children: React.createElement(SessionView, {
+    React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(React.Activity, { mode, children: React.createElement(React.Suspense, { fallback: "Opening session…" }, React.createElement(SessionView, {
       key: session?.id, composerDraft: draftFor(session?.id),
       session, sessions, timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
       models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
@@ -93,7 +98,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
       onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
       onDecideApproval: async () => {},
       ...overrides,
-    }) })),
+    })) })),
   )))
   const form = () => container.querySelector("form.composer")!
   const renderBots = (props: Partial<React.ComponentProps<typeof BotsHome>> = {}) => act(async () => root.render(React.createElement(AccountQueries, null, React.createElement(MemoryRouter, null,
@@ -189,7 +194,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
       ...props,
     }))))
   }
-  return { show, window, container, form, render, preloadPromptInput, renderBots, renderBotSidebar, renderOutcomePage, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
+  return { show, window, container, form, render, loadTranscript, preloadPromptInput, renderBots, renderBotSidebar, renderOutcomePage, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -927,6 +932,71 @@ test("opening a long conversation parses each finished reply once, reopening par
   await open([...asked, event(asked.length, "assistant_delta", "Writing [a capture](sandbox:/workspace/new.png) and more")], second)
   assert.equal(parses, replies + 2)
   await act(async () => second.unmount())
+})
+
+test("a long conversation's history arrives in a few growing steps, and so does history that lands while it is open", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  // Steps are sized by how long the page took over the last one. The test owns the clock, so the sizes below hold
+  // wherever it runs: every reading is a thousandth of a millisecond after the last, until the test makes it more.
+  let clock = 0, pace = 0.001
+  t.mock.method(performance, "now", () => clock += pace)
+  const { createRoot } = await import("react-dom/client")
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "history-steps", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 300 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  // How many messages are drawn after each time React changes the page.
+  let counts: number[] = []
+  const show = (shown: SessionEvent[]) => act(async () => root.render(React.createElement(React.Profiler, {
+    id: "transcript", onRender: () => { counts.push(host.querySelectorAll(".transcript .message").length) },
+  }, React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(shown).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))))
+  const drawn = () => [...host.querySelectorAll(".transcript .message")].map(message => Number(message.textContent!.match(/Message (\d+)\./)![1]))
+  // How many messages each of those changes added, since the last look.
+  let seen = 0
+  const steps = () => {
+    const added = counts.map((count, at) => count - (at ? counts[at - 1] : seen)).filter(Boolean)
+    seen = counts.at(-1) ?? seen
+    counts = []
+    return added
+  }
+  // Opening with only the latest part of the conversation known, as before its earlier history has been read.
+  await show(events.slice(200))
+  assert.deepEqual(drawn(), events.slice(200).map((_, index) => index + 201))
+  // Three rows first, then six, then twice as many each time up to a ceiling: a hundred rows in six steps, not seventeen.
+  assert.deepEqual(steps(), [3, 6, 12, 24, 24, 24, 7])
+  // The earlier history lands above what is drawn. It joins the steps, so it never arrives as one block.
+  // The row that was first is gone from the longer history, as a prompt is when Slack's copy of it takes its place.
+  const longer = events.filter((_, index) => index !== 200)
+  await show(longer)
+  assert.deepEqual(drawn(), longer.map(event => Number(event.id.slice(6)) + 1))
+  const arrived = steps()
+  assert.equal(arrived.reduce((sum, added) => sum + added, 0), 199)
+  assert.ok(Math.max(...arrived) <= 24, `a step added ${Math.max(...arrived)} rows at once`)
+  // A few rows above are drawn at once: steps are for history, not for every message.
+  await show([...Array.from({ length: 4 }, (_, index): SessionEvent => ({ ...events[0], id: `before-${index}`, seq: 0, payload: { text: `Message ${index - 3}.` } })), ...longer])
+  assert.deepEqual(steps(), [4])
+  await act(async () => root.unmount())
+  // A page that takes twice the time allowed over every step gets no larger steps than the six rows it started with.
+  pace = 120
+  seen = 0
+  const slow = createRoot(host)
+  await act(async () => slow.render(React.createElement(React.Profiler, {
+    id: "transcript", onRender: () => { counts.push(host.querySelectorAll(".transcript .message").length) },
+  }, React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(events.slice(0, 40)).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))))
+  assert.deepEqual(steps(), [3, 6, 6, 6, 6, 6, 6, 1])
+  await act(async () => slow.unmount())
 })
 
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {
@@ -2947,6 +3017,24 @@ test("a bot chat says when its work needs an approval, and only a linked approva
   assert.doesNotMatch(container.textContent, /This approval was already handled/)
 })
 
+test("a session waits for its transcript's code, so a linked approval still takes focus when the code arrives late", async t => {
+  const { bot, chat } = botChat()
+  const session = { ...chat(bot.ownerId), id: "task", isBotChat: false, botId: null }
+  const approval = ApprovalSchema.parse({
+    id: "ask", sessionId: session.id, runId: "run", toolName: "Review", summary: "Confirm this step", createdAt: bot.createdAt,
+  })
+  t.mock.method(globalThis, "fetch", async () => Response.json({ repositories: [], approvals: [approval], bots: [] }))
+  const { window, container, render, loadTranscript } = await sessionView(t, "/", false, false)
+  Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", { value: () => {} })
+  // Home needs no transcript, so it is drawn at once.
+  await render(false)
+  assert.ok(container.querySelector("form.composer"))
+  await render(false, session, [], undefined, [], { initialApprovalId: approval.id, approvals: [approval] })
+  await act(async () => { await loadTranscript() })
+  assert.ok(container.querySelector(".transcript-wrap"))
+  assert.equal(document.activeElement?.id, "approval-ask")
+})
+
 test("a regular parent session still opens its child from the header", async t => {
   const { bot, chat } = botChat()
   const parent = { ...chat(bot.ownerId), botId: null, isBotChat: false }
@@ -4327,4 +4415,25 @@ test("Home marks a call in progress itself, so hiding what is under the orb cost
   await render(false, null, [], undefined, [], { talk: { ...talk!, on: false, phase: "off" } as typeof talk })
   assert.ok(container.querySelector(".home-content:not([data-talking])"))
   assert.equal(container.querySelector(".talk-stage"), null)
+})
+
+test("a session marks a call in progress itself, so looking for an approval costs a keystroke nothing", async t => {
+  const { container, render } = await sessionView(t)
+  const talk = { on: true, phase: "listening", mic: true, muted: false, working: false, caption: "", error: undefined,
+    orb: { current: null }, start() {}, end() {}, mute() {} } as unknown as React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["talk"]
+  const session = SessionSchema.parse({
+    id: "spoken", userId: "alex", title: "Spoken", harnessId: "claude-code", modelId: "test-model", blueprintId: "portable-default",
+    status: "idle", sandboxId: "sandbox", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", lastActiveAt: "2026-01-01T00:00:00.000Z",
+  })
+  await render(false, session, [], undefined, [session], { talk })
+  // The mark is there exactly when the orb is, which is what the rules used to search the chat for.
+  assert.ok(container.querySelector(".chat[data-talking] > .composer-wrap > .talk-stage"))
+  const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8").replace(/\/\*[^]*?\*\//g, "")
+  // Every rule that looks through the chat for an approval asks for the mark first, so without a call it is never tried.
+  const searching = [...css.matchAll(/([^{};]+)\{/g)].map(rule => rule[1].trim()).filter(selector => /\.chat[^\s>]*:has\(/.test(selector))
+  assert.ok(searching.length >= 5)
+  for (const selector of searching) assert.match(selector, /^\.chat\[data-talking\]:not\(:has\(/, selector)
+  await render(false, session, [], undefined, [session], { talk: { ...talk!, on: false, phase: "off" } as typeof talk })
+  assert.ok(container.querySelector(".chat:not([data-talking])"))
+  assert.equal(container.querySelector(".chat .talk-stage"), null)
 })
