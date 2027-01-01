@@ -193,24 +193,35 @@ export function registerIntegrationRoutes(
       }
     })
 
+    // With a retry link on the page, the text points at it: Connect only brings this window forward.
     const page = (heading: string, detail: string, ok: boolean, connectedId?: string, close = false, retryUrl?: string) =>
-      connectorResultPage(heading, detail, ok, `${stripTrailingSlashes(config.publicUrl)}/connectors`, connectedId, close, retryUrl)
+      connectorResultPage(heading,
+        retryUrl ? detail.replace(/(?:You can retry|Start again|Try again) from the Connect button\.|then use the Connect button again\./, match =>
+          match.startsWith("then") ? "then try again below." : "Try again below.") : detail,
+        ok, `${stripTrailingSlashes(config.publicUrl)}/connectors`, connectedId, close, retryUrl)
+    // A lapsed or unchecked gateway sign-in would otherwise leave the sign-in window on a bare error.
+    const signInLapsed = "Your gateway sign-in could not be checked. Try again below, or sign in to Moyai again if this keeps happening."
     // The sign-in window's own way to start over after a failure.
     const retryInWindow = (serverId: string) => `${connectorFlow.connectUrl(serverId)}?popup=1`
     // Browser routes for a connector's per-user OAuth. The person must already
     // be signed in to Moyai; the sealed state binds the flow to their account.
     app.get("/api/integrations/connectors/:serverId/oauth/start", async (request, reply) => {
       const user = getRequestUser(request, config)
-      if (!user) {
-        return reply.status(401).type("text/html").send(page(
-          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
-      }
       const { serverId } = request.params as { serverId: string }
       const popup = (request.query as Record<string, unknown>).popup === "1"
+      if (!user) {
+        return reply.status(401).type("text/html").send(page(
+          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false,
+          undefined, false, popup ? retryInWindow(serverId) : undefined))
+      }
       try {
         return await reply.redirect(await connectorFlow.begin(user.id, serverId, popup))
       } catch (error) {
-        if (error instanceof SignInRequired) throw error
+        if (error instanceof SignInRequired) {
+          if (!popup) throw error
+          return reply.status(401).type("text/html").send(page(
+            "Could not start the connector sign-in", signInLapsed, false, undefined, false, retryInWindow(serverId)))
+        }
         const known = error instanceof ConnectorOAuthError || error instanceof AccountError
         // Only a gateway failure is worth trying again; the known ones need something else to change first.
         return reply.status(known ? error.statusCode : 502).type("text/html").send(page(
@@ -227,11 +238,11 @@ export function registerIntegrationRoutes(
           "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
       }
       const query = request.query as Record<string, unknown>
-      const attempt = typeof query.state === "string" && query.state ? connectorFlow.describe(query.state) : null
-      // A sign-in that belongs to another account is not this person's to retry.
+      // Only this person's own sign-in is theirs to retry; another account's state describes nothing here.
+      const attempt = typeof query.state === "string" && query.state ? connectorFlow.describe(user.id, query.state) : null
+      const retry = attempt?.popup ? retryInWindow(attempt.serverId) : undefined
       const sendError = (status: number, detail: string) =>
-        reply.status(status).type("text/html").send(page("Connector not connected", detail, false, undefined, false,
-          attempt?.popup && status !== 403 ? retryInWindow(attempt.serverId) : undefined))
+        reply.status(status).type("text/html").send(page("Connector not connected", detail, false, undefined, false, retry))
       if (typeof query.error === "string" && query.error) {
         return sendError(400, "The provider declined authorization. You can retry from the Connect button.")
       }
@@ -244,7 +255,10 @@ export function registerIntegrationRoutes(
         return reply.type("text/html").send(page(
           `${server.name} connected`, "You can close this tab and head back to your conversation.", true, server.id, popup))
       } catch (error) {
-        if (error instanceof SignInRequired) throw error
+        if (error instanceof SignInRequired) {
+          if (!retry) throw error
+          return sendError(401, signInLapsed)
+        }
         const known = error instanceof ConnectorOAuthError || error instanceof AccountError
         return sendError(known ? error.statusCode : 502,
           known ? error.message : "The AI gateway could not finish authorization. Try again from the Connect button.")

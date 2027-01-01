@@ -331,6 +331,13 @@ describe("connector OAuth routes", () => {
     assert.match(declinedInWindow.body,
       /href="https:\/\/moyai\.example\.test\/api\/integrations\/connectors\/linear-1\/oauth\/start\?popup=1">Try again/)
     assert.doesNotMatch(declinedInWindow.body, /Back to Connectors/)
+    assert.match(declinedInWindow.body, /declined authorization\. Try again below\./)
+    assert.doesNotMatch(declinedInWindow.body, /Connect button/)
+    // Another account gets no retry for it either, whatever the error, so the connector is not named to them.
+    const declinedForeign = await call("GET",
+      `/api/integrations/connectors/oauth/callback?error=access_denied&state=${encodeURIComponent(windowState)}`, member)
+    assert.equal(declinedForeign.statusCode, 400)
+    assert.doesNotMatch(declinedForeign.body, /Try again<|linear-1/)
     // Another account's sign-in is not theirs to retry.
     const foreignInWindow = await call("GET",
       `/api/integrations/connectors/oauth/callback?code=code-1&state=${encodeURIComponent(windowState)}`, member)

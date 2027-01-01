@@ -148,10 +148,14 @@ export class ConnectorOAuth {
     })
   }
 
-  /** Which sign-in a callback belongs to, without using the state up. Null when it cannot be read. */
-  describe(sealedState: string): { serverId: string; popup: boolean } | null {
+  /**
+   * Which of this person's sign-ins a callback belongs to, without using the state up.
+   * Null when it cannot be read or was started by another account.
+   */
+  describe(userId: string, sealedState: string): { serverId: string; popup: boolean } | null {
     const state = this.login.open<OAuthState>(statePurpose, sealedState)
-    return state && typeof state.serverId === "string" ? { serverId: state.serverId, popup: state.popup === true } : null
+    if (!state || state.userId !== userId || typeof state.serverId !== "string") return null
+    return { serverId: state.serverId, popup: state.popup === true }
   }
 
   /**
