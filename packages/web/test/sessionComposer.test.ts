@@ -3417,7 +3417,10 @@ test("Home marks a call in progress itself, so hiding what is under the orb cost
   await render(false, null, [], undefined, [], { talk })
   assert.ok(container.querySelector(".home-content[data-talking] > .talk-stage"))
   const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8")
-  assert.match(css, /^\.home-content\[data-talking\] > :not\(\.talk-stage, \.home-prompt\) \{ display: none; \}$/m)
+  // The rule that hides the rest keys on that mark, however it is laid out in the file.
+  const hiding = [...css.replace(/\/\*[^]*?\*\/|\s+/g, "").matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(rule => rule[2].split(";").includes("display:none"))
+  assert.ok(hiding.some(rule => /^\.home-content\[data-talking\]>:not\(([^)]+)\)$/.test(rule[1])
+    && rule[1].match(/\(([^)]+)\)/)![1].split(",").sort().join() === ".home-prompt,.talk-stage"))
   await render(false, null, [], undefined, [], { talk: { ...talk!, on: false, phase: "off" } as typeof talk })
   assert.ok(container.querySelector(".home-content:not([data-talking])"))
   assert.equal(container.querySelector(".talk-stage"), null)
