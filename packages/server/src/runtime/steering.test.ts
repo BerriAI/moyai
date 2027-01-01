@@ -17,7 +17,7 @@ import { SessionOrchestrator } from "./lifecycle.js"
 import { createSandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 import { steer, steeringPending, type Direction } from "./steering.js"
-import type { TurnHooks, TurnPayload } from "./turn-hooks.js"
+import type { TurnHooks } from "./turn-hooks.js"
 
 test("a teammate's Slack turn is told why a matching workload identity grant was withheld", async t => {
   const config = loadConfig({
@@ -308,33 +308,25 @@ test("interactive web follow-up injects into a running turn without a source che
   assert.equal(listed.lastUserMessage?.text, "web follow-up")
 })
 
-test("a follow-up that a before hook blocks or changes is not steered into the running turn", async t => {
+test("with turn hooks set a follow-up is left for the queue, not steered into the running turn", async t => {
   const { store, run, send } = await webFixture()
-  // The running turn came from a schedule; the follow-up is typed in the web app.
-  await store.updateRun(run.id, { initiatorSource: "automation" })
   const sent: string[] = []
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     sent.push(JSON.parse(String(init.body)).text)
     return Response.json({ outcome: "injected" })
   })
   const turnHooks: TurnHooks = new HookRunner()
-  const seen: TurnPayload[] = []
-  turnHooks.before("turn", payload => {
-    seen.push(payload)
-    if (payload.prompt.includes("secret")) throw new Error("prompts may not mention secrets")
-    if (payload.prompt.includes("prod")) return { ...payload, prompt: payload.prompt.replace("prod", "staging") }
-    if (payload.prompt.includes("friday")) return { ...payload, instructions: ["Deploys are frozen on Fridays."] }
-    if (payload.source !== "web") throw new Error("only people may deploy")
-  })
-  const steerWith = (prompt: string) => send({ turnHooks, prompt, message: { text: prompt }, operationKey: prompt })
+  const seen: string[] = []
+  turnHooks.before("turn", payload => { seen.push(payload.prompt) })
 
-  // Each of these is left to be queued as a turn of its own, where the hooks apply in full.
-  for (const prompt of ["print the secret", "deploy to prod", "deploy on friday"]) assert.equal(await steerWith(prompt), "pending")
+  // Steering would skip the request build where the hooks run, so the message waits to be a turn of its own.
+  assert.equal(await send({ turnHooks }), "pending")
   assert.deepEqual(sent, [])
-  assert.equal(await steerWith("carry on"), "injected")
-  assert.deepEqual(sent, ["carry on"])
-  assert.deepEqual(seen.at(-1), { sessionId: run.sessionId, runId: run.id, userId: "owner", source: "web", prompt: "carry on" })
-  assert.equal((await store.listEvents(run.sessionId)).filter(event => event.payload.steered).length, 1)
+  assert.deepEqual(seen, [])
+  assert.equal((await store.listEvents(run.sessionId)).filter(event => event.payload.steered).length, 0)
+  // Without hooks the same message is steered as before.
+  assert.equal(await send(), "injected")
+  assert.deepEqual(sent, ["web follow-up"])
 })
 
 test("interactive steer returns uncertain on lost acknowledgement and pins to that run", async t => {

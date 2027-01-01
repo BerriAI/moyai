@@ -95,7 +95,7 @@ import { learnsFromTurn, voicePrompt } from "./voice.js"
 import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
-import { afterTurn, beforeTurn, peerSteeringAllowed, type TurnHooks } from "./turn-hooks.js"
+import { afterTurn, beforeTurn, steeringAllowed, type TurnHooks } from "./turn-hooks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import {
   assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses, readHarnessPolicy,
@@ -2454,7 +2454,7 @@ export class SessionOrchestrator {
         revision: access.gatewayMcpToken ? access.gatewayRevision : undefined,
       }) : undefined
     if (orchestration) secrets.push(orchestration.token)
-    const peerAcp = userId && peerSteeringAllowed(this.turnHooks) ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
+    const peerAcp = userId && steeringAllowed(this.turnHooks) ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.allowsTestServices ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
