@@ -20,21 +20,23 @@ const dist = join(import.meta.dirname, "../packages/web/dist")
  */
 const limits = {
   /** The script index.html starts. */
-  script: 537_000,
+  script: 549_000,
   /** The stylesheets index.html links. */
-  styles: 40_700,
+  styles: 41_900,
   /** Every script and stylesheet fetched before the app runs: the two above, and what they import by name or preload. */
-  firstLoad: 578_000,
+  firstLoad: 591_000,
   /** Every script and stylesheet in the build, which adds the pages and panels loaded when first used. */
-  everything: 1_434_000,
+  everything: 1_453_000,
 }
-/** The sizes the limits were set from (main at bf0a66a3), used to name the file that grew. */
+/** The sizes the limits were set from (main at 22695eb9), used to name the file that grew. */
 const recorded = {
-  "appearance.js": 375, "index.js": 521_158, "index.css": 39_474,
-  "PromptInput.js": 80_930, "Settings.js": 57_345, "Settings.css": 1_407, "rfb.js": 54_624,
+  "appearance.js": 375, "index.js": 533_269, "index.css": 40_722,
+  "PromptInput.js": 81_135, "Settings.js": 25_223, "Settings.css": 688, "rfb.js": 54_624,
   "PdfPreview.js": 223_276, "PdfPreview.css": 714, "pdf.worker.js": 398_946,
-  "UsageAnalyticsPanel.js": 6_420, "UsageAnalyticsPanel.css": 2_077,
-  "MicrosoftTeams.js": 2_304, "WorkspaceIntegrations.js": 2_535,
+  "UsageAnalyticsPanel.js": 9_235, "UsageAnalyticsPanel.css": 2_648,
+  "GatewayModelsCard.js": 15_665, "GatewayModelsCard.css": 733, "SessionExecutionSettings.js": 10_129,
+  "HarnessSettings.js": 4_780, "HarnessSettings.css": 417, "WorkloadIdentitySettings.js": 3_631,
+  "MicrosoftTeams.js": 2_300, "WorkspaceIntegrations.js": 2_531,
 }
 
 const gzipped = path => gzipSync(readFileSync(join(dist, path)), { level: 9 }).length
