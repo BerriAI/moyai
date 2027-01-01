@@ -155,6 +155,8 @@
       background: var(--ui-background); box-shadow: 0 6px 20px -10px rgb(0 0 0 / .45); font-size: 13px;
     }
     .session-heading > .stream-status button { min-height: 28px; margin-right: -8px; border-radius: 14px; }
+    /* Alerts start under that piece while it shows. A session kept mounted behind another page is hidden inline and does not count. */
+    .main:has(> .conversation:not([style*="display: none"]) .stream-status) :is(.app-alerts, .action-toast) { top: 100px; }
     .header-controls { flex: none; flex-wrap: nowrap; gap: 0; height: 44px; border-radius: 22px; }
     .header-controls:empty { display: none; }
     .header-controls .session-toggles { margin: 0; }
