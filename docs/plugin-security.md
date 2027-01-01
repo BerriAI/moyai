@@ -38,7 +38,10 @@ So installing a server plugin is the same decision as deploying new server code.
 
 **Required** for server plugins:
 
-1. Off by default. The operator turns server plugins on in deployment config and lists the Git sources allowed (proposed: `MOYAI_PLUGIN_SOURCES`, a list of `https://` repo URL prefixes). An app admin cannot read the server's environment today, so without this gate "install plugin" would raise an admin to operator.
+1. Off by default. The operator turns server plugins on in deployment config and lists the Git sources allowed (proposed: `MOYAI_PLUGIN_SOURCES`, a list of `https://host/owner` or `https://host/owner/repo` entries). An app admin cannot read the server's environment today, so without this gate "install plugin" would raise an admin to operator.
+   - A source is matched on the parsed URL, never as a string prefix. The scheme is `https`, there is no user, password, query or fragment, the host equals the entry's host exactly, and the path equals the entry's path or continues it at a `/` boundary. `https://github.com/acme` allows `https://github.com/acme/tool` and refuses `https://github.com/acme-evil/tool` and `https://github.com@evil.example/acme/tool`.
+   - The path is normalised first (no `..`, no empty or encoded segments, a trailing `.git` ignored).
+   - The fetch does not follow redirects. A source that redirects is refused.
 2. Inside that list, only the built-in Admin role installs, updates, enables or removes a plugin. No custom-role permission grants it. The plugin routes live under `/api/admin/` with no permission mapping, so they fail closed to Admin.
 3. Every install, update, enable, disable and trust change is recorded with the actor, the repo and the commit.
 4. `https://` sources only. Today's loader also accepts `http://`, `file://` and absolute paths (`normalizeRepoUrl`); that is acceptable for a YAML file and not for code.
@@ -61,7 +64,8 @@ So installing a server plugin is the same decision as deploying new server code.
 2. Every load fetches that SHA and checks `rev-parse HEAD` equals it. A mismatch skips the plugin and reports it.
 3. No automatic update. An update is an admin action that shows the old and new SHA and any change in permissions. New permissions need new approval. Trust (section 3) is dropped on every update.
 4. Keep the existing loader limits: 30 second clone timeout, bounded manifest size, subpath and symlink containment, temporary clone removed afterwards.
-5. A plugin that fails to fetch, parse or validate is skipped and reported. The server still starts, and the plugin's hooks are treated as in section 2.
+5. A plugin that fails to fetch, parse or validate is skipped and reported. The server still starts.
+6. The server stores the permissions approved at install with the plugin record. What an enabled plugin's `before` hooks cover comes from that record, not from what the plugin registered at run time, so a plugin that never started still fails closed (section 2).
 
 ## 2. Hooks
 
@@ -79,8 +83,9 @@ moyai.after("turn" | "tool", fn)    // observe only
 | Throws | Turn or tool is blocked | Logged, skipped |
 | Times out | Turn or tool is blocked | Logged, skipped |
 | Returns something invalid | Blocked | Ignored |
-| Plugin failed to load | Blocked for every turn or tool it registered for, until an admin disables the plugin | Skipped |
+| Plugin is enabled but did not load | Blocked for every event its approved permissions cover (`hooks.before.turn` blocks turns, `hooks.before.tool` blocks tool calls), until it loads or an admin disables it | Skipped |
 
+- The host decides what to block from the stored, approved permissions of each enabled plugin. A plugin that failed to fetch, parse or start has registered nothing, and its `before` events are still blocked.
 - A `before` hook can only block or change the prompt or the tool input. It cannot change who the run acts as, its credentials, its harness or its workspace.
 - A block names the plugin and the reason in the event log and to the user. A change records which plugin made it.
 - `after` hooks run off the turn's path. They cannot delay or fail a turn.
@@ -125,7 +130,7 @@ A server plugin could take these anyway (section 1). The hook API still must not
 **Required** for every third-party web plugin:
 
 1. **Separate origin.** Plugin files are served from a plugin domain that is not the app origin, one origin per plugin, in the same way previews are. With no plugin domain configured, framed plugins are off. Plugin files are never served from the app origin, so opening a plugin URL in a tab cannot run it as the app.
-2. **Sandbox.** `sandbox="allow-scripts"` plus, only where a permission needs it, `allow-forms`. Never `allow-same-origin`, `allow-top-navigation`, `allow-popups` or `allow-popups-to-escape-sandbox`. `referrerPolicy="no-referrer"`. The plugin response also carries `Content-Security-Policy: sandbox allow-scripts`, so the document is sandboxed even when loaded outside the frame.
+2. **Sandbox.** `sandbox="allow-scripts"` and nothing else. Never `allow-same-origin`, `allow-forms`, `allow-top-navigation`, `allow-popups` or `allow-popups-to-escape-sandbox`. A plugin handles its own form input in script; no permission adds a sandbox flag. `referrerPolicy="no-referrer"`. The plugin response also carries `Content-Security-Policy: sandbox allow-scripts`, so the document is sandboxed even when loaded outside the frame.
 3. **No session.** The frame gets no session token, cookie, API key or run capability, in the URL, in a message or anywhere else. It has an opaque origin, so it has no cookies or storage of its own and the app's cookies are not sent with its requests.
 4. **Typed message contract.** The frame talks only to the host page, over `postMessage`.
    - Every message is validated against a versioned schema on receipt. Unknown types and extra fields are dropped.
@@ -186,11 +191,12 @@ Before approving a plugin PR or install:
 - Loads the exact pinned SHA. A ref that moved upstream does not change what runs.
 - A SHA mismatch, a bad manifest, an unknown permission or an oversized manifest skips the plugin, reports it, and the server starts.
 - A non-admin, and a custom role with every grantable permission, cannot install, update, enable or trust a plugin.
-- With server plugins off, or a source outside the allowed list, install is refused.
+- With server plugins off, or a source outside the allowed list, install is refused. Near matches are refused: a sibling owner with the same prefix, the allowed host in the user part of the URL, a `..` path, and an allowed source that redirects elsewhere.
 - `http://`, `file://` and local-path sources are refused. Subpath traversal and symlinks out of the repo are refused.
 - No repo code runs before approval (install script and Git hook fixtures do not execute).
 - An update that adds a permission stays disabled until approved, and drops trust.
-- A `before` hook that throws blocks. One that times out blocks. A plugin that failed to load blocks what it registered for.
+- A `before` hook that throws blocks. One that times out blocks.
+- An enabled plugin approved for `hooks.before.tool` that fails to fetch, parse or start, and so registers nothing, still blocks tool calls. The same holds for `hooks.before.turn` and turns. Disabling it lifts the block.
 - An `after` hook that throws or times out is logged and the turn completes.
 - A hook that registers for an event its manifest did not declare is refused.
 - Hook payloads contain none of the turn's credential values and only the called session's data. Known secret values are redacted.
@@ -200,7 +206,7 @@ Before approving a plugin PR or install:
 Run in a real browser (`e2e/`):
 
 - The frame cannot read the parent DOM, `document.cookie`, `localStorage`, `sessionStorage` or IndexedDB of the app.
-- The frame element has no `allow-same-origin`, `allow-top-navigation` or `allow-popups`. The frame cannot navigate the top window or open a window.
+- The frame element's sandbox is exactly `allow-scripts`. The frame cannot navigate the top window or open a window.
 - A request from the frame to the app's `/api/` is blocked by CSP, and the loader refuses `net.fetch` for the app origin.
 - With the CSP removed in a fixture, the same request carries no session cookie and gets 401 in account sign-in mode, and a state-changing one is refused.
 - The plugin URL opened directly in a tab is still sandboxed and is not served from the app origin.
