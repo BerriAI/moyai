@@ -42,7 +42,7 @@ function SessionList({ scrollKey, children }: { scrollKey?: string; children: Re
    open. The scrim covers the page, so nothing behind the menu can be tapped. */
 function PageBehindMenu() {
   React.useLayoutEffect(() => { document.getElementById("root")?.classList.add("behind-menu") }, [])
-  // A passive cleanup runs after the dialog's own, which puts body back, so the page never inherits the change on the way out.
+  // A passive cleanup runs after the dialog's own, which puts body back first, so the page does not inherit the change on the way out.
   React.useEffect(() => () => document.getElementById("root")?.classList.remove("behind-menu"), [])
   return null
 }
@@ -354,7 +354,8 @@ export function Sidebar({
         <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
       {/* The default "Anyone · Anywhere" choice has an empty label and narrows nothing, so it must not count as filtering. */}
       <SessionHistory folders={running ? [] : filter?.folders ?? folders} onAction={setAction} key={term ? "search" : "recent"} rows={running ?? results} flat={Boolean(term)} automationNames={automationNames}
-        firstRows={mobileOpen ? PHONE_FIRST_ROWS : undefined}
+        // A Home link scrolls to its group as the menu opens, so rows that arrived later above the group would move it.
+        firstRows={mobileOpen && !atGroup ? PHONE_FIRST_ROWS : undefined}
         matches={filter?.label ? filter.matches : undefined}
         inProject={filter?.label ? filter.inProject : undefined} openFolder={filter?.label ? filter.projectId : undefined}
         selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}

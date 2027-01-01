@@ -300,8 +300,8 @@ test("opening and closing the phone menu leaves the page behind it alone", async
   assert.equal(page.classList.contains("behind-menu"), false)
 
   const css = readFileSync(new URL("../src/components/sidebar.css", import.meta.url), "utf8")
-  assert.match(css, /#root\.behind-menu \{[^}]*pointer-events: auto;[^}]*isolation: isolate;/, "the marked page keeps its pointer events and stacks under the scrim")
-  assert.match(css, /\.sidebar-scrim \{[^}]*pointer-events: auto;/, "the scrim takes the taps the page would otherwise get")
+  assert.match(css, /#root\.behind-menu \{ pointer-events: auto; \}/, "the marked page keeps its pointer events")
+  assert.match(css, /#root\.behind-menu :is\(\.app-alerts, \.action-toast\) \{ pointer-events: none; \}/, "alerts stack above the scrim, so they are turned off by name")
   assert.match(css, /\.mobile-sidebar \{[^}]*pointer-events: auto;/, "the menu does not inherit body's value either")
 })
 
