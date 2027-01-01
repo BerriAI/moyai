@@ -88,6 +88,6 @@ export function skillManagementErrorClass(status: number): SkillManagementErrorC
 
 // Knowledge tool failures keep their cause: the gateway's memory store did not
 // answer, the caller cannot use that space, or the arguments were rejected.
-export const knowledgeToolNames = ["search_knowledge", "save_knowledge", "update_knowledge", "delete_knowledge"] as const
+export const knowledgeToolNames = ["search_knowledge", "save_knowledge", "update_knowledge", "delete_knowledge", "set_always_on"] as const
 export const knowledgeToolErrorClasses = ["knowledge.unavailable", "knowledge.access_denied", "knowledge.invalid_arguments"] as const
 export type KnowledgeToolErrorClass = typeof knowledgeToolErrorClasses[number]

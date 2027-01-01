@@ -2,6 +2,7 @@ import React from "react"
 import { AudioLines, Mic, MicOff, X } from "lucide-react"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
+import { closeMicrophone, openMicrophone } from "./microphone"
 import type { SessionTimeline } from "./sessionTimeline"
 import { holdSpeech } from "./talkHold"
 import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, unheardTurns, type TalkPhase } from "./talkEvents"
@@ -163,7 +164,7 @@ export function useTalk(options: TalkOptions) {
     clearTimeout(current.slow)
     current.asking.abort()
     try { current.hold?.close() } catch {}
-    for (const track of current.mic?.getTracks() ?? []) track.stop()
+    if (current.mic) closeMicrophone(current.mic)
     current.speaker.srcObject = null
     current.events.close()
     current.peer.close()
@@ -259,8 +260,8 @@ export function useTalk(options: TalkOptions) {
       const send = (track: MediaStreamTrack) => (sent = sent.catch(() => {}).then(() => line.sender.replaceTrack(track)))
       // The microphone is here but the hold for it is still being made.
       let making = false
-      void Promise.resolve(navigator.mediaDevices?.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })).catch(() => undefined).then(async mic => {
-        if (call.current !== current) return mic?.getTracks().forEach(track => track.stop())
+      void openMicrophone().catch(() => undefined).then(async mic => {
+        if (call.current !== current) return mic && closeMicrophone(mic)
         current.mic = mic
         const [track] = mic?.getAudioTracks() ?? []
         if (!track) return setState(now => ({ ...now, mic: false }))
