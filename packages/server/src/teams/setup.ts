@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import type { TeamsSetupView, TeamsStatus, TeamsSubscription } from "@moyai/shared"
-import { stripTrailingSlashes } from "../gateway/url.js"
+import { stripTrailingSlashes } from "@moyai/core"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { TeamsAppInput, TeamsChat } from "./index.js"
 import { teamsAppPackage } from "./package.js"
