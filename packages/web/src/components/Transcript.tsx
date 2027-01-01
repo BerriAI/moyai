@@ -355,9 +355,15 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   React.useLayoutEffect(() => { openTab.current = onOpenTab })
   const openFile = React.useCallback<OpenFile>((file, opener) => openTab.current(workspaceTab(file), opener), [])
 
+  // Where the view last rested on the latest message. A page that grows under it leaves it short of the end
+  // without the reader having moved, so they count as having scrolled up only once the view is above this.
+  const landed = React.useRef(Infinity)
   function jump() {
     const node = viewport.current
-    if (node) node.scrollTop = node.scrollHeight
+    if (node) {
+      node.scrollTop = node.scrollHeight
+      landed.current = node.scrollTop
+    }
     follow.current = true
     setShowJump(false)
   }
@@ -425,11 +431,17 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       onScroll={event => {
         const node = event.currentTarget
         mark()
-        follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
+        if (node.scrollHeight - node.scrollTop - node.clientHeight < 48) landed.current = node.scrollTop
+        else if (node.scrollTop < landed.current - 1) landed.current = Infinity
+        follow.current = landed.current !== Infinity
         setShowJump(!follow.current)
       }}>
       <div ref={body} className={shared ? "transcript-body shared-transcript" : headings ? "transcript-body bot-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
+      }} onLoadedMetadataCapture={() => {
+        // A video on screen takes its real height now, and following it at once keeps the latest message in view.
+        // A hidden conversation has no height to follow, and is put right when it is drawn again.
+        if (follow.current && viewport.current?.clientHeight) jump()
       }}>
         <Place value={keepPlace}>{shown.map(renderRow)}</Place>
         {waiting && shared && last?.kind === "message" && last.event.kind === "user_message" && <MoyaiByline />}

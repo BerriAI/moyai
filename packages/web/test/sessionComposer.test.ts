@@ -667,8 +667,12 @@ test("a shared video fetches nothing until it is within a screen of the view, an
   assert.deepEqual(videos.map(video => video.getAttribute("preload")), files.map(() => "none"))
   const region = container.querySelector<HTMLElement>(".transcript")!
   region.getBoundingClientRect = () => ({ top: 0 }) as DOMRect
-  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 900 })
-  Object.defineProperty(region, "scrollTop", { configurable: true, writable: true, value: 0 })
+  // A region 400px tall over 1300px of conversation rests on the latest message at 900.
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 400 })
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  let top = 0
+  Object.defineProperty(region, "scrollTop", { configurable: true, get: () => top,
+    set: (value: number) => { top = Math.max(0, Math.min(value, region.scrollHeight - region.clientHeight)) } })
   const scrollTo = async (top: number) => {
     region.scrollTop = top
     await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
@@ -694,6 +698,8 @@ test("a shared video fetches nothing until it is within a screen of the view, an
     return size
   }
 
+  // The view starts out resting on the latest message.
+  await scrollTo(900)
   // Above a reader who has scrolled up, the view follows by as much as the video grew, since this page has no
   // scroll anchoring of its own. It is told once.
   await scrollTo(100)
@@ -702,9 +708,9 @@ test("a shared video fetches nothing until it is within a screen of the view, an
   assert.equal(first.watching, false)
   // A reader a little above the end is still reading, even when a shorter video brings the end within reach.
   await scrollTo(800)
-  await load(videos[1], -300, 150, 115, async () => { Object.defineProperty(region, "scrollHeight", { configurable: true, value: 810 }) })
+  await load(videos[1], -300, 150, 115, async () => { Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1210 }) })
   assert.equal(region.scrollTop, 765)
-  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 900 })
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
   // On screen it moves nothing above the reader.
   await load(videos[2], 40, 150, 260)
   assert.equal(region.scrollTop, 765)
@@ -725,6 +731,22 @@ test("a shared video fetches nothing until it is within a screen of the view, an
   region.scrollTop = 700
   await load(videos[5], -300, 0, 205)
   assert.equal(region.scrollTop, 900)
+  // A video on screen is followed the moment its size arrives, ahead of any scroll event, unless the conversation is hidden.
+  region.scrollTop = 700
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 900)
+  // The page can grow under a resting view before a scroll event on its way is read. The view is short of the
+  // end then, but no higher than it was put, so the reader has not moved up and it is still followed.
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1355 })
+  await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 955)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  await scrollTo(900)
+  region.scrollTop = 700
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 0 })
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 700)
 })
 
 test("a finished turn draws its steps only when its row is opened, and a running turn keeps its current step in view", async t => {
