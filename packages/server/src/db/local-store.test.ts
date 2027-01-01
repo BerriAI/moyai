@@ -232,6 +232,7 @@ it("keeps outcomes under the field names the local store file already uses", asy
 })
 
 interface Marks { mark(sessionId: string): Promise<void>; marked(): Promise<string[]> }
+let refuseMarks = false
 const marksSlice = defineStoreSlice<Marks>({
   id: "test-marks",
   operations: { mark: "write", marked: "read" },
@@ -242,7 +243,10 @@ const marksSlice = defineStoreSlice<Marks>({
     return {
       snapshot: () => ({ testMarks }),
       restore: snapshot => { testMarks = snapshot.testMarks as Set<string> },
-      sessionDeleted: sessionId => { testMarks.delete(sessionId) },
+      sessionDeleted: sessionId => {
+        if (refuseMarks) throw new Error("cannot drop")
+        testMarks.delete(sessionId)
+      },
       mark: async sessionId => { testMarks.add(sessionId) },
       marked: async () => [...testMarks],
     }
@@ -269,6 +273,10 @@ it("tells a session-scoped slice when a session is deleted, even one nothing has
   assert.equal(await damaged.deleteSession("other"), true, "a slice that cannot load does not stop the session being deleted")
   assert.equal(warn.mock.callCount(), 1)
   assert.equal(await damaged.sessionExists("other"), false)
+
+  refuseMarks = true
+  t.after(() => { refuseMarks = false })
+  await assert.rejects(store.deleteSession("other"), /cannot drop/, "a loaded slice that fails to drop its data fails the delete")
 })
 
 it("keeps goals under the field name the local store file already uses, and drops one with its session", async () => {
