@@ -158,7 +158,7 @@ test("the scale check reads a stylesheet the way it is written", () => {
   assert.deepEqual(found(".a { white-space: nowrap; color: transparent; fill: currentColor; background: color-mix(in srgb, var(--ui-accent) 8%, transparent); }"), [])
 })
 
-test("no stylesheet drifts further from the design scales", () => {
+test("no stylesheet drifts further from the design scales", (t) => {
   const { counts, findings } = scan()
   const baseline = JSON.parse(readFileSync(baselinePath, "utf8")) as Counts
   if (process.env.UPDATE_DESIGN_BASELINE) {
@@ -185,7 +185,8 @@ test("no stylesheet drifts further from the design scales", () => {
           lines.map((finding) => `    ${file}:${finding.line}  ${finding.text}`).join("\n"),
         )
       } else if (now < allowed) {
-        problems.push(`${file}: ${now} off-scale ${rule} values, down from ${allowed}. Lock that in: UPDATE_DESIGN_BASELINE=1 npm run test -w @moyai/web`)
+        // Not a failure: another change landing first can lower a count, and that must not turn the build red.
+        t.diagnostic(`${file}: ${now} off-scale ${rule} values, down from ${allowed}. Lock that in: UPDATE_DESIGN_BASELINE=1 npm run test -w @moyai/web`)
       }
     }
   }

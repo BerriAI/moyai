@@ -35,8 +35,7 @@
     "radius": 2
   },
   "src/components/automations.css": {
-    "colour": 5,
-    "space": 14
+    "space": 11
   },
   "src/components/bots.css": {
     "radius": 4,
@@ -85,12 +84,12 @@
     "font-weight": 2
   },
   "src/components/kanban.css": {
-    "duration": 12,
-    "space": 26,
-    "radius": 5,
-    "font-weight": 4,
+    "duration": 11,
+    "space": 22,
+    "radius": 4,
+    "font-weight": 3,
     "colour": 3,
-    "font-size": 12
+    "font-size": 9
   },
   "src/components/knowledge.css": {
     "space": 16,
@@ -110,9 +109,9 @@
     "font-weight": 1
   },
   "src/components/outcomes.css": {
-    "space": 26,
-    "font-weight": 7,
-    "font-size": 19,
+    "font-size": 16,
+    "space": 20,
+    "font-weight": 5,
     "radius": 5,
     "colour": 1
   },
@@ -166,7 +165,6 @@
     "space": 2
   },
   "src/components/skills.css": {
-    "duration": 1,
     "font-size": 3,
     "font-weight": 2,
     "space": 12,
