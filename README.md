@@ -126,6 +126,7 @@ For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_E
 
 ```
 packages/
+  core/     # LiteLLM gateway client: calling the gateway, model listing, inference keys
   shared/   # Zod schemas, ACP/runner protocol, harness & blueprint catalogs
   runner/   # In-sandbox TypeScript ACP v1 runner, activity probe, workspace checkpointing
   server/   # Fastify API, Temporal session worker, Drizzle/Postgres, OpenSandbox SDK, LiteLLM, OTel
@@ -158,7 +159,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the target layout: a thin `@moyai/cor
 | **Connect** | [LiteLLM](docs/connect-litellm.md) · [GitHub](docs/connect-github.md) · [GitLab](docs/connect-gitlab.md) · [Slack](docs/connect-slack.md) · [Okta](docs/connect-okta.md) · [Entra ID](docs/connect-entra.md) |
 | **Sign-in & access** | [Authentication, SSO & GitHub access](docs/authentication.md) · [Users and teams](docs/users-and-teams.md) · [Custom roles](docs/custom-roles.md) · [Workload identity](docs/workload-identity.md) |
 | **Use** | [Using Moyai](docs/using-moyai.md) · [Slack & Teams bots](docs/slack-and-teams.md) · [Desktop app](docs/desktop.md) · [CLI](docs/cli.md) · [Computer](docs/computer.md) · [Talk](docs/talk.md) · [Voice](docs/voice.md) · [Spoken voice](docs/spoken-voice.md) |
-| **Extend** | [Sandbox plugins](docs/sandbox-plugins.md) · [Plugin security model](docs/plugin-security.md) · [A2A](docs/a2a.md) · [Use Moyai from Claude (MCP)](docs/mcp.md) · [Credential broker](docs/credential-broker.md) · [Automation credentials](docs/automation-credentials.md) |
+| **Extend** | [Sandbox plugins](docs/sandbox-plugins.md) · [Add your own harness](docs/custom-harness.md) · [Plugin security model](docs/plugin-security.md) · [A2A](docs/a2a.md) · [Use Moyai from Claude (MCP)](docs/mcp.md) · [Credential broker](docs/credential-broker.md) · [Automation credentials](docs/automation-credentials.md) |
 
 ---
 

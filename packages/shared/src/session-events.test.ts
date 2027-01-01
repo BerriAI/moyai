@@ -17,6 +17,7 @@ const KINDS = [
   "thought_delta",
   "plan",
   "assistant_message",
+  "talk_turn",
   "tool_call",
   "tool_result",
   "generated_image",

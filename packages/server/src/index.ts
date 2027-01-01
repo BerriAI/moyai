@@ -24,7 +24,7 @@ import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoin
 import { createSandboxProvider, waitForSandboxController, type SandboxProvider } from "./runtime/opensandbox.js"
 import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
-import { SessionOrchestrator } from "./runtime/lifecycle.js"
+import { PARTICIPATED_LIMIT, SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
 import { AccountLogin } from "./auth/account-login.js"
@@ -35,7 +35,7 @@ import { LiteLLMGateway } from "./gateway/litellm.js"
 import { syncBotAgents } from "./gateway/agents.js"
 import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
-import { stripTrailingSlashes } from "./gateway/url.js"
+import { stripTrailingSlashes } from "@moyai/core"
 import { GatewaySpendClient } from "./gateway/spend.js"
 import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
@@ -388,11 +388,17 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPreviewLink(app, config, store)
   const previews = await createPreviewServer(config, store, orchestrator)
   const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin, gatewayOptions), undefined,
-    slack ? async (viewer, sessions) => new Set((await slack.participating(viewer, sessions)).sessions.map(session => session.id)) : undefined,
+    // Only sessions the viewer has joined are checked, as in the sidebar: asking Slack about every session in the
+    // workspace cannot finish within a page load.
+    slack ? async (viewer, sessions) => {
+      const shown = new Set(sessions.map(session => session.id))
+      const joined = (await store.participatedSessions(viewer.id, PARTICIPATED_LIMIT)).filter(session => shown.has(session.id))
+      return new Set((await slack.participating(viewer, joined)).sessions.map(session => session.id))
+    } : undefined,
     userId => gateway.listMcpServers(userId))
   registerAnalyticsRoutes(app, config, analytics)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
-  registerTalkRoutes(app, config, store, gateway)
+  registerTalkRoutes(app, config, store, gateway, orchestrator)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
