@@ -28,6 +28,7 @@ import { workspaceReply } from "../workspace/reply.js"
 import { slackThreadContext, threadMessage } from "./thread.js"
 import { registerSlackTools } from "./tools.js"
 import { deliverSlackReply, formatSlackReply, SlackWorkspace } from "./workspace.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -2997,7 +2998,7 @@ test("start_thread from a bot's Slack thread posts through the bot's own app", a
   const { app, store, workspace, sessions, turns, controls, call, rpc } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0456", name: "Oncall", ownerId: owner.id, createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -3941,7 +3942,7 @@ test("legacy managed manifest migration preserves Slack settings and only reinst
   const { store, workspace, sessions } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0123", name: "Docs Bot", ownerId: owner.id, createdAt: now, updatedAt: now,
   }))
   const { installation } = (await workspace.current())!
@@ -4003,7 +4004,7 @@ test("opening Slack settings and reauthorizing share one in-flight managed migra
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0123", name: "Docs Bot", ownerId: owner.id, createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -4079,7 +4080,7 @@ test("managed bot installation and signed mentions keep public threads separate 
   const { app, store, workspace, sessions, turns, complete, controls, notices, sends } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0123", name: "Docs Bot", ownerId: owner.id, harnessId: "codex",
     avatarIcon: "fox", avatarColor: "violet",
     systemPrompt: "Check spelling carefully.", createdAt: now, updatedAt: now,
@@ -4238,9 +4239,9 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.equal((await app.inject({ method: "GET", url: forged.pathname + forged.search })).statusCode, 404)
   forged.searchParams.delete("sig")
   assert.equal((await app.inject({ method: "GET", url: forged.pathname + forged.search })).statusCode, 404)
-  await store.upsertBot({ ...bot, enabled: false })
+  await botStore(store).upsertBot({ ...bot, enabled: false })
   assert.equal((await app.inject({ method: "GET", url: image.pathname + image.search })).statusCode, 404)
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   // Setting commands get an answer from the bot, never a turn or a changed model.
   const answered = controls.ephemeralAuthors.length
   const started = turns.length
@@ -4292,7 +4293,7 @@ test("a managed bot shares files and channel posts through its own app, and stop
   const { app, store, workspace, sessions, turns, controls, files, sends, rpc } = await fixture(t, undefined, "channel", undefined, true)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0456", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   await store.createUser({
@@ -4405,7 +4406,7 @@ test("one approval installs the bot, then upgrades, renames and channel joins re
   const { store, workspace, sessions, controls } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-af01", name: "Docs", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -4485,7 +4486,7 @@ test("an older approval still counts, and is only renewed when a change needs it
   const { store, workspace, sessions, controls } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-af03", name: "Docs", ownerId: owner.id, createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -4507,7 +4508,7 @@ test("an older approval still counts, and is only renewed when a change needs it
   assert.equal((await managed.status(owner, bot.id)).name, "Docs Helper")
   assert.equal(controls.manifestUpdates.length, updates + 1)
   // Archiving stops the bot, not its owner's say over who it is shared with.
-  await store.upsertBot({ ...bot, enabled: false })
+  await botStore(store).upsertBot({ ...bot, enabled: false })
   const archived = await managed.status(owner, bot.id)
   assert.deepEqual((await managed.saveAccess(owner, bot.id, { ...archived.access!, members: [] })).members, [])
   await assert.rejects(managed.choices(owner, bot.id, "channels"), /unavailable/)
@@ -4555,7 +4556,7 @@ test("managed app retries a lost manifest response and preserves revocations acr
   const { store, workspace, sessions, controls } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-af02", name: "Docs", ownerId: owner.id, createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -4597,7 +4598,7 @@ test("managed DMs and thread follow-ups belong to the shared sender and honor re
   const { store, workspace, sessions, turns, complete, controls, notices } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-aaa1", name: "Docs", ownerId: owner.id, harnessId: "codex",
     systemPrompt: "Explain the docs.", createdAt: now, updatedAt: now,
   }))
@@ -4772,7 +4773,7 @@ test("a bot automation's task turn posts through the bot's own Slack app, only w
   })
   const { installation } = (await workspace.current())!
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now,
   }))
   // Install the bot's own managed Slack app. Nobody picks channels for it: being in one is enough.
@@ -4850,7 +4851,7 @@ test("inviting a bot's own Slack app to a channel grants reads there without the
   })
   const { installation } = (await workspace.current())!
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now,
   }))
   const owner = { id: actor.userId, teamId: actor.teamId }
@@ -4903,7 +4904,7 @@ test("the web chat reads a bot session's thread and attachments through the bot'
   const { app, store, sessions, workspace, turns, controls } = await fixture(t, attachment)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0456", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -4974,7 +4975,7 @@ test("a bot-app turn reads the Slack directory as the bot's own app, falling bac
   })
   const { installation } = (await workspace.current())!
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now,
   }))
   const owner = { id: actor.userId, teamId: actor.teamId }
@@ -5023,7 +5024,7 @@ test("a bot automation turn without an authorized Slack app gets no Slack tools"
   })
   await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId }, false, false)
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now,
   }))
   const automation = AutomationSchema.parse({

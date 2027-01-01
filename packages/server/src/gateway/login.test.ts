@@ -18,6 +18,7 @@ import { AccountLogin } from "../auth/account-login.js"
 import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import { Accounts, directoryId } from "../auth/accounts.js"
 import type { Store } from "../db/store.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const issuer = "https://gateway.example.test"
 const publicUrl = "https://moyai.example.test"
@@ -699,7 +700,7 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal((await call(turn, "files-read")).statusCode, 200)
       assert.equal((await call(turn, "files-write")).statusCode, 403)
     }
-    await store.upsertBot({ ...bot, mcpAccess: [] })
+    await botStore(store).upsertBot({ ...bot, mcpAccess: [] })
     assert.equal((await call(scheduled, "files-read")).statusCode, 403)
     assert.equal((await automate(bot.id)).gatewayMcpToken, undefined)
   })
@@ -970,7 +971,7 @@ describe("delegated LiteLLM sign-in", () => {
       const botId = kind === "owner's bot thread" ? randomUUID() : undefined
       if (botId) {
         const now = new Date().toISOString()
-        await store.upsertBot(BotSchema.parse({ id: botId, ownerId: userId, name: "What If", createdAt: now, updatedAt: now }))
+        await botStore(store).upsertBot(BotSchema.parse({ id: botId, ownerId: userId, name: "What If", createdAt: now, updatedAt: now }))
       }
       const session = await orchestrator.createSession({ userId, botId })
       const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: true,
@@ -1741,7 +1742,7 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const { id: userId } = await login.identify(cookie)
     const now = new Date().toISOString()
-    const bot = await store.upsertBot(BotSchema.parse({
+    const bot = await botStore(store).upsertBot(BotSchema.parse({
       id: "reader", name: "Reader", ownerId: userId, createdAt: now, updatedAt: now,
       mcpAccess: [{ serverId: "files", tools: ["files-read"] }, { serverId: "mail", tools: ["mail-search"] }],
     }))
@@ -1772,7 +1773,7 @@ describe("delegated LiteLLM sign-in", () => {
       })
       assert.equal(inline.statusCode, 403)
     }
-    await store.upsertBot({ ...bot, mcpAccess: [] })
+    await botStore(store).upsertBot({ ...bot, mcpAccess: [] })
     assert.equal((await relay("tools/call", read.name)).statusCode, 403)
     assert.equal((await relay("tools/list")).statusCode, 403)
     assert.deepEqual(scopes, ["files,mail", "files,mail", "files"])

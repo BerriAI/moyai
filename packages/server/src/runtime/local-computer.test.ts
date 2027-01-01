@@ -10,6 +10,7 @@ import { SessionOrchestrator } from "./lifecycle.js"
 import { createSandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 import { taskFollowupPrefix, wakePrefix } from "./tasks.js"
+import { botStore } from "../plugins/bots/store.js"
 
 async function fixture(t: TestContext) {
   const config = loadConfig({
@@ -127,7 +128,7 @@ test("owner-authorized timer and task-result followups do not regain the local d
 test("bot chats and scheduled automation tasks do not get local desktop access", async t => {
   const { store, sessions, createSession, submitted } = await fixture(t)
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot", name: "Bot", ownerId: "owner", harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   const botChat = await createSession({ botId: bot.id, isBotChat: true })

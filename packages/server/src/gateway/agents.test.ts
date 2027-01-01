@@ -7,6 +7,7 @@ import { MemoryStore } from "../db/store.js"
 import { A2AGatewayOptions } from "./a2a-gateway.js"
 import { botCallbackKey, listGatewayAgents, sendAgentMessage, syncBotAgents } from "./agents.js"
 import { GatewaySettings } from "./settings.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const config = loadConfig({ MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: "https://gateway.example.test",
   MOYAI_PUBLIC_URL: "https://moyai.example.test", LITELLM_API_KEY: randomUUID(), MOYAI_SESSION_SECRET: randomUUID(),
@@ -34,9 +35,9 @@ test("sync manages only its own active bot registrations, independent of memory"
     }
     return Response.json({ agent_id: id })
   })
-  await store.upsertBot(bot)
-  await store.upsertBot({ ...bot, id: "private", incognito: true })
-  await store.upsertBot({ ...bot, id: "disabled", enabled: false })
+  await botStore(store).upsertBot(bot)
+  await botStore(store).upsertBot({ ...bot, id: "private", incognito: true })
+  await botStore(store).upsertBot({ ...bot, id: "disabled", enabled: false })
   await sync()
   assert.deepEqual(calls, [])
   await options.save({ enabled: true })
@@ -44,12 +45,12 @@ test("sync manages only its own active bot registrations, independent of memory"
   await Promise.all([sync(), sync()])
   assert.equal(await options.target(bot.id), id)
   assert.equal((await options.registeredBots()).get(id), bot.id)
-  await store.upsertBot({ ...bot, name: "Renamed" })
+  await botStore(store).upsertBot({ ...bot, name: "Renamed" })
   await sync()
-  await store.upsertBot({ ...bot, incognito: true })
+  await botStore(store).upsertBot({ ...bot, incognito: true })
   await sync()
   assert.equal((await options.registeredBots()).size, 0)
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   await sync()
   await options.reset()
   await sync()
@@ -86,7 +87,7 @@ test("manual mode uses the routing name even with a deployment token and rejects
   const store = new MemoryStore()
   const settings = new GatewaySettings(manual, store)
   const options = new A2AGatewayOptions(manual, store, settings)
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   await options.save({ enabled: true, agentTemplate: "team-{botId}" })
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json([]))
   await syncBotAgents(manual, store, settings, options)
@@ -108,7 +109,7 @@ test("a lost create reply recovers only the marked registration and never posts 
   const store = new MemoryStore()
   const settings = new GatewaySettings(config, store)
   const options = new A2AGatewayOptions(config, store, settings)
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   await options.save({ enabled: true })
   const id = randomUUID()
   let created: object | undefined

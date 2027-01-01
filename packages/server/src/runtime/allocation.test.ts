@@ -21,6 +21,7 @@ import { RunnerDisconnected, SessionOrchestrator, toolFirstProgress } from "./li
 import { OpenSandboxProvider, type SandboxProvider } from "./opensandbox.js"
 import { wakePrefix } from "./tasks.js"
 import { LocalWarmSlots } from "./warm-slots.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
@@ -1144,7 +1145,7 @@ for (const noMcpTools of [false, true]) it(noMcpTools
   const ownerId = `bot-early-attach-${randomUUID()}`
   const botId = `bot-${randomUUID()}`
   const now = new Date().toISOString()
-  await store.upsertBot(BotSchema.parse({
+  await botStore(store).upsertBot(BotSchema.parse({
     id: botId, name: botId, ownerId, visibility: "organization", createdAt: now, updatedAt: now,
     ...(noMcpTools && { mcpAccess: [] }),
   }))
@@ -1153,7 +1154,7 @@ for (const noMcpTools of [false, true]) it(noMcpTools
     const cleanup = new PostgresStore(databaseUrl!)
     try {
       await cleanup.deleteSession(session.id)
-      await cleanup.deleteBot(botId)
+      await botStore(cleanup).deleteBot(botId)
     } finally { await cleanup.close() }
   })
   assert.equal((await store.getSession(session.id))?.botId, botId)

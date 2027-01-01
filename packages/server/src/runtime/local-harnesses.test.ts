@@ -12,6 +12,7 @@ import { SESSION_DEFAULTS_KEY } from "../session-defaults.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { createSandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
+import { botStore } from "../plugins/bots/store.js"
 
 async function fixture(t: TestContext, { gatewayEnabled = false, local = true, gatewayModels = ["gateway-model"] } = {}) {
   const config = loadConfig({
@@ -112,7 +113,7 @@ test("a native workspace default runs a model the gateway offers on a gateway ha
 test("a scheduled bot turn and its follow-up keep the model the gateway offers", async t => {
   const { sessions, store, requests } = await fixture(t, { gatewayEnabled: true, gatewayModels: ["anthropic/claude-opus-5"] })
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({ id: "bot", ownerId: "owner", teamId: null, name: "Bot", description: "", systemPrompt: "",
+  const bot = await botStore(store).upsertBot(BotSchema.parse({ id: "bot", ownerId: "owner", teamId: null, name: "Bot", description: "", systemPrompt: "",
     harnessId: "claude-code", modelId: NATIVE_DEFAULT_MODEL, blueprintId: "blueprint-default", enabled: true, createdAt: now, updatedAt: now }))
   const chat = await sessions.createSession({ userId: "owner", botId: bot.id, isBotChat: true, harnessId: bot.harnessId, modelId: bot.modelId })
   for (const prompt of ["first", "second"]) {
@@ -126,10 +127,10 @@ test("a scheduled bot turn and its follow-up keep the model the gateway offers",
 test("a bot moved back to the native default stops using its previous model", async t => {
   const { sessions, store, requests } = await fixture(t, { gatewayEnabled: true, gatewayModels: ["anthropic/claude-opus-5"] })
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({ id: "bot", ownerId: "owner", teamId: null, name: "Bot", description: "", systemPrompt: "",
+  const bot = await botStore(store).upsertBot(BotSchema.parse({ id: "bot", ownerId: "owner", teamId: null, name: "Bot", description: "", systemPrompt: "",
     harnessId: "claude-code", modelId: "anthropic/claude-old", blueprintId: "blueprint-default", enabled: true, createdAt: now, updatedAt: now }))
   const chat = await sessions.createSession({ userId: "owner", botId: bot.id, isBotChat: true, harnessId: bot.harnessId, modelId: bot.modelId })
-  await store.upsertBot({ ...bot, modelId: NATIVE_DEFAULT_MODEL })
+  await botStore(store).upsertBot({ ...bot, modelId: NATIVE_DEFAULT_MODEL })
   const { run } = await sessions.startTurn({ sessionId: chat.id, userId: "owner", prompt: "hello", followup: true })
   for (let attempt = 0; attempt < 400 && !(await store.getRun(run.id))?.finishedAt; attempt++) await delay(5)
   assert.equal(requests.get(run.id)?.modelId, "anthropic/claude-opus-5")

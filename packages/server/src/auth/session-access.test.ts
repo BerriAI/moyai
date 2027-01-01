@@ -6,6 +6,7 @@ import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { signSessionToken, type AuthUser } from "./auth.js"
+import { botStore } from "../plugins/bots/store.js"
 
 // Characterization tests for issue #2114: they pin who may read, steer and
 // start a session through the HTTP API, and the orchestrator's owner-access
@@ -86,7 +87,7 @@ describe("who may read, steer and start a session", () => {
   it("does not let a person start a session under someone else's session or bot", async t => {
     const { call, store, owner, session } = await fixture(t)
     const now = new Date().toISOString()
-    const bot = await store.upsertBot(BotSchema.parse({
+    const bot = await botStore(store).upsertBot(BotSchema.parse({
       id: randomUUID(), ownerId: owner.id, name: "Alice's bot", visibility: "organization", createdAt: now, updatedAt: now,
     }))
     const stranger = person("mallory", "team-2")
@@ -124,7 +125,7 @@ describe("the owner-access rule (orchestrator.keepsOwnerAccess)", () => {
   async function setup(t: TestContext) {
     const { store, orchestrator, owner, session } = await fixture(t)
     const now = new Date().toISOString()
-    const bot = (await store.upsertBot(BotSchema.parse({
+    const bot = (await botStore(store).upsertBot(BotSchema.parse({
       id: randomUUID(), ownerId: owner.id, name: "Helper", visibility: "organization", createdAt: now, updatedAt: now,
     })))!
     await store.upsertAutomation(AutomationSchema.parse({
@@ -166,7 +167,7 @@ describe("the owner-access rule (orchestrator.keepsOwnerAccess)", () => {
     assert.equal(await keeps(await variant({ botId: "no-such-bot", isBotChat: true })), false, "a bot chat naming an unknown bot")
     const chat = await variant({ botId: bot.id, isBotChat: true })
     assert.equal(await keeps(chat), true)
-    await store.upsertBot({ ...bot, enabled: false })
+    await botStore(store).upsertBot({ ...bot, enabled: false })
     assert.equal(await keeps(chat), false, "the owner's chat once the bot is disabled")
   })
 })
