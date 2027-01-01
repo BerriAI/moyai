@@ -259,7 +259,7 @@ event("spoken", message("talk_turn"), ({ row: { event, text }, view: { session, 
   // The voice is not the coding agent, and is named so its words are not taken for the agent's answer.
   return <article className="message assistant-message" aria-label="Moyai voice">
     <small>Moyai voice</small>
-    <ResponseText sessionId={session.id} media={media} text={text} finished />
+    <ResponseText sessionId={session.id} media={media} text={text} finished streaming={false} />
     <div className="response-actions"><CopyResponse text={text} /><MessageTime at={event.createdAt} /></div>
   </article>
 })
