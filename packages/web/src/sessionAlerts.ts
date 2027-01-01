@@ -1,3 +1,5 @@
+import { sameData } from "./sameData"
+
 export const RECENT_SESSIONS_ERROR = "Couldn’t update recent sessions."
 
 export function sessionAlertMessage(sessionError: string, recentSessionsError: string) {
@@ -17,25 +19,6 @@ export function keepPendingSessions<T extends { id: string }>(previous: T[], nex
   return pending.length ? [...next, ...previous.filter(session => pending.includes(session.id))] : next
 }
 
-/** Whether two values read from JSON hold the same data. It runs over the whole list on every update, so it allocates nothing. */
-function sameData(a: unknown, b: unknown): boolean {
-  if (a === b) return true
-  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
-    for (let index = 0; index < a.length; index++) if (!sameData(a[index], b[index])) return false
-    return true
-  }
-  const one = a as Record<string, unknown>, other = b as Record<string, unknown>
-  let extra = 0
-  for (const key in one) {
-    if (!Object.hasOwn(other, key) || !sameData(one[key], other[key])) return false
-    extra--
-  }
-  for (const _ in other) extra++
-  return extra === 0
-}
-
 /** The next list, with every item that did not change kept as the object the page already holds, and the previous
     list itself when nothing changed. Each update sends the whole list again and most of it is the same, so what
     the page works out per session, or per list, is only redone for what changed. */
@@ -49,14 +32,6 @@ export function keepUnchanged<T extends { id: string }>(previous: T[], next: T[]
     return keep
   })
   return same ? previous : kept
-}
-
-/** True the first time it is asked about this item from this list. A session that did not change keeps its object
-    from one list to the next, so the count of lists applied is what tells a new arrival from another render. */
-export function firstCheck<T>(last: { current?: { item: T; list: number } }, item: T, list: number) {
-  if (last.current?.item === item && last.current.list === list) return false
-  last.current = { item, list }
-  return true
 }
 
 export async function refreshRecentSessions<T, F = never>(

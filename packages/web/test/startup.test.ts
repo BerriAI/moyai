@@ -4,7 +4,7 @@ import test, { type TestContext } from "node:test"
 import { BOOT_REQUEST_MAX_AGE_MS, dropBootRequests, takeBootRequest } from "../src/bootRequests"
 import { afterStartupList, runStartupFetches, STARTUP_LIST_WAIT_MS } from "../src/startup"
 import { api } from "../src/v2-api"
-import { firstCheck, keepPendingSessions, keepUnchanged, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "../src/sessionAlerts"
+import { keepPendingSessions, keepUnchanged, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "../src/sessionAlerts"
 
 test("sessions failure preserves models and selection", async () => {
   let onModelErrorCalled = false
@@ -244,16 +244,6 @@ test("a new list keeps the object of every session that did not change, and the 
   assert.deepEqual(keepUnchanged(previous, [session("a"), session("b")]), [previous[0], previous[1]])
   assert.deepEqual(keepUnchanged(previous, []), [])
   assert.deepEqual(keepUnchanged([], [changed]), [changed])
-})
-
-test("each list that arrives is checked once against the open session, even when it changed nothing", () => {
-  const last: { current?: { item: { id: string }; list: number } } = {}
-  const listed = { id: "open" }
-  assert.deepEqual([firstCheck(last, listed, 1), firstCheck(last, listed, 1)], [true, false], "another render of the same list is not a new check")
-  // The next list kept the session's object because nothing about it changed. It is still a new arrival.
-  assert.deepEqual([firstCheck(last, listed, 2), firstCheck(last, listed, 2)], [true, false])
-  // A change made on the page replaces the object without a new list.
-  assert.deepEqual([firstCheck(last, { ...listed }, 2), firstCheck(last, listed, 2)], [true, true])
 })
 
 test("a superseded list never reports its pending sessions", async () => {

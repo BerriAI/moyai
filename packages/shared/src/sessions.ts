@@ -108,6 +108,8 @@ export const SessionSchema = z.object({
   boardStage: BoardStageSchema.nullable().optional(),
   // One line the agent wrote about what it is waiting on the user for. The user's next message clears it.
   needsYou: z.string().nullable().optional(),
+  // Follow-up tasks the agent suggested when its turn ended. The user's next message clears them.
+  nextSteps: z.array(z.string()).nullable().optional(),
   pullRequests: z.array(SessionPullRequestSummarySchema).optional(),
   backlogDraft: z.object({ content: z.string(), mentions: Mentions.optional() }).nullable().optional(),
   nativeSessionId: z.string().nullable().default(null),
