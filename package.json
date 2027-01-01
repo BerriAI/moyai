@@ -5,7 +5,6 @@
   "type": "module",
   "workspaces": [
     "packages/*",
-    "!packages/desktop",
     "!packages/cli"
   ],
   "engines": {
@@ -18,8 +17,8 @@
     "test:computer": "sh packages/runner/test/computer.sh",
     "dev": "npm run dev -w @moyai/server",
     "dev:web": "npm run dev -w @moyai/web",
-    "desktop": "npm --prefix packages/desktop ci --no-audit --no-fund && npm --prefix packages/desktop start",
-    "desktop:install": "bash packages/desktop/install.sh",
+    "desktop": "npm --prefix interfaces/desktop ci --no-audit --no-fund && npm --prefix interfaces/desktop start",
+    "desktop:install": "bash interfaces/desktop/install.sh",
     "cli": "npm --prefix packages/cli ci --no-audit --no-fund && npm --prefix packages/cli start --",
     "moyai": "node scripts/local/index.mjs",
     "test:e2e": "node --test e2e/*.test.mjs",

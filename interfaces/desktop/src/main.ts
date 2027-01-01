@@ -5,7 +5,7 @@ import {
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { autoUpdater } from "electron-updater"
-import type { DesktopCommand } from "../../shared/src/desktop"
+import type { DesktopCommand } from "../../../packages/shared/src/desktop"
 import { cookieExpiry, SIGN_IN_COOKIES, startSignIn, type SignInAttempt } from "./browser-sign-in"
 import { StateFile } from "./state"
 import { appPath, deepLinkPath, hasOrigin, isAccessLogin, isConnectorSignIn, opensInBrowser, serverOrigin } from "./urls"
