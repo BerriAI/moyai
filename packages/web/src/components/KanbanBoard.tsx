@@ -1,6 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { MenuTrigger } from "./MenuTrigger"
+import { PageBehind } from "./PageBehind"
 import {
   Archive,
   Bot,
@@ -129,6 +130,7 @@ function CardMenu({ title, items }: { title: string; items: () => React.ReactNod
     <DropdownMenu.Portal>
       <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
         {items()}
+        <PageBehind scrim />
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
   </DropdownMenu.Root>

@@ -2,6 +2,7 @@ import React from "react"
 import { Check, ChevronDown, FileCode, Terminal, Wrench, Zap } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
 import { MenuTrigger } from "./MenuTrigger"
+import { PageBehind } from "./PageBehind"
 import { approvalReference, TEST_PASSWORD_TOOL, type Approval } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
@@ -128,6 +129,7 @@ export function ApprovalRequest({ approval, onDecide, yoloAllowed = true }: {
               <DropdownMenu.Item onSelect={() => void decide(true, true)}>
                 <Zap size={15} /><span><strong>Always allow</strong><small>Switch this session to YOLO and stop asking</small></span>
               </DropdownMenu.Item>
+              <PageBehind scrim />
             </DropdownMenu.Content>
           </DropdownMenu.Portal>
         </DropdownMenu.Root>}

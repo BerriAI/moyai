@@ -147,7 +147,7 @@ it("lays out the blocks off screen one at a time in quiet moments, and stops whe
 })
 
 it("draws a diff as blocks that say how many lines they hold and how wide the file is", async t => {
-  const { createServer } = await import("vite")
+  const { createServer } = await import("./viteServer")
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true, hmr: false }, appType: "custom" })
   t.after(() => server.close())
   const { DiffView } = await server.ssrLoadModule("/components/WorkspacePanel.tsx") as typeof import("../src/components/WorkspacePanel")
@@ -186,7 +186,7 @@ it("Files says so when its first read of the checkouts fails, even when it start
     Object.defineProperty(globalThis, key, { configurable: true, value })
     cleanup.push(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key))
   }
-  const { createServer } = await import("vite")
+  const { createServer } = await import("./viteServer")
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true, hmr: false }, appType: "custom" })
   cleanup.push(() => server.close())
   const { api } = await server.ssrLoadModule("/v2-api.ts") as typeof import("../src/v2-api")

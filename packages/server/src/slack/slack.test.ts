@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { createHmac, randomUUID } from "node:crypto"
+import { get, type IncomingMessage } from "node:http"
 import { Readable } from "node:stream"
 import { test } from "node:test"
 import Fastify from "fastify"
@@ -8,7 +9,7 @@ import { ATTACHMENT_PROMPT, BotSchema, RunSchema, type Session } from "@moyai/sh
 import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError, WebClient, type KnownBlock } from "@slack/web-api"
 import { SlackNotices } from "./notices.js"
 import { postWebMessage } from "./sync.js"
-import { signSessionToken } from "../auth/auth.js"
+import { getRequestUser, signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { GatewayLogin, SignInRequired } from "../gateway/login.js"
@@ -27,6 +28,7 @@ import { slackCommandHelp, type SlackEffortCatalog, type SlackModelCatalog, type
 import { deliverSlackReply, formatSlackReply, respondToInteraction, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
 import { watchTurn } from "./turn-watch.js"
 import { SlackThreadEvents, threadMessage } from "./thread.js"
+import { goalStore } from "../plugins/goals/store.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -6515,7 +6517,7 @@ test("a slow Slack holds up neither this person's own sessions nor the finished 
   await settle()
   const before = received.length
   const shared = complete.sessions.find(session => session.sharedBy)!
-  t.mock.method(store, "listGoals", async () => [{ sessionId: shared.id, userId: user.id, updatedAt: "2026-12-22T00:00:00Z" }] as never)
+  t.mock.method(goalStore(store), "listGoals", async () => [{ sessionId: shared.id, userId: user.id, updatedAt: "2026-12-22T00:00:00Z" }] as never)
   store["notifyUserSessions"](teammate.id)
   await settle()
   assert.equal(received.length, before + 1)
@@ -6579,4 +6581,82 @@ test("a linked viewer gets their own Slack profile picture", async t => {
   assert.equal(await workspace.viewerAvatar(user), "https://avatars.example.test/taylor.png")
   assert.equal(await workspace.viewerAvatar({ ...user, id: "unlinked" }), undefined)
   assert.equal(asked.length, 1)
+})
+
+test("a teammate's shared session reaches the viewer's list stream as a whole-list signal, never as a named row", async t => {
+  const { id, guest, send, reply, store, sessions, teammate, workspace, login } = await sharedWeb(t)
+  const mine = await sessions.createSession({ title: "Mine", userId: teammate.id, teamId: teammate.teamId })
+  // The same routes again, on a server whose stream can check its viewer is still signed in.
+  const app = Fastify()
+  const dev = { ...config, authMode: "dev" as const }
+  registerSessionRoutes(app, dev, store, sessions, new LiteLLMGateway(config, login).skills, async request => getRequestUser(request, dev), workspace, workspace)
+  t.after(() => app.close())
+  const address = await app.listen({ host: "127.0.0.1", port: 0 })
+  const token = signSessionToken({ ...teammate, name: teammate.id, email: `${teammate.id}@example.test`, role: "member" }, config.sessionSecret)
+  // The page's own flags: name changed rows, and name new and removed sessions. An earlier test in this file leaves
+  // the global fetch replaced, so the stream is read with a plain request.
+  const frames: { changed: string[] | "all"; added?: string[]; removed?: string[] }[] = []
+  const stream = get(`${address}/api/sessions/stream?signal=1&rows=1`, { headers: { authorization: `Bearer ${token}` } })
+  t.after(() => stream.destroy())
+  const response = await new Promise<IncomingMessage>((resolve, reject) => stream.on("response", resolve).on("error", reject))
+  assert.equal(response.statusCode, 200)
+  let buffer = ""
+  response.setEncoding("utf8").on("error", () => {}).on("data", (chunk: string) => {
+    buffer += chunk
+    for (let split = buffer.indexOf("\n\n"); split !== -1; split = buffer.indexOf("\n\n")) {
+      const line = buffer.slice(0, split).split("\n").find(item => item.startsWith("data: "))
+      buffer = buffer.slice(split + 2)
+      if (line) frames.push(JSON.parse(line.slice(6)))
+    }
+  })
+  /** Every signal the stream sent since the last call, once it has had time to send them. */
+  const signals = async (wake = true) => {
+    // The viewer's stream is woken by their own changes, and otherwise by the watcher's poll, which this stands in for.
+    if (wake) store["notifyUserSessions"](teammate.id)
+    await new Promise(resolve => setTimeout(resolve, 150))
+    return frames.splice(0)
+  }
+  const list = async () => ((await guest("GET", null)).json() as { sessions: Session[] }).sessions
+  const row = async () => (await list()).find(session => session.id === id)
+  const named = async () => (await app.inject({ method: "GET", url: `/api/sessions?ids=${id},${mine.id}`, headers: { authorization: `Bearer ${token}` } }))
+    .json() as { partial: boolean; sessions: Session[] }
+
+  assert.deepEqual(await signals(false), [{ changed: "all" }])
+  assert.deepEqual((await list()).map(session => session.id), [mine.id], "the teammate's session is not listed before this person joins it")
+
+  // The session becomes shared with this person while their page is open: they reply in its Slack thread.
+  await send(reply("1700.150", "from Slack"))
+  const joined = await signals()
+  assert.ok(joined.length > 0, "joining a session is signalled")
+  assert.ok(joined.every(frame => frame.changed === "all" && !frame.added && !frame.removed), JSON.stringify(joined))
+  assert.equal((await row())?.sharedBy, "a teammate")
+
+  // It changes. The stream speaks for this person's own rows, so the shared one is never named: the whole list is read.
+  await store.updateSession(id, { title: "Renamed by its owner" })
+  const renamed = await signals()
+  assert.ok(renamed.length > 0, "a change to a joined session is signalled")
+  assert.ok(renamed.every(frame => frame.changed === "all"), JSON.stringify(renamed))
+  assert.equal((await row())?.title, "Renamed by its owner")
+  // A request for rows by id answers with this person's own rows only, so a page must not ask it for a shared one.
+  assert.deepEqual([(await named()).partial, (await named()).sessions.map(session => session.id)], [true, [mine.id]])
+
+  // Its pull request merges, which does not touch the session's own `updatedAt`.
+  await store.upsertSessionPullRequest({ repository: "o/r", prNumber: 7, sessionId: id, branch: "task", headSha: "a".repeat(40), status: "open" })
+  const opened = await signals()
+  await store.updateSessionPullRequest("o/r", 7, { status: "merged" })
+  const merged = await signals()
+  assert.deepEqual((await row())?.pullRequests?.map(pr => pr.status), ["merged"])
+  assert.ok(opened.length > 0 && merged.length > 0, `a joined session's pull request is signalled: ${JSON.stringify([opened, merged])}`)
+  assert.ok([...opened, ...merged].every(frame => frame.changed === "all"))
+
+  // This person's own row is still named, alone.
+  await store.updateSession(mine.id, { title: "Mine, renamed" })
+  assert.deepEqual(await signals(false), [{ changed: [mine.id] }])
+
+  // The shared session goes away.
+  await store.deleteSession(id)
+  const removed = await signals()
+  assert.ok(removed.length > 0, "a joined session that is gone is signalled")
+  assert.ok(removed.every(frame => frame.changed === "all" && !frame.removed), JSON.stringify(removed))
+  assert.deepEqual((await list()).map(session => session.id), [mine.id])
 })

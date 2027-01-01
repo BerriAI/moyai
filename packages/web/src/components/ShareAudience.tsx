@@ -2,6 +2,7 @@ import React from "react"
 import { Building2, Check, ChevronDown, Lock, UserRound, Users } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
 import { MenuTrigger } from "./MenuTrigger"
+import { PageBehind } from "./PageBehind"
 import { useQuery } from "@tanstack/react-query"
 import type { SharingGroups } from "@moyai/shared"
 import { api } from "../v2-api"
@@ -79,6 +80,7 @@ export function ShareAudience({ value, onChange, onTeamsClosed, help, people, me
                 <span className="share-check"><DropdownMenu.ItemIndicator><Check size={16} aria-hidden /></DropdownMenu.ItemIndicator></span>{option.label}
               </DropdownMenu.RadioItem>)}
             </DropdownMenu.RadioGroup>
+            <PageBehind scrim />
           </DropdownMenu.Content></DropdownMenu.Portal>
         </DropdownMenu.Root>
         <p role="status">{help[value.kind]}</p>
@@ -109,6 +111,7 @@ function TeamPicker({ ids, groups, loading, disabled, onChange, onClosed }: {
         <span className="share-box" aria-hidden><Check size={13} strokeWidth={3} /></span>{team.name}
       </DropdownMenu.CheckboxItem>)}
       {!teams.length && <p>{loading ? "Loading your teams…" : "You’re not in any teams."}</p>}
+      <PageBehind scrim />
     </DropdownMenu.Content></DropdownMenu.Portal>
   </DropdownMenu.Root>
 }

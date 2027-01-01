@@ -1,6 +1,7 @@
 import React from "react"
 import { DropdownMenu, Tabs } from "radix-ui"
 import { MenuTrigger } from "./MenuTrigger"
+import { PageBehind } from "./PageBehind"
 import { BarChart3, Check, Minus, MoreHorizontal, Plus, ShieldCheck, Tag, Users, UsersRound } from "lucide-react"
 import { BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS, PERMISSIONS, PERMISSION_GROUPS, isBuiltInRole, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type Permission, type RoleView, type SessionProfiles, type SsoSettingsView, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -496,6 +497,7 @@ function RolesSettings({ canManage, canSeeUsers, held, onOpenUsersForRole, onPer
                         <DropdownMenu.Separator className="settings-menu-separator" />
                         <DropdownMenu.Item className="settings-menu-item settings-menu-danger" onSelect={() => setDialog({ kind: "remove", role })}>Remove role</DropdownMenu.Item>
                       </>}
+                      <PageBehind scrim />
                     </DropdownMenu.Content>
                   </DropdownMenu.Portal>
                 </DropdownMenu.Root>}
@@ -744,6 +746,7 @@ function UsersSettings({ currentUserId, passwordAccounts, canManageUsers, canMan
                   </DropdownMenu.Item>
                   <DropdownMenu.Separator className="settings-menu-separator" />
                   <DropdownMenu.Item className="settings-menu-item settings-menu-danger" onSelect={() => setDialog({ kind: "remove", user })}>Remove user</DropdownMenu.Item>
+                  <PageBehind scrim />
                 </DropdownMenu.Content>
               </DropdownMenu.Portal>
             </DropdownMenu.Root>}

@@ -57,6 +57,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - On small screens the closed menu draws no session rows. Opening it draws the first screenful at once and the rest right after.
 - Opening or closing the menu on a small screen leaves the page behind it alone: the app around the menu does not render again and the page's elements are not restyled, however long the transcript is.
 - Nothing behind the open menu can be tapped, including alerts that float over the page. A tap outside the menu closes it.
+- A dialog or an actions menu that opens over a page leaves that page alone in the same way: the page's elements are not restyled as it opens or closes, however long the conversation is. The page behind still cannot be clicked, hovered or scrolled, stays hidden from assistive technology, and a press outside a menu closes it.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - A button, link, summary, menu item or board card shows a pressed tint on the frame after a finger lands on it, without waiting for the finger to lift or for the result. Inside a list that can scroll it waits 40 ms, a touch that becomes a scroll in that time never shows it, and one that becomes a scroll later clears it at once. A quick tap keeps the tint for at least 100 ms. A mouse keeps hover.
 - Opening or closing the details card over a long conversation changes only the card: the workspace around it keeps its own position, so the conversation under it is not painted again from scratch.

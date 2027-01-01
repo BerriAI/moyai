@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import test from "node:test"
 import React, { act } from "react"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import type { SessionGoal } from "@moyai/shared"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {

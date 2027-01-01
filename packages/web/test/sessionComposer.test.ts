@@ -8,7 +8,7 @@ import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import { ComposerDraft, useComposerDrafts } from "../src/components/composerDraft"
 import type { KanbanBoard } from "../src/components/KanbanBoard"
 import type { PersonalSessionDefaults } from "../src/components/PersonalSessionDefaults"
@@ -329,7 +329,7 @@ test("opening and closing the phone menu leaves the page behind it alone", async
   assert.ok(drawer())
   // The dialog turns pointer events off on body, which everything inherits. The page is marked to keep its own value.
   assert.equal(window.document.body.style.pointerEvents, "none")
-  assert.ok(page.classList.contains("behind-menu"))
+  assert.ok(page.classList.contains("behind-modal"))
   // The mark must outlast body's change on the way out, or the whole page would be restyled once more.
   const bodyWhenUnmarked: string[] = []
   const remove = page.classList.remove.bind(page.classList)
@@ -337,11 +337,12 @@ test("opening and closing the phone menu leaves the page behind it alone", async
   await act(() => menu.closeMobileMenu())
   assert.equal(drawer(), null)
   assert.deepEqual(bodyWhenUnmarked, [""])
-  assert.equal(page.classList.contains("behind-menu"), false)
+  assert.equal(page.classList.contains("behind-modal"), false)
 
+  const shared = readFileSync(new URL("../src/components/management.css", import.meta.url), "utf8")
+  assert.match(shared, /^#root\.behind-modal \{ pointer-events: auto; \}$/m, "the marked page keeps its pointer events")
+  assert.match(shared, /^#root\.behind-modal :is\(\.app-alerts, \.action-toast\) \{ pointer-events: none; \}$/m, "alerts stack above the scrim, so they are turned off by name")
   const css = readFileSync(new URL("../src/components/sidebar.css", import.meta.url), "utf8")
-  assert.match(css, /#root\.behind-menu \{ pointer-events: auto; \}/, "the marked page keeps its pointer events")
-  assert.match(css, /#root\.behind-menu :is\(\.app-alerts, \.action-toast\) \{ pointer-events: none; \}/, "alerts stack above the scrim, so they are turned off by name")
   assert.match(css, /\.mobile-sidebar \{[^}]*pointer-events: auto;/, "the menu does not inherit body's value either")
 })
 
