@@ -73,6 +73,9 @@ export async function* runTurn(
     if (before.blocked) throw blockedBy("Turn", before)
     const { prompt, instructions } = before.payload ?? {}
     if (typeof prompt !== "string" || !prompt.trim()) throw new Error("Turn blocked by its hooks: they left no prompt")
+    if (instructions !== undefined && !(Array.isArray(instructions) && instructions.every(line => typeof line === "string"))) {
+      throw new Error("Turn blocked by its hooks: instructions must be a list of strings")
+    }
     const allowTool = async (tool: ToolPayload) => hasToolPolicy() && !(await hooks.runBefore("tool", tool)).blocked
     const turn = { ...options, prompt: [...(instructions ?? []), prompt].filter(Boolean).join("\n\n") }
     for await (const event of harnessTurn(harness, turn, gateway, allowTool)) {
@@ -190,7 +193,8 @@ async function* harnessTurn(
       ...(rawInput != null && { input: rawInput }),
     }
     tools.set(toolCallId, tool)
-    return { ...tool }
+    // A deep copy, so a hook that edits the input cannot change what the next hook run is shown.
+    return structuredClone(tool)
   }
 
   const connection = client({ name: "moyai-core" })
@@ -202,7 +206,8 @@ async function* harnessTurn(
     // Core has no sandbox, so nothing is allowed unless a before("tool") hook is there to decide.
     .onRequest(methods.client.session.requestPermission, async ({ params }): Promise<RequestPermissionResponse> => {
       // The request may carry only the id of a call an earlier update described, so the hook gets both.
-      const allowed = await allowTool(describeTool(params.toolCall))
+      // A turn that was stopped while the hooks were deciding allows nothing.
+      const allowed = await allowTool(describeTool(params.toolCall)) && !stopped
       // One-time answers only: a remembered "always" would let later calls skip the hooks. Without one the request is cancelled.
       const option = params.options.find(candidate => candidate.kind === (allowed ? "allow_once" : "reject_once"))
       return { outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" } }
