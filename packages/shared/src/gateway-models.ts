@@ -21,18 +21,31 @@ export const gatewayProviderInput = z.object({
 }).strict()
 export type GatewayProviderInput = z.infer<typeof gatewayProviderInput>
 
-/** A model served through a saved provider. `name` is what people pick; `model` is the provider's own id. */
+/**
+ * A model to add under a provider. `provider` is the LiteLLM provider id. `credential` picks
+ * one of its saved keys; without it the gateway's existing key for that provider is used.
+ */
 export const gatewayModelInput = z.object({
   name: label,
-  provider: gatewayProviderInput.shape.name,
+  provider: providerType,
+  credential: gatewayProviderInput.shape.name.optional(),
   model: label,
 }).strict()
 export type GatewayModelInput = z.infer<typeof gatewayModelInput>
 
+export interface GatewayProviderType {
+  id: string
+  label: string
+}
+
+/** One provider on the gateway, with the keys saved for it. */
 export interface GatewayProviderView {
-  name: string
-  provider: string
-  apiBase?: string
+  type: string
+  label: string
+  /** Keys saved as gateway credentials. Empty when the provider only comes from existing models. */
+  credentials: Array<{ name: string; apiBase?: string }>
+  /** True when models can be added: a key is saved, or an existing model's key can be reused. */
+  canAddModels: boolean
 }
 
 export interface GatewayModelView {
@@ -40,8 +53,10 @@ export interface GatewayModelView {
   name: string
   /** The model the gateway calls, for example `openai/gpt-4o`. */
   target: string
-  /** The saved provider this model uses, when it uses one. */
-  provider?: string
+  /** LiteLLM provider id, empty when the gateway does not say. */
+  type: string
+  /** The saved key this model uses, when it uses one. */
+  credential?: string
   /** False for models defined in the gateway's config file, which only that file can change. */
   editable: boolean
 }
@@ -49,10 +64,17 @@ export interface GatewayModelView {
 export interface GatewayModelsView {
   models: GatewayModelView[]
   providers: GatewayProviderView[]
+  /** Every provider the gateway supports, for the add-provider picker. */
+  providerTypes: GatewayProviderType[]
 }
 
-/** Common providers offered as suggestions. Any LiteLLM provider id can be typed. */
-export const GATEWAY_PROVIDER_TYPES: ReadonlyArray<{ id: string; label: string }> = [
+export interface GatewayModelCatalogView {
+  /** Model ids the gateway knows for a provider, without the provider prefix. */
+  models: string[]
+}
+
+/** Used when the gateway does not publish its provider list. Any LiteLLM provider id can be typed. */
+export const GATEWAY_PROVIDER_TYPES: ReadonlyArray<GatewayProviderType> = [
   { id: "openai", label: "OpenAI" },
   { id: "anthropic", label: "Anthropic" },
   { id: "azure", label: "Azure OpenAI" },

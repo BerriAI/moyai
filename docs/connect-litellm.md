@@ -14,10 +14,11 @@ To set the gateway at install time instead, set `gateway.apiBase` (`--gateway-ur
 
 ## Add providers and models from Moyai
 
-A LiteLLM admin can add providers and models without opening the LiteLLM dashboard. Open **Settings → AI Gateway → Models & providers**:
+A LiteLLM admin can add providers and models without opening the LiteLLM dashboard. Open **Settings → AI Gateway → Models & providers**. It lists every provider already on the gateway, with its logo, saved keys and models.
 
 1. Choose **Add provider**, pick the provider and paste its API key. Moyai sends the key to LiteLLM, which stores it as a credential. Moyai does not keep it or show it again.
-2. Choose **Add model**, pick the provider and enter the provider's model ID, for example `gpt-4o`. Use `*` to serve every model from that provider. The model is ready to pick in new sessions.
+2. Pick the models to turn on from the gateway's own model list for that provider, or choose **All models** to serve every model from it. You can also type a model ID that is not in the list. The models are ready to pick in new sessions.
+3. To add models to a provider that is already on the gateway, choose **Add models** next to it. If the provider only comes from the LiteLLM config file, LiteLLM saves that provider's existing key as a credential for the new models. The key never reaches Moyai.
 
 Every change is made with your own gateway access, so you need the LiteLLM Proxy Admin role, and LiteLLM needs a database with `store_model_in_db: true`. It works when people sign in with a password and a personal virtual key, or with token exchange. Models defined in the LiteLLM config file are listed but can only be changed in that file.
 

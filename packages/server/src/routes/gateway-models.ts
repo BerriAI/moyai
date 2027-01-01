@@ -8,7 +8,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
 import { gatewayPermissions } from "../gateway/management.js"
 import {
-  createModel, createProvider, deleteModel, deleteProvider, listGatewayModels, ModelManagementError,
+  createModel, createProvider, deleteModel, deleteProvider, listGatewayModels, listModelCatalog, ModelManagementError,
 } from "../gateway/model-management.js"
 import { setHttpErrorDetail } from "../telemetry.js"
 
@@ -50,6 +50,13 @@ export function registerGatewayModels(app: FastifyInstance, config: AppConfig, g
 
   app.get(root + "models", (request, reply) => admin(request, reply, listGatewayModels))
 
+  // The gateway's own list of models for one provider, so nobody has to type model ids from memory.
+  app.get(root + "model-catalog", (request, reply) => {
+    const query = z.object({ provider: gatewayModelInput.shape.provider }).safeParse(request.query)
+    if (!query.success) return reply.code(400).send({ error: "Unknown provider." })
+    return admin(request, reply, (send, signal) => listModelCatalog(send, query.data.provider, signal))
+  })
+
   app.post(root + "providers", (request, reply) => {
     const body = gatewayProviderInput.safeParse(request.body)
     if (!body.success) return reply.code(400).send({ error: "Enter a name without spaces, a provider and its API key." })
@@ -70,7 +77,7 @@ export function registerGatewayModels(app: FastifyInstance, config: AppConfig, g
 
   app.post(root + "models", (request, reply) => {
     const body = gatewayModelInput.safeParse(request.body)
-    if (!body.success) return reply.code(400).send({ error: "Enter a model name, pick a provider and enter the provider’s model ID." })
+    if (!body.success) return reply.code(400).send({ error: "Pick a provider and a model." })
     return admin(request, reply, async (send, signal) => {
       await createModel(send, body.data, signal)
       gateway.forgetModelCatalogs()

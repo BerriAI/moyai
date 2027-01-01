@@ -1,6 +1,6 @@
 import type {
   Approval,
-  GatewayModelInput, GatewayModelsView, GatewayProviderInput,
+  GatewayModelCatalogView, GatewayModelInput, GatewayModelsView, GatewayProviderInput,
   RoleInputBody,
   RoleView,
   Automation,
@@ -641,6 +641,8 @@ export const api = {
   saveConnectorOAuthClient: (serverId: string, client: { clientId: string; clientSecret: string }) =>
     req<{ saved: true }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/oauth-client`, { method: "PUT", body: JSON.stringify(client) }),
   gatewayModels: () => req<GatewayModelsView>("/api/integrations/gateway-models"),
+  gatewayModelCatalog: (provider: string) =>
+    req<GatewayModelCatalogView>(`/api/integrations/gateway-model-catalog?provider=${encodeURIComponent(provider)}`),
   addGatewayProvider: (body: GatewayProviderInput) =>
     req<{ saved: true }>("/api/integrations/gateway-providers", { method: "POST", body: JSON.stringify(body) }),
   removeGatewayProvider: (name: string) =>
