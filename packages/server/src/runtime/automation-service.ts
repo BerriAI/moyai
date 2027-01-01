@@ -13,6 +13,7 @@ import { resolveSessionDefaults } from "../session-defaults.js"
 import { BotPolicy } from "./bot-policy.js"
 import { groupIdsOf, sharedWithGroups, shareRefusal, type GroupIds } from "./sharing-groups.js"
 import { titleLine } from "./tasks.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
 
 const NOT_LENT = "This automation runs with someone else’s bot, and that bot isn’t set up for others to change its work. Its owner can allow it by choosing the bot’s connectors and setting its GitHub to the Moyai GitHub App. To run this with your own access, choose Moyai or one of your bots under Run with."
 
@@ -299,7 +300,7 @@ export class AutomationService {
       throw serviceError(400, "Only you can use an incognito bot, so its automations can’t be shared.")
     }
     // The outcome rewrites this automation's instructions, which must stay its owner's.
-    if ((await this.store.listOutcomes(auto.ownerId)).some((outcome) => outcome.automationId === auto.id)) {
+    if ((await outcomeStore(this.store).listOutcomes(auto.ownerId)).some((outcome) => outcome.automationId === auto.id)) {
       throw serviceError(400, "This automation belongs to a bot’s outcome and can’t be shared.")
     }
   }
