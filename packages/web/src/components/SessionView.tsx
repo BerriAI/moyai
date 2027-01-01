@@ -438,8 +438,9 @@ export function SessionView({
   const talk = speech.talk === undefined && !call?.on ? undefined : call
   const [missing, setMissing] = React.useState<"talk" | "dictation" | null>(null)
   const talkUnavailable = speech.talk || talk?.on ? undefined : () => setMissing("talk")
-  // On a phone the call starts from the composer, so the top row has no button for it.
-  const talkButton = talk && !phone && <TalkButton talk={talk} onUnavailable={talkUnavailable} />
+  // On a phone the call starts from the composer. The top row shows the button only while a call is up,
+  // so it can be ended from a panel that covers the composer.
+  const talkButton = talk && (!phone || talk.on) && <TalkButton talk={talk} onUnavailable={talkUnavailable} />
 
   // The words always go into the composer first, after whatever is there. Stop leaves them to edit. Send then sends
   // them, and a send that fails finds them still in the composer, as a typed one would.
@@ -504,8 +505,10 @@ export function SessionView({
     && (item.event.payload.source as { kind?: string } | undefined)?.kind === "teams")
   const sharedInTeams = useChatSharing("teams", startedInTeams && !slackDestination ? session?.id : undefined)
   const chatDestination = slackDestination ?? (sharedInTeams ? "the Teams conversation" : undefined)
-  // With nothing to send, the phone composer offers a call where Send sits. Typing or attaching brings Send back.
-  const talkTakesSend = phone && !shared && talk && !talk.on && !dictation.on && !prompt.trim() && !uploads.hasFiles && !submitting && !awaitingModels
+  // With nothing to send, the phone composer offers a call where Send sits. Typing or attaching brings Send back,
+  // unless Send is not offered at all, as while a turn runs on a server that cannot queue.
+  const talkTakesSend = phone && !shared && talk && !talk.on && !dictation.on && !submitting && !awaitingModels
+    && (!controls.send.visible || (!prompt.trim() && !uploads.hasFiles))
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}
