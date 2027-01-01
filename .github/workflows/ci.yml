@@ -83,6 +83,8 @@ jobs:
             npm run typecheck --workspace "@moyai/$workspace"
           done
       - run: npm run build
+      - name: Check that @moyai/core exports match the committed snapshot
+        run: npm run api:check
       - name: Run a harness turn through npm run moyai
         run: npm run test:e2e
       - name: Run the same turns from the installed npm package
