@@ -682,7 +682,7 @@ export function SessionView({
       {!incognito && talkInvite}
       <div className="home-content" data-talking={talk?.on || undefined}>
         {talk?.on ? <TalkStage talk={talk} size="large" /> : incognito ? <IncognitoIntro mode={incognito} /> : <h1>What are we building?</h1>}
-        {phone && !incognito && <HomeActivity sessions={sessions} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
+        {phone && !incognito && <HomeActivity sessions={sessions} slack={slack} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
         <div className="home-prompt">{composer}</div>
         <div>
           <div className="session-access">

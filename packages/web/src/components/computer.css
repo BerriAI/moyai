@@ -52,7 +52,9 @@
 .computer-captures :is(img, video) { max-height: 78dvh; max-width: 92vw; }
 @container conversation (width < 780px) {
   .computer-panel { border: 0; }
-  .workspace > .chat:has(~ .computer-panel), .computer-panel .computer-expand { display: none; }
+  .workspace > .computer-panel { grid-area: 1 / 1; z-index: 1; }
+  .workspace > .chat:has(~ .computer-panel) { display: var(--chat-covered); content-visibility: hidden; }
+  .computer-panel .computer-expand { display: none; }
 }
 @media (pointer: coarse), (max-width: 720px) {
   .computer-toolbar { padding-block: 0; }

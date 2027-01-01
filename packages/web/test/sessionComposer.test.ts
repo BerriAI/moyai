@@ -19,23 +19,43 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
 }
 
-// A cached query is dropped by a five-minute timer, which must not keep a finished test file running.
+// A cached query is dropped by a five-minute timer, which must not keep a finished test file running. Until it
+// fires the timer also holds its query, and through it the test's window, so each test starts by dropping the
+// timers the one before it left.
+const pendingQueryTimers = new Set<NodeJS.Timeout>()
 const queryTimers = {
-  setTimeout: (run: () => void, delay?: number) => setTimeout(run, delay).unref(), clearTimeout: (id?: NodeJS.Timeout) => clearTimeout(id),
+  setTimeout: (run: () => void, delay?: number) => {
+    const id = setTimeout(() => { pendingQueryTimers.delete(id); run() }, delay).unref()
+    pendingQueryTimers.add(id)
+    return id
+  },
+  clearTimeout: (id?: NodeJS.Timeout) => { if (id) pendingQueryTimers.delete(id); clearTimeout(id) },
   setInterval: (run: () => void, delay?: number) => setInterval(run, delay), clearInterval: (id?: NodeJS.Timeout) => clearInterval(id),
 }
 
+test.beforeEach(() => {
+  for (const id of pendingQueryTimers) clearTimeout(id)
+  pendingQueryTimers.clear()
+})
+
 // The dev server behind a test's window, for a test that asks which modules were loaded.
 const testServers = new WeakMap<object, Awaited<ReturnType<typeof createServer>>>()
+
+// The test runner keeps every hook until the file ends, and a hook holds everything in the function it was written
+// in. Written inside sessionView, this one kept each test's window, dev server and loaded modules for the whole
+// run. Here it holds only the list, which it empties.
+function closeAfter(t: TestContext, cleanup: (() => unknown | Promise<unknown>)[]) {
+  t.after(async () => {
+    for (const close of cleanup.splice(0).reverse()) await close()
+  })
+}
 
 async function sessionView(t: TestContext, initialPath = "/", phone = false, transcriptLoaded = true) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   // The app reads the phone width once, as it loads.
   if (phone) Object.assign(window, { matchMedia: (query: string) => ({ matches: query === "(max-width: 720px)", addEventListener() {}, removeEventListener() {} }) })
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
-  t.after(async () => {
-    for (const close of cleanup.reverse()) await close()
-  })
+  closeAfter(t, cleanup)
   const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, CustomEvent: window.CustomEvent,
     Element: window.Element, HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
     Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver, FormData: window.FormData,
@@ -50,7 +70,12 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false, tra
   }
   window.HTMLElement.prototype.scrollIntoView = () => {}
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
-  cleanup.push(() => server.close())
+  cleanup.push(async () => {
+    await server.close()
+    // The Tailwind plugin keeps every dev server it was given, so a closed one is never freed. Drop the code it
+    // transformed, which is most of what it holds.
+    for (const environment of Object.values(server.environments)) environment.moduleGraph.invalidateAll()
+  })
   testServers.set(window, server)
   const { SessionView, loadTranscript, preloadPromptInput } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
@@ -616,6 +641,142 @@ test("an attachment chip opens rendered Markdown and switches to the source", as
   assert.ok(container.querySelector(".artifact-panel-slot:not([hidden]) .artifact-panel"))
 })
 
+test("a shared video fetches nothing until it is within a screen of the view, and taking its size moves no one's place", async t => {
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const near: { node: Element; options?: IntersectionObserverInit; notify: (entries: object[]) => void }[] = []
+  const sized: { node: Element; notify: () => void; watching: boolean }[] = []
+  Object.assign(globalThis, {
+    ResizeObserver: class {
+      private entries: typeof sized = []
+      constructor(private notify: () => void) {}
+      observe(node: Element) { const entry = { node, notify: this.notify, watching: true }; this.entries.push(entry); sized.push(entry) }
+      disconnect() { for (const entry of this.entries) entry.watching = false }
+    },
+    IntersectionObserver: class {
+      constructor(private notify: (entries: object[]) => void, private options?: IntersectionObserverInit) {}
+      observe(node: Element) { near.push({ node, options: this.options, notify: this.notify }) }
+      disconnect() {}
+    },
+  })
+  t.after(() => { Reflect.deleteProperty(globalThis, "ResizeObserver"); Reflect.deleteProperty(globalThis, "IntersectionObserver") })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "shared-video", userId: "alex", title: "Demo", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const files = Array.from({ length: 8 }, () => ({ name: `${crypto.randomUUID()}.mp4`, kind: "video", mimeType: "video/mp4", size: 2048, filename: "demo.mp4" }))
+  const events: SessionEvent[] = [
+    ...files.map((file, index): SessionEvent => ({ id: `shown-${index}`, sessionId: session.id, runId: "run", seq: index + 1, createdAt: now, kind: "shared_file", payload: file })),
+    { id: "answer", sessionId: session.id, runId: "run", seq: 9, createdAt: now, kind: "assistant_message", payload: { text: "Here they are." } },
+  ]
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot() })
+  const videos = [...container.querySelectorAll<HTMLVideoElement>(".transcript video")]
+  assert.deepEqual(videos.map(video => video.getAttribute("src")), files.map(file => `/api/sessions/shared-video/media/${file.name}`))
+  assert.deepEqual(videos.map(video => video.getAttribute("preload")), files.map(() => "none"))
+  const region = container.querySelector<HTMLElement>(".transcript")!
+  region.getBoundingClientRect = () => ({ top: 0 }) as DOMRect
+  // A region 400px tall over 1300px of conversation rests on the latest message at 900.
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 400 })
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  let top = 0
+  Object.defineProperty(region, "scrollTop", { configurable: true, get: () => top,
+    set: (value: number) => { top = Math.max(0, Math.min(value, region.scrollHeight - region.clientHeight)) } })
+  const scrollTo = async (top: number) => {
+    region.scrollTop = top
+    await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
+  }
+  /** Brings a video near at one height, then gives it its real size at another. */
+  const load = async (video: HTMLVideoElement, top: number, before: number, after: number, arrive = async () => {}) => {
+    let box = { top, height: before }
+    video.getBoundingClientRect = () => box as DOMRect
+    // The conversation scrolls inside its own region, so nearness is judged against that region, a screen either way.
+    const watch = near.find(entry => entry.node === video)!
+    assert.equal(watch.options?.root, region)
+    assert.equal(watch.options?.rootMargin, "100% 0px")
+    await act(async () => watch.notify([{ isIntersecting: false }]))
+    assert.equal(video.getAttribute("preload"), "none")
+    await act(async () => watch.notify([{ isIntersecting: true }]))
+    assert.equal(video.getAttribute("preload"), "metadata")
+    const size = sized.find(entry => entry.node === video)!
+    await act(async () => size.notify())
+    await arrive()
+    Object.defineProperty(video, "readyState", { configurable: true, value: 1 })
+    box = { top, height: after }
+    await act(async () => size.notify())
+    return size
+  }
+
+  // The view starts out resting on the latest message.
+  await scrollTo(900)
+  // A video that cannot be played gives way to a short notice. Above a reader, the view follows by what that took away.
+  await scrollTo(500)
+  videos[6].closest("figure")!.getBoundingClientRect = () => ({ top: -300, height: 250 }) as DOMRect
+  window.HTMLSpanElement.prototype.getBoundingClientRect = () => ({ top: -300, height: 20 }) as DOMRect
+  await act(async () => { videos[6].dispatchEvent(new window.Event("error")) })
+  Reflect.deleteProperty(window.HTMLSpanElement.prototype, "getBoundingClientRect")
+  assert.match(container.querySelector(".transcript-body")!.textContent!, /Video unavailable/)
+  assert.equal(region.scrollTop, 270)
+  // Above a reader who has scrolled up, the view follows by as much as the video grew, since this page has no
+  // scroll anchoring of its own. It is told once.
+  await scrollTo(100)
+  const first = await load(videos[0], -300, 150, 205)
+  assert.equal(region.scrollTop, 155)
+  assert.equal(first.watching, false)
+  // A reader a little above the end is still reading, even when a shorter video brings the end within reach.
+  await scrollTo(800)
+  await load(videos[1], -300, 150, 115, async () => { Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1210 }) })
+  assert.equal(region.scrollTop, 765)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  // On screen it moves nothing above the reader, and neither does one that reaches into the view from above.
+  await load(videos[2], 40, 150, 260)
+  assert.equal(region.scrollTop, 765)
+  await load(videos[7], -100, 150, 205)
+  assert.equal(region.scrollTop, 765)
+  // Its size can arrive while the conversation is hidden. The place is kept when it is drawn again.
+  await scrollTo(300)
+  const hidden = await load(videos[3], -300, 150, 0)
+  assert.equal(region.scrollTop, 300)
+  assert.equal(hidden.watching, true)
+  videos[3].getBoundingClientRect = () => ({ top: -300, height: 205 }) as DOMRect
+  await act(async () => hidden.notify())
+  assert.equal(region.scrollTop, 355)
+  // A view resting on the latest message stays there, whichever way the video changed.
+  await scrollTo(900)
+  region.scrollTop = 700
+  await load(videos[4], -300, 150, 60)
+  assert.equal(region.scrollTop, 900)
+  // That holds for a video first measured while hidden, whose earlier height is not known.
+  region.scrollTop = 700
+  await load(videos[5], -300, 0, 205)
+  assert.equal(region.scrollTop, 900)
+  // A video on screen is followed the moment its size arrives, ahead of any scroll event, unless the conversation is hidden.
+  region.scrollTop = 700
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 900)
+  // The page can grow under a resting view before a scroll event on its way is read. The view is short of the
+  // end then, but no higher than it was put, so the reader has not moved up and it is still followed.
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1355 })
+  await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 955)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  // A scroll event from a hidden conversation, which has no height, says nothing about where the reader is.
+  await scrollTo(300)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 0 })
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 0 })
+  await scrollTo(0)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 400 })
+  region.scrollTop = 300
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 300)
+  await scrollTo(900)
+  region.scrollTop = 700
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 0 })
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 700)
+})
+
 test("artifact links in the conversation open the viewer beside it", async t => {
   const [own, other] = [crypto.randomUUID(), crypto.randomUUID()]
   t.mock.method(globalThis, "fetch", async (input: string) => {
@@ -658,6 +819,66 @@ test("artifact links in the conversation open the viewer beside it", async t => 
   assert.equal(await click("theirs"), true)
   assert.equal(viewer(), "Other page")
 })
+
+test("new output follows a reader at the end and never pulls back one who has started up", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  const { createRoot } = await import("react-dom/client")
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "following", userId: "alex", title: "Following", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "running", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  const draw = (replies: number) => act(() => root.render(React.createElement(Transcript, {
+    session, sessions: [], approvals: [], harnesses: [], running: true,
+    timeline: createSessionTimeline(Array.from({ length: replies + 1 }, (_, index): SessionEvent => ({
+      id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+      kind: index ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))).snapshot(),
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  })))
+  await draw(3)
+  const transcript = host.querySelector<HTMLElement>(".transcript")!
+  // jsdom lays nothing out, so the test supplies the sizes: a 700px window, and 100px more for each new reply.
+  let height = 2000
+  let top = 1300
+  Object.defineProperties(transcript, {
+    scrollHeight: { get: () => height }, clientHeight: { value: 700 },
+    scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, height - 700) } },
+  })
+  const scrollTo = (value: number) => act(() => { top = value; transcript.dispatchEvent(new window.Event("scroll")) })
+  let replies = 3
+  const grow = () => { height += 100; return draw(++replies) }
+  const offered = () => Boolean(host.querySelector('[aria-label="Jump to latest message"]'))
+
+  await scrollTo(1300)
+  await grow()
+  assert.equal(top, 1400, "at the end, the view follows new output")
+  // A finger moving slowly has gone 5px by the time the page learns of it, far less than the reply grew.
+  await scrollTo(1395)
+  await grow()
+  assert.equal(top, 1395, "a reader who has started up is left where they are, however little they moved")
+  assert.equal(offered(), true)
+  // Coming back down short of the end is not coming back, nor is a resting finger wobbling there.
+  await scrollTo(1470)
+  await scrollTo(1471)
+  await grow()
+  assert.equal(top, 1471)
+  assert.equal(offered(), true)
+  // Reaching the end follows again.
+  await scrollTo(1600)
+  assert.equal(offered(), false)
+  await grow()
+  assert.equal(top, 1700)
+  // The page getting shorter moves a reader at the end up with it. That is not leaving.
+  height -= 60
+  await scrollTo(height - 700)
+  await grow()
+  assert.equal(top, height - 700, "a reader held at the end by a shorter page still follows")
+  await act(() => root.unmount())
+})
+
+
 
 test("a long conversation ends up with its whole history in order, after drawing the latest messages first", async t => {
   const { container, render, createSessionTimeline, Transcript } = await sessionView(t)
@@ -932,6 +1153,71 @@ test("opening a long conversation parses each finished reply once, reopening par
   await open([...asked, event(asked.length, "assistant_delta", "Writing [a capture](sandbox:/workspace/new.png) and more")], second)
   assert.equal(parses, replies + 2)
   await act(async () => second.unmount())
+})
+
+test("a long conversation's history arrives in a few growing steps, and so does history that lands while it is open", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  // Steps are sized by how long the page took over the last one. The test owns the clock, so the sizes below hold
+  // wherever it runs: every reading is a thousandth of a millisecond after the last, until the test makes it more.
+  let clock = 0, pace = 0.001
+  t.mock.method(performance, "now", () => clock += pace)
+  const { createRoot } = await import("react-dom/client")
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "history-steps", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 300 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  // How many messages are drawn after each time React changes the page.
+  let counts: number[] = []
+  const show = (shown: SessionEvent[]) => act(async () => root.render(React.createElement(React.Profiler, {
+    id: "transcript", onRender: () => { counts.push(host.querySelectorAll(".transcript .message").length) },
+  }, React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(shown).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))))
+  const drawn = () => [...host.querySelectorAll(".transcript .message")].map(message => Number(message.textContent!.match(/Message (\d+)\./)![1]))
+  // How many messages each of those changes added, since the last look.
+  let seen = 0
+  const steps = () => {
+    const added = counts.map((count, at) => count - (at ? counts[at - 1] : seen)).filter(Boolean)
+    seen = counts.at(-1) ?? seen
+    counts = []
+    return added
+  }
+  // Opening with only the latest part of the conversation known, as before its earlier history has been read.
+  await show(events.slice(200))
+  assert.deepEqual(drawn(), events.slice(200).map((_, index) => index + 201))
+  // Three rows first, then six, then twice as many each time up to a ceiling: a hundred rows in six steps, not seventeen.
+  assert.deepEqual(steps(), [3, 6, 12, 24, 24, 24, 7])
+  // The earlier history lands above what is drawn. It joins the steps, so it never arrives as one block.
+  // The row that was first is gone from the longer history, as a prompt is when Slack's copy of it takes its place.
+  const longer = events.filter((_, index) => index !== 200)
+  await show(longer)
+  assert.deepEqual(drawn(), longer.map(event => Number(event.id.slice(6)) + 1))
+  const arrived = steps()
+  assert.equal(arrived.reduce((sum, added) => sum + added, 0), 199)
+  assert.ok(Math.max(...arrived) <= 24, `a step added ${Math.max(...arrived)} rows at once`)
+  // A few rows above are drawn at once: steps are for history, not for every message.
+  await show([...Array.from({ length: 4 }, (_, index): SessionEvent => ({ ...events[0], id: `before-${index}`, seq: 0, payload: { text: `Message ${index - 3}.` } })), ...longer])
+  assert.deepEqual(steps(), [4])
+  await act(async () => root.unmount())
+  // A page that takes twice the time allowed over every step gets no larger steps than the six rows it started with.
+  pace = 120
+  seen = 0
+  const slow = createRoot(host)
+  await act(async () => slow.render(React.createElement(React.Profiler, {
+    id: "transcript", onRender: () => { counts.push(host.querySelectorAll(".transcript .message").length) },
+  }, React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(events.slice(0, 40)).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))))
+  assert.deepEqual(steps(), [3, 6, 6, 6, 6, 6, 6, 1])
+  await act(async () => slow.unmount())
 })
 
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {
