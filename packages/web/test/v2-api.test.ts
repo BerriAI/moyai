@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import test from "node:test"
+import test, { type TestContext } from "node:test"
 import { api, startBacklogTask } from "../src/v2-api"
 
 const draft = {
@@ -191,4 +191,39 @@ test("a row request names the rows it wants, and stops asking a server that answ
   assert.equal(fetch.mock.callCount(), 2)
   assert.deepEqual(await api.listSessionRows(["sess-1"]), { sessions: [] })
   assert.equal(fetch.mock.callCount(), 2)
+})
+
+function bootRequests(t: TestContext, requests: Record<string, { at: number; response: Promise<Response> }>) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const events: string[] = []
+  const page = { moyaiBoot: { requests }, dispatchEvent: (event: Event) => events.push(event.type) }
+  Object.defineProperty(globalThis, "window", { configurable: true, value: page })
+  t.after(() => previous ? Object.defineProperty(globalThis, "window", previous) : Reflect.deleteProperty(globalThis, "window"))
+  return events
+}
+
+test("a read the page already started is not sent again", async t => {
+  const list = { sessions: [], folders: [] }
+  bootRequests(t, { "/api/sessions": { at: Date.now(), response: Promise.resolve(Response.json(list)) } })
+  const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) => Response.json({ sessions: ["live"], folders: [] }))
+  assert.deepEqual(await api.listSessions(), list)
+  assert.equal(fetch.mock.callCount(), 0)
+  assert.deepEqual(await api.listSessions(), { sessions: ["live"], folders: [] })
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+test("an early answer is only reused for the same read, and never one from before sign-in", async t => {
+  const events = bootRequests(t, {
+    "/api/sessions": { at: Date.now(), response: Promise.resolve(Response.json({ error: "Not authenticated" }, { status: 401 })) },
+    "/api/sessions/sess-1": { at: Date.now(), response: Promise.resolve(Response.json({ session: { id: "early" } })) },
+  })
+  const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) => Response.json({ sessions: [], folders: [], ok: true }))
+  assert.deepEqual(await api.listSessions(), { sessions: [], folders: [], ok: true })
+  assert.deepEqual(events, [], "only a live 401 means the session ended")
+  await api.editSession("sess-1", { title: "Renamed" })
+  await api.getSession("sess-1", true)
+  assert.deepEqual(await api.getSession("sess-1"), { session: { id: "early" } })
+  assert.deepEqual(fetch.mock.calls.map(call => [call.arguments[0], call.arguments[1]?.method]), [
+    ["/api/sessions", undefined], ["/api/sessions/sess-1", "PATCH"], ["/api/sessions/sess-1?metadataOnly=true", undefined],
+  ])
 })

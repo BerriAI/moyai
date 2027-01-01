@@ -28,7 +28,7 @@ import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
 import { proxyMedia } from "./media-proxy.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
-import { mcpCreatePrefix, runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { mcpCreatePrefix, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { nextCheckIn } from "../runtime/session-wakes.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
@@ -131,22 +131,14 @@ export function registerSessionRoutes(
     })
   }
   // A working child says whether its parent is waiting on it: only a turn whose result wakes the parent counts.
-  // Only children that can report are looked up: a task by its one admitted turn, a plain child by its
-  // unfinished turns. A list without this is still worth sending.
+  // Only children that can report are looked up, all of them in one query: a sidebar with many working
+  // children is rebuilt on every change. A list without this is still worth sending.
   async function attachReports(sessions: Session[]): Promise<Session[]> {
-    return Promise.all(sessions.map(async session => {
-      if (!session.parentSessionId || !["running", "allocating", "checkpointing"].includes(session.status)) return session
-      if (session.botId && !session.taskKey) return session
-      const wakes = await Promise.resolve().then(async () => {
-        const admitted = session.taskKey ? await store.findRunByOperationKey(session.id, session.taskKey) : null
-        const runs = session.taskKey ? (admitted && !admitted.finishedAt ? [admitted] : []) : await store.listRuns(session.id, { unfinishedOnly: true })
-        for (const run of runs) {
-          if (await runWakesParent(store, session, run)) return true
-        }
-        return false
-      }).catch(() => false)
-      return wakes ? { ...session, wakesParent: true } : session
-    }))
+    const working = sessions.filter(session => session.parentSessionId
+      && ["running", "allocating", "checkpointing"].includes(session.status) && !(session.botId && !session.taskKey))
+    if (!working.length) return sessions
+    const waking = new Set(await Promise.resolve().then(() => store.sessionsWakingParent(working.map(session => session.id))).catch(() => []))
+    return sessions.map(session => waking.has(session.id) ? { ...session, wakesParent: true } : session)
   }
   // Name the owner, and leave out how they organize their own sidebar.
   async function sharedFields(session: Session): Promise<Partial<Session>> {
@@ -737,7 +729,7 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     const input = OpenSessionPullRequest.parse(request.body)
-    return reply.status(201).send(await orchestrator.openPullRequest(session, input))
+    return reply.status(201).send(await orchestrator.git.pullRequests.open(session, input))
   })
 
   app.post("/api/sessions/:id/messages", async (request, reply) => {

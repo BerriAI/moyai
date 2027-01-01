@@ -2,6 +2,8 @@
   "files": [],
   "references": [
     { "path": "packages/shared" },
+    { "path": "packages/core" },
+    { "path": "packages/durable" },
     { "path": "packages/runner" },
     { "path": "packages/server" }
   ]
