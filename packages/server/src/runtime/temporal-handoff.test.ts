@@ -627,36 +627,59 @@ it("a Stop fenced before admission is not mistaken for a runner disconnection", 
   assert.deepEqual(executions, [])
 })
 
-async function disposableTemporal(t: TestContext, ...options: string[]) {
+async function freePort() {
   const reserver = createHttpServer().listen(0, "127.0.0.1")
   await once(reserver, "listening")
   const { port } = reserver.address() as { port: number }
   await new Promise<void>((resolve, reject) => reserver.close(error => error ? reject(error) : resolve()))
-  const address = `127.0.0.1:${port}`
-  async function startTemporal() {
-    const binary = process.env.RUNNER_TEMP ? join(process.env.RUNNER_TEMP, "temporal") : "temporal"
-    const child = spawn(binary, ["server", "start-dev", "--headless", "--port", String(port), ...options], { stdio: "ignore" })
+  return port
+}
+
+// Starts a private Temporal dev server and returns it running. A port can only
+// be probed, not held, for the server: another process may take it between the
+// probe and the server's bind, and the dev server picks its internal ports the
+// same way. Both races end in an immediate exit, so a start that exits is
+// retried: on a fresh port before any client knows the address, on the same
+// port for a restart.
+async function disposableTemporal(t: TestContext, ...options: string[]) {
+  const binary = process.env.RUNNER_TEMP ? join(process.env.RUNNER_TEMP, "temporal") : "temporal"
+  async function attempt(port: number) {
+    const child = spawn(binary, ["server", "start-dev", "--headless", "--port", String(port), ...options], { stdio: ["ignore", "ignore", "pipe"] })
+    let stderr = ""
+    child.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-2_000) })
     const exited = once(child, "exit")
     const stop = () => { child.kill("SIGKILL"); return exited }
     t.after(stop)
-    await Promise.race([
+    const started = await Promise.race([
       until(async () => {
-        const connection = await Connection.connect({ address, connectTimeout: 200 }).catch(() => undefined)
+        const connection = await Connection.connect({ address: `127.0.0.1:${port}`, connectTimeout: 200 }).catch(() => undefined)
         if (connection) {
           await connection.close()
           return true
         }
       }, 8_000),
-      exited.then(result => assert.fail(`Temporal exited at startup: ${result}`)),
+      exited.then(() => false),
     ])
-    return stop
+    return started ? { stop } : { failure: `Temporal exited at startup: ${await exited}\n${stderr}` }
   }
-  return { address, startTemporal }
+  async function start(choosePort: () => number | Promise<number>) {
+    let failure = ""
+    for (let tries = 0; tries < 5; tries++) {
+      const port = await choosePort()
+      const result = await attempt(port)
+      if (result.stop) return { port, stop: result.stop }
+      failure = result.failure
+      await delay(100 * tries)
+    }
+    return assert.fail(failure)
+  }
+  const { port, stop: stopTemporal } = await start(freePort)
+  const startTemporal = async () => (await start(() => port)).stop
+  return { address: `127.0.0.1:${port}`, stopTemporal, startTemporal }
 }
 
 it("recovers the same allocating turn after its Temporal workflow is lost", { skip: !enabled, timeout: 60_000 }, async t => {
-  const { address, startTemporal } = await disposableTemporal(t)
-  const stopTemporal = await startTemporal()
+  const { address, stopTemporal, startTemporal } = await disposableTemporal(t)
   let freeCapacity!: () => void
   const capacity = new Promise<void>(resolve => { freeCapacity = resolve })
   t.after(() => freeCapacity())
@@ -841,8 +864,7 @@ it("replays a delivered Stop with the unsubmitted turn from a closed workflow", 
 })
 
 async function replaySignalRetryAfterContinueAsNew(t: TestContext, deduplicate: boolean, sequenceOnRetry = false) {
-  const { address, startTemporal } = await disposableTemporal(t, "--dynamic-config-value", "limit.historyCount.suggestContinueAsNew=20")
-  await startTemporal()
+  const { address } = await disposableTemporal(t, "--dynamic-config-value", "limit.historyCount.suggestContinueAsNew=20")
   const connection = await Connection.connect({ address })
   const native = await NativeConnection.connect({ address })
   const finishedFirst = gate()
@@ -946,8 +968,7 @@ it("replays a history that accepted a sequenced retry of a legacy signal before 
   t => replaySignalRetryAfterContinueAsNew(t, false, true))
 
 it("a running worker reconnects and executes turns after Temporal restarts", { skip: !enabled, timeout: 60_000 }, async t => {
-  const { address, startTemporal } = await disposableTemporal(t)
-  const stopTemporal = await startTemporal()
+  const { address, stopTemporal, startTemporal } = await disposableTemporal(t)
   const { store, client, replica, createTurn } = await fixture(t, false, false, false, undefined, address)
   const a = await replica()
   await stopTemporal()
