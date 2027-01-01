@@ -129,7 +129,7 @@ export const InstalledMoyaiPluginSchema = z.object({
   repoUrl: z.string().min(1),
   gitRef: z.string().nullable(),
   subpath: z.string().nullable(),
-  commitSha: z.string().regex(/^[0-9a-f]{40,64}$/),
+  commitSha: z.string().regex(/^[0-9a-f]{40}$/),
   installedBy: z.string().nullable(),
   installedAt: z.string(),
   updatedAt: z.string(),
