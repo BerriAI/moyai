@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto"
 import { after, before, describe, it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { AutomationSchema, type Bot, type Session } from "@moyai/shared"
+import pg from "pg"
 import { signSessionToken, type AuthUser } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
@@ -13,19 +14,35 @@ import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const notFound = { error: "Bot not found" }
-// New bots name their harness and model so a workspace default saved by another test cannot change them.
+// New bots name their harness and model, so the workspace default does not decide them.
 const settings = { harnessId: "codex", modelId: "selected-model" }
 
 type Method = "GET" | "POST" | "PATCH" | "PUT" | "DELETE"
 
+// A server on Postgres sweeps the whole database for abandoned runs when it starts, so it
+// gets a database of its own and never touches a run another test file left unfinished.
+async function ownDatabase() {
+  const admin = new pg.Pool({ connectionString: databaseUrl })
+  const database = `moyai_bots_${randomUUID().replaceAll("-", "")}`
+  await admin.query(`CREATE DATABASE "${database}"`)
+  const url = new URL(databaseUrl!)
+  url.pathname = `/${database}`
+  const drop = async () => {
+    try { await admin.query(`DROP DATABASE "${database}"`) } finally { await admin.end() }
+  }
+  return { store: new PostgresStore(url.toString()), drop }
+}
+
 async function serve(backend: string) {
   const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
+  const database = backend === "postgres" ? await ownDatabase() : undefined
   // No sandbox is available, so a started task fails as soon as it is dispatched.
-  const { app, store, close } = await createServer({
-    config, sandboxes: new WarmEndpointPoolProvider([]), store: backend === "postgres" ? new PostgresStore(databaseUrl!) : undefined,
-  })
+  const { app, store, close } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]), store: database?.store })
+    .catch(async error => {
+      await database?.drop().catch(() => {})
+      throw error
+    })
   const people: AuthUser[] = []
-  const automations: string[] = []
   const person = (name: string): AuthUser => {
     const id = `${name}-${randomUUID()}`
     people.push({ id, email: `${id}@example.test`, name, role: "member", teamId: null })
@@ -52,19 +69,11 @@ async function serve(backend: string) {
   const cleanup = async () => {
     try {
       await settled()
-      for (const id of automations) await store.deleteAutomation(id)
-      for (const as of people) {
-        const sessions = await sessionsOf(as)
-        // Tasks before the chats they report to.
-        for (const session of sessions.filter(row => row.parentSessionId)) await store.deleteSession(session.id)
-        for (const session of sessions.filter(row => !row.parentSessionId)) await store.deleteSession(session.id)
-      }
-      for (const bot of await store.listBots()) {
-        if (people.some(as => as.id === bot.ownerId)) await store.deleteBot(bot.id)
-      }
-    } finally { await close() }
+    } finally {
+      try { await close() } finally { await database?.drop() }
+    }
   }
-  return { app, store, person, call, create, sessionsOf, settled, automations, cleanup }
+  return { app, store, person, call, create, sessionsOf, settled, cleanup }
 }
 
 it("answers every bot route with 401 and saves nothing when nobody is signed in", async t => {
@@ -87,7 +96,7 @@ it("answers every bot route with 401 and saves nothing when nobody is signed in"
   assert.deepEqual(await store.listSessions(), [])
 })
 
-// One server per backend: every test signs in as people of its own, so they share nothing else.
+// One server per backend. Every test signs in as people of its own, so tests share no bots or sessions.
 for (const backend of ["memory", "postgres"]) describe(`bot routes (${backend})`, { skip: backend === "postgres" && !databaseUrl }, () => {
   let server: Awaited<ReturnType<typeof serve>>
   before(async () => { server = await serve(backend) })
@@ -196,7 +205,7 @@ for (const backend of ["memory", "postgres"]) describe(`bot routes (${backend})`
   })
 
   it("deletes a bot for its owner only, and only once no chat or automation uses it", async () => {
-    const { store, person, call, create, sessionsOf, automations } = server
+    const { store, person, call, create, sessionsOf } = server
     const [owner, other] = [person("owner"), person("other")]
     const bot = await create(owner)
     const keep = await create(owner, { name: "Bystander" })
@@ -218,7 +227,6 @@ for (const backend of ["memory", "postgres"]) describe(`bot routes (${backend})`
     const automation = AutomationSchema.parse({
       id: `auto-${randomUUID()}`, name: "Nightly", ownerId: owner.id, botId: bot.id, triggerType: "cron", prompt: "work", createdAt: now, updatedAt: now,
     })
-    automations.push(automation.id)
     await store.upsertAutomation(automation)
     refused = await call(owner, "DELETE", path)
     assert.deepEqual([refused.statusCode, refused.json()], [409, inUse])
