@@ -28,7 +28,8 @@
         const session = /^\/sessions\/([\w-]+)$/.exec(location.pathname);
         if (!session && location.pathname !== "/") return;
         // A session and the session list can be large. They wait until the app's script has downloaded, so they
-        // never slow that download. A session link asks only for its session, which is what the reader is waiting for.
+        // never slow that download. A session link asks only for its session, which is what the reader is waiting for,
+        // and only for its latest events, exactly as the app does: the app finds this answer by its path.
         let asked = false;
         let observer;
         const downloads = new Set();
@@ -41,7 +42,7 @@
           asked = true;
           observer?.disconnect();
           document.removeEventListener("load", check, true);
-          start(session ? "/api/sessions/" + session[1] : "/api/sessions");
+          start(session ? "/api/sessions/" + session[1] + "?tail=100" : "/api/sessions");
         };
         try {
           observer = new PerformanceObserver(entries => {
@@ -60,5 +61,5 @@
     <script src="/assets/appearance.js"></script>
     <title>Moyai</title>
   </head>
-  <body><div id="root"><main class="center" aria-busy="true"><span class="moyai-brand"><img src="/assets/moyai-mark.png" width="23" height="23" alt="" />Moyai</span></main></div><script type="module" src="/main.tsx"></script></body>
+  <body><div id="root"><main class="center" aria-busy="true"><span class="moyai-brand"><img src="/assets/moyai-mark-184.png" width="23" height="23" alt="" />Moyai</span></main></div><script type="module" src="/main.tsx"></script></body>
 </html>

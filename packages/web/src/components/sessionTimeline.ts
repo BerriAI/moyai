@@ -1,5 +1,5 @@
 import {
-  ArtifactPublication, PreviewPublication, GeneratedImageName, SharedFile, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
+  ArtifactPublication, PreviewPublication, GeneratedImageName, SharedFile, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, TalkTurnSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema, toolLabel,
   type PlanEntry, type SessionEvent, type ToolActivityDetails,
 } from "@moyai/shared"
 
@@ -41,24 +41,7 @@ interface Turn {
   evictedTools?: Set<string>
 }
 
-// ACP titles may contain commands or arguments. Only display short tool identifiers.
-export function toolLabel(title: unknown, details?: ToolActivityDetails): string {
-  if (details?.command || (details?.kind === "execute" && !details.path)) return "Run command"
-  const fallback = details?.kind === "edit" ? "Edit file" : "Tool"
-  if (typeof title !== "string") return fallback
-  const name = title.replace(/^mcp__(?:slack|slack_files)__(?=[a-z_]+$)/i, "Slack ").replace(/^(?:mcp__)?(?:litellm|skills|images|moyai)(?::\s*|__|\.|\s+)/i, "")
-  if (/^Computer · (browser|desktop|capture|request_handoff)$/.test(name)) return name.replace("_", " ")
-  if (/^(run|exec|bash|shell|terminal)(?=$|[\s_:(-])/i.test(name)) return "Run command"
-  if (/^[a-z][a-z0-9]*(?:[_ -]{1,2}[a-z][a-z0-9]*){0,6}$/i.test(name) && name.length <= 52 && !/[a-z0-9]{20}/i.test(name)) {
-    const label = name.replace(/[_-]+/g, " ")
-    return label.charAt(0).toUpperCase() + label.slice(1)
-  }
-  if (/^(read|opened|cat|head|tail)\b/i.test(name)) return "Read file"
-  if (/^(list|ls)\b/i.test(name)) return "List files"
-  if (/^(edit|write|patch|apply_patch)\b/i.test(name)) return "Edit file"
-  if (/^(search|find|grep|rg)\b/i.test(name)) return "Search"
-  return fallback
-}
+export { toolLabel }
 
 function reasoningTokens(usage: unknown) {
   if (!usage || typeof usage !== "object" || !("thoughtTokens" in usage)) return
@@ -248,6 +231,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   const finishedTasks = new Set<unknown>()
   // A retried send_file can write the same file twice. Show it once.
   const sharedFiles = new Set<string>()
+  // A spoken turn that was saved again after a failed request is the same turn.
+  const spoken = new Set<string>()
   let lastUserMessageId: string | undefined
   let completedTurn: string | undefined
   let tail: string | undefined
@@ -279,6 +264,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     if (!drafts.has(entry.tools)) drafts.add(entry.tools = [...entry.tools])
     return entry.tools
   }
+  // The newest event read so far. Earlier history loads after the latest events, and this tells the two apart.
+  let latestSeq = 0
 
   function insert(key: string, entry: Entry) {
     const prior = tail && items.get(tail)
@@ -360,6 +347,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
 
   function append(event: SessionEvent) {
     const { kind, payload, runId } = event
+    if (event.seq > latestSeq) latestSeq = event.seq
     let taskStartedAt: string | undefined
     if (kind === "user_message" && payload.automatic === true) {
       if (runId && payload.scheduled === true) scheduledRuns.add(runId)
@@ -375,6 +363,15 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const preview = PreviewPublication.safeParse(payload)
       if (!preview.success) return false
       insert(messageKey(event.id), { kind: "preview", id: event.id, preview: preview.data })
+      return true
+    }
+    // Said aloud in a call. It is part of the conversation but of no run, so it never opens or ends a turn.
+    if (kind === "talk_turn") {
+      const turn = TalkTurnSchema.safeParse(payload)
+      if (!turn.success || spoken.has(turn.data.id)) return false
+      spoken.add(turn.data.id)
+      // Placed without becoming the tail: the agent can be mid-answer, and its next words still join that answer.
+      items.set(messageKey(event.id), { kind: "message", event, text: turn.data.text })
       return true
     }
     if (kind === "task_result") {
@@ -625,7 +622,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       if (Array.isArray(entry)) entry.forEach(place)
       else place(entry)
     }
-    return { items: placed, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
+    return { items: placed, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn, latestSeq,
       compactions: new Map(compactions), runTimes: new Map(runTimes), scheduledRuns: new Set(scheduledRuns), runQueueStates: new Map(runQueueStates) }
   }
   return { append, snapshot }
@@ -644,6 +641,70 @@ export function selectCompactionStartedAt(timeline: SessionTimeline, sessionId: 
     if (compaction.sessionId === sessionId) return compaction.startedAt
   }
   return undefined
+}
+
+/** The newest message in the conversation from a person, as its place in the session's events. A message read from a
+    Slack thread has no place of its own and may be drawn last, so every message is looked at. */
+export function lastSentSeq({ items }: SessionTimeline) {
+  let last = 0
+  for (const item of items) if (item.kind === "message" && item.event.kind === "user_message") last = Math.max(last, item.event.seq)
+  return last
+}
+
+type Sent = { key: string; after: number; runId?: string }
+
+/** Which messages the person has sent are now recorded in the conversation, and at which place in its events.
+    A recorded message is known by the run the server named for it. Until the server has answered, it is the first
+    message written in this UI after the tap. The words are never compared: the same ones may be sent twice. */
+export function recordedSends(timeline: SessionTimeline, sends: readonly Sent[]) {
+  const recorded = new Map<string, number>(), claimed = new Set<string>()
+  for (const send of sends) {
+    const found = timeline.items.find(item => {
+      if (item.kind !== "message" || item.event.kind !== "user_message" || item.event.seq <= send.after || claimed.has(item.event.id)) return false
+      // A message from Slack or another agent names where it came from, and one the server wrote itself says so.
+      const { source, automatic, background, scheduled, taskOrigin } = item.event.payload
+      if (source) return false
+      return send.runId ? item.event.runId === send.runId : !automatic && !background && !scheduled && !taskOrigin
+    })
+    if (found?.kind !== "message") continue
+    claimed.add(found.event.id)
+    recorded.set(send.key, found.event.seq)
+  }
+  return recorded
+}
+
+/** The sends to keep showing once the server has named their runs and those recorded are in the conversation. A send
+    made after a recorded one comes after it in the session too, so it cannot take the message that was the other's.
+    One made before it is left as it was: its own message may only not have arrived yet. */
+export function unrecordedSends<Send extends Sent>(timeline: SessionTimeline, sends: readonly Send[]): readonly Send[] {
+  const recorded = recordedSends(timeline, sends)
+  if (!sends.some(send => send.runId && recorded.has(send.key))) return sends
+  let after = 0
+  return sends.flatMap(send => {
+    if (send.runId && recorded.has(send.key)) {
+      after = Math.max(after, recorded.get(send.key)!)
+      return []
+    }
+    return [send.after >= after ? send : { ...send, after }]
+  })
+}
+
+/** The conversation with the messages still on their way to the server at its end. */
+export function withPendingSends(timeline: SessionTimeline, sessionId: string,
+  sends: readonly { key: string; text: string; mentions: unknown[]; at: string; after: number; runId?: string }[]): SessionTimeline {
+  const recorded = recordedSends(timeline, sends)
+  const waiting = sends.filter(send => !recorded.has(send.key))
+  if (!waiting.length) return timeline
+  // The conversation goes to a message the person has just sent, and tells one by its place after everything shown
+  // before. A message on its way has no place in the session yet, so the time of its tap stands in: later than any
+  // recorded place, and later than the send before it. The recorded message that takes its place is then not taken
+  // for another new one, and a second send while the first is still shown is.
+  const items = waiting.map((send): Message => ({ kind: "message", text: send.text, event: {
+    id: `pending-${send.key}`, sessionId, runId: null, seq: Date.parse(send.at), kind: "user_message", createdAt: send.at,
+    payload: { text: send.text, ...(send.mentions.length && { mentions: send.mentions }), userAuthored: true },
+  } }))
+  const last = items[items.length - 1].event
+  return { ...timeline, items: [...timeline.items, ...items], lastUserMessageId: last.id, latestSeq: last.seq }
 }
 
 // Text of the newest message the user sent from this UI, for composer recall.

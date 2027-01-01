@@ -13,9 +13,10 @@ import type { Store } from "../db/store.js"
 import { Knowledge, KnowledgeRejected, knowledgeFor } from "../gateway/knowledge.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
-import { readKnowledgeSkips } from "../response-preferences.js"
+import { readKnowledgeSkips, RESPONSE_PREFERENCE_MAX, setStandingPreference } from "../response-preferences.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import { internalMcpAccess, internalMcpGrant } from "../runtime/delegation-access.js"
+import { learnsFromTurn } from "../runtime/voice.js"
 
 const destination = { scope: KnowledgeScope.optional(), scope_id: z.string().min(1).max(256).optional().describe("Only supply with scope when choosing between spaces.") }
 const query = z.string().trim().max(300).optional()
@@ -88,6 +89,12 @@ function withinBudget<T>(read: (budget: AbortSignal) => Promise<T>, budgetMs: nu
 
 /** Why a turn that should have gateway memory starts without it. Safe to record: a fixed word, never gateway text. */
 export type KnowledgeUnavailable = "budget_exceeded" | "sign_in_required" | "denied" | "not_provisioned" | "space_missing" | "unreachable"
+
+/**
+ * Why a turn's knowledge connector refused a request mid-turn. The turn's grant is no longer live, its bot
+ * changed, the turn is no longer offered memory, or the lookup failed. Safe to record for the same reason.
+ */
+type KnowledgeRefusal = "grant_inactive" | "bot_changed" | "not_offered" | KnowledgeUnavailable
 
 function unavailableReason(error: unknown): KnowledgeUnavailable {
   if (error instanceof BudgetExceeded) return "budget_exceeded"
@@ -204,7 +211,29 @@ export async function knowledgeFiles(store: Store, gateway: LiteLLMGateway, sess
   return { files, count, omitted: skipped + unread }
 }
 
-function tools(knowledge: Knowledge) {
+/** Turns one standing preference of the person who sent this turn on or off. */
+type AlwaysOn = (content: string, on: boolean) => Promise<unknown>
+
+/**
+ * Standing preferences are followed on every later turn, so only a message the person typed in their
+ * own chat can change them: not a bot's chat, a wake, a delegated task or a turn another agent started.
+ */
+async function alwaysOn(store: Store, session: Session, run: Run): Promise<AlwaysOn | undefined> {
+  const userId = run.initiatorUserId
+  if (!userId || userId !== session.userId || session.botId || session.unpersonalized) return
+  const origin = (await store.turnStart(session.id, run.id))?.taskOrigin as { agentStarted?: boolean } | null | undefined
+  if (!learnsFromTurn(userId, session.taskKey, run.operationKey, origin?.agentStarted === true)) return
+  return async (content, on) => {
+    const result = await setStandingPreference(store, userId, content, on)
+    if ("full" in result) {
+      throw new AccountError(`This does not fit: standing preferences hold ${RESPONSE_PREFERENCE_MAX} characters. ` +
+        "Tell the person, and ask which preference to shorten or turn off.", 400)
+    }
+    return { ok: true, always_on: on, changed: result.changed }
+  }
+}
+
+function tools(knowledge: Knowledge, standing?: AlwaysOn) {
   const server = new McpServer({ name: "knowledge", version: "1.0.0" })
   const defaultsTo = knowledge.defaultScope === "agent" ? "this bot, shared with its users"
     : knowledge.personalOnly || knowledge.skips.team ? "personal" : "your team, or personal without one"
@@ -241,6 +270,13 @@ function tools(knowledge: Knowledge) {
   server.registerTool("delete_knowledge", {
     description: "Forget a saved fact by memory_id when asked.", inputSchema: { id },
   }, args => result(knowledge.change(args.id)))
+  if (standing) server.registerTool("set_always_on", {
+    description: "Make one preference always on, or turn it off, only when the person asks (\"make this always on\", \"always do this\", \"make this my default\"). " +
+      "It joins their standing preferences, which Moyai puts in front of the agent on every turn they send, so it no longer depends on looking a memory up. " +
+      "Pass the preference as one self-contained sentence. To turn one off, pass its exact text with on set to false.",
+    // Wider than a saved fact: any line the person typed in Settings can be named to turn it off.
+    inputSchema: { content: z.string().trim().min(1).max(RESPONSE_PREFERENCE_MAX), on: z.boolean().default(true) },
+  }, args => result(standing(args.content, args.on)))
   return server
 }
 
@@ -248,11 +284,22 @@ export function registerKnowledge(app: FastifyInstance, config: AppConfig, gatew
   app.post<{ Params: { runId: string } }>("/api/internal/knowledge/:runId", async (request, reply) => {
     const grant = internalMcpGrant(config, "knowledge", request.params.runId, request.headers.authorization)
     if (!grant?.revision) return reply.code(401).send()
+    // Every refusal below reaches the caller as the same empty 403, so the span names which one it was.
+    const refuse = (reason: KnowledgeRefusal) => {
+      trace.getActiveSpan()?.setAttribute("moyai.knowledge.outcome", reason)
+      return reply.code(403).send()
+    }
     const live = await activeCredentialGrant(store, grant)
-    if (!live || grant.botId !== (live.session.botId ?? null)) return reply.code(403).send()
-    const access = await forRun(store, gateway, live.session, live.run, grant.revision).catch(() => null)
-    if (!access) return reply.code(403).send()
-    return serveMcp(tools(access.knowledge), request, reply)
+    if (!live) return refuse("grant_inactive")
+    if (grant.botId !== (live.session.botId ?? null)) return refuse("bot_changed")
+    let access
+    try {
+      access = await forRun(store, gateway, live.session, live.run, grant.revision)
+    } catch (error) {
+      return refuse(unavailableReason(error))
+    }
+    if (!access) return refuse("not_offered")
+    return serveMcp(tools(access.knowledge, await alwaysOn(store, live.session, live.run)), request, reply)
   })
 
   for (const method of ["GET", "POST", "PUT", "DELETE"] as const) {

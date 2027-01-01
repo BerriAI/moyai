@@ -180,10 +180,39 @@ export async function openCreatedSession<S extends { id: string }>(
 }
 
 const MAX_CACHED_TRANSCRIPTS = 2
-const MAX_CACHED_TRANSCRIPT_CHARS = 1_000_000
+// Long agent sessions run to several megabytes of tool output, and they are the ones that cost most to fetch again.
+const MAX_CACHED_TRANSCRIPT_CHARS = 8_000_000
+
+/**
+ * About how many characters a value takes as JSON. It walks the value instead of writing it out, so leaving a
+ * session of several megabytes builds no string of that size on the way to the next one.
+ */
+function jsonSize(value: unknown): number {
+  if (typeof value === "string") return value.length + 2
+  if (value === null || typeof value !== "object") return 8
+  let size = 2
+  if (Array.isArray(value)) {
+    for (const item of value) size += jsonSize(item) + 1
+    return size
+  }
+  for (const key in value) size += key.length + 4 + jsonSize((value as Record<string, unknown>)[key])
+  return size
+}
 
 export class SessionTranscriptCache {
   private readonly entries = new Map<string, SessionEvent[]>()
+
+  /**
+   * Whether a transcript is kept for a session about to open. It becomes the
+   * newest, so closing the session on screen cannot push it out first.
+   */
+  keep(id: string): boolean {
+    const events = this.entries.get(id)
+    if (!events) return false
+    this.entries.delete(id)
+    this.entries.set(id, events)
+    return true
+  }
 
   take(id: string): SessionEvent[] | undefined {
     const events = this.entries.get(id)
@@ -194,7 +223,7 @@ export class SessionTranscriptCache {
   remember(id: string, events: SessionEvent[]) {
     let size = 0
     for (const event of events) {
-      size += JSON.stringify(event).length
+      size += jsonSize(event)
       if (size > MAX_CACHED_TRANSCRIPT_CHARS) return
     }
 
@@ -204,6 +233,97 @@ export class SessionTranscriptCache {
       if (!oldest.done) this.entries.delete(oldest.value)
     }
   }
+}
+
+/**
+ * The menu's row for a session whose remembered transcript can be shown before its metadata loads: a current copy
+ * of a person's own session. Bot chats and sessions someone else shared carry fields only that metadata has, a
+ * session waiting on an approval is shown together with the request, and a Slack conversation is only whole
+ * once its thread has been read.
+ */
+export function rememberedSessionRow<S extends Pick<Session, "id" | "userId" | "botId" | "isBotChat" | "status">>(
+  sessions: readonly S[],
+  id: string,
+  accountId: string | undefined,
+  slack: boolean,
+): S | undefined {
+  const row = sessions.find(session => session.id === id)
+  return row && row.userId === accountId && !row.botId && !row.isBotChat && row.status !== "waiting_approval"
+    && !slack ? row : undefined
+}
+
+/**
+ * Whether remembered events show a Slack conversation. The list of Slack sessions is read separately and can be
+ * behind, and a message that came from Slack or a change made there says so by itself.
+ */
+export function fromSlack(events: readonly SessionEvent[]): boolean {
+  return events.some(event => event.kind === "conversation_changed" || Boolean(event.payload.source))
+}
+
+/** How long a detail requested on a press waits for the click that opens the session. */
+const MAX_PREFETCH_AGE_MS = 2_000
+
+/**
+ * Requests a session's detail when a press on its row begins, so the answer is
+ * on its way before the click that opens it. It holds one request at a time and
+ * never lets one run unclaimed: a press on another row, one that turns into a
+ * scroll, or one no click follows aborts the request and its download.
+ */
+export class SessionDetailPrefetch<D> {
+  private pending?: { id: string; detail: Promise<D>; expiry: ReturnType<typeof setTimeout>; abort: () => void }
+
+  constructor(
+    private readonly load: (id: string, signal: AbortSignal) => Promise<D>,
+    private readonly maxAgeMs = MAX_PREFETCH_AGE_MS,
+  ) {}
+
+  start(id: string) {
+    if (this.pending?.id === id) return
+    this.drop(true)
+    const controller = new AbortController()
+    const detail = this.load(id, controller.signal)
+    const entry = { id, detail, expiry: setTimeout(() => this.cancel(id), this.maxAgeMs), abort: () => controller.abort() }
+    this.pending = entry
+    // A failed request is dropped, so opening the session asks again and reports its own error.
+    detail.catch(() => {
+      if (this.pending === entry) this.drop(false)
+    })
+  }
+
+  /** Stops the request made for this session, or whichever one is out when no session is named. */
+  cancel(id?: string) {
+    if (id === undefined || this.pending?.id === id) this.drop(true)
+  }
+
+  /** Hands over the request made for this session, once. From here it is the caller's and is never aborted. */
+  take(id: string): Promise<D> | undefined {
+    if (this.pending?.id !== id) return
+    const { detail } = this.pending
+    this.drop(false)
+    return detail
+  }
+
+  private drop(abort: boolean) {
+    if (!this.pending) return
+    clearTimeout(this.pending.expiry)
+    if (abort) this.pending.abort()
+    this.pending = undefined
+  }
+}
+
+/**
+ * Resolves once the frame being prepared has been drawn, or after a short wait when no frame comes, as in a
+ * hidden tab. An answer that is already here waits for this, so it cannot hold back the paint of the tap.
+ */
+export function afterPaint(
+  requestFrame: (callback: () => void) => unknown = callback => requestAnimationFrame(callback),
+  setTimer: (callback: () => void, delay: number) => unknown = (callback, delay) => setTimeout(callback, delay),
+): Promise<void> {
+  return new Promise(resolve => {
+    // A frame's callback runs before the frame is drawn, and a timer it sets runs after.
+    requestFrame(() => setTimer(resolve, 0))
+    setTimer(resolve, 100)
+  })
 }
 
 export function transcriptCursor(events: readonly SessionEvent[]): number {
@@ -216,13 +336,27 @@ export function appendSessionEvent(events: SessionEvent[], event: SessionEvent):
   return true
 }
 
+/** How long a failed request for earlier history waits before it is tried again, at first and at most. */
+const HISTORY_RETRY_MS = 1000
+const HISTORY_RETRY_MAX_MS = 30_000
+/** Events in the first page of earlier history. Each later page doubles, up to the most the server returns, so a very long log is indexed a few times and not once per small page. */
+const HISTORY_PAGE = 500
+const HISTORY_PAGE_MAX = 2000
+
 export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
   id: string
   cache: SessionTranscriptCache
   initial?: D
   revision: { issued: { current: number }; applied: { current: number } }
-  /** A cached transcript is only ever revalidated with `metadataOnly = true`. */
-  getSession: (id: string, metadataOnly: boolean) => Promise<D>
+  /**
+   * A cached transcript is only ever revalidated with `metadataOnly = true`. A full load may hold only the
+   * latest events: `eventsAfter` is the cursor they start after, and anything above 0 leaves history to read.
+   */
+  getSession: (id: string, metadataOnly: boolean) => Promise<D & { eventsAfter?: number }>
+  /** The page of up to `limit` events that ends just before `before`, oldest first, and the cursor it starts after. */
+  getHistory?: (id: string, before: number, limit: number, signal: AbortSignal) => Promise<{ events: SessionEvent[]; eventsAfter: number }>
+  /** Calls back once everything loaded so far is on screen, and returns how to cancel that. Without it history loads at once. */
+  whenDrawn?: (callback: () => void) => () => void
   subscribe: (
     id: string,
     afterSeq: number,
@@ -234,12 +368,20 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
   /** Applies current session metadata, runs and approvals before the first timeline and stream. */
   onLoaded: (detail: D) => void
   /**
+   * A remembered transcript is about to open. Return true once the view can show this session from what the
+   * caller already knows, and the transcript draws right away instead of after the metadata request. Return a
+   * promise instead to also keep the metadata back until it settles, so that draw reaches the screen first.
+   */
+  onRemembered?: (events: readonly SessionEvent[]) => boolean | Promise<void>
+  /**
    * Requests a coalesced authoritative metadata refresh: the load either omitted
    * runs for events it returned, or lost the revision race so its own metadata
    * could not apply. Called at most once per load.
    */
   onMissingRuns?: () => void
   onTimeline: (timeline: SessionTimeline) => void
+  /** The timeline once a page of earlier history joined it. Nothing on screen waits for it, so it can be drawn with less urgency. Defaults to `onTimeline`. */
+  onHistory?: (timeline: SessionTimeline) => void
   /** An event the transcript accepted; stale or duplicate sequences never reach this. */
   onEvent: (evt: SessionEvent) => void
   onStreamState?: (state: StreamState) => void
@@ -250,8 +392,11 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
 
 /**
  * Loads a session transcript (from the cache plus a metadata-only request when
- * possible), then streams only events after the last one received. Closing
- * puts the transcript back in the cache for the next visit.
+ * possible), then streams only events after the last one received. A long one
+ * opens on its latest events and reads the earlier ones afterwards. Closing
+ * puts a whole transcript back in the cache for the next visit. A remembered
+ * transcript can draw before its metadata arrives, and its stream opens
+ * alongside that request. What the stream delivers waits for the metadata.
  */
 export function openSessionTranscript<D extends { events: SessionEvent[]; runs: { id: string }[] }>(options: OpenSessionTranscript<D>) {
   const { id, cache, revision } = options
@@ -262,16 +407,88 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
   let reopen: (() => void) | null = null
   let project: ((events: SessionEvent[]) => SessionEvent[]) | undefined
   let redraw: (() => void) | undefined
+  let timeline: ReturnType<typeof createSessionTimeline> | undefined
+  // Events up to this cursor are still on the server. Only a whole transcript may be cached.
+  let missing = 0
+  let retry: ReturnType<typeof setTimeout> | undefined
+  let cancelWait: (() => void) | undefined
+  const history = new AbortController()
+  // Keep the cursor and cache on the original event log. Shared history
+  // can change independently, without reopening SSE or replaying callbacks.
+  const draw = (events: SessionEvent[]) => {
+    const index = () => {
+      const shown = project?.(events) ?? events
+      // A projection can add messages of its own, which have no sequence. Those it puts ahead of the loaded
+      // part wait for the events they belong with, or they would show twice once those arrive.
+      const loaded = missing > 0 && project ? shown.findIndex(event => event.seq > 0) : 0
+      return createSessionTimeline(loaded > 0 ? shown.slice(loaded) : shown)
+    }
+    const drawn = timeline = index()
+    redraw = () => {
+      timeline = index()
+      options.onTimeline(timeline.snapshot())
+    }
+    options.onTimeline(drawn.snapshot())
+    return index
+  }
+  // What a stream opened ahead of the metadata delivers is kept here, in order, until the metadata has applied.
+  let held: (() => void)[] | undefined
+  const deliver = (run: () => void) => {
+    if (held) held.push(run)
+    else run()
+  }
+  const connect = (events: SessionEvent[], index: ReturnType<typeof draw>) => {
+    unsubscribe?.()
+    unsubscribe = options.subscribe(
+      id,
+      transcriptCursor(events),
+      evt => deliver(() => {
+        if (closed || !appendSessionEvent(events, evt)) return
+        const reindex = project && (evt.kind === "conversation_changed" || (evt.kind === "user_message" && evt.payload.source))
+        if (reindex) timeline = index()
+        if ((reindex || timeline!.append(evt)) && frame === undefined) {
+          frame = options.requestFrame(() => {
+            frame = undefined
+            options.onTimeline(timeline!.snapshot())
+          })
+        }
+        options.onEvent(evt)
+      }),
+      state => deliver(() => {
+        if (!closed) options.onStreamState?.(state)
+      }),
+    )
+  }
 
   const remembered = transcript
   const loadRevision = ++revision.issued.current
-  const load: Promise<D> = options.initial
+  const load: Promise<D & { eventsAfter?: number }> = options.initial
     ? Promise.resolve(options.initial)
     : remembered
     ? options.getSession(id, true).then(state => ({ ...state, events: remembered }))
     : options.getSession(id, false)
-  void load.then(detail => {
+  let early: ReturnType<typeof draw> | undefined
+  let onScreen: Promise<void> | undefined
+  let loaded = false
+  // A caller that can show a remembered transcript early already knows where its stream resumes, so the stream
+  // opens alongside the metadata request. The index it needs is the one the first draw makes.
+  let index: ReturnType<typeof draw> | undefined
+  if (remembered && !options.initial && options.onRemembered) {
+    held = []
+    connect(remembered, () => index!())
+  }
+  // Waits for the next frame, so the tap that opened this is answered on screen before the transcript renders.
+  // Metadata that is back by then draws the transcript itself, as on a first visit.
+  const opening = remembered && !options.initial && options.onRemembered ? options.requestFrame(() => {
+    const shown = !closed && !loaded && options.onRemembered!(remembered)
+    if (!shown) return
+    index = early = draw(remembered)
+    if (shown !== true) onScreen = shown
+  }) : undefined
+  void load.then(async detail => {
+    await onScreen
     if (closed) return
+    loaded = true
     let stale = true
     applySessionRevision(loadRevision, revision.applied, () => {
       stale = false
@@ -290,43 +507,58 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
       }
     }
     transcript = detail.events
-    // Keep the cursor and cache on the original event log. Shared history
-    // can change independently, without reopening SSE or replaying callbacks.
-    const index = () => createSessionTimeline(project?.(detail.events) ?? detail.events)
-    let timeline = index()
-    redraw = () => {
-      timeline = index()
-      options.onTimeline(timeline.snapshot())
-    }
-    options.onTimeline(timeline.snapshot())
-    const open = () => {
-      unsubscribe?.()
-      unsubscribe = options.subscribe(
-        id,
-        transcriptCursor(detail.events),
-        evt => {
-          if (closed || !appendSessionEvent(detail.events, evt)) return
-          const reindex = project && (evt.kind === "conversation_changed" || (evt.kind === "user_message" && evt.payload.source))
-          if (reindex) timeline = index()
-          if ((reindex || timeline.append(evt)) && frame === undefined) {
-            frame = options.requestFrame(() => {
-              frame = undefined
-              options.onTimeline(timeline.snapshot())
-            })
-          }
-          options.onEvent(evt)
-        },
-        state => {
-          if (!closed) options.onStreamState?.(state)
-        },
-      )
-    }
+    if (!remembered && !options.initial && options.getHistory) missing = Math.max(0, detail.eventsAfter ?? 0)
+    // A transcript drawn early is this same event log, so it is neither indexed nor drawn again.
+    const drawn = index = early ?? draw(detail.events)
     reopen = () => {
       options.onReconnect?.()
-      open()
+      connect(detail.events, drawn)
     }
-    open()
+    const waiting = held
+    held = undefined
+    if (waiting) for (const run of waiting) run()
+    else connect(detail.events, drawn)
+    // Earlier pages arrive newest first. Each is indexed together with everything after it, so runs, tools,
+    // files and pages come out as a full load would show them. The stream keeps appending meanwhile.
+    // The reader opened the session for its latest messages, so each page waits until what is loaded has been drawn.
+    let limit = HISTORY_PAGE
+    const readHistory = (shown: boolean, wait = HISTORY_RETRY_MS) => {
+      if (missing <= 0 || closed) return
+      const read = async () => {
+        cancelWait = undefined
+        let page: Awaited<ReturnType<NonNullable<typeof options.getHistory>>>
+        try {
+          page = await options.getHistory!(id, missing + 1, limit, history.signal)
+        } catch (error) {
+          // The latest messages are already on screen, so a failed page is asked for again instead of failing the session.
+          // A refusal is final: the session is gone or no longer shared, which the stream and the next refresh report.
+          const status = (error as { status?: unknown } | null)?.status
+          const refused = typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429
+          if (!closed && !refused) retry = setTimeout(() => readHistory(true, Math.min(wait * 2, HISTORY_RETRY_MAX_MS)), wait)
+          return
+        }
+        if (closed) return
+        const earlier = page.events.filter(event => event.seq <= missing)
+        // A page that does not reach further back would be asked for forever.
+        missing = page.eventsAfter < missing ? Math.max(0, page.eventsAfter) : 0
+        limit = Math.min(limit * 2, HISTORY_PAGE_MAX)
+        if (earlier.length) {
+          detail.events.unshift(...earlier)
+          timeline = drawn()
+          ;(options.onHistory ?? options.onTimeline)(timeline.snapshot())
+        }
+        // Only a page that put something new on screen is worth waiting for.
+        readHistory(!earlier.length)
+      }
+      if (!shown && options.whenDrawn) cancelWait = options.whenDrawn(() => { void read() })
+      else void read()
+    }
+    readHistory(false)
   }).catch(error => {
+    // A stream opened ahead of metadata that never came has nothing to deliver to, and a failed load is not
+    // followed by an early draw.
+    if (held) unsubscribe?.()
+    loaded = true
     if (!closed) options.onError(error)
   })
 
@@ -343,8 +575,12 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
       closed = true
       reopen = null
       if (frame !== undefined) options.cancelFrame(frame)
+      if (opening !== undefined) options.cancelFrame(opening)
+      cancelWait?.()
+      clearTimeout(retry)
+      history.abort()
       unsubscribe?.()
-      if (transcript) cache.remember(id, transcript)
+      if (transcript && !missing) cache.remember(id, transcript)
     },
   }
 }
@@ -353,6 +589,22 @@ export function applySessionRevision(revision: number, applied: { current: numbe
   if (revision <= applied.current) return
   applied.current = revision
   apply()
+}
+
+/**
+ * Applies a change the server has saved as the newest revision, so a snapshot requested before the save cannot
+ * undo it. A save that lands after its session was left is not applied and leaves the revisions alone, so the
+ * session now open does not see its own load as stale.
+ */
+export function applySavedChange(
+  isCurrent: () => boolean,
+  issued: { current: number },
+  applied: { current: number },
+  apply: () => void,
+): boolean {
+  if (!isCurrent()) return false
+  applySessionRevision(++issued.current, applied, apply)
+  return true
 }
 
 export async function refreshSessionSnapshot<D>(
@@ -371,7 +623,8 @@ export async function refreshSessionSnapshot<D>(
 /**
  * Adopt the model on a harness change, preserving local model picks on ordinary
  * refreshes. Bot chats also persist model-only changes immediately.
- * The caller clears `initialized` only when leaving to no session.
+ * The caller clears `initialized` when leaving to no session, and when it shows
+ * a session before its metadata so that the metadata makes the first choice.
  */
 export function initializeSessionChoice(
   initialized: { current: string | null },
@@ -382,6 +635,25 @@ export function initializeSessionChoice(
   if (initialized.current === key && !session.isBotChat) return
   initialized.current = key
   setChoice({ harnessId: session.harnessId, modelId: session.modelId })
+}
+
+/**
+ * A harness or model picked by hand on a session shown before its metadata stands when the metadata arrives:
+ * the session as shown becomes the starting point, as the loaded one is for a pick made later.
+ */
+export function keepSessionChoice(
+  initialized: { current: string | null },
+  shown: { id: string; harnessId: string } | null | undefined,
+) {
+  if (initialized.current === null && shown) initialized.current = JSON.stringify([shown.id, shown.harnessId])
+}
+
+/**
+ * The model a message asks for. A session shown before its metadata, with no pick made by hand, names none, so
+ * the server keeps the session's own model and a menu row that is behind cannot change it.
+ */
+export function messageModel(initialized: { current: string | null }, botChat: boolean | undefined, selected: string) {
+  return botChat || initialized.current === null ? undefined : selected
 }
 
 export async function applySubmittedRun(

@@ -5,11 +5,12 @@ import {
   ArrowLeft, CalendarClock, Check, ChevronRight, CircleAlert, CircleCheck, CircleMinus, Loader2, MoreHorizontal, Pause, Pencil, Play, Plus, Trash2, UserRoundCheck, Users,
 } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
+import { PageBehind } from "./PageBehind"
 import { Button } from "@/components/ui/button"
 import type { AutomationRoute } from "../appRoute"
 import { api, type ModelItem, type SessionDefaults } from "../v2-api"
 import { AutomationEditor, WebhookCredentials, type WebhookCredential } from "./AutomationEditor"
-import { automationAgent, automationScheduleLabel, lastRun, relativeTime, runState, runStateLabel, scheduleZone, type RunState } from "./automationState"
+import { automationAgent, automationScheduleLabel, lastRun, localZone, relativeTime, runState, runStateLabel, scheduleZone, type RunState } from "./automationState"
 import { BotAvatar } from "./BotAvatar"
 import { BotReachNote } from "./BotReachNote"
 import { EmptyState, ErrorNotice, errorMessage, ManagementDialog, PanelHeader, SearchField } from "./ManagementUI"
@@ -31,17 +32,17 @@ function RunIcon({ state }: { state: RunState }) {
 }
 
 /** One line. A normal finish needs only its time, so anything else stands out while scanning. */
-function LastRun({ auto, sessions }: { auto: Automation; sessions: Session[] }) {
+function LastRun({ auto, sessions, zone }: { auto: Automation; sessions: Session[]; zone?: string }) {
   const run = lastRun(auto, sessions)
   if (!run) return <>Never run</>
   return <span className="run-state" data-state={run.state}><RunIcon state={run.state} />
     <span className={run.state === "finished" ? "sr-only" : "run-word"}>{runStateLabel[run.state]}</span>
-    <span className="run-time">{relativeTime(run.at)}</span></span>
+    <span className="run-time">{relativeTime(run.at, undefined, zone)}</span></span>
 }
 
-const fullSchedule = (auto: Automation) => [automationScheduleLabel(auto), scheduleZone(auto)].filter(Boolean).join(" ")
+const fullSchedule = (auto: Automation, zone?: string) => [automationScheduleLabel(auto), scheduleZone(auto, zone)].filter(Boolean).join(" ")
 
-const timerSchedule = (wake: LiveSessionWake) => fullSchedule({ triggerType: "cron", webhookProvider: null, cronExpression: wake.cron ?? null, timezone: wake.timezone ?? "UTC" } as Automation)
+const timerSchedule = (wake: LiveSessionWake, zone?: string) => fullSchedule({ triggerType: "cron", webhookProvider: null, cronExpression: wake.cron ?? null, timezone: wake.timezone ?? "UTC" } as Automation, zone)
 const firstLine = (text: string) => {
   const line = text.trim().split("\n")[0]
   return line.length > 80 ? `${line.slice(0, 79).trimEnd()}…` : line
@@ -61,6 +62,9 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
   onRunStarted: () => void
 }) {
   const queryClient = useQueryClient()
+  // Read once for the page: every row shows times in it.
+  const zone = localZone()
+  const when = (date: string) => relativeTime(date, undefined, zone)
   const groups = useSharingGroups().data
   // Runs start on their own, so the open page checks for them.
   const automations = useQuery({ queryKey: automationsKey, queryFn: ({ signal }) => api.listAutomations(signal), refetchInterval: 30_000 })
@@ -100,8 +104,8 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
   const openList = (options?: { replace?: boolean }) => navigate({ ...route, automationId: null }, options)
   // Pausing a bot’s schedule holds back its recurring runs. Events still start the rest.
   const botPaused = (item: Automation) => item.triggerType === "cron" && bots?.find(bot => bot.id === item.botId)?.schedulePaused === true
-  const timerNext = (wake: LiveSessionWake & { dueAt: string }) => timerBot(wake)?.schedulePaused ? "Paused" : relativeTime(wake.dueAt)
-  const nextLabel = (item: Automation) => !item.enabled ? "Paused" : botPaused(item) ? "Bot’s schedule is paused" : nextRuns[item.id] ? relativeTime(nextRuns[item.id]!) : ""
+  const timerNext = (wake: LiveSessionWake & { dueAt: string }) => timerBot(wake)?.schedulePaused ? "Paused" : when(wake.dueAt)
+  const nextLabel = (item: Automation) => !item.enabled ? "Paused" : botPaused(item) ? "Bot’s schedule is paused" : nextRuns[item.id] ? when(nextRuns[item.id]!) : ""
 
   const nextOf = (item: Automation) => nextLabel(item) || (item.triggerType === "webhook" ? "When triggered" : automations.isFetching ? "Updating…" : automations.isError ? "Unavailable" : "Not scheduled")
 
@@ -178,7 +182,7 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
       {selected ? <Detail key={selected.id} item={selected} agent={agentOf(selected).name} avatar={<BotAvatar bot={agentOf(selected)} />}
         groups={groups} actingName={actingName(selected)} editorName={editorName(selected)}
         harness={harnesses.find(harness => harness.id === selected.harnessId)?.name ?? selected.harnessId}
-        ownerName={ownerName} next={nextOf(selected)} sessions={sessions} onOpenSession={onOpenSession}
+        ownerName={ownerName} next={nextOf(selected)} zone={zone} sessions={sessions} onOpenSession={onOpenSession}
         error={action.error ? errorMessage(action.error) : ""}
         actions={<div className="management-actions">
           <Button size="sm" variant="outline" disabled={action.isPending} onClick={() => action.mutate({ item: selected, kind: "run" })}>
@@ -193,6 +197,7 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
               {!mine(selected) && !selected.botId && <DropdownMenu.Item onSelect={() => { takeOver.reset(); setTakingOver(selected) }}><UserRoundCheck size={16} />Run with my access</DropdownMenu.Item>}
               <MuteAction kind="automation" id={selected.id} size={16} />
               {manages(selected) && <DropdownMenu.Item data-danger onSelect={() => { removal.reset(); setRemoving(selected) }}><Trash2 size={16} />Remove</DropdownMenu.Item>}
+              <PageBehind scrim />
             </DropdownMenu.Content></DropdownMenu.Portal>
           </DropdownMenu.Root>
         </div>} />
@@ -201,7 +206,7 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
             <Button size="sm" variant="outline" onClick={() => onOpenSession(selectedTimer.sessionId)}>Open chat</Button>
             <Button size="sm" variant="ghost" onClick={() => { timerRemoval.reset(); setRemovingTimer(selectedTimer) }}><Trash2 />Remove</Button></div></PanelHeader>
           <dl className="automation-facts">
-            <div><dt>Schedule</dt><dd>{timerSchedule(selectedTimer)}</dd></div>
+            <div><dt>Schedule</dt><dd>{timerSchedule(selectedTimer, zone)}</dd></div>
             <div><dt>Next run</dt><dd>{timerNext(selectedTimer)}</dd></div>
             <div><dt>Runs in</dt><dd><BotAvatar bot={timerBot(selectedTimer) ?? automationAgent({ botId: null } as Automation, bots)} />{timerName(selectedTimer)}’s chat</dd></div>
           </dl>
@@ -226,12 +231,12 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
             const next = nextLabel(item)
             return <li key={item.id}><button className="automation-columns" data-paused={!item.enabled || undefined} onClick={() => navigate({ ...route, automationId: item.id })}>
               <span className="automation-title"><BotAvatar bot={agent} /><span><b>{item.name}<MutedBell kind="automation" id={item.id} /></b><small>{agent.name}{item.visibility !== "private" && ` · Shared with ${sharedWith(item, groups)}`}</small></span></span>
-              <span className="automation-when">{fullSchedule(item)}{next && <small>{item.enabled && !botPaused(item) ? `Next ${next.replace(/^To/, "to")}` : next}</small>}</span>
-              <span className="automation-last"><LastRun auto={item} sessions={sessions} /></span>
+              <span className="automation-when">{fullSchedule(item, zone)}{next && <small>{item.enabled && !botPaused(item) ? `Next ${next.replace(/^To/, "to")}` : next}</small>}</span>
+              <span className="automation-last"><LastRun auto={item} sessions={sessions} zone={zone} /></span>
             </button></li>
           })}{timerRows.map(wake => <li key={wake.id}><button className="automation-columns" onClick={() => navigate({ ...route, automationId: wake.id })}>
               <span className="automation-title"><BotAvatar bot={timerBot(wake) ?? automationAgent({ botId: null } as Automation, bots)} /><span><b>{firstLine(wake.prompt)}</b><small>{timerName(wake)}</small></span></span>
-              <span className="automation-when">{timerSchedule(wake)}<small>{timerBot(wake)?.schedulePaused ? "Paused" : `Next ${timerNext(wake).replace(/^To/, "to")}`}</small></span>
+              <span className="automation-when">{timerSchedule(wake, zone)}<small>{timerBot(wake)?.schedulePaused ? "Paused" : `Next ${timerNext(wake).replace(/^To/, "to")}`}</small></span>
               <span className="automation-last">Runs in chat</span>
             </button></li>)}</ul>
         </div>}
@@ -313,8 +318,8 @@ function ShareDialog({ item, mine, reach, owner, onClose, onSaved }: {
   </ManagementDialog>
 }
 
-function Detail({ item, groups, actingName, editorName, agent, avatar, harness, ownerName, next, sessions, actions, error, onOpenSession }: {
-  item: Automation; groups?: SharingGroups; actingName?: string; editorName?: string; agent: string; avatar: React.ReactNode; harness: string; ownerName?: string; next: string; sessions: Session[]
+function Detail({ item, groups, actingName, editorName, agent, avatar, harness, ownerName, next, zone, sessions, actions, error, onOpenSession }: {
+  item: Automation; groups?: SharingGroups; actingName?: string; editorName?: string; agent: string; avatar: React.ReactNode; harness: string; ownerName?: string; next: string; zone?: string; sessions: Session[]
   actions: React.ReactNode; error: string; onOpenSession: (id: string) => void
 }) {
   const [all, setAll] = React.useState(false)
@@ -338,7 +343,7 @@ function Detail({ item, groups, actingName, editorName, agent, avatar, harness, 
     <PanelHeader title={<>{item.name}<MutedBell kind="automation" id={item.id} size={18} /></>}>{actions}</PanelHeader>
     {problem && <ErrorNotice>{problem}</ErrorNotice>}
     <dl className="automation-facts">
-      <div><dt>Schedule</dt><dd>{fullSchedule(item)}</dd></div>
+      <div><dt>Schedule</dt><dd>{fullSchedule(item, zone)}</dd></div>
       <div><dt>Next run</dt><dd>{next}</dd></div>
       {item.visibility === "private" && !actingName ? ownerName && <div><dt>Created by</dt><dd>{ownerName}</dd></div> : <>
         <div><dt>Shared with</dt><dd>{item.visibility === "private" ? "Nobody" : sharedWith(item, groups)}</dd></div>
@@ -356,7 +361,7 @@ function Detail({ item, groups, actingName, editorName, agent, avatar, harness, 
         const state = runState(session, statuses?.[session.id], item)
         return <li key={session.id}><button onClick={() => onOpenSession(session.id)}>
           <span className="run-state" data-state={state}><RunIcon state={state} /><span className="run-word">{runStateLabel[state]}</span></span>
-          <span className="automation-run-title">{session.title}</span><time dateTime={session.createdAt}>{relativeTime(session.createdAt)}</time><ChevronRight size={14} aria-hidden />
+          <span className="automation-run-title">{session.title}</span><time dateTime={session.createdAt}>{relativeTime(session.createdAt, undefined, zone)}</time><ChevronRight size={14} aria-hidden />
         </button></li>
       })}</ul>}
       {runs.length > runsShown && <Button variant="ghost" size="sm" onClick={() => setAll(value => !value)}>{all ? "Show fewer" : `Show all ${runs.length}`}</Button>}
