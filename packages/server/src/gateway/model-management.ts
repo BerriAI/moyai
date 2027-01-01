@@ -181,17 +181,30 @@ async function call(send: Send, { path, method, body }: ManagementRequest, signa
 
 const get = async (send: Send, path: string, signal: AbortSignal) => (await call(send, { path, method: "GET" }, signal)).json()
 
-async function listModels(send: Send, signal: AbortSignal) {
+const PAGE_SIZE = 100
+const MAX_PAGES = 200
+
+/** Every model on the gateway. `complete` is false when the gateway has more than could be read. */
+async function readModels(send: Send, signal: AbortSignal) {
   const rows: z.infer<typeof modelPage>["data"] = []
-  for (let page = 1; page <= 50; page++) {
-    const body = modelPage.parse(await get(send, `/v2/model/info?page=${page}&size=100`, signal))
+  let complete = false
+  for (let page = 1; page <= MAX_PAGES && !complete; page++) {
+    const body = modelPage.parse(await get(send, `/v2/model/info?page=${page}&size=${PAGE_SIZE}`, signal))
     rows.push(...body.data)
-    if (!body.data.length || page >= (body.total_pages ?? 1)) break
+    // Without a page count, a short page is the only sign of the end.
+    complete = body.total_pages != null ? page >= body.total_pages : body.data.length < PAGE_SIZE
   }
-  return modelViews(rows)
+  return { models: modelViews(rows), complete }
 }
 
-async function listProviderTypes(send: Send, signal: AbortSignal): Promise<GatewayProviderType[]> {
+const listModels = async (send: Send, signal: AbortSignal) => (await readModels(send, signal)).models
+
+/**
+ * The providers the gateway supports and the credentials each one takes. Only a gateway that
+ * does not have the route falls back to the built-in list. With `strict`, any other failure is
+ * raised, so a save is never checked against the wrong fields.
+ */
+async function listProviderTypes(send: Send, signal: AbortSignal, strict = false): Promise<GatewayProviderType[]> {
   try {
     const seen = new Set<string>()
     const types = providerFields.parse(await get(send, "/public/providers/fields", signal)).flatMap(entry => {
@@ -201,7 +214,8 @@ async function listProviderTypes(send: Send, signal: AbortSignal): Promise<Gatew
     })
     if (types.length) return types.sort((a, b) => a.label.localeCompare(b.label))
   } catch (error) {
-    if (signal.aborted) throw error
+    const missing = error instanceof ModelManagementError && error.statusCode === 404
+    if (signal.aborted || (strict && !missing)) throw error
   }
   // Older gateways do not publish the list. The common providers still cover most setups.
   return [...GATEWAY_PROVIDER_TYPES]
@@ -227,7 +241,7 @@ export async function listModelCatalog(send: Send, provider: string, signal: Abo
 const drain = async (response: Response) => { await response.body?.cancel() }
 
 export async function createProvider(send: Send, input: GatewayProviderInput, signal: AbortSignal) {
-  const type = (await listProviderTypes(send, signal)).find(entry => entry.id === input.provider)
+  const type = (await listProviderTypes(send, signal, true)).find(entry => entry.id === input.provider)
   checkProviderValues(input, type?.fields ?? DEFAULT_GATEWAY_PROVIDER_FIELDS)
   try {
     await drain(await call(send, createProviderRequest(input), signal))
@@ -242,7 +256,11 @@ export async function createProvider(send: Send, input: GatewayProviderInput, si
 
 export async function deleteProvider(send: Send, name: string, signal: AbortSignal) {
   // Models that point at a removed key stay listed and fail on first use, so they have to go first.
-  const using = (await listModels(send, signal)).filter(model => model.credential === name).length
+  const { models, complete } = await readModels(send, signal)
+  const using = models.filter(model => model.credential === name).length
+  if (!using && !complete) {
+    throw new ModelManagementError(409, "Too many models.", "This gateway has too many models to check from Moyai. Remove the key in the gateway dashboard.")
+  }
   if (using) {
     throw new ModelManagementError(409, "Key in use.",
       `${using} ${using === 1 ? "model uses" : "models use"} this key. Remove ${using === 1 ? "it" : "them"} first.`)

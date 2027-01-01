@@ -192,3 +192,29 @@ it("keeps a key that models still use", async () => {
   await deleteProvider(free.send, "spare", signal)
   assert.deepEqual(free.calls.at(-1), { path: "/credentials/spare", method: "DELETE" })
 })
+
+it("does not guess a provider's fields when the gateway lookup fails", async () => {
+  const down = gateway({ "GET /public/providers/fields": () => new Response(null, { status: 503 }) })
+  await assert.rejects(createProvider(down.send, { name: "az", provider: "azure", values: { api_key: "k" } }, signal), detail(502))
+  assert.ok(!down.calls.some(call => call.method === "POST"))
+  // The list still loads with the built-in providers, and a gateway without the route keeps working.
+  assert.ok((await listGatewayModels(down.send, signal)).providerTypes.length)
+  const old = gateway({ "GET /public/providers/fields": () => new Response(null, { status: 404 }) })
+  await createProvider(old.send, { name: "work", provider: "openai", values: { api_key: "k" } }, signal)
+  assert.equal(old.calls.at(-1)?.path, "/credentials")
+})
+
+it("reads every page of models before deciding a key is unused", async () => {
+  const filler = (page: number) => Array.from({ length: 100 }, (_, index) => ({
+    model_name: `m-${page}-${index}`, litellm_params: { model: "openai/x" }, model_info: { id: `id-${page}-${index}`, db_model: true },
+  }))
+  const last = [{ model_name: "late", litellm_params: { model: "openai/y", litellm_credential_name: "spare" }, model_info: { id: "late", db_model: true } }]
+  const paged = gateway({
+    "GET /v2/model/info?page=1&size=100": () => Response.json({ data: filler(1) }),
+    "GET /v2/model/info?page=2&size=100": () => Response.json({ data: filler(2) }),
+    "GET /v2/model/info?page=3&size=100": () => Response.json({ data: last }),
+  })
+  await assert.rejects(deleteProvider(paged.send, "spare", signal), detail(409, /1 model uses this key/))
+  assert.equal(paged.calls.filter(call => call.path.startsWith("/v2/model/info")).length, 3)
+  assert.ok(!paged.calls.some(call => call.method === "DELETE"))
+})

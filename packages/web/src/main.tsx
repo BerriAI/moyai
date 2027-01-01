@@ -1204,12 +1204,20 @@ function App({ account, onAccountChange }: {
                 // A startup load still in flight holds the list from before this change, so it is ignored.
                 modelReloads.current++
                 const reload = modelReloads.current
-                const sorted = sortModels((await api.models(true)).models)
-                if (reload !== modelReloads.current) return
-                setModels(sorted)
-                setModelsLoading(false)
-                setModelLoadFailed(false)
-                if (sorted.length) setModelError("")
+                try {
+                  const sorted = sortModels((await api.models(true)).models)
+                  if (reload !== modelReloads.current) return
+                  setModels(sorted)
+                  setModelLoadFailed(false)
+                  if (sorted.length) setModelError("")
+                } catch (error) {
+                  // The startup load was set aside above, so this reload has to settle the state itself.
+                  if (reload !== modelReloads.current) return
+                  setModelLoadFailed(true)
+                  setModelError(error instanceof Error ? error.message : String(error))
+                } finally {
+                  if (reload === modelReloads.current) setModelsLoading(false)
+                }
               }}
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
