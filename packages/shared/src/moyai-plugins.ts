@@ -4,7 +4,8 @@ import { z } from "zod"
 type Version = [number, number, number]
 
 function parseVersion(raw: string): Version | null {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(raw.trim())
+  // A prerelease or build suffix is allowed and ignored, but it has to be well formed.
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(raw.trim())
   return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null
 }
 
