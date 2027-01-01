@@ -2282,7 +2282,7 @@ export class SessionOrchestrator {
     const nativeEnv = usesExistingHarness(this.config, run.harnessId) ? this.localHarnessEnv : undefined
     if (nativeEnv) for (const [key, value] of Object.entries(nativeEnv)) if (/KEY|TOKEN|SECRET|PASSWORD/.test(key)) secrets.push(value)
     const userId = await runPrincipal(this.store, run)
-    const hooked = await beforeTurn(this.turnHooks, run, secrets)
+    const hooked = await beforeTurn(this.turnHooks, run)
     const { teamId, interactive } = actor
     const { history, mentions, before, source, uploads, delegateMcp, agentStarted } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
@@ -2609,7 +2609,7 @@ export class SessionOrchestrator {
       ...(adminMcp && { adminMcp }), gatewayMcpScope, attribution, restoreUrl,
       workspaceFiles: { ...memories.files, ...handoff.workspaceFiles, ...bundle.workspaceFiles },
       env: {
-        ...hooked.env, ...blueprint.env,
+        ...blueprint.env,
         ...bundle.env,
         ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
         ...testServices,

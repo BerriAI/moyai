@@ -14,8 +14,8 @@ import type { TurnHooks, TurnPayload } from "./turn-hooks.js"
 
 type Reply = Record<string, unknown>
 
-async function fixture(t: TestContext, reply: (turn: RunnerTurnRequest) => Reply = () => ({ type: "complete", text: "done" }), env: Record<string, string> = {}) {
-  const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: randomUUID(), ...env })
+async function fixture(t: TestContext, reply: (turn: RunnerTurnRequest) => Reply = () => ({ type: "complete", text: "done" })) {
+  const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: randomUUID() })
   const store = new MemoryStore()
   const sandboxes = createSandboxProvider(config)
   t.after(() => sandboxes.close())
@@ -65,29 +65,6 @@ test("a before hook rewrites the prompt and adds instructions, and an after hook
     sessionId: session.id, runId: finished.id, source: "system", prompt: "Deploy to prod", result: { status: "completed", text: "done" },
   }])
   assert.equal((await store.listRuns(session.id)).length, 1)
-})
-
-test("a before hook gives one turn a credential and redactions, which stay out of what the turn says", async t => {
-  const { sessions, store, session, turns, run } = await fixture(t,
-    () => ({ type: "complete", text: "used tok-hook-credential on ticket ACME-4521-internal" }), { ANTHROPIC_API_KEY: "sk-platform-key" })
-  const hooks: TurnHooks = new HookRunner()
-  const remove = hooks.before("turn", payload => ({
-    ...payload, redactions: ["ACME-4521-internal"],
-    credentials: { ISSUE_TRACKER_TOKEN: "tok-hook-credential", ANTHROPIC_API_KEY: "overridden-by-hook" },
-  }))
-  sessions.turnHooks = hooks
-
-  assert.equal((await run("File the bug")).status, "completed")
-  assert.equal(turns[0].env.ISSUE_TRACKER_TOKEN, "tok-hook-credential")
-  // A hook cannot replace a variable the platform sets.
-  assert.equal(turns[0].env.ANTHROPIC_API_KEY, "sk-platform-key")
-  const events = JSON.stringify(await store.listEvents(session.id))
-  assert.match(events, /used \[REDACTED\] on ticket \[REDACTED\]/)
-  assert.ok(!events.includes("tok-hook-credential") && !events.includes("ACME-4521-internal"))
-
-  remove()
-  await run("Anything else?")
-  assert.equal(turns[1].env.ISSUE_TRACKER_TOKEN, undefined)
 })
 
 test("a before hook that throws, times out or leaves no prompt fails the turn before it reaches the runner", async t => {

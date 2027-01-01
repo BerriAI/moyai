@@ -14,10 +14,6 @@ export interface TurnPayload {
   prompt: string
   /** A before hook may add instructions for the agent on this turn. */
   instructions?: string[]
-  /** A before hook may add credentials for this turn, as environment variables of the harness. Their values are redacted from the turn's output. */
-  credentials?: Record<string, string>
-  /** A before hook may add other text to redact from the turn's output. */
-  redactions?: string[]
   /** Only after("turn") hooks get this: how the turn ended, and its final reply or why it stopped. */
   result?: { status: "completed" | "failed" | "interrupted"; text: string }
 }
@@ -35,41 +31,34 @@ export interface TurnContribution {
   /** The run, carrying the rewritten prompt when a hook changed it. */
   run: Run
   instructions?: string
-  env: Record<string, string>
 }
 
 // A request rebuilt for the same attempt (a workspace restore) reuses the hooks' answer.
-const contributions = new WeakMap<Run, Promise<TurnContribution & { redactions: string[] }>>()
+const contributions = new WeakMap<Run, Promise<TurnContribution>>()
 
 /**
- * Runs before("turn") hooks while the runner request is built, so every kind of turn passes through them
- * and a credential never rests in the queue. Fails closed: a hook that throws or times out fails the turn.
- * Values to redact are added to `secrets`.
+ * Runs before("turn") hooks while the runner request is built, so every kind of turn passes through them.
+ * Fails closed: a hook that throws or times out fails the turn.
  */
-export function beforeTurn(hooks: TurnHooks | undefined, run: Run, secrets: string[]): TurnContribution | Promise<TurnContribution> {
-  if (!hooks) return { run, env: {} }
+export function beforeTurn(hooks: TurnHooks | undefined, run: Run): TurnContribution | Promise<TurnContribution> {
+  if (!hooks) return { run }
   let pending = contributions.get(run)
   if (!pending) contributions.set(run, pending = contribute(hooks, run))
-  return pending.then(({ redactions, ...contribution }) => {
-    secrets.push(...redactions)
-    return contribution
-  })
+  return pending
 }
 
-async function contribute(hooks: TurnHooks, run: Run) {
+async function contribute(hooks: TurnHooks, run: Run): Promise<TurnContribution> {
   const blocked = (reason: string, hook?: string) => new Error(`Turn blocked by ${hook ? `hook "${hook}"` : "its hooks"}: ${reason}`)
   const result = await hooks.runBefore("turn", turnPayload(run))
   if (result.blocked) {
     const { error, hook, reason } = result
     throw blocked(error instanceof Error && error.message ? error.message : reason === "timeout" ? "it timed out" : "it failed", hook)
   }
-  const { prompt, instructions, credentials = {}, redactions = [] } = result.payload ?? {}
+  const { prompt, instructions } = result.payload ?? {}
   if (typeof prompt !== "string" || !prompt.trim()) throw blocked("they left no prompt")
   return {
     run: prompt === run.prompt ? run : { ...run, prompt },
     instructions: instructions?.filter(Boolean).join("\n\n") || undefined,
-    env: credentials,
-    redactions: [...Object.values(credentials), ...redactions].filter(Boolean),
   }
 }
 
