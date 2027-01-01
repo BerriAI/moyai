@@ -105,10 +105,11 @@ export class CredentialHooks {
     const outcomes = await Promise.all(entries.map(entry => settle(entry, request)))
     let workspace: WorkspaceGrant | undefined
     const secrets: Record<string, string> = {}
-    let failure: { error: unknown } | undefined
+    // A built-in hook's own error is the one thrown, wherever it sits among the failures: callers tell it apart by class.
+    let failure: { error: unknown; passed?: boolean } | undefined
     outcomes.forEach((outcome, index) => {
       const entry = entries[index]
-      if ("error" in outcome) return void (failure ??= outcome)
+      if ("error" in outcome) return void (entry.builtIn && !failure?.passed ? failure = { ...outcome, passed: true } : failure ??= outcome)
       if (outcome.grant === undefined) return
       const grant = usable(outcome.grant, entry.builtIn)
       if (!grant || grant.named.some(([name]) => Object.hasOwn(secrets, name)) || (grant.workspace && workspace)) {
