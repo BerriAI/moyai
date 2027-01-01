@@ -106,6 +106,8 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .sidebar-session-link[aria-current] { font-weight: 500; }
 /* The last picture or video the session showed. It spans both lines, so the row keeps its height, and it steps aside for the row's actions. */
 .sidebar-session-link:has(> .session-proof) { grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--ui-space-4); }
+/* The two lines stay stacked in the first column when the still is hidden. */
+.sidebar-session-link:has(> .session-proof) > :not(.session-proof) { grid-column: 1; }
 .session-proof {
   display: grid; place-items: center; grid-column: 2; grid-row: 1 / span 2; align-self: center;
   width: var(--ui-control-md); height: var(--ui-control-md); overflow: hidden;
