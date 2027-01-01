@@ -3349,9 +3349,9 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
     const input = { path: "repo", repository: "org/repo", branch: "feature", commit: "a".repeat(40),
       baseBranch: "main", title: "Change", body: "", asOriginalRequester: true }
-    const first = await server.orchestrator.openPullRequestFromRun(run, input)
+    const first = await server.orchestrator.git.pullRequests.openFromRun(run, input)
     assert.ok("actionId" in first)
-    assert.deepEqual(await server.orchestrator.openPullRequestFromRun(run, input), first)
+    assert.deepEqual(await server.orchestrator.git.pullRequests.openFromRun(run, input), first)
     assert.equal(notices.length, 2)
     assert.equal(notices[1], notices[0])
     assert.ok(notices[1].endsWith(`approve pr ${first.actionId}`))
@@ -3382,7 +3382,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       ...run, id: "other-participant", operationKey: "other-participant", initiatorUserId: "other-user", initiatorSource: "slack",
       startedAt: new Date(Date.parse(run.startedAt) + 1).toISOString(),
     })]) {
-      await assert.rejects(server.orchestrator.openPullRequestFromRun(caller, input),
+      await assert.rejects(server.orchestrator.git.pullRequests.openFromRun(caller, input),
         { statusCode: 403, message: "The original requester could not be verified." })
     }
     assert.equal(open.mock.callCount(), 0)

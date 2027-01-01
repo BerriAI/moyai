@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
 import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -39,4 +39,37 @@ test("forced-colors mode keeps the skeleton marks visible without background fil
   const skeleton = blocks.find(block => block.includes("skeleton-row") && block.includes("skeleton-composer"))
   assert.ok(skeleton, "session.css has a forced-colors override for the skeleton marks")
   assert.match(skeleton, /(border|outline)[^;]*\b(GrayText|CanvasText|ButtonText)\b/, "outlines the marks with a system color")
+})
+
+// Regression for slow long conversations: Chromium cannot tell which elements a rule with :has() may newly match when
+// its last part fits any element, so it styles the whole page again on every insertion. Each history step, streamed
+// word and keystroke then pays for every element in the conversation.
+test("no rule with :has() ends in a part that fits any element", () => {
+  const source = new URL("../src/", import.meta.url)
+  const sheets = readdirSync(source, { recursive: true, encoding: "utf8" }).filter(name => name.endsWith(".css"))
+  assert.ok(sheets.length > 20, "reads the app's stylesheets")
+  /** Splits at the separators that sit outside every pair of brackets. */
+  const split = (text: string, separator: RegExp) => {
+    const parts = [""]
+    let depth = 0
+    for (const char of text) {
+      if ("([".includes(char)) depth++
+      if (")]".includes(char)) depth--
+      if (!depth && separator.test(char)) parts.push("")
+      else parts[parts.length - 1] += char
+    }
+    return parts.map(part => part.trim()).filter(Boolean)
+  }
+  const unkeyed = sheets.flatMap(name => {
+    const css = readFileSync(new URL(name, source), "utf8").replace(/\/\*[^]*?\*\//g, "")
+    return [...css.matchAll(/([^{};]+)\{/g)].flatMap(rule => split(rule[1], /,/))
+      .filter(selector => !selector.startsWith("@") && selector.includes(":has("))
+      .filter(selector => {
+        let subject = split(selector, /[\s>+~]/).at(-1)!
+        // What a part must not be, or must contain, does not say what it is.
+        for (let next = ""; next !== subject;) [next, subject] = [subject, subject.replace(/:(not|has)\((?:[^()]|\([^()]*\))*\)/g, "")]
+        return !/(^|[(,\s])[a-z]|[.#\[]/i.test(subject.replace(/::?[\w-]+(?!\()/g, ""))
+      }).map(selector => `${name}: ${selector}`)
+  })
+  assert.deepEqual(unkeyed, [])
 })
