@@ -157,8 +157,7 @@ it("gives the hook what earlier updates said about a tool call when the request 
     ],
   }])
   const seen: unknown[] = []
-  // Editing the input in place must not change what the second request shows.
-  moyai.before("tool", tool => { seen.push(structuredClone(tool)); (tool.input as { path: string }).path = "/" })
+  moyai.before("tool", tool => { seen.push(tool) })
 
   await collect(run("clean up"))
 
@@ -204,4 +203,26 @@ it("allows nothing once the turn is stopped, and tells a hook that is still deci
   // Well inside the hook's 30 second timeout: the turn did not wait for it.
   assert.ok(Date.now() - began < 10_000)
   assert.deepEqual(answers(fake), [])
+})
+
+it("refuses a tool call a hook changed, because the harness would still run the original", async () => {
+  const { fake, moyai, run } = setup([asksPermission, asksPermission, asksPermission])
+  const seen: unknown[] = []
+  // First run: a new payload. Second: an edit in place. Third: no change.
+  let change: "replace" | "edit" | "none" = "replace"
+  moyai.before("tool", tool => {
+    if (change === "replace") return { ...tool, input: { command: "npm test -- --safe" } }
+    if (change === "edit") (tool.input as { command: string }).command = "npm test -- --safe"
+  })
+  moyai.before("tool", tool => { seen.push(structuredClone(tool.input)) })
+
+  await collect(run("one"))
+  change = "edit"
+  await collect(run("two"))
+  change = "none"
+  await collect(run("three"))
+
+  // The second hook checked the narrowed command twice, but that is not what would have run.
+  assert.deepEqual(seen, [{ command: "npm test -- --safe" }, { command: "npm test -- --safe" }, { command: "npm test" }])
+  assert.deepEqual(answers(fake), ["no", "no", "yes"])
 })

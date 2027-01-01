@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process"
 import { Readable, Writable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
+import { isDeepStrictEqual } from "node:util"
 import {
   client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError,
   type RequestPermissionResponse, type SessionUpdate, type StopReason,
@@ -76,7 +77,13 @@ export async function* runTurn(
     if (instructions !== undefined && !(Array.isArray(instructions) && instructions.every(line => typeof line === "string"))) {
       throw new Error("Turn blocked by its hooks: instructions must be a list of strings")
     }
-    const allowTool = async (tool: ToolPayload, stop: AbortSignal) => hasToolPolicy() && !(await hooks.runBefore("tool", tool, stop)).blocked
+    // Core cannot send a changed tool call back to the harness, so a hook that changes one has not
+    // approved what will run. That call is refused.
+    const allowTool = async (tool: ToolPayload, stop: AbortSignal) => {
+      if (!hasToolPolicy()) return false
+      const verdict = await hooks.runBefore("tool", structuredClone(tool), stop)
+      return !verdict.blocked && isDeepStrictEqual(verdict.payload, tool)
+    }
     const turn = { ...options, prompt: [...(instructions ?? []), prompt].filter(Boolean).join("\n\n") }
     for await (const event of harnessTurn(harness, turn, gateway, allowTool)) {
       if (event.type === "done") status = event.stopReason === "cancelled" ? "interrupted" : "completed"
