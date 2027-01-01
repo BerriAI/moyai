@@ -86,6 +86,8 @@ export async function gatewayPermissions(send: Send, mcp: Omit<McpContext, "tool
   if (access) return {
     skills: skillActions(access),
     mcp: mcp.enabled ? mcpActions(access, team, role === "proxy_admin_viewer") : [],
+    // Adding providers and models changes the gateway for everyone, so only its admins may.
+    models: access === "admin",
   }
 }
 

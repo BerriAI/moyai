@@ -562,6 +562,12 @@ export class LiteLLMGateway {
     }
   }
 
+  /** Drop cached model lists after the gateway's models change, so pickers show the change at once. */
+  forgetModelCatalogs() {
+    this.modelCatalogs.clear()
+    this.metadata.clear()
+  }
+
   private async cachedModelCatalog(key: string, load: (preventCaching: () => void) => Promise<ModelEntry[]>): Promise<ModelEntry[]> {
     const cached = this.modelCatalogs.get(key)
     if (cached && cached.until > Date.now()) return cached.models

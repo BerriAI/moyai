@@ -12,6 +12,15 @@ Automations use the service model credential for inference. An automation withou
 
 To set the gateway at install time instead, set `gateway.apiBase` (`--gateway-url` with the install script). For a shared key, create a Kubernetes Secret with a scoped `LITELLM_API_KEY` and set `gateway.existingSecret` to its name; the script does this when `LITELLM_API_KEY` is set in its environment.
 
+## Add providers and models from Moyai
+
+A LiteLLM admin can add providers and models without opening the LiteLLM dashboard. Open **Settings → AI Gateway → Models & providers**:
+
+1. Choose **Add provider**, pick the provider and paste its API key. Moyai sends the key to LiteLLM, which stores it as a credential. Moyai does not keep it or show it again.
+2. Choose **Add model**, pick the provider and enter the provider's model ID, for example `gpt-4o`. Use `*` to serve every model from that provider. The model is ready to pick in new sessions.
+
+Every change is made with your own gateway access, so you need the LiteLLM Proxy Admin role, and LiteLLM needs a database with `store_model_in_db: true`. It works when people sign in with a password and a personal virtual key, or with token exchange. Models defined in the LiteLLM config file are listed but can only be changed in that file.
+
 ## Identify Moyai requests in LiteLLM
 
 Moyai sends `x-litellm-tags: moyai` to LiteLLM and adds a harness tag such as `moyai-harness:claude-code` and a session tag `moyai-session:<session id>` on session requests. **Settings → Usage** in Moyai links to the LiteLLM usage dashboard pre-filtered to the `moyai` tag, so spend and usage analytics live in the gateway rather than a second dashboard. It sets the gateway-facing User-Agent to `Moyai`. In the LiteLLM dashboard, open **Logs** and look for `moyai` in the **Tags** column (`request_tags` in the spend log).

@@ -1,5 +1,6 @@
 import type {
   Approval,
+  GatewayModelInput, GatewayModelsView, GatewayProviderInput,
   RoleInputBody,
   RoleView,
   Automation,
@@ -639,6 +640,15 @@ export const api = {
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
   saveConnectorOAuthClient: (serverId: string, client: { clientId: string; clientSecret: string }) =>
     req<{ saved: true }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/oauth-client`, { method: "PUT", body: JSON.stringify(client) }),
+  gatewayModels: () => req<GatewayModelsView>("/api/integrations/gateway-models"),
+  addGatewayProvider: (body: GatewayProviderInput) =>
+    req<{ saved: true }>("/api/integrations/gateway-providers", { method: "POST", body: JSON.stringify(body) }),
+  removeGatewayProvider: (name: string) =>
+    req<{ deleted: true }>(`/api/integrations/gateway-providers/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  addGatewayModel: (body: GatewayModelInput) =>
+    req<{ saved: true }>("/api/integrations/gateway-models", { method: "POST", body: JSON.stringify(body) }),
+  removeGatewayModel: (id: string) =>
+    req<{ deleted: true }>(`/api/integrations/gateway-models/${encodeURIComponent(id)}`, { method: "DELETE" }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),

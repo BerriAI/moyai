@@ -1198,6 +1198,11 @@ function App({ account, onAccountChange }: {
               models={models} modelsError={modelError} modelLoadFailed={modelLoadFailed}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
+              onModelsChange={async () => {
+                const sorted = sortModels((await api.models()).models)
+                setModels(sorted)
+                if (sorted.length) setModelError("")
+              }}
               onGatewayChange={settings => {
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
