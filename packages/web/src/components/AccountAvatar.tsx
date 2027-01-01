@@ -6,7 +6,7 @@ import { api } from "../v2-api"
 /** The signed-in person's Slack profile picture once they have linked Slack, otherwise their initials. */
 export function AccountAvatar({ name }: { name: string }) {
   const { data } = useQuery({
-    queryKey: ["slack-avatar"], queryFn: () => api.slackAvatar(), staleTime: 60 * 60_000, retry: false,
+    queryKey: ["slack-avatar"], queryFn: () => api.slackAvatar(), staleTime: 5 * 60_000, retry: false,
   })
   const [failed, setFailed] = React.useState<string>()
   const url = data?.avatarUrl
