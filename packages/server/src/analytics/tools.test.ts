@@ -4,7 +4,7 @@ import { SessionSchema, type Session } from "@moyai/shared"
 import { MemoryStore } from "../db/store.js"
 import type { GatewaySpendFetcher } from "../gateway/spend.js"
 import { hyphenatedPrefixes, mcpServerOfTool, rankToolUse } from "./tools.js"
-import { UsageAnalyticsService } from "./usage.js"
+import { MCP_PREFIXES_KEY, UsageAnalyticsService } from "./usage.js"
 
 // Events are stamped when they are appended, so the fixture is laid out around the real clock.
 const NOW = new Date()
@@ -256,6 +256,22 @@ describe("UsageAnalyticsService MCP and skill rankings", () => {
     assert.deepEqual(ids(await sighted.getUsage(admin, query)), ["google-calendar", "google-drive", "google_drive"])
     assert.deepEqual(ids(await blind.getUsage(member, query)), ["google-calendar", "google-drive"])
     assert.deepEqual(ids(await blind.getUsage(admin, query)), ["google-calendar", "google-drive", "google_drive"])
+  })
+
+  it("keeps the hyphenated names two viewers learn at the same time, and the shared list when a save fails", async () => {
+    const store = await seed()
+    const query = { days: 7 as const, scope: "all" as const, refresh: false, ...utc }
+    const seeing = (name: string) => new UsageAnalyticsService(store, noSpend, () => NOW, undefined, async () => [{ id: name, name }])
+    await Promise.all([seeing("google-drive").getUsage(admin, query), seeing("google-calendar").getUsage(member, query)])
+    const saved = async () => [...(await store.getSetting(MCP_PREFIXES_KEY))!.value.prefixes as string[]].sort()
+    assert.deepEqual(await saved(), ["google-calendar", "google-drive"])
+
+    await store.appendEvent("s-admin", null, "tool_call", { callId: "hy-3", name: "mcp__litellm__google-drive-search", input: {} })
+    await store.appendEvent("s-admin", null, "tool_call", { callId: "hy-4", name: "mcp__litellm__my-tool-run", input: {} })
+    store.withSettingLock = async () => { throw new Error("database down") }
+    const report = await seeing("my-tool").getUsage(admin, query)
+    assert.deepEqual(report.mcps.map(row => row.id).filter(id => /^(google-|my)/.test(id)).sort(), ["google-drive", "my-tool"])
+    assert.deepEqual(await saved(), ["google-calendar", "google-drive"])
   })
 
   it("counts one person once across their sign-in IDs", async () => {

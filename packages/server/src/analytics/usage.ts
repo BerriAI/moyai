@@ -702,14 +702,21 @@ export class UsageAnalyticsService {
    * grouped with the same list. Only the names are stored.
    */
   private async hyphenatedMcpPrefixes(servers: GatewayMcpServer[]): Promise<string[]> {
-    const saved = (await this.store.getSetting(MCP_PREFIXES_KEY).catch(() => null))?.value.prefixes
-    const known = Array.isArray(saved) ? saved.filter((prefix): prefix is string => typeof prefix === "string") : []
-    const added = hyphenatedPrefixes(servers).filter(prefix => !known.includes(prefix))
-    if (!added.length) return known
-    const all = [...known, ...added].slice(-MCP_PREFIXES_LIMIT)
+    const read = async (store: Pick<Store, "getSetting">) => {
+      const saved = (await store.getSetting(MCP_PREFIXES_KEY))?.value.prefixes
+      return Array.isArray(saved) ? saved.filter((prefix): prefix is string => typeof prefix === "string") : []
+    }
+    const known = await read(this.store).catch((): string[] => [])
+    const fresh = hyphenatedPrefixes(servers)
+    if (fresh.every(prefix => known.includes(prefix))) return known
+    const merge = (current: string[]) => [...current, ...fresh.filter(prefix => !current.includes(prefix))].slice(-MCP_PREFIXES_LIMIT)
+    // Read and write under the setting's lock, so two viewers learning different names both keep theirs.
     // A failed save only delays sharing the new names. This response still uses the shared list.
-    await this.store.putSetting(MCP_PREFIXES_KEY, { prefixes: all }).catch(() => {})
-    return all
+    return this.store.withSettingLock(MCP_PREFIXES_KEY, async locked => {
+      const all = merge(await read(locked))
+      await locked.putSetting(MCP_PREFIXES_KEY, { prefixes: all })
+      return all
+    }).catch(() => merge(known))
   }
 
   private isMoyaiLog(entry: GatewaySpendEntry): boolean {
