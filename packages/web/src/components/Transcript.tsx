@@ -384,10 +384,11 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // arrives as one block.
   const before = React.useRef<{ rows: number; shown: TranscriptRow[] }>({ rows: rows.length, shown: [] })
   let held = false
-  if (rows.length - before.current.rows > EARLIER_ROWS) {
+  if (rows.length > before.current.rows) {
     const kept = firstKeptRow(before.current.shown, rows, rowKey)
     const above = kept < 0 ? Math.max(0, rows.length - LATEST_ROWS) : kept
-    held = above > start + EARLIER_ROWS
+    // Even one row is held back: a step is what keeps the place of a reader who scrolled up.
+    held = above > start
     if (held) start = above
   }
   // Pages next to each other share one grid, so the drawn part never starts inside such a run: a grid that

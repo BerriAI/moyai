@@ -227,10 +227,17 @@ export function finishedTurns(items: SessionTimeline["items"]): FinishedTurn[] {
   })
 }
 
-/** The turns that ended after event `since`. Earlier history can load during a call, and its turns ended before the call began. */
-export function turnsSince(items: SessionTimeline["items"], since: number): FinishedTurn[] {
-  const earlier = new Set(items.flatMap(item => item.kind === "message" && item.event.seq <= since ? [item.event.id] : []))
-  return finishedTurns(items).filter(turn => !earlier.has(turn.id))
+/**
+ * The turns that ended after event `since`, each with the event that ended it. Earlier history can load during a
+ * call, and its turns ended before the call began. A turn is told apart by that event and not by its row: the row
+ * of a long reply is another one once the start of the reply has loaded.
+ */
+export function turnsSince(items: SessionTimeline["items"], since: number): Array<FinishedTurn & { seq: number }> {
+  const ends = new Map(items.flatMap(item => item.kind === "message" ? [[item.event.id, item.event.seq] as const] : []))
+  return finishedTurns(items).flatMap(turn => {
+    const seq = ends.get(turn.id) ?? 0
+    return seq > since ? [{ ...turn, seq }] : []
+  })
 }
 
 /** The turns that ended after the one last handed to the voice. Only the newest when that one is no longer listed. */

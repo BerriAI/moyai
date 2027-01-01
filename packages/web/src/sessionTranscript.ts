@@ -418,10 +418,10 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
   const draw = (events: SessionEvent[]) => {
     const index = () => {
       const shown = project?.(events) ?? events
-      // A projection can add messages of its own, which have no sequence. Those from before the loaded part
-      // wait for the events they belong with, or they would show twice once those arrive.
-      const from = missing > 0 && project ? events[0]?.createdAt : undefined
-      return createSessionTimeline(from ? shown.filter(event => event.seq > 0 || event.createdAt >= from) : shown)
+      // A projection can add messages of its own, which have no sequence. Those it puts ahead of the loaded
+      // part wait for the events they belong with, or they would show twice once those arrive.
+      const loaded = missing > 0 && project ? shown.findIndex(event => event.seq > 0) : 0
+      return createSessionTimeline(loaded > 0 ? shown.slice(loaded) : shown)
     }
     const drawn = timeline = index()
     redraw = () => {
