@@ -124,7 +124,22 @@ For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_E
 
 ## Packages
 
-Moyai is built in layers. Two packages are the base, and everything else is an app or a plugin on top of them. The layout is part way there: [#2114](https://github.com/BerriAI/moyai/issues/2114) tracks the move, and the "Today" column says what is on `main` now.
+```mermaid
+flowchart TB
+  subgraph MOYAI["Moyai"]
+    direction TB
+    APPS["Web, Slack, CLI, desktop and plugins"]
+    DURABLE["@moyai/durable"]
+    CORE["@moyai/core"]
+    APPS --> DURABLE --> CORE
+  end
+```
+
+- **Web, Slack, CLI, desktop and plugins** are how people use Moyai and how features get added. They start work and show the results.
+- **`@moyai/durable`** is the server side. It keeps sessions running in sandboxes and makes sure a turn is not lost.
+- **`@moyai/core`** runs one agent turn. It launches a harness and talks to the LiteLLM gateway.
+
+Each layer builds only on what is below it. The layout is part way there: [#2114](https://github.com/BerriAI/moyai/issues/2114) tracks the move, and the "Today" column says what is on `main` now.
 
 | Package | Description | Today |
 |---------|-------------|-------|
@@ -138,7 +153,7 @@ Moyai is built in layers. Two packages are the base, and everything else is an a
 | **[desktop](packages/desktop)** | The macOS desktop app | In use. Planned to move to `interfaces/desktop` ([#2169](https://github.com/BerriAI/moyai/issues/2169)) |
 | **[plugins](packages/server/src/plugins)** | Features that build on the two packages: Slack, Teams, GitHub, bots, automations, and your own | Plugins live in `packages/server/src/plugins` today. Automations and outcome storage are there, and automations load through the plugin host in `host.ts`. Slack, Teams and GitHub are still in other `packages/server` folders. Loading a plugin from its own repo is not on `main` yet ([#2131](https://github.com/BerriAI/moyai/issues/2131)) |
 
-Each layer builds on the one below: `core` stands alone, `durable` builds on `core`, and apps and plugins build on both. Only `@moyai/core` and `@moyai/durable` are packages to build on. The rest are listed by folder.
+Only `@moyai/core` and `@moyai/durable` are packages to build on. The rest are listed by folder.
 
 ```
 packages/
