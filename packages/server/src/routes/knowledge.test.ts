@@ -730,6 +730,52 @@ it("blanks memory files when a later page fails and caps them below the turn bod
   assert.match(knowledgeFilesPrompt(big) ?? "", new RegExp(`${big.omitted} facts did not fit\\.$`))
 })
 
+it("writes facts saved as always-on into the prompt of every turn", async () => {
+  const store = new MemoryStore()
+  let memories: object[] = []
+  const login = {
+    account: async (id: string) => ({ user: { id, teamId: team.scope_id }, revision: "one" }),
+    connectorRequest: async (_id: string, path: string) => Response.json({
+      spaces: [personal, team],
+      memories: new URL(path, "https://example.test").searchParams.get("page") === "1" ? memories : [], total: memories.length,
+    }),
+  } as unknown as DelegatedGatewayLogin
+  const gateway = new LiteLLMGateway(config, login)
+  const session = SessionSchema.parse({
+    id: "session", title: "", userId: "owner", sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  })
+
+  memories = [
+    { ...fact, ...team, value: "The staging cluster is in us-west." },
+    { ...fact, ...personal, value: "Always:  drive every fix\nto a merged PR." },
+    { ...fact, ...team, value: "always: run the bot loop on every PR." },
+    { ...fact, ...team, value: "Not always: this one only mentions the word." },
+  ]
+  const owner = await knowledgeFiles(store, gateway, session, "owner")
+  assert.deepEqual(owner.always, ["- drive every fix to a merged PR. (personal)", "- run the bot loop on every PR. (team)"])
+  const prompt = knowledgeFilesPrompt(owner) ?? ""
+  assert.match(prompt, /Always-on memories\. Follow these on every turn[^\n]*\n- drive every fix to a merged PR\. \(personal\)\n- run the bot loop on every PR\. \(team\)$/)
+  assert.doesNotMatch(prompt, /staging cluster|only mentions/)
+  // The files still hold every fact, so its memory_id can be found to edit or delete it.
+  assert.equal(owner.count, 4)
+  assert.match(owner.files[`${KNOWLEDGE_DIR}/personal.md`], /^- Always: drive every fix to a merged PR\. \(memory_id /)
+
+  // Someone else's turn in the owner's session never carries the owner's, or their own, personal facts.
+  assert.deepEqual((await knowledgeFiles(store, gateway, session, "peer")).always, ["- run the bot loop on every PR. (team)"])
+  // Without always-on facts the prompt is what it was.
+  memories = [memories[0]]
+  assert.doesNotMatch(knowledgeFilesPrompt(await knowledgeFiles(store, gateway, session, "owner")) ?? "", /Always-on/)
+
+  // The prompt is resent every turn, so always-on facts past the cap stay in the files only.
+  memories = Array.from({ length: 40 }, () => ({ ...fact, ...team, value: "always: " + "x".repeat(200) }))
+  const many = await knowledgeFiles(store, gateway, session, "owner")
+  assert.ok(many.always.length > 0 && many.always.join("\n").length <= 4 * 1024, `${many.always.length} entries`)
+  assert.equal(many.always.length + many.alwaysOmitted, 40)
+  assert.equal(many.count, 40)
+  assert.match(knowledgeFilesPrompt(many) ?? "", new RegExp(`\\n${many.alwaysOmitted} more always-on memories did not fit\\.`))
+})
+
 it("moves a fact to another space by saving a copy there and removing the original", async () => {
   const copy = randomUUID()
   let calls: [string, string, unknown][] = []
