@@ -76,7 +76,10 @@ export function registerTalkRoutes(
     }
     const { sdp } = Offer.parse(request.body)
     reply.header("cache-control", "private, no-store")
-    return { sdp: await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title)) }
+    // A tap taken back closes the request. The call is then not opened.
+    const gone = new AbortController()
+    reply.raw.once("close", () => gone.abort())
+    return { sdp: await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title), gone.signal) }
   }
   // From Home the call has no session yet. The first spoken request starts one, as the first typed one does.
   app.post("/api/talk", { bodyLimit: 32768, ...limited }, (request, reply) => talk(request, reply))
