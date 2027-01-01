@@ -149,9 +149,11 @@ export * from "./gateway/index.js";
 export * from "./harness.js";
 export * from "./hooks.js";
 export * from "./moyai.js";
+export type { Run, RunEvent, RunOptions } from "./run.js";
 
 // ---- dist/moyai.d.ts
 import { HarnessRegistry, type HarnessDefinition } from "./harness.js";
+import { type Run, type RunOptions } from "./run.js";
 export type MoyaiOptions = {
     gateway: string;
     apiKey: string;
@@ -160,6 +162,28 @@ export type MoyaiOptions = {
 };
 export declare class Moyai {
     readonly harnesses: HarnessRegistry;
-    constructor(_options: MoyaiOptions);
+    constructor(options: MoyaiOptions);
     harness(definition: HarnessDefinition): this;
+    run(options: RunOptions): Run;
 }
+
+// ---- dist/run.d.ts
+import { type SessionUpdate, type StopReason } from "@agentclientprotocol/sdk";
+import type { HarnessDefinition } from "./harness.js";
+export type RunOptions = {
+    harness: string;
+    model: string;
+    prompt: string;
+    workspace: string;
+};
+export type RunEvent = {
+    type: "update";
+    update: SessionUpdate;
+} | {
+    type: "done";
+    stopReason: StopReason;
+};
+export type Run = {
+    events: AsyncIterable<RunEvent>;
+};
+export declare function runTurn(harness: HarnessDefinition, options: RunOptions, gateway: Record<string, string>): AsyncGenerator<RunEvent>;

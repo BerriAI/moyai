@@ -84,6 +84,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A finished turn's steps, a group of tool calls and a tool call's output are each drawn when their row is first opened, and stay as they were left after that. Until then they are not in the page, so the browser's find does not reach them. A long turn shows its first steps with the tap and the rest right after.
 - A running turn keeps its steps in view, its current step says what it is doing, and an opened step follows its live output.
 - A finished reply or Slack message is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer ones have taken its place.
+- Once the Markdown renderer has arrived after a page load, its parser is warmed up with short samples while the page is idle, so the first conversation opened does not wait for it. No sample is parsed within a second of a touch, a key or a scroll.
 - Going back to one of a person's own conversations that is still remembered draws it at once, from the transcript kept and the state its menu row shows, and the server's answer then corrects it. A session waiting on an approval, a Slack conversation, a bot chat and a session someone else shared wait for that answer.
 - A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
 - A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.
@@ -130,6 +131,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Switching from a session to another tab (such as Skills or Settings) keeps the active session mounted via `React.Activity` so drafts and undo history survive until the user opens a different session.
 - Moving between sessions and pages does not check the sign-in again.
 - SSO redirects and session-expiry bounces save the full in-app route and restore it after sign-in instead of landing on Home.
+- The account is read again on return to the tab, so a role, a team or a saved default changed elsewhere shows without a reload. The same answer draws nothing, an answer asked for before the person saved a change of their own is dropped, and a page with no account asks for none. A login that has ended is noticed then and by any request the server refuses. Signing out is not taken for one.
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.
 
