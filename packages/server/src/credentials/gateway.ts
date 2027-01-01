@@ -34,7 +34,7 @@ export class GatewayCredentials {
     try {
       // Inference stays on the service model credential. With tools, the task
       // turn also gets its creator's skills, image and additional-model access.
-      const access = await this.gateway.runnerAccess(run.initiatorUserId ?? null, run.id, traceparent, tools, undefined, skills, "automation")
+      const access = await this.gateway.runnerAccess(run.initiatorUserId ?? null, run.id, traceparent, tools, undefined, skills, "automation", run.modelId)
       if (access.teamId !== creator.teamId) return service
       return {
         ...service, gatewayRevision: access.gatewayRevision, gatewayMcpToken: access.gatewayMcpToken, gatewayImageToken: access.gatewayImageToken,

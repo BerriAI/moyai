@@ -1256,7 +1256,15 @@ export function registerOrchestration(
       }
       const bot = await botStore(store).getBot(botId)
       if (!bot?.enabled || bot.ownerId !== caller.userId || !canReachBot(caller, bot)) {
-        return textResult({ error: "Bot not found or disabled." }, "orchestration.not_found_or_inaccessible")
+        // One answer for a missing, disabled, unreachable or someone else's
+        // bot, so the reply does not reveal which bots exist. It still names
+        // the way out: a repeat of the same id can never succeed.
+        const error = "Bot not found or disabled."
+        return textResult({
+          error,
+          retryable: false,
+          message: "Do not retry this botId. Call list_bots and pass an id from its result. You can only delegate to enabled bots you own; if the bot you want is not listed, tell the user instead of retrying.",
+        }, "orchestration.not_found_or_inaccessible", error)
       }
       // When an admin configured an A2A gateway, bot-to-bot delegation goes
       // through it as an A2A message/send so gateway policy applies. The
