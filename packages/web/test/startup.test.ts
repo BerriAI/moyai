@@ -432,9 +432,12 @@ test("a phone's session link holds the session list until the session arrives, a
   // A session link on a phone asks only once the session has arrived, failed, or the menu was opened.
   const link = holdSessionList(true, never)
   void link.released.then(() => asked.push("link"))
-  // A refresh the stream asks for meanwhile waits behind the held list instead of downloading beside the session.
+  // A refresh the stream asks for meanwhile waits behind the held list, and then for that list's own download,
+  // instead of downloading beside the session or beside the first list.
   let refreshes = 0
-  const fromStream = afterStartupList(link.released, () => { refreshes += 1 }, link.released.then(() => never))
+  let listed!: () => void
+  const list = link.released.then(() => new Promise<void>(resolve => { listed = resolve }))
+  const fromStream = afterStartupList(list, () => { refreshes += 1 }, link.released.then(() => never))
   fromStream()
   await tick()
   assert.deepEqual(asked, ["home"], "the list stays back while the session downloads")
@@ -443,7 +446,26 @@ test("a phone's session link holds the session list until the session arrives, a
   link.release()
   await tick()
   assert.deepEqual(asked, ["home", "link"])
+  assert.equal(refreshes, 0, "the first list is still downloading")
+  listed()
+  await tick()
   assert.equal(refreshes, 1)
+
+  // The wait for a stalled list starts when the list is asked for, so a long session download does not use it up.
+  const slow = holdSessionList(true, never)
+  let stalled!: () => void
+  let late = 0
+  const afterSlow = afterStartupList(slow.released.then(() => never), () => { late += 1 },
+    slow.released.then(() => new Promise<void>(resolve => { stalled = resolve })))
+  afterSlow()
+  await tick()
+  assert.equal(late, 0)
+  slow.release()
+  await tick()
+  assert.equal(late, 0, "released, and the stalled list still has its full wait")
+  stalled()
+  await tick()
+  assert.equal(late, 1)
 
   // A session that stalls gives the list up when the wait is over.
   let over!: () => void

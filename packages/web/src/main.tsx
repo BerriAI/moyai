@@ -556,7 +556,8 @@ function App({ account, onAccountChange }: {
     ])
     // Nothing is held once the first list has been asked for, so a later run of this effect asks at once.
     const listAsked = listHold.released
-    const startupList = listAsked.then(() => refreshSessions(() => !cancelled))
+    // A page that went away while the list was held asks for nothing.
+    const startupList = listAsked.then(() => cancelled ? undefined : refreshSessions(() => !cancelled))
     void runStartupFetches(
       catalog,
       startupList,
