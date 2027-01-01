@@ -179,7 +179,7 @@ test("each tab's URL shows that tab's page, names it in the title and marks it i
   // Inside Customizations and Settings, the section in the URL is the one marked current.
   await app.visit("/customizations/mcp", { url: "/customizations/mcp", heading: "MCPs" })
   assert.deepEqual([...app.document.querySelectorAll('.customizations-nav [aria-current="page"]')].map(link => link.textContent), ["MCPs"])
-  await app.visit("/settings/usage", { url: "/settings/usage", heading: "Usage" })
+  await app.visit("/settings/usage", { url: "/settings/usage", heading: "Usage analytics" })
   assert.deepEqual(app.settingsSection(), { menu: ["Usage"], shown: "Usage" })
 
   // Anything that is not a page is a new session, as is the old list URL.
@@ -246,13 +246,13 @@ test("a member sees only personal and workspace settings, and admin-only links f
     ["Workspace", "People & access", "Usage", "Connections"],
   ])
   for (const section of ["session-execution", "harnesses", "gateway", "security-privacy", "notifications", "not-a-section"]) {
-    await app.visit("/settings/usage", { url: "/settings/usage", heading: "Usage" })
+    await app.visit("/settings/usage", { url: "/settings/usage", heading: "Usage analytics" })
     await app.visit("/settings/" + section, { url: "/settings", heading: "Profile" })
   }
   await app.opensSettingsSections({
     "session-preferences": "Session preferences", "personal-credentials": "Personal credentials", usage: "Usage",
     "people-and-access": "People & access", connections: "Connections",
-  })
+  }, { usage: "Usage analytics" })
   // People & access shows a member the team and the roles, and drops a tab it does not offer from the link.
   await app.visit("/settings/people-and-access?tab=roles", { url: "/settings/people-and-access?tab=roles", heading: "Roles & permissions" })
   assert.deepEqual(app.peopleTabs(), ["Team members", "Roles & permissions"])
@@ -299,7 +299,7 @@ test("an admin sees every settings group, and People & access only where the wor
     "session-preferences": "Session preferences", "personal-credentials": "Personal credentials", usage: "Usage",
     "people-and-access": "People & access", connections: "Connections",
     "session-execution": "Session execution", harnesses: "Harnesses", gateway: "AI Gateway", "security-privacy": "Security & privacy",
-  }, { harnesses: "Coding harnesses" })
+  }, { harnesses: "Coding harnesses", usage: "Usage analytics" })
   await withDirectory.visit("/settings/connections?provider=onepassword&view=workspace", { url: "/settings/connections?provider=onepassword&view=workspace", page: "settings-layout" })
   await withDirectory.visit("/?slack=connected", { url: "/settings/connections?provider=slack&view=workspace", heading: "Slack" })
 
