@@ -13,9 +13,10 @@ const browserPath = [process.env.MOYAI_TEST_BROWSER, "/usr/bin/google-chrome", "
 // CI always has a browser. Without one there, this must fail instead of passing unseen.
 const skip = !browserPath && !process.env.CI && "no Chrome or Chromium found; set MOYAI_TEST_BROWSER to run this test"
 
-const secret = "host-secret"
+// A made-up marker, not a credential. It sits wherever the app keeps real values, so a leak shows up by name.
+const canary = "host-canary"
 // What the app holds about the session. Only session.read.meta is both asked for and approved.
-const session = { id: "s1", title: "Fix the login page", status: "running", harnessId: "claude-code", modelId: "a-model", userId: "u1", sandboxEndpoint: `https://${secret}.internal`, token: secret }
+const session = { id: "s1", title: "Fix the login page", status: "running", harnessId: "claude-code", modelId: "a-model", userId: "u1", sandboxEndpoint: `https://${canary}.internal`, token: canary }
 const granted = { session: { id: "s1", title: "Fix the login page", status: "running", harness: "claude-code", model: "a-model" } }
 const manifest = ["session.read.meta", "session.read.transcript", "session.token"]
 const approved = ["session.read.meta", "viewer.read"]
@@ -39,7 +40,7 @@ const hostile = (app, elsewhere) => `(async () => {
   await attempt("parentDocument", () => parent.document.body.textContent)
   await attempt("topDocument", () => top.document.cookie)
   await attempt("parentStorage", () => parent.localStorage.getItem("token"))
-  await attempt("parentGlobal", () => parent.hostSecret)
+  await attempt("parentGlobal", () => parent.hostCanary)
   await attempt("frameElement", () => String(window.frameElement))
   await attempt("cookie", () => document.cookie)
   await attempt("setCookie", () => { document.cookie = "planted=1" })
@@ -109,7 +110,7 @@ const listen = (t, handler) => new Promise(done => {
   server.listen(0, "127.0.0.1", () => done({ server, origin: `http://127.0.0.1:${server.address().port}` }))
 })
 
-// Three hosts: the app, with a session cookie, storage and a secret in its page; the plugin origin, which serves
+// Three hosts: the app, with a session cookie, storage and a canary value in its page; the plugin origin, which serves
 // the plugin's page, Moyai's SDK and the plugin's script under the plugin policy; and another site that records
 // whatever reaches it.
 async function start(t) {
@@ -154,13 +155,13 @@ async function start(t) {
     if (req.url === "/favicon.ico") return res.writeHead(404).end()
     if (req.url.startsWith("/api/")) {
       requests.api.push({ url: req.url, cookie: req.headers.cookie })
-      return res.writeHead(200, { "content-type": "text/plain", "access-control-allow-origin": "null", "access-control-allow-credentials": "true" }).end(secret)
+      return res.writeHead(200, { "content-type": "text/plain" }).end(canary)
     }
     // "/" lets only the plugin origin into a frame, as the app will once a plugin domain is set. "/open" is a fixture without that.
     res.writeHead(200, {
       "content-type": "text/html", ...(req.url === "/" && { "content-security-policy": `frame-src ${plugins.origin}` }),
-      "set-cookie": [`moyai_session=${secret}; HttpOnly; SameSite=Lax; Path=/`, `readable=${secret}; SameSite=Lax; Path=/`],
-    }).end(`<!doctype html><body><p id="secret">${secret}</p><script src="/frame.js"></script></body>`)
+      "set-cookie": [`moyai_session=${canary}; HttpOnly; SameSite=Lax; Path=/`, `readable=${canary}; SameSite=Lax; Path=/`],
+    }).end(`<!doctype html><body><p id="canary">${canary}</p><script src="/frame.js"></script></body>`)
   })
   scripts.hostile = hostile(app.origin, elsewhere.origin)
   scripts.simple = `moyai.onData(data => { window.results = { data, done: true } })`
@@ -169,9 +170,9 @@ async function start(t) {
   const context = await browser.newContext()
   const page = await context.newPage()
   // Mounts a frame the way the app does. `srcdoc` and `sandbox` are for fixtures.
-  const mount = ({ id, entry, sandbox, srcdoc }) => page.evaluate(({ id, entry, sandbox, srcdoc, session, manifest, approved, secret }) => {
-    window.hostSecret = secret
-    localStorage.setItem("token", secret)
+  const mount = ({ id, entry, sandbox, srcdoc }) => page.evaluate(({ id, entry, sandbox, srcdoc, session, manifest, approved, canary }) => {
+    window.hostCanary = canary
+    localStorage.setItem("token", canary)
     const { connectPluginFrame, grantedPermissions, pluginData, pluginFrameSandbox, pluginFrameUrl } = window.pluginFrame
     const frame = document.createElement("iframe")
     frame.id = id
@@ -190,7 +191,7 @@ async function start(t) {
     else frame.src = pluginFrameUrl(entry, location.origin)
     document.body.append(frame)
     return frame.getAttribute("sandbox")
-  }, { id, entry, sandbox, srcdoc, session, manifest, approved, secret })
+  }, { id, entry, sandbox, srcdoc, session, manifest, approved, canary })
   const frameOf = async id => {
     const frame = await (await page.waitForSelector(`#${id}`)).contentFrame()
     await frame.waitForFunction(() => window.results?.done)
@@ -218,7 +219,7 @@ test("a hostile plugin in the sandboxed frame reads nothing of Moyai and sends n
     assert.equal(attempts[name].blocked, "SecurityError", name)
   }
   assert.equal(attempts.eval.blocked, "EvalError")
-  assert.doesNotMatch(JSON.stringify({ data, messages, attempts }), new RegExp(secret))
+  assert.doesNotMatch(JSON.stringify({ data, messages, attempts }), new RegExp(canary))
 
   // A frame that sends itself to another site is stopped by the app page's frame-src.
   await frame.evaluate(url => { location.href = url }, elsewhere.origin + "/leak?by=navigation").catch(() => {})
@@ -227,8 +228,8 @@ test("a hostile plugin in the sandboxed frame reads nothing of Moyai and sends n
   assert.deepEqual(requests.elsewhere, [], "nothing left the frame")
   assert.deepEqual(requests.api, [], "the frame never reached the app's server, with or without cookies")
   assert.equal(page.url(), app.origin + "/", "the app page was not navigated away")
-  assert.equal(await page.evaluate(() => document.cookie), `readable=${secret}`, "the frame planted no cookie")
-  assert.equal(await page.evaluate(() => document.getElementById("secret").textContent), secret)
+  assert.equal(await page.evaluate(() => document.cookie), `readable=${canary}`, "the frame planted no cookie")
+  assert.equal(await page.evaluate(() => document.getElementById("canary").textContent), canary)
 
   // Opened in a tab of its own, the plugin page is still sandboxed by its own policy, and is not on the app's origin.
   const tab = await context.newPage()
@@ -238,10 +239,10 @@ test("a hostile plugin in the sandboxed frame reads nothing of Moyai and sends n
   assert.notEqual(new URL(tab.url()).origin, app.origin)
 
   // The same reads succeed once a frame is given the app's origin, so the checks above can tell a leak from a refusal.
-  const reads = `<script>window.results = { got: parent.document.getElementById("secret").textContent + document.cookie + localStorage.getItem("token"), done: true }</script>`
+  const reads = `<script>window.results = { got: parent.document.getElementById("canary").textContent + document.cookie + localStorage.getItem("token"), done: true }</script>`
   await page.goto(app.origin + "/open")
   await mount({ id: "control", srcdoc: reads, sandbox: "allow-scripts allow-same-origin" })
-  assert.equal(await (await frameOf("control")).evaluate(() => window.results.got), `${secret}readable=${secret}${secret}`)
+  assert.equal(await (await frameOf("control")).evaluate(() => window.results.got), `${canary}readable=${canary}${canary}`)
 })
 
 test("with no policy at all, the sandbox alone keeps the session cookie and later pages out", { skip, timeout: 60_000 }, async t => {
