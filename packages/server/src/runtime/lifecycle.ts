@@ -95,6 +95,7 @@ import { learnsFromTurn, voicePrompt } from "./voice.js"
 import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
+import { afterTurn, type TurnHooks } from "./turn-hooks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import {
   assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses, readHarnessPolicy,
@@ -349,7 +350,7 @@ function checkpointSkipReason(error: unknown): string | undefined {
 
 const transcriptKinds: readonly SessionEventKind[] = [
   "generated_image", "shared_file", "gateway_artifact",
-  "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "tool_call", "tool_result",
+  "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "talk_turn", "tool_call", "tool_result",
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
 const handoffKinds: readonly SessionEventKind[] = [
@@ -534,6 +535,8 @@ export class SessionOrchestrator {
   readonly git: GitRouter
   /** Set by a chat surface to mark merged PRs in their session's conversation. */
   onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
+  /** Runs after("turn") hooks. Unset, turns behave as if no hook exists. */
+  turnHooks?: TurnHooks
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
   readonly goals: GoalManager
@@ -1035,7 +1038,7 @@ export class SessionOrchestrator {
     }
   }
 
-  private async emitEvent(
+  async emitEvent(
     sessionId: string,
     runId: string | null,
     kind: SessionEventKind,
@@ -1598,11 +1601,11 @@ export class SessionOrchestrator {
         // A running run with no trace was claimed pre-execution and never
         // started, so its pickup is still the execution start.
         await tx.updateRun(run.id, { status: "running", ...((run.status === "queued" || !run.traceId) && { executingAt: new Date().toISOString() }) })
-        // A message queued behind another turn cleared needsYou when it was sent, but that turn may have set it again.
+        // A message queued behind another turn cleared needsYou and nextSteps when it was sent, but that turn may have set them again.
         const answered = run.status === "queued" && (await tx.turnStart(session.id, run.id))?.userAuthored === true
         await tx.updateSession(session.id, {
           status: session.sandboxId ? "running" : "allocating",
-          ...(answered && { needsYou: null }),
+          ...(answered && { needsYou: null, nextSteps: null }),
           ...(session.status === "checkpointing" && { checkpointStartedAt: null }),
         })
         if (run.status === "queued") await this.record(tx, session.id, run.id, "status", { status: "running" })
@@ -2624,15 +2627,11 @@ export class SessionOrchestrator {
     const { sessionId } = run
     const failed = status === "failed"
     const adapter = failed ? acpSetupTimeoutAdapter(text) : undefined
-    if (adapter) {
-      // Count only a finalization that commits, so a rolled-back and retried run is counted once.
-      const record = () => {
-        getMoyaiMetrics().acpSetupTimeouts.add(1, { harness: run.harnessId, adapter })
-        console.warn(`ACP adapter setup timed out: sessionId=${sessionId} runId=${run.id} harness=${run.harnessId} adapter=${adapter}`)
-      }
-      if (store instanceof PostgresStore) store.afterCommit(record)
-      else record()
-    }
+    // Count only a finalization that commits, so a rolled-back and retried run is counted once.
+    if (adapter) store.afterCommit(() => {
+      getMoyaiMetrics().acpSetupTimeouts.add(1, { harness: run.harnessId, adapter })
+      console.warn(`ACP adapter setup timed out: sessionId=${sessionId} runId=${run.id} harness=${run.harnessId} adapter=${adapter}`)
+    })
     const terminal = status === "completed"
       ? await store.appendEvent(sessionId, run.id, "assistant_message", {
         text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
@@ -2677,6 +2676,7 @@ export class SessionOrchestrator {
     // e.g. an ACP setup timeout surfaced through a runner error event.
     const classified = failed ? classifyTerminalFailure(text) : undefined
     this.recordRunOutcome(store, run, status, failed ? (classified !== "unknown" ? classified : failureReason) : undefined, inAttempt)
+    afterTurn(this.turnHooks, store, run, status, text)
     return queued
   }
 

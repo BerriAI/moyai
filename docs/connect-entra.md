@@ -11,7 +11,9 @@ Set up single sign-on so your team signs in to Moyai with Microsoft Entra ID (fo
 5. Use each group's object ID as its team ID in LiteLLM. To show a readable name in Moyai, set an alias in **Settings → People & access → Teams**.
 6. Open Moyai in a private window and sign in. For password sign-in, open `/?local`.
 
-Moyai creates a single-tenant app with its redirect URI, groups claim, client secret and admin consent. It asks for `Application.ReadWrite.All` and `DelegatedPermissionGrant.ReadWrite.All` to do that. It uses the approval once and does not store it. If a step fails or you leave the page before it finishes, it removes what it created.
+Moyai creates a single-tenant app with its redirect URI, groups claim, client secret and admin consent. It asks for `Application.ReadWrite.All` and `DelegatedPermissionGrant.ReadWrite.All` to do that. It uses the approval once and does not store it. If a step fails or you leave the page before it finishes, it deletes the apps it created. Entra keeps them under **App registrations → Deleted applications** for 30 days.
+
+Whether setup finishes or not, Entra keeps your approval of those two permissions for **Microsoft Graph Command Line Tools**. Moyai does not need it after setup. To remove it, [revoke the app's permissions](https://learn.microsoft.com/entra/identity/enterprise-apps/manage-application-permissions) with PowerShell or Microsoft Graph, because the Entra admin center cannot revoke one person's approval. Microsoft's sample script removes everyone's approvals for that app, so limit it to your account if other people use Microsoft Graph PowerShell.
 
 The client secret expires on the date Moyai shows. Before then, choose **Change provider → Microsoft Entra ID** and connect again, then assign the groups to the new app and delete the old one.
 
