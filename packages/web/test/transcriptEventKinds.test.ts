@@ -129,6 +129,8 @@ test("a queued follow-up shows its place in the queue instead of a time, and onl
   // Without an active run or a handler there is nothing to send ahead of.
   none(draw([first], { followUpRuns: [{ id: "run-2" }], onSendNow() {} }), "button.send-now-action")
   none(draw([first], { followUpRuns: [{ id: "run-2" }], activeRunId: "run-1" }), "button.send-now-action")
+  // A queue of one has no place worth counting.
+  assert.equal(words(one(draw([first], { followUpRuns: [{ id: "run-2" }] }), ".queue-badge[role=status]")), "Queued")
 })
 
 test("a viewer of a shared session sees the owner's name on each prompt and Moyai's byline before its reply", () => {

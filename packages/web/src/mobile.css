@@ -147,6 +147,10 @@
     .transcript-body { gap: 24px; }
     .message { font-size: 16px; line-height: 1.6; }
     .user-message { max-width: 85%; padding: 11px 16px; line-height: 1.5; }
+    :is(.user-message, .shared-message):has(> .queue-badge) { margin-block-end: 36px; }
+    .queue-badge { inset-block-start: calc(100% + 8px); gap: 10px; font-size: 14px; line-height: 20px; }
+    .queue-badge .send-now-action { height: 32px; min-height: 32px; padding-inline: 12px; border-radius: var(--ui-radius); font-size: 14px; }
+    .queue-badge .send-now-action::after { inset: -6px; }
     .session-activity, .turn-work, .working, .task-notice { font-size: 14px; }
     .approval-request { gap: 14px; padding: 16px; font-size: 15px; }
     /* The top bar already says it needs approval. */

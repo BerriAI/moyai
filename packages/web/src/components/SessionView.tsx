@@ -140,7 +140,7 @@ interface SessionViewProps {
   onSwitchHarness: (harnessId: string) => Promise<void>
   onDecideApproval: (approvalId: string, approved: boolean, always?: boolean) => Promise<void>
   onGoalChange?: (goal: Session["goal"]) => void
-  onSendNow?: (activeRunId: string, queuedRunId: string) => void
+  onSendNow?: (activeRunId: string, queuedRunId: string) => unknown
 }
 
 // An open file or preview stays mounted while the panel is closed, so its frame keeps its state.

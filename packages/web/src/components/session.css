@@ -252,11 +252,18 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .approval-menu strong { font-weight: 500; }
 .approval-menu small { color: var(--ui-muted); font-size: 12px; }
 
+/* A queued prompt keeps its state and Send now in the gap below it, so that gap grows to hold a real button. */
+:is(.user-message, .shared-message):has(> .queue-badge) { margin-block-end: 26px; }
 .queue-badge {
-  position: absolute; inset-inline-end: 8px; inset-block-start: calc(100% + 1px);
-  display: inline-flex; align-items: baseline; gap: 8px;
-  font-size: 13px; line-height: 1; color: var(--ui-muted); white-space: nowrap;
+  position: absolute; inset-inline-end: 0; inset-block-start: calc(100% + 6px);
+  display: inline-flex; align-items: center; gap: 8px;
+  font-size: 12px; line-height: 16px; color: var(--ui-muted); white-space: nowrap; font-variant-numeric: tabular-nums;
 }
+.shared-message > .queue-badge { inset-inline: 0 auto; }
+.queue-state { display: inline-flex; align-items: center; gap: 5px; }
+.queue-badge .send-now-action { position: relative; min-height: 24px; color: var(--ui-foreground); }
+/* The chip stays small; its touch area does not. */
+.queue-badge .send-now-action::after { content: ""; position: absolute; inset: -10px -6px; }
 .compaction-elapsed { font-variant-numeric: tabular-nums; }
 
 .chat .composer-wrap { width: calc(100% - 2 * var(--ui-gutter)); padding: 8px 0 24px; }

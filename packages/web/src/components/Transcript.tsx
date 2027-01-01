@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowDown, Check, ChevronRight, Copy, Download, FileText, Globe, LoaderCircle } from "lucide-react"
+import { ArrowDown, ArrowUp, Check, ChevronRight, Clock, Copy, Download, FileText, Globe, LoaderCircle } from "lucide-react"
 import type { Approval, Bot, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
@@ -154,15 +154,34 @@ interface TranscriptProps {
   onSelectSession: (id: string) => void
   onDecideApproval: (approvalId: string, approved: boolean, always?: boolean) => Promise<void>
   yoloAllowed?: boolean
-  onSendNow?: (activeRunId: string, queuedRunId: string) => void
+  onSendNow?: (activeRunId: string, queuedRunId: string) => unknown
   onOpenTab: (tab: ArtifactTab, opener: HTMLElement) => void
   openArtifact?: string
   onOpenArtifact: (id: string) => void
   bot?: Bot
 }
 
+// A queued prompt waits under its bubble: what it is waiting for, then the one thing to do about it.
+function QueueBadge({ position, total, sending, onSendNow }: { position: number; total: number; sending: boolean; onSendNow?: () => void }) {
+  return <span className="queue-badge" role="status">
+    <span className="queue-state">
+      <Clock size={12} aria-hidden="true" />Queued{total > 1 && ` · ${position} of ${total}`}
+    </span>
+    {onSendNow && <Button type="button" size="xs" variant="outline" className="send-now-action" aria-label="Send now"
+      disabled={sending} onClick={onSendNow}>
+      {sending ? <LoaderCircle className="spinning" aria-hidden="true" /> : <ArrowUp aria-hidden="true" />}Send now
+    </Button>}
+  </span>
+}
+
 export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, yoloAllowed = true }: TranscriptProps) {
   const { items, lastUserMessageId } = timeline
+  // One request at a time for the whole queue: the next message moves to the front while the first is still being sent.
+  const [sendingNow, setSendingNow] = React.useState(false)
+  const sendNow = onSendNow && (async (active: string, queued: string) => {
+    setSendingNow(true)
+    try { await onSendNow(active, queued) } finally { setSendingNow(false) }
+  })
   const shared = Boolean(session.sharedBy) || hasOtherSpeakers(items)
   // Other people in the chat already get names of their own.
   const headings = session.isBotChat === true && !shared
@@ -290,14 +309,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
         {author && <strong>{author}</strong>}
         <MessageText text={text} mentions={payload.mentions} />
         {Array.isArray(payload.uploads) && <UploadedFiles sessionId={session.id} seq={event.seq} files={payload.uploads} />}
-        {queuePos >= 0 && <span className="queue-badge" role="status">
-          Queued · {queuePos + 1} of {followUpRuns?.length}
-          {queuePos === 0 && activeRunId && queuedRunId && onSendNow && <button
-            className="send-now-action"
-            onClick={() => onSendNow(activeRunId, queuedRunId)}
-            aria-label="Send now"
-          >Send now</button>}
-        </span>}
+        {queuePos >= 0 && <QueueBadge position={queuePos + 1} total={followUpRuns?.length ?? 1} sending={sendingNow}
+          onSendNow={queuePos === 0 && activeRunId && queuedRunId && sendNow ? () => void sendNow(activeRunId, queuedRunId) : undefined} />}
         {queuePos < 0 && <MessageTime at={event.createdAt} />}
       </article>
     }
