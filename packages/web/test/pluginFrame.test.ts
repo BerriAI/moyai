@@ -164,6 +164,9 @@ test("only the first document in the frame gets a channel, with the latest data"
   const connection = connectPluginFrame(() => frame, {}, window)
   connection.send(two)
   assert.equal(sent.length, 0, "nothing is sent before the frame asks")
+  // Some browsers fire load for the frame's first blank page. It must not count against the plugin's page.
+  connection.loaded()
+  connection.loaded()
   say(ready, frame, "null")
   connection.loaded()
   assert.deepEqual(await received(sent[0].ports[0]), { type: "data", data: two })

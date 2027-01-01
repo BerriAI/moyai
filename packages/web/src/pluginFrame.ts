@@ -149,9 +149,12 @@ export function connectPluginFrame(frame: () => Window | null | undefined, initi
       data = next
       port?.postMessage({ type: "data", data } satisfies PluginDataMessage)
     },
-    /** The first load is the document Moyai wrote. A second one means the frame went somewhere else. */
+    /**
+     * A page that has its channel fires load once, when it finishes loading. A second load after that means the
+     * frame went somewhere else. Loads before the channel, such as the frame's first blank page, do not count.
+     */
     loaded() {
-      if (loads++) close()
+      if (answered && loads++) close()
     },
     close,
   }
