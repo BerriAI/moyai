@@ -133,13 +133,14 @@ async function settle<T>(entry: Entry<(payload: T, context: HookContext) => unkn
   const timedOut = new Promise<Outcome>((resolve) => {
     timer = setTimeout(() => resolve(timeout()), entry.timeoutMs);
   });
+  // A hook that blocks the event loop past its deadline keeps the timer from
+  // firing, so the deadline is checked again when the hook returns or throws.
+  const late = () => performance.now() - startedAt >= entry.timeoutMs;
   // The async wrapper turns a synchronous throw into a rejection, and the
   // handlers here also absorb a rejection that lands after the timeout.
   const ran = (async () => entry.fn(payload, { signal: controller.signal }))().then(
-    // A hook that blocks the event loop past its deadline keeps the timer from
-    // firing, so the deadline is checked again when the hook returns.
-    (value): Outcome => (performance.now() - startedAt >= entry.timeoutMs ? timeout() : { ok: true, value }),
-    (error: unknown): Outcome => ({ ok: false, reason: "threw", error }),
+    (value): Outcome => (late() ? timeout() : { ok: true, value }),
+    (error: unknown): Outcome => (late() ? timeout() : { ok: false, reason: "threw", error }),
   );
   try {
     return await Promise.race([ran, timedOut]);
