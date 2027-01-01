@@ -29,6 +29,8 @@ export type Run = {
 const STDERR_TAIL = 2000
 const METHOD_NOT_FOUND = -32601
 const EXIT_GRACE_MS = 1000
+/** Events held for a slow reader before core stops reading from the harness. */
+const QUEUE_LIMIT = 1000
 
 /** Adapters send the useful part of an ACP error in data.details, not in the message. */
 function describe(error: unknown): Error {
@@ -47,7 +49,17 @@ export async function* runTurn(harness: HarnessDefinition, options: RunOptions, 
     // The caller's environment wins over the harness's defaults, as the registry promises.
     env: { ...harness.env, ...process.env, ...gateway },
     stdio: ["pipe", "pipe", "pipe"],
+    // Its own process group, so stopping the turn also stops whatever the harness started.
+    detached: process.platform !== "win32",
   })
+  const gone = new Promise<void>(resolve => { child.once("exit", () => resolve()); child.once("error", () => resolve()) })
+  const signal = (name: NodeJS.Signals) => {
+    try {
+      if (child.pid === undefined) return
+      if (process.platform === "win32") child.kill(name)
+      else process.kill(-child.pid, name)
+    } catch { /* already gone */ }
+  }
   let stderr = ""
   child.stderr.setEncoding("utf8")
   child.stderr.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-STDERR_TAIL) })
@@ -57,8 +69,17 @@ export async function* runTurn(harness: HarnessDefinition, options: RunOptions, 
   // Events wait here until the consumer asks for them.
   const queue: RunEvent[] = []
   let failure: Error | undefined
+  let stopped = false
   let wake = () => {}
+  let drained = () => {}
   const push = (event: RunEvent) => { queue.push(event); wake() }
+  // A full queue stops this stream, which fills the pipe and makes the harness wait for the reader.
+  const paced = new TransformStream<Uint8Array, Uint8Array>({
+    async transform(chunk, controller) {
+      while (queue.length >= QUEUE_LIMIT && !stopped) await new Promise<void>(resolve => { drained = resolve })
+      controller.enqueue(chunk)
+    },
+  })
 
   const exited = new Promise<never>((_, reject) => {
     child.once("error", error => reject(new Error(`Could not start harness '${harness.id}': ${error.message}`)))
@@ -75,7 +96,7 @@ export async function* runTurn(harness: HarnessDefinition, options: RunOptions, 
         ?? params.options.find(option => option.kind === "allow_always")
       return { outcome: allow ? { outcome: "selected", optionId: allow.optionId } : { outcome: "cancelled" } }
     })
-    .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
+    .connect(ndJsonStream(Writable.toWeb(child.stdin), (Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>).pipeThrough(paced)))
 
   const drive = async (): Promise<StopReason> => {
     const { agent } = connection
@@ -111,13 +132,20 @@ export async function* runTurn(harness: HarnessDefinition, options: RunOptions, 
       if (queue.length === 0 && !failure) await new Promise<void>(resolve => { wake = resolve })
       while (queue.length > 0) {
         const event = queue.shift()!
+        drained()
         yield event
         if (event.type === "done") return
       }
       if (failure) throw failure
     }
   } finally {
+    stopped = true
+    drained()
     connection.close()
-    child.kill()
+    // Ask the whole group to stop, give it a moment, then force whatever is left.
+    signal("SIGTERM")
+    await Promise.race([gone, delay(EXIT_GRACE_MS, undefined, { ref: false })])
+    signal("SIGKILL")
+    await gone
   }
 }

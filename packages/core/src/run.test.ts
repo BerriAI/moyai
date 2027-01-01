@@ -1,6 +1,6 @@
 import { it } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, realpathSync } from "node:fs"
+import { mkdtempSync, readFileSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -11,8 +11,8 @@ const workspace = realpathSync(mkdtempSync(join(tmpdir(), "moyai-core-test-")))
 
 const gateway = { gateway: "http://gateway.test", apiKey: "sk-test" }
 
-function setup(turns: FakeTurn[]) {
-  const fake = fakeHarness({ turns })
+function setup(turns: FakeTurn[], models?: string[]) {
+  const fake = fakeHarness({ turns, models })
   const moyai = new Moyai(gateway).harness(fake)
   const run = (prompt: string) => moyai.run({ harness: "fake", model: "test-model", prompt, workspace }).events
   return { fake, run }
@@ -101,6 +101,30 @@ it("delivers the updates sent before a failure, then throws the harness's error"
   assert.equal(seen.length, 1)
 })
 
+it("selects the model through the harness's model option when it offers one", async () => {
+  const { fake, run } = setup([{ steps: ["ok"] }], ["default-model", "test-model"])
+
+  await collect(run("go"))
+
+  const methods = fake.requests().map(request => request.method)
+  assert.deepEqual(methods.slice(-2), ["session/set_config_option", "session/prompt"])
+  assert.deepEqual(fake.requests().at(-2)?.params, { sessionId: "fake-session", configId: "model", value: "test-model" })
+  assert.equal(methods.includes("session/set_model"), false)
+})
+
+it("holds the harness back for a slow reader and still delivers everything in order", async () => {
+  const steps = Array.from({ length: 3000 }, (_, index) => `chunk-${index} `)
+  const { run } = setup([{ steps }])
+
+  const seen: string[] = []
+  for await (const event of run("go")) {
+    if (event.type === "update" && event.update.sessionUpdate === "agent_message_chunk" && event.update.content.type === "text") seen.push(event.update.content.text)
+    if (seen.length % 500 === 0) await delay(20)
+  }
+
+  assert.deepEqual(seen, steps)
+})
+
 it("stops the harness when the consumer leaves the loop early", async () => {
   const { fake, run } = setup([{ steps: ["one", "two", "three"] }, { steps: ["next"] }])
 
@@ -109,10 +133,28 @@ it("stops the harness when the consumer leaves the loop early", async () => {
     break
   }
 
+  // The loop does not end until the process has gone.
   const { pid } = fake.requests().find(request => request.method === "launch")!.params as { pid: number }
-  await waitForExit(pid)
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
   // A new run starts a fresh process and plays the next turn.
   assert.equal((await collect(run("again"))).length, 2)
+})
+
+it("stops what the harness started, even when both ignore the request to stop", async () => {
+  const pids = join(workspace, "pids.json")
+  const worker = "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"
+  const stubborn = `
+    const { spawn } = require("node:child_process"), fs = require("node:fs")
+    process.on("SIGTERM", () => {})
+    const worker = spawn(process.execPath, ["-e", ${JSON.stringify(worker)}], { stdio: "ignore" })
+    fs.writeFileSync(${JSON.stringify(pids)}, JSON.stringify([process.pid, worker.pid]))
+    fs.closeSync(1)
+    setInterval(() => {}, 1000)`
+  const moyai = new Moyai(gateway).harness({ id: "stubborn", launch: { executable: process.execPath, args: ["-e", stubborn] } })
+
+  await assert.rejects(collect(moyai.run({ harness: "stubborn", model: "m", prompt: "p", workspace }).events))
+
+  for (const pid of JSON.parse(readFileSync(pids, "utf8")) as number[]) await waitForExit(pid)
 })
 
 it("throws for a harness that was never added, and for an instance that points at a server", () => {
