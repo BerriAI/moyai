@@ -186,10 +186,8 @@ test("a turn picked up after a restart still redacts the secret its hook granted
   let streamed = false
   const submitted: RunnerTurnRequest[] = []
   t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
-    // The replay has no stream chunks: the runner, holding the value as a personal secret, never journals them.
-    if (new URL(url).pathname !== "/turns") {
-      return new Response(ndjson([...echoes.filter(event => !event.type.endsWith("delta")), { type: "complete", text: `Recovered ${secret}` }]))
-    }
+    // The replay carries stream chunks too, as a runner would if the request had been rebuilt without the secret.
+    if (new URL(url).pathname !== "/turns") return new Response(ndjson([...echoes, { type: "complete", text: `Recovered ${secret}` }]))
     submitted.push(JSON.parse(String(options?.body)) as RunnerTurnRequest)
     return new Response(new ReadableStream<Uint8Array>({
       pull(controller) {
