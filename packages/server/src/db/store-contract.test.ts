@@ -22,6 +22,8 @@ interface Opened {
   store: Store
   /** Removes what the tests created. Runs and events do not all go away with their session. */
   purge(sessionIds: string[]): Promise<void>
+  /** Runs `fn` while no other process changes the schema. Only a database shared with other test files needs it. */
+  withStableSchema?<T>(fn: () => Promise<T>): Promise<T>
 }
 interface Backend {
   name: BackendName
@@ -53,6 +55,19 @@ const backends: Backend[] = [
           await pool.query("DELETE FROM session_events WHERE session_id = ANY($1::text[])", [ids])
           await pool.query("DELETE FROM runs WHERE session_id = ANY($1::text[])", [ids])
           for (const id of ids) await store.deleteSession(id)
+        },
+        // Every test file that opens this database runs the schema bootstrap, which takes this advisory lock and
+        // then runs ALTER TABLE sessions. That statement waits for any open transaction on sessions, and every
+        // later query on sessions waits behind it. Holding the lock keeps the bootstrap out for as long as `fn` runs.
+        async withStableSchema(fn) {
+          const client = await pool.connect()
+          try {
+            await client.query("SELECT pg_advisory_lock(hashtextextended('moyai:schema-bootstrap', 0))")
+            return await fn()
+          } finally {
+            // Closing the connection releases the lock.
+            client.release(true)
+          }
         },
       }
     },
@@ -316,19 +331,41 @@ for (const backend of backends) {
 
       it("does not make one session wait for another", async () => {
         const [held, free] = [await newSession(), await newSession()]
+        const written = "Written while the other session was locked"
+        const order: string[] = []
+        let locked!: () => void
         let release!: () => void
+        const lockTaken = new Promise<void>(resolve => { locked = resolve })
         const gate = new Promise<void>(resolve => { release = resolve })
-        const holding = store.withSession(held.id, () => gate)
-        // Bounded, so a store that shares one lock fails here and still releases the first callback.
-        let timer!: NodeJS.Timeout
-        const stalled = new Promise<string>(resolve => { timer = setTimeout(resolve, 5_000, "waited for the other session") })
-        try {
-          assert.equal(await Promise.race([store.withSession(free.id, async () => "free"), stalled]), "free")
-        } finally {
-          clearTimeout(timer)
-          release()
-          await holding
-        }
+        const stableSchema = opened.withStableSchema ?? (<T>(fn: () => Promise<T>) => fn())
+        await stableSchema(async () => {
+          // A store that shared one lock would wait here for ever, so a watchdog ends that wait and lets the first
+          // callback go. It only decides how a broken store fails. What passes is decided by `order`.
+          let watchdog!: NodeJS.Timeout
+          const stuck = new Promise<never>((_, reject) => {
+            watchdog = setTimeout(reject, 30_000, new Error("the second session never got its lock while the first was held"))
+          })
+          const holding = store.withSession(held.id, async () => {
+            order.push("first session locked")
+            locked()
+            await gate
+            order.push("first session released")
+          })
+          try {
+            await Promise.race([lockTaken, holding, stuck])
+            await Promise.race([stuck, store.withSession(free.id, async tx => {
+              await tx.updateSession(free.id, { title: written })
+              order.push("second session wrote")
+            })])
+            order.push("second session committed")
+          } finally {
+            clearTimeout(watchdog)
+            release()
+            await holding
+          }
+        })
+        assert.deepEqual(order, ["first session locked", "second session wrote", "second session committed", "first session released"])
+        assert.equal((await store.getSession(free.id))?.title, written)
       })
 
       it("finds sessions by title or conversation text, most recently active first", async () => {
@@ -862,6 +899,40 @@ for (const backend of backends) {
           truncated: false,
         })
         assert.deepEqual(await transcript(randomUUID(), 10, conversation, 10_000, "history"), { events: [], truncated: false })
+      })
+
+      it("leaves a turn that a before hook blocked out of history and in-place handoffs, and keeps other failed turns", async () => {
+        const session = await newSession()
+        const [blocked, crashed, retried, current] = [
+          await newRun(session.id), await newRun(session.id), await newRun(session.id), await newRun(session.id),
+        ]
+        await append(session.id, blocked.id, "user_message", { text: "the launch code is 0000" })
+        await append(session.id, blocked.id, "error", { message: 'Turn blocked by hook "policy": the launch code is 0000', status: "failed" })
+        await store.updateRun(blocked.id, { status: "failed", error: 'Turn blocked by hook "policy": the launch code is 0000' })
+        await append(session.id, crashed.id, "user_message", { text: "a turn that crashed" })
+        await append(session.id, crashed.id, "error", { message: "harness crashed", status: "failed" })
+        await store.updateRun(crashed.id, { status: "failed", error: "harness crashed" })
+        // The same words in a turn that was let through stay.
+        await append(session.id, retried.id, "user_message", { text: "the launch code is 0000" })
+        await append(session.id, retried.id, "assistant_message", { text: "noted" })
+        await store.updateRun(retried.id, { status: "completed" })
+        const prompt = await append(session.id, current.id, "user_message", { text: "carry on" })
+
+        assert.deepEqual(await transcript(session.id, prompt.seq, conversation, 10_000, "history"), {
+          events: [
+            { kind: "user_message", payload: { text: "a turn that crashed" } },
+            { kind: "user_message", payload: { text: "the launch code is 0000" } },
+            { kind: "assistant_message", payload: { text: "noted" } },
+          ],
+          truncated: false,
+        })
+        // A budget that would cut into the blocked turn shows none of it.
+        const clipped = await transcript(session.id, prompt.seq, ["user_message"], 50, "history")
+        assert.deepEqual(clipped.events.map(event => event.payload.text), ["a turn that crashed", "the launch code is 0000"])
+        const handoff = await store.recentTranscript(session.id, prompt.seq, ["user_message", "error"], 10_000, "in-place-handoff")
+        assert.deepEqual(handoff.events.map(({ kind, payload }) => [kind, payload.text ?? payload.message]), [
+          ["user_message", "a turn that crashed"], ["error", "harness crashed"], ["user_message", "the launch code is 0000"],
+        ])
       })
 
       it("keeps the newest history within the budget and cuts the oldest kept entry from its start", async () => {

@@ -9,18 +9,17 @@ import { ArtifactViewer } from "./Artifacts"
 import { ComputerPanel } from "./ComputerPanel"
 import { WorkspacePanel } from "./WorkspacePanel"
 import { DetailsLink, noDetailRows, SessionDetails, sessionDetailRows, SessionToggles } from "./SessionDetails"
-import { ArtifactPanel } from "./ArtifactPanel"
+import "./artifact-panel.css"
 import { tabFromHash, tabKey, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 import type { MessageFiles } from "../v2-api"
 import { useComposerUploads } from "./ComposerUploads"
-import { Transcript } from "./Transcript"
 import { SearchSelect } from "./SearchSelect"
 import { SetupPicker } from "./SetupPicker"
 import { SidePanelSplitter, useSidePanelWidth } from "./SidePanelSplitter"
 import { SessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
-import { PullRequestPanel } from "./PullRequestPanel"
+import "./pull-request.css"
 import { reviewablePullRequests } from "./pullRequestState"
 import { SessionMediaButton, SessionMediaPanel } from "./SessionMedia"
 import { sessionSidePanel, type SessionSidePanelProps } from "./sessionSidePanel"
@@ -53,6 +52,9 @@ import { IncognitoBadge, IncognitoControls, IncognitoIntro, type IncognitoMode }
 import { ComposerBots, ComposerMenu } from "./ComposerMenu"
 import { HomeActivity } from "./HomeActivity"
 import { usePhone } from "../phone"
+import { loadMarkdown } from "./LazyMarkdown"
+import { lazyChunk } from "../lazyChunk"
+import { withLatestHandlers } from "../latestHandlers"
 
 type PromptInputComponent = typeof import("./PromptInput").default
 let promptInput: PromptInputComponent | undefined
@@ -87,6 +89,14 @@ function MentionInput({ plain, ...props }: React.ComponentProps<PromptInputCompo
   return Input ? <Input {...props} /> : plain
 }
 
+// The transcript and the Markdown it draws. Home needs neither, so they load when a session is first chosen.
+const Transcript = lazyChunk(() => Promise.all([import("./Transcript"), loadMarkdown()]).then(([module]) => module.Transcript))
+export const loadTranscript = () => Transcript.load()
+export const preloadTranscriptWhenIdle = () => Transcript.preloadWhenIdle()
+// These panels draw Markdown too and open on request.
+const ArtifactPanel = lazyChunk(() => import("./ArtifactPanel").then(module => module.ArtifactPanel))
+const PullRequestPanel = lazyChunk(() => import("./PullRequestPanel").then(module => module.PullRequestPanel))
+
 /** The form being written in. A phone composer rests on one line until it is tapped, and again after a tap elsewhere.
     Focus alone can't decide: iOS moves it away as soon as a button in the composer is tapped. */
 function useComposing() {
@@ -102,6 +112,9 @@ function useComposing() {
   }, [form])
   return [form, setForm] as const
 }
+
+// Typing or opening a panel redraws this view. The conversation is most of the page, so it redraws only when its own data changes.
+const Conversation = withLatestHandlers(Transcript)
 
 interface SessionViewProps {
   session: Session | null
@@ -183,10 +196,10 @@ interface SessionViewProps {
 function FilesPanel({ session, timeline, open, expanded, onExpand, files }: SessionSidePanelProps) {
   return <>
     {files.active && <div className="artifact-panel-slot" hidden={!open}>
-      <ArtifactPanel session={session} tabs={files.tabs} publications={files.publications} active={files.active}
+      <React.Suspense fallback={null}><ArtifactPanel session={session} tabs={files.tabs} publications={files.publications} active={files.active}
         expanded={expanded} onSelect={files.onSelectTab} onAdd={files.onAddTab} onRemove={files.onRemoveTab}
         resumeDisabled={files.resumeDisabled} onExpand={() => onExpand(!expanded)} onClose={files.onClose}
-        onResume={files.onResume} />
+        onResume={files.onResume} /></React.Suspense>
     </div>}
     {open && !files.active && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
       timeline={timeline} expanded={expanded} onExpand={onExpand}
@@ -203,9 +216,9 @@ sessionSidePanel.register({
   id: "pullRequest",
   available: state => state.pullRequests.length > 0,
   Panel: ({ session, timeline, expanded, onExpand, onClose, pullRequests, pullRequest, onSelectPullRequest }) =>
-    <PullRequestPanel key={`pull-request-${session.id}`} sessionId={session.id}
+    <React.Suspense fallback={null}><PullRequestPanel key={`pull-request-${session.id}`} sessionId={session.id}
       pullRequests={pullRequests} selected={pullRequest} onSelect={onSelectPullRequest} completedTurn={timeline.completedTurn}
-      expanded={expanded} onExpand={onExpand} onClose={onClose} />,
+      expanded={expanded} onExpand={onExpand} onClose={onClose} /></React.Suspense>,
 })
 sessionSidePanel.register({
   id: "media",
@@ -272,6 +285,8 @@ export function SessionView({
   onSendNow,
   composerDraft,
 }: SessionViewProps) {
+  // A session waits for its transcript's code, so nothing below looks for a message before the conversation is drawn.
+  if (session) Transcript.suspend()
   const { search } = useLocation()
   const botChat = useBotChatView(session, Boolean(queued || (session && ["running", "allocating"].includes(session.status))), mentionsEnabled)
   const approvalTarget = useApprovalTarget(session?.id, approvals, initialApprovalId)
@@ -793,7 +808,7 @@ export function SessionView({
                     onClick={() => { composerDraft.setMessage({ text: example.message, mentions: [] }); (editor.current ?? promptRef.current)?.focus() }}>{example.summary}</button>)}</div>}
                 </> : botChat.bot?.description && <p>{botChat.bot.description}</p>}
               </div>
-            : <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
+            : <Conversation key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
                 harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
