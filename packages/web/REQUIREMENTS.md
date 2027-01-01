@@ -49,6 +49,13 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
 
+## Loading the app
+
+- The page shows the loading screen as soon as its stylesheet arrives, before the app's script has downloaded. It is the same screen the app shows while it checks the account.
+- The sign-in settings and the account are requested while the app's script downloads. Once that script has downloaded, so that they never slow it, Home requests the session list and a session link requests its session. A link with a fragment and every other page request neither early.
+- An answer fetched this early is used once, only if it succeeded and was requested under 30 seconds ago. A refusal or failure is asked again by the app, so sign-in, SSO redirects and session expiry behave as they do for a request made late. Showing the sign-in, setup or error screen, or leaving the page, discards the rest.
+- The first session list to arrive is shown. A refresh the session stream asks for while that list is still loading runs after it, not alongside it, or after 10 seconds if the list has not arrived.
+
 ## Opening a session
 
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.

@@ -10,6 +10,7 @@ import liteLLMWhite from "../assets/litellm-logo-white.png"
 import { consumePendingRoute, savePendingRoute } from "../appRoute"
 import { createSessionLoader, createSessionRecovery, shouldRetrySessionLoadOnPageShow, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
+import { dropBootRequests, takeBootRequest } from "../bootRequests"
 import { desktop } from "../desktop"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
@@ -84,7 +85,7 @@ export function GatewaySignIn({ children }: {
       if (!isCurrent()) return
       setOptions(config)
       const signedIn = config.mode === "accounts" || config.mode === "litellm" || config.mode === "proxy"
-      const response = await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
+      const response = (await takeBootRequest("/api/me")) ?? await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
       if (!isCurrent()) return
       if (signedIn && response?.status === 401) {
         if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
@@ -127,7 +128,11 @@ export function GatewaySignIn({ children }: {
       void load().catch(() => setStatus("error"))
     }
     runLoad()
-    const onPageHide = () => loader.abort()
+    const onPageHide = () => {
+      loader.abort()
+      // A page restored later asks again, as it did before the page fetched anything early.
+      dropBootRequests()
+    }
     const onPageShow = (event: PageTransitionEvent) => {
       if (!shouldRetrySessionLoadOnPageShow(event.persisted, statusRef.current, loader.wasInterrupted())) return
       setStatus("loading")
@@ -141,6 +146,10 @@ export function GatewaySignIn({ children }: {
       window.removeEventListener("pageshow", onPageShow)
     }
   }, [load])
+
+  React.useEffect(() => {
+    if (status !== "loading" && status !== "ready") dropBootRequests()
+  }, [status])
 
   React.useEffect(() => {
     // Login attempts can also return 401. Only an active session can expire.
