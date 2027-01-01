@@ -43,7 +43,7 @@ entry: index.mjs
 | `version` | yes | The plugin's own version. |
 | `sdk` | yes | The Moyai versions the plugin supports, as an npm-style range: `2.0.0`, `2.x`, `^2.0.0`, `~2.1.0`, `>=2.1.0 <3.0.0`, or several joined with `\|\|`. |
 | `entry` | yes | A `.js`, `.mjs` or `.cjs` file inside the plugin folder. |
-| `permissions` | no | What the plugin asks for, as a list of the names in the [plugin security model](plugin-security.md#4-manifest-permissions), such as `ui.slot:session.sidePanel` and `session.read.meta`. An unknown name or one listed twice refuses the plugin. |
+| `permissions` | no | What the plugin asks for, as a list of the names in the [plugin security model](plugin-security.md#4-manifest-permissions), such as `ui.slot:session.sidePanel` and `session.read.meta`. A `net.fetch:` host is a public name such as `https://api.example.com`, not an IP address. An unknown name or one listed twice refuses the plugin. |
 | `web.panels` | no | Panels the plugin draws in the browser. Each has a `slot` (only `session.sidePanel` today), an `id`, a `title` of up to 40 characters, and a `page`: a `.html` file at a plain path inside the plugin folder. The manifest must also list `ui.slot:<slot>`. |
 
 Listing a permission grants nothing. The server checks `permissions` and `web` when it reads the manifest and does not act on them yet: there is no approval step and no panel is served or drawn. A manifest cannot ask to be trusted; a third-party panel always runs in a sandboxed frame unless an admin opts the plugin in.

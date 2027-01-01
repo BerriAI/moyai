@@ -98,8 +98,10 @@ export function isMoyaiPluginPermission(permission: string): boolean {
   if (permission.startsWith("ui.slot:")) return (MOYAI_PLUGIN_UI_SLOTS as readonly string[]).includes(permission.slice("ui.slot:".length))
   if (!permission.startsWith("net.fetch:")) return false
   // Exactly an https origin: no path, query, user or wildcard, written the way the browser writes it.
+  // The host is a public name ending in a letters-only label. An IP address, v4 or v6, is refused on purpose:
+  // the admin approves this host by reading it, and an address does not say who receives the data.
   const origin = permission.slice("net.fetch:".length)
-  if (!/^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::\d{1,5})?$/.test(origin)) return false
+  if (!/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d{1,5})?$/.test(origin)) return false
   try {
     return new URL(origin).origin === origin
   } catch {

@@ -70,7 +70,8 @@ web:
     }
     for (const permission of ["", "all", "*", "session.read", "session.read.token", "credentials.read", "admin", "trusted", "ui.slot:", "ui.slot:everything",
       "net.fetch:", "net.fetch:*", "net.fetch:http://api.example.com", "net.fetch:https://api.example.com/", "net.fetch:https://api.example.com/v1",
-      "net.fetch:https://user@api.example.com", "net.fetch:https://*.example.com", "net.fetch:HTTPS://API.example.com", "net.fetch:https://api.example.com:443", "net.fetch:https://api_example.com", "Session.Read.Meta"]) {
+      "net.fetch:https://user@api.example.com", "net.fetch:https://*.example.com", "net.fetch:HTTPS://API.example.com", "net.fetch:https://api.example.com:443", "net.fetch:https://api_example.com", "net.fetch:https://192.168.1.1", "net.fetch:https://169.254.169.254", "net.fetch:https://[2606:4700:4700::1111]",
+      "net.fetch:https://localhost", "net.fetch:https://intranet", "Session.Read.Meta"]) {
       assert.equal(isMoyaiPluginPermission(permission), false, permission)
     }
   })
