@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
@@ -71,6 +71,8 @@ const SessionGitPatchQuery = z.object({
 })
 const unpersonalizedMentions = "This chat is unpersonalized, so skills and connectors are off. Start a personalized chat to use them."
 const SessionGitChangesQuery = z.object({ path: z.string().min(1).max(512) })
+// Past this many changed rows the list stream tells its client to load the whole list.
+const MAX_SIGNALLED_ROWS = 20
 const WorkspaceListQuery = z.object({ dir: z.string().min(1).max(1024).default(".") })
 const WorkspaceFileQuery = z.object({ file: z.string().min(1).max(1024) })
 
@@ -281,9 +283,21 @@ export function registerSessionRoutes(
     ])
     const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
       .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id)))))
-    return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
+    const rows = sessions.map(session => ({ ...session, sandboxEndpoint: null }))
+    // A client the stream told which rows changed asks for those alone.
+    const { ids } = request.query as { ids?: string }
+    if (typeof ids === "string") {
+      const wanted = new Set(ids.split(","))
+      return { partial: true, sessions: rows.filter(session => wanted.has(session.id)) }
+    }
+    const body = JSON.stringify({ folders, sessions: rows,
       // Slack was slow about these. The client asks again shortly.
-      ...(shared.pending.length && { sharedPending: shared.pending }) }
+      ...(shared.pending.length && { sharedPending: shared.pending }) })
+    // A client that already holds this exact list gets a 304 instead of the whole list again.
+    const etag = `W/"${createHash("sha1").update(body).digest("base64url")}"`
+    reply.header("etag", etag)
+    if (request.headers["if-none-match"] === etag) return reply.code(304).send()
+    return reply.type("application/json; charset=utf-8").send(body)
   })
 
   app.get("/api/sessions/stream", async (request, reply) => {
@@ -307,6 +321,26 @@ export function registerSessionRoutes(
         reply.raw.write(`data: ${JSON.stringify(data)}\n\n`)
       }
     }
+    // A client that asks for signals is told which rows changed and fetches them, so a change to one
+    // session does not send the whole list. Without the flag every frame carries the whole list, as before.
+    const signals = (request.query as { signal?: string }).signal === "1"
+    let sentRows: Map<string, string> | null = null
+    let sentRest: string | null = null
+    const changedRows = (sessions: Session[], rest: string): string[] | "all" => {
+      const rows = new Map(sessions.map(session => [session.id, createHash("sha1").update(JSON.stringify(session)).digest("base64")]))
+      const previous = sentRows
+      const sameList = previous !== null && rest === sentRest && rows.size === previous.size
+      sentRows = rows
+      sentRest = rest
+      if (!sameList) return "all"
+      const changed: string[] = []
+      for (const [id, row] of rows) {
+        const before = previous.get(id)
+        if (before === undefined) return "all"
+        if (before !== row) changed.push(id)
+      }
+      return changed.length && changed.length <= MAX_SIGNALLED_ROWS ? changed : "all"
+    }
 
     let closed = false
     let unsubscribe = () => {}
@@ -329,7 +363,7 @@ export function registerSessionRoutes(
       }
     }
 
-    let pendingSessions: Session[] | null = null
+    let pendingSessions: { sessions: Session[]; rest: string } | null = null
     let flushing = false
     const flushSessions = async () => {
       if (flushing || closed) return
@@ -349,7 +383,8 @@ export function registerSessionRoutes(
           }
           if (closed || reply.raw.writableEnded) return
           // A snapshot without goals, check-ins or report-back flags is still worth sending.
-          sendSse({ sessions: await attachReports(await attachCheckIns(user, await attachGoals(next).catch(() => next))) })
+          const sessions = await attachReports(await attachCheckIns(user, await attachGoals(next.sessions).catch(() => next.sessions)))
+          sendSse(signals ? { changed: changedRows(sessions, next.rest) } : { sessions })
         }
       } finally {
         flushing = false
@@ -358,9 +393,9 @@ export function registerSessionRoutes(
 
     unsubscribe = orchestrator.watchSessions(
       user.id,
-      sessions => {
+      (sessions, rest) => {
         if (closed) return
-        pendingSessions = sessions
+        pendingSessions = { sessions, rest }
         void flushSessions()
       },
       () => { close() },
