@@ -60,7 +60,6 @@ export class CredentialBroker {
     if (!values.length) return workspace
     assertWorkspaceEncryptionSecret(this.config.sessionSecret)
     const key = turnSecretsKey(run.id)
-    // Marked before the write starts, so a turn that ends while this is still saving waits for it under the row's lock.
     this.sealed.add(run.id)
     // A rebuilt request asks the hooks again and may get new values. The earlier ones stay redacted too.
     // Nothing is saved for a turn another part of the request has already failed: turnEnded has run by then.
@@ -71,15 +70,13 @@ export class CredentialBroker {
 
   /**
    * Drops the turn's saved hook secrets once its end is committed. A run ended by a restart drops them where it is
-   * ended. A run this process sealed for, or read sealed values for, is deleted under the row's lock, which a write
-   * still in flight holds. For any other run the row is looked up first: another worker may have sealed it, with no
-   * such hook registered here, and only the worker building a request can be writing it.
+   * ended. The delete runs for every turn, under the row's lock: another worker may have sealed the row with no such
+   * hook registered here, and a save still in flight holds that lock, so it commits first or sees the run ended.
    */
   turnEnded(store: Store, run: Run) {
-    const known = this.sealed.delete(run.id)
+    this.sealed.delete(run.id)
     const key = turnSecretsKey(run.id)
-    const drop = () => this.store.updateGatewayGrant(key, async () => null)
-    store.afterCommit(() => void (known ? drop() : this.store.getGatewayGrant(key).then(raw => raw === null ? undefined : drop())).catch(() => {}))
+    store.afterCommit(() => void this.store.updateGatewayGrant(key, async () => null).catch(() => {}))
   }
 
   /**
