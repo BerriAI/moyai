@@ -92,6 +92,10 @@ describe("plugin routes", () => {
 
     const rejected = await server.app.inject({ method: "POST", url: `${url}/install`, payload: { repoUrl: added.url, trusted: true } })
     assert.equal(rejected.statusCode, 400, rejected.body)
+    const logged: string[] = []
+    const log = console.log
+    console.log = (...args: unknown[]) => logged.push(args.join(" "))
+    t.after(() => { console.log = log })
     const install = await server.app.inject({ method: "POST", url: `${url}/install`, payload: { repoUrl: added.url } })
     assert.equal(install.statusCode, 201, install.body)
     assert.equal(install.json().plugin.commitSha, added.sha)
@@ -103,5 +107,10 @@ describe("plugin routes", () => {
 
     assert.deepEqual((await server.app.inject({ method: "DELETE", url: `${url}/added` })).json(), { ok: true, restartRequired: true })
     assert.equal((await server.app.inject({ method: "DELETE", url: `${url}/added` })).statusCode, 404)
+    console.log = log
+    // The admin, the repository and the commit are written to the process log for both changes, and a miss logs nothing.
+    const change = { actor: "user-dev", plugin: "added", repoUrl: added.url, commitSha: added.sha }
+    const changes = logged.filter(line => line.includes("Moyai plugin")).map(line => JSON.parse(line))
+    assert.deepEqual(changes, [{ message: "Moyai plugin installed", ...change }, { message: "Moyai plugin removed", ...change }])
   })
 })

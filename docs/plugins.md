@@ -10,7 +10,7 @@ Plugins are off by default. The operator has to allow a Git source, and then an 
 
 - The **operator** of the deployment decides where plugins may come from, with the `MOYAI_PLUGIN_SOURCES` environment variable. It is a comma separated list of `https://host/owner` or `https://host/owner/repo` entries, such as `https://github.com/your-org`. It is empty by default, and then nobody can install a plugin. An admin of the app cannot change it.
 - Inside those sources, only a Moyai **admin** can list, install or remove plugins. Members get `403`.
-- Every install and removal is written to the server log with the admin, the repository and the commit.
+- Every install and removal is written to the server log as one JSON line with the admin, the repository and the commit.
 - Treat an install like a deploy of your own server code. Install only a repository you own or have read, and have the same people approve it who approve changes to the server.
 - Someone who can push to the installed repository still cannot change what runs. The install pins one commit, and the server runs that commit until an admin installs again.
 
