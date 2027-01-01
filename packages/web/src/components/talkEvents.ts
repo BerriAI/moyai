@@ -157,10 +157,12 @@ export function talkLive({ items, runQueueStates }: Pick<SessionTimeline, "items
     if (kind === "assistant_message" || kind === "error" || (kind === "status" && payload.status === "interrupted")) ended.add(eventTurn(item.event))
   }
   const asked = items.flatMap(item => item.kind === "message" && item.event.kind === "user_message" && !ended.has(eventTurn(item.event)) ? [item] : [])
-  // The turn that has started is the one being worked on. Before any has, it is the oldest one asked for, and
-  // anything asked after it waits behind it. Failing both, it is the turn whose steps are on the page.
+  // The turn that has started is the one being worked on. Before any has, it is the first one waiting, or the oldest
+  // one asked for, and anything asked after it waits behind it. Failing those, it is the turn whose steps are on the page.
   let turn: string | undefined
   for (const [run, { state }] of runQueueStates) if (state === "started" && !ended.has(run)) turn ??= run
+  // A run can wait its turn with no message on the page either, and is ahead of whatever was asked after it.
+  for (const [run, { state }] of runQueueStates) if (state === "queued" && !ended.has(run)) turn ??= run
   turn ??= asked.map(item => eventTurn(item.event)).find(run => run !== null) ?? undefined
   for (let at = items.length - 1; at >= 0 && !turn; at--) {
     const item = items[at]
@@ -253,14 +255,16 @@ export function talkUpdate(told: TalkTold, live: TalkLive, now: number): { told:
   // What was asked is part of it, so a direction typed partway reaches the voice at once.
   const key = live.state === "idle" ? undefined : `${live.state}:${live.turn ?? ""}:${live.request ?? ""}`
   const doing = talkDoing(live)
+  const { step } = live
   if (key !== told.key) {
     // A turn can end with nothing to read out, so the end is noted too. Otherwise the voice would go on saying
     // it is working.
     const note = active ? [talkState(live), doing].filter(Boolean).join("\n") : live.state === "idle" ? "Nothing is running now." : undefined
-    return { told: { key, doing, at: now, notes: 0 }, ...(note && { note }) }
+    return { told: { key, doing: step, at: now, notes: 0 }, ...(note && { note }) }
   }
-  if (live.state !== "working" || !doing || doing === told.doing) return { told }
+  // Only a new step is progress. What the agent wrote on the way goes along with it, and is not a reason to send one.
+  if (live.state !== "working" || !step || step === told.doing) return { told }
   const due = told.at + Math.min(PROGRESS_GAP * 2 ** told.notes, PROGRESS_GAP_MAX)
   if (now < due) return { told, wait: due - now }
-  return { told: { key, doing, at: now, notes: told.notes + 1 }, note: `You are still working on it.\n${doing}` }
+  return { told: { key, doing: step, at: now, notes: told.notes + 1 }, note: `You are still working on it.\n${doing}` }
 }

@@ -69,6 +69,9 @@ it("follows a turn that has no message on the page, such as a scheduled one, ahe
   assert.deepEqual(talkLive(timeline(scheduled), true, false), { state: "working", turn: "two", step: "Run command: npm test" })
   const started = talkUpdate({ at: 0, notes: 0 }, talkLive(timeline(scheduled), true, false), 1000)
   assert.equal(started.note, "You are working right now.\nWhat you are doing now: Run command: npm test")
+  // The same run before it starts: it is the one waiting, not the request typed after it.
+  const waiting = [...answered, event("two", "status", { status: "queued" }), event("three", "user_message", { text: "then open a pull request" }), event("three", "status", { status: "queued" })]
+  assert.deepEqual(talkLive(timeline(waiting), true, false), { state: "queued", turn: "two" })
   // Steps alone name the turn when nothing else does.
   const bare = [...answered, event("two", "tool_call", { name: "Bash", callId: "a", details: { kind: "execute", command: "npm test" } })]
   assert.equal(talkLive(timeline(bare), true, false).turn, "two")
@@ -170,6 +173,8 @@ it("tells of progress rarely: only a new step, never sooner than the gap, and th
   let { told } = talkUpdate({ at: 0, notes: 0 }, live("Read file"), 0)
   // The same step is never told twice, however long it runs.
   assert.deepEqual(talkUpdate(told, live("Read file"), 10 * PROGRESS_GAP), { told })
+  // Something the agent wrote on the same step is not progress, and does not use up a note.
+  assert.deepEqual(talkUpdate(told, { ...live("Read file"), said: "Reading it now." }, 10 * PROGRESS_GAP), { told })
   // A new step waits out the gap.
   assert.deepEqual(talkUpdate(told, live("Edit file"), PROGRESS_GAP - 1000), { told, wait: 1000 })
   const first = talkUpdate(told, live("Edit file"), PROGRESS_GAP)
