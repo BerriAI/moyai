@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { createHmac, randomUUID } from "node:crypto"
+import { get, type IncomingMessage } from "node:http"
 import { Readable } from "node:stream"
 import { test } from "node:test"
 import Fastify from "fastify"
@@ -6591,26 +6592,22 @@ test("a teammate's shared session reaches the viewer's list stream as a whole-li
   t.after(() => app.close())
   const address = await app.listen({ host: "127.0.0.1", port: 0 })
   const token = signSessionToken({ ...teammate, name: teammate.id, email: `${teammate.id}@example.test`, role: "member" }, config.sessionSecret)
-  const controller = new AbortController()
-  t.after(() => controller.abort())
-  // The page's own flags: name changed rows, and name new and removed sessions.
-  const response = await fetch(`${address}/api/sessions/stream?signal=1&rows=1`, { headers: { authorization: `Bearer ${token}` }, signal: controller.signal })
-  assert.equal(response.status, 200)
-  const reader = response.body!.getReader()
-  const decoder = new TextDecoder()
+  // The page's own flags: name changed rows, and name new and removed sessions. An earlier test in this file leaves
+  // the global fetch replaced, so the stream is read with a plain request.
   const frames: { changed: string[] | "all"; added?: string[]; removed?: string[] }[] = []
-  void (async () => {
-    for (let buffer = ""; ;) {
-      const { value, done } = await reader.read().catch(() => ({ value: undefined, done: true }))
-      if (done) return
-      buffer += decoder.decode(value, { stream: true })
-      for (let split = buffer.indexOf("\n\n"); split !== -1; split = buffer.indexOf("\n\n")) {
-        const line = buffer.slice(0, split).split("\n").find(item => item.startsWith("data: "))
-        buffer = buffer.slice(split + 2)
-        if (line) frames.push(JSON.parse(line.slice(6)))
-      }
+  const stream = get(`${address}/api/sessions/stream?signal=1&rows=1`, { headers: { authorization: `Bearer ${token}` } })
+  t.after(() => stream.destroy())
+  const response = await new Promise<IncomingMessage>((resolve, reject) => stream.on("response", resolve).on("error", reject))
+  assert.equal(response.statusCode, 200)
+  let buffer = ""
+  response.setEncoding("utf8").on("error", () => {}).on("data", (chunk: string) => {
+    buffer += chunk
+    for (let split = buffer.indexOf("\n\n"); split !== -1; split = buffer.indexOf("\n\n")) {
+      const line = buffer.slice(0, split).split("\n").find(item => item.startsWith("data: "))
+      buffer = buffer.slice(split + 2)
+      if (line) frames.push(JSON.parse(line.slice(6)))
     }
-  })()
+  })
   /** Every signal the stream sent since the last call, once it has had time to send them. */
   const signals = async (wake = true) => {
     // The viewer's stream is woken by their own changes, and otherwise by the watcher's poll, which this stands in for.
