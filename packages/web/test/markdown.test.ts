@@ -5,6 +5,7 @@ import { createElement } from "react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { renderToStaticMarkup } from "react-dom/server"
 import { Markdown, warmParser, warmParserWhenIdle } from "../src/components/Markdown"
+import { loadMarkdown, warmMarkdownIn } from "../src/components/LazyMarkdown"
 import { streamedParts, type StreamedParts } from "../src/components/StreamingMarkdown"
 import { slackMarkdown } from "../src/components/slackTimeline"
 import { captureLinks } from "../src/components/computerMedia"
@@ -307,4 +308,17 @@ test("warming up waits for the page to load and be idle, and for a second after 
   assert.deepEqual(safari.timers.map(timer => timer.after), [50], "a page that has already loaded starts at once")
   safari.timers.shift()!.run()
   assert.deepEqual([safari.samples.length, safari.timers.map(timer => timer.after)], [1, [50]])
+})
+
+test("the renderer's arrival starts the warm-up in the page the app named", async () => {
+  const listeners: string[] = []
+  const samples: unknown[] = []
+  warmMarkdownIn({
+    addEventListener: (type: string) => { listeners.push(type) }, setTimeout: (run: () => void) => samples.push(run),
+    performance: { now: () => 0 }, document: { readyState: "loading" },
+  } as never)
+  assert.equal(listeners.length, 0, "nothing starts before the renderer is here")
+  await loadMarkdown()
+  assert.ok(listeners.includes("load") && listeners.includes("pointerdown"), "it then waits for the page to load and watches for touches")
+  assert.equal(samples.length, 0)
 })

@@ -73,7 +73,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A finished turn's steps, a group of tool calls and a tool call's output are each drawn when their row is first opened, and stay as they were left after that. Until then they are not in the page, so the browser's find does not reach them. A long turn shows its first steps with the tap and the rest right after.
 - A running turn keeps its steps in view, its current step says what it is doing, and an opened step follows its live output.
 - A finished reply or Slack message is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer ones have taken its place.
-- After a page load the Markdown parser is warmed up with short samples while the page is idle, so the first conversation opened does not wait for it. No sample is parsed within a second of a touch, a key or a scroll.
+- Once the Markdown renderer has arrived after a page load, its parser is warmed up with short samples while the page is idle, so the first conversation opened does not wait for it. No sample is parsed within a second of a touch, a key or a scroll.
 - A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
 - A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.
 
