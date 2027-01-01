@@ -1,11 +1,15 @@
 import { SLACK_COMMANDS_SUMMARY } from "@moyai/shared"
 import { defineChatSurface } from "../agentchat/definition.js"
+import { slackContinuation } from "./turn-watch.js"
 
 /** Slack's static AgentChat definition. The surface itself is SlackWorkspace. */
 export const slackDefinition = defineChatSurface({
   id: "slack",
   displayName: "Slack",
+  senderLogin: true,
+  connectorWakes: true,
   capabilities: { ephemeral: true, threadStatus: "native", editMessages: true },
+  continuation: slackContinuation,
   replyStyle: ({ delivery, channel, threadTs, ts }) => [
     ...(delivery === "thread" ? [
       `Slack channel ${channel}, threadTs ${threadTs ?? ts}, message ts ${ts}.`,

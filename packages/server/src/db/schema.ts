@@ -597,6 +597,8 @@ WHERE kind IN ('artifact_published', 'preview_published')`,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `ALTER TABLE approvals ADD COLUMN IF NOT EXISTS always BOOLEAN NOT NULL DEFAULT FALSE`,
+// Opening a session lists its approvals. The table holds every session's, so it is found by session.
+`CREATE INDEX IF NOT EXISTS approvals_session ON approvals (session_id)`,
 `CREATE TABLE IF NOT EXISTS bots (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
