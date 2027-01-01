@@ -525,8 +525,10 @@ it("bounds concurrent frame password checks and never snapshots an unchecked pag
   let release!: (found: boolean) => void
   const entered = new Promise<void>(resolve => { enter = resolve })
   const hung = new Promise<boolean>(resolve => { release = resolve })
+  const parsed = t.mock.fn(async () => {})
+  let address = "about:blank"
   const frame = (check: () => Promise<boolean>, isDetached = () => false) => ({
-    url: () => "about:blank", isDetached, locator: () => ({ evaluateAll: check }),
+    url: () => address, isDetached, locator: () => ({ evaluateAll: check }), waitForFunction: parsed,
   })
   let mainCheck = async () => false
   const main = frame(() => mainCheck())
@@ -619,10 +621,22 @@ it("bounds concurrent frame password checks and never snapshots an unchecked pag
   const redirected = redirectThen(false)
   assert.deepEqual(await call("snapshot"), { content: [{ type: "text", text: "Tabs: 1* Demo\n- heading Demo" }] })
   assert.equal(redirected.mock.callCount(), 2)
+  assert.equal(parsed.mock.callCount(), 1)
   assert.equal(ariaSnapshot.mock.callCount(), 3)
 
   redirectThen(true)
   assert.deepEqual(await call("snapshot"), signInRequired)
+  assert.equal(ariaSnapshot.mock.callCount(), 3)
+
+  // An answer for one sandbox site does not carry over when the page lands on another.
+  address = "http://localhost:3000/"
+  const moved = t.mock.fn(async () => {
+    address = "http://localhost:4000/"
+    return moved.mock.callCount() === 0 ? false : true
+  })
+  mainCheck = moved
+  assert.deepEqual(await call("snapshot"), signInRequired)
+  assert.equal(moved.mock.callCount(), 2)
   assert.equal(ariaSnapshot.mock.callCount(), 3)
 })
 
