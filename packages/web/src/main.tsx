@@ -1264,7 +1264,6 @@ function App({ account, onAccountChange }: {
           <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}
             gateway={account?.gatewayConnected === undefined ? undefined : {
               connected: account.gatewayConnected,
-              modelsUrl: appRouteUrl({ tab: "settings", section: "session-preferences" }),
               ...(canManageGateway && { settingsUrl: appRouteUrl({ tab: "settings", section: "gateway" }) }),
               // Only accounts mode keeps the gateway connection in Settings; elsewhere it is deployment configuration.
               ...(canManageGateway && account.mode === "accounts" && {
