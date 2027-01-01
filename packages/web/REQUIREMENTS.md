@@ -95,7 +95,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A link to a session kept on the device asks for the session's current state while the app's script is still downloading, and does not ask for the transcript.
 - Nothing from an incognito chat or from a session someone else shared is kept.
 - Signing out, a sign-in that has ended, and a different account or team signing in each remove everything kept. When the browser's store is too slow to be emptied at that moment, nothing from it is shown again, and the next page to open it empties it.
-- A session's copy is removed when the session is deleted, when it is missing from the server's list, when it has become incognito, and when the server refuses it, whichever tab or visit stored it. None of these is shown from the copy, and another tab that has not heard yet cannot write it back.
+- A session's copy is removed when the session is deleted, when it is missing from the server's list, when it has become incognito, and when the server refuses it, whichever tab or visit stored it. None of these is shown from the copy, and another tab that has not heard yet cannot write it back. The device remembers up to 200 such removals per sign-in. Past that it drops every copy, and the pages already open stop keeping copies until they are loaded again.
 - The device keeps the five most recently used transcripts, up to 8 million characters each and 20 million together, and nothing older than seven days. The oldest goes first.
 - A browser that cannot store (private browsing, a full disk, a store that does not answer) works as it did without the copy. The copy stays in the browser profile.
 

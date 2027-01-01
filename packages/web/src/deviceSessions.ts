@@ -281,6 +281,8 @@ export class DeviceSessions {
   /** The sign-in the hint named when the page started. A store claimed again since then is a later sign-in's. */
   private readonly startedUnder: string | undefined
   private superseded = false
+  /** This page emptied the store because the record of removed sessions was full. */
+  private emptied = false
   private readonly readDeadlineMs: number
   private readonly giveUpMs: number
   private readonly db: Promise<IDBDatabase | null>
@@ -425,7 +427,7 @@ export class DeviceSessions {
   private async forget(tx: IDBTransaction, ids: readonly string[]) {
     if (forget(tx, await forgotten(tx), ids.map(id => markOf(this.signIn, id)))) return
     for (const store of STORES) tx.objectStore(store).clear()
-    this.retire(true)
+    this.emptied = true
   }
 
   private expired(savedAt: number) {
@@ -456,7 +458,7 @@ export class DeviceSessions {
       } finally {
         clearTimeout(stalled)
         // No owner at all means the store was emptied (a sign-out), so nothing stands behind this page's hint.
-        if (!mine()) this.retire(record === undefined)
+        if (this.emptied || !mine()) this.retire(this.emptied || record === undefined)
         else if (this.hintStale) this.writeHint()
       }
     })
