@@ -5,8 +5,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { A2AGatewayOptions } from "./a2a-gateway.js"
 import type { GatewaySettings } from "./settings.js"
-import { isDirectProvider } from "./identity.js"
-import { stripTrailingSlashes } from "./url.js"
+import { isDirectProvider, stripTrailingSlashes } from "@moyai/core"
 
 export const A2A_PROTOCOL_VERSION = "0.3.0"
 

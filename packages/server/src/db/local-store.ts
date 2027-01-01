@@ -78,6 +78,7 @@ const operations = {
   listEvents: "read",
   lastPublication: "read",
   listPublications: "read",
+  countToolUse: "read",
   latestAnswers: "read",
   previewSessionId: "read",
   previewIdByName: "read",

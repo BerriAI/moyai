@@ -34,6 +34,13 @@ export interface AgentChatDefinition {
   id: ChatSurfaceId
   /** Shown to people, for example "Microsoft Teams". */
   displayName: string
+  /**
+   * Turns from this surface arrive with the sender's own linked login, so admission keeps
+   * that login instead of taking a queued one as a web turn does.
+   */
+  senderLogin?: boolean
+  /** A scheduled wake that reports here may carry one connector's grant for its owner. */
+  connectorWakes?: boolean
   capabilities: {
     /** Can show a message to one person inside a shared conversation. */
     ephemeral: boolean
