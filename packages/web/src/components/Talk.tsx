@@ -544,7 +544,9 @@ export function TalkStage({ talk, size }: { talk: Talk; size: "large" | "small" 
       <span className="talk-orb" ref={talk.orb} aria-hidden="true" />
       <span className="talk-state" role="status">{word}</span>
       {/* Only what the person has to act on: an error, or the microphone being off. Never what is being said. */}
-      <p className="talk-caption" data-error={talk.error ? "" : undefined}>{line && <span>{line}</span>}</p>
+      {/* On Home the line keeps its room, so the orb does not move when there is something to say. In a session
+          the transcript is in view, and an empty line gives its room back. */}
+      {(line || size === "large") && <p className="talk-caption" data-error={talk.error ? "" : undefined}>{line}</p>}
     </div>
   )
 }
