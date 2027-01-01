@@ -27,8 +27,12 @@ async function server(t: TestContext, entries: Record<string, string>) {
   t.mock.method(sandboxes, "allocate", async () => ({
     endpoint: "https://runner.example.test", sandboxId: "sandbox", fromWarmPool: false, profile: "portable",
   }))
-  t.mock.method(globalThis, "fetch", async (url: string) =>
-    url.endsWith("/turns") ? new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n") : Response.json({ canRelease: true, ok: true }))
+  const sent: string[] = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: { body?: unknown }) => {
+    if (!url.endsWith("/turns")) return Response.json({ canRelease: true, ok: true })
+    sent.push(String(init?.body))
+    return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
+  })
   const sessions = new SessionOrchestrator(config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config))
 
   const hooks: TurnHooks = new HookRunner()
@@ -48,7 +52,7 @@ async function server(t: TestContext, entries: Record<string, string>) {
     return (await store.getRun(run.id))!
   }
   const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await delay(5) }
-  return { sessions, hooks, host, session, reports, logs, turn, until }
+  return { sessions, hooks, host, session, reports, logs, sent, turn, until }
 }
 
 const seen = globalThis as { __moyaiHookTest?: Array<{ at: string; prompt: string; status?: string }> }
@@ -63,19 +67,21 @@ export default function setup(moyai) {
 `
 
 test("a plugin installed from a Git URL registers before and after turn hooks, and removing it drops them", async t => {
-  const { sessions, hooks, host, reports, logs, turn, until } = await server(t, { checker: HOOKS_ENTRY })
+  const { sessions, hooks, host, reports, logs, sent, turn, until } = await server(t, { checker: HOOKS_ENTRY })
   assert.deepEqual(reports.map(({ id, status }) => [id, status]), [["checker", "loaded"]])
   assert.deepEqual(logs, [])
   // The turn loop is told about the runner because a plugin has hooks on it.
   assert.equal(sessions.turnHooks, hooks)
 
-  // after("turn") runs at the end of a real turn, with how it ended.
+  // before("turn") rewrites the prompt the runner gets in a real turn, and after("turn") runs at its end.
   const run = await turn("Deploy to staging")
   assert.equal(run.status, "completed")
+  assert.equal(sent.length, 1)
+  assert.match(sent[0]!, /Deploy to staging \[checked\]/)
   await until(() => seen.__moyaiHookTest!.length === 1)
   assert.deepEqual(seen.__moyaiHookTest, [{ at: "after", prompt: "Deploy to staging", status: "completed" }])
 
-  // before("turn") is on the same runner. This is the call the turn loop makes for it.
+  // The same call the turn loop makes, straight on the runner.
   assert.deepEqual(await hooks.runBefore("turn", payload("Deploy")), { blocked: false, payload: payload("Deploy [checked]") })
 
   // Removing the plugin drops both hooks at once, and the turn loop goes back to having none.
@@ -88,15 +94,26 @@ test("a plugin installed from a Git URL registers before and after turn hooks, a
   assert.equal(host.removeHooks("checker"), 0)
 })
 
-test("a before hook that throws blocks, names its plugin, and an after hook that throws changes nothing", async t => {
-  const { hooks, turn } = await server(t, {
-    strict: "export default moyai => { moyai.before('turn', function gate() { throw new Error('not allowed') }); moyai.after('turn', () => { throw new Error('reporter down') }) }\n",
+test("a before hook that throws fails the turn and names its plugin, and an after hook that throws changes nothing", async t => {
+  const { hooks, host, sent, turn } = await server(t, {
+    strict: "export default moyai => { moyai.before('turn', function gate() { throw new Error('not allowed') }) }\n",
+    reporter: "export default moyai => { moyai.after('turn', () => { throw new Error('reporter down') }) }\n",
   })
   const blocked = await hooks.runBefore("turn", payload("Deploy"))
   assert.equal(blocked.blocked, true)
   assert.equal(blocked.blocked && blocked.hook, "strict:gate")
   assert.equal(blocked.blocked && blocked.reason, "threw")
   t.mock.method(console, "warn", () => {})
+  t.mock.method(console, "error", () => {})
+
+  // Fails closed: the real turn stops before the runner is asked anything.
+  const stopped = await turn("Deploy")
+  assert.equal(stopped.status, "failed")
+  assert.match(JSON.stringify(stopped), /strict:gate/)
+  assert.deepEqual(sent, [])
+
+  // Fails open: with only the throwing after hook left, the turn completes.
+  assert.equal(host.removeHooks("strict"), 1)
   assert.equal((await turn("Deploy")).status, "completed")
 })
 
