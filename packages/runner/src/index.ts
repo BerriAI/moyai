@@ -50,6 +50,7 @@ import { computerEvents } from "./computer/events.js"
 import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
+import { registerVoice, speaker } from "./voice.js"
 import { publicationsPath, registerPublications } from "./publications.js"
 import { registerRunnerPreview } from "./preview.js"
 import { registerOnePassword } from "./onepassword.js"
@@ -216,7 +217,7 @@ function collectTurnSecrets(req: {
   return secrets
 }
 
-const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/onepassword/mcp", "/skills/mcp", "/slack-files/mcp", publicationsPath])
+const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/onepassword/mcp", "/skills/mcp", "/slack-files/mcp", "/voice/mcp", publicationsPath])
 
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
@@ -315,6 +316,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   workloadIdentity.install(process.env)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
+  const voice = registerVoice(app, workspaceDir)
   const onePassword = registerOnePassword(app)
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
@@ -1377,6 +1379,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           delete parsed.publication
           const waitServer = waits.begin(controller.signal, () => reportLongWait("I’m waiting for the background task to finish."))
           if (waitServer) additionalServers.wait = waitServer
+          // One voice for the turn: the speak tool and video narration share it.
+          const speak = speaker(parsed)
+          const voiceServer = voice.begin(speak, controller.signal)
+          if (voiceServer) additionalServers.voice = voiceServer
           const local = computer?.begin(parsed, controller.signal, {
             isSecret: password => matchesSecret(password, secrets),
             ask: (site, password, signal, timeoutMs) => bridge.askOwner({
@@ -1387,7 +1393,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               sessionId: parsed.sessionId, runId: parsed.runId, ownerKey: parsed.computerKey!, signal: controller.signal, emit,
               onExpiry: approvalId => stream.trackApprovalExpiry(approvalId),
             }, signal, timeoutMs),
-          })
+          }, speak)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
           secrets.push(...tokens)
           if (missingUploadServer) throw new Error("Set MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL on the runner to receive web attachments.")
@@ -1428,6 +1434,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       .finally(() => onePassword.end())
       .finally(() => workloadIdentity.end())
       .finally(() => waits.end())
+      .finally(() => voice.end())
       .finally(async () => {
         const nativeId = stream.nativeSessionId()
         if (nativeId === null) {

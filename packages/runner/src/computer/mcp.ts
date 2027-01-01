@@ -6,8 +6,9 @@ import { errors, type Frame, type Locator, type Page } from "playwright-core"
 import { z } from "zod"
 import { isNetworkError, isNetworkStatus, NetworkHttpError, retryNetworkRead } from "../network-errors.js"
 import { getRunnerTracer } from "../telemetry.js"
+import { noVoice, SpeechUnavailable, spokenText, type Speak } from "../voice.js"
 import { failedTool, isBrowserFailureCause, type BrowserErrorClass, type BrowserOperation, type ComputerErrorClass } from "../tool-errors.js"
-import { RecordingError } from "./capture.js"
+import { RecordingError, type Capture } from "./capture.js"
 import { DesktopConflict, type Computer } from "./computer.js"
 import type { Display } from "./display.js"
 
@@ -502,11 +503,16 @@ async function native(display: Display, { action, ...args }: z.infer<typeof desk
   return { content, isError: !!result.isError }
 }
 
-export function computerMcp(computer: Computer, signal: AbortSignal, passwords?: TestPasswords) {
+// Said with every result that leaves a video silent, so the agent never claims narration it does not have.
+const silentVideo = " Tell the user the video has no narration, and never say it has narration or audio."
+
+export function computerMcp(computer: Computer, signal: AbortSignal, passwords?: TestPasswords, speak?: Speak) {
   const server = new McpServer({ name: "computer", version: "1.0.0" }, {
     instructions: "For a screen recording or demo video, use the computer browser or desktop with capture " +
       "(start_recording before the steps, stop_recording when finished). This publishes a downloadable MP4 " +
-      "in Moyai’s Computer panel. Recordings made with shell commands stay in the workspace.",
+      "in Moyai’s Computer panel. Recordings made with shell commands stay in the workspace. " +
+      "Narrate every demo video: while recording, call capture narrate with one short spoken line before each step. " +
+      "Moyai speaks it in the Moyai voice and puts it on the video’s audio track at that moment.",
   })
   const active = (request: AbortSignal) => AbortSignal.any([signal, request])
   server.registerTool("browser", {
@@ -524,23 +530,64 @@ export function computerMcp(computer: Computer, signal: AbortSignal, passwords?:
 
   server.registerTool("capture", {
     description: "Inspect the screen, save a screenshot or record a demo video. Saved captures appear in Computer. " +
-      "Use the returned sandbox path to copy files into the workspace for later use. Never capture private data.",
-    inputSchema: { action: z.enum(["inspect", "screenshot", "start_recording", "stop_recording"]) },
-  }, ({ action }, extra) => callDesktop(computer, action === "inspect" || action === "screenshot", active(extra.signal), async (_, capture) => {
+      "Use the returned sandbox path to copy files into the workspace for later use. Never capture private data. " +
+      "While recording, narrate speaks text in the Moyai voice on the video’s audio track, starting at the moment you call it: " +
+      "say what the viewer is about to see, do the step, then say the next line. Write lines the way you would say them to a teammate.",
+    inputSchema: {
+      action: z.enum(["inspect", "screenshot", "start_recording", "narrate", "stop_recording"]),
+      text: z.string().optional().describe("For narrate: one or two short spoken sentences, up to 600 characters."),
+    },
+  }, async ({ action, text: spoken }, extra) => {
+    const signal = active(extra.signal)
+    const call = (run: (capture: Capture) => Promise<CallToolResult>) => callDesktop(computer, action === "inspect" || action === "screenshot",
+      signal, (_, capture) => run(capture), "computer.capture_failed", "Could not capture the desktop.", action)
+    if (action !== "narrate") {
+      // A stop that finished has saved its video. Report it even if the call was cancelled meanwhile.
+      let finished: CallToolResult | undefined
+      const result = await call(async capture => {
+        const done = await captured(capture, action, signal)
+        if (action === "stop_recording") finished = done
+        return done
+      })
+      return finished ?? result
+    }
+    const words = spokenText.safeParse(spoken)
+    if (!words.success) return failedTool("computer.capture_failed", "Pass the words to speak in text, up to 600 characters.")
+    // Hold the desktop only to mark the moment, never while the gateway speaks.
+    let marked: { capture: Capture; line: ReturnType<Capture["mark"]> } | undefined
+    const refused = await call(async capture => {
+      marked = { capture, line: capture.mark() }
+      return text("")
+    })
+    if (!marked) return refused
+    if (!speak) return failedTool("computer.narration_unavailable", noVoice + " Keep recording: this video will have no narration." + silentVideo)
+    try {
+      const { at, seconds } = await marked.capture.voice(marked.line, speak(words.data, signal))
+      return text(`Narration starts at ${at.toFixed(1)}s and takes ${seconds.toFixed(1)}s to say. Do the step it describes now.`)
+    } catch (error) {
+      if (signal.aborted) return failedTool("computer.cancelled", "Computer call cancelled.")
+      if (error instanceof RecordingError) return failedTool("computer.capture_failed", error.message)
+      return failedTool("computer.narration_unavailable", (error instanceof SpeechUnavailable ? error.message : "Moyai could not speak this line.") +
+        " Keep recording: this line is not on the video. stop_recording will say whether the video has any narration.")
+    }
+  })
+
+  async function captured(capture: Capture, action: "inspect" | "screenshot" | "start_recording" | "stop_recording", signal: AbortSignal) {
     if (action === "start_recording") {
       await capture.start("agent")
-      return text("Recording the visible desktop.")
+      return text("Recording the visible desktop. Call narrate with a spoken line before each step.")
     }
     if (action === "stop_recording") {
-      const paths = await capture.stop()
-      const message = capture.recordingError ?? "Video ready in Computer."
-      return text(message + (paths.length === 1 ? " Saved in the sandbox at " + paths[0] : "\nClips in order:\n" + paths.join("\n")) + captureLifetime)
+      const paths = await capture.stop(signal)
+      const message = capture.recordingError ?? (capture.narrated ? "Video with narration ready in Computer." : "Video ready in Computer.")
+      return text(message + (paths.length === 1 ? " Saved in the sandbox at " + paths[0] : "\nClips in order:\n" + paths.join("\n")) + captureLifetime +
+        (capture.narrated ? capture.recordingError ? "\nThis video has narration." : "" : "\nThis video has no narration or audio." + silentVideo))
     }
     const { data, path } = await capture.screenshot(action === "screenshot")
     const result: CallToolResult = { content: [{ type: "image", data: data.toString("base64"), mimeType: "image/png" }] }
     if (path) result.content.push({ type: "text", text: "Screenshot ready in Computer. Saved in the sandbox at " + path + captureLifetime })
     return result
-  }, "computer.capture_failed", "Could not capture the desktop.", action))
+  }
 
   server.registerTool("request_handoff", {
     description: "Pause for private sign-in or another necessary step that only the user can perform. Explain what they should do in reason. For login, set signIn to true. " +

@@ -37,6 +37,10 @@ const waitErrorClasses = ["wait.invalid_watch_input", "wait.watch_capacity", "wa
 export type WaitErrorClass = typeof waitErrorClasses[number]
 const waitClasses = new Set<string>(waitErrorClasses)
 
+const voiceErrorClasses = ["voice.unavailable", "voice.cancelled"] as const
+export type VoiceErrorClass = typeof voiceErrorClasses[number]
+const voiceClasses = new Set<string>(voiceErrorClasses)
+
 const skillsErrorClasses = [
   "skills.access_denied", "skills.not_found", "skills.rate_limited", "skills.hub_unavailable",
   "skills.archive_invalid", "skills.load_failed", "skills.invalid_name",
@@ -99,7 +103,7 @@ export function readBrowserFailure(text: string, errorClass: string) {
 
 const computerErrorClasses = [
   "computer.desktop_busy", "computer.desktop_acquire_failed", "computer.desktop_action_failed",
-  "computer.capture_failed", "computer.capture_network_error", "computer.cancelled", "computer.browser_timeout",
+  "computer.capture_failed", "computer.capture_network_error", "computer.narration_unavailable", "computer.cancelled", "computer.browser_timeout",
   "computer.browser_action_failed", "computer.handoff_failed",
   "computer.desktop_observation_required", "computer.handoff_pending", "computer.desktop_closed",
   "computer.desktop_app_unavailable", "computer.desktop_state_required", "computer.desktop_invalid_arguments",
@@ -107,7 +111,7 @@ const computerErrorClasses = [
 export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
 
-type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
+type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass | VoiceErrorClass |
   typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass | OnePasswordErrorClass | PublicationErrorClass
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
@@ -117,6 +121,8 @@ const toolClasses = new Map([
   ["images: generate_image", imageClasses],
   ["mcp__wait__wait_for_task", waitClasses],
   ["wait: wait_for_task", waitClasses],
+  ["mcp__voice__speak", voiceClasses],
+  ["voice: speak", voiceClasses],
   ["mcp__slack_files__send_file", slackFileClasses],
   ["slack_files: send_file", slackFileClasses],
   ["mcp__moyai__github_pr_checks", githubChecksClasses],
@@ -162,7 +168,7 @@ for (const feature of Object.values(PLATFORM_TOOLS_CATALOG.features)) {
 }
 
 // The user or the end of the turn stopped these calls. The tool did not fail.
-const cancelledClasses = new Set<string>(["computer.cancelled", "onepassword.cancelled", "image.cancelled", "wait.watch_cancelled"])
+const cancelledClasses = new Set<string>(["computer.cancelled", "onepassword.cancelled", "image.cancelled", "wait.watch_cancelled", "voice.cancelled"])
 
 export function isCancelledToolClass(errorClass: string | undefined) {
   return !!errorClass && cancelledClasses.has(errorClass)
