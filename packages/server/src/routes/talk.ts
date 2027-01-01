@@ -65,6 +65,9 @@ export function registerTalkRoutes(
   app.put(settingsPath, settings)
 
   async function talk(request: FastifyRequest, reply: FastifyReply, sessionId?: string) {
+    // A tap taken back closes the request. It is watched from the start, so a call is then not opened.
+    const gone = new AbortController()
+    reply.raw.once("close", () => gone.abort())
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
     const model = (await speechModels(user.id, "talk")).talk
@@ -76,7 +79,7 @@ export function registerTalkRoutes(
     }
     const { sdp } = Offer.parse(request.body)
     reply.header("cache-control", "private, no-store")
-    return { sdp: await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title)) }
+    return { sdp: await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title), gone.signal) }
   }
   // From Home the call has no session yet. The first spoken request starts one, as the first typed one does.
   app.post("/api/talk", { bodyLimit: 32768, ...limited }, (request, reply) => talk(request, reply))

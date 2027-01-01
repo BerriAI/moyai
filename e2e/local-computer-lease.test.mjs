@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { EventEmitter } from "node:events"
+import { EventEmitter, once } from "node:events"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -78,6 +78,7 @@ createServer((req, res) => {
     res.end("{}")
   }
 }).listen(process.env.PORT, "127.0.0.1")`)
+  const attach = t.mock.method(ComputerLease.prototype, "attach")
   const sandboxes = new LocalSandboxes(runner, home)
   t.after(async () => {
     await sandboxes.close()
@@ -92,6 +93,9 @@ createServer((req, res) => {
   assert.equal(await claim(second), false)
   await fetch(first.endpoint + "/release")
   assert.equal(await claim(second), true)
+  // The runner answers over HTTP before the launcher sees its channel close, so wait for the launcher's own event.
+  const disconnected = once(attach.mock.calls[1].arguments[0], "disconnect")
   await fetch(second.endpoint + "/disconnect")
+  await disconnected
   assert.equal(await claim(first), true)
 })

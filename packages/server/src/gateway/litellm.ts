@@ -341,7 +341,7 @@ export class LiteLLMGateway {
    * person's own credential only mints a one-call secret, and that secret is
    * the only thing the call route accepts. Neither reaches the browser.
    */
-  async realtimeCall(userId: string | undefined, offer: string, session: object): Promise<string> {
+  async realtimeCall(userId: string | undefined, offer: string, session: object, gone?: AbortSignal): Promise<string> {
     const unavailable = (status: number) => new AccountError(status === 401 || status === 403 || status === 404
       ? "The AI gateway refused the voice model. Check that it is deployed and that you can use it."
       : "Could not start a voice call through the AI gateway. Try again.", 502)
@@ -354,8 +354,10 @@ export class LiteLLMGateway {
     }
     const secret = z.object({ value: z.string().min(1) }).safeParse(await minted.json().catch(() => null))
     if (!secret.success) throw unavailable(502)
+    // Someone who has already hung up gets no call opened for them.
+    gone?.throwIfAborted()
     const answer = await fetch(root + "/v1/realtime/calls", {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(15000), body: offer,
+      method: "POST", redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(15000), ...(gone ? [gone] : [])]), body: offer,
       headers: { authorization: `Bearer ${secret.data.value}`, "content-type": "application/sdp" },
     })
     if (!answer.ok) {
