@@ -862,6 +862,12 @@ for (const backend of backends) {
           truncated: false,
         })
         assert.deepEqual(await transcript(randomUUID(), 10, conversation, 10_000, "history"), { events: [], truncated: false })
+        // Asked from past the last event, it is the whole conversation, the current turn included. A Talk call is briefed from this.
+        assert.deepEqual(await transcript(session.id, 2 ** 31 - 1, ["user_message", "assistant_message"], 10_000, "history"), {
+          events: ["question one", "answer one", "a note without a run", "question two", "answer two", "a later note"].map((text, at) =>
+            ({ kind: at === 0 || at === 3 ? "user_message" : "assistant_message", payload: { text } })),
+          truncated: false,
+        })
       })
 
       it("keeps the newest history within the budget and cuts the oldest kept entry from its start", async () => {

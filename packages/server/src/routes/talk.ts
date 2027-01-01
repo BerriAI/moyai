@@ -1,11 +1,14 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
+import type { Session } from "@moyai/shared"
 import { directoryId } from "../auth/accounts.js"
 import { getRequestUser, type AuthUser } from "../auth/auth.js"
 import { allowsAdminRoute } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import { conversationKinds } from "../runtime/lifecycle.js"
+import { talkBrief } from "../runtime/talk-brief.js"
 import { talkSession } from "../runtime/talk.js"
 
 const Offer = z.object({ sdp: z.string().min(1).max(20000) }).strict()
@@ -16,6 +19,10 @@ const SpeechInput = z.object({ talkModel: Model, dictationModel: Model }).strict
 const USED_WRITE_MS = 500
 // About ten minutes of compressed speech.
 const RECORDING_BYTES = 12 * 1024 * 1024
+// How much of the conversation is read to brief a call, newest first. The brief itself is far smaller.
+const BRIEF_READ_CHARS = 12_000
+// The request that started a session is among its first events.
+const FIRST_EVENTS = 20
 
 /**
  * Speech for the composer. Talk trades the browser's WebRTC offer for a realtime model's answer,
@@ -23,7 +30,7 @@ const RECORDING_BYTES = 12 * 1024 * 1024
  * Work still goes through the session's own message route, so nothing here can start or steer a turn.
  */
 export function registerTalkRoutes(
-  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting" | "initSetting" | "getUser" | "findUserByGrant">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
+  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting" | "initSetting" | "getUser" | "findUserByGrant" | "recentTranscript" | "listEvents" | "listSessionPullRequests">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
 ) {
   const limited = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }
   // An admin's choice wins. Left blank, the gateway's own model list decides, so nothing has to be set.
@@ -74,6 +81,22 @@ export function registerTalkRoutes(
   app.get(settingsPath, settings)
   app.put(settingsPath, settings)
 
+  // What the voice is told about the session it speaks for: the harness's own history, cut down. A call still
+  // starts when this cannot be read, knowing only the title.
+  const brief = async (session: Session) => {
+    try {
+      const [recent, first, pullRequests] = await Promise.all([
+        store.recentTranscript(session.id, 2 ** 31 - 1, conversationKinds, BRIEF_READ_CHARS, "history"),
+        store.listEvents(session.id, 0, FIRST_EVENTS),
+        store.listSessionPullRequests([session.id]),
+      ])
+      const opening = first.find(event => event.kind === "user_message")?.payload.text
+      return talkBrief({ session, events: recent.events, first: typeof opening === "string" ? opening : undefined, pullRequests })
+    } catch {
+      return undefined
+    }
+  }
+
   async function talk(request: FastifyRequest, reply: FastifyReply, sessionId?: string) {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
@@ -88,7 +111,7 @@ export function registerTalkRoutes(
     reply.header("cache-control", "private, no-store")
     // Looked up while the gateway is asked, so remembering the call adds one write to starting it.
     const key = usedKey(user).catch(() => undefined)
-    const answer = await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title, config.voiceEnv))
+    const answer = await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title, config.voiceEnv, session ? await brief(session) : undefined))
     // The gateway answered, so the call has started. Only the first one is written, and a call is never lost to it
     // or held up by it: a slow database gets half a second before the answer goes out, and finishes the write after.
     const written = key.then(found => found ? store.initSetting(found, { at: new Date().toISOString() }) : undefined).catch(() => {})
