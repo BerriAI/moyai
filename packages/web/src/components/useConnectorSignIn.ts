@@ -33,18 +33,16 @@ export function useConnectorSignIn(settled: (serverId: string) => void) {
       latest.current(pending)
     }
     const channel = new BroadcastChannel(CONNECTOR_CHANNEL)
-    channel.onmessage = event => {
-      const serverId: unknown = event.data?.serverId
-      if (serverId === pending) finish()
-      // A window replaced by a later sign-in can still finish its own.
-      else if (typeof serverId === "string") latest.current(serverId)
-    }
+    // Only the sign-in this page is waiting on settles here. A window replaced by a later sign-in still
+    // finishes on its own, and its status shows on the next reload.
+    channel.onmessage = event => { if (event.data?.serverId === pending) finish() }
     const closed = window.setInterval(() => { if (popup.current?.closed) finish() }, 400)
     return () => { channel.close(); window.clearInterval(closed) }
   }, [pending])
 
-  // Leaving the page ends the sign-in it started, so no window is left with nothing listening for it.
-  React.useEffect(() => () => { popup.current?.close() }, [])
+  // The window is deliberately left open when this page goes away. Effect cleanups also run when a view is
+  // only hidden, and closing there would cancel a sign-in in progress. A window left behind is harmless:
+  // the callback stores the credential and closes it.
 
   /** False when the browser blocked the window, so the caller can fall back to a plain link. */
   const start = React.useCallback((serverId: string) => {

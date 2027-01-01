@@ -81,14 +81,20 @@ export function ConnectorsPanel({
     ? connectorStartPath(server.id)
     : connectUrl
   // Sign in beside the page. A blocked window leaves the link to open in a tab as before.
-  // The reloaded status says whether it worked; the window's own report can be missed.
+  // The reloaded status says whether it worked; the window's own report can be missed. Wait on the list
+  // itself, not on one reload: a focus change can start a newer reload that replaces it.
+  const [signedIn, setSignedIn] = React.useState<string>()
   const signIn = useConnectorSignIn(serverId => {
     setSelectedId(current => current === serverId ? null : current)
-    void refreshTools().then(servers => {
-      const server = servers?.find(item => item.id === serverId)
-      if (server?.userConnection === "connected") setNotice(`${server.name} connected. Type @${server.name} in chat to use it.`)
-    })
+    setSignedIn(serverId)
+    void refreshTools()
   })
+  React.useEffect(() => {
+    if (!signedIn || toolsLoading) return
+    setSignedIn(undefined)
+    const server = mcps.find(item => item.id === signedIn)
+    if (server?.userConnection === "connected") setNotice(`${server.name} connected. Type @${server.name} in chat to use it.`)
+  }, [signedIn, toolsLoading, mcps])
   const signInHere = (server: GatewayMcpServer) => (event: React.MouseEvent) => {
     if (canSignInHere(server) && signIn.start(server.id)) event.preventDefault()
   }
@@ -110,7 +116,6 @@ export function ConnectorsPanel({
       setCatalog(gateway.catalog)
       setDashboardUrl(gateway.dashboardUrl)
       setConnectUrl(gateway.connectUrl)
-      return gateway.mcps
     } catch (error) {
       if (request === toolsRequest.current) setToolsError(errorMessage(error))
     } finally {
