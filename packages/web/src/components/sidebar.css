@@ -203,6 +203,8 @@ html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
   .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link, .session-children-toggle { min-height: 44px; }
   .new-folder { width: 44px; min-height: 44px; }
   .sidebar-session:is(:hover, :focus-within, *) :is(.session-actions, .sidebar-session-pin, .sidebar-session-ack) { width: 44px; height: 44px; }
+  /* The row's actions are always shown here, so there is no room for the still. */
+  .session-proof { display: none; }
   .session-filter { width: 44px; height: 44px; margin-inline: 0; }
   .filter-menu [role=menuitemradio], .filter-menu-sub { min-height: 44px; }
   .sidebar-search input { font-size: 16px; }
