@@ -89,6 +89,7 @@ export class PluginRegistry {
   private readonly log: (message: string) => void
   private readonly reports = new Map<string, MoyaiPluginLoadReport>()
   private readonly checkouts: string[] = []
+  private records: readonly InstalledMoyaiPlugin[] = []
   private loading: Promise<unknown> | undefined
 
   constructor(private readonly store: Store, options: PluginRegistryOptions = {}) {
@@ -104,6 +105,11 @@ export class PluginRegistry {
   /** What happened when this process loaded the plugin, or null if it has not tried. */
   report(id: string): MoyaiPluginLoadReport | null {
     return this.reports.get(id) ?? null
+  }
+
+  /** The installed records this process loaded from, so a report is matched to the record it describes. */
+  loaded(): readonly InstalledMoyaiPlugin[] {
+    return this.records
   }
 
   async list(): Promise<InstalledMoyaiPlugin[]> {
@@ -194,6 +200,7 @@ export class PluginRegistry {
       this.log(`Could not read installed Moyai plugins, so none were loaded: ${errorMessage(error)}`)
       return []
     }
+    this.records = installed
     const fetched = await Promise.all(installed.map(plugin =>
       // A source the operator has since removed is not fetched again.
       !this.allowSource(plugin.repoUrl)
