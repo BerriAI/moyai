@@ -2087,6 +2087,9 @@ describe("delegated LiteLLM Skills Hub", () => {
     const download = await relay(key)
     assert.equal(download.statusCode, 200)
     assert.equal(download.headers["content-type"], "application/zip")
+    // Usage analytics ranks skills from this. Only the name is kept.
+    const loaded = () => store.countToolUse([session.id], new Date(0), "UTC")
+    assert.deepEqual((await loaded()).map(({ day, ...row }) => row), [{ sessionId: session.id, kind: "skill_loaded", name: ref.name, count: 1 }])
     for (const other of [access.gatewayApiKey, access.gatewayMcpToken!, sessions.seal("run-skills", { expires: 0 })]) {
       assert.equal((await relay(other)).statusCode, 401)
     }
@@ -2097,6 +2100,7 @@ describe("delegated LiteLLM Skills Hub", () => {
     assert.equal((await relay(key)).statusCode, 401)
     await store.updateRun(run.id, { status: "completed" })
     assert.equal((await relay(key)).statusCode, 403)
+    assert.equal((await loaded())[0].count, 1, "refused loads are not counted")
   })
 
   it("preserves mentions for replay but only attaches the current web draft to the runner", async t => {
