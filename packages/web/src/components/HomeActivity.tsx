@@ -1,16 +1,27 @@
+import React from "react"
 import { ChevronRight } from "lucide-react"
 import type { Session } from "@moyai/shared"
-import { historyRows, needsYou, shortTime, workingFamilies } from "./SessionHistory"
+import { historyRows, needsYou, personalSessions, shortTime, workingFamilies } from "./SessionHistory"
 
 const SHOWN = 2
+const NO_SLACK: ReadonlySet<string> = new Set()
+const last = (session: Session) => new Date(session.lastUserMessage?.at ?? session.createdAt)
 
-/** What needs the user and what is running, above the composer on a phone, where the session list is behind the menu. */
-export function HomeActivity({ sessions, onOpen, onOpenMenu }: {
+/** What needs the user and what is running, above the composer on a phone, where the session list is behind the menu.
+    It takes every listed session and leaves bots and their work out itself, as the menu does. */
+export function HomeActivity({ sessions, slack = NO_SLACK, onOpen, onOpenMenu }: {
   sessions: Session[]; onOpen(id: string): void; onOpenMenu(group: string): void
+  /** The sessions that came from Slack, as the menu knows them, so both read the same rows. */
+  slack?: ReadonlySet<string>
 }) {
-  const last = (session: Session) => new Date(session.lastUserMessage?.at ?? session.createdAt)
-  const asking = sessions.filter(needsYou).sort((a, b) => last(b).getTime() - last(a).getTime())
-  const working = workingFamilies(historyRows(sessions, new Set())).length
+  // Home renders on every keystroke in its message box, so the whole list is read once per list update. Neither answer depends on the time.
+  const { asking, working } = React.useMemo(() => {
+    const personal = personalSessions(sessions)
+    return {
+      asking: personal.filter(needsYou).sort((a, b) => last(b).getTime() - last(a).getTime()),
+      working: workingFamilies(historyRows(personal, slack)).length,
+    }
+  }, [sessions, slack])
   if (!asking.length && !working) return null
   return <section className="home-activity" aria-label="Your sessions">
     {asking.length > 0 && <h2>Needs you</h2>}

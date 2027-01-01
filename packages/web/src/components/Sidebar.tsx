@@ -17,7 +17,7 @@ import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows
 import { useSessionFilter } from "./SessionFilter"
 import { usePhone } from "../phone"
 import { BotSidebar } from "./BotsPanel"
-import { botState } from "./botWorkState"
+import { anyBotNeedsYou } from "./botWorkState"
 import { SlackSessions } from "./SlackThread"
 import { SlackSyncDialog } from "./SlackSyncDialog"
 import type { NavTab } from "../appRoute"
@@ -227,11 +227,10 @@ export function Sidebar({
   const term = search.trim().toLowerCase()
   // Bots and their work live under Bots, never in this list.
   const personal = React.useMemo(() => personalSessions(sessions), [sessions])
-  const botAsking = React.useMemo(() => [...new Set(sessions.flatMap(session => sessionBotId(session, sessions) ?? []))]
-    .some(id => botState(id, sessions) === "Needs you"), [sessions])
+  const botAsking = React.useMemo(() => anyBotNeedsYou(sessions), [sessions])
   const [allBotSessions, setAllBotSessions] = React.useState(false)
   const rows = React.useMemo(() => historyRows(personal, slack), [personal, slack])
-  const results = filterHistoryRows(rows, term)
+  const results = React.useMemo(() => filterHistoryRows(rows, term), [rows, term])
   // Shares the Automations page's cache, so a rename there shows here.
   const automations = useQuery({
     queryKey: ["automations"], queryFn: ({ signal }) => api.listAutomations(signal), enabled: rows.some(row => row.session.automationId),

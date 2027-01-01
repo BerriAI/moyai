@@ -54,7 +54,7 @@ import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
 import { runStartupFetches } from "./startup"
-import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
+import { firstCheck, keepPendingSessions, keepUnchanged, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
@@ -121,6 +121,8 @@ function App({ account, onAccountChange }: {
   const homeFolderId = homeProject === null ? null
     : folders.some(folder => folder.id === homeProject) ? homeProject : defaultProject
   const [sessions, setSessions] = React.useState<Session[]>([])
+  // Counts the lists that arrived, for work that follows each one even when it changed nothing.
+  const [listsApplied, setListsApplied] = React.useState(0)
   // Navigating away also discards any skill waiting for this chat's editor.
   const [retainedSessionId, setRetainedSessionId] = React.useState<string | null>(
     () => (route.tab === "sessions" ? route.sessionId : null),
@@ -403,10 +405,11 @@ function App({ account, onAccountChange }: {
         recentSessionsGeneration,
         accept,
         (nextSessions, nextFolders, pending) => {
-          setFolders(nextFolders)
+          setFolders(previous => keepUnchanged(previous, nextFolders))
           setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
-          setSessions(previous => keepPendingSessions(previous, nextSessions, pending))
+          setSessions(previous => keepUnchanged(previous, keepPendingSessions(previous, nextSessions, pending)))
+          setListsApplied(count => count + 1)
           window.clearTimeout(sharedRetry.current)
           if (pending.length) sharedRetry.current = window.setTimeout(() => void refreshSessions(accept).catch(() => {}), 3_000)
           onSessionsAppliedRef.current?.()
@@ -907,10 +910,9 @@ function App({ account, onAccountChange }: {
     },
   })
   const listed = sessions.find(item => item.id === activeSession?.id)
-  const syncedListedRef = React.useRef<Session | undefined>(undefined)
+  const syncedListedRef = React.useRef<{ item: Session; list: number } | undefined>(undefined)
   React.useEffect(() => {
-    if (!activeSession || !listed || syncedListedRef.current === listed) return
-    syncedListedRef.current = listed
+    if (!activeSession || !listed || !firstCheck(syncedListedRef, listed, listsApplied)) return
     const current = activeSession.goal
     const next = listed.goal
     if (next && (!current || next.updatedAt > current.updatedAt)) {
@@ -918,7 +920,7 @@ function App({ account, onAccountChange }: {
     } else if (!next && current && current.state in goalStateLabel) {
       void refreshAfterSessionChange(activeSession.id)
     }
-  }, [activeSession, listed])
+  }, [activeSession, listed, listsApplied])
 
   const handleGoalChange = React.useCallback((sessionId: string, goal: SessionGoal | null) => {
     setActiveSession(current => current && current.id === sessionId ? { ...current, goal } : current)
