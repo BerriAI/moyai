@@ -42,7 +42,6 @@ interface GitCheckout {
   gitRef: string | null
   subpath: string | null
   commitSha: string
-  dir: string
   rootReal: string
   /** The plugin folder with links resolved, or null when the subpath is not in the repository. */
   pluginDir: string | null
@@ -52,6 +51,8 @@ interface GitCheckout {
 export interface GitPluginLoaderOptions {
   timeoutMs?: number
   env?: NodeJS.ProcessEnv
+  /** Folder the temporary checkouts are made in. Defaults to the system temp folder. */
+  tempRoot?: string
 }
 
 function normalizeRepoUrl(raw: string): string {
@@ -128,10 +129,12 @@ async function readBoundedText(rootReal: string, path: string, maxBytes: number)
 export class GitPluginLoader {
   private readonly timeoutMs: number
   private readonly env: NodeJS.ProcessEnv
+  private readonly tempRoot: string
 
   constructor(options: GitPluginLoaderOptions = {}) {
     this.timeoutMs = options.timeoutMs ?? CLONE_TIMEOUT_MS
     this.env = { ...process.env, GIT_TERMINAL_PROMPT: "0", ...options.env }
+    this.tempRoot = options.tempRoot ?? tmpdir()
   }
 
   async load(input: { repoUrl: string; gitRef?: string | null; subpath?: string | null }): Promise<LoadedGitSandboxPlugin> {
@@ -169,7 +172,7 @@ export class GitPluginLoader {
   ): Promise<LoadedGitMoyaiPlugin> {
     const keep = options.keep === true
     return this.withCheckout(input, "plugin", keep, async checkout => {
-      const { repoUrl, gitRef, subpath, commitSha, dir, rootReal, pluginDir, where } = checkout
+      const { repoUrl, gitRef, subpath, commitSha, rootReal, pluginDir, where } = checkout
       const rawManifest = pluginDir && (
         await readBoundedText(rootReal, join(pluginDir, "moyai-plugin.yaml"), MAX_MANIFEST_BYTES)
         ?? await readBoundedText(rootReal, join(pluginDir, "moyai-plugin.yml"), MAX_MANIFEST_BYTES)
@@ -188,7 +191,8 @@ export class GitPluginLoader {
         subpath,
         commitSha,
         manifest,
-        checkoutDir: keep ? dir : null,
+        // Both paths have links resolved, so the entry is always textually inside the checkout.
+        checkoutDir: keep ? rootReal : null,
         entryPath: keep ? entryPath : null,
       }
     })
@@ -203,7 +207,7 @@ export class GitPluginLoader {
     const repoUrl = normalizeRepoUrl(input.repoUrl)
     const gitRef = input.gitRef?.trim() || null
     const subpath = normalizeSubpath(input.subpath)
-    const dir = await mkdtemp(join(tmpdir(), `moyai-${what.replace(" ", "-")}-`))
+    const dir = await mkdtemp(join(this.tempRoot, `moyai-${what.replace(" ", "-")}-`))
     let done = false
     try {
       await this.cloneRepo(repoUrl, gitRef, dir, what)
@@ -211,7 +215,7 @@ export class GitPluginLoader {
       const rootReal = await realpath(dir)
       const pluginDir = await resolveInsideRoot(rootReal, safeChildPath(dir, subpath))
       const where = subpath ? `${repoUrl} (${subpath})` : repoUrl
-      const result = await read({ repoUrl, gitRef, subpath, commitSha, dir, rootReal, pluginDir, where })
+      const result = await read({ repoUrl, gitRef, subpath, commitSha, rootReal, pluginDir, where })
       done = true
       return result
     } finally {
