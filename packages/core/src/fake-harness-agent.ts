@@ -1,7 +1,7 @@
 // The process behind fakeHarness(): an ACP agent that replays a script.
 import { Readable, Writable } from "node:stream"
 import { agent, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk"
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { FakeRequest, FakeTurn } from "./testing.js"
 
@@ -27,6 +27,17 @@ const state = {
 }
 state.record("launch", { pid: process.pid, cwd: process.cwd(), gateway: process.env.OPENAI_BASE_URL ?? null, model: process.env.MOYAI_MODEL_ID ?? null })
 
+// The selected model is kept in a file, so a session loaded into a new process still shows it.
+const selectedModel = join(dir, "model")
+function configOptions() {
+  const models = script.models ?? []
+  if (models.length === 0) return {}
+  const currentValue = existsSync(selectedModel) ? readFileSync(selectedModel, "utf8") : models[0]!
+  const options = models.map(value => ({ value, name: value }))
+  return { configOptions: [{ id: "model", name: "Model", category: "model", type: "select" as const, currentValue, options }] }
+}
+let cancelled = false
+
 const connection = agent({ name: "moyai-fake-harness" })
   .onRequest(methods.agent.initialize, ({ params }) => {
     state.record("initialize", params)
@@ -35,21 +46,20 @@ const connection = agent({ name: "moyai-fake-harness" })
   // A later turn can come to a new process with the earlier session id. The script carries on from the next turn.
   .onRequest(methods.agent.session.load, ({ params }) => {
     state.record("session/load", params)
-    return {}
+    return configOptions()
   })
   .onRequest(methods.agent.session.new, ({ params }) => {
     state.record("session/new", params)
-    const [currentValue, ...rest] = script.models ?? []
-    if (currentValue === undefined) return { sessionId: "fake-session" }
-    const options = [currentValue, ...rest].map(value => ({ value, name: value }))
-    return {
-      sessionId: "fake-session",
-      configOptions: [{ id: "model", name: "Model", category: "model", type: "select" as const, currentValue, options }],
-    }
+    return { sessionId: "fake-session", ...configOptions() }
   })
   .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
     state.record("session/set_config_option", params)
-    return { configOptions: [] }
+    if (params.configId === "model" && typeof params.value === "string") writeFileSync(selectedModel, params.value)
+    return { configOptions: configOptions().configOptions ?? [] }
+  })
+  .onNotification(methods.agent.session.cancel, ({ params }) => {
+    state.record("session/cancel", params)
+    cancelled = true
   })
   .onRequest("session/set_model", params => params, ({ params }) => {
     state.record("session/set_model", params)
@@ -59,7 +69,11 @@ const connection = agent({ name: "moyai-fake-harness" })
     state.record("session/prompt", params)
     const turn = state.nextTurn()
     if (!turn) throw RequestError.internalError(undefined, "The fake harness has no scripted turn left for this prompt")
+    cancelled = false
     for (const step of turn.steps ?? []) {
+      // Let a cancel that is on its way arrive, then stop the way a real harness does.
+      await new Promise(resolve => setImmediate(resolve))
+      if (cancelled) return { stopReason: "cancelled" as const }
       if (typeof step === "object" && "requestPermission" in step) {
         const answer = await client.request(methods.client.session.requestPermission, {
           sessionId: params.sessionId, ...step.requestPermission,
