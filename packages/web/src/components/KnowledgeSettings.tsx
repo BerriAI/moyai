@@ -15,6 +15,9 @@ type Tab = keyof typeof labels
 type Draft = { space: KnowledgeSpace; entry?: KnowledgeEntry }
 /** A personal entry the editor changed: its old text, and its new text or null once it is deleted or shared. */
 type PersonalChange = { from: string; to: string | null }
+/** Works out the next preference from the latest saved one. `full` says a line had to stay out of it. */
+type PreferenceChange = (preference: string) => { text: string; full?: boolean }
+const fit = (text: string, fallback: string) => text.length > ALWAYS_ON_MAX ? { text: fallback, full: true } : { text }
 const alwaysOnFull = "Your preferences are full, so this entry can’t be always on. Shorten them in Settings → Profile."
 
 export interface KnowledgePanelProps {
@@ -312,38 +315,43 @@ export function KnowledgePanel({
 
   function select(next: Tab, destination = "") {
     if (scopedBot) return
-    setTab(next); setId(destination); setQuery(""); setPage(1); setShared(false); setResult(undefined); setSkipError("")
+    setTab(next); setId(destination); setQuery(""); setPage(1); setShared(false); setResult(undefined); setSkipError(""); setFailed(undefined)
   }
 
   async function skip(change: KnowledgeSkip) {
-    setSkipping(true); setSkipError("")
+    setSkipping(true); setSkipError(""); setFailed(undefined)
     try { await onSkip?.(change) } catch (err) { setSkipError(errorMessage(err)) } finally { setSkipping(false) }
   }
   const use = onSkip && { skips, busy: skipping, onSkip: (change: KnowledgeSkip) => void skip(change) }
 
   const preference = alwaysOn ?? ""
-  // Saves the preference, then reports `full` when a line had to stay out of it.
-  async function savePreference(next: string, full = false) {
-    setSkipping(true); setSkipError("")
-    try {
-      if (next !== preference) await onAlwaysOn?.(next.trim() || null)
-      if (full) setSkipError(alwaysOnFull)
-    } catch (err) { setSkipError(errorMessage(err)) } finally { setSkipping(false) }
+  // Preference saves run one at a time, each from the text the last one left, so none undoes another.
+  const known = React.useRef(preference)
+  const queue = React.useRef(Promise.resolve())
+  const [saves, setSaves] = React.useState(0)
+  const [failed, setFailed] = React.useState<PreferenceChange>()
+  if (!saves) known.current = preference
+  function change(next: PreferenceChange) {
+    setSaves(n => n + 1); setSkipError(""); setFailed(undefined)
+    queue.current = queue.current.then(async () => {
+      try {
+        const { text, full } = next(known.current)
+        if (text !== known.current) {
+          await onAlwaysOn?.(text.trim() || null)
+          known.current = text.trim()
+        }
+        if (full) setSkipError(alwaysOnFull)
+      } catch (err) { setSkipError(errorMessage(err)); setFailed(() => next) } finally { setSaves(n => n - 1) }
+    })
   }
   const always = onAlwaysOn && !scopedBot ? {
-    preference, busy: skipping,
-    onToggle: (value: string, on: boolean) => {
-      const next = on ? addAlwaysOn(preference, value) : removeAlwaysOn(preference, value)
-      if (next.length > ALWAYS_ON_MAX) setSkipError(alwaysOnFull)
-      else void savePreference(next)
-    },
+    preference, busy: saves > 0,
+    onToggle: (value: string, on: boolean) => change(current =>
+      on ? fit(addAlwaysOn(current, value), current) : { text: removeAlwaysOn(current, value) }),
   } : undefined
   // An always-on entry that was edited keeps its line; one that was deleted or shared loses it.
-  function follow({ from, to }: PersonalChange) {
-    if (!always || !isAlwaysOn(preference, from)) return
-    const next = replaceAlwaysOn(preference, from, to)
-    const full = next.length > ALWAYS_ON_MAX
-    void savePreference(full ? removeAlwaysOn(preference, from) : next, full)
+  const follow = ({ from, to }: PersonalChange) => {
+    if (always) change(current => fit(replaceAlwaysOn(current, from, to), removeAlwaysOn(current, from)))
   }
 
   const wrap = (content: React.ReactNode) => scopedBot
@@ -404,7 +412,7 @@ export function KnowledgePanel({
           ? "Your sessions skip entries from all your teams. New knowledge saves as personal, or to the bot in bot chats. Your teammates’ sessions don’t change."
           : "Turn this off to skip entries from all your teams, or turn off single entries below. Your teammates’ sessions don’t change."}</p>
       </div>}
-      {skipError && <ErrorNotice>{skipError}</ErrorNotice>}
+      {skipError && <ErrorNotice>{skipError}{failed && <> <Button variant="link" onClick={() => change(failed)}>Try again</Button></>}</ErrorNotice>}
       {error ? <ErrorNotice>{error} <Button variant="link" onClick={refresh}>Check again</Button></ErrorNotice>
         : loading ? <p role="status" className="management-muted">Loading knowledge…</p>
         : data?.memories.length ? (

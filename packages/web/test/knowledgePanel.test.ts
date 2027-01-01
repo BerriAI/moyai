@@ -421,3 +421,52 @@ test("editing or deleting an always-on entry keeps the preference in step", asyn
   await settle(() => saved.length === 2)
   assert.equal(saved[1], "Keep replies short.\nEnd.")
 })
+
+test("an edit made while an always-on save is pending keeps both changes, and a failed one can be retried", async t => {
+  const saved: (string | null)[] = []
+  let release = () => {}
+  let hold = true
+  let fail = false
+  const props = {
+    alwaysOn: "Use tabs.",
+    onAlwaysOn: async (text: string | null) => {
+      if (hold) await new Promise<void>(resolve => { release = resolve })
+      if (fail) throw new Error("Couldn’t save.")
+      saved.push(text)
+    },
+  }
+  const { container, render } = await mountKnowledge(t, async (_input, init) =>
+    init?.method && init.method !== "GET" ? json({ ok: true }) : json(alwaysOnEntries()), props)
+  const press = (label: string, nth = 0) => act(async () => {
+    [...document.querySelectorAll("button")].filter(b => b.textContent === label || b.getAttribute("aria-label") === label)[nth].click()
+  })
+  await act(async () => [...container.querySelectorAll<HTMLInputElement>("input[type=checkbox]")]
+    .find(input => input.getAttribute("aria-label") === "Always on: Lead with\nthe verdict.")!.click())
+  await press("Edit entry", 1)
+  const textarea = document.querySelector("textarea")!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "Use spaces.")
+    textarea.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await press("Save changes")
+  await settle(() => !document.querySelector("textarea"))
+  assert.deepEqual(saved, [])
+  hold = false
+  await act(async () => release())
+  await settle(() => saved.length === 2)
+  assert.deepEqual(saved, ["Use tabs.\nLead with the verdict.", "Use spaces.\nLead with the verdict."])
+
+  // The deleted entry's row is gone, so the notice itself offers the retry.
+  fail = true
+  await render({ ...props, alwaysOn: saved[1] })
+  await settle(() => !(container.textContent ?? "").includes("Loading knowledge"))
+  await press("Edit entry", 0)
+  await press("Delete")
+  await press("Delete")
+  await settle(() => (container.textContent ?? "").includes("Couldn’t save"))
+  fail = false
+  await press("Try again")
+  await settle(() => saved.length === 3)
+  assert.equal(saved[2], "Use spaces.")
+  assert.doesNotMatch(container.textContent ?? "", /Couldn’t save/)
+})
