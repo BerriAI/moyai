@@ -39,6 +39,11 @@ test("a model shows its gateway provider's logo, else its family's", () => {
     "llama-o1-supernova": "meta",
     // Other makers' models that only start with "gpt".
     "nomic/gpt4all-j": undefined,
+    "EleutherAI/gpt-neo-2.7B": undefined,
+    "EleutherAI/gpt-j-6b": undefined,
+    // A fine-tune shows its base model's maker.
+    "ft:gpt-6:acme::abc123": "openai",
+    "team/ft:gpt-4o-mini:acme:llama-tuned:abc": "openai",
     // Only the name counts, not a family word in an unknown prefix.
     "openai-team/claude-opus-latest": "claude",
     "claude-proxy/mistral-large": "mistral",

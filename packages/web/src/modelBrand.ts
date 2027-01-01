@@ -16,8 +16,8 @@ const providers: Record<string, ModelBrand> = {
 // Each name must start a word, so "GPTQ" is not GPT and "ollama" is not Llama.
 const word = (names: string) => new RegExp(`(?:^|[^a-z0-9])(?:${names})`)
 // OpenAI's short names only count at the start of the model name: "gpt-sol-latest", "gpt4o" and "o3-pro",
-// but not "gpt4all", "marco-o1" or "Mini-o3-7B".
-const openai = /^(?:gpt(?:-|\d+(?:\.\d+)?o?(?:-|$))|o[134](?:-|$))|(?:^|[^a-z0-9])(?:chatgpt|openai|codex)/
+// but not "gpt4all", "gpt-neo", "marco-o1" or "Mini-o3-7B".
+const openai = /^(?:gpt(?:-(?!neo|j(?:-|$))|\d+(?:\.\d+)?o?(?:-|$))|o[134](?:-|$))|(?:^|[^a-z0-9])(?:chatgpt|openai|codex)/
 const families: [RegExp, ModelBrand][] = [
   [word("claude|anthropic"), "claude"], [openai, "openai"],
   [word("gemini|gemma"), "gemini"], [word("(?:code)?llama"), "meta"],
@@ -31,6 +31,7 @@ export function modelBrand(id: string): ModelBrand | undefined {
   const provider = slash < 0 ? undefined : providers[id.slice(0, slash).toLowerCase()]
   if (provider) return provider
   // The name is the last segment. An unknown prefix such as "openai-team/" says nothing about the model.
-  const name = id.slice(id.lastIndexOf("/") + 1).toLowerCase()
+  // A fine-tune is named after its base model: "ft:gpt-6:acme::abc".
+  const name = id.slice(id.lastIndexOf("/") + 1).toLowerCase().replace(/^ft:/, "")
   return families.find(([family]) => family.test(name))?.[1]
 }
