@@ -1,5 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
+import { MenuTrigger } from "./MenuTrigger"
 import { PageBehind } from "./PageBehind"
 import {
   Archive,
@@ -123,9 +124,9 @@ function CardMenu({ title, items }: { title: string; items: () => React.ReactNod
       setUsed("keyboard")
     }}><Ellipsis size={14} /></button>
   return <DropdownMenu.Root defaultOpen={used === "pointer"}>
-    <DropdownMenu.Trigger ref={trigger} className="kanban-card-menu" aria-label={`Actions for ${title}`}>
+    <MenuTrigger ref={trigger} className="kanban-card-menu" aria-label={`Actions for ${title}`}>
       <Ellipsis size={14} />
-    </DropdownMenu.Trigger>
+    </MenuTrigger>
     <DropdownMenu.Portal>
       <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
         {items()}

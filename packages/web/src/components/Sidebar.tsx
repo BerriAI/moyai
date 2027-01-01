@@ -1,6 +1,7 @@
 import React from "react"
 import { useQuery } from "@tanstack/react-query"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
+import { MenuTrigger } from "./MenuTrigger"
 import {
   FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SquarePen, Sun,
 } from "lucide-react"
@@ -91,9 +92,9 @@ function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onO
   return <>
     {failed && <p role="alert">Couldn’t sign out. Try again.</p>}
     <DropdownMenu.Root>
-      <DropdownMenu.Trigger className="account-menu" aria-label={`Account, ${account.name}`}>
+      <MenuTrigger className="account-menu" aria-label={`Account, ${account.name}`}>
         <AccountAvatar name={account.name} />
-      </DropdownMenu.Trigger>
+      </MenuTrigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content className="menu account-actions" side="top" sideOffset={6} align="start" collisionPadding={10}>
           <DropdownMenu.Label className="account-name">

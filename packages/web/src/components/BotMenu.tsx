@@ -1,6 +1,7 @@
 import React from "react"
 import { Archive, BriefcaseBusiness, Ellipsis, Info, Palette, Pause, Pencil, Play, Users } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
+import { MenuTrigger } from "./MenuTrigger"
 import { canEditBot, type Bot } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
@@ -73,7 +74,7 @@ export function BotRow({ bot: listed, accountId, state, current, disabled, onOpe
       // The bot edits itself in chat, so read it again before changing it.
       if (open) void onRefresh()
     }}>
-      <DropdownMenu.Trigger className="bot-row-menu" aria-label={`Actions for ${bot.name}`}><Ellipsis size={16} /></DropdownMenu.Trigger>
+      <MenuTrigger className="bot-row-menu" aria-label={`Actions for ${bot.name}`}><Ellipsis size={16} /></MenuTrigger>
       <DropdownMenu.Portal><DropdownMenu.Content className="menu bot-menu" align="start" sideOffset={4} collisionPadding={8}
         onCloseAutoFocus={event => { if (input.current) { event.preventDefault(); input.current.focus(); input.current.select() } }}>
         {editable && <>
