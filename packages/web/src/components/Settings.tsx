@@ -39,9 +39,11 @@ const SessionExecutionSettings = lazyChunk(() => import("./SessionExecutionSetti
 const HarnessSettings = lazyChunk(() => import("./HarnessSettings").then(module => module.HarnessSettings))
 const GatewayModelsCard = lazyChunk(() => import("./GatewayModelsCard").then(module => module.GatewayModelsCard))
 const WorkloadIdentitySettings = lazyChunk(() => import("./WorkloadIdentitySettings").then(module => module.WorkloadIdentitySettings))
-const sectionChunks: Partial<Record<SettingsSection, { preloadWhenIdle: () => () => void }>> = {
+const sectionChunks: Partial<Record<SettingsSection, { load: () => Promise<unknown>; preloadWhenIdle: () => () => void }>> = {
   "session-execution": SessionExecutionSettings, harnesses: HarnessSettings, gateway: GatewayModelsCard, "security-privacy": WorkloadIdentitySettings,
 }
+/** Fetches the code a section needs beyond Settings itself, if it has any. */
+export const sectionCode = (section: SettingsSection) => sectionChunks[section]?.load()
 const sectionLoading = <p role="status">Loading settings…</p>
 
 const BUILT_IN_ROLE_LABEL: Record<string, string> = { admin: "Admin", member: "Member" }

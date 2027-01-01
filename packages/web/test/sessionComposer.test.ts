@@ -2849,6 +2849,12 @@ test("Settings leaves the Administration sections out of what Profile loads, and
   assert.deepEqual(await loaded(), [], "Profile draws without the Administration code")
   assert.equal(idle.length, 0, "a member can open none of those sections, so none is fetched ahead")
 
+  // A page opened straight on a section asks for that section's code while Settings itself loads.
+  const { sectionCode } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
+  assert.equal(sectionCode("profile"), undefined, "Profile has no code of its own to wait for")
+  await sectionCode("gateway")
+  assert.deepEqual(await loaded(), ["GatewayModelsCard"])
+
   // A section opened before its code arrives keeps the page frame and says it is loading.
   const admin = { ...account, role: "admin" } as const
   await renderSettings({ ...props, account: admin, section: "security-privacy" })
@@ -2857,8 +2863,8 @@ test("Settings leaves the Administration sections out of what Profile loads, and
   assert.ok(await shown("Cloud access"))
 
   await renderSettings({ ...props, account: admin })
-  assert.deepEqual(await loaded(), ["WorkloadIdentitySettings"], "only the section that was opened")
-  assert.equal(idle.filter(Boolean).length, 3, "an admin's other three sections wait for the page to be idle")
+  assert.deepEqual(await loaded(), ["GatewayModelsCard", "WorkloadIdentitySettings"], "only the sections asked for so far")
+  assert.equal(idle.filter(Boolean).length, 2, "an admin's other two sections wait for the page to be idle")
   for (const run of idle) run?.()
   for (let tries = 0; tries < 200 && (await loaded()).length < sections.length; tries++) await new Promise(resolve => setTimeout(resolve, 10))
   assert.deepEqual(await loaded(), sections)
