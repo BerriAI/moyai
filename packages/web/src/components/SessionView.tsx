@@ -263,7 +263,7 @@ export function SessionView({
   // Pausing can release the sandbox. Keep saved media, PRs and recorded edits reachable.
   const loadingMedia = Boolean(!shared && session?.sandboxId && !computer.state && (!session.botId || session.botPersonalTools))
   const hasSessionItems = loadingMedia || Boolean(computer.state?.media?.length || session?.pullRequests?.length)
-  // The open panel comes from the session.sidePanel slot; these name the built-in ones the header toggles.
+  // The open panel comes from the session.sidePanel slot. Shared layout reads openPanel; these name the built-in ones the header toggles.
   const panelAvailable = Boolean(panel && sessionSidePanel.get(panel)?.available({ canShowFiles, hasSessionItems, pullRequests }))
   const openPanel = !computer.open && panelAvailable ? panel : null
   const filesOpen = openPanel === "files"
@@ -272,12 +272,12 @@ export function SessionView({
   React.useEffect(() => {
     const changed = lastArtifactEvent.current !== latestEvent
     lastArtifactEvent.current = latestEvent
-    if (!session || computer.open || filesOpen || mediaOpen || pullRequestOpen || botChat.view === "settings") {
+    if (!session || computer.open || openPanel || botChat.view === "settings") {
       setArtifact(undefined)
       return
     }
     if (changed && latest) setArtifact(latest[0])
-  }, [session?.id, latestEvent, computer.open, filesOpen, mediaOpen, pullRequestOpen, botChat.view])
+  }, [session?.id, latestEvent, computer.open, openPanel, botChat.view])
   const [activeTab, setActiveTab] = React.useState<string>()
   const [sideWidth, setSideWidth] = useSidePanelWidth()
   const panelOpener = React.useRef<HTMLElement>(null)
@@ -609,7 +609,7 @@ export function SessionView({
   )
 
   const parent = sessions.find(item => item.id === session.parentSessionId)
-  const panelOpen = computer.open || filesOpen || mediaOpen || pullRequestOpen
+  const panelOpen = computer.open || openPanel !== null
   const viewerOpen = Boolean(artifact && !panelOpen)
   const media = computer.state?.media ?? []
   const otherPullRequests = (session.pullRequests?.length ?? 0) - pullRequests.length
@@ -619,7 +619,7 @@ export function SessionView({
   const awaiting = session.isBotChat && !shared ? botSessions(session.botId ?? undefined, sessions).filter(item => item.status === "waiting_approval") : []
   // Which panel sits beside the chat, so one splitter can resize it.
   const split = computer.open ? (computer.expanded ? undefined : "computer")
-    : filesOpen || mediaOpen || pullRequestOpen ? (panelExpanded ? undefined : "files")
+    : openPanel ? (panelExpanded ? undefined : "files")
     : viewerOpen ? "viewer" : undefined
   function selectPanel(next: typeof panel) {
     if (computer.open) computer.show(false)
@@ -702,7 +702,7 @@ export function SessionView({
             computer={computer} onComputer={toggleComputer} />}
         </div>
       </header>
-      <div className={`workspace${showDetails ? " details-open" : ""}${computer.expanded && computer.open ? " computer-expanded" : ""}${(filesOpen || mediaOpen || pullRequestOpen) && panelExpanded ? " files-expanded" : ""}${filesOpen && active ? " artifact-split" : ""}`}
+      <div className={`workspace${showDetails ? " details-open" : ""}${computer.expanded && computer.open ? " computer-expanded" : ""}${openPanel && panelExpanded ? " files-expanded" : ""}${filesOpen && active ? " artifact-split" : ""}`}
         data-split={split} style={sideWidth === null ? undefined : { "--side-width": `${sideWidth}%` } as React.CSSProperties}>
         {split && <SidePanelSplitter width={sideWidth} onResize={setSideWidth} />}
         <div className="chat" {...(shared ? {} : uploads.dropZone)}>
