@@ -137,6 +137,11 @@
           "name": "set_next_steps",
           "access": "write",
           "description": "Suggest up to three follow-up tasks the user can start in one tap."
+        },
+        {
+          "name": "set_result",
+          "access": "write",
+          "description": "Name what this session made in one line, with an optional cover image or recording."
         }
       ]
     },

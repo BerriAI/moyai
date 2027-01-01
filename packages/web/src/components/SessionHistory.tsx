@@ -132,7 +132,7 @@ export function rowState(session: Session, sent: Date, now = Date.now()): { tone
   // No recorded events means it never ran. A harness-switch fork records a status event on creation,
   // so it only counts once someone has prompted it.
   const ran = session.latestEventSeq > 0 && !(session.linkedFromSessionId && !session.lastUserMessage)
-  if (status === "idle" && ran && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
+  if (status === "idle" && ran && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: session.result ? `Done · ${session.result.summary}` : "Finished" }
   return { tone: "quiet", label: timeAgo(sent, now) }
 }
 

@@ -64,13 +64,16 @@ for (const backend of ["memory", "postgres"]) {
     }))
     const needsYou = async () => (await store.listSessions(userId, { sidebar: true }))[0].needsYou ?? null
     const nextSteps = async () => (await store.listSessions(userId, { sidebar: true }))[0].nextSteps ?? null
-    await store.updateSession(id, { needsYou: "Pick a region", nextSteps: ["Write the docs"] })
+    const result = async () => (await store.listSessions(userId, { sidebar: true }))[0].result ?? null
+    await store.updateSession(id, { needsYou: "Pick a region", nextSteps: ["Write the docs"], result: { summary: "Region picker" } })
     await store.appendEvent(id, null, "user_message", { automatic: true, text: "CI finished" })
     await store.appendEvent(id, null, "assistant_message", { text: "Still waiting" })
     assert.equal(await needsYou(), "Pick a region")
     assert.deepEqual(await nextSteps(), ["Write the docs"])
+    assert.deepEqual(await result(), { summary: "Region picker" })
     await store.appendEvent(id, null, "user_message", { text: "us-east" }, { userAuthored: true })
     assert.equal(await needsYou(), null)
     assert.equal(await nextSteps(), null)
+    assert.equal(await result(), null)
   })
 }
