@@ -9,6 +9,7 @@ import { createServer } from "../index.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { outcomeStore } from "../plugins/outcomes/store.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const OWNER = "user-dev"
 
@@ -80,7 +81,7 @@ describe("outcomes", () => {
   it("creates an outcome without a schedule, and pauses, renames and deletes an older one together with its own", async t => {
     const { app, store, close } = await fixture()
     t.after(close)
-    await store.upsertBot(bot())
+    await botStore(store).upsertBot(bot())
     const create = (payload: object) => app.inject({ method: "POST", url: "/api/outcomes", payload })
     assert.equal((await create({ statement: "x", botId: "bot-nope" })).statusCode, 404)
     assert.equal((await create({ statement: "x", botId: "bot-growth", timezone: "Mars/Base" })).statusCode, 400)
@@ -116,7 +117,7 @@ describe("outcomes", () => {
   it("lets the outcome's bot define and record metrics over MCP", async t => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
-    await store.upsertBot(bot())
+    await botStore(store).upsertBot(bot())
     const outcome = await scheduledOutcome({ app, store }, "Increase OSS downloads by 10% MoM")
     const call = mcp(app, config, store)
 
@@ -174,8 +175,8 @@ describe("outcomes", () => {
   it("keeps people and other bots read-only", async t => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
-    await store.upsertBot(bot())
-    await store.upsertBot(bot({ id: "bot-other", name: "other" }))
+    await botStore(store).upsertBot(bot())
+    await botStore(store).upsertBot(bot({ id: "bot-other", name: "other" }))
     const { outcome } = (await app.inject({
       method: "POST", url: "/api/outcomes", payload: { statement: "Docs never lag a release", botId: "bot-growth" },
     })).json()
@@ -209,7 +210,7 @@ describe("outcomes", () => {
   it("lets the owner's chat set one outcome, and every chat with the bot count toward it once", async t => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
-    await store.upsertBot(bot({ visibility: "organization" }))
+    await botStore(store).upsertBot(bot({ visibility: "organization" }))
     const call = mcp(app, config, store)
     const use = async (run: string, name: string, args: Record<string, unknown> = {}) =>
       (await call(run, "tools/call", { name, arguments: args })).result
@@ -243,7 +244,7 @@ describe("outcomes", () => {
     await store.appendEvent(thread.id, "run-thread", "user_message", { text: "help", source: { kind: "slack", senderId: "U3", linkId: "l", channel: "C1" } })
     assert.equal((await use("run-thread", "count_metric", { key: "thread-9" }))?.isError, true)
     // Losing access to the bot ends it.
-    await store.upsertBot(bot({ visibility: "private" }))
+    await botStore(store).upsertBot(bot({ visibility: "private" }))
     assert.equal((await use("run-guest", "count_metric", { key: "thread-4" }))?.isError, true)
 
     const detail = (await app.inject({ method: "GET", url: `/api/outcomes/${outcome.id}` })).json() as OutcomeDetail
@@ -260,7 +261,7 @@ describe("outcomes", () => {
   it("never counts old work again, however much came after, and two requests create one outcome", async t => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
-    await store.upsertBot(bot())
+    await botStore(store).upsertBot(bot())
     const create = (statement: string) => app.inject({ method: "POST", url: "/api/outcomes", payload: { statement, botId: "bot-growth" } })
     assert.deepEqual((await Promise.all([create("One"), create("Two")])).map(response => response.statusCode).sort(), [201, 409])
     assert.equal((await outcomeStore(store).listOutcomes(OWNER)).length, 1)
@@ -276,8 +277,8 @@ describe("outcomes", () => {
   it("lets the owner's bot chat manage only that bot's automations", async t => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
-    await store.upsertBot(bot())
-    await store.upsertBot(bot({ id: "bot-other", name: "other" }))
+    await botStore(store).upsertBot(bot())
+    await botStore(store).upsertBot(bot({ id: "bot-other", name: "other" }))
     const call = mcp(app, config, store)
     const use = async (run: string, name: string, args: Record<string, unknown> = {}) =>
       (await call(run, "tools/call", { name, arguments: args })).result
@@ -303,7 +304,7 @@ describe("outcomes", () => {
     // A worker of the bot, and a teammate's chat, get none of these tools.
     const worker = await orchestrator.createSession({ userId: OWNER, botId: "bot-growth", parentSessionId: chat.id, title: "Worker" })
     await live(worker.id, "run-worker")
-    await store.upsertBot(bot({ visibility: "organization" }))
+    await botStore(store).upsertBot(bot({ visibility: "organization" }))
     const guest = await orchestrator.createSession({ userId: "sam", botId: "bot-growth", isBotChat: true, title: "Growth" })
     await live(guest.id, "run-guest")
     // Nor does a wake in the same chat, whose text can come from outside.

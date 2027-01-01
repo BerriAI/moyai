@@ -11,6 +11,7 @@ import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const notFound = { error: "Bot not found" }
@@ -92,7 +93,7 @@ it("answers every bot route with 401 and saves nothing when nobody is signed in"
   for (const [method, url, payload] of routes) {
     assert.equal((await app.inject({ method, url, payload })).statusCode, 401, `${method} ${url}`)
   }
-  assert.deepEqual(await store.listBots(), [])
+  assert.deepEqual(await botStore(store).listBots(), [])
   assert.deepEqual(await store.listSessions(), [])
 })
 
@@ -118,7 +119,7 @@ for (const backend of ["memory", "postgres"]) describe(`bot routes (${backend})`
       visibility: "private", mcpAccess: [], ...settings, blueprintId: "portable-default", maxChildSessions: 5, githubIdentity: "app", enabled: true,
     })
     // The store may fill in more columns, but never changes one the route answered with.
-    assert.partialDeepStrictEqual(await store.getBot(id), bot)
+    assert.partialDeepStrictEqual(await botStore(store).getBot(id), bot)
     const read = await call(owner, "GET", `/api/bots/${id}`)
     assert.equal(read.statusCode, 200)
     assert.partialDeepStrictEqual(read.json().bot, bot)
@@ -167,10 +168,10 @@ for (const backend of ["memory", "postgres"]) describe(`bot routes (${backend})`
     assert.deepEqual([refused.statusCode, refused.json()], [400, { error: "Unknown sandbox 'no-such-sandbox'." }])
     assert.deepEqual((await call(owner, "GET", "/api/bots?scope=mine")).json().bots, [])
     const bot = await create(owner)
-    const saved = await store.getBot(bot.id)
+    const saved = await botStore(store).getBot(bot.id)
     const changed = await call(owner, "PATCH", `/api/bots/${bot.id}`, { name: "Renamed", blueprintId: "no-such-sandbox" })
     assert.deepEqual([changed.statusCode, changed.json()], [400, { error: "Unknown sandbox 'no-such-sandbox'." }])
-    assert.deepEqual(await store.getBot(bot.id), saved)
+    assert.deepEqual(await botStore(store).getBot(bot.id), saved)
   })
 
   it("saves an owner's edit under a newer version and leaves the bot's identity alone", async () => {
@@ -184,7 +185,7 @@ for (const backend of ["memory", "postgres"]) describe(`bot routes (${backend})`
     const updated = saved.json().bot
     assert.partialDeepStrictEqual(updated, { ...edit, id: bot.id, ownerId: owner.id, createdAt: bot.createdAt, harnessId: bot.harnessId, visibility: "private", enabled: true })
     assert.ok(updated.updatedAt > bot.updatedAt, "every save gets a later version, even within the same millisecond")
-    assert.partialDeepStrictEqual(await store.getBot(bot.id), { ...edit, updatedAt: updated.updatedAt, createdAt: bot.createdAt, ownerId: owner.id })
+    assert.partialDeepStrictEqual(await botStore(store).getBot(bot.id), { ...edit, updatedAt: updated.updatedAt, createdAt: bot.createdAt, ownerId: owner.id })
     assert.partialDeepStrictEqual((await call(owner, "GET", path)).json().bot, updated)
     // An edit that changes nothing still saves a new version.
     const again = (await call(owner, "PATCH", path, {})).json().bot
@@ -201,7 +202,7 @@ for (const backend of ["memory", "postgres"]) describe(`bot routes (${backend})`
       const refused = await call(as, "PATCH", url, { name: "Taken over" })
       assert.deepEqual([refused.statusCode, refused.json()], [404, notFound])
     }
-    assert.equal((await store.getBot(bot.id))?.name, "Current tab")
+    assert.equal((await botStore(store).getBot(bot.id))?.name, "Current tab")
   })
 
   it("deletes a bot for its owner only, and only once no chat or automation uses it", async () => {
@@ -230,12 +231,12 @@ for (const backend of ["memory", "postgres"]) describe(`bot routes (${backend})`
     await store.upsertAutomation(automation)
     refused = await call(owner, "DELETE", path)
     assert.deepEqual([refused.statusCode, refused.json()], [409, inUse])
-    assert.ok(await store.getBot(bot.id), "a refused delete keeps the bot")
+    assert.ok(await botStore(store).getBot(bot.id), "a refused delete keeps the bot")
     await store.deleteAutomation(automation.id)
 
     const deleted = await call(owner, "DELETE", path)
     assert.deepEqual([deleted.statusCode, deleted.json()], [200, { ok: true }])
-    assert.equal(await store.getBot(bot.id), null)
+    assert.equal(await botStore(store).getBot(bot.id), null)
     assert.equal((await call(owner, "GET", path)).statusCode, 404)
     assert.deepEqual((await call(owner, "GET", "/api/bots?scope=mine")).json().bots.map((listed: Bot) => listed.id), [keep.id])
     const twice = await call(owner, "DELETE", path)

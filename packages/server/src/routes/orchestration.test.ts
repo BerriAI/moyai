@@ -23,6 +23,7 @@ import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { ATTACHED_FILE_CHUNK_BYTES, moyaiApiFailure } from "./orchestration.js"
 import { outcomeStore } from "../plugins/outcomes/store.js"
+import { botStore } from "../plugins/bots/store.js"
 
 function fixture(mode = "dev", endpoints: string[] = [], store?: Store) {
   return createServer({
@@ -525,7 +526,7 @@ describe("control plane orchestration MCP", () => {
     assert.equal(await store.getSession(childId), null)
 
     // list_bots returns enabled bots only
-    await store.upsertBot({
+    await botStore(store).upsertBot({
       id: "bot-enabled",
       name: "Reviewer",
       description: "Reviews code",
@@ -541,7 +542,7 @@ describe("control plane orchestration MCP", () => {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     })
-    await store.upsertBot({
+    await botStore(store).upsertBot({
       id: "bot-disabled",
       name: "Disabled",
       description: "Off",
@@ -2187,7 +2188,7 @@ describe("platform tools catalog and conversational automations", () => {
     const pick = { harnessId: "codex", modelId: "openai/gpt-test" }
     assert.deepEqual(await start("own", pick), ["codex", "openai/gpt-test", "codex", "openai/gpt-test"])
     assert.deepEqual(await start("default", { harnessId: "claude-code" }), ["claude-code", config.defaultModel, "claude-code", config.defaultModel])
-    const bot = await store.upsertBot(BotSchema.parse({
+    const bot = await botStore(store).upsertBot(BotSchema.parse({
       id: "bot-pair", name: "Pair", ownerId: "alice", harnessId: "claude-code", modelId: "bot-model", createdAt: now, updatedAt: now,
     }))
     assert.deepEqual(await start("with-bot", { ...pick, botId: bot.id }, bot), ["claude-code", "bot-model", "claude-code", "bot-model"])
@@ -2569,7 +2570,7 @@ describe("platform tools catalog and conversational automations", () => {
     })).result)
     assert.equal(created.status, 201)
     assert.equal(created.body.bot.ownerId, "alice")
-    assert.equal((await store.getBot(created.body.bot.id))?.name, "stampbot")
+    assert.equal((await botStore(store).getBot(created.body.bot.id))?.name, "stampbot")
     const mine = parseJson((await call("run-alice", undefined, "moyai_api", { method: "GET", path: "/api/bots?scope=mine" })).result)
     assert.deepEqual(mine.body.bots.map((bot: { name: string }) => bot.name), ["stampbot"])
 
@@ -2781,7 +2782,7 @@ describe("platform tools catalog and conversational automations", () => {
     const { app, config, store, orchestrator, close } = await fixture("dev")
     t.after(close)
     const now = new Date().toISOString()
-    for (const id of ["lent", "other"]) await store.upsertBot(BotSchema.parse({ id, name: id, ownerId: "alex", createdAt: now, updatedAt: now }))
+    for (const id of ["lent", "other"]) await botStore(store).upsertBot(BotSchema.parse({ id, name: id, ownerId: "alex", createdAt: now, updatedAt: now }))
     const automation = AutomationSchema.parse({ id: "auto-lent", name: "Lent work", ownerId: "alex", botId: "lent", triggerType: "cron", cronExpression: "0 9 * * *", prompt: "work", createdAt: now, updatedAt: now })
     await store.upsertAutomation(automation)
     await store.upsertAutomation({ ...automation, id: "auto-private", name: "Private work", botId: null })
@@ -2807,7 +2808,7 @@ describe("platform tools catalog and conversational automations", () => {
     assert.match(delegated.content.at(-1)!.text, /cannot delegate to another bot/)
     assert.equal((await store.listSessions("alex")).some(item => item.botId === "other"), false)
     // Archiving the bot leaves the run going, with no more in sight than before.
-    await store.upsertBot({ ...(await store.getBot("lent"))!, enabled: false })
+    await botStore(store).upsertBot({ ...(await botStore(store).getBot("lent"))!, enabled: false })
     assert.deepEqual(await seen("run-lent"), { bots: [], automations: ["auto-lent"], outcomes: ["outcome-lent"], other: true })
   })
 

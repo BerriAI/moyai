@@ -7,6 +7,7 @@ import { it, type TestContext } from "node:test"
 import pg from "pg"
 import type { Outcome, OutcomeDetail, OutcomeSummary, SessionGoal } from "@moyai/shared"
 import { OWNER, between, bot, orchestrationMcp, ownerTurn, testServer, type TestServer } from "./goals-outcomes.fixture.js"
+import { botStore } from "../plugins/bots/store.js"
 
 // What goals and outcomes leave behind, pinned before they move off the shared
 // Store into their own slices with no schema change (#2114):
@@ -40,7 +41,7 @@ async function populate(server: TestServer, made: Made, today: string) {
   const { app, store, orchestrator } = server
   const mcp = orchestrationMcp(server)
   const { botId } = made
-  await store.upsertBot(bot({ id: botId, name: "storage-bot" }))
+  await botStore(store).upsertBot(bot({ id: botId, name: "storage-bot" }))
 
   const session = await orchestrator.createSession({ userId: OWNER, title: "Goal session" })
   made.sessionIds.push(session.id)
@@ -86,7 +87,7 @@ async function shown({ app, store }: TestServer, { session, outcome }: Pick<Popu
 async function cleanUp(server: TestServer, { botId, sessionIds, outcomeIds }: Made) {
   for (const id of outcomeIds) await server.app.inject({ method: "DELETE", url: `/api/outcomes/${id}` }).catch(() => {})
   for (const id of sessionIds) await server.store.deleteSession(id).catch(() => {})
-  await server.store.deleteBot(botId).catch(() => {})
+  await botStore(server.store).deleteBot(botId).catch(() => {})
 }
 
 it("a server with local data serves the same goal and outcome after a restart, and carries on from them", async t => {

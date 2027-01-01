@@ -14,6 +14,7 @@ import { resultSummary } from "./bots.js"
 import { groupsKey } from "../auth/saved-groups.js"
 import { signSessionToken, type AuthUser } from "../auth/auth.js"
 import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
+import { botStore } from "../plugins/bots/store.js"
 
 function fixture() {
   return createServer({
@@ -412,7 +413,7 @@ describe("bot customization and delegation", () => {
     assert.deepEqual([chosen.mcpAccess, chosen.githubIdentity], ["all", "owner"])
     // Saved before either setting existed, and saved with the older defaults.
     const { mcpAccess: _tools, githubIdentity: _identity, ...unset } = chosen
-    await store.upsertBot({ ...unset, id: "bot-unset" })
+    await botStore(store).upsertBot({ ...unset, id: "bot-unset" })
     for (const id of ["bot-unset", chosen.id]) {
       const renamed = (await app.inject({ method: "PATCH", url: `/api/bots/${id}`, payload: { name: "Renamed" } })).json().bot
       assert.equal(renamed.mcpAccess, "all")
@@ -432,7 +433,7 @@ describe("bot customization and delegation", () => {
       assert.equal(refused.statusCode, 400)
       assert.match(refused.json().error, /Someone else last changed “Weekly”/)
     }
-    assert.partialDeepStrictEqual(await store.getBot(bot.id), { mcpAccess: [], githubIdentity: "app" })
+    assert.partialDeepStrictEqual(await botStore(store).getBot(bot.id), { mcpAccess: [], githubIdentity: "app" })
     assert.equal((await patch({ mcpAccess: [{ serverId: "notion", tools: ["notion-search"] }], name: "Renamed" })).statusCode, 200)
     await store.upsertAutomation({ ...automation, editedBy: null })
     assert.equal((await patch({ mcpAccess: "all", githubIdentity: "owner" })).statusCode, 200)
@@ -451,7 +452,7 @@ describe("bot customization and delegation", () => {
       [{ serverId: "files", tools: ["mcp_tool_call"] }], [{ serverId: "files", tools: [] }]]) {
       assert.equal((await patch({ mcpAccess })).statusCode, 400)
     }
-    assert.deepEqual((await store.getBot(bot.id))?.mcpAccess, [])
+    assert.deepEqual((await botStore(store).getBot(bot.id))?.mcpAccess, [])
     assert.equal((await patch({ mcpAccess: "all" })).json().bot.mcpAccess, "all")
   })
 
@@ -594,8 +595,8 @@ describe("bot customization and delegation", () => {
       .some((bot: { id: string }) => bot.id === samBot.id))
     await store.deleteSession(foreign.id)
     for (const session of [spoof, slack, nested, child, automation, delegated, regular, alex, sam]) await store.deleteSession(session.id)
-    await store.deleteBot(alexBot.id)
-    await store.deleteBot(samBot.id)
+    await botStore(store).deleteBot(alexBot.id)
+    await botStore(store).deleteBot(samBot.id)
   })
 
   it("shortens an answer to its opening paragraph as plain text", () => {
@@ -643,7 +644,7 @@ describe("bot customization and delegation", () => {
     assert.equal(row(running.id).result, undefined)
     assert.deepEqual(row(running.id).outputs, [])
     for (const { id } of [finished, running, chat]) await store.deleteSession(id)
-    await store.deleteBot(bot.id)
+    await botStore(store).deleteBot(bot.id)
   })
 
   for (const mode of ["memory", "postgres"]) it(`protects bot dependencies during deletion in ${mode}`, {
@@ -660,7 +661,7 @@ describe("bot customization and delegation", () => {
     const remove = () => app.inject({ method: "DELETE", url: path })
     const chat = (await app.inject({ method: "POST", url: path + "/chat" })).json().session
     assert.equal((await remove()).statusCode, 409)
-    assert.ok(await store.getBot(bot.id))
+    assert.ok(await botStore(store).getBot(bot.id))
     await store.deleteSession(chat.id)
     const task = await store.createSession({ ...chat, id: randomUUID(), isBotChat: false, taskKey: randomUUID() })
     assert.equal((await remove()).statusCode, 409)
@@ -698,7 +699,7 @@ describe("bot customization and delegation", () => {
     assert.equal(updated.avatarColor, "teal")
     assert.equal(updated.harnessId, "codex")
     assert.equal(updated.maxChildSessions, 3)
-    assert.deepEqual(await store.getBot(original.id), updated)
+    assert.deepEqual(await botStore(store).getBot(original.id), updated)
     assert.deepEqual((await app.inject({ method: "GET", url: "/api/bots" })).json().bots, [updated])
   })
 
@@ -712,7 +713,7 @@ describe("bot customization and delegation", () => {
     const saved = await save("Review pull requests.", bot.updatedAt)
     assert.equal(saved.statusCode, 200)
     assert.equal((await save("Fix failing checks.", bot.updatedAt)).statusCode, 409)
-    assert.equal((await store.getBot(bot.id))?.systemPrompt, "Review pull requests.")
+    assert.equal((await botStore(store).getBot(bot.id))?.systemPrompt, "Review pull requests.")
     assert.equal((await save("Review billing changes.", saved.json().bot.updatedAt)).statusCode, 200)
   })
 
@@ -742,12 +743,12 @@ describe("bot customization and delegation", () => {
       assert.equal(response.statusCode, 400)
       assert.ok(response.json().error)
     }
-    assert.equal((await store.listBots()).length, 0)
+    assert.equal((await botStore(store).listBots()).length, 0)
     const original = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
     for (const payload of [{ id: "different" }, { ownerId: "another-owner" }, { createdAt: "changed" }, { name: " " }, { avatarColor: "unknown" }]) {
       const response = await app.inject({ method: "PATCH", url: `/api/bots/${original.id}`, payload })
       assert.equal(response.statusCode, 400)
-      assert.deepEqual(await store.getBot(original.id), original)
+      assert.deepEqual(await botStore(store).getBot(original.id), original)
     }
     assert.equal((await app.inject({ method: "PATCH", url: "/api/bots/missing", payload: { name: "Reviewer" } })).statusCode, 404)
   })
@@ -759,8 +760,8 @@ describe("bot customization and delegation", () => {
     const second = (await app.inject({ method: "POST", url: "/api/bots", payload: { id: first.id, name: "Different reviewer", systemPrompt: "New instructions." } })).json().bot
     assert.notEqual(first.id, "template-reviewer")
     assert.notEqual(second.id, first.id)
-    assert.deepEqual(await store.getBot(first.id), first)
-    assert.equal((await store.listBots()).length, 2)
+    assert.deepEqual(await botStore(store).getBot(first.id), first)
+    assert.equal((await botStore(store).listBots()).length, 2)
   })
 
   it("keeps a shared bot's chats and its delegation capability private to their owners", async t => {
@@ -805,8 +806,8 @@ describe("bot customization and delegation", () => {
     t.after(close)
     const created = await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })
     const bot = created.json().bot
-    await store.upsertBot({ ...bot, ownerId: "alex" })
-    await store.upsertBot({ ...bot, id: "reviewer", ownerId: "alex", visibility: "organization" })
+    await botStore(store).upsertBot({ ...bot, ownerId: "alex" })
+    await botStore(store).upsertBot({ ...bot, id: "reviewer", ownerId: "alex", visibility: "organization" })
     const turns: RunnerTurnRequest[] = []
     let listedDelegation = false
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
@@ -885,7 +886,7 @@ describe("bot customization and delegation", () => {
     // Whitespace-only saved instructions must read as "no instructions" to the tool.
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Scout", maxChildSessions: 0, systemPrompt: "  \n" } })).json().bot
     // A workspace version the owner's own save matches is taken by it, not left waiting for review.
-    await store.upsertBot({ ...bot, visibility: "public", workspaceEdit: { ...bot, systemPrompt: "Review release notes weekly." } })
+    await botStore(store).upsertBot({ ...bot, visibility: "public", workspaceEdit: { ...bot, systemPrompt: "Review release notes weekly." } })
     const long = "Review release notes weekly. Lead with breaking changes.".padEnd(30_000, " Flag renamed packages.")
     const prompts: string[] = []
     const listings: string[] = []
@@ -931,7 +932,7 @@ describe("bot customization and delegation", () => {
     assert.match(saves[0], /Saved\./)
     assert.match(saves[1], /changed while you were chatting[\s\S]*Review release notes weekly\./)
     assert.match(saves[2], /Saved\./)
-    const taught = await store.getBot(bot.id)
+    const taught = await botStore(store).getBot(bot.id)
     assert.deepEqual([taught?.systemPrompt, taught?.workspaceEdit], [long, null])
     assert.equal((await app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload: { visibility: "organization" } })).statusCode, 200)
 
@@ -989,7 +990,7 @@ describe("bot customization and delegation", () => {
     const nextTurn = await post(`${nextPath}/messages`, { content: "Continue the same conversation" })
     assert.equal(nextTurn.statusCode, 202, nextTurn.body)
     assert.deepEqual([nextTurn.json().run.harnessId, nextTurn.json().run.modelId], ["claude-code", "test/new"])
-    assert.equal((await store.getBot(nextBot.id))!.modelId, "test/default")
+    assert.equal((await botStore(store).getBot(nextBot.id))!.modelId, "test/default")
     await new Promise(resolve => setImmediate(resolve))
     await app.inject({ method: "PATCH", url: `/api/bots/${nextBot.id}`, payload: { enabled: false } })
     assert.equal((await post(`${nextPath}/switch-harness`, { harnessId: "codex" })).statusCode, 409)

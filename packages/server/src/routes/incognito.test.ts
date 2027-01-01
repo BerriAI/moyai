@@ -7,6 +7,7 @@ import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { createServer } from "../index.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const owner = "user-dev"
@@ -278,7 +279,7 @@ it("runs a bot's new standalone work by its current setting", async t => {
   const { store, orchestrator, api, call } = await fixture(t)
   const { bot } = (await api("POST", "/api/bots", { name: "Notes", incognito: true })).json()
   const start = async () => {
-    const task = await orchestrator.startTask({ userId: owner, teamId: "team-default", bot: (await store.getBot(bot.id))!, prompt: "Report" })
+    const task = await orchestrator.startTask({ userId: owner, teamId: "team-default", bot: (await botStore(store).getBot(bot.id))!, prompt: "Report" })
     return (await store.getSession(task!.session.id))!
   }
   const before = await start()
