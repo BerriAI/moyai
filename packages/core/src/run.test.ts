@@ -48,7 +48,7 @@ it("runs one turn with no server and streams the harness's updates in order, the
 
   // The harness got the workspace, the gateway, the model and the prompt.
   const asked = Object.fromEntries(fake.requests().map(request => [request.method, request.params]))
-  assert.deepEqual(asked.launch, { pid: (asked.launch as { pid: number }).pid, cwd: workspace, gateway: "http://gateway.test" })
+  assert.deepEqual(asked.launch, { pid: (asked.launch as { pid: number }).pid, cwd: workspace, gateway: "http://gateway.test/v1", model: "test-model" })
   assert.equal((asked["session/new"] as { cwd: string }).cwd, workspace)
   assert.equal((asked["session/set_model"] as { modelId: string }).modelId, "test-model")
   assert.deepEqual((asked["session/prompt"] as { prompt: unknown }).prompt, [{ type: "text", text: "say hello" }])

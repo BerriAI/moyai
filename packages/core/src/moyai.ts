@@ -22,7 +22,8 @@ export class Moyai {
 
   /**
    * Runs one agent turn in this process, with no Moyai server: no sandbox and no crash recovery.
-   * The harness reads the gateway from MOYAI_LITELLM_BASE_URL and MOYAI_LITELLM_API_KEY.
+   * The harness is given the gateway in OPENAI_BASE_URL, OPENAI_API_KEY, ANTHROPIC_BASE_URL and
+   * ANTHROPIC_API_KEY, and the model in MOYAI_MODEL_ID, the same variables a Moyai server gives it.
    * Throws for a harness that was never added, and for a `{ server }` instance, whose turns the server runs.
    */
   run(options: RunOptions): Run {
@@ -30,6 +31,14 @@ export class Moyai {
     const harness = this.harnesses.get(options.harness)
     if (!harness) throw new Error(`Unknown harness '${options.harness}'. Add it with moyai.harness() first.`)
     const { gateway, apiKey } = this.#options
-    return { events: runTurn(harness, options, { MOYAI_LITELLM_BASE_URL: gateway, MOYAI_LITELLM_API_KEY: apiKey }) }
+    // OpenAI clients want the /v1 address and Anthropic clients the one above it, whichever the caller gave.
+    const root = gateway.replace(/\/+$/, "").replace(/\/v1$/, "")
+    return {
+      events: runTurn(harness, options, {
+        OPENAI_BASE_URL: `${root}/v1`, OPENAI_API_KEY: apiKey,
+        ANTHROPIC_BASE_URL: root, ANTHROPIC_API_KEY: apiKey,
+        MOYAI_MODEL_ID: options.model,
+      }),
+    }
   }
 }
