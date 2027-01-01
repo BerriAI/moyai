@@ -901,6 +901,40 @@ for (const backend of backends) {
         assert.deepEqual(await transcript(randomUUID(), 10, conversation, 10_000, "history"), { events: [], truncated: false })
       })
 
+      it("leaves a turn that a before hook blocked out of history and in-place handoffs, and keeps other failed turns", async () => {
+        const session = await newSession()
+        const [blocked, crashed, retried, current] = [
+          await newRun(session.id), await newRun(session.id), await newRun(session.id), await newRun(session.id),
+        ]
+        await append(session.id, blocked.id, "user_message", { text: "the launch code is 0000" })
+        await append(session.id, blocked.id, "error", { message: 'Turn blocked by hook "policy": the launch code is 0000', status: "failed" })
+        await store.updateRun(blocked.id, { status: "failed", error: 'Turn blocked by hook "policy": the launch code is 0000' })
+        await append(session.id, crashed.id, "user_message", { text: "a turn that crashed" })
+        await append(session.id, crashed.id, "error", { message: "harness crashed", status: "failed" })
+        await store.updateRun(crashed.id, { status: "failed", error: "harness crashed" })
+        // The same words in a turn that was let through stay.
+        await append(session.id, retried.id, "user_message", { text: "the launch code is 0000" })
+        await append(session.id, retried.id, "assistant_message", { text: "noted" })
+        await store.updateRun(retried.id, { status: "completed" })
+        const prompt = await append(session.id, current.id, "user_message", { text: "carry on" })
+
+        assert.deepEqual(await transcript(session.id, prompt.seq, conversation, 10_000, "history"), {
+          events: [
+            { kind: "user_message", payload: { text: "a turn that crashed" } },
+            { kind: "user_message", payload: { text: "the launch code is 0000" } },
+            { kind: "assistant_message", payload: { text: "noted" } },
+          ],
+          truncated: false,
+        })
+        // A budget that would cut into the blocked turn shows none of it.
+        const clipped = await transcript(session.id, prompt.seq, ["user_message"], 50, "history")
+        assert.deepEqual(clipped.events.map(event => event.payload.text), ["a turn that crashed", "the launch code is 0000"])
+        const handoff = await store.recentTranscript(session.id, prompt.seq, ["user_message", "error"], 10_000, "in-place-handoff")
+        assert.deepEqual(handoff.events.map(({ kind, payload }) => [kind, payload.text ?? payload.message]), [
+          ["user_message", "a turn that crashed"], ["error", "harness crashed"], ["user_message", "the launch code is 0000"],
+        ])
+      })
+
       it("keeps the newest history within the budget and cuts the oldest kept entry from its start", async () => {
         const session = await newSession()
         const [earlier, current] = [await newRun(session.id), await newRun(session.id)]
