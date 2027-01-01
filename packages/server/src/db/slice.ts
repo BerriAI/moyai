@@ -16,7 +16,7 @@ export interface MemorySlice {
   snapshot(): Record<string, MemorySliceField>
   /** Replaces the data with a snapshot that has already been checked against `snapshot()`. */
   restore(snapshot: Record<string, unknown>): void
-  /** Drops what the slice keeps for a deleted session, as `ON DELETE CASCADE` does in Postgres. */
+  /** Drops what the slice keeps for a deleted session, as `ON DELETE CASCADE` does in Postgres. It should not throw. */
   sessionDeleted?(sessionId: string): void
 }
 

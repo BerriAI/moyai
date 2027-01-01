@@ -2980,16 +2980,17 @@ export class MemoryStore implements Store {
   }
   async deleteSession(id: string): Promise<boolean> {
     const existing = this.sessions.get(id)
-    for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
+    // Slices are loaded, then told, before the store drops anything of its own, so a failure leaves the session whole.
+    // A slice that cannot load cannot serve its data either, so it must not stop the session being deleted.
+    // One that did load is told outside the catch: if it fails, the delete fails with it.
+    const loaded: MemorySlice[] = []
     for (const slice of sessionScopedSlices()) {
-      // A slice that cannot load cannot serve its data either, so it must not stop the session being deleted.
-      // One that did load is told outside the catch: if it fails, the delete fails with it.
-      let loaded: MemorySlice | undefined
-      try { loaded = this.memorySlice(slice) } catch (error) {
+      try { loaded.push(this.memorySlice(slice)) } catch (error) {
         console.warn(`Store slice ${slice.id} could not load to hear that session ${id} was deleted:`, error)
       }
-      loaded?.sessionDeleted?.(id)
     }
+    for (const slice of loaded) slice.sessionDeleted?.(id)
+    for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
     this.sidebarMessages.delete(id)
     for (const pins of this.memberPins.values()) pins.delete(id)
     this.events.delete(id)
