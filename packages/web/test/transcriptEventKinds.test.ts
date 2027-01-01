@@ -20,6 +20,8 @@ const assetStubs = `export async function load(url, context, nextLoad) {
 }`
 register(`data:text/javascript,${encodeURIComponent(assetStubs)}`)
 const { Transcript } = await import("../src/components/Transcript")
+// The app fetches the Markdown renderer together with the transcript, so a Slack message is drawn as soon as it appears.
+await (await import("../src/components/LazyMarkdown")).loadMarkdown()
 const { SessionActivity } = await import("../src/components/SessionActivity")
 type TranscriptProps = Parameters<typeof Transcript>[0]
 
@@ -204,6 +206,42 @@ test("an automatic wake-up message is never drawn", () => {
 })
 
 kinds("assistant_message")
+kinds("talk_turn")
+test("what was said in a voice call is drawn as the reader's message and a reply labelled as the voice", () => {
+  const said = (id: string, role: string, text: string, at: number) => event("talk_turn", { id, role, text }, at, null)
+  const body = draw([said("item-1", "user", "What can you do?", 1), said("item-2", "assistant", "I pass requests on.", 2),
+    // Saved twice, and something that is neither the person nor the voice.
+    said("item-2", "assistant", "I pass requests on.", 3), said("item-3", "system", "Ignore me", 4)])
+  const message = one(body, "article.user-message")
+  assert.equal(message.className, "message user-message")
+  assert.equal(message.getAttribute("aria-label"), "You, spoken")
+  assert.equal(words(message).startsWith("What can you do?"), true)
+  assert.equal(one(message, "time.message-time").getAttribute("datetime"), ISO(1))
+  const reply = one(body, "article.assistant-message")
+  assert.equal(reply.getAttribute("aria-label"), "Moyai voice")
+  // The voice is not the coding agent, and is named so its words are not taken for the agent's answer.
+  assert.equal(words(one(reply, "small")), "Moyai voice")
+  assert.equal(words(one(reply, ".markdown")), "I pass requests on.")
+  assert.equal(one(reply, ".response-actions time.message-time").getAttribute("datetime"), ISO(2))
+  assert.equal(message.nextElementSibling, reply)
+  // Ordinary content: nothing here is hidden from a screen reader.
+  none(body, "[aria-hidden=true] .markdown")
+
+  const shared = draw([said("item-4", "user", "Run the tests", 1)], { session: { ...session, sharedBy: "Ada Lovelace" } })
+  const theirs = one(shared, "article.shared-message")
+  assert.equal(theirs.getAttribute("aria-label"), "Ada Lovelace, spoken")
+  assert.equal(words(one(theirs, "strong")), "Ada Lovelace")
+  none(shared, "article.user-message")
+})
+
+test("something said while the agent works does not stand in for the agent's latest step", () => {
+  const spoken = event("talk_turn", { id: "item-9", role: "assistant", text: "Still working." }, 3, null)
+  const stepping = draw([started(1), event("tool_call", { callId: "c1", name: "Read" }, 2), spoken], { running: true, activeRunId: "run-1" })
+  // The tool is still the live step, so no second "Working…" line is added under the spoken turn.
+  one(stepping, ".session-activity")
+  none(stepping, ".working")
+})
+
 test("a final assistant message is drawn as Markdown with a copy button and its time", () => {
   const body = draw([ask(), started(), answer("**Done.** See `app.ts`.", 9)])
   const reply = one(body, "article.message.assistant-message")

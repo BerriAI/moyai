@@ -3,7 +3,7 @@ import { Download, GitPullRequestArrow, Images, PanelRight, X } from "lucide-rea
 import type { ComputerMedia, PullRequestRef, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { pullRequestUrl, reviewablePullRequests } from "./pullRequestState"
-import { mediaName, mediaUrl } from "./computerMedia"
+import { mediaName, mediaUrl } from "./mediaFile"
 
 /** `prCount` leaves out the pull requests that open in their own panel. */
 export function SessionMediaButton({ media, prCount, open, onToggle }: { media: ComputerMedia[]; prCount: number; open: boolean; onToggle: () => void }) {
