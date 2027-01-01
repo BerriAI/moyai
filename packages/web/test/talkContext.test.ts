@@ -42,12 +42,57 @@ it("names the turn being worked on, not one waiting behind it, and counts a dire
   ]
   const live = talkLive(timeline(behind), true, false)
   assert.equal(live.turn, "two")
-  assert.equal(live.request, "now fix the flaky login test and keep the old name")
+  assert.equal(live.request, "now fix the flaky login test Then they added: and keep the old name")
+})
+
+it("does not take a turn that ended with nothing on the page for the one under way", () => {
+  // The first turn's answer was empty, so no answer row is shown for it. Its run is still known to have ended.
+  const silent = [
+    event("one", "user_message", { text: "tidy the imports" }), event("one", "status", { status: "running" }),
+    event("one", "assistant_segment", { text: "Looking." }), event("one", "assistant_message", { text: "" }),
+    event("two", "user_message", { text: "now fix the flaky login test" }), event("two", "status", { status: "running" }),
+  ]
+  assert.deepEqual(talkLive(timeline(silent), true, false), { state: "working", turn: "two", request: "now fix the flaky login test" })
+  const idled = [
+    event("one", "user_message", { text: "tidy the imports" }), event("one", "status", { status: "running" }), event("one", "status", { status: "idle" }),
+    event("two", "user_message", { text: "now fix the flaky login test" }), event("two", "status", { status: "running" }),
+  ]
+  assert.equal(talkLive(timeline(idled), true, false).turn, "two")
+})
+
+it("follows a turn that has no message on the page, such as a scheduled one, ahead of a request waiting behind it", () => {
+  const scheduled = [
+    ...answered, event("two", "status", { status: "running" }),
+    event("two", "tool_call", { name: "Bash", callId: "a", details: { kind: "execute", command: "npm test" } }),
+    event("three", "user_message", { text: "then open a pull request" }), event("three", "status", { status: "queued" }),
+  ]
+  assert.deepEqual(talkLive(timeline(scheduled), true, false), { state: "working", turn: "two", step: "Run command: npm test" })
+  const started = talkUpdate({ at: 0, notes: 0 }, talkLive(timeline(scheduled), true, false), 1000)
+  assert.equal(started.note, "You are working right now.\nWhat you are doing now: Run command: npm test")
+  // Steps alone name the turn when nothing else does.
+  const bare = [...answered, event("two", "tool_call", { name: "Bash", callId: "a", details: { kind: "execute", command: "npm test" } })]
+  assert.equal(talkLive(timeline(bare), true, false).turn, "two")
+})
+
+it("tells the voice of a direction typed partway through a turn, at once", () => {
+  const live: TalkLive = { state: "working", turn: "two", request: "fix the login test" }
+  const { told } = talkUpdate({ at: 0, notes: 0 }, live, 1000)
+  const steered = talkLive(timeline([...working, event("two", "user_message", { text: "and keep the old name" })]), true, false)
+  assert.equal(steered.request, "now fix the flaky login test Then they added: and keep the old name")
+  const next = talkUpdate(told, { ...live, request: "fix the login test Then they added: keep the old name" }, 2000)
+  assert.equal(next.note, "You are working right now on: fix the login test Then they added: keep the old name")
+  assert.deepEqual(talkUpdate(next.told, { ...live, request: "fix the login test Then they added: keep the old name" }, 3000), { told: next.told })
 })
 
 it("shows the plan's current step ahead of the newest tool, and never the words still being written", () => {
   const planned = [...working, event("two", "plan", { entries: [{ content: "Fix the retry helper", status: "in_progress" }, { content: "Run the suite", status: "pending" }] })]
   assert.equal(talkLive(timeline(planned), true, false).step, "Fix the retry helper")
+  // A plan made before the agent wrote something sits on an earlier row than the tool that followed.
+  const earlier = [
+    ...asked, event("two", "plan", { entries: [{ content: "Fix the retry helper", status: "in_progress" }] }),
+    event("two", "assistant_delta", { text: "Reading it now." }), event("two", "tool_call", { name: "Read", callId: "b", details: { path: "src/retry.ts" } }),
+  ]
+  assert.equal(talkLive(timeline(earlier), true, false).step, "Fix the retry helper")
   const writing = [...asked, event("two", "assistant_delta", { text: "I will start wi" })]
   assert.equal(talkLive(timeline(writing), true, false).said, undefined)
 })

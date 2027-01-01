@@ -142,38 +142,54 @@ const clip = (value: string, max: number) => {
   return flat.length > max ? flat.slice(0, max) + "…" : flat
 }
 
-/** Reads the turn under way off the timeline. `busy` and `waiting` are the session's own state, as the page has it. */
+/**
+ * Reads the turn under way off the timeline. `busy` and `waiting` are the session's own state, as the page has it.
+ * A turn can run with no message on the page, as a scheduled one does, and can end with no answer on it, so the
+ * runs' own states are read as well as the rows.
+ */
 export function talkLive({ items, runQueueStates }: Pick<SessionTimeline, "items" | "runQueueStates">, busy: boolean, waiting: boolean): TalkLive {
   if (!busy && !waiting) return { state: "idle" }
   const ended = new Set<string | null>([null])
+  for (const [run, { state }] of runQueueStates) if (state === "finished") ended.add(run)
   for (const item of items) {
     if (item.kind !== "message") continue
     const { kind, payload } = item.event
     if (kind === "assistant_message" || kind === "error" || (kind === "status" && payload.status === "interrupted")) ended.add(eventTurn(item.event))
   }
-  // The oldest turn still open is the one being worked on. Anything asked after it waits behind it.
-  const asked = items.filter(item => item.kind === "message" && item.event.kind === "user_message" && !ended.has(eventTurn(item.event)))
-  const first = asked[0]
-  const turn = (first?.kind === "message" && eventTurn(first.event)) || undefined
+  const asked = items.flatMap(item => item.kind === "message" && item.event.kind === "user_message" && !ended.has(eventTurn(item.event)) ? [item] : [])
+  // The turn that has started is the one being worked on. Before any has, it is the oldest one asked for, and
+  // anything asked after it waits behind it. Failing both, it is the turn whose steps are on the page.
+  let turn: string | undefined
+  for (const [run, { state }] of runQueueStates) if (state === "started" && !ended.has(run)) turn ??= run
+  turn ??= asked.map(item => eventTurn(item.event)).find(run => run !== null) ?? undefined
+  for (let at = items.length - 1; at >= 0 && !turn; at--) {
+    const item = items[at]
+    if (item.kind === "activity" && !item.finished && !ended.has(item.runId)) turn = item.runId ?? undefined
+  }
   const state = waiting ? "waiting" : turn && runQueueStates.get(turn)?.state === "queued" ? "queued" : "working"
   if (!turn) return { state }
-  // A direction given partway belongs to the same turn, so it is part of what was asked.
-  const request = clip(asked.flatMap(item => item.kind === "message" && eventTurn(item.event) === turn ? [item.text] : []).join(" "), REQUEST)
-  let step: string | undefined
+  // A direction given partway belongs to the same turn, so it is part of what was asked. The newest one is kept
+  // whole when they run long, since it is the one that changed the work.
+  const mine = asked.filter(item => eventTurn(item.event) === turn).map(item => item.text)
+  const request = mine.length > 1 ? `${clip(mine[0], REQUEST / 2)} Then they added: ${clip(mine.at(-1)!, REQUEST / 2)}` : clip(mine[0] ?? "", REQUEST)
+  let plan: string | undefined
+  let tool: string | undefined
   let said: string | undefined
-  for (let at = items.length - 1; at >= 0 && !(step && said); at--) {
+  for (let at = items.length - 1; at >= 0 && !(plan && said); at--) {
     const item = items[at]
-    if (item.kind === "activity" && item.runId === turn && !item.finished && !step) {
-      const tool = item.tools.filter(tool => tool.state === "pending").at(-1) ?? item.tools.at(-1)
-      const detail = tool?.details?.command ?? tool?.details?.path
-      step = item.plan?.find(entry => entry.status === "in_progress")?.content ?? (tool && (detail ? `${tool.name}: ${detail}` : tool.name))
-      if (step) step = clip(step, STEP)
+    if (item.kind === "activity" && item.runId === turn && !item.finished) {
+      // The plan can sit on an earlier row than the newest tool, and it says more about where the work is.
+      plan ??= item.plan?.find(entry => entry.status === "in_progress")?.content
+      const step = item.tools.filter(tool => tool.state === "pending").at(-1) ?? item.tools.at(-1)
+      const detail = step?.details?.command ?? step?.details?.path
+      tool ??= step && (detail ? `${step.name}: ${detail}` : step.name)
     // The row still being written changes with every word, so only a row that something followed is quoted.
-    } else if (item.kind === "message" && item.event.kind.startsWith("assistant_") && eventTurn(item.event) === turn && at < items.length - 1 && !said) {
-      said = clip(item.text, SAID) || undefined
+    } else if (item.kind === "message" && item.event.kind.startsWith("assistant_") && eventTurn(item.event) === turn && at < items.length - 1) {
+      said ??= clip(item.text, SAID) || undefined
     }
   }
-  return { state, turn, ...(request && { request }), ...(step && { step }), ...(said && { said }) }
+  const step = plan ?? tool
+  return { state, turn, ...(request && { request }), ...(step && { step: clip(step, STEP) }), ...(said && { said }) }
 }
 
 /** The session's state in a line, in the voice's own terms: the voice and the agent are one to the person. */
@@ -208,7 +224,7 @@ export function talkOpening(live: TalkLive, finished?: string): string {
 
 /** What a call has been told of the turn under way. */
 export interface TalkTold {
-  /** The turn and its state when it was last described. */
+  /** The turn, its state and what was asked in it, when it was last described. */
   key?: string
   /** The step it was last told of. */
   doing?: string
@@ -230,7 +246,8 @@ export function talkUpdate(told: TalkTold, live: TalkLive, now: number): { told:
   const active = live.state === "working" || live.state === "queued"
   // A turn the page has not named yet is described once it has, so it is not described twice.
   if (active && !live.turn) return { told }
-  const key = live.state === "idle" ? undefined : `${live.state}:${live.turn ?? ""}`
+  // What was asked is part of it, so a direction typed partway reaches the voice at once.
+  const key = live.state === "idle" ? undefined : `${live.state}:${live.turn ?? ""}:${live.request ?? ""}`
   const doing = talkDoing(live)
   if (key !== told.key) {
     const note = active ? [talkState(live), doing].filter(Boolean).join("\n") : undefined
