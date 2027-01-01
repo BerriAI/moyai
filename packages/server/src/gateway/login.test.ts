@@ -1076,6 +1076,7 @@ describe("delegated LiteLLM sign-in", () => {
       if (interrupt && url === issuer + "/v1/models") await store.updateRun("script-run", { status: "interrupted" })
       if (url === issuer + "/model/info") return Response.json({ data: [
         { model_name: "vision", model_info: { mode: "responses", max_output_tokens: 512 } },
+        { model_name: "edit", model_info: { mode: "image_generation" } },
       ] })
       if (url === issuer + "/v1/model/info") return Response.json({ data: [] })
       if (url === issuer + "/v1/models") return Response.json({ data: [
@@ -1208,7 +1209,7 @@ describe("delegated LiteLLM sign-in", () => {
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
-    const access = await gateway.runnerAccess(participant.id, run.id, "trace", true)
+    const access = await gateway.runnerAccess(participant.id, run.id, "trace", true, undefined, undefined, undefined, run.modelId)
     const scriptUrl = "/api/internal/gateway/scripts/v1/"
     const scriptHeaders = { authorization: `Bearer ${access.gatewayScriptToken}` }
     const list = () => app.inject({ url: scriptUrl + "models", headers: scriptHeaders })
@@ -1251,6 +1252,75 @@ describe("delegated LiteLLM sign-in", () => {
     const late = await image()
     assert.equal(late.statusCode, 403)
     assert.equal(late.headers["x-moyai-image"], undefined)
+  })
+
+  describe("runner image model eligibility", () => {
+    async function signedInGateway(t: TestContext) {
+      const store = new MemoryStore()
+      const login = new GatewayLogin(config, store)
+      const gateway = new LiteLLMGateway(config, delegated(login, store))
+      const image = "openai/gpt-image-2"
+      let catalog: "empty" | "direct" | "hosted" | "unavailable" = "empty"
+      const lookups: string[] = []
+      t.mock.method(globalThis, "fetch", async (url: string) => {
+        if (url === issuer + "/token") return Response.json(token)
+        const path = new URL(url).pathname
+        lookups.push(path)
+        if (path === "/model/info") {
+          if (catalog === "unavailable") return new Response(null, { status: 500 })
+          return Response.json({ data: [
+            { model_name: "chat", model_info: { mode: catalog === "hosted" ? "responses" : "chat" } },
+            ...(catalog === "direct" ? [{ model_name: image, model_info: { mode: "image_generation" } }] : []),
+          ] })
+        }
+        assert.equal(path, "/v1/models")
+        return Response.json({ data: [{ id: "chat" }, ...(catalog === "direct" ? [{ id: image }] : [])] })
+      })
+      const { flow, url } = await login.begin()
+      const user = await login.identify(await login.finish(flow, new URL(url).searchParams.get("state"), "code"))
+      return {
+        access: async (chat?: string) => Boolean((await gateway.runnerAccess(user.id, "run", "trace", true,
+          undefined, undefined, undefined, chat)).gatewayImageToken),
+        setCatalog: (value: typeof catalog) => { catalog = value },
+        lookups,
+      }
+    }
+
+    it("omits image access when no eligible model is listed and caches the result", async t => {
+      const { access, lookups } = await signedInGateway(t)
+      assert.equal(await access(), false, "a chat-only catalog must not offer image generation")
+      assert.deepEqual(lookups, ["/model/info", "/v1/models"])
+      assert.equal(await access(), false)
+      assert.deepEqual(lookups, ["/model/info", "/v1/models"])
+    })
+
+    it("offers image access for a direct model and reuses cached eligibility", async t => {
+      const { access, setCatalog, lookups } = await signedInGateway(t)
+      setCatalog("direct")
+      assert.equal(await access(), true)
+      assert.deepEqual(lookups, ["/model/info", "/v1/models"])
+      assert.equal(await access(), true)
+      assert.deepEqual(lookups, ["/model/info", "/v1/models"])
+    })
+
+    it("offers image access when the pinned chat model supports hosted Responses", async t => {
+      const { access, setCatalog, lookups } = await signedInGateway(t)
+      setCatalog("hosted")
+      assert.equal(await access("chat"), true)
+      assert.ok(lookups.includes("/model/info"))
+      assert.ok(!lookups.includes("/v1/models"))
+      assert.equal(await access("other-chat"), false, "hosted eligibility is specific to the pinned chat model")
+    })
+
+    it("offers image access on a transient catalog error without caching it", async t => {
+      const { access, setCatalog, lookups } = await signedInGateway(t)
+      setCatalog("unavailable")
+      assert.equal(await access(), true)
+      assert.deepEqual(lookups, ["/model/info"])
+      setCatalog("empty")
+      assert.equal(await access(), false)
+      assert.deepEqual(lookups, ["/model/info", "/model/info", "/v1/models"])
+    })
   })
 
   it("generates a private image using the pinned model or an authorized direct deployment", async t => {
@@ -1390,7 +1460,7 @@ describe("delegated LiteLLM sign-in", () => {
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
-    const access = await gateway.runnerAccess(userId, run.id, "trace", true, undefined, [])
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true, undefined, [], undefined, run.modelId)
     const key = access.gatewayImageToken!
     const relay = (payload: object = {}, credential = key, path = "/images/generations") => app.inject({
       method: "POST", url: "/api/internal/gateway/v1" + path, payload: { prompt: "A paper boat", ...payload },

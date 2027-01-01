@@ -8,6 +8,7 @@ import { parseCatalogEntries, isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToo
 import type { AttributionHeaders, CatalogEntry, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
+import { checkImageModelEligibility } from "./images.js"
 import { SkillsHub } from "./skills.js"
 import { stripTrailingSlashes } from "./url.js"
 import type { GatewaySettings } from "./settings.js"
@@ -185,6 +186,7 @@ export class LiteLLMGateway {
   botKnowledge?: import("./bot-knowledge.js").BotKnowledge
   readonly skills: SkillsHub
   private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
+  private readonly imageEligibility = new Map<string, { until: number; eligible: boolean }>()
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
   private readonly pendingMcpScopes = new Map<string, Promise<string | undefined>>()
@@ -268,9 +270,12 @@ export class LiteLLMGateway {
       : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
     if (policyModelId) void this.modelMetadata(userId, revision, false).catch(() => {})
     const runAccess = { ...access, runRevision }
+    const delegatedTools = interactive && !!user.subject
     // Never delegate an installation's shared credential to Admin MCP.
-    const adminMcp = interactive && !mcp && (perUser || (!!user.subject && !this.settings)) &&
-      await this.adminMcpEnabled()
+    const [adminMcp, imageEligible] = await Promise.all([
+      interactive && !mcp && (perUser || (!!user.subject && !this.settings)) && this.adminMcpEnabled(),
+      delegatedTools && this.imageModelEligible(userId, revision, policyModelId ?? ""),
+    ])
     let gatewayMcpToken: string | undefined
     if (mcp === "task" || mcp === "owner-task" || mcp === "automation" || mcp === "inherited") {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, task: true, teamId: user.teamId })
@@ -279,13 +284,12 @@ export class LiteLLMGateway {
     } else if (mcp?.connectorId && (perUser || (user.subject && connection?.method !== "service-account"))) {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, connectorId: mcp.connectorId })
     }
-    const delegatedTools = interactive && !!user.subject
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", runAccess),
       gatewayRevision: revision,
       // Password accounts have no delegated subject. Never spend a deployment key on images.
-      gatewayImageToken: delegatedTools ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
+      gatewayImageToken: imageEligible ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       // A task the owner started from their managed-bot thread may call other models for subtasks.
       gatewayScriptToken: (delegatedTools || (mcp === "owner-task" && !!user.subject)) && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
@@ -326,6 +330,21 @@ export class LiteLLMGateway {
     if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
     const requestSignal = beforeRequest?.() ?? signal
     return fetch(url, { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) })
+  }
+
+  private async imageModelEligible(userId: string, revision: string, chat: string): Promise<boolean> {
+    if (!this.login) return true
+    const key = `${userId}\0${revision}\0${chat}`
+    const cached = this.imageEligibility.get(key)
+    if (cached && cached.until > Date.now()) return cached.eligible
+    this.imageEligibility.delete(key)
+    const eligible = await checkImageModelEligibility(this.login, { userId, revision }, chat)
+    if (eligible === undefined) return true
+    if (!this.imageEligibility.has(key) && this.imageEligibility.size >= 256) {
+      this.imageEligibility.delete(this.imageEligibility.keys().next().value!)
+    }
+    this.imageEligibility.set(key, { until: Date.now() + 5 * 60_000, eligible })
+    return eligible
   }
 
   private async modelMetadata(userId?: string | null, revision?: string, waitForMetadata = true) {

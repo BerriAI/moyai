@@ -58,8 +58,7 @@ function verifyImageDeployments(request: Request, infoPath: string, ids: Set<str
   )]))
 }
 
-// Look up capabilities only when the tool is called. Some gateways expose
-// Responses tools on the chat deployment without a separate image model.
+// Some gateways expose Responses tools on the chat deployment without a separate image model.
 async function imageModel(request: Request, chat: string, requested: string | undefined, edit: boolean) {
   const lookup = (path: string) => request(path, { signal: AbortSignal.timeout(4000) })
   // Some inference gateways serve only the versioned routes.
@@ -164,6 +163,22 @@ async function imageModel(request: Request, chat: string, requested: string | un
     throw new ImageError(403, "no_model")
   } finally {
     unused.abort()
+  }
+}
+
+export async function checkImageModelEligibility(
+  login: DelegatedGatewayLogin, access: LoginRef, chat: string, headers = new Headers(), timeoutMs = 1500,
+): Promise<boolean | undefined> {
+  const deadline = AbortSignal.timeout(timeoutMs)
+  const request: Request = (path, init) => login.request(access.userId, path, {
+    ...init, headers, signal: init.signal ? AbortSignal.any([deadline, init.signal]) : deadline,
+  }, access.revision)
+  try {
+    await imageModel(request, chat, undefined, false)
+    return true
+  } catch (error) {
+    if (error instanceof ImageError && error.reason === "no_model") return false
+    return undefined
   }
 }
 
