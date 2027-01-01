@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
+import { HookRunner } from "@moyai/core"
 import { createRunnerApp } from "@moyai/runner"
 import { INPUT_TRANSFER_TIMEOUT_MS, RunSchema, SessionSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { WorkloadIdentity } from "../auth/workload-identity.js"
@@ -16,6 +17,7 @@ import { SessionOrchestrator } from "./lifecycle.js"
 import { createSandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 import { steer, steeringPending, type Direction } from "./steering.js"
+import type { TurnHooks } from "./turn-hooks.js"
 
 test("a teammate's Slack turn is told why a matching workload identity grant was withheld", async t => {
   const config = loadConfig({
@@ -304,6 +306,27 @@ test("interactive web follow-up injects into a running turn without a source che
   assert.equal(steered.payload.text, "web follow-up")
   const [listed] = await store.listSessions(session.userId, { sidebar: true })
   assert.equal(listed.lastUserMessage?.text, "web follow-up")
+})
+
+test("with turn hooks set a follow-up is left for the queue, not steered into the running turn", async t => {
+  const { store, run, send } = await webFixture()
+  const sent: string[] = []
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)).text)
+    return Response.json({ outcome: "injected" })
+  })
+  const turnHooks: TurnHooks = new HookRunner()
+  const seen: string[] = []
+  turnHooks.before("turn", payload => { seen.push(payload.prompt) })
+
+  // Steering would skip the request build where the hooks run, so the message waits to be a turn of its own.
+  assert.equal(await send({ turnHooks }), "pending")
+  assert.deepEqual(sent, [])
+  assert.deepEqual(seen, [])
+  assert.equal((await store.listEvents(run.sessionId)).filter(event => event.payload.steered).length, 0)
+  // Without hooks the same message is steered as before.
+  assert.equal(await send(), "injected")
+  assert.deepEqual(sent, ["web follow-up"])
 })
 
 test("interactive steer returns uncertain on lost acknowledgement and pins to that run", async t => {

@@ -20,6 +20,8 @@ const assetStubs = `export async function load(url, context, nextLoad) {
 }`
 register(`data:text/javascript,${encodeURIComponent(assetStubs)}`)
 const { Transcript } = await import("../src/components/Transcript")
+// The app fetches the Markdown renderer together with the transcript, so a Slack message is drawn as soon as it appears.
+await (await import("../src/components/LazyMarkdown")).loadMarkdown()
 const { SessionActivity } = await import("../src/components/SessionActivity")
 type TranscriptProps = Parameters<typeof Transcript>[0]
 

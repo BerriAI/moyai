@@ -4,6 +4,9 @@ import { registerKnowledge } from "./knowledge.js"
 import { registerArtifacts } from "./artifacts.js"
 import { registerGatewayModels } from "./gateway-models.js"
 import { gatewayPermissions, manageGateway } from "../gateway/management.js"
+import { catalogScopes } from "../gateway/catalog-scopes.js"
+import { SignInRequired } from "../gateway/login.js"
+import { AccountError } from "../auth/accounts.js"
 import { GATEWAY_REQUEST_BYTES, NATIVE_DEFAULT_MODEL, SkillDraftSchema, SkillName, resourceId } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -212,6 +215,32 @@ export function registerCatalogRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { name } = z.object({ name: SkillName }).parse(request.params)
     return gateway.skills.inspect(user.id, name)
+  })
+
+  // Who each skill and MCP server is shared with. Separate from the lists so they never wait on it.
+  app.get("/api/catalog/scopes", async (request, reply) => {
+    reply.header("cache-control", "private, no-store")
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const login = gateway.login
+    if (!login) return reply.code(404).send({ error: "Sharing needs a personal gateway sign-in." })
+    try {
+      const { revision } = await login.account(user.id)
+      const read = async (path: string) => {
+        const init = { signal: AbortSignal.timeout(10000) }
+        const response = await (login.connectorRequest
+          ? login.connectorRequest(user.id, path, init, revision) : login.request(user.id, path, init, revision))
+        if (response.ok) return response.json()
+        await response.body?.cancel()
+        if (response.status === 404) return undefined
+        // A refusal here, 401 included, is about this optional read. It must not end the Moyai session.
+        throw new Error("The gateway did not share this")
+      }
+      return await catalogScopes(read)
+    } catch (error) {
+      if (error instanceof SignInRequired || error instanceof AccountError) throw error
+      return reply.code(502).send({ error: "Could not load sharing from the AI gateway." })
+    }
   })
 
   app.get("/api/runtime/status", async () => ({
