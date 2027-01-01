@@ -1776,11 +1776,22 @@ test("a skill chosen for the message holds the plain box until the editor has pu
   const v = await mentionScenario(t)
   const inserted = t.mock.fn()
   const skill = { id: "skill-1", name: "release-notes", version: null, updatedAt: null }
-  await v.render(false, null, [], undefined, [], { ...v.mentions, pendingSkill: skill, onSkillInserted: inserted })
+  // Words left from an earlier visit must not go out without the skill either.
+  await v.render(false, null)
+  await v.type("write them up")
+  const waiting = { ...v.mentions, pendingSkill: skill, onSkillInserted: inserted }
+  await v.render(false, null, [], undefined, [], waiting)
   assert.equal(v.form().querySelector("textarea")!.disabled, true)
+  const send = () => v.form().querySelector<HTMLButtonElement>('button[type="submit"]')!
+  assert.equal(send().disabled, true)
+  await act(async () => v.form().dispatchEvent(new v.window.Event("submit", { bubbles: true, cancelable: true })))
+  assert.equal(v.submit.mock.callCount(), 0)
   const editor = await v.editor()
-  assert.match(editor?.textContent ?? "", /release-notes/)
+  assert.match(editor?.textContent ?? "", /write them up.*release-notes/)
   assert.equal(inserted.mock.callCount(), 1)
+  // The page clears the skill once it is in, and the message can go.
+  await v.render(false, null, [], undefined, [], v.mentions)
+  assert.equal(send().disabled, false)
 })
 
 test("on Home the plain box grows with a long draft while it stands in for the mention editor", async t => {

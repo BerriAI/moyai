@@ -399,6 +399,8 @@ export function SessionView({
   const blocked = composerBlocked(flags)
   const controls = composerControls(message, flags)
   const awaitingModels = draftAwaitingModels(Boolean(session), modelsLoading)
+  // A skill chosen for this message is put in by the mention editor. Nothing is sent until it is there.
+  const awaitingSkill = mentionsEnabled && Boolean(pendingSkill)
 
   async function perform(action: () => Promise<void>) {
     if (busy) return
@@ -453,7 +455,7 @@ export function SessionView({
 
   const submit = async (e?: React.FormEvent) => {
     e?.preventDefault()
-    if (awaitingModels) return
+    if (awaitingModels || awaitingSkill) return
     if (!acceptsSubmission(message, flags)) {
       const reason = submissionRefusal(message, flags)
       if (reason) {
@@ -510,7 +512,7 @@ export function SessionView({
     if (editor.current) editor.current.append(text)
     else composerDraft.setMessage({ text: held.text.trim() ? `${held.text.trimEnd()} ${text}` : text, mentions: held.mentions })
     // Sent only when typing the same words and pressing Send would have sent them. Otherwise they wait in the composer.
-    if (!send || held.text.trim() || files.length || awaitingModels || !acceptsSubmission(text, flags) || composerCommand(text, [], harnesses)) {
+    if (!send || held.text.trim() || files.length || awaitingModels || awaitingSkill || !acceptsSubmission(text, flags) || composerCommand(text, [], harnesses)) {
       requestAnimationFrame(() => (editor.current ?? promptRef.current)?.focus())
       return
     }
@@ -536,10 +538,10 @@ export function SessionView({
   const placeholder = !session ? "Describe a task or ask a question…"
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
   // Standing in for the mention editor, the box takes the editor's height, so nothing moves when the editor arrives.
-  // A skill chosen for this message is put in by the editor, so the box waits for it and cannot send without it.
+  // It waits while a chosen skill does, since the words would be sent without the skill.
   const plain = (
     <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session || mentionsEnabled ? 1 : 4}
-      disabled={mentionsEnabled && Boolean(pendingSkill)}
+      disabled={awaitingSkill}
       onChange={e => composerDraft.setMessage({ text: e.target.value, mentions: [] })}
       onKeyDown={e => {
         if (e.nativeEvent.isComposing) return
@@ -626,7 +628,7 @@ export function SessionView({
           <button type="submit" className="composer-send"
             aria-label={awaitingModels ? "Loading models…" : submitting ? "Sending…" : "Send message"}
             title={awaitingModels ? "Loading models…" : "Send message (Enter)"}
-            disabled={awaitingModels || controls.send.disabled}>
+            disabled={awaitingModels || awaitingSkill || controls.send.disabled}>
             {submitting || awaitingModels ? <LoaderCircle size={16} className="spinning" /> : <ArrowUp size={16} />}
           </button>}
       </div>
