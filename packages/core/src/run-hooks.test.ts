@@ -118,20 +118,47 @@ it("reports an interrupted turn and a failed one to after hooks, and a throwing 
   ])
 })
 
-it("cancels, and never picks allow always, when the harness offers no one-time allow", async () => {
-  const { fake, moyai, run } = setup([{
+it("only ever gives a one-time answer: with nothing but \"always\" on offer it cancels, allowed or refused", async () => {
+  const alwaysOnly: FakeTurn = {
     steps: [{
       requestPermission: {
         toolCall: { toolCallId: "call-1", title: "Run npm test" },
-        options: [{ optionId: "always", name: "Always allow", kind: "allow_always" }],
+        options: [
+          { optionId: "allow-always", name: "Always allow", kind: "allow_always" },
+          { optionId: "reject-always", name: "Always reject", kind: "reject_always" },
+        ],
       },
     }],
+  }
+  const { fake, moyai, run } = setup([alwaysOnly, alwaysOnly])
+  let allow = true
+  moyai.before("tool", () => { if (!allow) throw new Error("no") })
+
+  await collect(run("allowed"))
+  allow = false
+  await collect(run("refused"))
+
+  const outcomes = fake.requests().filter(request => request.method === "permission").map(request => request.params)
+  assert.deepEqual(outcomes, [{ outcome: { outcome: "cancelled" } }, { outcome: { outcome: "cancelled" } }])
+})
+
+it("gives the hook what earlier updates said about a tool call when the request carries only its id or null input", async () => {
+  const { moyai, run } = setup([{
+    steps: [
+      { sessionUpdate: "tool_call", toolCallId: "call-7", title: "Delete build/", kind: "delete", rawInput: { path: "build" } },
+      { sessionUpdate: "tool_call_update", toolCallId: "call-7", rawInput: { path: "build", recursive: true } },
+      { requestPermission: { toolCall: { toolCallId: "call-7" }, options: [{ optionId: "yes", name: "Allow", kind: "allow_once" }] } },
+      // Some adapters send null input on the request for a call they already described.
+      { requestPermission: { toolCall: { toolCallId: "call-7", rawInput: null }, options: [{ optionId: "yes", name: "Allow", kind: "allow_once" }] } },
+    ],
   }])
-  moyai.before("tool", () => {})
+  const seen: unknown[] = []
+  moyai.before("tool", tool => { seen.push(tool) })
 
-  await collect(run("go"))
+  await collect(run("clean up"))
 
-  assert.deepEqual(fake.requests().find(request => request.method === "permission")?.params, { outcome: { outcome: "cancelled" } })
+  const described = { toolCallId: "call-7", title: "Delete build/", kind: "delete", input: { path: "build", recursive: true } }
+  assert.deepEqual(seen, [described, described])
 })
 
 it("tells after hooks what was asked even when a before hook edits the turn in place, and reports a cancelled turn as interrupted", async () => {

@@ -50,6 +50,7 @@ export class Moyai {
    * The harness is given the gateway in OPENAI_BASE_URL, OPENAI_API_KEY, ANTHROPIC_BASE_URL and
    * ANTHROPIC_API_KEY, and the model in MOYAI_MODEL_ID, the same variables a Moyai server gives it.
    * before("turn") hooks run first and after("turn") hooks last; a before("tool") hook decides each permission request.
+   * Tested on Linux only. On Windows the executable must be a program, not a .cmd or .bat command shim.
    * Throws for a harness that was never added, and for a `{ server }` instance, whose turns the server runs.
    */
   run(options: RunOptions): Run {

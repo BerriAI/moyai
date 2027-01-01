@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { Readable, Writable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
 import {
@@ -123,9 +123,9 @@ async function* harnessTurn(
     try {
       if (child.pid === undefined) return
       if (process.platform !== "win32") process.kill(-child.pid, name)
-      // Windows has no process groups to signal. taskkill /T ends the harness and what it started.
-      else if (name === "SIGKILL") spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" }).on("error", () => {})
-      else child.kill(name)
+      // Windows has no process groups to signal, and a harness that exits first would leave what it started.
+      // taskkill /T ends the whole tree at once, and running it to completion means it finishes before this process can exit.
+      else spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" })
     } catch { /* already gone */ }
   }
   // The harness is outside this process's group, so Ctrl-C or an exit here would leave it running.
@@ -179,15 +179,31 @@ async function* harnessTurn(
     })
   })
 
+  // What the harness has said about each tool call so far.
+  const tools = new Map<string, ToolPayload>()
+  const describeTool = ({ toolCallId, title, kind, rawInput }: { toolCallId: string; title?: string | null; kind?: string | null; rawInput?: unknown }) => {
+    const tool: ToolPayload = {
+      ...tools.get(toolCallId), toolCallId,
+      ...(title && { title }), ...(kind && { kind }),
+      // A request can carry null input for a call whose input an earlier update gave.
+      ...(rawInput != null && { input: rawInput }),
+    }
+    tools.set(toolCallId, tool)
+    return { ...tool }
+  }
+
   const connection = client({ name: "moyai-core" })
-    .onNotification(methods.client.session.update, ({ params }) => push({ type: "update", update: params.update }))
+    .onNotification(methods.client.session.update, ({ params }) => {
+      const { update } = params
+      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") describeTool(update)
+      push({ type: "update", update })
+    })
     // Core has no sandbox, so nothing is allowed unless a before("tool") hook is there to decide.
     .onRequest(methods.client.session.requestPermission, async ({ params }): Promise<RequestPermissionResponse> => {
-      const { toolCallId, title, kind, rawInput } = params.toolCall
-      const allowed = await allowTool({ toolCallId, ...(title && { title }), ...(kind && { kind }), ...(rawInput !== undefined && { input: rawInput }) })
-      // Never "allow always": it would let later calls skip the hooks. Without a one-time option the request is cancelled.
-      const wanted = allowed ? ["allow_once"] : ["reject_once", "reject_always"]
-      const option = wanted.map(kind => params.options.find(candidate => candidate.kind === kind)).find(Boolean)
+      // The request may carry only the id of a call an earlier update described, so the hook gets both.
+      const allowed = await allowTool(describeTool(params.toolCall))
+      // One-time answers only: a remembered "always" would let later calls skip the hooks. Without one the request is cancelled.
+      const option = params.options.find(candidate => candidate.kind === (allowed ? "allow_once" : "reject_once"))
       return { outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" } }
     })
     .connect(ndJsonStream(Writable.toWeb(child.stdin), (Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>).pipeThrough(paced)))
@@ -233,15 +249,19 @@ async function* harnessTurn(
       if (failure) throw failure
     }
   } finally {
-    process.off("exit", onExit)
-    for (const name of PARENT_SIGNALS) process.off(name, onSignal)
     stopped = true
     drained()
     connection.close()
-    // Ask the whole group to stop, give it a moment, then force whatever is left.
-    signal("SIGTERM")
-    await Promise.race([gone, delay(EXIT_GRACE_MS, undefined, { ref: false })])
-    signal("SIGKILL")
-    await gone
+    try {
+      // Ask the whole group to stop, give it a moment, then force whatever is left.
+      signal("SIGTERM")
+      await Promise.race([gone, delay(EXIT_GRACE_MS, undefined, { ref: false })])
+      signal("SIGKILL")
+      await gone
+    } finally {
+      // Kept until here, so an interrupt during the wait above still stops the harness.
+      process.off("exit", onExit)
+      for (const name of PARENT_SIGNALS) process.off(name, onSignal)
+    }
   }
 }
