@@ -6,6 +6,7 @@ import { errors, type Frame, type Locator, type Page } from "playwright-core"
 import { z } from "zod"
 import { isNetworkError, isNetworkStatus, NetworkHttpError, retryNetworkRead } from "../network-errors.js"
 import { getRunnerTracer } from "../telemetry.js"
+import { noVoice, SpeechUnavailable, spokenText, type Speak } from "../voice.js"
 import { failedTool, isBrowserFailureCause, type BrowserErrorClass, type BrowserOperation, type ComputerErrorClass } from "../tool-errors.js"
 import { RecordingError } from "./capture.js"
 import { DesktopConflict, type Computer } from "./computer.js"
@@ -502,11 +503,16 @@ async function native(display: Display, { action, ...args }: z.infer<typeof desk
   return { content, isError: !!result.isError }
 }
 
-export function computerMcp(computer: Computer, signal: AbortSignal, passwords?: TestPasswords) {
+// Said with every result that leaves a video silent, so the agent never claims narration it does not have.
+const silentVideo = " Tell the user the video has no narration, and never say it has narration or audio."
+
+export function computerMcp(computer: Computer, signal: AbortSignal, passwords?: TestPasswords, speak?: Speak) {
   const server = new McpServer({ name: "computer", version: "1.0.0" }, {
     instructions: "For a screen recording or demo video, use the computer browser or desktop with capture " +
       "(start_recording before the steps, stop_recording when finished). This publishes a downloadable MP4 " +
-      "in Moyai’s Computer panel. Recordings made with shell commands stay in the workspace.",
+      "in Moyai’s Computer panel. Recordings made with shell commands stay in the workspace. " +
+      "Narrate every demo video: while recording, call capture narrate with one short spoken line before each step. " +
+      "Moyai speaks it in the Moyai voice and puts it on the video’s audio track at that moment.",
   })
   const active = (request: AbortSignal) => AbortSignal.any([signal, request])
   server.registerTool("browser", {
@@ -524,17 +530,36 @@ export function computerMcp(computer: Computer, signal: AbortSignal, passwords?:
 
   server.registerTool("capture", {
     description: "Inspect the screen, save a screenshot or record a demo video. Saved captures appear in Computer. " +
-      "Use the returned sandbox path to copy files into the workspace for later use. Never capture private data.",
-    inputSchema: { action: z.enum(["inspect", "screenshot", "start_recording", "stop_recording"]) },
-  }, ({ action }, extra) => callDesktop(computer, action === "inspect" || action === "screenshot", active(extra.signal), async (_, capture) => {
+      "Use the returned sandbox path to copy files into the workspace for later use. Never capture private data. " +
+      "While recording, narrate speaks text in the Moyai voice on the video’s audio track, starting at the moment you call it: " +
+      "say what the viewer is about to see, do the step, then say the next line. Write lines the way you would say them to a teammate.",
+    inputSchema: {
+      action: z.enum(["inspect", "screenshot", "start_recording", "narrate", "stop_recording"]),
+      text: z.string().optional().describe("For narrate: one or two short spoken sentences, up to 600 characters."),
+    },
+  }, ({ action, text: words }, extra) => callDesktop(computer, action === "inspect" || action === "screenshot", active(extra.signal), async (_, capture) => {
     if (action === "start_recording") {
       await capture.start("agent")
-      return text("Recording the visible desktop.")
+      return text("Recording the visible desktop. Call narrate with a spoken line before each step.")
+    }
+    if (action === "narrate") {
+      const line = spokenText.safeParse(words)
+      if (!line.success) return failedTool("computer.capture_failed", "Pass the words to speak in text, up to 600 characters.")
+      if (!capture.recording) throw new RecordingError("No recording in progress")
+      if (!speak) return failedTool("computer.narration_unavailable", noVoice + " Keep recording: this video will have no narration." + silentVideo)
+      try {
+        const { at, seconds } = await capture.narrate(() => speak(line.data, active(extra.signal)))
+        return text(`Narration starts at ${at.toFixed(1)}s and takes ${seconds.toFixed(1)}s to say. Do the step it describes now.`)
+      } catch (error) {
+        if (!(error instanceof SpeechUnavailable)) throw error
+        return failedTool("computer.narration_unavailable", error.message + " Keep recording: this line has no narration." + silentVideo)
+      }
     }
     if (action === "stop_recording") {
-      const paths = await capture.stop()
-      const message = capture.recordingError ?? "Video ready in Computer."
-      return text(message + (paths.length === 1 ? " Saved in the sandbox at " + paths[0] : "\nClips in order:\n" + paths.join("\n")) + captureLifetime)
+      const paths = await capture.stop(true)
+      const message = capture.recordingError ?? (capture.narrated ? "Video with narration ready in Computer." : "Video ready in Computer.")
+      return text(message + (paths.length === 1 ? " Saved in the sandbox at " + paths[0] : "\nClips in order:\n" + paths.join("\n")) + captureLifetime +
+        (capture.narrated ? "" : "\nThis video has no narration or audio." + silentVideo))
     }
     const { data, path } = await capture.screenshot(action === "screenshot")
     const result: CallToolResult = { content: [{ type: "image", data: data.toString("base64"), mimeType: "image/png" }] }
