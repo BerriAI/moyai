@@ -19,23 +19,43 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
 }
 
-// A cached query is dropped by a five-minute timer, which must not keep a finished test file running.
+// A cached query is dropped by a five-minute timer, which must not keep a finished test file running. Until it
+// fires the timer also holds its query, and through it the test's window, so each test starts by dropping the
+// timers the one before it left.
+const pendingQueryTimers = new Set<NodeJS.Timeout>()
 const queryTimers = {
-  setTimeout: (run: () => void, delay?: number) => setTimeout(run, delay).unref(), clearTimeout: (id?: NodeJS.Timeout) => clearTimeout(id),
+  setTimeout: (run: () => void, delay?: number) => {
+    const id = setTimeout(() => { pendingQueryTimers.delete(id); run() }, delay).unref()
+    pendingQueryTimers.add(id)
+    return id
+  },
+  clearTimeout: (id?: NodeJS.Timeout) => { if (id) pendingQueryTimers.delete(id); clearTimeout(id) },
   setInterval: (run: () => void, delay?: number) => setInterval(run, delay), clearInterval: (id?: NodeJS.Timeout) => clearInterval(id),
 }
 
+test.beforeEach(() => {
+  for (const id of pendingQueryTimers) clearTimeout(id)
+  pendingQueryTimers.clear()
+})
+
 // The dev server behind a test's window, for a test that asks which modules were loaded.
 const testServers = new WeakMap<object, Awaited<ReturnType<typeof createServer>>>()
+
+// The test runner keeps every hook until the file ends, and a hook holds everything in the function it was written
+// in. Written inside sessionView, this one kept each test's window, dev server and loaded modules for the whole
+// run. Here it holds only the list, which it empties.
+function closeAfter(t: TestContext, cleanup: (() => unknown | Promise<unknown>)[]) {
+  t.after(async () => {
+    for (const close of cleanup.splice(0).reverse()) await close()
+  })
+}
 
 async function sessionView(t: TestContext, initialPath = "/", phone = false, transcriptLoaded = true) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   // The app reads the phone width once, as it loads.
   if (phone) Object.assign(window, { matchMedia: (query: string) => ({ matches: query === "(max-width: 720px)", addEventListener() {}, removeEventListener() {} }) })
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
-  t.after(async () => {
-    for (const close of cleanup.reverse()) await close()
-  })
+  closeAfter(t, cleanup)
   const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, CustomEvent: window.CustomEvent,
     Element: window.Element, HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
     Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver, FormData: window.FormData,
@@ -50,7 +70,12 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false, tra
   }
   window.HTMLElement.prototype.scrollIntoView = () => {}
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
-  cleanup.push(() => server.close())
+  cleanup.push(async () => {
+    await server.close()
+    // The Tailwind plugin keeps every dev server it was given, so a closed one is never freed. Drop the code it
+    // transformed, which is most of what it holds.
+    for (const environment of Object.values(server.environments)) environment.moduleGraph.invalidateAll()
+  })
   testServers.set(window, server)
   const { SessionView, loadTranscript, preloadPromptInput } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
@@ -794,6 +819,66 @@ test("artifact links in the conversation open the viewer beside it", async t => 
   assert.equal(await click("theirs"), true)
   assert.equal(viewer(), "Other page")
 })
+
+test("new output follows a reader at the end and never pulls back one who has started up", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  const { createRoot } = await import("react-dom/client")
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "following", userId: "alex", title: "Following", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "running", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  const draw = (replies: number) => act(() => root.render(React.createElement(Transcript, {
+    session, sessions: [], approvals: [], harnesses: [], running: true,
+    timeline: createSessionTimeline(Array.from({ length: replies + 1 }, (_, index): SessionEvent => ({
+      id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+      kind: index ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))).snapshot(),
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  })))
+  await draw(3)
+  const transcript = host.querySelector<HTMLElement>(".transcript")!
+  // jsdom lays nothing out, so the test supplies the sizes: a 700px window, and 100px more for each new reply.
+  let height = 2000
+  let top = 1300
+  Object.defineProperties(transcript, {
+    scrollHeight: { get: () => height }, clientHeight: { value: 700 },
+    scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, height - 700) } },
+  })
+  const scrollTo = (value: number) => act(() => { top = value; transcript.dispatchEvent(new window.Event("scroll")) })
+  let replies = 3
+  const grow = () => { height += 100; return draw(++replies) }
+  const offered = () => Boolean(host.querySelector('[aria-label="Jump to latest message"]'))
+
+  await scrollTo(1300)
+  await grow()
+  assert.equal(top, 1400, "at the end, the view follows new output")
+  // A finger moving slowly has gone 5px by the time the page learns of it, far less than the reply grew.
+  await scrollTo(1395)
+  await grow()
+  assert.equal(top, 1395, "a reader who has started up is left where they are, however little they moved")
+  assert.equal(offered(), true)
+  // Coming back down short of the end is not coming back, nor is a resting finger wobbling there.
+  await scrollTo(1470)
+  await scrollTo(1471)
+  await grow()
+  assert.equal(top, 1471)
+  assert.equal(offered(), true)
+  // Reaching the end follows again.
+  await scrollTo(1600)
+  assert.equal(offered(), false)
+  await grow()
+  assert.equal(top, 1700)
+  // The page getting shorter moves a reader at the end up with it. That is not leaving.
+  height -= 60
+  await scrollTo(height - 700)
+  await grow()
+  assert.equal(top, height - 700, "a reader held at the end by a shorter page still follows")
+  await act(() => root.unmount())
+})
+
+
 
 test("a long conversation ends up with its whole history in order, after drawing the latest messages first", async t => {
   const { container, render, createSessionTimeline, Transcript } = await sessionView(t)

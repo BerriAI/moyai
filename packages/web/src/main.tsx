@@ -47,6 +47,8 @@ import {
   openCreatedSession, openSessionTranscript, recordInterruptedRun, applySavedChange, fromSlack, keepSessionChoice, messageModel, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
+import { afterPaint, SessionDetailPrefetch } from "./sessionTranscript"
+import { sessionPress } from "./components/SessionHistory"
 import { defaultRoute, routeTabId, useAppRoute, type AppRoute, type SettingsRoute, type SettingsSection } from "./routing"
 import { NavTabView } from "./builtInTabs"
 import { navTab } from "./navTab"
@@ -63,7 +65,7 @@ import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
 import { afterStartupList, runStartupFetches } from "./startup"
-import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
+import { keepPendingSessions, keepUnchanged, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, preloadChunk, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
@@ -357,6 +359,20 @@ function App({ account, onAccountChange }: {
     setProfileFailure(undefined)
   }
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
+  // A row about to be opened asks for its session before the click lands. The open session and one kept from a
+  // visit need no full request, and a press on either still ends the request an earlier press left running.
+  const sessionPrefetch = React.useMemo(() => new SessionDetailPrefetch((id: string, signal) => api.getSession(id, false, signal)), [accountId])
+  React.useEffect(() => {
+    const press = {
+      start: (id: string) => id !== activeSessionIdRef.current && !transcriptCache.keep(id) ? sessionPrefetch.start(id) : sessionPrefetch.cancel(),
+      cancel: (id: string) => sessionPrefetch.cancel(id),
+    }
+    sessionPress.current = press
+    return () => {
+      sessionPrefetch.cancel()
+      if (sessionPress.current === press) sessionPress.current = null
+    }
+  }, [transcriptCache, sessionPrefetch])
   const [sessionError, setSessionError] = React.useState("")
   const pinningSessionsRef = React.useRef(new Set<string>())
   const [feedbackNotice, setFeedbackNotice] = React.useState("")
@@ -514,7 +530,8 @@ function App({ account, onAccountChange }: {
           setFolders(previous => keepSame(previous, nextFolders))
           setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
-          setSessions(previous => keepSame(previous, keepPendingSessions(previous, nextSessions, pending)))
+          // A session that comes back unchanged in a list that changed keeps its identity too, so its row is not built again.
+          setSessions(previous => keepUnchanged(previous, keepPendingSessions(previous, nextSessions, pending)))
           window.clearTimeout(sharedRetry.current)
           if (pending.length) sharedRetry.current = window.setTimeout(() => void refreshSessions(accept).catch(() => {}), 3_000)
           onSessionsAppliedRef.current?.()
@@ -683,7 +700,16 @@ function App({ account, onAccountChange }: {
       cache: transcriptCache,
       initial: initial?.session.id === activeSessionId ? initial : undefined,
       revision: { issued: sessionRefreshRef, applied: appliedSessionRevision },
-      getSession: api.getSession,
+      getSession: (id, metadataOnly) => {
+        const asked = !metadataOnly && sessionPrefetch.take(id)
+        if (!asked) return api.getSession(id, metadataOnly)
+        // The request a press started may already have its answer. The tap is drawn first, as on any other open.
+        const painted = afterPaint()
+        return asked.then(async detail => {
+          await painted
+          return detail
+        })
+      },
       subscribe: subscribeSessionEvents,
       requestFrame: frames.request,
       cancelFrame: frames.cancel,
@@ -787,9 +813,11 @@ function App({ account, onAccountChange }: {
       cancelled = true
       clearTimeout(terminalRetryTimer)
       transcriptRef.current = null
+      // However the next session was opened, its kept transcript must not be the one this close pushes out.
+      if (activeSessionIdRef.current) transcriptCache.keep(activeSessionIdRef.current)
       transcript.close()
     }
-  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, changed, accountId])
+  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, sessionPrefetch, changed, accountId])
 
   React.useEffect(() => {
     transcriptRef.current?.present(project)
@@ -1094,12 +1122,12 @@ function App({ account, onAccountChange }: {
   const syncedListedRef = React.useRef<Session | undefined>(undefined)
   React.useEffect(() => {
     if (!activeSession || !listed) return
-    // After a refresh that changed nothing the row is the same object as before, so only a changed list counts as news.
+    // After a refresh that did not change this row it is the same object as before, so only a changed row counts as news.
     const changed = syncedListedRef.current !== listed
     syncedListedRef.current = listed
     const current = activeSession.goal
     const next = listed.goal
-    // Two goals are told apart by their times, whichever arrived last. A goal on one side only is taken from a changed list.
+    // Two goals are told apart by their times, whichever arrived last. A goal on one side only is taken from a changed row.
     if (next && (current ? next.updatedAt > current.updatedAt : changed)) {
       setActiveSession(session => session && session.id === activeSession.id ? { ...session, goal: next } : session)
     } else if (changed && !next && current && current.state in goalStateLabel) {
