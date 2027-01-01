@@ -31,7 +31,12 @@ function addedHarness(id: string, added: AddedHarnesses | undefined) {
 /** How to launch the harness a turn names, or nothing when that launch is not allowed. */
 export function harnessLaunch(harness: { id: string; command: string }, added?: AddedHarnesses) {
   const registered = addedHarness(harness.id, added)
-  if (!registered) return harnessInvocation(harness.command)
+  if (!registered) {
+    const builtIn = harnessForCommand(harness.command)
+    // The catalog's own spelling of the name, so no text from the turn is used as a file path.
+    const executable = builtIn && [builtIn.launch.executable, ...(builtIn.launch.aliases ?? [])].find(name => name === harness.command)
+    return builtIn && executable ? { executable, args: [...builtIn.launch.args] } : undefined
+  }
   const { executable } = registered.launch
   // The turn must name the registered executable, so it cannot swap in another one.
   // A relative path would start from the workspace, which the agent can write to, so it is never allowed.
