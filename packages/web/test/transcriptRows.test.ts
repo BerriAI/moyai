@@ -91,6 +91,21 @@ test("a Slack thread that has not loaded is shared only when two people wrote in
   assert.equal(shared([from("U2", "1"), from("U3", "2")]), true)
 })
 
+test("a timeline's rows are read for other speakers once, and only as far as the first one", () => {
+  const slack = (mine: boolean, at: number) => event("user_message", { text: "hi", slack: { mine, senderId: mine ? "U1" : "U2" } }, at)
+  const { items } = createSessionTimeline([slack(true, 1), slack(false, 2), ...Array.from({ length: 50 }, (_, i) => slack(true, 3 + i))]).snapshot()
+  let reads = 0
+  // The transcript asks again on every draw, with the same rows until the timeline changes.
+  const rows = new Proxy(items, { get(target, key, receiver) {
+    if (typeof key === "string" && /^\d+$/.test(key)) reads++
+    return Reflect.get(target, key, receiver) as unknown
+  } })
+  assert.equal(hasOtherSpeakers(rows), true)
+  assert.equal(hasOtherSpeakers(rows), true)
+  assert.equal(reads, 2)
+  assert.equal(hasOtherSpeakers(items.slice(0, 1)), false)
+})
+
 test("a bot chat heads each reply with its time, so scheduled runs in a row stay apart", () => {
   const day = 86_400
   const wake = (at: number, runId: string, scheduled = true) => event("user_message", { text: "Audit", automatic: true, ...(scheduled && { scheduled }) }, at, runId)
