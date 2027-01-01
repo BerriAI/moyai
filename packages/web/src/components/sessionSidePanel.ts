@@ -40,6 +40,8 @@ export interface SessionSidePanelProps {
 }
 
 export interface SessionSidePanel extends SlotEntry {
+  /** Names a header button that opens the panel. The built-in panels have their own buttons and leave this out. */
+  title?: string
   /** The session view closes the panel when this turns false. */
   available: (state: SessionSidePanelState) => boolean
   /** Keeps the panel mounted while closed; it then gets `open: false` and hides itself. */

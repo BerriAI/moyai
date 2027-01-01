@@ -298,7 +298,8 @@ export function SessionView({
   const loadingMedia = Boolean(!shared && session?.sandboxId && !computer.state && (!session.botId || session.botPersonalTools))
   const hasSessionItems = loadingMedia || Boolean(computer.state?.media?.length || session?.pullRequests?.length)
   // The open panel comes from the session.sidePanel slot. Shared layout reads openPanel; these name the built-in ones the header toggles.
-  const panelAvailable = Boolean(panel && sessionSidePanel.get(panel)?.available({ canShowFiles, hasSessionItems, pullRequests }))
+  const panelState = { canShowFiles, hasSessionItems, pullRequests }
+  const panelAvailable = Boolean(panel && sessionSidePanel.get(panel)?.available(panelState))
   const openPanel = !computer.open && panelAvailable ? panel : null
   const filesOpen = openPanel === "files"
   const mediaOpen = openPanel === "media"
@@ -747,6 +748,10 @@ export function SessionView({
           </Button>}
           {!phone && <SessionMediaButton prCount={otherPullRequests} media={media} open={mediaOpen}
             onToggle={() => selectPanel(mediaOpen ? null : "media")} />}
+          {/* A panel with a title, such as a plugin's, gets its own button. The built-in ones have theirs above. */}
+          {!phone && sessionSidePanel.list().map(({ id, title, available }) => title && available(panelState) &&
+            <Button key={id} size="sm" variant={openPanel === id ? "secondary" : "outline"} aria-expanded={openPanel === id}
+              onClick={() => selectPanel(openPanel === id ? null : id)}>{title}</Button>)}
           {talkButton}
           {detailRows && <SessionToggles phone={phone} rows={detailRows} details={showDetails} onDetails={toggleDetails}
             filesOpen={filesOpen} workspaceButton={workspaceButton} onWorkspace={toggleFiles}

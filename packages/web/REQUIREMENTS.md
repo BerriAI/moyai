@@ -106,3 +106,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Every turn that ends during a call is spoken once and in order, whether it was asked aloud or typed, including one that ends while the call is connecting. Turns from before the call are not read out.
 - A refused microphone does not end a call: answers are still read aloud. A call that fails to start or drops says why where the orb was.
 - The composer microphone records with a moving waveform. Discard drops the recording, Stop puts the words in the composer after any draft, and Send sends them unless a draft is already there.
+
+## Third-party plugin panels
+
+[docs/plugin-security.md](../../docs/plugin-security.md) is the standard. These are the parts the web app holds.
+
+- A third-party panel registers on the `session.sidePanel` slot with a title and gets a header button with that title. It is drawn in a frame whose `sandbox` is exactly `allow-scripts`.
+- The frame loads the panel's page from the plugin's own origin. A page on Moyai's origin, or one that is not https, is not framed and the panel says so. Nothing about the session or the person is in the address.
+- The frame cannot read Moyai's page, cookies or storage, and the plugin origin's policy lets it load only its own files and refuses fetch, XHR, WebSocket, beacons and forms. It cannot block WebRTC, so the data an admin approved is the real boundary. `e2e/plugin-frame.test.mjs` tries each of these in a real browser.
+- A plugin receives data only for a permission its manifest asks for and an admin approved. `session.read.meta` gives the open session's ID, title, status, harness and model. A permission Moyai does not define grants nothing, and each permission copies named fields, so nothing else on the session can reach a plugin.
+- The app and the frame check each other before talking: the app answers only its own frame with an opaque origin, and the frame answers only the app that framed it. Data travels on a channel handed once to the first page in the frame. A page the frame opens later gets no channel, and the channel closes when the frame loads again.
+- The toolbar around the frame is Moyai's: the panel's title, a Sandboxed label that says what the plugin can read, expand and close.

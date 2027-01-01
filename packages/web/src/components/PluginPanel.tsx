@@ -1,0 +1,85 @@
+import React from "react"
+import { PanelRight, ShieldCheck, X } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import {
+  connectPluginFrame, grantedPermissions, pluginData, pluginFrameSandbox, pluginFrameUrl, type PluginDataPermission,
+} from "../pluginFrame"
+import { sessionSidePanel, type SessionSidePanelProps } from "./sessionSidePanel"
+
+/** A third-party panel for the `session.sidePanel` slot, as the plugin loader describes it. */
+export interface FramedPanel {
+  /** The plugin's name in its manifest. */
+  plugin: string
+  id: string
+  title: string
+  /** The panel's page on the plugin's own origin. Never the app's origin. */
+  entry: string
+  /** The permissions the manifest asks for. */
+  requested: readonly string[]
+  /** The permissions an admin approved for this plugin. */
+  approved: readonly string[]
+}
+
+const reads: Record<PluginDataPermission, string> = {
+  "session.read.meta": "this session’s ID, title, status, harness and model",
+}
+
+/** One sentence on what the plugin can read, for the people using it. */
+export function accessSummary(permissions: readonly PluginDataPermission[]) {
+  return permissions.length
+    ? `It can read ${new Intl.ListFormat("en", { type: "conjunction" }).format(permissions.map(permission => reads[permission]))}, and nothing else.`
+    : "It cannot read anything from this session."
+}
+
+/** A plugin's panel in a sandboxed frame. It gets the data its manifest asked for and an admin approved, and nothing else. */
+export function PluginPanel({ panel, session, expanded, onExpand, onClose }:
+  Pick<SessionSidePanelProps, "session" | "expanded" | "onExpand" | "onClose"> & { panel: FramedPanel }) {
+  const frame = React.useRef<HTMLIFrameElement>(null)
+  const channel = React.useRef<ReturnType<typeof connectPluginFrame>>(null)
+  const page = pluginFrameUrl(panel.entry, location.origin)
+  const permissions = grantedPermissions(panel.requested, panel.approved)
+  const data = JSON.stringify(pluginData(permissions, session))
+  // Listen before the frame can load, so its first message is never missed.
+  React.useLayoutEffect(() => {
+    if (page === undefined) return
+    const connection = connectPluginFrame(() => frame.current?.contentWindow, JSON.parse(data))
+    channel.current = connection
+    return () => {
+      connection.close()
+      channel.current = null
+    }
+  }, [page])
+  // A change in the granted data goes to the frame that is already open.
+  React.useEffect(() => { channel.current?.send(JSON.parse(data)) }, [data])
+  const name = panel.title.toLowerCase()
+  return (
+    <aside className="workspace-panel plugin-panel" aria-label={panel.title}>
+      <div className="workspace-toolbar plugin-panel-toolbar">
+        <strong>{panel.title}</strong>
+        <span className="plugin-panel-sandboxed" title={`${panel.plugin} runs in a sandboxed frame. ${accessSummary(permissions)}`}>
+          <ShieldCheck size={13} aria-hidden /> Sandboxed
+        </span>
+        <Button size="icon" variant="ghost" title={expanded ? "Show chat" : `Expand ${name}`} className="workspace-expand"
+          aria-label={expanded ? "Show chat" : `Expand ${name}`} onClick={() => onExpand(!expanded)}><PanelRight /></Button>
+        <Button size="icon" variant="ghost" aria-label={`Close ${name}`} title={`Close ${name}`} onClick={onClose}><X /></Button>
+      </div>
+      {page !== undefined
+        ? <iframe key={page} ref={frame} className="plugin-frame" title={panel.title} sandbox={pluginFrameSandbox}
+            referrerPolicy="no-referrer" allow="" src={page} onLoad={() => channel.current?.loaded()} />
+        : <p className="plugin-panel-state" role="alert">This plugin’s panel is not served from a plugin address, so Moyai did not open it.</p>}
+    </aside>
+  )
+}
+
+/**
+ * Puts a third-party panel in the `session.sidePanel` slot, drawn in the sandboxed frame.
+ * Returns a function that removes it.
+ */
+export function registerFramedPanel(panel: FramedPanel) {
+  return sessionSidePanel.register({
+    id: `plugin:${panel.plugin}:${panel.id}`,
+    title: panel.title,
+    available: () => true,
+    Panel: props => <PluginPanel {...props} panel={panel} />,
+  })
+}
