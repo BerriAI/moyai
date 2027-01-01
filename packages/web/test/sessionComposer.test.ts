@@ -25,6 +25,9 @@ const queryTimers = {
   setInterval: (run: () => void, delay?: number) => setInterval(run, delay), clearInterval: (id?: NodeJS.Timeout) => clearInterval(id),
 }
 
+// The dev server behind a test's window, for a test that asks which modules were loaded.
+const testServers = new WeakMap<object, Awaited<ReturnType<typeof createServer>>>()
+
 async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   // The app reads the phone width once, as it loads.
@@ -48,7 +51,8 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   window.HTMLElement.prototype.scrollIntoView = () => {}
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   cleanup.push(() => server.close())
-  const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  testServers.set(window, server)
+  const { SessionView, preloadPromptInput } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
   const { BotsHome, BotSidebar } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
@@ -144,16 +148,24 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
     await act(() => root.render(React.createElement(MemoryRouter, null,
       React.createElement(Customizations, { section: "knowledge", hasAccount, children }))))
   }
-  const renderSidebar = async (props: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
-    & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "mobileOpen" | "mobileGroup" | "sessions" | "folders">>) => {
+  // The phone menu's state lives outside the Sidebar's props, as in the app, so these two set it before the render.
+  const renderSidebar = async ({ mobileOpen = false, mobileGroup, ...props }: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
+    & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "sessions" | "folders">>
+    & { mobileOpen?: boolean; mobileGroup?: string }) => {
     const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
     const { AccountQueries } = await server.ssrLoadModule("/queries.tsx") as typeof import("../src/queries")
-    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(AccountQueries, null, React.createElement(Sidebar, {
-      collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
-      folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop, onOpenBotSession: noop,
-      onDeleteSession: async () => {}, onTogglePinSession: async () => {}, onAcknowledgeSessions: async () => {},
-      onMoveSessionToFolder: async () => {}, ...props,
-    })))))
+    const menu = await server.ssrLoadModule("/mobileMenu.ts") as typeof import("../src/mobileMenu")
+    await act(() => {
+      if (mobileOpen) menu.openMobileMenu(mobileGroup)
+      else menu.closeMobileMenu()
+      root.render(React.createElement(MemoryRouter, null, React.createElement(AccountQueries, null, React.createElement(Sidebar, {
+        collapsed: true, onToggle: noop, onOpenSlackConnection: noop,
+        folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop, onOpenBotSession: noop,
+        onDeleteSession: async () => {}, onTogglePinSession: async () => {}, onAcknowledgeSessions: async () => {},
+        onMoveSessionToFolder: async () => {}, ...props,
+      }))))
+    })
+    return menu
   }
   const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "account" | "section" | "peopleTab" | "onSelectSection">) => {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
@@ -173,7 +185,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
       ...props,
     }))))
   }
-  return { show, window, container, form, render, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
+  return { show, window, container, form, render, preloadPromptInput, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -270,6 +282,33 @@ test("the mobile drawer offers every destination and does not raise the keyboard
   assert.notEqual(window.document.activeElement?.tagName, "INPUT")
   await act(() => drawer.querySelector<HTMLButtonElement>('.mobile-sidebar-foot [aria-label="Settings"]')!.click())
   assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments[0]), ["settings"])
+})
+
+test("opening and closing the phone menu leaves the page behind it alone", async t => {
+  const { window, renderSidebar } = await sessionView(t)
+  const menu = await renderSidebar({ activeTab: "sessions", onSelectTab() {} })
+  const page = window.document.querySelector<HTMLElement>("#root")!
+  const drawer = () => window.document.querySelector(".mobile-sidebar")
+  assert.equal(drawer(), null)
+  // The menu opens without its parent rendering again: the app above it holds none of this state.
+  await act(() => menu.openMobileMenu())
+  assert.ok(drawer())
+  // The dialog turns pointer events off on body, which everything inherits. The page is marked to keep its own value.
+  assert.equal(window.document.body.style.pointerEvents, "none")
+  assert.ok(page.classList.contains("behind-menu"))
+  // The mark must outlast body's change on the way out, or the whole page would be restyled once more.
+  const bodyWhenUnmarked: string[] = []
+  const remove = page.classList.remove.bind(page.classList)
+  page.classList.remove = (...names: string[]) => { bodyWhenUnmarked.push(window.document.body.style.pointerEvents); remove(...names) }
+  await act(() => menu.closeMobileMenu())
+  assert.equal(drawer(), null)
+  assert.deepEqual(bodyWhenUnmarked, [""])
+  assert.equal(page.classList.contains("behind-menu"), false)
+
+  const css = readFileSync(new URL("../src/components/sidebar.css", import.meta.url), "utf8")
+  assert.match(css, /#root\.behind-menu \{ pointer-events: auto; \}/, "the marked page keeps its pointer events")
+  assert.match(css, /#root\.behind-menu :is\(\.app-alerts, \.action-toast\) \{ pointer-events: none; \}/, "alerts stack above the scrim, so they are turned off by name")
+  assert.match(css, /\.mobile-sidebar \{[^}]*pointer-events: auto;/, "the menu does not inherit body's value either")
 })
 
 test("on a phone the closed menu draws no session rows, and opening it draws them all", async t => {
@@ -568,71 +607,6 @@ test("an attachment chip opens rendered Markdown and switches to the source", as
   assert.ok(container.querySelector(".artifact-panel-slot:not([hidden]) .artifact-panel"))
 })
 
-test("artifact links in the conversation open the viewer beside it", async t => {
-  const [own, other] = [crypto.randomUUID(), crypto.randomUUID()]
-  t.mock.method(globalThis, "fetch", async (input: string) => {
-    const id = [own, other].find(id => input.endsWith("/api/artifacts/" + id))
-    return Response.json(id ? { artifact_id: id, title: id === own ? "Own page" : "Other page", updated_at: null, visibility: "private",
-      can_edit: false, shared_with: [], source: { format: "markdown", content: "Body" } } : { bots: [] })
-  })
-  const { container, render, createSessionTimeline } = await sessionView(t)
-  Object.defineProperty(globalThis, "location", { configurable: true, value: window.location })
-  Object.assign(globalThis, {
-    ResizeObserver: class { observe() {} disconnect() {} }, IntersectionObserver: class { observe() {} disconnect() {} },
-  })
-  t.after(() => { for (const key of ["location", "ResizeObserver", "IntersectionObserver"]) Reflect.deleteProperty(globalThis, key) })
-  const now = new Date().toISOString()
-  const session = SessionSchema.parse({
-    id: "linked-artifacts", userId: "alex", title: "Publish", harnessId: "claude-code", modelId: "test-model",
-    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
-  })
-  const event = (seq: number, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent => ({
-    id: crypto.randomUUID(), sessionId: session.id, runId: null, seq, createdAt: now, kind, payload })
-  // The transcript does not list pages that only a Slack message links to.
-  const timeline = createSessionTimeline([
-    event(1, "user_message", { text: "", slack: { channel: "C1", author: "Olivia", ts: "1.1", text: `[theirs](https://gateway.example/ui/artifact?id=${other})` } }),
-    event(2, "assistant_message", { text: `[mine](http://localhost/artifacts/${own}) and [docs](https://example.com/artifacts/${own})` }),
-  ]).snapshot()
-  await render(false, session, [], undefined, [], { timeline })
-  const click = async (text: string, init: MouseEventInit = {}) => {
-    const link = [...container.querySelectorAll("a")].find(a => a.textContent === text)!
-    const click = new window.MouseEvent("click", { bubbles: true, cancelable: true, ...init })
-    await act(async () => { link.dispatchEvent(click) })
-    return click.defaultPrevented
-  }
-  const viewer = () => container.querySelector(".artifact-viewer header strong")?.textContent
-
-  assert.equal(await click("mine", { metaKey: true }), false)
-  assert.equal(await click("docs"), false)
-  assert.equal(viewer(), undefined)
-  assert.equal(await click("mine"), true)
-  assert.equal(viewer(), "Own page")
-  assert.equal(await click("theirs"), true)
-  assert.equal(viewer(), "Other page")
-})
-
-test("a long conversation ends up with its whole history in order, after drawing the latest messages first", async t => {
-  const { container, render, createSessionTimeline, Transcript } = await sessionView(t)
-  const now = new Date().toISOString()
-  const session = SessionSchema.parse({
-    id: "long-history", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
-    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
-  })
-  const events = Array.from({ length: 40 }, (_, index): SessionEvent => ({
-    id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
-    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
-  const timeline = createSessionTimeline(events).snapshot()
-  // The first draw, before any effect runs, holds only the end of the conversation.
-  const first = renderToStaticMarkup(React.createElement(Transcript, {
-    session, sessions: [], timeline, approvals: [], harnesses: [], running: false,
-    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
-  }))
-  assert.deepEqual(first.match(/Message \d+\./g), ["Message 38.", "Message 39.", "Message 40."])
-  await render(false, session, [], undefined, [], { timeline })
-  const shown = [...container.querySelectorAll(".transcript .message")].map(message => message.textContent!.match(/Message \d+\./)![0])
-  assert.deepEqual(shown, events.map(event => event.payload.text))
-})
-
 test("a shared video fetches nothing until it is within a screen of the view, and taking its size moves no one's place", async t => {
   const { container, render, createSessionTimeline } = await sessionView(t)
   const near: { node: Element; options?: IntersectionObserverInit; notify: (entries: object[]) => void }[] = []
@@ -747,6 +721,166 @@ test("a shared video fetches nothing until it is within a screen of the view, an
   Object.defineProperty(region, "clientHeight", { configurable: true, value: 0 })
   await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
   assert.equal(region.scrollTop, 700)
+})
+
+test("artifact links in the conversation open the viewer beside it", async t => {
+  const [own, other] = [crypto.randomUUID(), crypto.randomUUID()]
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    const id = [own, other].find(id => input.endsWith("/api/artifacts/" + id))
+    return Response.json(id ? { artifact_id: id, title: id === own ? "Own page" : "Other page", updated_at: null, visibility: "private",
+      can_edit: false, shared_with: [], source: { format: "markdown", content: "Body" } } : { bots: [] })
+  })
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  Object.defineProperty(globalThis, "location", { configurable: true, value: window.location })
+  Object.assign(globalThis, {
+    ResizeObserver: class { observe() {} disconnect() {} }, IntersectionObserver: class { observe() {} disconnect() {} },
+  })
+  t.after(() => { for (const key of ["location", "ResizeObserver", "IntersectionObserver"]) Reflect.deleteProperty(globalThis, key) })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "linked-artifacts", userId: "alex", title: "Publish", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const event = (seq: number, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent => ({
+    id: crypto.randomUUID(), sessionId: session.id, runId: null, seq, createdAt: now, kind, payload })
+  // The transcript does not list pages that only a Slack message links to.
+  const timeline = createSessionTimeline([
+    event(1, "user_message", { text: "", slack: { channel: "C1", author: "Olivia", ts: "1.1", text: `[theirs](https://gateway.example/ui/artifact?id=${other})` } }),
+    event(2, "assistant_message", { text: `[mine](http://localhost/artifacts/${own}) and [docs](https://example.com/artifacts/${own})` }),
+  ]).snapshot()
+  await render(false, session, [], undefined, [], { timeline })
+  const click = async (text: string, init: MouseEventInit = {}) => {
+    const link = [...container.querySelectorAll("a")].find(a => a.textContent === text)!
+    const click = new window.MouseEvent("click", { bubbles: true, cancelable: true, ...init })
+    await act(async () => { link.dispatchEvent(click) })
+    return click.defaultPrevented
+  }
+  const viewer = () => container.querySelector(".artifact-viewer header strong")?.textContent
+
+  assert.equal(await click("mine", { metaKey: true }), false)
+  assert.equal(await click("docs"), false)
+  assert.equal(viewer(), undefined)
+  assert.equal(await click("mine"), true)
+  assert.equal(viewer(), "Own page")
+  assert.equal(await click("theirs"), true)
+  assert.equal(viewer(), "Other page")
+})
+
+test("a long conversation ends up with its whole history in order, after drawing the latest messages first", async t => {
+  const { container, render, createSessionTimeline, Transcript } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "long-history", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 40 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  const timeline = createSessionTimeline(events).snapshot()
+  // The first draw, before any effect runs, holds only the end of the conversation.
+  const first = renderToStaticMarkup(React.createElement(Transcript, {
+    session, sessions: [], timeline, approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))
+  assert.deepEqual(first.match(/Message \d+\./g), ["Message 38.", "Message 39.", "Message 40."])
+  await render(false, session, [], undefined, [], { timeline })
+  const shown = [...container.querySelectorAll(".transcript .message")].map(message => message.textContent!.match(/Message \d+\./)![0])
+  assert.deepEqual(shown, events.map(event => event.payload.text))
+})
+
+test("a reply streaming in is drawn in parts, leaves the rows above it alone, and ends as one parsed reply", async t => {
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "streaming", userId: "alex", title: "Streaming", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "running", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  let seq = 0
+  const event = (runId: string, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent =>
+    ({ id: `event-${++seq}`, sessionId: session.id, runId, seq, createdAt: now, kind, payload })
+  // One timeline that events are added to, as a live session has: a row that did not change stays the same object.
+  const timeline = createSessionTimeline([
+    event("earlier", "user_message", { text: "First question" }), event("earlier", "assistant_message", { text: "First answer." }),
+    event("earlier", "task_result", { taskId: "child", title: "Side task", status: "completed" }),
+    event("live", "user_message", { text: "Second question" }),
+    event("live", "assistant_delta", { text: "## Plan\n\nThe first paragraph is complete.\n\n- one\n- two\n\nThe second para" }),
+  ])
+  // Drawing the side task's row asks whether its session is listed, so this counts how often that row is drawn.
+  let taskRowsDrawn = 0
+  const listed = (sessions: Session[]) => Object.assign(sessions, { some: (...args: Parameters<Session[]["some"]>) => { taskRowsDrawn++; return Array.prototype.some.apply(sessions, args) } })
+  const sessions = listed([session])
+  const harnesses: HarnessEntry[] = []
+  const draw = async (list = sessions) => {
+    await render(false, session, harnesses, undefined, list, { timeline: timeline.snapshot() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  }
+  await draw()
+  const reply = () => [...container.querySelectorAll(".assistant-message")].at(-1)!
+  const blocks = () => [...reply().querySelectorAll(":scope > * > .markdown > *, :scope > .markdown > *")].map(block => block.outerHTML)
+  assert.ok(reply().querySelector(".markdown-stream"), "a reply that is still arriving is drawn in parts")
+  const heading = reply().querySelector("h2")!
+  const firstAnswer = container.querySelector(".assistant-message .markdown")!
+  assert.equal(container.querySelector(".task-notice")!.tagName, "DIV")
+
+  taskRowsDrawn = 0
+  timeline.append(event("live", "assistant_delta", { text: "graph grows.\n\n```ts\nconst a = 1\n" }))
+  await draw()
+  assert.equal(taskRowsDrawn, 0, "a row above the streaming reply is not drawn again when more text arrives")
+  assert.ok(reply().querySelectorAll(".markdown-stream > .markdown").length > 1, "finished blocks sit in parts of their own")
+  assert.ok(reply().querySelector("h2") === heading, "a finished block keeps its element")
+  assert.ok(container.querySelector(".assistant-message .markdown") === firstAnswer)
+  const streamed = blocks()
+  assert.deepEqual(streamed.map(block => block.match(/^<(\w+)/)![1]), ["h2", "p", "ul", "p", "figure"])
+
+  // What a row reads from outside itself still reaches it: once the side task's session is listed, its row opens it.
+  await draw(listed([session, { ...session, id: "child" }]))
+  assert.equal(container.querySelector(".task-notice")!.tagName, "BUTTON")
+
+  timeline.append(event("live", "assistant_delta", { text: "```\n" }))
+  timeline.append(event("live", "assistant_message", {
+    text: "## Plan\n\nThe first paragraph is complete.\n\n- one\n- two\n\nThe second paragraph grows.\n\n```ts\nconst a = 1\n```\n" }))
+  await draw()
+  assert.equal(container.querySelectorAll(".markdown-stream").length, 0, "the finished reply is one parsed text again")
+  assert.deepEqual(blocks(), streamed, "and reads exactly as it did while it streamed")
+})
+
+test("a computer poll that brings the same captures draws no row again, and a new capture reaches the rows", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  const { createRoot } = await import("react-dom/client")
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "polled", userId: "alex", title: "Polled", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "running", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const event = (seq: number, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent =>
+    ({ id: `event-${seq}`, sessionId: session.id, runId: "run", seq, createdAt: now, kind, payload })
+  const timeline = createSessionTimeline([
+    event(1, "user_message", { text: "Take a screenshot" }), event(2, "task_result", { taskId: "child", title: "Side task", status: "completed" }),
+    event(3, "assistant_delta", { text: "Here it is: [the capture](sandbox:/tmp/captures/shot.png)" }),
+  ])
+  // Drawing the side task's row asks whether its session is listed, so this counts how often that row is drawn.
+  let taskRowsDrawn = 0
+  const sessions = Object.assign([session], { some: (...args: Parameters<Session[]["some"]>) => { taskRowsDrawn++; return Array.prototype.some.apply([session], args) } })
+  const harnesses: HarnessEntry[] = []
+  type Media = NonNullable<React.ComponentProps<typeof Transcript>["media"]>
+  // Each poll parses its own response, so the list and everything in it are new objects every time.
+  const poll = (...ids: string[]): Media => ids.map(id => ({ id, kind: "screenshot", createdAt: now }))
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  const draw = (media: Media) => act(async () => root.render(React.createElement(Transcript, {
+    session, sessions, timeline: timeline.snapshot(), approvals: [], harnesses, media, running: true,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  })))
+  await draw(poll("earlier"))
+  const link = () => host.querySelector(".assistant-message a")!.getAttribute("href")
+  assert.equal(link(), null, "a capture that was not saved links nowhere")
+  taskRowsDrawn = 0
+  await draw(poll("earlier"))
+  assert.equal(taskRowsDrawn, 0)
+  await draw(poll("earlier", "shot"))
+  assert.equal(taskRowsDrawn, 1, "a new capture draws the rows again")
+  assert.match(link()!, /\/computer\/media\/shot$/)
+  await act(async () => root.unmount())
 })
 
 test("a finished turn draws its steps only when its row is opened, and a running turn keeps its current step in view", async t => {
@@ -1844,6 +1978,11 @@ async function draftScenario(t: TestContext) {
   const text = () => form().querySelector("textarea")!.value
   return {
     ...view, requests, abort, text, a: session("a"), b: session("b"),
+    /** The mention editor, once its chunk has arrived. */
+    editor: async () => {
+      await act(() => view.preloadPromptInput())
+      return form().querySelector<HTMLElement>("[contenteditable]")
+    },
     files: () => form().querySelectorAll(".draft-file").length,
     alert: () => container.querySelector('[role="alert"]')?.textContent,
     type: (value: string) => act(() => {
@@ -1917,6 +2056,98 @@ test("opening another page does not cancel an upload", async t => {
   v.show("visible")
   await v.render(false, v.a)
   assert.equal(v.files(), 0)
+})
+
+/** A draft scenario whose mention editor can load. Lexical's development build refuses nodes without JSON import,
+    which the composer never uses, so the editor's chunk is read as a production build. */
+async function mentionScenario(t: TestContext) {
+  const v = await draftScenario(t)
+  const mode = process.env.NODE_ENV
+  process.env.NODE_ENV = "production"
+  t.after(() => {
+    if (mode === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = mode
+  })
+  // jsdom cannot focus an editable element, so the editor taking focus is read from the request it is sent.
+  const { createEditor } = await import("lexical")
+  const focus = t.mock.method(Object.getPrototypeOf(createEditor()) as { focus(): void }, "focus")
+  return { ...v, mentions: { mentionsEnabled: true }, editorFocused: () => focus.mock.callCount() > 0 }
+}
+
+test("the composer takes words while the mention editor loads, then hands them and the typing to it", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  assert.equal(plain.disabled, false)
+  plain.focus()
+  await v.type("half typed")
+  const editor = await v.editor()
+  assert.equal(editor?.textContent, "half typed")
+  assert.equal(v.form().querySelector("textarea"), null)
+  assert.equal(v.editorFocused(), true)
+})
+
+test("a mention editor does not take focus from a box that was left before it arrived", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  // Compared by identity: a failed comparison of two elements would print both documents.
+  assert.ok(document.activeElement === plain)
+  v.show("hidden")
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  // A browser takes focus off a box that is no longer drawn.
+  plain.blur()
+  v.show("visible")
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  assert.ok(await v.editor())
+  assert.equal(v.editorFocused(), false)
+})
+
+test("a skill chosen for the message holds the plain box until the editor has put it in", async t => {
+  const v = await mentionScenario(t)
+  const inserted = t.mock.fn()
+  const skill = { id: "skill-1", name: "release-notes", version: null, updatedAt: null }
+  // Words left from an earlier visit must not go out without the skill either.
+  await v.render(false, null)
+  await v.type("write them up")
+  const waiting = { ...v.mentions, pendingSkill: skill, onSkillInserted: inserted }
+  await v.render(false, null, [], undefined, [], waiting)
+  assert.equal(v.form().querySelector("textarea")!.disabled, true)
+  const send = () => v.form().querySelector<HTMLButtonElement>('button[type="submit"]')!
+  assert.equal(send().disabled, true)
+  await act(async () => v.form().dispatchEvent(new v.window.Event("submit", { bubbles: true, cancelable: true })))
+  assert.equal(v.submit.mock.callCount(), 0)
+  const editor = await v.editor()
+  assert.match(editor?.textContent ?? "", /write them up.*release-notes/)
+  assert.equal(inserted.mock.callCount(), 1)
+  // The page clears the skill once it is in, and the message can go.
+  await v.render(false, null, [], undefined, [], v.mentions)
+  assert.equal(send().disabled, false)
+})
+
+test("on Home the plain box grows with a long draft while it stands in for the mention editor", async t => {
+  const v = await mentionScenario(t)
+  t.mock.getter(v.window.HTMLTextAreaElement.prototype, "scrollHeight", () => 180)
+  await v.render(false, null, [], undefined, [], v.mentions)
+  await v.type("one\ntwo\nthree\nfour\nfive\nsix")
+  assert.equal(v.form().querySelector("textarea")!.style.height, "180px")
+  // Without mentions, Home keeps its four rows.
+  await v.render(false, null)
+  assert.equal(v.form().querySelector("textarea")!.style.height, "")
+})
+
+test("a mention editor fetched ahead is in the composer's first draw, with the draft and no focus", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a)
+  await v.type("kept draft")
+  await v.preloadPromptInput()
+  await v.render(false, v.b, [], undefined, [], v.mentions)
+  assert.equal(v.form().querySelector("textarea"), null)
+  assert.ok(v.form().querySelector("[contenteditable]"))
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  assert.equal(v.form().querySelector("[contenteditable]")?.textContent, "kept draft")
+  assert.equal(v.editorFocused(), false)
 })
 
 test("a send that fails after the person leaves keeps its text and error", async t => {
@@ -3166,6 +3397,72 @@ test("Settings groups the same authorized sections in the sidebar and mobile pic
   assert.deepEqual(sidebarGroups(), expectedGroups.slice(0, 2))
   assert.deepEqual(pickerGroups(), expectedGroups.slice(0, 2))
   assert.equal(picker().value, "profile")
+})
+
+test("Settings leaves the Usage and Administration code out of what Profile loads, and fetches it once the page is idle", async t => {
+  const { renderSettings, renderProfiles, container, window } = await sessionView(t)
+  const server = testServers.get(window)!
+  // Every section here draws its heading before its data, so a failed read is enough.
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Unavailable" }, { status: 503 }))
+  const idle: Array<(() => void) | undefined> = []
+  Object.assign(window, {
+    requestIdleCallback: (run: () => void) => idle.push(run) - 1,
+    cancelIdleCallback: (id: number) => { idle[id] = undefined },
+  })
+  const sections = ["UsageAnalyticsPanel", "HarnessSettings", "GatewayModelsCard", "WorkloadIdentitySettings"]
+  const loaded = async () => (await Promise.all(sections.map(async file =>
+    (await server.moduleGraph.getModuleByUrl(`/components/${file}.tsx`, true))?.ssrModule ? file : null))).filter(Boolean)
+  const shown = async (heading: string) => {
+    for (let tries = 0; tries < 200 && ![...container.querySelectorAll("h1, h2")].some(node => node.textContent === heading); tries++) {
+      await act(() => new Promise(resolve => setTimeout(resolve, 10)))
+    }
+    return [...container.querySelectorAll("h1, h2")].some(node => node.textContent === heading)
+  }
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "accounts" } as const
+  const props = { section: "profile" as const, onSelectSection: () => {} }
+
+  await renderSettings({ ...props, account })
+  assert.equal(container.querySelector("h1")?.textContent, "Profile")
+  assert.deepEqual(await loaded(), [], "Profile draws without the code of any other section")
+  assert.equal(idle.length, 1, "of those sections a member can open only Usage, so only that is fetched ahead")
+
+  // An old link to a section a member may not open lands on Profile without waiting for that section's code.
+  await renderSettings({ ...props, account, section: "harnesses" })
+  assert.equal(container.querySelector("h1")?.textContent, "Profile")
+  assert.deepEqual(await loaded(), [])
+
+  // Settings opened straight on a section waits for its code before it draws, so no loading line shows inside it.
+  const admin = { ...account, role: "admin" } as const
+  let loadingLines = 0
+  const watch = new window.MutationObserver(() => { if (/Loading settings/.test(container.textContent ?? "")) loadingLines++ })
+  await renderProfiles()
+  watch.observe(container, { childList: true, subtree: true, characterData: true })
+  await renderSettings({ ...props, account: admin, section: "session-execution" })
+  assert.ok(await shown("Session execution"))
+  assert.equal(container.querySelector('header [aria-current="page"]')?.textContent, "Session execution")
+  assert.equal(loadingLines, 0)
+  watch.disconnect()
+
+  // Switching to a section before its code arrives keeps the page frame and says it is loading.
+  await renderSettings({ ...props, account: admin, section: "security-privacy" })
+  assert.equal(container.querySelector('header [aria-current="page"]')?.textContent, "Security & privacy")
+  assert.equal(container.querySelector("h1")?.textContent, "Security & privacy")
+  assert.ok(await shown("Cloud access"))
+
+  await renderSettings({ ...props, account: admin })
+  assert.deepEqual(await loaded(), ["WorkloadIdentitySettings"], "only the section that was opened")
+  assert.equal(idle.filter(Boolean).length, 4, "an admin's other four sections wait for the page to be idle")
+  for (const run of idle) run?.()
+  for (let tries = 0; tries < 200 && (await loaded()).length < sections.length; tries++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(await loaded(), sections)
+
+  // Fetched ahead, a section opens in the same render. The loading line is never drawn, not even for a moment.
+  watch.observe(container, { childList: true, subtree: true, characterData: true })
+  await renderSettings({ ...props, account: admin, section: "harnesses" })
+  await act(() => new Promise(resolve => setTimeout(resolve, 20)))
+  watch.disconnect()
+  assert.equal(container.querySelector("h1")?.textContent, "Coding harnesses")
+  assert.equal(loadingLines, 0)
 })
 
 test("clicking the current People & access sidebar item leaves the tab open", async t => {
