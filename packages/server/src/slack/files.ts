@@ -364,7 +364,7 @@ async function upload(
       if (definitelyRejected(error)) throw error
       throw new SlackUploadError("permission_check_failed")
     })
-    await access.checkThread(current)
+    await access.checkThread(current, current.publisher.managed)
     signal.throwIfAborted()
     // Completion waits for Slack to process the file. Use the upload's
     // cancellation signal instead of the short metadata request timeout.
@@ -383,7 +383,7 @@ async function upload(
       span?.setAttribute("moyai.slack.completion_uncertain", true)
     }
     return { channel, fileId: ticket.file_id }
-  }, check)
+  }, check, publisher.managed)
 
   // A file ID proves staging only. Verify the actual destination on every
   // attempt, including replays while Slack is still processing the upload.

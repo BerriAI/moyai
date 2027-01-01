@@ -62,6 +62,7 @@ async function fixture(
     writers: [] as Array<{ method: string; token?: string }>,
     botAbsent: new Set<string>(), botMissingScope: false, botRateLimited: false,
     workspaceAbsent: new Set<string>(), readers: [] as Array<string | undefined>,
+    memberReads: [] as Array<string | undefined>,
     replyReaders: [] as Array<string | undefined>,
     directoryReaders: [] as Array<string | undefined>, managedDirectoryMissingScope: false,
     botUnseen: new Set<string>(), infos: [] as string[],
@@ -241,6 +242,7 @@ async function fixture(
         ...controls.channels.get(String(args.channel)),
       } }
       case "conversations.members":
+        controls.memberReads.push(this.token)
         await controls.beforeMembers(String(args.channel))
         if (controls.missingMembershipScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
         return args.cursor
@@ -4391,6 +4393,71 @@ test("a managed bot shares files and channel posts through its own app, and stop
   assert.equal((await upload({ topLevel: true })).statusCode, 200)
   assert.equal(controls.manifestUpdates.length, repaired)
   assert.equal((await workspace.managed.get(installation, bot.id))!.directoryEnabled, undefined)
+})
+
+test("a managed bot's thread never depends on the workspace app's sleep state or membership", async t => {
+  const { app, store, workspace, sessions, turns, controls, sends, rpc } = await fixture(t, undefined, "channel", undefined, true)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-0789", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
+  }))
+  await store.createUser({
+    id: owner.id, email: "owner@example.com", name: "Owner", role: "member", teamId: owner.teamId,
+    passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null,
+  })
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth)
+  await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  await workspace.handleEvent({ type: "event_callback", team_id: "T1", api_app_id: "A42", event: {
+    type: "app_mention", channel_type: "channel", user: "U2", channel: "C1", ts: "1700.123", text: "<@U42> Share the plot here",
+  } }, (await workspace.current())!, bot.id)
+  for (let i = 0; i < 100 && !turns.length; i++) await delay(5)
+  const { slackToken, sessionId, runId } = turns[0]
+  assert.ok(slackToken)
+  // Muting @Moyai in the same Slack thread mutes the workspace app's session
+  // there, never the bot's own posts, which deliver as the bot's app.
+  t.mock.method(workspace.steering, "asleep", async () => true)
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    await new Request(url, init).text()
+    return new Response("ok")
+  })
+  const metadata = Buffer.from(JSON.stringify({ requestId: "file-1", filename: "plot.png", text: "Shipped" }))
+  const payload = Buffer.concat([metadata, Buffer.from("plot")])
+  const upload = await app.inject({
+    method: "POST", url: "/api/internal/slack/upload", payload,
+    headers: {
+      authorization: "Bearer " + slackToken, "content-type": "application/vnd.moyai.slack-file",
+      "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
+    },
+  })
+  assert.equal(upload.statusCode, 200)
+  const post = async (id: number) =>
+    (await rpc(id, "send_update", { text: "Plot shared, writing the summary" }, slackToken)).json().result as { isError?: boolean; content: { text: string }[] }
+  const first = await post(1)
+  assert.equal(first.isError, undefined, first.content[0].text)
+  assert.equal(sends.at(-1)?.username, bot.name)
+  // A credential handoff notice reaches the bot's thread through the bot's own
+  // app: membership is checked with its token and the ephemeral carries its name.
+  const session = (await store.getSession(sessionId))!
+  const run = (await store.getRun(runId))!
+  controls.memberReads.length = 0
+  await workspace.notifyCredentialHandoff(session, run, "Approve pr abc in a fresh message.")
+  assert.deepEqual([...new Set(controls.memberReads)], ["example-managed"])
+  assert.deepEqual(controls.ephemeralReplies.at(-1), {
+    target: { channel: "C1", threadTs: "1700.123", senderId: "U2" }, text: "Approve pr abc in a fresh message.",
+  })
+  assert.equal(controls.ephemeralAuthors.at(-1)?.username, bot.name)
+  // The bypass follows the app that posts, not the bot grant: once the bot's
+  // own app is gone the same post would leave as Moyai, so the sleep holds.
+  const { installation } = (await workspace.current())!
+  await store.updateGatewayGrant(`slack:managed:${installation}:${bot.id}`, async () => null)
+  const posted = sends.length
+  const paused = await post(2)
+  assert.equal(paused.isError, true, paused.content[0].text)
+  assert.match(paused.content[0].text, /paused/)
+  assert.equal(sends.length, posted)
 })
 
 test("ordinary sessions still post as Moyai", async t => {
