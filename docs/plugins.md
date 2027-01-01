@@ -80,15 +80,15 @@ export default async function setup(moyai) {
 
 ```bash
 # Install, or move an installed plugin to the repository's current commit (admin only)
-curl -s -X POST http://localhost:4000/api/admin/plugins/install \
+curl -s -X POST http://localhost:8787/api/admin/plugins/install \
   -H "content-type: application/json" \
   -d '{ "repoUrl": "https://github.com/your-org/moyai-prompt-check", "gitRef": "main" }'
 
 # List installed plugins and what happened when this server loaded each one
-curl -s http://localhost:4000/api/admin/plugins
+curl -s http://localhost:8787/api/admin/plugins
 
 # Remove
-curl -s -X DELETE http://localhost:4000/api/admin/plugins/prompt-check
+curl -s -X DELETE http://localhost:8787/api/admin/plugins/prompt-check
 ```
 
 `repoUrl` is a full `https://` URL at or under one of the allowed sources. `gitRef` (a branch, tag or commit) and `subpath` are optional. A repository outside the allowed sources gets `403`, and a source that redirects is refused.
