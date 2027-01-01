@@ -79,6 +79,7 @@ async function openApp(t: TestContext) {
     sessions: [sessionRow("one"), sessionRow("two")] as Session[],
     detail: sessionRow("one") as Session,
     runs: [] as Run[],
+    gatewayConnected: false,
     profiles: {} as Record<string, { harnessId: string; modelId: string }>,
     slack: { sessions: [] as string[], thread: undefined as object | undefined },
     requests: [] as { method: string; path: string; body?: unknown }[],
@@ -92,7 +93,7 @@ async function openApp(t: TestContext) {
     if (path === "/api/sessions" && method === "POST") return { session: sessionRow("three"), event: null, run: null }
     if (path === "/api/sessions/three") return { session: sessionRow("three"), events: [], runs: [], approvals: [] }
     if (path === "/api/auth/config") return { mode: "accounts", setupRequired: false }
-    if (path === "/api/me") return { user: { id: "alex", name: "Alex", email: "alex@example.com", role: "member" }, skillsEnabled: false }
+    if (path === "/api/me") return { user: { id: "alex", name: "Alex", email: "alex@example.com", role: "member" }, skillsEnabled: false, gatewayConnected: server.gatewayConnected }
     if (path === "/api/sessions") return { sessions: server.sessions, folders: [] }
     if (path === "/api/sessions/one") return { session: server.detail, events, runs: server.runs, approvals: [] }
     if (path === "/api/sessions/two") return { session: sessionRow("two"), events: [], runs: [], approvals: [] }
@@ -305,6 +306,18 @@ test("the app redraws only what an event changed", async t => {
     })
     assert.ok(server.requests.some(request => request.method === "POST" && request.path === "/api/sessions"), "the session was started")
     assert.equal(window.location.pathname, "/automations")
+  })
+
+  await t.test("an account that comes back saying a gateway was connected loads the models again", async () => {
+    const returned = () => page.dispatchEvent(new window.Event("visibilitychange"))
+    const models = () => server.requests.filter(request => request.path === "/api/models").length
+    server.requests.length = 0
+    await drawn(returned)
+    assert.equal(models(), 0, "nothing changed, so the models are not asked for")
+    server.gatewayConnected = true
+    await drawn(returned)
+    for (let tries = 0; tries < 20 && !models(); tries++) await drawn(() => {})
+    assert.equal(models(), 1)
   })
 
   await t.test("a memoized component handed new handlers is not drawn again, and the one it holds runs the newest on screen", async () => {

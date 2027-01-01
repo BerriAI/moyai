@@ -94,10 +94,11 @@ export function GatewaySignIn({ children }: {
   const [inBrowser, setInBrowser] = React.useState(false)
   const [error, setError] = React.useState(() => SIGNIN_MESSAGES[new URLSearchParams(routerLocation.search).get("signin") ?? ""] ?? "")
 
-  // Counts the changes the app itself makes to the account, so a read that started before one cannot undo it.
-  const accountEdits = React.useRef(0)
+  // The fields the app itself changed while a read of the account was on its way. That read keeps them as they
+  // are, since its answer was asked for before the change and would put the old value back.
+  const changedMeanwhile = React.useRef<Set<string> | undefined>(undefined)
   const updateAccount = React.useCallback<AccountUpdate>(patch => {
-    accountEdits.current++
+    for (const field of Object.keys(patch)) changedMeanwhile.current?.add(field)
     setAccount(current => current && { ...current, ...patch })
   }, [])
 
@@ -174,7 +175,6 @@ export function GatewaySignIn({ children }: {
   React.useEffect(() => {
     // A role, a team or a login can change while the tab is away, so the account is read again on the way back.
     // The same answer changes nothing, a failed read keeps what is shown, and a login that ended goes to sign-in.
-    // An answer asked for before the app saved a change of its own is dropped: it would put the old value back.
     // Without an account there is nothing to read again, and no login that could have ended.
     if (status !== "ready" || !mode || !signedIn) return
     let request: AbortController | undefined
@@ -182,10 +182,15 @@ export function GatewaySignIn({ children }: {
       if (document.visibilityState !== "visible") return
       request?.abort()
       const { signal } = request = new AbortController()
-      const edits = accountEdits.current
+      const changed = changedMeanwhile.current = new Set<string>()
       // Asked like any other request, so an ended login is handled in one place and signing out is not mistaken for one.
       const me = await api.me(signal).catch(() => null)
-      if (me && !signal.aborted && edits === accountEdits.current) setAccount(known => known && keepSame(known, accountFrom(me, mode)))
+      if (!me || signal.aborted) return
+      setAccount(known => {
+        if (!known) return known
+        const kept = Object.fromEntries([...changed].map(field => [field, known[field as keyof GatewayAccount]]))
+        return keepSame(known, { ...accountFrom(me, mode), ...kept })
+      })
     }
     document.addEventListener("visibilitychange", refresh)
     return () => {

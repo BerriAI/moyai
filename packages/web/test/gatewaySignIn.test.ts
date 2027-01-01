@@ -32,7 +32,7 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
   const location = Object.assign(new URL(window.location.href), {
     replace: (url: string) => navigations.push(url), assign: (url: string) => navigations.push(url),
   })
-  const state = { failStart, authenticated, role: "member", hold: undefined as Promise<void> | undefined }
+  const state = { failStart, authenticated, role: "member", teamId: null as string | null, hold: undefined as Promise<void> | undefined }
   const globals = {
     window, document: window.document, location, Event: window.Event, Element: window.Element,
     HTMLElement: window.HTMLElement, Node: window.Node, MutationObserver: window.MutationObserver,
@@ -42,7 +42,7 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
       if (input === "/api/auth/config") return Response.json({ mode, localWorkspace, setupRequired: false, passwordSignIn: false, ssoSignIn: mode === "litellm" })
       // The answer is made when the request arrives, and a test can hold it back on its way to the page.
       if (input === "/api/me") return held(state.hold, state.authenticated
-        ? Response.json({ user: { id: "local-user", email: "user@example.test", name: "Local user", role: state.role } })
+        ? Response.json({ user: { id: "local-user", email: "user@example.test", name: "Local user", role: state.role, teamId: state.teamId } })
         : Response.json({}, { status: 401 }))
       if (input === "/api/auth/logout") return Response.json({})
       if (input === "/api/auth/litellm/start") return state.failStart
@@ -181,7 +181,7 @@ function signedInApp() {
   function Page({ account }: { account?: GatewayAccount }) {
     drawn.push(account)
     app.go = useNavigate()
-    return `Signed in as ${account?.role}`
+    return `Signed in as ${account?.role}${account?.teamId ? ` in ${account.teamId}` : ""}`
   }
   return app
 }
@@ -218,19 +218,22 @@ test("a read that started before the app changed the account does not put the ol
   Object.defineProperty(page.window.document, "visibilityState", { configurable: true, get: () => "visible" })
   let arrive = () => {}
   page.state.hold = new Promise<void>(resolve => { arrive = resolve })
+  // The read will answer with the old role and a team the person was moved to while away.
+  page.state.teamId = "team-b"
   await act(async () => { page.window.document.dispatchEvent(new page.window.Event("visibilitychange")) })
-  // While that read is on its way, the person saves a setting and the app records it on the account.
+  // While that read is on its way, the app records a change of its own on the account.
   await act(async () => app.update({ role: "admin" }))
-  assert.match(page.container.textContent!, /Signed in as admin/)
+  assert.match(page.container.textContent!, /Signed in as admin$/)
   await act(async () => { arrive(); await new Promise(resolve => setTimeout(resolve, 0)) })
-  assert.match(page.container.textContent!, /Signed in as admin/)
+  // Only the field the app changed is kept. The rest of the answer is taken.
+  assert.match(page.container.textContent!, /Signed in as admin in team-b/)
   // The next return to the tab reads again and takes what the server says.
   page.state.hold = undefined
   await act(async () => {
     page.window.document.dispatchEvent(new page.window.Event("visibilitychange"))
     await new Promise(resolve => setTimeout(resolve, 0))
   })
-  assert.match(page.container.textContent!, /Signed in as member/)
+  assert.match(page.container.textContent!, /Signed in as member in team-b/)
 })
 
 test("signing out while the tab comes back is not taken for a login that ended", async t => {
