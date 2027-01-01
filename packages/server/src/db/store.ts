@@ -425,9 +425,9 @@ export interface Store {
   deleteSandboxPlugin(id: string): Promise<boolean>
 }
 
+// Raw `db.execute` rows carry timestamptz as Postgres text in the connection's time zone, not as a Date.
 function toIso(d: Date | string | null | undefined): string {
-  if (!d) return new Date().toISOString()
-  return d instanceof Date ? d.toISOString() : d
+  return (d ? new Date(d) : new Date()).toISOString()
 }
 
 export type SessionCommand = {
@@ -1415,7 +1415,7 @@ export class PostgresStore implements Store {
           OR (kind = 'error' AND jsonb_typeof(payload->'message') = 'string'))
       ORDER BY seq DESC LIMIT ${limit}`)
     return result.rows.map(row => ({
-      seq: Number(row.seq), role: row.role as ConversationMessage["role"], text: String(row.text), at: toIso(row.created_at as Date),
+      seq: Number(row.seq), role: row.role as ConversationMessage["role"], text: String(row.text), at: toIso(row.created_at as string),
       ...(row.automatic === true && { automatic: true as const }),
     }))
   }
@@ -1779,7 +1779,7 @@ export class PostgresStore implements Store {
       FROM inserted`)
     const row = result.rows[0]
     if (!row) throw new Error(`Session ${sessionId} not found`)
-    return { id, sessionId, runId, seq: Number(row.seq), kind, payload, createdAt: toIso(row.created_at as Date) }
+    return { id, sessionId, runId, seq: Number(row.seq), kind, payload, createdAt: toIso(row.created_at as string) }
   }
 
   async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {

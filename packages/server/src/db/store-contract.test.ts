@@ -46,7 +46,8 @@ const backends: Backend[] = [
     name: "postgres",
     skip: !databaseUrl && "set MOYAI_TEST_DATABASE_URL to run the contract against Postgres",
     async open() {
-      const pool = new pg.Pool({ connectionString: databaseUrl, max: 8 })
+      // Nepal is 5:45 ahead of UTC, so a time that is read without its offset fails here and not only in production.
+      const pool = new pg.Pool({ connectionString: databaseUrl, max: 8, options: "-c TimeZone=Asia/Kathmandu" })
       const store = new PostgresStore(pool)
       await store.init()
       return {
@@ -85,8 +86,6 @@ function assertStored<T extends object>(actual: T | null | undefined, expected: 
   assert.deepEqual(picked, expected, message)
 }
 
-/** The same instant, whatever text a backend wrote it in. */
-const instant = <T extends { createdAt: string }>(event: T) => ({ ...event, createdAt: Date.parse(event.createdAt) })
 /** What a caller sees once the value has been serialized, without keys that are only `undefined`. */
 const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value))
 
@@ -451,7 +450,7 @@ for (const backend of backends) {
           { seq: 1, role: "user", text: "first " },
         ])
         const events = await store.listEvents(session.id)
-        assert.deepEqual(page.map(message => Date.parse(message.at)), [5, 4, 3, 1].map(seq => Date.parse(events[seq - 1].createdAt)))
+        assert.deepEqual(page.map(message => message.at), [5, 4, 3, 1].map(seq => events[seq - 1].createdAt))
 
         assert.deepEqual((await store.conversationPage(session.id, undefined, 2, 100)).map(m => m.seq), [5, 4])
         assert.deepEqual((await store.conversationPage(session.id, 4, 10, 100)).map(m => m.seq), [3, 1])
@@ -689,8 +688,19 @@ for (const backend of backends) {
         assert.equal(second.runId, null)
         assert.notEqual(first.id, second.id)
         assert.ok(Math.abs(Date.parse(first.createdAt) - started) < 60_000)
-        assert.deepEqual((await store.listEvents(session.id)).map(instant), [first, second].map(instant))
-        assert.deepEqual((await store.listEvents(other.id)).map(instant), [elsewhere].map(instant))
+        assert.deepEqual(await store.listEvents(session.id), [first, second])
+        assert.deepEqual(await store.listEvents(other.id), [elsewhere])
+      })
+
+      it("gives an event the same ISO time wherever it is returned", async () => {
+        const session = await newSession()
+        const appended = await append(session.id, null, "user_message", { text: "hello" })
+        const [listed] = await store.listEvents(session.id)
+        const [paged] = await store.conversationPage(session.id, undefined, 1, 100)
+        assert.match(appended.createdAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/)
+        assert.ok(Math.abs(Date.parse(appended.createdAt) - Date.now()) < 60_000, "the time is when the event was appended")
+        assert.equal(listed.createdAt, appended.createdAt)
+        assert.equal(paged.at, appended.createdAt)
       })
 
       it("moves the session's event cursor and activity with each event", async () => {
@@ -728,7 +738,7 @@ for (const backend of backends) {
 
         const listed = await store.listEvents(session.id)
         assert.deepEqual(listed.map(event => event.seq), Array.from({ length: 20 }, (_, index) => index + 1))
-        for (const event of events) assert.deepEqual(instant(listed[event.seq - 1]), instant(event))
+        for (const event of events) assert.deepEqual(listed[event.seq - 1], event)
         assert.equal((await store.getSession(session.id))?.latestEventSeq, 20)
       })
 
@@ -1099,21 +1109,6 @@ for (const backend of backends) {
         if (backend.name === "postgres") await assert.rejects(store.updateRun(run.id, {}))
         else assertStored(await store.updateRun(run.id, {}), { id: run.id, status: "running" })
         assert.equal((await store.getRun(run.id))?.status, "running")
-      })
-
-      it("formats the time of an event as ISO text wherever it is returned", async () => {
-        const session = await newSession()
-        const iso = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/
-        // Postgres writes the offset of the connection's time zone, which is not always +00.
-        const postgresText = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?[+-]\d\d(:\d\d){0,2}$/
-        const appended = await append(session.id, null, "user_message", { text: "hello" })
-        const [listed] = await store.listEvents(session.id)
-        const [paged] = await store.conversationPage(session.id, undefined, 1, 100)
-        assert.match(listed.createdAt, iso, "replayed events are ISO in both backends")
-        assert.match(appended.createdAt, differs({ memory: iso, postgres: postgresText }))
-        assert.match(paged.at, differs({ memory: iso, postgres: postgresText }))
-        assert.equal(Date.parse(appended.createdAt), Date.parse(listed.createdAt))
-        assert.equal(Date.parse(paged.at), Date.parse(listed.createdAt))
       })
 
       it("puts extra keys on transcript entries", async () => {
