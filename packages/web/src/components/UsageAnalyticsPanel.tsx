@@ -3,12 +3,14 @@ import {
   AlertTriangle,
   ArrowUpDown,
   BarChart3,
+  BookOpen,
   ChevronDown,
   ChevronRight,
   Download,
   ExternalLink,
   GitMerge,
   GitPullRequest,
+  Plug,
   RefreshCw,
 } from "lucide-react"
 import {
@@ -29,10 +31,18 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { EmptyState, ErrorNotice, PanelHeader, SearchField } from "./ManagementUI"
 import { HarnessLogo } from "./HarnessLogo"
+import { UsageToolsChart } from "./UsageToolsChart"
+import { UsageToolsTable } from "./UsageToolsTable"
 import "./management.css"
 import "./analytics.css"
 
-type BreakdownTab = "users" | "sessions" | "models"
+type BreakdownTab = "users" | "sessions" | "models" | "mcps" | "skills"
+const SEARCH_PLACEHOLDERS: Record<Exclude<BreakdownTab, "models">, string> = {
+  users: "Search users or emails...",
+  sessions: "Search sessions, features, PRs...",
+  mcps: "Search MCP servers...",
+  skills: "Search skills...",
+}
 type SessionSortKey = "spendUsd" | "costPerPrUsd" | "costPerMergedPrUsd" | "prs" | "runsCount" | "totalTokens" | "createdAt"
 type UserSortKey = "sessionsCount" | "spendUsd" | "costPerSessionUsd" | "costPerPrUsd" | "costPerMergedPrUsd"
 
@@ -251,17 +261,18 @@ function StackedSpendChart({
   const plotH = height - padTop - padBottom
 
   const maxDaily = Math.max(...daily.map(d => d.spendUsd), 1)
-  const maxCumulative = Math.max(...daily.map(d => d.cumulativeSpendUsd), maxDaily, 1)
+  // A multiple of four, so the five ticks on the right axis are whole pull requests.
+  const maxMerged = Math.max(4, Math.ceil(Math.max(...daily.map(d => d.prsMergedCount), 0) / 4) * 4)
+  const mergedY = (point: UsageAnalyticsDailyPoint) => padTop + plotH - (point.prsMergedCount / maxMerged) * plotH
   const slotW = daily.length > 0 ? plotW / daily.length : plotW
   const barW = Math.max(4, Math.min(24, slotW * 0.68))
 
   const labelInterval = daily.length <= 10 ? 1 : daily.length <= 31 ? 4 : 12
   const activePoint = hoveredIndex !== null ? daily[hoveredIndex] : daily[daily.length - 1]
 
-  const cumulativePath = daily.map((point, index) => {
+  const mergedPath = daily.map((point, index) => {
     const x = padLeft + index * slotW + slotW / 2
-    const y = padTop + plotH - (point.cumulativeSpendUsd / maxCumulative) * plotH
-    return `${index === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`
+    return `${index === 0 ? "M" : "L"}${x.toFixed(1)},${mergedY(point).toFixed(1)}`
   }).join(" ")
 
   const yTicks = [0, 0.25, 0.5, 0.75, 1]
@@ -272,7 +283,7 @@ function StackedSpendChart({
         className="an-chart-svg"
         viewBox={`0 0 ${width} ${height}`}
         role="img"
-        aria-label="Daily spend by software factory area with cumulative spend line"
+        aria-label="Daily spend by software factory area with a line for pull requests merged each day"
         onMouseLeave={() => setHoveredIndex(null)}
       >
         {yTicks.map(tick => {
@@ -284,7 +295,7 @@ function StackedSpendChart({
                 {formatAxisUsd(maxDaily * tick)}
               </text>
               <text x={width - padRight + 8} y={y + 4} textAnchor="start" className="an-chart-axis an-chart-axis-right">
-                {formatAxisUsd(maxCumulative * tick)}
+                {maxMerged * tick}
               </text>
             </g>
           )
@@ -342,14 +353,14 @@ function StackedSpendChart({
         })}
 
         {daily.length > 1 && (
-          <path d={cumulativePath} fill="none" className="an-cumulative-line" />
+          <path d={mergedPath} fill="none" className="an-merged-line" />
         )}
         {hoveredIndex !== null && daily[hoveredIndex] && (
           <circle
             cx={padLeft + hoveredIndex * slotW + slotW / 2}
-            cy={padTop + plotH - (daily[hoveredIndex].cumulativeSpendUsd / maxCumulative) * plotH}
+            cy={mergedY(daily[hoveredIndex])}
             r={3.5}
-            className="an-cumulative-dot"
+            className="an-merged-dot"
           />
         )}
       </svg>
@@ -368,7 +379,7 @@ function StackedSpendChart({
               </span>
             ))}
           <span>Sessions: {activePoint.sessionsCount}</span>
-          <span>PRs: {activePoint.prsCreatedCount} ({activePoint.prsMergedCount} merged)</span>
+          <span>PRs: {activePoint.prsCreatedCount} (<b>{activePoint.prsMergedCount} merged</b>)</span>
         </div>
       )}
     </div>
@@ -718,9 +729,9 @@ export default function UsageAnalyticsPanel({
                     </button>
                   )
                 })}
-                <span className="an-legend-cumulative">
+                <span className="an-legend-merged">
                   <span className="an-legend-line" />
-                  Cumulative
+                  PRs merged
                 </span>
               </div>
 
@@ -757,13 +768,31 @@ export default function UsageAnalyticsPanel({
                   >
                     Models &amp; Harnesses <span>{data.models.length}</span>
                   </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "mcps"}
+                    className={tab === "mcps" ? "active" : undefined}
+                    onClick={() => setTab("mcps")}
+                  >
+                    MCPs <span>{data.mcps.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "skills"}
+                    className={tab === "skills" ? "active" : undefined}
+                    onClick={() => setTab("skills")}
+                  >
+                    Skills <span>{data.skills.length}</span>
+                  </button>
                 </div>
 
                 {tab !== "models" && (
                   <SearchField
                     value={search}
                     onChange={setSearch}
-                    placeholder={tab === "users" ? "Search users or emails..." : "Search sessions, features, PRs..."}
+                    placeholder={SEARCH_PLACEHOLDERS[tab]}
                   />
                 )}
               </div>
@@ -983,6 +1012,28 @@ export default function UsageAnalyticsPanel({
                     </table>
                   </div>
                 )
+              )}
+
+              {tab === "mcps" && <UsageToolsChart rows={data.mcps} daily={data.toolsDaily} kind="mcp" />}
+              {tab === "mcps" && (
+                <UsageToolsTable
+                  rows={data.mcps}
+                  search={search}
+                  kind="mcp"
+                  icon={Plug}
+                  note="MCP tool calls made in this period, grouped by server."
+                />
+              )}
+
+              {tab === "skills" && <UsageToolsChart rows={data.skills} daily={data.toolsDaily} kind="skill" />}
+              {tab === "skills" && (
+                <UsageToolsTable
+                  rows={data.skills}
+                  search={search}
+                  kind="skill"
+                  icon={BookOpen}
+                  note="Skills Hub loads in this period, from the tool or the composer. Counting began when this view shipped, and built-in skills are not counted."
+                />
               )}
 
               {tab === "models" && (

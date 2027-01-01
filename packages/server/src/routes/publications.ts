@@ -11,7 +11,7 @@ import type { Store } from "../db/store.js"
 import { imageType } from "../image-type.js"
 import { validPublicationAccess } from "../runtime/delegation-access.js"
 import { getRequestUser } from "../auth/auth.js"
-import { stripTrailingSlashes } from "../gateway/url.js"
+import { stripTrailingSlashes } from "@moyai/core"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 
 const maxEncodedBytes = 4 * Math.ceil(MAX_ARTIFACT_BYTES / 3)

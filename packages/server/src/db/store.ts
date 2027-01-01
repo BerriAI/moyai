@@ -196,6 +196,15 @@ type AutomationOutcome = {
   lastStartError?: string | null
 }
 
+export type ToolUseCount = {
+  sessionId: string
+  kind: "tool_call" | "skill_loaded"
+  name: string
+  /** YYYY-MM-DD the calls were made on, in the requested time zone. */
+  day: string
+  count: number
+}
+
 export interface Store {
   readonly attachments: AttachmentStore
   readonly media: MediaStore
@@ -299,6 +308,12 @@ export interface Store {
   lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string): Promise<Record<string, unknown> | undefined>
   /** The newest publication of each file and preview these sessions made, newest first. */
   listPublications(sessionIds: string[]): Promise<Pick<SessionEvent, "sessionId" | "kind" | "payload">[]>
+  /**
+   * How often each of these sessions called each tool and loaded each skill on each day since `since`.
+   * Days are in `timeZone`, a valid IANA zone. A call counts once, on the day and under the name
+   * it was first stored with. Copied transcripts are not counted.
+   */
+  countToolUse(sessionIds: string[], since: Date, timeZone: string): Promise<ToolUseCount[]>
   latestAnswers(sessionIds: string[]): Promise<Map<string, string>>
   previewSessionId(id: string, ownerId: string): Promise<string | undefined>
   previewIdByName(sessionId: string, name: string): Promise<string | undefined>
@@ -1747,6 +1762,25 @@ export class PostgresStore implements Store {
     return rows
   }
 
+  async countToolUse(sessionIds: string[], since: Date, timeZone: string) {
+    if (!sessionIds.length) return []
+    // A tool call is stored again when its details update, possibly on a later day or under a new
+    // name. Its first event decides the day and the name, so it counts once.
+    const { rows } = await this.db.execute<ToolUseCount>(sql`
+      SELECT "sessionId", kind, name, to_char(created_at AT TIME ZONE ${timeZone}, 'YYYY-MM-DD') AS day, count(*)::int AS count
+      FROM (
+        SELECT DISTINCT ON (session_id, kind, COALESCE(payload->>'callId', id))
+          session_id AS "sessionId", kind, payload->>'name' AS name, created_at
+        FROM session_events WHERE session_id = ANY(${sql.param(sessionIds)}::text[])
+          AND kind IN ('tool_call', 'skill_loaded') AND payload->>'name' IS NOT NULL
+          AND payload->'sourceRunId' IS NULL
+        ORDER BY session_id, kind, COALESCE(payload->>'callId', id), seq
+      ) first_events
+      WHERE created_at >= ${since.toISOString()}::timestamptz
+      GROUP BY "sessionId", kind, name, day`)
+    return rows.map(row => ({ ...row, count: Number(row.count) }))
+  }
+
   async latestAnswers(sessionIds: string[]) {
     if (!sessionIds.length) return new Map<string, string>()
     const { rows } = await this.db.execute<{ id: string; text: string | null }>(sql`
@@ -2617,6 +2651,29 @@ export class MemoryStore implements Store {
     }
     return [...latest.values()].sort((a, b) => b.seq - a.seq)
       .map(({ sessionId, kind, payload }) => ({ sessionId, kind, payload }))
+  }
+  async countToolUse(sessionIds: string[], since: Date, timeZone: string) {
+    const counts = new Map<string, ToolUseCount>()
+    const dayOf = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
+    for (const sessionId of new Set(sessionIds)) {
+      // A call counts once, on the day and under the name of its first event.
+      const seen = new Set<string>()
+      for (const event of this.events.get(sessionId) ?? []) {
+        const { kind, payload } = event
+        if ((kind !== "tool_call" && kind !== "skill_loaded") || typeof payload.name !== "string" || payload.sourceRunId !== undefined) continue
+        const call = JSON.stringify([kind, typeof payload.callId === "string" ? payload.callId : event.id])
+        if (seen.has(call)) continue
+        seen.add(call)
+        const at = new Date(event.createdAt)
+        if (at < since) continue
+        const day = dayOf.format(at)
+        const key = JSON.stringify([sessionId, kind, payload.name, day])
+        const entry = counts.get(key) ?? { sessionId, kind, name: payload.name, day, count: 0 }
+        entry.count += 1
+        counts.set(key, entry)
+      }
+    }
+    return [...counts.values()]
   }
   async latestAnswers(sessionIds: string[]) {
     const answers = new Map<string, string>()
