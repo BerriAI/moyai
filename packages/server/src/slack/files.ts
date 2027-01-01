@@ -62,7 +62,20 @@ function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof WebAPIRateLimitedError) return reply.code(429).send()
   if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") return reply.code(424).send()
   if (error instanceof SlackUploadError) reply.header("x-moyai-slack-upload-error", error.reason)
-  return reply.code(error instanceof WorkspaceError ? error.statusCode : 502).send()
+  if (error instanceof WorkspaceError) return reply.code(error.statusCode).send()
+  trace.getActiveSpan()?.setAttribute("moyai.slack.file_failure", failureCause(error))
+  return reply.code(502).send()
+}
+
+// An error these routes do not recognise becomes a bare 502. Name it on the
+// span by class and error code only: the message can carry a URL or a host.
+function failureCause(error: unknown) {
+  if (!(error instanceof Error)) return "unknown"
+  const name = /^\w{1,64}$/.test(error.name) ? error.name : "Error"
+  const code = [error, error.cause]
+    .map(source => (source as { code?: unknown } | undefined)?.code)
+    .find((code): code is string => typeof code === "string" && /^\w{1,64}$/.test(code))
+  return code ? name + ":" + code : name
 }
 
 function badUpload(reply: FastifyReply, reason: z.infer<typeof SlackUploadInvalid>) {

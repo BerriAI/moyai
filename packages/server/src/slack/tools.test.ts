@@ -1813,6 +1813,50 @@ test("Slack avatar downloads cancel a stalled image stream at the deadline", asy
   assert.equal(cancelled, true)
 })
 
+test("An unexplained Slack file failure names its cause on the span without the host", async t => {
+  const { start, app, controls } = await fixture(t)
+  const turn = await start()
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => {
+    context.disable()
+    trace.disable()
+    await provider.shutdown()
+  })
+  const avatar = async () => {
+    exporter.reset()
+    const response = await app.inject({
+      method: "POST", url: "/api/internal/slack/avatar",
+      headers: { authorization: "Bearer " + turn.slackToken }, payload: { user: "U2" },
+    })
+    const span = exporter.getFinishedSpans().find(span => span.name === "POST /api/internal/slack/avatar")
+    assert.ok(span)
+    return { status: response.statusCode, attributes: span.attributes }
+  }
+  controls.profile = { image_512: "https://secure.gravatar.com/avatar/example.jpg" }
+  let failure: unknown = new TypeError("fetch failed", {
+    cause: Object.assign(new Error("Connect Timeout Error (attempted address: secure.gravatar.com:443)"), {
+      code: "UND_ERR_CONNECT_TIMEOUT",
+    }),
+  })
+  t.mock.method(globalThis, "fetch", async () => { throw failure })
+  const unreachable = await avatar()
+  assert.equal(unreachable.status, 502)
+  assert.equal(unreachable.attributes["moyai.slack.file_failure"], "TypeError:UND_ERR_CONNECT_TIMEOUT")
+  assert.doesNotMatch(JSON.stringify(unreachable.attributes), /gravatar|fetch failed|Connect Timeout/i)
+
+  failure = Object.assign(new Error("secure.gravatar.com"), { name: "secure.gravatar.com", code: "not a code" })
+  assert.equal((await avatar()).attributes["moyai.slack.file_failure"], "Error")
+  failure = "secure.gravatar.com"
+  assert.equal((await avatar()).attributes["moyai.slack.file_failure"], "unknown")
+
+  controls.profile = { image_512: "https://files.slack.com/files-pri/example/plot.png" }
+  const refused = await avatar()
+  assert.equal(refused.status, 403)
+  assert.equal(refused.attributes["moyai.slack.file_failure"], undefined, "a recognised refusal is not a failure")
+})
+
 test("Slack avatar downloads verify every host and raster content and never send credentials", async t => {
   const { start, app, controls } = await fixture(t)
   const turn = await start()
