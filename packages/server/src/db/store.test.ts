@@ -12,6 +12,42 @@ import { loadConfig } from "../config.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
+// The usage record outlives both the Usage dashboard and the session: nothing here reads through analytics code.
+it("keeps a deleted session's tool calls, skill loads and run in Postgres", { skip: !databaseUrl }, async t => {
+  const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 })
+  const store = new PostgresStore(pool)
+  const [id, runId, userId] = [randomUUID(), randomUUID(), randomUUID()]
+  t.after(async () => {
+    try {
+      await pool.query("DELETE FROM session_events WHERE session_id = $1", [id])
+      await pool.query("DELETE FROM runs WHERE session_id = $1", [id])
+      await pool.query("DELETE FROM sessions WHERE id = $1", [id])
+    } finally { await store.close() }
+  })
+  await store.init()
+  const now = new Date().toISOString()
+  await store.createSession(SessionSchema.parse({
+    id, title: "Kept", userId, harnessId: "codex", blueprintId: "b", modelId: "m", createdAt: now, updatedAt: now, lastActiveAt: now,
+  }))
+  await store.createRun(RunSchema.parse({
+    id: runId, sessionId: id, operationKey: randomUUID(), status: "completed", prompt: "work", harnessId: "codex", modelId: "m",
+    writerEpoch: 1, startedAt: now, initiatorUserId: userId, initiatorSource: "web",
+  }))
+  await store.appendEvent(id, runId, "tool_call", { callId: "a", name: "mcp__litellm__linear-list_issues", input: {} })
+  await store.appendEvent(id, runId, "skill_loaded", { name: "ydrive" })
+  assert.equal(await store.deleteSession(id), true)
+
+  // Who used what, with which harness, and when is still there to query.
+  const { rows } = await pool.query(
+    `SELECT e.kind, e.payload->>'name' AS name, r.initiator_user_id AS "userId", r.harness_id AS "harnessId", e.created_at IS NOT NULL AS dated
+     FROM session_events e JOIN runs r ON r.id = e.run_id
+     WHERE e.session_id = $1 AND e.kind IN ('tool_call', 'skill_loaded') ORDER BY e.seq`, [id])
+  assert.deepEqual(rows, [
+    { kind: "tool_call", name: "mcp__litellm__linear-list_issues", userId, harnessId: "codex", dated: true },
+    { kind: "skill_loaded", name: "ydrive", userId, harnessId: "codex", dated: true },
+  ])
+})
+
 for (const backend of ["memory", "postgres"]) {
   it(`counts each session's tool calls and skill loads once (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
