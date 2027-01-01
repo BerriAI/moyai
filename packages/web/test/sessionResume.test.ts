@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
-import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, refreshSessionSnapshot, SessionTranscriptCache } from "../src/sessionTranscript"
+import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache } from "../src/sessionTranscript"
 import { slackTimeline } from "../src/components/slackTimeline"
 import { selectCompactionStartedAt, type SessionTimeline } from "../src/components/sessionTimeline"
 import { computeFollowUpRuns } from "../src/sessionQueue"
@@ -40,8 +40,8 @@ function harness(server: Record<string, SessionEvent[]>, onEvent?: (event: Sessi
   let nextFrame = 1
   let gate: Promise<void> | undefined
 
-  const open = (id: string, cache: SessionTranscriptCache, initial?: Detail, onLoaded?: (detail: Detail) => void) => openSessionTranscript<Detail>({
-    id, cache, initial, revision,
+  const open = (id: string, cache: SessionTranscriptCache, initial?: Detail, onLoaded?: (detail: Detail) => void, onRemembered?: () => boolean | Promise<void>) => openSessionTranscript<Detail>({
+    id, cache, initial, revision, onRemembered,
     getSession: async (sessionId, metadataOnly) => {
       requests.push({ id: sessionId, metadataOnly })
       await gate
@@ -702,4 +702,152 @@ test("closing cancels a pending frame, and a closed view ignores late events", a
   assert.deepEqual(cache.take("A")?.map(e => e.seq), [1, 2])
   view.reconnect()
   assert.equal(h.subscriptions.length, 1)
+})
+
+test("a remembered transcript draws before its metadata arrives and is not drawn again", async () => {
+  const cache = new SessionTranscriptCache()
+  const server = { A: [message("A", 1), message("A", 2)] }
+  const h = harness(server)
+  const first = h.open("A", cache)
+  await settle()
+  first.close()
+  h.log.length = 0
+  const release = h.hold()
+  const asked: string[] = []
+  const view = h.open("A", cache, undefined, undefined, () => { asked.push(h.log.join()); return true })
+  // The caller's view of the events is handed over right after opening, as App's effect does.
+  view.present(events => events.filter(event => event.seq > 1))
+  await settle()
+  assert.deepEqual(h.requests.at(-1), { id: "A", metadataOnly: true })
+  assert.deepEqual(h.log, ["subscribe:A:2"], "the stream opens alongside the metadata request, and the frame that answers the tap comes first")
+  h.flushFrames()
+  assert.deepEqual(asked, ["subscribe:A:2"], "asked once, before anything was drawn")
+  assert.deepEqual(h.log, ["subscribe:A:2", "timeline:1"], "drawn with the caller's view while the metadata request is still out")
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-2"])
+  server.A.push(message("A", 3))
+  h.replay(h.subscriptions.at(-1)!)
+  h.flushFrames()
+  assert.deepEqual(h.accepted, [], "what the stream delivers waits for the metadata")
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-2"])
+  release()
+  await settle()
+  assert.deepEqual(h.log, ["subscribe:A:2", "timeline:1", "loaded:A"], "the metadata applies without a second draw or stream")
+  assert.deepEqual(h.accepted, [3], "then the kept event arrives")
+  h.flushFrames()
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-2", "A-3"], "the stream continues the transcript drawn early")
+  view.reconnect()
+  assert.deepEqual(h.log.slice(-2), ["reconnect", "subscribe:A:3"])
+  view.present(undefined)
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-1", "A-2", "A-3"], "a changed view still redraws it")
+  view.close()
+  assert.deepEqual(cache.take("A")?.map(event => event.seq), [1, 2, 3])
+})
+
+test("metadata that arrives during an early draw is kept back until the draw is on screen", async () => {
+  const cache = new SessionTranscriptCache()
+  const h = harness({ A: [message("A", 1)] })
+  const first = h.open("A", cache)
+  await settle()
+  first.close()
+  h.log.length = 0
+  let painted!: () => void
+  const view = h.open("A", cache, undefined, undefined, () => new Promise<void>(resolve => { painted = resolve }))
+  h.flushFrames()
+  await settle()
+  assert.deepEqual(h.log, ["subscribe:A:1", "timeline:1"], "the answer is in, and the draw has not reached the screen yet")
+  painted()
+  await settle()
+  assert.deepEqual(h.log, ["subscribe:A:1", "timeline:1", "loaded:A"])
+  view.close()
+
+  // Leaving before the draw reaches the screen applies nothing afterwards.
+  h.log.length = 0
+  const left = h.open("A", cache, undefined, undefined, () => new Promise<void>(resolve => { painted = resolve }))
+  h.flushFrames()
+  await settle()
+  left.close()
+  assert.equal(h.subscriptions.at(-1)!.closed, true)
+  painted()
+  await settle()
+  assert.deepEqual(h.log, ["subscribe:A:1", "timeline:1"])
+})
+
+test("a remembered transcript waits for its metadata when the view cannot show the session yet", async () => {
+  const cache = new SessionTranscriptCache()
+  const h = harness({ A: [message("A", 1)] })
+  const first = h.open("A", cache)
+  await settle()
+  first.close()
+  h.log.length = 0
+  const release = h.hold()
+  let asked = 0
+  const waiting = h.open("A", cache, undefined, undefined, () => { asked++; return false })
+  h.flushFrames()
+  await settle()
+  assert.equal(asked, 1)
+  assert.deepEqual(h.log, ["subscribe:A:1"], "nothing is drawn before the metadata")
+  h.replay(h.subscriptions.at(-1)!, message("A", 2))
+  assert.deepEqual(h.accepted, [], "and what the stream delivers waits for it too")
+  release()
+  await settle()
+  assert.deepEqual(h.log, ["subscribe:A:1", "loaded:A", "timeline:1"])
+  assert.deepEqual(h.accepted, [2])
+  waiting.close()
+
+  // Metadata that is back before the frame draws the transcript itself, and the frame then asks nothing.
+  h.log.length = 0
+  const quick = h.open("A", cache, undefined, undefined, () => { asked++; return true })
+  await settle()
+  h.flushFrames()
+  assert.equal(asked, 1)
+  assert.deepEqual(h.log, ["subscribe:A:2", "loaded:A", "timeline:2"])
+  quick.close()
+
+  // A view closed before its frame is never asked, and its stream closes with it.
+  h.log.length = 0
+  h.open("A", cache, undefined, undefined, () => { asked++; return true }).close()
+  h.flushFrames()
+  await settle()
+  assert.equal(asked, 1)
+  assert.deepEqual(h.log, ["subscribe:A:2"])
+  assert.equal(h.subscriptions.at(-1)!.closed, true)
+
+  // A first visit and a just-created session are never asked either, and their stream follows the load.
+  h.log.length = 0
+  h.open("B", new SessionTranscriptCache(), { session: { id: "B" }, events: [message("B", 1)], runs: [], approvals: [] }, undefined, () => { asked++; return true })
+  h.flushFrames()
+  await settle()
+  assert.equal(asked, 1)
+  assert.deepEqual(h.log, ["loaded:B", "timeline:1", "subscribe:B:1"])
+})
+
+test("a stream opened ahead of metadata that fails to load is closed", async () => {
+  const cache = new SessionTranscriptCache()
+  cache.remember("A", [message("A", 1)])
+  const closed: boolean[] = []
+  const errors: string[] = []
+  openSessionTranscript<Detail>({
+    id: "A", cache, revision: { issued: { current: 0 }, applied: { current: 0 } },
+    getSession: async () => { throw new Error("offline") },
+    subscribe: () => { closed.push(false); return () => { closed[closed.length - 1] = true } },
+    requestFrame: () => 1, cancelFrame: () => {},
+    onLoaded: () => {}, onRemembered: () => true, onTimeline: () => {}, onEvent: () => {},
+    onError: error => { errors.push(error.message) },
+  })
+  await settle()
+  assert.deepEqual(errors, ["offline"])
+  assert.deepEqual(closed, [true])
+})
+
+test("only a person's own listed session is shown from the menu's row", () => {
+  const row = { id: "A", userId: "me", botId: null, isBotChat: false, status: "running" as const }
+  const none = new Set<string>()
+  assert.equal(rememberedSessionRow([row], "A", "me", none), row)
+  assert.equal(rememberedSessionRow([row], "B", "me", none), undefined, "not listed")
+  assert.equal(rememberedSessionRow([row], "A", undefined, none), undefined, "signed out")
+  assert.equal(rememberedSessionRow([{ ...row, userId: "teammate" }], "A", "me", none), undefined, "shared by someone else")
+  assert.equal(rememberedSessionRow([{ ...row, botId: "bot-1" }], "A", "me", none), undefined, "a bot's session")
+  assert.equal(rememberedSessionRow([{ ...row, isBotChat: true }], "A", "me", none), undefined, "a bot chat")
+  assert.equal(rememberedSessionRow([{ ...row, status: "waiting_approval" as const }], "A", "me", none), undefined, "waiting on an approval")
+  assert.equal(rememberedSessionRow([row], "A", "me", new Set(["A"])), undefined, "a Slack conversation")
 })

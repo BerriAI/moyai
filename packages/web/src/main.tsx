@@ -39,7 +39,7 @@ import {
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
-  openCreatedSession, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionTranscriptCache, sessionStatusSettled,
+  openCreatedSession, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
@@ -121,6 +121,8 @@ function App({ account, onAccountChange }: {
   const homeFolderId = homeProject === null ? null
     : folders.some(folder => folder.id === homeProject) ? homeProject : defaultProject
   const [sessions, setSessions] = React.useState<Session[]>([])
+  const sessionsRef = React.useRef(sessions)
+  sessionsRef.current = sessions
   // Navigating away also discards any skill waiting for this chat's editor.
   const [retainedSessionId, setRetainedSessionId] = React.useState<string | null>(
     () => (route.tab === "sessions" ? route.sessionId : null),
@@ -186,6 +188,8 @@ function App({ account, onAccountChange }: {
     navigate({ tab: "sessions", sessionId: id }, options)
   }, [navigate])
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
+  const activeSessionRef = React.useRef(activeSession)
+  activeSessionRef.current = activeSession
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
     const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
@@ -207,6 +211,8 @@ function App({ account, onAccountChange }: {
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
   const slackSessions = useSlackSessions(sessions, activeSessionId)
+  const slackSessionsRef = React.useRef(slackSessions)
+  slackSessionsRef.current = slackSessions
   const { project, changed, channelName, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
     activeSessionId, Boolean(activeSessionId && (slackSessions.has(activeSessionId)
       || (activeSession?.id === activeSessionId && activeSession.sharedBy))),
@@ -515,6 +521,7 @@ function App({ account, onAccountChange }: {
     setSessionError("")
     setStreamState("connecting")
     let cancelled = false
+    let shownEarly = false
     let lastActiveRun: string | null = null
     let wasReconnecting = false
     let expectFinishedRunId: string | null = null
@@ -580,6 +587,30 @@ function App({ account, onAccountChange }: {
         setSessionLoadError("")
         applySessionState(detail)
       },
+      onRemembered: () => {
+        // A session that is already on screen keeps what it shows until its metadata arrives.
+        const row = activeSessionRef.current?.id === activeSessionId
+          ? undefined : rememberedSessionRow(sessionsRef.current, activeSessionId, accountId, slackSessionsRef.current)
+        if (!row) return false
+        shownEarly = true
+        setActiveSession(row)
+        // The row can be behind on the model, so the metadata still makes the first lasting choice.
+        initializedSessionSelection.current = null
+        setSessionChoice({ harnessId: row.harnessId, modelId: row.modelId })
+        // Approvals still listed belong to the session that was open before.
+        setApprovals([])
+        // The answer often lands while this first draw is still rendering, and applying it then would put a second
+        // full render in front of the paint. Two frames let the draw reach the screen. A tab that is not drawing
+        // frames gets its metadata after a short wait instead.
+        return new Promise<void>(resolve => {
+          if (document.hidden) return resolve()
+          const timer = window.setTimeout(resolve, 500)
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            window.clearTimeout(timer)
+            resolve()
+          }))
+        })
+      },
       onMissingRuns: () => { void syncSession() },
       onTimeline: setTimeline,
       onEvent: (evt) => {
@@ -639,6 +670,8 @@ function App({ account, onAccountChange }: {
           navigateSession(null, { replace: true, pendingSkill: pendingSkillRef.current })
         } else {
           setSessionLoadError(error.message)
+          // The error and its Retry take the place of a session shown early, as they do on a first visit.
+          if (shownEarly) setActiveSession(current => current?.id === activeSessionId ? null : current)
         }
         void refreshSessions().catch(() => {})
       },
@@ -651,7 +684,7 @@ function App({ account, onAccountChange }: {
       transcriptRef.current = null
       transcript.close()
     }
-  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, changed])
+  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, changed, accountId])
 
   React.useEffect(() => {
     transcriptRef.current?.present(project)
