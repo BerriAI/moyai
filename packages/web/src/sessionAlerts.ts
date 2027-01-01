@@ -19,6 +19,21 @@ export function keepPendingSessions<T extends { id: string }>(previous: T[], nex
   return pending.length ? [...next, ...previous.filter(session => pending.includes(session.id))] : next
 }
 
+/** The next list, with every item that did not change kept as the object the page already holds, and the previous
+    list itself when nothing changed. Each update sends the whole list again and most of it is the same, so what
+    the page works out per session, or per list, is only redone for what changed. */
+export function keepUnchanged<T extends { id: string }>(previous: T[], next: T[]): T[] {
+  const held = new Map(previous.map(item => [item.id, item]))
+  let same = previous.length === next.length
+  const kept = next.map((item, index) => {
+    const old = held.get(item.id)
+    const keep = old !== undefined && sameData(old, item) ? old : item
+    if (keep !== previous[index]) same = false
+    return keep
+  })
+  return same ? previous : kept
+}
+
 export async function refreshRecentSessions<T, F = never>(
   listSessions: () => Promise<{ sessions: T; folders?: F[]; sharedPending?: string[] }>,
   recentSessionsGeneration: { current: number },
