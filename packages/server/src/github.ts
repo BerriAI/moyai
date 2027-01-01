@@ -137,8 +137,8 @@ export type GitHubRateLimit = { retryAfterSeconds?: number; contentCreation: boo
 // GitHub blocks new comments, reviews, issues and pull requests for an account that creates
 // too many in a short time, while reads keep working, and it extends the block when requests
 // keep arriving. The wait and the kind of block are the two facts a caller needs to stop retrying.
-export function githubRateLimit(response: Response, detail: string): GitHubRateLimit | undefined {
-  if (response.status !== 429 && githubHttpFailureStatus(response, detail) !== 429) return
+export function githubRateLimit(response: Response, detail: string, limited?: boolean): GitHubRateLimit | undefined {
+  if (!(limited ?? (response.status === 429 || githubHttpFailureStatus(response, detail) === 429))) return
   const header = response.headers.get("retry-after")?.trim() ?? ""
   const seconds = /^\d{1,5}$/.test(header) ? Number(header) : 0
   return { ...(seconds > 0 && { retryAfterSeconds: seconds }), contentCreation: /content creation/i.test(detail) }
@@ -865,15 +865,20 @@ export class GitHubAccess {
     const payload = await this.readJson(response) as { data?: T; message?: string; errors?: Array<{ message?: string; type?: string }> }
     if (!response.ok) {
       const msg = payload?.errors?.map(e => e.message).filter(Boolean).join("; ") || `GitHub GraphQL error (${response.status})`
-      throw new GitHubApiError(msg, response.status >= 400 && response.status < 500 ? response.status : 502,
-        githubHttpFailureStatus(response, typeof payload?.message === "string" ? payload.message : msg), response.status)
+      const detail = typeof payload?.message === "string" ? payload.message : msg
+      const error = new GitHubApiError(msg, response.status >= 400 && response.status < 500 ? response.status : 502,
+        githubHttpFailureStatus(response, detail), response.status)
+      error.rateLimit = githubRateLimit(response, detail)
+      throw error
     }
     if (payload?.errors?.length) {
       const message = payload.errors.map(e => e.message).filter(Boolean).join("; ") || "GitHub GraphQL error"
       const type = payload.errors[0]?.type
       const failureStatus = type === "RATE_LIMITED" || /\brate limit\b/i.test(message) ? 429 : type === "FORBIDDEN" ? 403
         : type === "NOT_FOUND" ? 404 : type === "INTERNAL" ? 502 : 422
-      throw new GitHubApiError(message, 422, failureStatus, response.status)
+      const error = new GitHubApiError(message, 422, failureStatus, response.status)
+      error.rateLimit = githubRateLimit(response, message, failureStatus === 429)
+      throw error
     }
     if (payload?.data == null) throw new GitHubAccessError("GitHub returned no GraphQL data.")
     return payload.data

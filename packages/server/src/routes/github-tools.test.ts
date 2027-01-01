@@ -619,6 +619,30 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     }
   })
 
+  it("passes GitHub's wait and write block on to the agent for GraphQL calls too", async t => {
+    let respond = () => json({})
+    const { app, run, mcpToken } = await createLiveFixture(path => path === "/graphql" ? respond() : undefined)
+    t.after(() => app.close())
+    const merge = (status: number, hint: string) => callMcpTool(app, run.id, mcpToken, "github_merge_pr",
+      { repository: "Example/repo-1", prNumber: 10, autoMerge: true },
+      new RegExp(`^Moyai tool error: github\\.merge_pr_http_${status}_rate_limited\\nGitHub HTTP ${status}: rate_limited\\. ${hint.replaceAll(".", "\\.")}$`))
+    respond = () => {
+      const response = json({ message: "You have been temporarily blocked from content creation." }, 403)
+      response.headers.set("retry-after", "60")
+      return response
+    }
+    await merge(403, "GitHub is temporarily blocking new comments, reviews, issues and pull requests from this account. Reads still work. " +
+      "Wait 60 seconds before retrying: each attempt during the block extends it. Then combine what is left into fewer writes.")
+    respond = () => {
+      const response = json({ errors: [{ type: "RATE_LIMITED", message: "Private upstream detail" }] })
+      response.headers.set("retry-after", "30")
+      return response
+    }
+    await merge(200, "GitHub rate limit reached. Wait 30 seconds before retrying.")
+    respond = () => json({ errors: [{ type: "RATE_LIMITED", message: "Private upstream detail" }] })
+    await merge(200, "GitHub rate limit reached. Wait before retrying.")
+  })
+
   it("tells the agent what to do when GitHub refuses to enable auto-merge", async t => {
     let message = ""
     const { app, run, mcpToken } = await createLiveFixture(path => path === "/graphql"
