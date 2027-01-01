@@ -4503,7 +4503,7 @@ test("a managed bot's thread never depends on the workspace app's sleep state or
   const { app, store, workspace, sessions, turns, controls, sends, rpc } = await fixture(t, undefined, "channel", undefined, true)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0789", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   await store.createUser({
@@ -4576,7 +4576,7 @@ test("a managed bot's thread stays readable when the workspace app is not in its
   const { app, store, workspace, sessions, turns, controls, rpc } = await fixture(t, undefined, "channel", undefined, true)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0789", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   await store.createUser({

@@ -1719,7 +1719,7 @@ test("a managed bot's link confirmation is delivered by its own app, or not at a
   t.after(() => workspace.close())
   const settings = (await workspace.current())!
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-4242", ownerId: user.id, name: "Docs Bot", harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   const box = new SecretBox(config.sessionSecret)
