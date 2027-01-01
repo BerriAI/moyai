@@ -593,6 +593,15 @@ test("a shared video fetches nothing until it is within a screen of the view", a
   box = { top: -300, height: 205 }
   await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })
   assert.equal(region.scrollTop, 155)
+  // A reader a little above the end is still reading, even when a shorter video brings the end within reach.
+  region.scrollTop = 800
+  await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
+  box = { top: -300, height: 115 }
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 810 })
+  await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 765)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 900 })
+  region.scrollTop = 155
   // On screen it moves nothing above the reader, and a view resting on the latest message stays there.
   box = { top: 40, height: 260 }
   await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })

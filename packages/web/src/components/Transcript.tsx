@@ -120,7 +120,7 @@ function TurnWork({ row, children }: { row: WorkRow; children: React.ReactNode }
 
 /** A shared video fetches nothing until it is within a screen of the view. One far up in history would
  * otherwise start downloading as soon as it is drawn, alongside the conversation being opened. */
-function SharedVideo({ url, label, onError }: { url: string; label: string; onError: () => void }) {
+function SharedVideo({ url, label, following, onError }: { url: string; label: string; following: React.RefObject<boolean>; onError: () => void }) {
   const video = React.useRef<HTMLVideoElement>(null)
   const [near, setNear] = React.useState(false)
   // How tall the video was drawn before its own size was known.
@@ -143,23 +143,24 @@ function SharedVideo({ url, label, onError }: { url: string; label: string; onEr
       // The video takes its real height now. Above a reader who has scrolled up, that moves what they are reading
       // unless the browser holds the place itself, so the view follows by as much as the video grew.
       const node = event.currentTarget, region = node.closest<HTMLElement>(".transcript")
-      if (!region || !height.current || getComputedStyle(region).overflowAnchor === "auto") return
-      // A view resting on the latest message has just been put back there, and stays.
-      if (region.scrollHeight - region.scrollTop - region.clientHeight < 48) return
+      // A view following the latest message has just been put back there, and stays.
+      if (!region || !height.current || following.current || getComputedStyle(region).overflowAnchor === "auto") return
       const box = node.getBoundingClientRect()
       if (box.top < region.getBoundingClientRect().top) region.scrollTop += box.height - height.current
     }} />
 }
 
 // An image or video the agent showed in chat: a relay-generated image, or a file shared with send_file.
-function SharedMedia({ url, kind, filename, text, label = filename }: {
+function SharedMedia({ url, kind, filename, text, following, label = filename }: {
   url: string; kind: "image" | "video"; filename: string; text?: string; label?: string
+  /** Whether the conversation is resting on its latest message. */
+  following: React.RefObject<boolean>
 }) {
   const [failed, setFailed] = React.useState(false)
   if (failed) return <span className="management-muted">{kind === "video" ? "Video" : "Image"} unavailable</span>
   return <figure className="generated-image">
     {kind === "video"
-      ? <SharedVideo url={url} label={label} onError={() => setFailed(true)} />
+      ? <SharedVideo url={url} label={label} following={following} onError={() => setFailed(true)} />
       : <ImagePreview src={url} name={filename}>
         <img src={url} alt={label} loading="lazy" onError={() => setFailed(true)} />
       </ImagePreview>}
@@ -278,9 +279,9 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
       active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
       reasoningTokens={item.reasoningTokens} running={running && !item.finished} onOpenFile={openFile} />
-    if (item.kind === "image") return <SharedMedia key={item.id} kind="image" filename={item.name} label="Generated image"
+    if (item.kind === "image") return <SharedMedia key={item.id} kind="image" filename={item.name} label="Generated image" following={follow}
       url={`/api/sessions/${encodeURIComponent(item.sessionId)}/images/${item.name}`} />
-    if (item.kind === "media") return <SharedMedia key={item.id} kind={item.file.kind} filename={item.file.filename}
+    if (item.kind === "media") return <SharedMedia key={item.id} kind={item.file.kind} filename={item.file.filename} following={follow}
       text={item.file.text} url={`/api/sessions/${encodeURIComponent(item.sessionId)}/media/${item.file.name}`} />
     if (item.kind === "artifact") return <Button key={item.id} type="button" size="sm" variant="outline"
       className="publication-chip" title={item.artifact.name} onClick={event => onOpenTab({ kind: "artifact", ...item.artifact }, event.currentTarget)}>
