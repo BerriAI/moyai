@@ -5,7 +5,6 @@ import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import type { MemorySlice, SliceMethods, SliceOperation, StoreSlice } from "./slice.js"
-import { outcomesSlice } from "../plugins/outcomes/store.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -14,15 +13,14 @@ import type { Goal, GoalState } from "../runtime/goals.js"
 import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import {
   SandboxPluginSchema,
+  GeneratedImageName,
+  SharedMediaName,
   slackVisibleText,
   toolActivity,
   type Approval,
   type Automation,
   type Bot,
   type Connection,
-  type Outcome,
-  type OutcomeData,
-  type OutcomePost,
   type LocalHandoff,
   type SandboxPlugin,
   type UserRole,
@@ -169,6 +167,12 @@ function eventUpdatesActivity(kind: SessionEventKind, payload: Record<string, un
 function sidebarActivity(kind: SessionEventKind, payload: Record<string, unknown>) {
   if (kind === "tool_call") return toolActivity(payload)
   if (kind === "user_message") return null
+}
+
+/** The picture or video a session last showed, which its sidebar row shows small. */
+function sidebarProof(kind: SessionEventKind, payload: Record<string, unknown>) {
+  if (kind === "generated_image" && GeneratedImageName.safeParse(payload.name).success) return `images/${payload.name}`
+  if (kind === "shared_file" && SharedMediaName.safeParse(payload.name).success) return `media/${payload.name}`
 }
 
 // Project only the authored event text. Run prompts can include private thread context.
@@ -375,21 +379,6 @@ export interface Store {
   getBot(id: string): Promise<Bot | null>
   botInUse(id: string): Promise<boolean>
   deleteBot(id: string): Promise<boolean>
-
-  // Outcomes
-  listOutcomes(ownerId?: string): Promise<Outcome[]>
-  getOutcome(id: string): Promise<Outcome | null>
-  upsertOutcome(outcome: Outcome): Promise<Outcome>
-  deleteOutcome(id: string): Promise<boolean>
-  getOutcomeData(id: string): Promise<OutcomeData | null>
-  // Runs under a row lock so concurrent tool calls never drop each other's writes.
-  /**
-   * Changes an outcome's data under its lock. `claim` names a piece of work: `fresh` is
-   * true only the first time that name is seen, and is saved together with the change.
-   */
-  updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null>
-  addOutcomePost(post: OutcomePost): Promise<OutcomePost>
-  listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]>
 
   // Automations
   upsertAutomation(auto: Automation, expectedRevision?: string): Promise<Automation | null>
@@ -1796,14 +1785,16 @@ export class PostgresStore implements Store {
     // The row is locked before it is read, so the label this write replaces is the one it is compared with.
     const doing = sidebarActivity(kind, payload)
     const changed = doing === undefined ? sql`` : sql`, activity = ${doing}, activity_run_id = ${doing === null ? null : runId}`
-    const notify = message ? sql`true`
+    const proof = sidebarProof(kind, payload)
+    const shown = proof ? sql`, proof = ${proof}` : sql``
+    const notify = message || proof ? sql`true`
       : doing === undefined ? sql`false` : sql`(SELECT was FROM next) IS DISTINCT FROM ${doing}::text`
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
       WITH next AS (
         UPDATE sessions s SET latest_event_seq = s.latest_event_seq + 1,
-          ${activity} updated_at = now() ${preview} ${changed}
+          ${activity} updated_at = now() ${preview} ${changed} ${shown}
         FROM (SELECT id, activity FROM sessions WHERE id = ${sessionId} FOR UPDATE) prior
         WHERE s.id = prior.id
         RETURNING s.latest_event_seq, s.user_id, prior.activity AS was
@@ -1948,6 +1939,16 @@ export class PostgresStore implements Store {
       `)
     }
     if (copied.rowCount && kinds.includes("shared_file")) await this.media.copy(this.db, source.id, targetId)
+    // The copy does not go through appendEvent, so the linked session's sidebar row gets its still here.
+    if (copied.rowCount && (kinds.includes("generated_image") || kinds.includes("shared_file"))) {
+      await this.db.execute(sql`
+        UPDATE sessions SET proof = (
+          SELECT CASE kind WHEN 'generated_image' THEN 'images/' ELSE 'media/' END || (payload->>'name') FROM session_events
+          WHERE session_id = ${targetId} AND kind IN ('generated_image', 'shared_file') AND payload->>'name' IS NOT NULL
+          ORDER BY seq DESC LIMIT 1
+        ) WHERE id = ${targetId}
+      `)
+    }
     if (copied.rowCount) await this.updateSession(targetId, { latestEventSeq: copied.rowCount })
   }
 
@@ -2220,19 +2221,6 @@ export class PostgresStore implements Store {
     const res = await this.db.delete(botsTable).where(eq(botsTable.id, id)).returning()
     return res.length > 0
   }
-
-  // Outcome storage lives in plugins/outcomes. These stay until every caller asks it directly.
-  private get outcomes() { return this.slice(outcomesSlice) }
-  listOutcomes(ownerId?: string) { return this.outcomes.listOutcomes(ownerId) }
-  getOutcome(id: string) { return this.outcomes.getOutcome(id) }
-  upsertOutcome(outcome: Outcome) { return this.outcomes.upsertOutcome(outcome) }
-  deleteOutcome(id: string) { return this.outcomes.deleteOutcome(id) }
-  getOutcomeData(id: string) { return this.outcomes.getOutcomeData(id) }
-  updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string) {
-    return this.outcomes.updateOutcomeData(id, update, claim)
-  }
-  addOutcomePost(post: OutcomePost) { return this.outcomes.addOutcomePost(post) }
-  listOutcomePosts(outcomeId: string, limit: number, before?: string) { return this.outcomes.listOutcomePosts(outcomeId, limit, before) }
 
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     return this.db.transaction(async tx => {
@@ -3382,12 +3370,14 @@ export class MemoryStore implements Store {
     const doing = sidebarActivity(kind, payload)
     const changed = doing !== undefined && doing !== (session.activity ?? null)
     if (doing !== undefined) session.activity = doing
+    const proof = sidebarProof(kind, payload)
+    if (proof) session.proof = proof
     if (message) {
       this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
       session.needsYou = null
       session.nextSteps = null
     }
-    if (message || changed) this.notifyUserSessions(session.userId)
+    if (message || changed || proof) this.notifyUserSessions(session.userId)
     return evt
   }
   async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {
@@ -3421,7 +3411,9 @@ export class MemoryStore implements Store {
         payload = { ...payload, handoffCompleted: true }
       }
       transcript.push({ ...event, id: `${targetId}:${event.seq}`, sessionId: targetId, runId: null, seq, payload })
+      target.proof = sidebarProof(event.kind, payload) ?? target.proof
     }
+    if (target.proof) this.notifyUserSessions(target.userId)
   }
 
   async latestSwitch(sessionId: string) {
@@ -3599,18 +3591,6 @@ export class MemoryStore implements Store {
   async deleteBot(id: string): Promise<boolean> {
     return this.bots.delete(id)
   }
-
-  // Outcome storage lives in plugins/outcomes. These stay until every caller asks it directly.
-  listOutcomes(ownerId?: string) { return this.slice(outcomesSlice).listOutcomes(ownerId) }
-  getOutcome(id: string) { return this.slice(outcomesSlice).getOutcome(id) }
-  upsertOutcome(outcome: Outcome) { return this.slice(outcomesSlice).upsertOutcome(outcome) }
-  deleteOutcome(id: string) { return this.slice(outcomesSlice).deleteOutcome(id) }
-  getOutcomeData(id: string) { return this.slice(outcomesSlice).getOutcomeData(id) }
-  updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string) {
-    return this.slice(outcomesSlice).updateOutcomeData(id, update, claim)
-  }
-  addOutcomePost(post: OutcomePost) { return this.slice(outcomesSlice).addOutcomePost(post) }
-  listOutcomePosts(outcomeId: string, limit: number, before?: string) { return this.slice(outcomesSlice).listOutcomePosts(outcomeId, limit, before) }
 
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     const current = this.automations.get(a.id)

@@ -3073,6 +3073,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
           assert.equal(image.sourceSession, undefined)
           const preview = await server.app.inject({ url: `/api/sessions/${id}/images/${image.name}` })
           assert.equal(preview.statusCode, 200)
+          assert.equal((await server.store.getSession(id))?.proof, `images/${image.name}`, "the linked session's sidebar row keeps the still")
           assert.deepEqual(preview.rawPayload, bytes)
           assert.deepEqual(copied.map(event => [event.runId, event.kind, event.payload.sourceRunId]),
             events.map(([sourceRunId, kind]) => [null, kind, sourceRunId]))

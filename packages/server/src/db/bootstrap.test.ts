@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { it, type TestContext } from "node:test"
 import pg from "pg"
 import { PostgresStore } from "./store.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
@@ -97,7 +98,7 @@ it("drops retired tools from outcome check-ins, keeps their owner's edits, and l
     assert.equal(prompts.edited, "You own this outcome.")
     assert.equal(prompts.other, prompt, "only an outcome's own check-in changes")
     await pool.query("INSERT INTO outcomes (id, owner_id, bot_id, statement) VALUES ('o2', 'owner', 'bot', 'Answer')")
-    assert.equal((await upgraded.getOutcome("o2"))?.cronExpression, null)
+    assert.equal((await outcomeStore(upgraded).getOutcome("o2"))?.cronExpression, null)
   } finally {
     await upgraded.close()
   }

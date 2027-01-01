@@ -48,6 +48,18 @@ test("existing automatic titles drop Slack markup and raw links; renamed titles 
   assert.equal(row.preview, "")
 })
 
+test("a row shows the last picture or video its session showed", () => {
+  const render = (proof?: string) => renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([{ ...first, id: "s 1", proof }], new Set()), selected: "", onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  }))
+  assert.match(render("images/image-1.png"), /class="session-proof" aria-hidden="true"><img src="\/api\/sessions\/s%201\/thumbnails\/images\/image-1\.png" alt=""/)
+  // A video has no still, so the row asks the server for nothing.
+  const video = render("media/00000000-0000-4000-8000-000000000000.mp4")
+  assert.match(video, /class="session-proof" aria-hidden="true"><svg[^>]*lucide-play/)
+  assert.doesNotMatch(video, /thumbnails/)
+  assert.doesNotMatch(render(), /session-proof/)
+})
+
 test("nests child sessions under their parent; orphans stay top-level", () => {
   const parent = { ...first, id: "parent", title: "Build the dashboard" }
   const child = { ...first, id: "child", title: "Write the API layer", parentSessionId: "parent",
