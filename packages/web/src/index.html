@@ -27,6 +27,13 @@
         if (location.hash) return;
         const session = /^\/sessions\/([\w-]+)$/.exec(location.pathname);
         if (!session && location.pathname !== "/") return;
+        // A session this device kept a copy of (deviceSessions.ts notes which) is not downloaded again. The app
+        // only needs its current state, which is small enough to ask for at once.
+        let kept = false;
+        try {
+          kept = Boolean(session) && JSON.parse(localStorage.getItem("moyai-device-sessions")).ids.includes(session[1]);
+        } catch {}
+        if (kept) return start("/api/sessions/" + session[1] + "?metadataOnly=true");
         // A session and the session list can be large. They wait until the app's script has downloaded, so they
         // never slow that download. A session link asks only for its session, which is what the reader is waiting for.
         let asked = false;

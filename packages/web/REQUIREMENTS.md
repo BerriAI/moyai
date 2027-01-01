@@ -80,6 +80,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - After a reload, a session opened recently on this device draws from a copy kept in the browser instead of being downloaded again. Nothing from the copy is shown until the server has answered for the session and the copy holds every event the server had by then. The session's current state, runs and approvals always come from the server.
 - A copy more than 500 events behind, or one the stream does not complete within five seconds, gives way to the full download.
+- A link to a session kept on the device asks for the session's current state while the app's script is still downloading, and does not ask for the transcript.
 - On a phone, a menu opened before the server's session list has arrived lists the sessions this device last saw. The server's list replaces them when it arrives, and a failed list request leaves the menu empty under its alert.
 - Nothing from an incognito chat or from a session someone else shared is kept, neither its transcript nor its row.
 - Signing out, a sign-in that has ended, and a different account or team signing in each remove everything kept.

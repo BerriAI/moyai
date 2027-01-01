@@ -316,7 +316,7 @@ test("early answers are dropped before someone else signs in", async t => {
 })
 
 /** Runs the script at the top of index.html against a fake page and reports what it asked for. */
-async function bootPage(url: string, { tag = true } = {}) {
+async function bootPage(url: string, { tag = true, stored = {} as Record<string, string> } = {}) {
   const html = await readFile(new URL("../src/index.html", import.meta.url), "utf8")
   // The page's own script is the only one without attributes. It is read by position, since nothing here filters HTML.
   const from = html.indexOf("<script>")
@@ -330,6 +330,7 @@ async function bootPage(url: string, { tag = true } = {}) {
   const page = {
     window: {} as { moyaiBoot?: { requests: Record<string, { at: number; response: Promise<Response> }> } },
     location: new URL(url),
+    localStorage: { getItem: (key: string) => stored[key] ?? null },
     fetch: (path: string, init?: RequestInit) => {
       asked.push({ path, cache: init?.cache })
       return Promise.reject(new TypeError("offline"))
@@ -417,4 +418,30 @@ test("sign-in and consent entry points ask only for sign-in settings and the acc
     page.parsed()
     assert.deepEqual(page.asked(), ["/api/auth/config", "/api/me"], url)
   }
+})
+
+test("a session link this device kept a copy of asks only for the session's current state, and at once", async t => {
+  const id = "sess-2c30b586-ec15-4724-be1c-fb30c435ef35"
+  const stored = { "moyai-device-sessions": JSON.stringify({ owner: "someone", ids: [id] }) }
+  const link = await bootPage(`http://localhost/sessions/${id}`, { stored })
+  assert.deepEqual(link.asked(), ["/api/auth/config", "/api/me", `/api/sessions/${id}?metadataOnly=true`])
+  link.downloaded(link.app.src)
+  link.parsed()
+  assert.equal(link.asked().length, 3, "the transcript is not downloaded again")
+  assert.equal(link.watching(), false)
+  // The app asks for the stored session's state on this same path, which is how it finds the early answer.
+  const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) => Response.json({}))
+  await api.getSession(id, true)
+  assert.deepEqual(fetch.mock.calls.map(call => call.arguments[0]), [link.asked()[2]])
+
+  // Another session, Home, or a note that cannot be read: the page asks as it did before.
+  const other = await bootPage("http://localhost/sessions/sess-other", { stored })
+  other.downloaded(other.app.src)
+  assert.deepEqual(other.asked(), ["/api/auth/config", "/api/me", "/api/sessions/sess-other"])
+  const home = await bootPage("http://localhost/", { stored })
+  home.downloaded(home.app.src)
+  assert.deepEqual(home.asked(), ["/api/auth/config", "/api/me", "/api/sessions"])
+  const broken = await bootPage(`http://localhost/sessions/${id}`, { stored: { "moyai-device-sessions": "{" } })
+  broken.downloaded(broken.app.src)
+  assert.deepEqual(broken.asked(), ["/api/auth/config", "/api/me", `/api/sessions/${id}`])
 })
