@@ -115,6 +115,8 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   const signIn = useConnectorSignIn((_serverId, waiting) => { if (waiting) editor.focus() })
   // The browser (or the desktop app) refused the window: offer the same sign-in as a link.
   const [blocked, setBlocked] = React.useState<{ id: string; name: string }>()
+  // The hint belongs to the draft it was raised on: a sent or cleared draft takes it away.
+  React.useEffect(() => { if (!value.text) setBlocked(undefined) }, [value.text])
   const title = slash ? "Skills" : "Connectors"
   const more = slash ? page?.more : undefined
   const count = commands.length + (items?.length ?? 0) + Number(Boolean(more))
@@ -165,8 +167,10 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
       : { kind: "connector", name: item.name }
     editor.update(() => $insert(ref, match), { tag: HISTORY_PUSH_TAG })
     closeMenu()
+    // Any new pick replaces an earlier hint, whether or not this one needs a sign-in.
+    setBlocked(undefined)
     if (!("portable" in item) && canSignInHere(item)) {
-      if (signIn.start(item.id)) return setBlocked(undefined)
+      if (signIn.start(item.id)) return
       setBlocked({ id: item.id, name: item.name })
     }
     editor.focus()

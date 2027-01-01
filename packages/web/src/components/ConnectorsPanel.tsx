@@ -91,13 +91,14 @@ export function ConnectorsPanel({
     void refreshTools()
   })
   React.useEffect(() => {
-    if (!signedIn.length || toolsLoading) return
+    // A failed reload proves nothing, so keep waiting for one that succeeds.
+    if (!signedIn.length || toolsLoading || toolsError) return
     // Drop only the ones checked here; another can be added between this render and the effect.
     setSignedIn(ids => ids.filter(id => !signedIn.includes(id)))
     const names = mcps.filter(item => signedIn.includes(item.id) && item.userConnection === "connected").map(item => item.name)
     if (names.length === 1) setNotice(`${names[0]} connected. Type @${names[0]} in chat to use it.`)
     else if (names.length) setNotice(`${names.join(", ")} connected. Type @ in chat to use them.`)
-  }, [signedIn, toolsLoading, mcps])
+  }, [signedIn, toolsLoading, toolsError, mcps])
   const signInHere = (server: GatewayMcpServer) => (event: React.MouseEvent) => {
     if (canSignInHere(server) && signIn.start(server.id)) event.preventDefault()
   }
