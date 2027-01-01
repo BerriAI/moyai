@@ -1,4 +1,5 @@
 import type { NodePgDatabase } from "drizzle-orm/node-postgres"
+import type { Store } from "./store.js"
 
 /** How the local store treats a slice method: a write is on disk before its caller continues. */
 export type SliceOperation = "read" | "write"
@@ -30,7 +31,8 @@ export interface StoreSlice<T extends SliceMethods<T>> {
   /** The in-memory half keeps data per session, so it is told when one is deleted, even before anything has asked for it. */
   readonly sessionScoped?: boolean
   postgres(db: NodePgDatabase<Record<string, unknown>>): T
-  memory(): T & MemorySlice
+  /** `store` is the in-memory store that owns the slice, for the reads Postgres does with a join. */
+  memory(store: Store): T & MemorySlice
 }
 
 /** A slice whose methods the holder does not need to know. */

@@ -2524,7 +2524,7 @@ export class MemoryStore implements Store {
   private memorySlice(slice: AnyStoreSlice): MemorySlice {
     let instance = this.slices.get(slice)
     if (!instance) {
-      instance = slice.memory()
+      instance = slice.memory(this)
       // A slice that reused a field name would replace that data on the next save.
       const taken = new Set([...Object.keys(this.ownSnapshot()), ...[...this.slices.values()].flatMap(other => Object.keys(other.snapshot()))])
       const clash = Object.keys(instance.snapshot()).find(name => taken.has(name))
@@ -2594,7 +2594,7 @@ export class MemoryStore implements Store {
     assertSnapshot(shape, own)
     // Check every slice before replacing any live data. A slice the snapshot does not mention starts empty.
     const slices = [...this.slices].map(([slice, instance]) =>
-      [instance, savedSliceFields(instance, detached) ?? slice.memory().snapshot()] as const)
+      [instance, savedSliceFields(instance, detached) ?? slice.memory(this).snapshot()] as const)
     for (const [, fields] of slices) for (const name of Object.keys(fields)) delete detached[name]
     const { attachments, media, ...data } = own
     this.attachments.restore(attachments)

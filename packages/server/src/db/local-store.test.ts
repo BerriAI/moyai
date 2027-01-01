@@ -284,6 +284,19 @@ it("keeps goals under the field name the local store file already uses, and drop
   assert.equal((await goalStore(store).sessionGoal("chat"))?.state, "active")
 })
 
+it("gives an in-memory slice the store that owns it", async () => {
+  const titles = defineStoreSlice<{ title(sessionId: string): Promise<string | undefined> }>({
+    id: "test-owner-titles",
+    operations: { title: "read" },
+    postgres: () => { throw new Error("memory only") },
+    memory: owner => ({ snapshot: () => ({}), restore: () => {}, title: async sessionId => (await owner.getSession(sessionId))?.title }),
+  })
+  const store = new MemoryStore()
+  await store.createSession(session())
+  assert.equal(await store.slice(titles).title("chat"), "Saved chat")
+  assert.equal(await new MemoryStore().slice(titles).title("chat"), undefined)
+})
+
 it("persists a slice across restart and rolls it back with a failed transaction", async t => {
   const f = await fixture(t)
   await f.store.createSession(session())
