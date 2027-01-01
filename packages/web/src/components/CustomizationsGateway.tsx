@@ -11,8 +11,6 @@ import { EmptyState, ErrorNotice, useLoad } from "./ManagementUI"
 /** What Customizations knows about the AI Gateway that serves its pages. */
 export interface CustomizationsGateway {
   connected: boolean
-  /** Where models and presets are chosen. */
-  modelsUrl: string
   /** Gateway settings, for people who can manage the gateway. */
   settingsUrl?: string
   /** The connect form, for people who can connect a gateway from this page. */
@@ -38,18 +36,6 @@ export function GatewayStatus({ gateway }: { gateway: CustomizationsGateway }) {
     ? <Link className="customizations-gateway" to={gateway.settingsUrl}
         aria-label={gateway.connected ? "AI Gateway connected. Open gateway settings" : "AI Gateway not connected. Connect a gateway"}>{body}</Link>
     : <div className="customizations-gateway">{body}</div>
-}
-
-/** Sits above a Customizations page: names the gateway as its source and points to what lives in Settings. */
-export function GatewaySource({ gateway }: { gateway: CustomizationsGateway }) {
-  return <div className="customizations-source" role="note">
-    <LiteLLMMark />
-    <span>Served by your AI Gateway</span>
-    <span className="customizations-source-links">
-      <Link to={gateway.modelsUrl}>Models and presets<ArrowUpRight size={13} aria-hidden /></Link>
-      {gateway.settingsUrl && <Link to={gateway.settingsUrl}>AI Gateway settings<ArrowUpRight size={13} aria-hidden /></Link>}
-    </span>
-  </div>
 }
 
 /** Replaces a gateway-served page while no gateway is connected. */
