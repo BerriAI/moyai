@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { filterUsageTools, monogram, usageToolLogo } from "./usageTools.js"
+import { filterUsageTools, monogram, niceAxisMax, usageToolChart, usageToolLogo } from "./usageTools.js"
 
 const row = (id: string, name = id, extra: { source?: "gateway" | "builtin"; logoUrl?: string } = {}) =>
-  ({ id, name, callsCount: 1, sessionsCount: 1, usersCount: 1, shareOfCalls: 1, ...extra })
+  ({ key: id, id, name, callsCount: 1, sessionsCount: 1, usersCount: 1, shareOfCalls: 1, ...extra })
 
 test("gateway connectors use the gateway logo, then the bundled brand by name", () => {
   assert.deepEqual(usageToolLogo(row("linear", "Linear", { source: "gateway", logoUrl: "https://gw/linear.svg" }), "mcp"),
@@ -39,4 +39,25 @@ test("search matches the name or the id", () => {
   assert.deepEqual(filterUsageTools(rows, " git ").map(item => item.id), ["moyai"])
   assert.deepEqual(filterUsageTools(rows, "LINEAR").map(item => item.id), ["linear"])
   assert.equal(filterUsageTools(rows, "").length, 2)
+})
+
+test("the daily chart keeps the busiest rows as series and folds the rest into Other", () => {
+  const rows = ["a", "b", "c", "d", "e", "f", "g", "h"].map(id => row(id))
+  const day = (date: string, mcpCalls: Record<string, number>, mcpsToDate: number) =>
+    ({ date, mcpCalls, skillLoads: { a: 9 }, mcpsToDate, skillsToDate: 1 })
+  const chart = usageToolChart(rows, [day("2026-04-01", {}, 0), day("2026-04-02", { b: 2, a: 5, g: 1, h: 3 }, 4)], "mcp")
+  assert.deepEqual(chart.series.map(item => item.key), ["a", "b", "c", "d", "e", "f"])
+  assert.equal(chart.hasOther, true)
+  assert.equal(chart.maxTotal, 11)
+  assert.deepEqual(chart.days, [
+    { date: "2026-04-01", total: 0, toDate: 0, segments: [] },
+    { date: "2026-04-02", total: 11, toDate: 4, segments: [{ key: "a", value: 5 }, { key: "b", value: 2 }, { key: "other", value: 4 }] },
+  ])
+  const skills = usageToolChart(rows.slice(0, 2), [day("2026-04-02", { b: 2 }, 1)], "skill")
+  assert.deepEqual(skills.days, [{ date: "2026-04-02", total: 9, toDate: 1, segments: [{ key: "a", value: 9 }] }])
+  assert.equal(skills.hasOther, false)
+})
+
+test("axis maximums are round and split into four whole steps", () => {
+  assert.deepEqual([0, 3, 4, 5, 11, 37, 80, 444, 1200].map(niceAxisMax), [4, 4, 4, 8, 12, 40, 80, 600, 1200])
 })

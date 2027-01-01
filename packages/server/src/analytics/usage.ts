@@ -342,6 +342,8 @@ export class UsageAnalyticsService {
     // Older sessions that spent in the range get a row too, so user, harness and CSV costs add up to the total.
     const rowSessions = filteredSessions.filter(session => currentSessionIds.has(session.id) || sessionSpend.has(session.id))
     const rowSessionIds = rowSessions.map(session => session.id)
+    // Padded so the first local day is covered in any zone. Days outside the range are dropped after.
+    const windowStartMs = Date.parse(`${window.startDate}T00:00:00Z`) - ZONE_PAD_MS
     const othersSessions = rowSessions.filter(session => session.userId !== user.id)
     const [pullRequests, runCounts, openableIds, toolUse, mcpServers] = await Promise.all([
       this.store.listSessionPullRequests(rowSessionIds),
@@ -350,15 +352,19 @@ export class UsageAnalyticsService {
       this.openable && othersSessions.length && !acting
         ? this.openable(user, othersSessions).catch(() => new Set<string>())
         : Promise.resolve(new Set<string>()),
-      // Tool calls are counted per session, not per day, so only sessions started in the range are ranked.
-      this.store.countToolUse([...currentSessionIds]),
+      // Any session still active in the range may have made calls in it, however old it is.
+      this.store.countToolUse(
+        filteredSessions.filter(session => Date.parse(session.lastActiveAt || session.createdAt) >= windowStartMs).map(session => session.id),
+        new Date(windowStartMs), timeZone,
+      ),
       this.listMcpServers?.(user.id).catch(() => []) ?? [],
     ])
 
     // One person can own sessions under several sign-in IDs; count them once.
     const tools = rankToolUse(
       toolUse,
-      new Map(currentSessions.map(session => [session.id, usersById.get(session.userId)?.id ?? session.userId])),
+      new Map(filteredSessions.map(session => [session.id, usersById.get(session.userId)?.id ?? session.userId])),
+      window.dateKeys,
       mcpServers,
     )
 
@@ -680,6 +686,7 @@ export class UsageAnalyticsService {
       harnesses,
       mcps: tools.mcps,
       skills: tools.skills,
+      toolsDaily: tools.daily,
       filters,
     }
   }

@@ -1,4 +1,4 @@
-import type { GatewayMcpServer, UsageAnalyticsToolRow } from "@moyai/shared"
+import type { GatewayMcpServer, UsageAnalyticsToolDailyPoint, UsageAnalyticsToolRow } from "@moyai/shared"
 import type { ToolUseCount } from "../db/store.js"
 
 // MCP servers Moyai runs for every session, with the names people know them by.
@@ -81,28 +81,45 @@ function ranked(buckets: Iterable<Bucket>): UsageAnalyticsToolRow[] {
     .sort((a, b) => b.callsCount - a.callsCount || b.sessionsCount - a.sessionsCount || a.name.localeCompare(b.name))
 }
 
-/** Ranks MCP servers and skills from per-session tool call and skill load counts. */
+/**
+ * Ranks MCP servers and skills, and counts each per day, from per-session tool call and skill load counts.
+ * Counts for sessions or days outside the view are ignored.
+ */
 export function rankToolUse(
   counts: readonly ToolUseCount[],
   userBySession: ReadonlyMap<string, string>,
+  dateKeys: readonly string[],
   servers: readonly KnownServer[] = [],
-): { mcps: UsageAnalyticsToolRow[]; skills: UsageAnalyticsToolRow[] } {
+): { mcps: UsageAnalyticsToolRow[]; skills: UsageAnalyticsToolRow[]; daily: UsageAnalyticsToolDailyPoint[] } {
   const mcps = new Map<string, Bucket>()
   const skills = new Map<string, Bucket>()
-  for (const { sessionId, kind, name, count } of counts) {
+  const days = new Map(dateKeys.map(date => [date, { mcpCalls: {} as Record<string, number>, skillLoads: {} as Record<string, number> }]))
+  for (const { sessionId, kind, name, day, count } of counts) {
     const userId = userBySession.get(sessionId)
-    if (userId === undefined || count <= 0) continue
+    const point = days.get(day)
+    if (userId === undefined || !point || count <= 0) continue
     const server = kind === "tool_call" ? mcpServerOfTool(name, servers) : undefined
     if (kind === "tool_call" && !server) continue
     const into = server ? mcps : skills
-    const key = server ? `${server.source}:${server.id}` : name
+    // A connector can share a name with a server Moyai runs, such as Slack.
+    const key = server ? (server.source === "builtin" ? `builtin:${server.id}` : server.id) : name
     const bucket = into.get(key) ?? {
-      ...(server ?? { id: name, name }), callsCount: 0, sessions: new Set<string>(), users: new Set<string>(),
+      key, ...(server ?? { id: name, name }), callsCount: 0, sessions: new Set<string>(), users: new Set<string>(),
     }
     bucket.callsCount += count
     bucket.sessions.add(sessionId)
     bucket.users.add(userId)
     into.set(key, bucket)
+    const perDay = server ? point.mcpCalls : point.skillLoads
+    perDay[key] = (perDay[key] ?? 0) + count
   }
-  return { mcps: ranked(mcps.values()), skills: ranked(skills.values()) }
+  const seenMcps = new Set<string>()
+  const seenSkills = new Set<string>()
+  const daily = dateKeys.map(date => {
+    const point = days.get(date)!
+    for (const key of Object.keys(point.mcpCalls)) seenMcps.add(key)
+    for (const key of Object.keys(point.skillLoads)) seenSkills.add(key)
+    return { date, ...point, mcpsToDate: seenMcps.size, skillsToDate: seenSkills.size }
+  })
+  return { mcps: ranked(mcps.values()), skills: ranked(skills.values()), daily }
 }

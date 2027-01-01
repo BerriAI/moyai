@@ -6,7 +6,12 @@ import type { GatewaySpendFetcher } from "../gateway/spend.js"
 import { mcpServerOfTool, rankToolUse } from "./tools.js"
 import { UsageAnalyticsService } from "./usage.js"
 
-const NOW = new Date("2026-04-15T12:00:00.000Z")
+// Events are stamped when they are appended, so the fixture is laid out around the real clock.
+const NOW = new Date()
+const DAY = 86_400_000
+const daysAgo = (days: number) => new Date(NOW.getTime() - days * DAY).toISOString()
+const dayKey = (days: number) => daysAgo(days).slice(0, 10)
+const utc = { timeZone: "UTC" }
 const noSpend: GatewaySpendFetcher = { fetchSpend: async () => ({ source: "unavailable", entries: [] }) }
 const admin = { id: "user-admin", email: "admin@example.com", name: "Alice Admin", role: "admin" as const, teamId: "team-core" }
 const member = { id: "user-dev", email: "dev@example.com", name: "Bob Developer", role: "member" as const, teamId: "team-infra" }
@@ -25,12 +30,14 @@ function makeSession(overrides: Partial<Session> & { id: string; userId: string;
 
 async function seed() {
   const store = new MemoryStore()
-  await store.createSession(makeSession({ id: "s-admin", userId: "user-admin", teamId: "team-core", createdAt: "2026-04-14T10:00:00.000Z" }))
-  await store.createSession(makeSession({ id: "s-dev", userId: "user-dev", teamId: "team-infra", harnessId: "codex", createdAt: "2026-04-13T10:00:00.000Z" }))
-  await store.createSession(makeSession({ id: "s-old", userId: "user-dev", teamId: "team-infra", createdAt: "2026-03-01T10:00:00.000Z" }))
+  await store.createSession(makeSession({ id: "s-admin", userId: "user-admin", teamId: "team-core", createdAt: daysAgo(1) }))
+  await store.createSession(makeSession({ id: "s-dev", userId: "user-dev", teamId: "team-infra", harnessId: "codex", createdAt: daysAgo(2) }))
+  await store.createSession(makeSession({ id: "s-old", userId: "user-dev", teamId: "team-infra", createdAt: daysAgo(45) }))
   let call = 0
   const tool = (sessionId: string, name: string, payload: Record<string, unknown> = {}) =>
     store.appendEvent(sessionId, null, "tool_call", { callId: `call-${++call}`, name, input: {}, ...payload })
+  // The memory store keeps the event it returns, so its time can be moved.
+  const on = async (days: number, event: Promise<{ createdAt: string }>) => { (await event).createdAt = daysAgo(days) }
 
   await tool("s-admin", "mcp__litellm__linear-list_issues")
   await tool("s-admin", "mcp__litellm__linear-get_issue")
@@ -45,15 +52,17 @@ async function seed() {
   await store.appendEvent("s-admin", null, "skill_loaded", { name: "ydrive" })
   await store.appendEvent("s-admin", null, "skill_loaded", { name: "ydrive" })
 
-  await tool("s-dev", "litellm: linear-list_issues")
+  await on(2, tool("s-dev", "litellm: linear-list_issues"))
   await tool("s-dev", "litellm: litellm_publish_files")
   await tool("s-dev", "moyai: github_view_pr")
   await tool("s-dev", "Run command: ls")
   await store.appendEvent("s-dev", null, "skill_loaded", { name: "ydrive" })
-  await store.appendEvent("s-dev", null, "skill_loaded", { name: "botloop" })
+  await on(2, store.appendEvent("s-dev", null, "skill_loaded", { name: "botloop" }))
 
-  await tool("s-old", "mcp__litellm__notion-search")
-  await store.appendEvent("s-old", null, "skill_loaded", { name: "release-notes" })
+  // An old session that is still in use: one call long ago, one today.
+  await on(40, tool("s-old", "mcp__litellm__notion-search"))
+  await on(40, store.appendEvent("s-old", null, "skill_loaded", { name: "release-notes" }))
+  await tool("s-old", "mcp__litellm__linear-list_issues")
   return store
 }
 
@@ -96,29 +105,60 @@ describe("mcpServerOfTool", () => {
 describe("rankToolUse", () => {
   it("skips sessions outside the view and empty counts", () => {
     const ranked = rankToolUse([
-      { sessionId: "in", kind: "tool_call", name: "mcp__litellm__linear-a", count: 2 },
-      { sessionId: "out", kind: "tool_call", name: "mcp__litellm__linear-a", count: 9 },
-      { sessionId: "in", kind: "skill_loaded", name: "ydrive", count: 0 },
-    ], new Map([["in", "user-1"]]))
+      { sessionId: "in", kind: "tool_call", name: "mcp__litellm__linear-a", day: "2026-04-02", count: 2 },
+      { sessionId: "out", kind: "tool_call", name: "mcp__litellm__linear-a", day: "2026-04-02", count: 9 },
+      { sessionId: "in", kind: "tool_call", name: "mcp__litellm__linear-a", day: "2026-03-31", count: 5 },
+      { sessionId: "in", kind: "skill_loaded", name: "ydrive", day: "2026-04-02", count: 0 },
+    ], new Map([["in", "user-1"]]), ["2026-04-01", "2026-04-02"])
     assert.deepEqual(ranked.mcps.map(row => [row.id, row.callsCount, row.shareOfCalls]), [["linear", 2, 1]])
     assert.deepEqual(ranked.skills, [])
+    assert.deepEqual(ranked.daily, [
+      { date: "2026-04-01", mcpCalls: {}, skillLoads: {}, mcpsToDate: 0, skillsToDate: 0 },
+      { date: "2026-04-02", mcpCalls: { linear: 2 }, skillLoads: {}, mcpsToDate: 1, skillsToDate: 0 },
+    ])
+  })
+
+  it("keeps a connector apart from a built-in server of the same name", () => {
+    const ranked = rankToolUse([
+      { sessionId: "s", kind: "tool_call", name: "mcp__litellm__slack-post_message", day: "2026-04-01", count: 3 },
+      { sessionId: "s", kind: "tool_call", name: "mcp__slack__reply", day: "2026-04-01", count: 1 },
+    ], new Map([["s", "user-1"]]), ["2026-04-01"])
+    assert.deepEqual(ranked.mcps.map(row => [row.key, row.id, row.source, row.callsCount]), [
+      ["slack", "slack", "gateway", 3], ["builtin:slack", "slack", "builtin", 1],
+    ])
+    assert.deepEqual(ranked.daily[0].mcpCalls, { slack: 3, "builtin:slack": 1 })
   })
 })
 
 describe("UsageAnalyticsService MCP and skill rankings", () => {
   it("ranks MCP servers and skills with calls, sessions, users and share", async () => {
     const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, undefined, servers)
-    const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false })
+    const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false, ...utc })
 
     assert.deepEqual(report.mcps.map(row => [row.name, row.source, row.callsCount, row.sessionsCount, row.usersCount]), [
-      ["Linear", "gateway", 3, 2, 2],
+      ["Linear", "gateway", 4, 3, 2],
       ["Moyai GitHub tools", "builtin", 2, 2, 2],
       ["Computer", "builtin", 1, 1, 1],
       ["Google Drive", "gateway", 1, 1, 1],
       ["LiteLLM", "gateway", 1, 1, 1],
     ])
     assert.equal(report.mcps[0].logoUrl, "https://gateway.example/linear.svg")
-    assert.equal(report.mcps[0].shareOfCalls, 3 / 8)
+    assert.equal(report.mcps[0].shareOfCalls, 4 / 9)
+
+    // One point per day of the range. The older session's call today counts, its call 40 days ago does not.
+    assert.equal(report.toolsDaily.length, 7)
+    const byDate = new Map(report.toolsDaily.map(point => [point.date, point]))
+    assert.deepEqual(byDate.get(dayKey(2)), {
+      date: dayKey(2), mcpCalls: { linear: 1 }, skillLoads: { botloop: 1 }, mcpsToDate: 1, skillsToDate: 1,
+    })
+    assert.deepEqual(byDate.get(dayKey(1)), { date: dayKey(1), mcpCalls: {}, skillLoads: {}, mcpsToDate: 1, skillsToDate: 1 })
+    assert.deepEqual(byDate.get(dayKey(0)), {
+      date: dayKey(0),
+      mcpCalls: { linear: 3, google_drive: 1, "builtin:computer": 1, "builtin:moyai": 2, litellm: 1 },
+      skillLoads: { ydrive: 3 },
+      mcpsToDate: 5, skillsToDate: 2,
+    })
+    assert.equal(report.toolsDaily[0].mcpsToDate, 0)
     assert.ok(Math.abs(report.mcps.reduce((sum, row) => sum + row.shareOfCalls, 0) - 1) < 1e-9)
 
     assert.deepEqual(report.skills.map(row => [row.name, row.callsCount, row.sessionsCount, row.usersCount, row.shareOfCalls]), [
@@ -129,48 +169,48 @@ describe("UsageAnalyticsService MCP and skill rankings", () => {
 
   it("follows the date range and the team and harness filters", async () => {
     const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, undefined, servers)
-    const wide = await service.getUsage(admin, { days: 90, scope: "all", refresh: false })
+    const wide = await service.getUsage(admin, { days: 90, scope: "all", refresh: false, ...utc })
     assert.ok(wide.mcps.some(row => row.id === "notion"))
     assert.ok(wide.skills.some(row => row.id === "release-notes"))
 
-    const team = await service.getUsage(admin, { days: 7, scope: "all", teamId: "team-infra", refresh: false })
-    assert.deepEqual(team.mcps.map(row => [row.id, row.callsCount]), [["linear", 1], ["litellm", 1], ["moyai", 1]])
+    const team = await service.getUsage(admin, { days: 7, scope: "all", teamId: "team-infra", refresh: false, ...utc })
+    assert.deepEqual(team.mcps.map(row => [row.id, row.callsCount]), [["linear", 2], ["litellm", 1], ["moyai", 1]])
     assert.deepEqual(team.skills.map(row => row.id), ["botloop", "ydrive"])
 
-    const harness = await service.getUsage(admin, { days: 7, scope: "all", harnessId: "claude-code", refresh: false })
+    const harness = await service.getUsage(admin, { days: 7, scope: "all", harnessId: "claude-code", refresh: false, ...utc })
     assert.deepEqual(harness.skills.map(row => [row.id, row.callsCount]), [["ydrive", 2]])
   })
 
   it("shows people without usage.view-all only their own sessions' tools", async () => {
     const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, undefined, servers)
-    const report = await service.getUsage(member, { days: 7, scope: "all", refresh: false })
+    const report = await service.getUsage(member, { days: 7, scope: "all", refresh: false, ...utc })
     assert.equal(report.scope.effective, "mine")
-    assert.deepEqual(report.mcps.map(row => [row.id, row.callsCount, row.usersCount]), [["linear", 1, 1], ["litellm", 1, 1], ["moyai", 1, 1]])
+    assert.deepEqual(report.mcps.map(row => [row.id, row.callsCount, row.usersCount]), [["linear", 2, 1], ["litellm", 1, 1], ["moyai", 1, 1]])
     assert.deepEqual(report.skills.map(row => [row.id, row.callsCount]), [["botloop", 1], ["ydrive", 1]])
   })
 
   it("leaves incognito sessions out for everyone but their owner, and for an agent acting as the owner", async () => {
     const store = await seed()
-    await store.createSession(makeSession({ id: "s-private", userId: "user-dev", teamId: "team-infra", incognito: true, createdAt: "2026-04-14T09:00:00.000Z" }))
+    await store.createSession(makeSession({ id: "s-private", userId: "user-dev", teamId: "team-infra", incognito: true, createdAt: daysAgo(1) }))
     await store.appendEvent("s-private", null, "tool_call", { callId: "private-1", name: "mcp__litellm__stripe-list_invoices", input: {} })
     await store.appendEvent("s-private", null, "skill_loaded", { name: "private-skill" })
     const service = new UsageAnalyticsService(store, noSpend, () => NOW, undefined, servers)
-    const query = { days: 7 as const, scope: "all" as const, refresh: false }
+    const query = { days: 7 as const, scope: "all" as const, refresh: false, ...utc }
     const ids = (report: Awaited<ReturnType<typeof service.getUsage>>) =>
       [report.mcps.some(row => row.id === "stripe"), report.skills.some(row => row.id === "private-skill")]
 
     const others = await service.getUsage(admin, query)
     assert.deepEqual(ids(others), [false, false])
-    assert.deepEqual(others.mcps.find(row => row.id === "linear")?.callsCount, 3)
+    assert.deepEqual(others.mcps.find(row => row.id === "linear")?.callsCount, 4)
     assert.deepEqual(ids(await service.getUsage(member, query)), [true, true])
     assert.deepEqual(ids(await service.getUsage(member, query, true)), [false, false])
   })
 
   it("still ranks when the gateway's connector list is unavailable", async () => {
     const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, undefined, async () => { throw new Error("gateway down") })
-    const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false })
+    const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false, ...utc })
     const listed = await new UsageAnalyticsService(await seed(), noSpend, () => NOW, undefined, servers)
-      .getUsage(admin, { days: 7, scope: "all", refresh: false })
+      .getUsage(admin, { days: 7, scope: "all", refresh: false, ...utc })
     const counts = (rows: typeof report.mcps) => rows.map(row => [row.id, row.callsCount, row.sessionsCount, row.shareOfCalls])
     assert.deepEqual(counts(report.mcps), counts(listed.mcps), "every viewer gets the same groups and counts")
     assert.deepEqual(report.mcps.map(row => [row.id, row.name]), [
@@ -186,10 +226,10 @@ describe("UsageAnalyticsService MCP and skill rankings", () => {
       createdAt: "2026-01-01T00:00:00.000Z", lastSignInAt: null,
     })
     const service = new UsageAnalyticsService(store, noSpend, () => NOW, undefined, servers)
-    const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false })
+    const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false, ...utc })
     assert.deepEqual(report.mcps.find(row => row.id === "linear"), {
-      id: "linear", name: "Linear", source: "gateway", logoUrl: "https://gateway.example/linear.svg",
-      callsCount: 3, sessionsCount: 2, usersCount: 1, shareOfCalls: 3 / 8,
+      key: "linear", id: "linear", name: "Linear", source: "gateway", logoUrl: "https://gateway.example/linear.svg",
+      callsCount: 4, sessionsCount: 3, usersCount: 1, shareOfCalls: 4 / 9,
     })
   })
 })

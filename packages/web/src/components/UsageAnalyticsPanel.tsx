@@ -31,6 +31,7 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { EmptyState, ErrorNotice, PanelHeader, SearchField } from "./ManagementUI"
 import { HarnessLogo } from "./HarnessLogo"
+import { UsageToolsChart } from "./UsageToolsChart"
 import { UsageToolsTable } from "./UsageToolsTable"
 import { filterUsageTools } from "../usageTools"
 import "./management.css"
@@ -1013,21 +1014,23 @@ export default function UsageAnalyticsPanel({
                 )
               )}
 
+              {tab === "mcps" && <UsageToolsChart rows={data.mcps} daily={data.toolsDaily} kind="mcp" />}
               {tab === "mcps" && (
                 <UsageToolsTable
                   rows={filterUsageTools(data.mcps, search)}
                   kind="mcp"
                   icon={Plug}
-                  note="MCP tool calls made by sessions started in this period, grouped by server."
+                  note="MCP tool calls made in this period, grouped by server."
                 />
               )}
 
+              {tab === "skills" && <UsageToolsChart rows={data.skills} daily={data.toolsDaily} kind="skill" />}
               {tab === "skills" && (
                 <UsageToolsTable
                   rows={filterUsageTools(data.skills, search)}
                   kind="skill"
                   icon={BookOpen}
-                  note="Skills Hub loads by sessions started in this period, from the tool or the composer. Counting began when this view shipped, and built-in skills are not counted."
+                  note="Skills Hub loads in this period, from the tool or the composer. Counting began when this view shipped, and built-in skills are not counted."
                 />
               )}
 

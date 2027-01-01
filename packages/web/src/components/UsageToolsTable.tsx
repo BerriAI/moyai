@@ -9,15 +9,15 @@ import { ConnectorIcon } from "./Mention"
 
 const LOGO_SIZE = 18
 
-function ToolLogo({ row, kind }: { row: UsageAnalyticsToolRow; kind: UsageToolKind }) {
+export function ToolLogo({ row, kind, size = LOGO_SIZE }: { row: UsageAnalyticsToolRow; kind: UsageToolKind; size?: number }) {
   const logo = usageToolLogo(row, kind)
-  if (logo.type === "moyai") return <img src={moyaiMark} width={LOGO_SIZE} height={LOGO_SIZE} alt="" />
+  if (logo.type === "moyai") return <img src={moyaiMark} width={size} height={size} alt="" />
   if (logo.type === "litellm") return <>
     {/* The wordmark's square mark is its left end. */}
-    <img className="moyai-brand-mark-dark an-tool-logo-mark" src={liteLLMWhite} width={LOGO_SIZE} height={LOGO_SIZE} alt="" />
-    <img className="moyai-brand-mark-light an-tool-logo-mark" src={liteLLMBlue} width={LOGO_SIZE} height={LOGO_SIZE} alt="" />
+    <img className="moyai-brand-mark-dark an-tool-logo-mark" src={liteLLMWhite} width={size} height={size} alt="" />
+    <img className="moyai-brand-mark-light an-tool-logo-mark" src={liteLLMBlue} width={size} height={size} alt="" />
   </>
-  return <ConnectorIcon name={logo.name} logoUrl={logo.logoUrl} size={LOGO_SIZE}
+  return <ConnectorIcon name={logo.name} logoUrl={logo.logoUrl} size={size}
     fallback={<span className="an-tool-monogram">{monogram(row.name)}</span>} />
 }
 
@@ -51,7 +51,7 @@ export function UsageToolsTable({ rows, kind, icon, note }: {
           </thead>
           <tbody>
             {rows.map((row, index) => (
-              <tr key={`${row.source ?? kind}:${row.id}`}>
+              <tr key={row.key}>
                 <td>
                   <div className="an-tool-cell">
                     <span className="an-tool-rank">{index + 1}</span>

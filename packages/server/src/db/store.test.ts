@@ -39,14 +39,20 @@ for (const backend of ["memory", "postgres"]) {
     await store.appendEvent(id, null, "skill_loaded", { name: "ydrive" })
     await store.appendEvent(id, null, "assistant_message", { text: "done", name: "ignored" })
     await store.appendEvent(other, null, "skill_loaded", { name: "botloop" })
+    const day = new Date().toISOString().slice(0, 10)
+    const since = new Date(Date.now() - 3_600_000)
     const sort = (rows: Awaited<ReturnType<typeof store.countToolUse>>) => rows.sort((a, b) => a.name.localeCompare(b.name))
-    assert.deepEqual(sort(await store.countToolUse([id])), [
-      { sessionId: id, kind: "tool_call", name: "Bash", count: 1 },
-      { sessionId: id, kind: "tool_call", name: tool, count: 2 },
-      { sessionId: id, kind: "skill_loaded", name: "ydrive", count: 2 },
+    assert.deepEqual(sort(await store.countToolUse([id], since, "UTC")), [
+      { sessionId: id, kind: "tool_call", name: "Bash", day, count: 1 },
+      { sessionId: id, kind: "tool_call", name: tool, day, count: 2 },
+      { sessionId: id, kind: "skill_loaded", name: "ydrive", day, count: 2 },
     ])
-    assert.deepEqual(await store.countToolUse([]), [])
-    assert.equal((await store.countToolUse([id, other])).length, 4)
+    assert.deepEqual(await store.countToolUse([], since, "UTC"), [])
+    assert.equal((await store.countToolUse([id, other], since, "UTC")).length, 4)
+    assert.deepEqual(await store.countToolUse([id, other], new Date(Date.now() + 3_600_000), "UTC"), [], "nothing since a later time")
+    // Days follow the viewer's zone: these two are a day apart for most of the day.
+    const zoned = new Set([...await store.countToolUse([id], since, "Pacific/Kiritimati"), ...await store.countToolUse([id], since, "Pacific/Niue")].map(row => row.day))
+    assert.equal(zoned.size, 2)
   })
 
   it(`reads an automation's run outcomes from each session's first turn (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {

@@ -1,4 +1,4 @@
-import type { UsageAnalyticsToolRow } from "@moyai/shared"
+import type { UsageAnalyticsToolDailyPoint, UsageAnalyticsToolRow } from "@moyai/shared"
 import { brandIcon } from "./connectorIcons"
 
 export type UsageToolKind = "mcp" | "skill"
@@ -37,4 +37,49 @@ export function monogram(name: string): string {
 export function filterUsageTools(rows: UsageAnalyticsToolRow[], search: string): UsageAnalyticsToolRow[] {
   const q = search.trim().toLowerCase()
   return q ? rows.filter(row => row.name.toLowerCase().includes(q) || row.id.toLowerCase().includes(q)) : rows
+}
+
+/** How many MCP servers or skills get their own colour in the daily chart. The rest fold into "Other". */
+export const USAGE_TOOL_SERIES_LIMIT = 6
+export const USAGE_TOOL_OTHER = "other"
+
+export interface UsageToolChartDay {
+  date: string
+  total: number
+  /** Distinct MCP servers or skills used from the start of the range through this day. */
+  toDate: number
+  /** Calls per series key, in series order, with `USAGE_TOOL_OTHER` last. */
+  segments: Array<{ key: string; value: number }>
+}
+
+/**
+ * The daily chart's series and stacks. The busiest rows of the whole range keep their own series
+ * and colour, whatever the search box shows, so a colour always means the same server or skill.
+ */
+export function usageToolChart(
+  rows: UsageAnalyticsToolRow[],
+  daily: UsageAnalyticsToolDailyPoint[],
+  kind: UsageToolKind,
+): { series: UsageAnalyticsToolRow[]; hasOther: boolean; days: UsageToolChartDay[]; maxTotal: number } {
+  const series = rows.slice(0, USAGE_TOOL_SERIES_LIMIT)
+  const own = new Set(series.map(row => row.key))
+  let hasOther = false
+  const days = daily.map(point => {
+    const counts = kind === "mcp" ? point.mcpCalls : point.skillLoads
+    const total = Object.values(counts).reduce((sum, value) => sum + value, 0)
+    const other = Object.entries(counts).reduce((sum, [key, value]) => own.has(key) ? sum : sum + value, 0)
+    if (other > 0) hasOther = true
+    const segments = series.map(row => ({ key: row.key, value: counts[row.key] ?? 0 }))
+    if (other > 0) segments.push({ key: USAGE_TOOL_OTHER, value: other })
+    return { date: point.date, total, toDate: kind === "mcp" ? point.mcpsToDate : point.skillsToDate, segments: segments.filter(segment => segment.value > 0) }
+  })
+  return { series, hasOther, days, maxTotal: Math.max(0, ...days.map(day => day.total)) }
+}
+
+/** A round axis maximum at or above `value`, with a whole-number step for four gridlines. */
+export function niceAxisMax(value: number): number {
+  if (value <= 4) return 4
+  const step = 10 ** Math.floor(Math.log10(value / 4))
+  const unit = [1, 1.5, 2, 2.5, 3, 4, 5, 7.5, 10].find(multiple => multiple * step * 4 >= value)! * step
+  return Math.ceil(unit) * 4
 }
