@@ -277,18 +277,8 @@ export function SessionView({
     focusOnMount.current = false
     input.focus()
   }, [])
-  // Dictated words that came back while the mention editor was away. The draft has them already, as `draft`.
-  // An editor that kept its own older text gets them when it returns.
-  const unwritten = React.useRef<{ text: string; draft: string } | null>(null)
   const setEditor = React.useCallback((input: PromptEditor | null) => {
     editor.current = input
-    const held = unwritten.current
-    if (input && held) {
-      unwritten.current = null
-      // A frame later, once the editor is listening again, so the draft follows what is written into it. An editor
-      // that started from that draft has the words, whatever was added after them since.
-      requestAnimationFrame(() => { if (editor.current === input && !input.text().startsWith(held.draft)) input.append(held.text) })
-    }
     if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
   }, [approvalTarget.active, botChat.view, focusComposer])
   const setPrompt = React.useCallback((input: HTMLTextAreaElement | null) => {
@@ -419,34 +409,26 @@ export function SessionView({
   // The control shows as soon as the gateway has answered. Without a model it says who can add one instead of starting.
   const [missing, setMissing] = React.useState<"talk" | "dictation" | null>(null)
 
-  // Stop leaves the words in the composer to edit. Send sends them, unless a draft is already being written.
-  const dictation = useDictation(async (text, send, wanted) => {
+  // The words always go into the composer first, after whatever is there. Stop leaves them to edit. Send then sends
+  // them, and a send that fails finds them still in the composer, as a typed one would.
+  const dictation = useDictation(async (text, send) => {
     setSubmissionError("")
-    // Added after whatever is in the composer right now, which may be newer than this recording.
-    const keep = () => {
-      const { message: held } = composerDraft.get()
-      // The mention editor holds its own text, so the words are written into it and it updates the draft.
-      if (editor.current) editor.current.append(text)
-      else {
-        // Otherwise the draft takes them. It outlives this view, so they are there when the session is opened again.
-        const draft = held.text.trim() ? `${held.text.trimEnd()} ${text}` : text
-        composerDraft.setMessage({ text: draft, mentions: held.mentions })
-        if (mentionsEnabled) unwritten.current = { text: unwritten.current ? `${unwritten.current.text} ${text}` : text, draft }
-      }
-      requestAnimationFrame(() => (editor.current ?? promptRef.current)?.focus())
-    }
+    const { message: held } = composerDraft.get()
+    // The mention editor holds its own text, so the words are written into it and it updates the draft.
+    if (editor.current) editor.current.append(text)
+    else composerDraft.setMessage({ text: held.text.trim() ? `${held.text.trimEnd()} ${text}` : text, mentions: held.mentions })
     // Sent only when typing the same words and pressing Send would have sent them. Otherwise they wait in the composer.
-    if (!send || prompt.trim() || uploads.hasFiles || awaitingModels || !acceptsSubmission(text, flags) || composerCommand(text, [], harnesses)) return keep()
+    if (!send || held.text.trim() || uploads.hasFiles || awaitingModels || !acceptsSubmission(text, flags) || composerCommand(text, [], harnesses)) {
+      requestAnimationFrame(() => (editor.current ?? promptRef.current)?.focus())
+      return
+    }
+    const written = composerDraft.get().message.text
     // Held like a typed send, so nothing else is sent until this one has landed.
     composerDraft.update(() => ({ submitting: true }))
     try {
       await onSubmitPrompt(text)
       sent.current = { sessionId: session?.id, text }
-    } catch (error) {
-      // The words are not lost with the failed send, unless the person has left since.
-      if (!wanted()) return
-      keep()
-      throw error
+      composerDraft.sent(written)
     } finally {
       composerDraft.update(() => ({ submitting: false }))
     }

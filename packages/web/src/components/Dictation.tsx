@@ -29,7 +29,7 @@ export type Dictation = ReturnType<typeof useDictation>
  * Speak a message instead of typing it. The recording is turned into text once, when it ends:
  * Stop puts the words in the composer to edit, Send sends them as they are.
  */
-export function useDictation(onText: (text: string, send: boolean, wanted: () => boolean) => Promise<void> | void) {
+export function useDictation(onText: (text: string, send: boolean) => Promise<void> | void) {
   const [state, setState] = React.useState<{ phase: "off" | "recording" | "writing" | "sending"; error: string }>({ phase: "off", error: "" })
   // Words that are being sent can no longer be discarded.
   const sending = React.useRef(false)
@@ -123,8 +123,7 @@ export function useDictation(onText: (text: string, send: boolean, wanted: () =>
         sending.current = true
         setState({ phase: "sending", error: "" })
       }
-      // `wanted` turns false once the person has left, so a slow send cannot put the words back somewhere else.
-      await done.current(text, current.send === true, () => turn.current === mine)
+      await done.current(text, current.send === true)
       if (turn.current !== mine) return
       turn.current++
       setState({ phase: "off", error: current.full ? "That is the longest recording dictation takes. What you said is in the message." : "" })
@@ -160,8 +159,7 @@ export function useDictation(onText: (text: string, send: boolean, wanted: () =>
     setState({ phase: "off", error: "" })
   }
 
-  // A page that is hidden or left drops a recording. Words already being sent stay wanted, so a send that fails
-  // while the page is away still gives them back.
+  // A page that is hidden or left drops a recording. Words already being sent are in the composer and stay there.
   React.useEffect(() => cancel, [])
 
   return { ...state, on: state.phase !== "off", wave, start: () => void start(), stop: () => finish(false), send: () => finish(true), cancel }
