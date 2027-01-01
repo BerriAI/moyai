@@ -105,3 +105,33 @@ export function parseMoyaiPluginYaml(raw: string): MoyaiPluginManifest {
   }
   return MoyaiPluginManifestSchema.parse(parsed)
 }
+
+/**
+ * The SDK version a plugin's `sdk` range is checked against. A constant, not a package.json read,
+ * because the packed server is one bundled file. A test keeps it equal to this package's version.
+ */
+export const MOYAI_SDK_VERSION = "2.0.0"
+
+export const InstallMoyaiPluginInputSchema = z.object({
+  repoUrl: z.string().trim().min(1, "Enter a Git repository URL."),
+  gitRef: z.string().trim().min(1).optional(),
+  subpath: z.string().trim().min(1).optional(),
+}).strict()
+export type InstallMoyaiPluginInput = z.infer<typeof InstallMoyaiPluginInputSchema>
+
+/** One plugin an admin installed. The commit is pinned: the server runs that commit until an admin installs again. */
+export const InstalledMoyaiPluginSchema = z.object({
+  id: MoyaiPluginIdSchema,
+  name: z.string(),
+  description: z.string(),
+  version: z.string(),
+  sdk: z.string(),
+  repoUrl: z.string().min(1),
+  gitRef: z.string().nullable(),
+  subpath: z.string().nullable(),
+  commitSha: z.string().regex(/^[0-9a-f]{40,64}$/),
+  installedBy: z.string().nullable(),
+  installedAt: z.string(),
+  updatedAt: z.string(),
+})
+export type InstalledMoyaiPlugin = z.infer<typeof InstalledMoyaiPluginSchema>

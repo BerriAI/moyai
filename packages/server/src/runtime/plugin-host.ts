@@ -1,0 +1,108 @@
+import { z } from "zod"
+import {
+  InstalledMoyaiPluginSchema,
+  MOYAI_SDK_VERSION,
+  satisfiesVersionRange,
+  type InstallMoyaiPluginInput,
+  type InstalledMoyaiPlugin,
+} from "@moyai/shared"
+import type { Store } from "../db/store.js"
+import { GitPluginLoader, type LoadedGitMoyaiPlugin } from "./git-plugin-loader.js"
+
+export const MOYAI_PLUGINS_SETTING_KEY = "moyai_plugins"
+
+const InstalledPluginsSchema = z.object({ plugins: z.array(InstalledMoyaiPluginSchema) })
+
+export interface PluginHostOptions {
+  sdkVersion?: string
+  loader?: GitPluginLoader
+  /**
+   * Says whether a plugin may come from this repository. The default refuses every repository, so
+   * server plugins stay off until the operator allows a source.
+   */
+  allowSource?: (repoUrl: string) => boolean
+}
+
+/** Keeps the list of Moyai plugins an admin installed. The list is empty until one is installed. */
+export class PluginHost {
+  private readonly sdkVersion: string
+  private readonly loader: GitPluginLoader
+  private readonly allowSource: (repoUrl: string) => boolean
+
+  constructor(private readonly store: Store, options: PluginHostOptions = {}) {
+    this.sdkVersion = options.sdkVersion ?? MOYAI_SDK_VERSION
+    this.loader = options.loader ?? new GitPluginLoader()
+    this.allowSource = options.allowSource ?? (() => false)
+  }
+
+  async list(): Promise<InstalledMoyaiPlugin[]> {
+    return this.read(this.store)
+  }
+
+  /** Checks the plugin and pins its commit. It does not run the plugin's code. */
+  async install(input: InstallMoyaiPluginInput, actorId: string): Promise<InstalledMoyaiPlugin> {
+    // Checked before anything is fetched: an admin of the app must not be able to pick where server code comes from.
+    if (!this.allowSource(input.repoUrl)) {
+      throw Object.assign(
+        new Error("This server does not allow plugins from that repository. The operator sets the allowed plugin sources."),
+        { statusCode: 403 },
+      )
+    }
+    const loaded = await this.loader.loadMoyaiPlugin(input)
+    this.requireSdk(loaded)
+    return this.store.withSettingLock(MOYAI_PLUGINS_SETTING_KEY, async tx => {
+      const plugins = await this.read(tx)
+      const index = plugins.findIndex(plugin => plugin.id === loaded.manifest.id)
+      const existing = index >= 0 ? plugins[index] : undefined
+      if (existing && existing.repoUrl !== loaded.repoUrl) {
+        throw Object.assign(
+          new Error(`Plugin '${existing.id}' is already installed from ${existing.repoUrl}. Remove it before installing another plugin with the same ID.`),
+          { statusCode: 409 },
+        )
+      }
+      const now = new Date().toISOString()
+      const plugin: InstalledMoyaiPlugin = {
+        id: loaded.manifest.id,
+        name: loaded.manifest.name,
+        description: loaded.manifest.description,
+        version: loaded.manifest.version,
+        sdk: loaded.manifest.sdk,
+        repoUrl: loaded.repoUrl,
+        gitRef: loaded.gitRef,
+        subpath: loaded.subpath,
+        commitSha: loaded.commitSha,
+        installedBy: actorId,
+        installedAt: existing?.installedAt ?? now,
+        updatedAt: now,
+      }
+      if (existing) plugins[index] = plugin
+      else plugins.push(plugin)
+      await tx.putSetting(MOYAI_PLUGINS_SETTING_KEY, { plugins })
+      return plugin
+    })
+  }
+
+  async remove(id: string): Promise<boolean> {
+    return this.store.withSettingLock(MOYAI_PLUGINS_SETTING_KEY, async tx => {
+      const plugins = await this.read(tx)
+      const remaining = plugins.filter(plugin => plugin.id !== id)
+      if (remaining.length === plugins.length) return false
+      await tx.putSetting(MOYAI_PLUGINS_SETTING_KEY, remaining.length > 0 ? { plugins: remaining } : null)
+      return true
+    })
+  }
+
+  private async read(store: Store): Promise<InstalledMoyaiPlugin[]> {
+    const stored = await store.getSetting(MOYAI_PLUGINS_SETTING_KEY)
+    return stored ? InstalledPluginsSchema.parse(stored.value).plugins : []
+  }
+
+  private requireSdk(loaded: LoadedGitMoyaiPlugin): void {
+    if (!satisfiesVersionRange(this.sdkVersion, loaded.manifest.sdk)) {
+      throw Object.assign(
+        new Error(`Plugin '${loaded.manifest.id}' needs Moyai SDK ${loaded.manifest.sdk}, but this server is ${this.sdkVersion}.`),
+        { statusCode: 400 },
+      )
+    }
+  }
+}
