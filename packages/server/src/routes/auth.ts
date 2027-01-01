@@ -12,7 +12,7 @@ import { AccountError, directoryId, MIN_PASSWORD_LENGTH, publicUser, type Accoun
 import type { SsoConfiguration } from "../auth/sso.js"
 import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
-import { stripTrailingSlashes } from "../gateway/url.js"
+import { stripTrailingSlashes } from "@moyai/core"
 import { readSessionPreference, writeSessionPreference } from "../session-defaults.js"
 import {
   readKnowledgeSkips, readResponsePreference, ResponsePreferenceText, writeKnowledgeSkip, writeResponsePreference,
