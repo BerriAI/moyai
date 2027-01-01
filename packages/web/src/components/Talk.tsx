@@ -36,15 +36,15 @@ interface TalkState {
   /** False when the browser gave no microphone. The voice still reads answers aloud. */
   mic: boolean
   muted: boolean
-  /** A request was said and the session has not shown it running yet. */
-  sent: boolean
+  /** Requests that were said and are still being sent. */
+  sending: number
   /** The browser would not play the voice. Said for the rest of the call, since every reply is as silent. */
   silent: boolean
   caption: string
   error: string
 }
 
-const off: TalkState = { phase: "off", mic: true, muted: false, sent: false, silent: false, caption: "", error: "" }
+const off: TalkState = { phase: "off", mic: true, muted: false, sending: 0, silent: false, caption: "", error: "" }
 
 interface TalkOptions {
   /** The session being spoken with. None on Home, where the first request starts one. */
@@ -52,11 +52,13 @@ interface TalkOptions {
   timeline: SessionTimeline
   /** This page can be spoken with. A call ends when the person moves to one that cannot. */
   allowed: boolean
-  /** The agent is working in this session. */
+  /** The agent is working in this session, or has work queued. */
   busy: boolean
   /** The agent is waiting for an approval on screen. */
   needsApproval: boolean
+  /** Resolves once the session shows the request running or queued, so `busy` takes over without a gap. */
   onSend: (message: string) => Promise<void>
+  /** Rejects when there was nothing to stop. The server decides, since a run can start before this page hears of it. */
   onStop: () => Promise<void>
 }
 
@@ -112,13 +114,11 @@ export function useTalk(options: TalkOptions) {
   const report = () => {
     const current = call.current
     if (current?.events.readyState !== "open" || current.claim !== undefined) return
-    const turns = unheardTurns(finishedTurns(latest.current.timeline.items), current.heard)
-    for (const turn of turns) {
+    for (const turn of unheardTurns(finishedTurns(latest.current.timeline.items), current.heard)) {
       current.heard = turn.id
       // A stop is news like an answer, whether it was asked for by voice or pressed on screen.
       tell(turn.stopped ? talkNote("The agent was stopped before it finished.", true) : talkAnswer(turn.text))
     }
-    if (turns.length) setState(now => now.sent ? { ...now, sent: false } : now)
   }
   // Mentions an approval that is waiting, once, and only to a call that belongs to this session.
   const ask = () => {
@@ -189,21 +189,20 @@ export function useTalk(options: TalkOptions) {
       else if (action.type === "reply") tell(talkReplies([action]))
       else if (action.type === "send") {
         if (!latest.current.sessionId) current.starting = action.message
-        setState(now => ({ ...now, sent: true }))
+        setState(now => ({ ...now, sending: now.sending + 1 }))
+        const settled = () => { if (call.current === current) setState(now => ({ ...now, sending: Math.max(0, now.sending - 1) })) }
         // The call is answered once the request is on its way. The agent's answer follows on its own, as every
         // finished turn does, so no answer has to be matched to the request that asked for it.
         latest.current.onSend(action.message).then(() => {
-          // A session that is already working shows it. Otherwise the request counts until its run appears.
-          if (call.current === current && latest.current.busy) setState(now => ({ ...now, sent: false }))
+          settled()
           answer(current, action.callId, "Sent. The agent's answer will follow.", false)
         }, error => {
           if (current.starting === action.message) current.starting = undefined
-          if (call.current === current) setState(now => ({ ...now, sent: false }))
+          settled()
           answer(current, action.callId, `It was not sent: ${errorMessage(error)}`)
         })
-      } else if (!latest.current.busy) answer(current, action.callId, "Nothing is running.")
       // The stopped turn is what gets said, as every turn that ends is, so a stop is never said twice.
-      else latest.current.onStop().then(
+      } else latest.current.onStop().then(
         () => answer(current, action.callId, "The stop was sent.", false),
         error => answer(current, action.callId, `It was not stopped: ${errorMessage(error)}`))
     }
@@ -311,14 +310,9 @@ export function useTalk(options: TalkOptions) {
   React.useEffect(ask, [options.needsApproval])
   React.useEffect(() => () => end(), [end])
 
-  // The session's own run takes over from the request that started it.
-  React.useEffect(() => {
-    if (options.busy) setState(now => now.sent ? { ...now, sent: false } : now)
-  }, [options.busy])
-
-  const { sent, silent, ...shown } = state
+  const { sending, silent, ...shown } = state
   return {
-    ...shown, working: sent || options.busy, on: state.phase !== "off", orb, start: () => void start(), end: () => end(), mute,
+    ...shown, working: sending > 0 || options.busy, on: state.phase !== "off", orb, start: () => void start(), end: () => end(), mute,
     error: silent ? "Your browser blocked the sound. End the call and start it again." : state.error,
   }
 }
