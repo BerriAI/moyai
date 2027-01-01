@@ -42,7 +42,9 @@ export function $appendText(text: string) {
     selection runs from `anchor` to `focus`, the end that moves when it is extended, so one made backward stays so. */
 export function $selectDraft(anchor: number, focus: number) {
   const blocks = $getRoot().getChildren()
-  const point = (offset: number) => {
+  // A mention is one unit in the editor and several letters in a plain box. A selection that begins inside one
+  // takes it in from its start, and anything else inside one lands after it.
+  const point = (offset: number, opens = false) => {
     let at = 0
     for (const [index, block] of blocks.entries()) {
       // Blocks are a line apart in the text.
@@ -53,13 +55,13 @@ export function $selectDraft(anchor: number, focus: number) {
         const length = node.getTextContent().length
         if ($isTextNode(node) && offset <= at + length) return { key: node.getKey(), offset: Math.max(0, offset - at), type: "text" as const }
         // A line break or a mention is one unit, so the caret goes before it or after it.
-        if (offset <= at) return { key: block.getKey(), offset: position, type: "element" as const }
+        if (offset <= at || (opens && !$isTextNode(node) && offset < at + length)) return { key: block.getKey(), offset: position, type: "element" as const }
         at += length
       }
       if (offset <= at || index === blocks.length - 1) return { key: block.getKey(), offset: nodes.length, type: "element" as const }
     }
   }
-  const from = point(anchor), to = point(focus)
+  const from = point(anchor, anchor < focus), to = point(focus, focus < anchor)
   if (!from || !to) return void $getRoot().selectEnd()
   const selection = $createRangeSelection()
   selection.anchor.set(from.key, from.offset, from.type)

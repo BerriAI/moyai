@@ -2390,6 +2390,19 @@ test("a composition still under way when its box is left is not cut by the menti
   assert.equal(v.form().querySelector<HTMLElement>("[contenteditable]")?.textContent, "say 日本")
 })
 
+test("a composition that changes nothing in the plain box leaves the draft's mentions alone", async t => {
+  const v = await mentionScenario(t)
+  const draft = new ComposerDraft()
+  const held = { text: "ask @github now", mentions: [{ kind: "connector" as const, name: "github", start: 4 }] }
+  draft.setMessage(held)
+  await v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft })
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionstart", { bubbles: true })) })
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionend", { bubbles: true, data: "" })) })
+  assert.deepEqual(draft.get().message, held)
+})
+
 test("a mention editor does not take focus from a box that was left before it arrived", async t => {
   const v = await mentionScenario(t)
   await v.render(false, v.a, [], undefined, [], v.mentions)

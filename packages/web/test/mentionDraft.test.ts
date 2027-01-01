@@ -63,4 +63,10 @@ test("a caret or selection from a plain box lands at the same place in the edito
   assert.equal(typed(mentioned, 4), "ask |@github now")
   assert.equal(typed(mentioned, 11), "ask @github| now")
   assert.equal(typed(mentioned, 13), "ask @github n|ow")
+  assert.equal(typed(mentioned, 7), "ask @github| now")
+  // A plain box shows a mention as letters, so a selection can begin or end among them. It takes the whole mention.
+  assert.equal(typed(mentioned, 6, 13), "ask |ow")
+  assert.equal(typed(mentioned, 13, 6), "ask |ow")
+  assert.equal(typed(mentioned, 5, 8), "ask | now")
+  assert.equal(typed(mentioned, 2, 8), "as| now")
 })

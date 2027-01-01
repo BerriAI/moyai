@@ -576,8 +576,10 @@ export function SessionView({
       onChange={e => composerDraft.setMessage({ text: e.target.value, mentions: [] })}
       onCompositionStart={() => setComposingText(true)}
       onCompositionEnd={e => {
-        // Some browsers report the composed words only after this, which would be after the box is gone.
-        composerDraft.setMessage({ text: e.currentTarget.value, mentions: [] })
+        // Some browsers report the composed words only after this, which would be after the box is gone. A
+        // composition that changed nothing leaves the draft, and any mentions in it, as they are.
+        const text = e.currentTarget.value
+        if (text !== composerDraft.get().message.text) composerDraft.setMessage({ text, mentions: [] })
         setComposingText(false)
       }}
       onKeyDown={e => {
