@@ -53,7 +53,23 @@ import { ComposerBots, ComposerMenu } from "./ComposerMenu"
 import { HomeActivity } from "./HomeActivity"
 import { usePhone } from "../phone"
 
-const PromptInput = React.lazy(() => import("./PromptInput"))
+let promptInput: Promise<typeof import("./PromptInput")> | undefined
+/** Starts the mention editor's download, once. The page calls it as it opens, so the code is not first asked for
+    when a session has loaded. A failed download is not kept, so a composer drawn later asks again. */
+export const loadPromptInput = () => promptInput ??= import("./PromptInput").catch(error => {
+  promptInput = undefined
+  throw error
+})
+const PromptInput = React.lazy(loadPromptInput)
+
+/** The mention editor's code arrives after the page. React draws a late arrival only once every transition has
+    finished, and a long history is drawn as a series of them. This draws the editor, or reports that its code
+    could not be loaded, as soon as that is known. */
+function EditorBoundary({ fallback, children }: { fallback: React.ReactNode; children: React.ReactNode }) {
+  const [, arrived] = React.useReducer((count: number) => count + 1, 0)
+  React.useEffect(() => { void loadPromptInput().then(arrived, arrived) }, [])
+  return <React.Suspense fallback={fallback}>{children}</React.Suspense>
+}
 
 /** The form being written in. A phone composer rests on one line until it is tapped, and again after a tap elsewhere.
     Focus alone can't decide: iOS moves it away as soon as a button in the composer is tapped. */
@@ -295,6 +311,12 @@ export function SessionView({
     setTabs(current => current.some(open => tabKey(open) === tabKey(tab)) ? current : [...current, tab])
     setActiveTab(tabKey(tab))
   }
+  const openArtifact = (id: string) => { selectPanel(null); setArtifact(id) }
+  // The transcript is given the same two functions for as long as it is open, so typing does not redraw it.
+  const transcriptActions = React.useRef({ selectTab, openArtifact })
+  React.useLayoutEffect(() => { transcriptActions.current = { selectTab, openArtifact } })
+  const openTranscriptTab = React.useCallback((tab: ArtifactTab, opener: HTMLElement) => transcriptActions.current.selectTab(tab, opener), [])
+  const openTranscriptArtifact = React.useCallback((id: string) => transcriptActions.current.openArtifact(id), [])
   const closeFiles = () => {
     selectPanel(null)
     const opener = panelOpener.current
@@ -490,10 +512,10 @@ export function SessionView({
   const placeholder = !session ? "Describe a task or ask a question…"
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
   const input = mentionsEnabled ? (
-    <React.Suspense fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
+    <EditorBoundary fallback={<textarea aria-label={label} placeholder={placeholder} disabled />}>
       <PromptInput ref={setEditor} botId={session?.botId ?? undefined} value={draft} placement={session ? "top" : "bottom"} onChange={composerDraft.setMessage} onSend={() => void submit()}
         pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
-    </React.Suspense>
+    </EditorBoundary>
   ) : (
     <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session ? 1 : 4}
       onChange={e => composerDraft.setMessage({ text: e.target.value, mentions: [] })}
@@ -725,8 +747,8 @@ export function SessionView({
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
                 onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow}
-                onOpenTab={selectTab} openArtifact={artifact}
-                onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} bot={botChat.bot} yoloAllowed={yoloAllowed} />}
+                onOpenTab={openTranscriptTab} openArtifact={artifact}
+                onOpenArtifact={openTranscriptArtifact} bot={botChat.bot} yoloAllowed={yoloAllowed} />}
           <div className="composer-wrap">
             {backlogDraft && <section className="backlog-draft" aria-label="Saved draft">
               <div className="backlog-draft-header">

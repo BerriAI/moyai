@@ -63,7 +63,7 @@ button.bot-connector-heading:hover:not(:disabled), .bot-connector-heading[aria-e
 @media (max-width: 900px) {
   /* Too narrow for both, so the outcome takes the chat's place until it is closed. */
   .workspace:has(.bot-work-panel) { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
-  .workspace:has(.bot-work-panel) > .chat { display: none; }
+  .chat:has(~ .bot-work-panel) { display: none; }
   .bot-work-panel { border-left: 0; }
 }
 .bot-identity { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 16px; }

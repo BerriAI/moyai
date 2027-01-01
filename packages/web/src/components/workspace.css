@@ -113,7 +113,7 @@
 
 @container conversation (width < 740px) {
   .workspace-panel { border: 0; }
-  .workspace:has(> .workspace-panel, > .artifact-panel-slot:not([hidden])) .chat, .workspace-panel .workspace-expand { display: none; }
+  .chat:has(~ .workspace-panel, ~ .artifact-panel-slot:not([hidden])), .workspace-panel .workspace-expand { display: none; }
 }
 @media (pointer: coarse), (max-width: 720px) {
   .workspace-toolbar { padding-block: 0; }

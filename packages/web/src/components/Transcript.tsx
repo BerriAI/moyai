@@ -161,7 +161,8 @@ interface TranscriptProps {
   bot?: Bot
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, yoloAllowed = true }: TranscriptProps) {
+// Drawn again only when what it shows changes. The composer beside it changes on every key.
+export const Transcript = React.memo(function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, yoloAllowed = true }: TranscriptProps) {
   const { items, lastUserMessageId } = timeline
   const shared = Boolean(session.sharedBy) || hasOtherSpeakers(items)
   // Other people in the chat already get names of their own.
@@ -343,4 +344,4 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     </div>
     {showJump && <button className="jump-to-latest" onClick={jump} aria-label="Jump to latest message"><ArrowDown size={16} /></button>}
   </div>
-}
+})

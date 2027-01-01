@@ -55,6 +55,11 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
 - A finished reply is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer replies have taken its place.
 
+## Writing a message
+
+- Typing, tapping the message box or adding a line to it redraws and restyles the message box only, never the conversation above it.
+- The message box takes typing as soon as its code has loaded, while earlier history is still being drawn. With skills on, a page that opens on a session asks for that code at once, not when the session has loaded.
+
 ## Navigation
 
 - The URL is the single source of truth for navigation (active tab, session, and settings section); never mirror route state in React `useState` or hand-roll `window.history` sync.

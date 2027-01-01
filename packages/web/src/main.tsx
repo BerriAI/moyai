@@ -26,7 +26,7 @@ import { Customizations } from "./components/Customizations"
 import { SkillsPanel } from "./components/Skills"
 import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
-import { SessionView } from "./components/SessionView"
+import { loadPromptInput, SessionView } from "./components/SessionView"
 import type { IncognitoMode } from "./components/Incognito"
 import { useComposerDrafts } from "./components/composerDraft"
 import { activeOrQueuedRunId } from "./components/composerState"
@@ -133,6 +133,11 @@ function App({ account, onAccountChange }: {
   const activeSessionId = route.tab === "sessions" ? route.sessionId : retainedSessionId
   const activeSessionIdRef = React.useRef(activeSessionId)
   const composerDrafts = useComposerDrafts()
+  // A composer with skills needs the mention editor, so a page that opens on a session asks for its code along
+  // with the session. It asks once: a later visit to this tab leaves a failed download to the composer itself.
+  React.useEffect(() => {
+    if (account?.skillsEnabled && routeRef.current.tab === "sessions") void loadPromptInput().catch(() => {})
+  }, [account?.skillsEnabled])
   const creationGeneration = React.useRef(0)
   // Counts the times the person left a composer, so a send can tell whether they are still there.
   const composerExits = React.useRef(0)

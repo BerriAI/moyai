@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readdirSync, readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
@@ -47,7 +48,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   window.HTMLElement.prototype.scrollIntoView = () => {}
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   cleanup.push(() => server.close())
-  const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  const { SessionView, loadPromptInput } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
   const { BotsHome, BotSidebar } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
@@ -74,8 +75,8 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   }
   let mode: "visible" | "hidden" = "visible"
   const show = (next: typeof mode) => { mode = next }
-  const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, sessions: Session[] = [],
-    overrides?: Partial<React.ComponentProps<typeof SessionView>>) => act(() => root.render(React.createElement(AccountQueries, null,
+  const page = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, sessions: Session[] = [],
+    overrides?: Partial<React.ComponentProps<typeof SessionView>>) => React.createElement(AccountQueries, null,
     React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(React.Activity, { mode, children: React.createElement(SessionView, {
       key: session?.id, composerDraft: draftFor(session?.id),
       session, sessions, timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
@@ -88,7 +89,10 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
       onDecideApproval: async () => {},
       ...overrides,
     }) })),
-  )))
+  )
+  const render = (...args: Parameters<typeof page>) => act(() => root.render(page(...args)))
+  /** Draws without waiting for React to settle, so a test can watch the order in which things appear. */
+  const renderLive = (...args: Parameters<typeof page>) => root.render(page(...args))
   const form = () => container.querySelector("form.composer")!
   const renderBots = (props: Partial<React.ComponentProps<typeof BotsHome>> = {}) => act(async () => root.render(React.createElement(AccountQueries, null, React.createElement(MemoryRouter, null,
     React.createElement(BotsHome, { accountId: "alex", sessions: [], toolsEnabled: true, onOpenSession: noop, ...props })))))
@@ -172,7 +176,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
       ...props,
     }))))
   }
-  return { show, window, container, form, render, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
+  return { show, window, container, form, render, renderLive, loadPromptInput, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -584,6 +588,101 @@ test("opening a long conversation parses each finished reply once, reopening par
   await open([...events, event(events.length, "assistant_delta", "Writing [a capture](sandbox:/workspace/new.png) and more")], second)
   assert.equal(parses, replies + 2)
   await act(async () => second.unmount())
+})
+
+test("typing in the composer does not draw the conversation again", async t => {
+  const { window, container, form, render, createSessionTimeline } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "typing", userId: "alex", title: "Typing", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const sent = (seq: number): SessionEvent => ({
+    id: `sent-${seq}`, sessionId: session.id, runId: `run-${seq}`, seq, createdAt: now, kind: "user_message", payload: { text: `Message ${seq}.` } })
+  // The conversation looks every sent message up in this list each time it is drawn, so the lookups count its draws.
+  let draws = 0
+  class Runs extends Array<{ id: string }> {
+    findIndex(...args: Parameters<Array<{ id: string }>["findIndex"]>) { draws++; return super.findIndex(...args) }
+  }
+  const followUpRuns = Runs.from([{ id: "another-run" }])
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline([sent(1)]).snapshot(), followUpRuns })
+  assert.ok(draws > 0)
+  const drawn = draws
+  const input = form().querySelector("textarea")!
+  for (const value of ["h", "hi", "hi\nthere"]) await act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, value)
+    input.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  assert.equal(input.value, "hi\nthere")
+  assert.ok(!form().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled)
+  assert.equal(draws, drawn)
+  // A new message still reaches it.
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline([sent(1), sent(2)]).snapshot(), followUpRuns })
+  assert.ok(draws > drawn)
+  assert.equal(container.querySelectorAll(".transcript .user-message").length, 2)
+})
+
+test("a change inside the composer restyles the composer, not the whole conversation", () => {
+  // Chrome restyles everything under an element whose :has() is followed by more of the selector, each time something
+  // under it is added, removed or focused. These elements hold the conversation, so a new line in the composer or a
+  // tap on it would restyle every message.
+  const holders = /\.(?:app|main|conversation|workspace|chat|transcript-wrap|transcript|transcript-body)(?![\w-])/g
+  const source = new URL("../src/", import.meta.url)
+  const found: string[] = []
+  for (const file of readdirSync(source, { recursive: true, encoding: "utf8" }).filter(name => name.endsWith(".css"))) {
+    const css = readFileSync(new URL(file, source), "utf8").replace(/\/\*[^]*?\*\//g, "")
+    for (const { index } of css.matchAll(holders)) {
+      // Walk to the end of this compound selector, then see whether the selector goes on.
+      let end = index, depth = 0
+      for (; end < css.length; end++) {
+        if ("([".includes(css[end])) depth++
+        else if (")]".includes(css[end]) && !depth--) break
+        else if (!depth && /[\s,{>~+]/.test(css[end])) break
+      }
+      const rest = css.slice(end, css.indexOf("{", end)).trimStart()
+      if (css.slice(index, end).includes(":has(") && rest && !/^[,)]/.test(rest)) found.push(`${file}: ${css.slice(index, css.indexOf("{", end)).trim()}`)
+    }
+  }
+  assert.deepEqual(found, [])
+})
+
+test("the mention editor can be typed in as soon as its code is here, while earlier history is still being drawn", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [] }))
+  const { window, container, renderLive, loadPromptInput, createSessionTimeline } = await sessionView(t)
+  // Lexical's development build refuses nodes without JSON import, which the composer never uses.
+  const mode = process.env.NODE_ENV
+  process.env.NODE_ENV = "production"
+  await loadPromptInput().finally(() => {
+    if (mode === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = mode
+  })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "long-history", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 240 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  const messages = () => container.querySelectorAll(".transcript .message").length
+  const editable = () => container.querySelector('.composer [contenteditable="true"]')
+  let drawnWhenEditable: number | undefined
+  const observer = new window.MutationObserver(() => { if (editable()) drawnWhenEditable ??= messages() })
+  observer.observe(container, { childList: true, subtree: true, attributes: true })
+  // Outside act, React keeps its own order: urgent work first, then the steps of history.
+  const settle = (on: boolean) => Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { configurable: true, value: on })
+  settle(false)
+  try {
+    renderLive(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot(), mentionsEnabled: true })
+    for (let waited = 0; messages() < events.length || !editable(); waited += 10) {
+      assert.ok(waited < 20_000, `only ${messages()} messages drawn, editor ${editable() ? "ready" : "missing"}`)
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+  } finally {
+    observer.disconnect()
+    settle(true)
+  }
+  assert.ok(drawnWhenEditable! < events.length / 2, `the editor waited for ${drawnWhenEditable} of ${events.length} messages`)
 })
 
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {

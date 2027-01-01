@@ -52,7 +52,7 @@
 .computer-captures :is(img, video) { max-height: 78dvh; max-width: 92vw; }
 @container conversation (width < 780px) {
   .computer-panel { border: 0; }
-  .workspace:has(.computer-panel) .chat, .computer-panel .computer-expand { display: none; }
+  .chat:has(~ .computer-panel), .computer-panel .computer-expand { display: none; }
 }
 @media (pointer: coarse), (max-width: 720px) {
   .computer-toolbar { padding-block: 0; }
