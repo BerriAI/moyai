@@ -1,14 +1,20 @@
 import assert from "node:assert/strict"
-import { existsSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
-import { afterEach, describe, it } from "node:test"
+import { existsSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { join, sep } from "node:path"
+import { afterEach, beforeEach, describe, it } from "node:test"
 import { GitPluginLoader } from "./git-plugin-loader.js"
 import { commitFiles, GOOD_ENTRY, makePluginRepo, makeTempDir, pluginManifest, removeTempDirs } from "./moyai-plugin-repo.fixture.js"
 
 afterEach(removeTempDirs)
 
 describe("GitPluginLoader.loadMoyaiPlugin", () => {
-  const loader = new GitPluginLoader()
+  // Each test gets its own folder for checkouts, so it can see exactly what the loader left behind.
+  let tempRoot = ""
+  let loader = new GitPluginLoader()
+  beforeEach(() => {
+    tempRoot = makeTempDir("moyai-plugin-checkouts-")
+    loader = new GitPluginLoader({ tempRoot })
+  })
 
   it("reads moyai-plugin.yaml from a Git URL and removes the checkout", async () => {
     const repo = makePluginRepo({ "moyai-plugin.yaml": pluginManifest("prompt-check"), "index.mjs": GOOD_ENTRY })
@@ -21,6 +27,7 @@ describe("GitPluginLoader.loadMoyaiPlugin", () => {
     assert.equal(loaded.manifest.entry, "index.mjs")
     assert.equal(loaded.checkoutDir, null)
     assert.equal(loaded.entryPath, null)
+    assert.deepEqual(readdirSync(tempRoot), [])
   })
 
   it("keeps the checkout when asked, at a pinned commit and a subpath", async () => {
@@ -34,7 +41,10 @@ describe("GitPluginLoader.loadMoyaiPlugin", () => {
       assert.equal(loaded.commitSha, repo.sha)
       assert.equal(loaded.subpath, "plugins/one")
       assert.ok(loaded.checkoutDir && existsSync(loaded.checkoutDir))
+      assert.deepEqual(readdirSync(tempRoot).map(name => realpathSync(join(tempRoot, name))), [loaded.checkoutDir])
+      assert.equal(loaded.checkoutDir, realpathSync(loaded.checkoutDir))
       assert.equal(loaded.entryPath, join(loaded.checkoutDir, "plugins/one/dist/index.js"))
+      assert.ok(loaded.entryPath.startsWith(loaded.checkoutDir + sep))
     } finally {
       rmSync(loaded.checkoutDir!, { recursive: true, force: true })
     }
@@ -57,12 +67,15 @@ describe("GitPluginLoader.loadMoyaiPlugin", () => {
     const linked = makePluginRepo({ "moyai-plugin.yaml": pluginManifest("linked") })
     symlinkSync(join(outside, "evil.mjs"), join(linked.dir, "index.mjs"))
     commitFiles(linked.dir, {})
-    await assert.rejects(loader.loadMoyaiPlugin({ repoUrl: linked.url }), badRequest(/escapes the repository root/))
+    await assert.rejects(loader.loadMoyaiPlugin({ repoUrl: linked.url }, { keep: true }), badRequest(/escapes the repository root/))
+    // Every load above was refused with keep on, and none of them left its checkout behind.
+    assert.deepEqual(readdirSync(tempRoot), [])
   })
 
   it("names the plugin in a fetch failure and keeps the sandbox loader's wording", async () => {
     const gone = `file://${makeTempDir("moyai-plugin-gone-")}/nothing`
-    await assert.rejects(loader.loadMoyaiPlugin({ repoUrl: gone }), /^Error: Failed to fetch plugin repo: /)
+    await assert.rejects(loader.loadMoyaiPlugin({ repoUrl: gone }, { keep: true }), /^Error: Failed to fetch plugin repo: /)
     await assert.rejects(loader.load({ repoUrl: gone }), /^Error: Failed to fetch sandbox plugin repo: /)
+    assert.deepEqual(readdirSync(tempRoot), [])
   })
 })
