@@ -934,6 +934,71 @@ test("opening a long conversation parses each finished reply once, reopening par
   await act(async () => second.unmount())
 })
 
+test("a long conversation's history arrives in a few growing steps, and so does history that lands while it is open", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  // Steps are sized by how long the page took over the last one. The test owns the clock, so the sizes below hold
+  // wherever it runs: every reading is a thousandth of a millisecond after the last, until the test makes it more.
+  let clock = 0, pace = 0.001
+  t.mock.method(performance, "now", () => clock += pace)
+  const { createRoot } = await import("react-dom/client")
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "history-steps", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 300 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  // How many messages are drawn after each time React changes the page.
+  let counts: number[] = []
+  const show = (shown: SessionEvent[]) => act(async () => root.render(React.createElement(React.Profiler, {
+    id: "transcript", onRender: () => { counts.push(host.querySelectorAll(".transcript .message").length) },
+  }, React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(shown).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))))
+  const drawn = () => [...host.querySelectorAll(".transcript .message")].map(message => Number(message.textContent!.match(/Message (\d+)\./)![1]))
+  // How many messages each of those changes added, since the last look.
+  let seen = 0
+  const steps = () => {
+    const added = counts.map((count, at) => count - (at ? counts[at - 1] : seen)).filter(Boolean)
+    seen = counts.at(-1) ?? seen
+    counts = []
+    return added
+  }
+  // Opening with only the latest part of the conversation known, as before its earlier history has been read.
+  await show(events.slice(200))
+  assert.deepEqual(drawn(), events.slice(200).map((_, index) => index + 201))
+  // Three rows first, then six, then twice as many each time up to a ceiling: a hundred rows in six steps, not seventeen.
+  assert.deepEqual(steps(), [3, 6, 12, 24, 24, 24, 7])
+  // The earlier history lands above what is drawn. It joins the steps, so it never arrives as one block.
+  // The row that was first is gone from the longer history, as a prompt is when Slack's copy of it takes its place.
+  const longer = events.filter((_, index) => index !== 200)
+  await show(longer)
+  assert.deepEqual(drawn(), longer.map(event => Number(event.id.slice(6)) + 1))
+  const arrived = steps()
+  assert.equal(arrived.reduce((sum, added) => sum + added, 0), 199)
+  assert.ok(Math.max(...arrived) <= 24, `a step added ${Math.max(...arrived)} rows at once`)
+  // A few rows above are drawn at once: steps are for history, not for every message.
+  await show([...Array.from({ length: 4 }, (_, index): SessionEvent => ({ ...events[0], id: `before-${index}`, seq: 0, payload: { text: `Message ${index - 3}.` } })), ...longer])
+  assert.deepEqual(steps(), [4])
+  await act(async () => root.unmount())
+  // A page that takes twice the time allowed over every step gets no larger steps than the six rows it started with.
+  pace = 120
+  seen = 0
+  const slow = createRoot(host)
+  await act(async () => slow.render(React.createElement(React.Profiler, {
+    id: "transcript", onRender: () => { counts.push(host.querySelectorAll(".transcript .message").length) },
+  }, React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(events.slice(0, 40)).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))))
+  assert.deepEqual(steps(), [3, 6, 6, 6, 6, 6, 6, 1])
+  await act(async () => slow.unmount())
+})
+
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {
   const artifactId = crypto.randomUUID()
   t.mock.method(globalThis, "fetch", async (input: string) => input.endsWith("/api/artifacts/" + artifactId)

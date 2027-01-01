@@ -6,6 +6,7 @@ import { closeMicrophone, openMicrophone } from "./microphone"
 import type { SessionTimeline } from "./sessionTimeline"
 import { holdSpeech } from "./talkHold"
 import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, unheardTurns, type TalkPhase } from "./talkEvents"
+import { talkLive, talkOpening, talkUpdate, type TalkTold } from "./talkEvents"
 import "./talk.css"
 
 interface Call {
@@ -33,6 +34,8 @@ interface Call {
   open: number
   /** The newest finished turn already handed to the voice. */
   heard?: string
+  /** What the voice has been told, in silence, of the turn under way. */
+  told: TalkTold
   /** Requests said on Home that were not refused. The call carries over only into a session one of them starts. */
   starting: Array<{ callId: string; message: string }>
   /** Those words, while the call waits to see that the session it moved into opens with them. */
@@ -160,6 +163,21 @@ export function useTalk(options: TalkOptions) {
     ask()
   }
 
+  // Keeps the voice's picture of the session current without a word said, so it can answer "what are we working
+  // on?" itself. A call that joins a session is told where it stands. After that it hears of a turn that starts and,
+  // now and then, the step it is on. Returns how long until a step that was held back may be told.
+  const inform = (joining = false) => {
+    const current = call.current
+    const { sessionId, timeline, busy, needsApproval } = latest.current
+    if (!sessionId || current?.events.readyState !== "open" || current.claim !== undefined) return
+    const live = talkLive(timeline, busy, needsApproval)
+    const { told, note, wait } = talkUpdate(current.told, live, Date.now())
+    current.told = told
+    const text = joining ? talkOpening(live, latestAnswer(timeline.items)?.text) : note
+    if (text) tell(talkNote(text))
+    return wait
+  }
+
   const end = React.useCallback((error = "") => {
     const current = call.current
     if (!current) return
@@ -253,7 +271,7 @@ export function useTalk(options: TalkOptions) {
     // Made here, on the click, so the browser lets the orb's meter run.
     let meter: AudioContext | undefined
     try { meter = new AudioContext() } catch {}
-    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, starting: [], asked: false, replying: false, owed: false, muted: false, asking: new AbortController(), heard: finishedTurns(timeline.items).at(-1)?.id }
+    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, starting: [], asked: false, replying: false, owed: false, muted: false, asking: new AbortController(), heard: finishedTurns(timeline.items).at(-1)?.id, told: { at: 0, notes: 0 } }
     call.current = current
     // The call is live at once. The line opens underneath, and the wait is only named when it runs long.
     setState({ ...off, phase: "listening" })
@@ -349,32 +367,24 @@ export function useTalk(options: TalkOptions) {
         if (call.current !== current) return
         clearTimeout(current.slow)
         setState(now => ({ ...now, phase: "listening", up: true }))
-        // Enough to answer "where were we?" without asking the agent again.
-        const last = latestAnswer(timeline.items)
-        if (last) tell(talkNote(`The agent's latest answer in this session, for context. Do not read it out unless asked.\n\n${last.text.slice(0, 2000)}`))
-        // Whatever happened while the call was connecting comes first. Otherwise a few words show it can hear.
-        const greet = () => {
-          if (call.current !== current || current.replying || current.events.readyState !== "open") return
-          current.replying = true
-          current.events.send(JSON.stringify({ ...speak, response: { instructions: "Greet the person in three or four words so they know you can hear them." } }))
-        }
+        // The call carries on where the session is, so there is no greeting: the orb shows it can hear. Only news
+        // is spoken, which is whatever happened while the call was connecting.
+        inform(true)
         const hold = current.hold
         const [track] = current.mic?.getAudioTracks() ?? []
         // A line that comes up while the hold is being made gets the microphone at once, not when the hold is ready.
         if (making && track) void send(track).catch(() => {})
-        if (!hold) {
-          brief()
-          return greet()
-        }
-        // It lets go once its track is on the line, so the start of what it kept is not played to nobody. A hold
-        // that does not say whether anything was said is not waited for.
+        if (!hold) return brief()
+        // Someone who spoke before the line was up is answered first, not told news over their own words. So no
+        // news is spoken until the hold has said whether they did. A hold that does not say is not waited for.
+        current.replying = true
+        // It lets go once its track is on the line, so the start of what it kept is not played to nobody.
         void sent.catch(() => {}).then(() => Promise.race([hold.release(), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 250))])).then(spoke => {
           if (call.current !== current) return
-          // Someone who has already spoken is answered first, not greeted or told news over their own words. The
-          // news waits for that answer as it does for any reply. If no answer starts, it is said anyway.
-          if (spoke && !current.replying) {
-            current.replying = current.unanswered = true
-            // The wait for an answer is counted from the last of their words, which the hold is still sending.
+          if (spoke) {
+            // The news waits for the answer to what they said, as it does for any reply. The wait is counted from
+            // the last of their words, which the hold is still sending. If no answer starts, it is said anyway.
+            current.unanswered = true
             void hold.live.then(() => {
               if (call.current !== current || !current.unanswered) return
               current.due = window.setTimeout(() => {
@@ -383,9 +393,8 @@ export function useTalk(options: TalkOptions) {
                 flush(current)
               }, 5000)
             })
-          }
+          } else current.replying = false
           brief()
-          if (!spoke) greet()
         })
       }
       await peer.setLocalDescription(await peer.createOffer())
@@ -438,6 +447,13 @@ export function useTalk(options: TalkOptions) {
   React.useEffect(report, [ended])
 
   React.useEffect(ask, [options.needsApproval])
+  // After the effects above, so nothing about a session reaches a call that is not yet known to belong to it.
+  React.useEffect(() => {
+    const wait = inform()
+    if (wait === undefined) return
+    const timer = setTimeout(inform, wait)
+    return () => clearTimeout(timer)
+  }, [options.sessionId, options.timeline, options.busy, options.needsApproval])
   React.useEffect(() => () => end(), [end])
 
   const { sending, silent, ...shown } = state

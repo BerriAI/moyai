@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
-import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, refreshSessionSnapshot, SessionTranscriptCache } from "../src/sessionTranscript"
+import { applySavedChange, applySessionRevision, applySubmittedRun, coalesceSessionRefresh, fromSlack, initializeSessionChoice, keepSessionChoice, messageModel, openCreatedSession, openSessionTranscript, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache } from "../src/sessionTranscript"
 import { slackTimeline } from "../src/components/slackTimeline"
 import { selectCompactionStartedAt, type SessionTimeline } from "../src/components/sessionTimeline"
 import { computeFollowUpRuns } from "../src/sessionQueue"
@@ -40,8 +40,8 @@ function harness(server: Record<string, SessionEvent[]>, onEvent?: (event: Sessi
   let nextFrame = 1
   let gate: Promise<void> | undefined
 
-  const open = (id: string, cache: SessionTranscriptCache, initial?: Detail, onLoaded?: (detail: Detail) => void) => openSessionTranscript<Detail>({
-    id, cache, initial, revision,
+  const open = (id: string, cache: SessionTranscriptCache, initial?: Detail, onLoaded?: (detail: Detail) => void, onRemembered?: () => boolean | Promise<void>) => openSessionTranscript<Detail>({
+    id, cache, initial, revision, onRemembered,
     getSession: async (sessionId, metadataOnly) => {
       requests.push({ id: sessionId, metadataOnly })
       await gate
@@ -702,4 +702,227 @@ test("closing cancels a pending frame, and a closed view ignores late events", a
   assert.deepEqual(cache.take("A")?.map(e => e.seq), [1, 2])
   view.reconnect()
   assert.equal(h.subscriptions.length, 1)
+})
+
+test("a remembered transcript draws before its metadata arrives and is not drawn again", async () => {
+  const cache = new SessionTranscriptCache()
+  const server = { A: [message("A", 1), message("A", 2)] }
+  const h = harness(server)
+  const first = h.open("A", cache)
+  await settle()
+  first.close()
+  h.log.length = 0
+  const release = h.hold()
+  const asked: string[] = []
+  const view = h.open("A", cache, undefined, undefined, () => { asked.push(h.log.join()); return true })
+  // The caller's view of the events is handed over right after opening, as App's effect does.
+  view.present(events => events.filter(event => event.seq > 1))
+  await settle()
+  assert.deepEqual(h.requests.at(-1), { id: "A", metadataOnly: true })
+  assert.deepEqual(h.log, ["subscribe:A:2"], "the stream opens alongside the metadata request, and the frame that answers the tap comes first")
+  h.flushFrames()
+  assert.deepEqual(asked, ["subscribe:A:2"], "asked once, before anything was drawn")
+  assert.deepEqual(h.log, ["subscribe:A:2", "timeline:1"], "drawn with the caller's view while the metadata request is still out")
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-2"])
+  server.A.push(message("A", 3))
+  h.replay(h.subscriptions.at(-1)!)
+  h.flushFrames()
+  assert.deepEqual(h.accepted, [], "what the stream delivers waits for the metadata")
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-2"])
+  release()
+  await settle()
+  assert.deepEqual(h.log, ["subscribe:A:2", "timeline:1", "loaded:A"], "the metadata applies without a second draw or stream")
+  assert.deepEqual(h.accepted, [3], "then the kept event arrives")
+  h.flushFrames()
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-2", "A-3"], "the stream continues the transcript drawn early")
+  view.reconnect()
+  assert.deepEqual(h.log.slice(-2), ["reconnect", "subscribe:A:3"])
+  view.present(undefined)
+  assert.deepEqual(texts(h.timelines.at(-1)!), ["A-1", "A-2", "A-3"], "a changed view still redraws it")
+  view.close()
+  assert.deepEqual(cache.take("A")?.map(event => event.seq), [1, 2, 3])
+})
+
+test("metadata that arrives during an early draw is kept back until the draw is on screen", async () => {
+  const cache = new SessionTranscriptCache()
+  const h = harness({ A: [message("A", 1)] })
+  const first = h.open("A", cache)
+  await settle()
+  first.close()
+  h.log.length = 0
+  let painted!: () => void
+  const view = h.open("A", cache, undefined, undefined, () => new Promise<void>(resolve => { painted = resolve }))
+  h.flushFrames()
+  await settle()
+  assert.deepEqual(h.log, ["subscribe:A:1", "timeline:1"], "the answer is in, and the draw has not reached the screen yet")
+  painted()
+  await settle()
+  assert.deepEqual(h.log, ["subscribe:A:1", "timeline:1", "loaded:A"])
+  view.close()
+
+  // Leaving before the draw reaches the screen applies nothing afterwards.
+  h.log.length = 0
+  const left = h.open("A", cache, undefined, undefined, () => new Promise<void>(resolve => { painted = resolve }))
+  h.flushFrames()
+  await settle()
+  left.close()
+  assert.equal(h.subscriptions.at(-1)!.closed, true)
+  painted()
+  await settle()
+  assert.deepEqual(h.log, ["subscribe:A:1", "timeline:1"])
+})
+
+test("a remembered transcript waits for its metadata when the view cannot show the session yet", async () => {
+  const cache = new SessionTranscriptCache()
+  const h = harness({ A: [message("A", 1)] })
+  const first = h.open("A", cache)
+  await settle()
+  first.close()
+  h.log.length = 0
+  const release = h.hold()
+  let asked = 0
+  const waiting = h.open("A", cache, undefined, undefined, () => { asked++; return false })
+  h.flushFrames()
+  await settle()
+  assert.equal(asked, 1)
+  assert.deepEqual(h.log, ["subscribe:A:1"], "nothing is drawn before the metadata")
+  h.replay(h.subscriptions.at(-1)!, message("A", 2))
+  assert.deepEqual(h.accepted, [], "and what the stream delivers waits for it too")
+  release()
+  await settle()
+  assert.deepEqual(h.log, ["subscribe:A:1", "loaded:A", "timeline:1"])
+  assert.deepEqual(h.accepted, [2])
+  waiting.close()
+
+  // Metadata that is back before the frame draws the transcript itself, and the frame then asks nothing.
+  h.log.length = 0
+  const quick = h.open("A", cache, undefined, undefined, () => { asked++; return true })
+  await settle()
+  h.flushFrames()
+  assert.equal(asked, 1)
+  assert.deepEqual(h.log, ["subscribe:A:2", "loaded:A", "timeline:2"])
+  quick.close()
+
+  // A view closed before its frame is never asked, and its stream closes with it.
+  h.log.length = 0
+  h.open("A", cache, undefined, undefined, () => { asked++; return true }).close()
+  h.flushFrames()
+  await settle()
+  assert.equal(asked, 1)
+  assert.deepEqual(h.log, ["subscribe:A:2"])
+  assert.equal(h.subscriptions.at(-1)!.closed, true)
+
+  // A first visit and a just-created session are never asked either, and their stream follows the load.
+  h.log.length = 0
+  h.open("B", new SessionTranscriptCache(), { session: { id: "B" }, events: [message("B", 1)], runs: [], approvals: [] }, undefined, () => { asked++; return true })
+  h.flushFrames()
+  await settle()
+  assert.equal(asked, 1)
+  assert.deepEqual(h.log, ["loaded:B", "timeline:1", "subscribe:B:1"])
+})
+
+test("a stream opened ahead of metadata that fails to load is closed", async () => {
+  const cache = new SessionTranscriptCache()
+  cache.remember("A", [message("A", 1)])
+  const closed: boolean[] = []
+  const errors: string[] = []
+  openSessionTranscript<Detail>({
+    id: "A", cache, revision: { issued: { current: 0 }, applied: { current: 0 } },
+    getSession: async () => { throw new Error("offline") },
+    subscribe: () => { closed.push(false); return () => { closed[closed.length - 1] = true } },
+    requestFrame: () => 1, cancelFrame: () => {},
+    onLoaded: () => {}, onRemembered: () => true, onTimeline: () => {}, onEvent: () => {},
+    onError: error => { errors.push(error.message) },
+  })
+  await settle()
+  assert.deepEqual(errors, ["offline"])
+  assert.deepEqual(closed, [true])
+})
+
+test("a load that fails before the frame is not followed by an early draw", async () => {
+  const cache = new SessionTranscriptCache()
+  cache.remember("A", [message("A", 1)])
+  const frames: (() => void)[] = []
+  const log: string[] = []
+  openSessionTranscript<Detail>({
+    id: "A", cache, revision: { issued: { current: 0 }, applied: { current: 0 } },
+    getSession: async () => { throw new Error("offline") },
+    subscribe: () => () => {},
+    requestFrame: callback => frames.push(callback), cancelFrame: () => {},
+    onLoaded: () => {}, onRemembered: () => { log.push("asked"); return true }, onTimeline: () => { log.push("timeline") }, onEvent: () => {},
+    onError: error => { log.push(error.message) },
+  })
+  await settle()
+  for (const frame of frames) frame()
+  assert.deepEqual(log, ["offline"])
+})
+
+test("a model picked on a session shown early survives its metadata, and the metadata otherwise makes the first choice", () => {
+  const row = { id: "A", harnessId: "claude-code", modelId: "old" }
+  const detail = { id: "A", harnessId: "claude-code", modelId: "current" }
+  const choices: string[] = []
+  const choose = (choice: { modelId: string }) => { choices.push(choice.modelId) }
+
+  // Shown early from a row that is behind: the metadata corrects the model.
+  const untouched = { current: null as string | null }
+  initializeSessionChoice(untouched, detail, choose)
+  assert.deepEqual(choices, ["current"])
+
+  // A pick made before the metadata arrives stands, and later refreshes keep it too.
+  const picked = { current: null as string | null }
+  keepSessionChoice(picked, row)
+  initializeSessionChoice(picked, detail, choose)
+  assert.deepEqual(choices, ["current"])
+
+  // The metadata still wins when the harness changed elsewhere, and a loaded session's marker is left alone.
+  initializeSessionChoice(picked, { ...detail, harnessId: "codex", modelId: "other" }, choose)
+  assert.deepEqual(choices, ["current", "other"])
+  const loaded = { current: JSON.stringify(["A", "codex"]) }
+  keepSessionChoice(loaded, row)
+  assert.equal(loaded.current, JSON.stringify(["A", "codex"]))
+  keepSessionChoice(untouched, null)
+})
+
+test("only a person's own listed session is shown from the menu's row", () => {
+  const row = { id: "A", userId: "me", botId: null, isBotChat: false, status: "running" as const }
+  assert.equal(rememberedSessionRow([row], "A", "me", false), row)
+  assert.equal(rememberedSessionRow([row], "B", "me", false), undefined, "not listed")
+  assert.equal(rememberedSessionRow([row], "A", undefined, false), undefined, "signed out")
+  assert.equal(rememberedSessionRow([{ ...row, userId: "teammate" }], "A", "me", false), undefined, "shared by someone else")
+  assert.equal(rememberedSessionRow([{ ...row, botId: "bot-1" }], "A", "me", false), undefined, "a bot's session")
+  assert.equal(rememberedSessionRow([{ ...row, isBotChat: true }], "A", "me", false), undefined, "a bot chat")
+  assert.equal(rememberedSessionRow([{ ...row, status: "waiting_approval" as const }], "A", "me", false), undefined, "waiting on an approval")
+  assert.equal(rememberedSessionRow([row], "A", "me", true), undefined, "a Slack conversation")
+})
+
+test("remembered events say by themselves that a conversation is a Slack one", () => {
+  assert.equal(fromSlack([message("A", 1)]), false)
+  assert.equal(fromSlack([message("A", 1), { ...message("A", 2), payload: { text: "hi", source: { ts: "1.2" } } }]), true)
+  assert.equal(fromSlack([message("A", 1), { ...message("A", 2), kind: "conversation_changed", payload: { ts: "1.2" } }]), true)
+})
+
+test("a message names no model until the session shown early has its metadata or a pick made by hand", () => {
+  const shownEarly = { current: null as string | null }
+  assert.equal(messageModel(shownEarly, false, "row-model"), undefined, "the server keeps the session's own model")
+  keepSessionChoice(shownEarly, { id: "A", harnessId: "claude-code" })
+  assert.equal(messageModel(shownEarly, false, "picked"), "picked")
+  assert.equal(messageModel({ current: JSON.stringify(["A", "claude-code"]) }, undefined, "loaded"), "loaded")
+  assert.equal(messageModel({ current: JSON.stringify(["A", "claude-code"]) }, true, "bot"), undefined, "a bot chat never names one")
+})
+
+test("a level saved at a newer revision is not put back by a snapshot requested before it", () => {
+  const issued = { current: 3 }, applied = { current: 2 }
+  const load = issued.current
+  let effort = "low"
+  assert.equal(applySavedChange(() => true, issued, applied, () => { effort = "high" }), true)
+  applySessionRevision(load, applied, () => { effort = "low" })
+  assert.equal(effort, "high")
+
+  // A save that lands after its session was left does not make the open session's load stale.
+  const next = { issued: { current: 7 }, applied: { current: 6 } }
+  let loaded = false
+  assert.equal(applySavedChange(() => false, next.issued, next.applied, () => { effort = "other session" }), false)
+  applySessionRevision(7, next.applied, () => { loaded = true })
+  assert.equal(effort, "high")
+  assert.equal(loaded, true)
 })
