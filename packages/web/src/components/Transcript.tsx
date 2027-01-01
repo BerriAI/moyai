@@ -202,11 +202,18 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   }
 
   // Earlier history arriving above must not move what is being read, and not every browser holds the place itself.
-  // The place is where the view stood at the last draw or scroll, so a reply growing below in between does not count as history.
-  const place = React.useRef({ height: 0, top: 0 })
+  // The first row drawn so far marks the place: history lands above it and nothing else does, so however far
+  // it moved on screen is how far the view has to follow.
+  const body = React.useRef<HTMLDivElement>(null)
+  const place = React.useRef<{ row: Element; top: number }>(undefined)
+  const mark = () => {
+    const row = skipped ? body.current?.firstElementChild : undefined
+    place.current = row ? { row, top: row.getBoundingClientRect().top } : undefined
+  }
   React.useLayoutEffect(() => {
     const node = viewport.current
-    if (node && !follow.current) node.scrollTop = place.current.top + node.scrollHeight - place.current.height
+    const held = place.current
+    if (node && held?.row.isConnected && !follow.current) node.scrollTop += held.row.getBoundingClientRect().top - held.top
   }, [skipped])
 
   React.useLayoutEffect(() => {
@@ -215,10 +222,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     if (follow.current || sent) jump()
   }, [items, lastUserMessageId, approvals, running, skipped])
 
-  React.useLayoutEffect(() => {
-    const node = viewport.current
-    if (node && skipped) place.current = { height: node.scrollHeight, top: node.scrollTop }
-  })
+  React.useLayoutEffect(mark)
 
   // Modified clicks keep the browser's own behavior, such as opening a new tab.
   function followArtifact(event: React.MouseEvent<HTMLElement>) {
@@ -317,11 +321,11 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     <div className="transcript" role="region" aria-label="Conversation" tabIndex={0} ref={viewport}
       onScroll={event => {
         const node = event.currentTarget
-        place.current = { height: node.scrollHeight, top: node.scrollTop }
+        mark()
         follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
         setShowJump(!follow.current)
       }}>
-      <div className={shared ? "transcript-body shared-transcript" : headings ? "transcript-body bot-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
+      <div ref={body} className={shared ? "transcript-body shared-transcript" : headings ? "transcript-body bot-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
         {shown.map(renderRow)}

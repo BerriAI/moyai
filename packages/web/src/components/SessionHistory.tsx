@@ -760,7 +760,8 @@ function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProp
   }
   if (unlabeled) return <>{list([...pinned, ...recent], take([...pinned, ...recent]))}</>
   return <>{groups.map(([label, items]) => {
-    const drawn = take(items)
+    // The Archive draws nothing until it is opened, and then all of it, so it takes no share of the first screenful.
+    const drawn = label === "Archive" ? items.length : take(items)
     return <DayGroup label={label} count={items.length} key={label}>
       {/* Repeated runs only tuck away once they are history: what needs the user, is running or was pinned stays in view. */}
       {() => list(items, drawn, label !== "Recent" && label !== "Archive")}
