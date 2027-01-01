@@ -3,6 +3,7 @@ import { AudioLines, Mic, MicOff, X } from "lucide-react"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
 import type { SessionTimeline } from "./sessionTimeline"
+import { holdSpeech } from "./talkHold"
 import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, unheardTurns, type TalkPhase } from "./talkEvents"
 import "./talk.css"
 
@@ -11,6 +12,8 @@ interface Call {
   events: RTCDataChannel
   speaker: HTMLAudioElement
   mic?: MediaStream
+  /** Keeps what is said before the line is up, and sends it once it is. */
+  hold?: Awaited<ReturnType<typeof holdSpeech>>
   /** The voice, once the model sends it. */
   voice?: MediaStream
   meter?: AudioContext
@@ -42,8 +45,10 @@ const speak = { type: "response.create" }
 interface TalkState {
   /** A call is live from the tap. It is "connecting" only when the line is unusually slow to open. */
   phase: "off" | "connecting" | TalkPhase
-  /** The line to the model is up. Nothing said before that reaches it, so only then does it say it is listening. */
+  /** The line to the model is up. */
   up: boolean
+  /** What is said before the line is up is being kept for it, so it is already listening. */
+  kept: boolean
   /** True once the microphone is on the line, false when the browser gave none. The voice still reads answers aloud. */
   mic?: boolean
   muted: boolean
@@ -55,7 +60,7 @@ interface TalkState {
   error: string
 }
 
-const off: TalkState = { phase: "off", up: false, muted: false, sending: 0, silent: false, caption: "", error: "" }
+const off: TalkState = { phase: "off", up: false, kept: false, muted: false, sending: 0, silent: false, caption: "", error: "" }
 
 interface TalkOptions {
   /** The session being spoken with. None on Home, where the first request starts one. */
@@ -157,6 +162,7 @@ export function useTalk(options: TalkOptions) {
     if (current.frame) cancelAnimationFrame(current.frame)
     clearTimeout(current.slow)
     current.asking.abort()
+    try { current.hold?.close() } catch {}
     for (const track of current.mic?.getTracks() ?? []) track.stop()
     current.speaker.srcObject = null
     current.events.close()
@@ -255,9 +261,15 @@ export function useTalk(options: TalkOptions) {
         if (!track) return setState(now => ({ ...now, mic: false }))
         track.enabled = !current.muted
         try { follow(current) } catch {}
-        await line.sender.replaceTrack(track)
+        // Until the line is up nothing said would reach the model. It is kept, and sent once the line is there.
+        const hold = meter && current.events.readyState !== "open" ? await holdSpeech(meter, mic!) : undefined
+        if (call.current !== current) return hold?.close()
+        // The line came up meanwhile, so there is nothing to keep.
+        if (current.events.readyState === "open") hold?.close()
+        else current.hold = hold
+        await line.sender.replaceTrack(current.hold?.track ?? track)
         if (call.current !== current) return
-        setState(now => ({ ...now, mic: true }))
+        setState(now => ({ ...now, mic: true, kept: Boolean(current.hold) }))
         // Some browsers only play a voice that arrived before the microphone once there is one.
         if (speaker.srcObject) void speaker.play().then(() => {
           if (call.current === current) setState(now => ({ ...now, silent: false }))
@@ -297,10 +309,22 @@ export function useTalk(options: TalkOptions) {
         if (last) tell(talkNote(`The agent's latest answer in this session, for context. Do not read it out unless asked.\n\n${last.text.slice(0, 2000)}`))
         // Whatever happened while the call was connecting comes first. Otherwise a few words show it can hear.
         brief()
-        if (!current.replying) {
+        const greet = () => {
+          if (call.current !== current || current.replying || current.events.readyState !== "open") return
           current.replying = true
           current.events.send(JSON.stringify({ ...speak, response: { instructions: "Greet the person in three or four words so they know you can hear them." } }))
         }
+        const hold = current.hold
+        if (!hold) return greet()
+        // The microphone's own track takes over once everything kept has been sent.
+        void hold.live.then(() => {
+          const [track] = current.mic?.getAudioTracks() ?? []
+          if (call.current === current && track) void line.sender.replaceTrack(track).catch(() => {})
+          try { hold.close() } catch {}
+          current.hold = undefined
+        })
+        // Someone who has already spoken is answered, not greeted over. A hold that does not say is not waited for.
+        void Promise.race([hold.release(), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 250))]).then(spoke => { if (!spoke) greet() })
       }
       await peer.setLocalDescription(await peer.createOffer())
       const { sdp } = await api.talk(sessionId, peer.localDescription?.sdp ?? "", current.asking.signal)
@@ -379,7 +403,7 @@ const words = { connecting: "Connecting…", speaking: "Speaking", working: "Wor
 export function TalkStage({ talk, size }: { talk: Talk; size: "large" | "small" }) {
   if (!talk.on) return talk.error ? <p className="talk-failed" role="alert">{talk.error}</p> : null
   const word = talk.phase === "connecting" ? words.connecting : talk.phase === "speaking" ? words.speaking
-    : talk.up && talk.working ? words.working : talk.mic === false ? words.noMic : talk.muted ? words.muted : talk.up && talk.mic ? words.listening : "\u00a0"
+    : talk.up && talk.working ? words.working : talk.mic === false ? words.noMic : talk.muted ? words.muted : talk.mic && (talk.up || talk.kept) ? words.listening : "\u00a0"
   const line = talk.error || talk.caption
     || (talk.phase !== "connecting" && talk.mic === false ? "Allow the microphone to speak. Answers are still read aloud." : "")
   return (
