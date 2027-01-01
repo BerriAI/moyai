@@ -299,12 +299,12 @@ networkPolicy:
     acpPort: 8788
     # Cluster DNS pods that sandboxes may query on UDP/TCP 53. Set dns.enabled=false to omit the
     # rule, e.g. when DNS goes through a node-local cache that extraEgress allows instead.
+    # An empty selector uses the default shown beside it. The defaults live in the template, not
+    # here, so that a selector you set replaces the default instead of being merged with it.
     dns:
       enabled: true
-      namespaceSelector:
-        kubernetes.io/metadata.name: kube-system
-      podSelector:
-        k8s-app: kube-dns
+      namespaceSelector: {}  # default: kubernetes.io/metadata.name: kube-system
+      podSelector: {}        # default: k8s-app: kube-dns
     # Additional egress rules (NetworkPolicyEgressRule objects) for sandbox pods, e.g. the
     # gateway, git hosts, package mirrors and object storage. For example:
     #   - to:

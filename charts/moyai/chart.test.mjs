@@ -1034,6 +1034,16 @@ describe("Moyai Helm chart network policies", () => {
     assert.match(egress(extended), /- ports:\n\s+- port: 443\n\s+protocol: TCP\n\s+to:\n\s+- ipBlock:\n\s+cidr: 10\.0\.0\.0\/16/)
   })
 
+  it("replaces the default DNS selectors when an override uses a different label key", () => {
+    const [, sandbox] = policies([
+      ...enabled,
+      "networkPolicy.sandbox.dns.namespaceSelector.team=dns",
+      "networkPolicy.sandbox.dns.podSelector.app\\.kubernetes\\.io/name=coredns",
+    ])
+    assert.match(egress(sandbox), /namespaceSelector:\n\s+matchLabels:\n\s+team: dns\n\s+podSelector:\n\s+matchLabels:\n\s+app\.kubernetes\.io\/name: coredns\n\s+ports:/)
+    assert.doesNotMatch(egress(sandbox), /kube-dns|kube-system/)
+  })
+
   it("omits the DNS rule when dns.enabled is false", () => {
     const [, sandbox] = policies([...enabled, "networkPolicy.sandbox.dns.enabled=false"])
     assert.doesNotMatch(egress(sandbox), /port: 53/)
