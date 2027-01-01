@@ -3,6 +3,7 @@ import type { FastifyInstance } from "fastify"
 import { actingUser } from "../auth/auth.js"
 import type { Store } from "../db/store.js"
 import { outcomeStore } from "../plugins/outcomes/store.js"
+import { botStore } from "../plugins/bots/store.js"
 
 /**
  * The user's sessions that `caller` may find, read or message.
@@ -15,7 +16,7 @@ import { outcomeStore } from "../plugins/outcomes/store.js"
 export async function reachableSessions(store: Store, caller: Session, userId = caller.userId): Promise<Session[]> {
   const sessions = await store.listSessions(userId)
   if (!caller.unpersonalized && !sessions.some(session => session.incognito)) return sessions
-  const ownBot = caller.botId && (await store.getBot(caller.botId))?.incognito ? caller.botId : undefined
+  const ownBot = caller.botId && (await botStore(store).getBot(caller.botId))?.incognito ? caller.botId : undefined
   const byId = new Map(sessions.map(session => [session.id, session]))
   /** The session itself and everything that led to it. */
   const lineage = (session: Session) => {
@@ -50,7 +51,7 @@ export function canReachBot(caller: Pick<Session, "botId">, bot: Bot) {
 
 /** The incognito bots a session, or an agent acting as the owner, must not see or use. */
 export async function hiddenBots(store: Store, caller?: Pick<Session, "botId">): Promise<Set<string>> {
-  return new Set((await store.listBots()).filter(bot => bot.incognito && bot.id !== caller?.botId).map(bot => bot.id))
+  return new Set((await botStore(store).listBots()).filter(bot => bot.incognito && bot.id !== caller?.botId).map(bot => bot.id))
 }
 
 /**
@@ -68,7 +69,7 @@ export function registerIncognitoGuard(app: FastifyInstance, store: Store) {
     if (id && url.startsWith("/api/automations/:id")) bots.push((await store.getAutomation(id))?.botId)
     if (id && url.startsWith("/api/outcomes/:id")) bots.push((await outcomeStore(store).getOutcome(id))?.botId)
     for (const bot of bots) {
-      if (typeof bot === "string" && (await store.getBot(bot))?.incognito) return reply.status(404).send({ error: "Not found" })
+      if (typeof bot === "string" && (await botStore(store).getBot(bot))?.incognito) return reply.status(404).send({ error: "Not found" })
     }
     // A session can reach the incognito session that started it, so naming one as a parent would open it.
     for (const { parentSessionId } of named) {

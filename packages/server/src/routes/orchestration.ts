@@ -31,6 +31,7 @@ import { getActiveRecordingSpan } from "../telemetry.js"
 import { createAutomationInput, updateAutomationInput } from "./automation-inputs.js"
 import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
 import { outcomeStore } from "../plugins/outcomes/store.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const MAX_LIST_LIMIT = 50
 const DEFAULT_LIST_LIMIT = 20
@@ -716,7 +717,7 @@ export function registerOrchestration(
       let child: Session | undefined
       try {
         if (caller.botId) {
-          const bot = await store.getBot(caller.botId)
+          const bot = await botStore(store).getBot(caller.botId)
           if (!bot?.enabled || bot.ownerId !== caller.userId || !bot.maxChildSessions || run.operationKey.startsWith(taskFollowupPrefix)) {
             // Name the capability that is missing so the caller can pick the
             // allowed path instead of retrying the same denied call.
@@ -1182,7 +1183,7 @@ export function registerOrchestration(
       description: "List enabled Moyai bots and accessible AI Gateway agents.",
       inputSchema: {},
     }, async () => {
-      const bots = (await store.listBots())
+      const bots = (await botStore(store).listBots())
         .filter((bot) => bot.enabled && bot.ownerId === caller.userId && canReachBot(caller, bot) && seesBot(bot.id))
         .map((bot) => ({
           id: bot.id,
@@ -1237,7 +1238,7 @@ export function registerOrchestration(
           }, "orchestration.operation_failed")
         }
       }
-      const bot = await store.getBot(botId)
+      const bot = await botStore(store).getBot(botId)
       if (!bot?.enabled || bot.ownerId !== caller.userId || !canReachBot(caller, bot)) {
         return textResult({ error: "Bot not found or disabled." }, "orchestration.not_found_or_inaccessible")
       }
@@ -1457,7 +1458,7 @@ export function registerOrchestration(
             return invalidOutcomeInput(issue?.message ?? "Check the count.", issue?.path.join("."))
           }
           return outcomeTool(async () => {
-            const bot = await store.getBot(caller.botId!)
+            const bot = await botStore(store).getBot(caller.botId!)
             // Access can end while a turn runs, so check it now, in Slack by the same rules that let the message in.
             const allowed = !!bot?.enabled && (source?.kind === "slack" ? await slackAccess?.(caller, source) === true
               : await canUseBot(store, bot, caller.userId, caller.teamId))

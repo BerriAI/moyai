@@ -8,6 +8,7 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { equalSecret, hookVerificationRequired } from "./integrations.js"
 import { verifyDelegation, type DelegationAssertion } from "../gateway/a2a-gateway.js"
 import { botAgentCard, botCallbackKey } from "../gateway/agents.js"
+import { botStore } from "../plugins/bots/store.js"
 
 export { A2A_PROTOCOL_VERSION } from "../gateway/agents.js"
 
@@ -109,7 +110,7 @@ function authorize(config: AppConfig, request: FastifyRequest, reply: FastifyRep
 }
 
 async function enabledBot(store: Store, botId: string, userId?: string): Promise<Bot | null> {
-  const bot = await store.getBot(botId)
+  const bot = await botStore(store).getBot(botId)
   return bot?.enabled && !bot.incognito && bot.ownerId === userId ? bot : null
 }
 

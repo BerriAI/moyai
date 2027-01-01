@@ -92,7 +92,7 @@ import { canUseBot } from "./bot-access.js"
 import { knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt, knowledgeUnavailablePrompt } from "../routes/knowledge.js"
 import { readKnowledgeSkips, responsePreferencePrompt } from "../response-preferences.js"
 import { learnsFromTurn, voicePrompt } from "./voice.js"
-import { BotPolicy } from "./bot-policy.js"
+import { BotPolicy, botStore } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -1085,7 +1085,7 @@ export class SessionOrchestrator {
         } else if (params.isBotChat && params.botId) {
           const botId = params.botId
           session = await this.store.withTaskLock(botId, null, async tx => {
-            const bot = await tx.getBot(botId)
+            const bot = await botStore(tx).getBot(botId)
             if (!bot || !await canUseBot(tx, bot, params.userId, effectiveTeamId)) throw taskError(404, "Bot not found")
             if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
             // Checked under the lock that turning incognito on also takes. The kept chat can be incognito from an earlier setting.
@@ -1130,7 +1130,7 @@ export class SessionOrchestrator {
       params = { ...params, permissionMode: "ask" }
     }
     // Whatever an incognito chat or bot starts is incognito too, unless the caller already settled it.
-    if (parent?.incognito || (params.botId && (await store.getBot(params.botId))?.incognito)) {
+    if (parent?.incognito || (params.botId && (await botStore(store).getBot(params.botId))?.incognito)) {
       if (params.acting) throw taskError(404, "Session not found")
       params = { ...params, incognito: params.incognito ?? true }
     }
@@ -1189,7 +1189,7 @@ export class SessionOrchestrator {
   // first message goes through startTask under the same bot lock as immediate work.
   async prepareBotChild(parent: Session, bot: Bot, child: NonNullable<TaskRequest["child"]>, operationKey?: string) {
     return this.store.withTaskLock(bot.id, null, async tx => {
-      const current = await tx.getBot(bot.id)
+      const current = await botStore(tx).getBot(bot.id)
       if (current?.ownerId !== parent.userId) throw taskError(404, "Bot not found")
       if (!current?.enabled || !current.maxChildSessions || parent.botId !== bot.id) {
         throw taskError(409, "This bot cannot start background tasks.")
@@ -1391,7 +1391,7 @@ export class SessionOrchestrator {
     await assertHarnessEnabled(store, session.harnessId, this.harnessSubject(session), this.config)
     let modelId = params.modelId ?? session.modelId
     if (session.isBotChat && session.botId) {
-      const bot = await store.getBot(session.botId)
+      const bot = await botStore(store).getBot(session.botId)
       if (!bot || !await canUseBot(store, bot, session.userId, session.teamId)) throw taskError(404, "Bot not found")
       if (!bot?.enabled) throw taskError(409, "This bot is unavailable.")
       // A resumed native conversation stays with the harness that created it.
@@ -1494,7 +1494,7 @@ export class SessionOrchestrator {
     if (session?.taskKey && session.parentSessionId && session.botId && !session.automationId) {
       let initial = await this.store.findRunByOperationKey(session.id, session.taskKey)
       if (!initial) {
-        const bot = await this.store.getBot(session.botId)
+        const bot = await botStore(this.store).getBot(session.botId)
         if (!bot?.enabled) throw taskError(409, "Bot unavailable.")
         const { ownerDelegation, ...turn } = params
         const result = await this.startTask({
@@ -2167,7 +2167,7 @@ export class SessionOrchestrator {
 
   /** What a bot's turn is told about its outcome. Only its owner is asked to help choose one. */
   private async botOutcomePrompt(session: Session, run: Run, ownerChat: boolean) {
-    const bot = session.botId ? await this.store.getBot(session.botId) : null
+    const bot = session.botId ? await botStore(this.store).getBot(session.botId) : null
     if (!bot?.enabled) return
     const { any, outcome, metric } = await currentBotOutcome(this.store, bot)
     if (outcome) return bot.ownerId === session.userId ? outcomePrompt(outcome, metric) : sharedCountPrompt(metric)
@@ -4119,7 +4119,7 @@ export class SessionOrchestrator {
     if (parent.status === "checkpointing" || await store.hasUnfinishedRun(parent.id)) return
     const result = await store.pendingTaskFollowup(parent.id)
     if (!result) return
-    if (parent.isBotChat && parent.botId && !(await store.getBot(parent.botId))?.enabled) return
+    if (parent.isBotChat && parent.botId && !(await botStore(store).getBot(parent.botId))?.enabled) return
     const { operationKey, parentRunId, authorized } = result.followup as { operationKey: string; parentRunId?: string; authorized?: boolean }
     // The owner asked for this work in their own turn, so the result resumes it
     // with that turn's access, like a timer they set there. The result text is
@@ -4308,7 +4308,7 @@ export class SessionOrchestrator {
       if (current.userId !== params.userId || current.botId !== source.botId) throw taskError(404, "Session not found")
       await assertHarnessEnabled(store, harness.id, this.harnessSubject(current), this.config)
       if (!source.botId) return
-      const bot = await store.getBot(source.botId)
+      const bot = await botStore(store).getBot(source.botId)
       if (!bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
         throw taskError(404, "Bot not found")
       }

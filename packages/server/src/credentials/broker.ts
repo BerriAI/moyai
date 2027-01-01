@@ -13,6 +13,7 @@ import { humanRunPrincipal, inheritedTaskScope, runPrincipal, secretsBot } from 
 import { OnePasswordSecrets } from "./onepassword.js"
 import { botSecretsKey, SecretLists } from "./personal-secrets.js"
 import { SlackCredentials, type WorkspaceTools } from "./slack.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const fallbackRelaySecret = randomBytes(32).toString("base64url")
 
@@ -45,7 +46,7 @@ export class CredentialBroker {
   async submittedSecrets(run: Run) {
     const userId = humanRunPrincipal(run) ?? (run.initiatorSource === "automation" ? run.initiatorUserId : null)
     const session = await this.store.getSession(run.sessionId)
-    const bot = session?.botId ? await this.store.getBot(session.botId) : null
+    const bot = session?.botId ? await botStore(this.store).getBot(session.botId) : null
     return [
       ...(userId ? Object.values(await this.personalSecrets.read(userId)) : []),
       ...(bot && bot.ownerId === run.initiatorUserId ? Object.values(await this.botSecrets.read(bot.id)) : []),

@@ -1,6 +1,9 @@
 import { sharedBot, type Bot, type Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { canUseBot } from "./bot-access.js"
+import { botStore } from "../plugins/bots/store.js"
+// lifecycle.ts reaches bot storage through this file, which it already imports, so it stays under its size ceiling.
+export { botStore }
 
 /**
  * Where a bot session's authority comes from.
@@ -70,7 +73,7 @@ export class BotPolicy {
     if (!session.botId) return
     const isRoot = !session.isBotChat && !session.taskKey
     if (isRoot && (session.parentSessionId || session.automationId)) return
-    const bot = await store.getBot(session.botId)
+    const bot = await botStore(store).getBot(session.botId)
     if (!bot?.enabled || !await canUseBot(store, bot, session.userId, session.teamId)) return
     const owned = bot.ownerId === session.userId
     // Only the owner can open a non-chat session for a bot, in Slack or on the web.
@@ -261,7 +264,7 @@ export class BotPolicy {
       const parent = await store.getSession(current.parentSessionId)
       if (!parent || !parent.botId || parent.userId !== session.userId || parent.teamId !== session.teamId) break
       if (parent.botId !== session.botId) {
-        const author = await store.getBot(parent.botId)
+        const author = await botStore(store).getBot(parent.botId)
         if (!author?.enabled || author.ownerId !== session.userId) break
       }
       ownWork &&= parent.botId === session.botId

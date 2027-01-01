@@ -20,6 +20,7 @@ import {
 import type { Store } from "../db/store.js"
 import { isValidTimezone, type AutomationService } from "./automation-service.js"
 import { outcomeStore } from "../plugins/outcomes/store.js"
+import { botStore } from "../plugins/bots/store.js"
 
 /** The outcome a bot is working on for its owner with its primary metric, and whether the owner ever chose one. */
 export async function currentBotOutcome(store: Pick<Store, "slice">, bot: { id: string; ownerId: string }) {
@@ -76,7 +77,7 @@ export class OutcomeService {
   }
 
   async list(ownerId: string): Promise<OutcomeSummary[]> {
-    const [outcomes, bots] = await Promise.all([outcomeStore(this.store).listOutcomes(ownerId), this.store.listBots()])
+    const [outcomes, bots] = await Promise.all([outcomeStore(this.store).listOutcomes(ownerId), botStore(this.store).listBots()])
     const names = new Map(bots.map(bot => [bot.id, bot.name]))
     return Promise.all(outcomes.map(async outcome => {
       const [data, posts] = await Promise.all([
@@ -99,7 +100,7 @@ export class OutcomeService {
   async create(ownerId: string, body: unknown): Promise<Outcome> {
     const parsed = OutcomeCreateSchema.safeParse(body)
     if (!parsed.success) throw serviceError(400, parsed.error.issues[0]?.message ?? "Check the outcome.")
-    const bot = await this.store.getBot(parsed.data.botId)
+    const bot = await botStore(this.store).getBot(parsed.data.botId)
     if (!bot || bot.ownerId !== ownerId) throw serviceError(404, "Bot not found")
     if (!bot.enabled) throw serviceError(400, "Choose an available bot.")
     const now = new Date().toISOString()
@@ -163,7 +164,7 @@ export class OutcomeService {
     const [data, feed, bot, automation] = await Promise.all([
       outcomeStore(this.store).getOutcomeData(id),
       outcomeStore(this.store).listOutcomePosts(id, 100),
-      this.store.getBot(outcome.botId),
+      botStore(this.store).getBot(outcome.botId),
       outcome.automationId ? this.store.getAutomation(outcome.automationId) : null,
     ])
     return {
@@ -199,7 +200,7 @@ export class OutcomeService {
   async set(ownerId: string, botId: string, input: z.infer<typeof SetOutcomeInput>) {
     // One bot, one outcome: two chats setting it at once must not create two.
     const outcome = await this.store.withTaskLock(botId, null, async tx => {
-      const bot = await tx.getBot(botId)
+      const bot = await botStore(tx).getBot(botId)
       if (!bot?.enabled || bot.ownerId !== ownerId) throw serviceError(404, "Bot not found")
       const now = new Date().toISOString()
       const current = currentOutcome((await outcomeStore(tx).listOutcomes(ownerId)).filter(o => o.botId === botId))

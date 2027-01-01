@@ -14,6 +14,7 @@ import { stripTrailingSlashes } from "@moyai/core"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
 import { equalSecret } from "../git-providers/secret.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const MAX_WEBHOOK_PROMPT = 20_000
 
@@ -147,7 +148,7 @@ export function registerIntegrationRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     try {
       const { botId } = request.query
-      const bot = botId ? await store.getBot(botId) : undefined
+      const bot = botId ? await botStore(store).getBot(botId) : undefined
       if (botId && bot?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found." })
       const selection = bot?.mcpAccess
       const [servers, entries] = await Promise.all([
