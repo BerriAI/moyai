@@ -5,6 +5,7 @@ export {
   parseAppRoute,
   readAppRoute,
   resolveSettingsSection,
+  routeTabId,
   savePendingRoute,
   type AppRoute,
   type NavTab,
