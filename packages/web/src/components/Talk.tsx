@@ -3,7 +3,8 @@ import { AudioLines, Mic, MicOff, X } from "lucide-react"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
 import type { SessionTimeline } from "./sessionTimeline"
-import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, unheardTurns, type TalkPhase } from "./talkEvents"
+import type { TalkTurn } from "@moyai/shared"
+import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, talkSaid, talkSettled, unheardTurns, type Said, type TalkPhase } from "./talkEvents"
 import "./talk.css"
 
 interface Call {
@@ -27,6 +28,16 @@ interface Call {
   replying: boolean
   /** Something arrived mid-reply that still has to be spoken. */
   owed: boolean
+  /** The session this call is known to belong to, which keeps what is said. None on Home until a request starts one. */
+  session?: string
+  /** What is being said, until it is ready to keep. None of it is shown while the call is up. */
+  said: Said[]
+  /** Turns ready to keep, oldest first, waiting for a session to keep them in. */
+  ready: TalkTurn[]
+  /** The person has spoken. A call they never spoke in, such as one that only greeted them, leaves nothing behind. */
+  spoke: boolean
+  /** The last thing being saved. Turns are saved one after another, so they stay in the order they were said. */
+  saving: Promise<unknown>
 }
 
 const speak = { type: "response.create" }
@@ -40,11 +51,10 @@ interface TalkState {
   sending: number
   /** The browser would not play the voice. Said for the rest of the call, since every reply is as silent. */
   silent: boolean
-  caption: string
   error: string
 }
 
-const off: TalkState = { phase: "off", mic: true, muted: false, sending: 0, silent: false, caption: "", error: "" }
+const off: TalkState = { phase: "off", mic: true, muted: false, sending: 0, silent: false, error: "" }
 
 interface TalkOptions {
   /** The session being spoken with. None on Home, where the first request starts one. */
@@ -56,8 +66,13 @@ interface TalkOptions {
   busy: boolean
   /** The agent is waiting for an approval on screen. */
   needsApproval: boolean
-  /** Resolves once the session shows the request running or queued, so `busy` takes over without a gap. */
-  onSend: (message: string) => Promise<void>
+  /**
+   * Resolves once the session shows the request running or queued, so `busy` takes over without a gap.
+   * `said` is what the call said on Home before this request, for the session it starts to open with.
+   */
+  onSend: (message: string, said?: TalkTurn[]) => Promise<void>
+  /** Keeps a call that ended on Home without starting a session, as a session of its own. */
+  onKeep: (said: TalkTurn[]) => void
   /** Rejects when there was nothing to stop. The server decides, since a run can start before this page hears of it. */
   onStop: () => Promise<void>
 }
@@ -70,6 +85,7 @@ export type Talk = ReturnType<typeof useTalk>
  * Talk to a session out loud. A realtime model does the listening and speaking over WebRTC.
  * It does no work itself: a request becomes an ordinary message to the session's agent,
  * and the agent's answer is handed back to be summed up aloud.
+ * Nothing said is written on screen during the call. It is kept in the session, to be read once the call is over.
  */
 export function useTalk(options: TalkOptions) {
   const [state, setState] = React.useState(off)
@@ -136,10 +152,32 @@ export function useTalk(options: TalkOptions) {
     ask()
   }
 
+  // Gives the session the turns that are ready, in order. On Home they wait for the session a request starts.
+  const keep = (current: Call, over = false) => {
+    const { turns, rest } = talkSettled(current.said, over)
+    current.said = rest
+    current.ready.push(...turns)
+    current.spoke ||= turns.some(turn => turn.role === "user")
+    const sessionId = current.session
+    if (!current.spoke || !current.ready.length) return
+    const ready = current.ready
+    if (sessionId) {
+      current.ready = []
+      // A turn is told apart by its id, so one that is sent again after a failure is still shown once.
+      const save = () => api.talkTurns(sessionId, ready)
+      current.saving = current.saving.then(save).catch(save).catch(() => {})
+    // A call that ends on Home is kept as a session of its own, unless a request of its is already starting one.
+    } else if (over && !current.starting.length && current.claim === undefined) {
+      current.ready = []
+      latest.current.onKeep(ready)
+    }
+  }
+
   const end = React.useCallback((error = "") => {
     const current = call.current
     if (!current) return
     call.current = null
+    keep(current, true)
     if (current.frame) cancelAnimationFrame(current.frame)
     for (const track of current.mic?.getTracks() ?? []) track.stop()
     current.speaker.srcObject = null
@@ -183,21 +221,27 @@ export function useTalk(options: TalkOptions) {
     current.open += actions.filter(action => action.type === "send" || action.type === "stop").length
     for (const action of actions) {
       if (action.type === "phase") setState(now => ({ ...now, phase: action.phase }))
-      // A new reply means the call recovered, so an earlier error from the model no longer covers the words.
-      else if (action.type === "caption") setState(now => action.reset ? { ...now, caption: action.text, error: "" } : { ...now, caption: now.caption + action.text })
       else if (action.type === "error") setState(now => ({ ...now, error: action.message }))
       else if (action.type === "reply") tell(talkReplies([action]))
       else if (action.type === "send") {
         if (!latest.current.sessionId) current.starting.push({ callId: action.callId, message: action.message })
+        current.spoke = true
+        // What was said on Home before this request opens the session it starts, ahead of the request itself.
+        const before = current.session || latest.current.sessionId ? [] : current.ready
+        if (before.length) current.ready = []
         setState(now => ({ ...now, sending: now.sending + 1 }))
         const settled = () => { if (call.current === current) setState(now => ({ ...now, sending: Math.max(0, now.sending - 1) })) }
         // The call is answered once the request is on its way. The agent's answer follows on its own, as every
         // finished turn does, so no answer has to be matched to the request that asked for it.
-        latest.current.onSend(action.message).then(() => {
+        const sent = latest.current.onSend(action.message, before.length ? before : undefined)
+        // What is said next is kept after the request, which is what it answers.
+        current.saving = Promise.allSettled([current.saving, sent])
+        sent.then(() => {
           settled()
           answer(current, action.callId, "Sent. The agent's answer will follow.", false)
         }, error => {
           current.starting = current.starting.filter(said => said.callId !== action.callId)
+          current.ready.unshift(...before)
           settled()
           answer(current, action.callId, `It was not sent: ${errorMessage(error)}`)
         })
@@ -206,6 +250,9 @@ export function useTalk(options: TalkOptions) {
         () => answer(current, action.callId, "The stop was sent.", false),
         error => answer(current, action.callId, `It was not stopped: ${errorMessage(error)}`))
     }
+    // After the actions, so a request is sent with only what was said before it.
+    current.said = talkSaid(current.said, event)
+    keep(current)
     // News that arrived mid-reply is spoken now, after this reply's own tool calls are answered.
     if (type === "response.done") flush(current)
   }
@@ -219,7 +266,8 @@ export function useTalk(options: TalkOptions) {
     // Made here, on the click, so the browser lets the orb's meter run.
     let meter: AudioContext | undefined
     try { meter = new AudioContext() } catch {}
-    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, starting: [], asked: false, replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id }
+    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, starting: [], asked: false, replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id,
+      session: sessionId, said: [], ready: [], spoke: false, saving: Promise.resolve() }
     call.current = current
     setState({ ...off, phase: "connecting" })
     try {
@@ -296,8 +344,11 @@ export function useTalk(options: TalkOptions) {
     if (!current || current.claim === undefined || !opening) return
     const started = opening.kind === "message" && current.claim.includes(opening.text)
     current.claim = undefined
-    if (started) brief()
-    else end()
+    if (!started) return end()
+    // The session is this call's own, so it keeps what is said from here on.
+    current.session = options.sessionId
+    keep(current)
+    brief()
   }, [end, options.sessionId, opening])
   React.useEffect(() => {
     if (!options.allowed) end()
@@ -330,21 +381,22 @@ export function TalkButton({ talk, onUnavailable }: { talk: Talk; onUnavailable?
 const words = { connecting: "Connecting…", speaking: "Speaking", working: "Working on it", noMic: "Microphone is off", muted: "Muted", listening: "Listening" }
 
 /**
- * The call itself: a blue orb that moves with whoever is speaking, and the words being said under it.
+ * The call itself: a blue orb that moves with whoever is speaking, and a word for what it is doing.
+ * What is said is not written out while the call is up. It is in the session's transcript once the call is over.
  * Large on Home, where it is the page. Small above the composer in a session, where the transcript stays in view.
  */
 export function TalkStage({ talk, size }: { talk: Talk; size: "large" | "small" }) {
   if (!talk.on) return talk.error ? <p className="talk-failed" role="alert">{talk.error}</p> : null
   const word = talk.phase === "connecting" ? words.connecting : talk.phase === "speaking" ? words.speaking
     : talk.working ? words.working : !talk.mic ? words.noMic : talk.muted ? words.muted : words.listening
-  const line = talk.error || talk.caption
+  const line = talk.error
     || (talk.phase !== "connecting" && !talk.mic ? "Allow the microphone to speak. Answers are still read aloud." : "")
   return (
     <div className="talk-stage" data-size={size} data-phase={talk.phase} data-working={talk.working || undefined} role="group" aria-label="Talking with Moyai">
       <span className="talk-orb" ref={talk.orb} aria-hidden="true" />
       <span className="talk-state" role="status">{word}</span>
-      {/* The words are already spoken, so a screen reader does not repeat them. */}
-      <p className="talk-caption" data-error={talk.error ? "" : undefined} aria-hidden={talk.error ? undefined : true}><span>{line}</span></p>
+      {/* Only what the person has to act on: an error, or the microphone being off. Never what is being said. */}
+      <p className="talk-caption" data-error={talk.error ? "" : undefined}>{line && <span>{line}</span>}</p>
     </div>
   )
 }

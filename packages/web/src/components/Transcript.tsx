@@ -301,6 +301,18 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
         {queuePos < 0 && <MessageTime at={event.createdAt} />}
       </article>
     }
+    // What was said in a voice call, read back as the messages it was: the person's words and the voice's replies.
+    if (kind === "talk_turn") {
+      if (payload.role === "user") return <article key={id} className="message user-message" aria-label="You, spoken" tabIndex={0}>
+        <MessageText text={text} mentions={undefined} />
+        <MessageTime at={event.createdAt} />
+      </article>
+      return <article key={id} className="message assistant-message" aria-label="Moyai voice">
+        <small>Moyai voice</small>
+        <ResponseText sessionId={session.id} media={media} text={text} finished />
+        <div className="response-actions"><CopyResponse text={text} /><MessageTime at={event.createdAt} /></div>
+      </article>
+    }
     if (kind === "assistant_message" || kind === "assistant_delta" || kind === "assistant_segment") {
       const agentId = String(payload.harnessId ?? session.harnessId)
       const name = String(payload.harnessName ?? harnessNames.get(agentId) ?? agentId)

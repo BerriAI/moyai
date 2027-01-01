@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, gatewayUsageUrl, modelAvailableForHarness, resolveSessionPreference } from "@moyai/shared"
-import type { Approval, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef, TalkTurn } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./desktop.css"
@@ -817,7 +817,8 @@ function App({ account, onAccountChange }: {
     }
   }
 
-  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => {
+  // `said` is a voice call's words from Home. They open the new session, ahead of the prompt or without one.
+  const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles, said?: TalkTurn[]) => {
     // !flag sends feedback instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
     if (expectations !== undefined) {
@@ -839,10 +840,11 @@ function App({ account, onAccountChange }: {
       await runComposerCommand(command)
       return
     }
-    if (!activeSessionId) {
+    // A call kept after it ended has no prompt, and is a session of its own wherever the person is by then.
+    if (!activeSessionId || (said && !prompt)) {
       const options = draftSessionOptions(models, selectedModel, draft, composerDefaults, Boolean(account), modelError, preferenceCatalogStatus)
       await openCreatedSession(() => api.createSession({
-        prompt, mentions: incognito === "unpersonalized" ? undefined : mentions,
+        ...(prompt && { prompt }), ...(said?.length && { talk: said }), mentions: incognito === "unpersonalized" ? undefined : mentions,
         ...options,
         ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId: homeFolderId,
@@ -852,7 +854,8 @@ function App({ account, onAccountChange }: {
       // This send may have waited for uploads. Don't open its session over a page the person has since moved to.
       () => composerExits.current === composerVisit ? activeSessionIdRef.current : undefined, (detail) => {
         if (detail.runs.length) setRuns(detail.runs)
-        if (detail.events.length) {
+        // Spoken turns come before the prompt, so a session that opens with them is read in full instead.
+        if (detail.events.length && !said?.length) {
           const session = { ...detail.session, status: "allocating" } satisfies Session
           newSession.current = { ...detail, session }
           setActiveSession(session)
@@ -889,17 +892,19 @@ function App({ account, onAccountChange }: {
     // The call ends when the person leaves for another page, so the microphone is never open without its controls
     // in view. An opened session that is still loading is not refused yet.
     allowed: activeTab === "sessions" && (!activeSessionId || !opened || canTalk),
-    onSend: async prompt => {
+    onSend: async (prompt, said) => {
       // A spoken request holds the composer's own send lock, so a typed one cannot start a second session beside it.
       const draft = composerDrafts.open(activeSessionId)
       if (draft.get().submitting) throw new Error("Another message is being sent. Say it again in a moment.")
       draft.update(() => ({ submitting: true }))
       try {
-        await handleSubmitPrompt(prompt)
+        await handleSubmitPrompt(prompt, undefined, undefined, said)
       } finally {
         draft.update(() => ({ submitting: false }))
       }
     },
+    // A call that asked for no work still becomes a session, so it can be read back. It opens if Home is still in view.
+    onKeep: said => void handleSubmitPrompt("", undefined, undefined, said).catch(() => {}),
     onStop: async () => {
       // On Home nothing is running, and the voice must not say that it stopped something.
       if (!activeSessionId) throw new Error("Nothing is running.")

@@ -1,4 +1,4 @@
-import { joinTextSegments, TALK_SEND, TALK_STOP } from "@moyai/shared"
+import { joinTextSegments, TALK_SEND, TALK_STOP, type TalkTurn } from "@moyai/shared"
 import { eventTurn, type SessionTimeline } from "./sessionTimeline"
 
 /** What the voice is doing once the call is up. */
@@ -6,12 +6,11 @@ export type TalkPhase = "listening" | "speaking"
 
 export type TalkAction =
   | { type: "phase"; phase: TalkPhase }
-  /** Words being spoken. A reset starts a new line. */
-  | { type: "caption"; text: string; reset?: boolean }
   | { type: "send"; callId: string; message: string }
   | { type: "stop"; callId: string }
   /** A call that can be answered at once, such as one with nothing to send. */
   | { type: "reply"; callId: string; output: string }
+  /** Something the model could not do. An empty message means it has recovered. */
   | { type: "error"; message: string }
 
 type Json = Record<string, unknown>
@@ -26,9 +25,8 @@ export function talkActions(input: unknown): TalkAction[] {
     case "output_audio_buffer.started": return [{ type: "phase", phase: "speaking" }]
     case "output_audio_buffer.stopped":
     case "output_audio_buffer.cleared": return [{ type: "phase", phase: "listening" }]
-    case "response.created": return [{ type: "caption", text: "", reset: true }]
-    case "response.output_audio_transcript.delta":
-      return typeof event.delta === "string" ? [{ type: "caption", text: event.delta }] : []
+    // A new reply means the call recovered, so an earlier error from the model no longer stands.
+    case "response.created": return [{ type: "error", message: "" }]
     case "error": {
       const message = record(event.error)?.message
       return [{ type: "error", message: typeof message === "string" && message ? message : "The voice model reported an error." }]
@@ -49,6 +47,75 @@ export function talkActions(input: unknown): TalkAction[] {
       })
     }
     default: return []
+  }
+}
+
+/**
+ * Something said in a call that the session has not been given yet. Nothing is shown while the call is up: the
+ * words are kept so the call can be read back, in the order they were said, once it is over.
+ */
+export interface Said extends TalkTurn {
+  /** The person's words are still being written down, or the voice is still speaking. */
+  open: boolean
+  /** The reply that spoke it. */
+  response?: string
+  /** The voice has replied since the person said it, so it is known not to be a request the agent was sent. */
+  answered?: boolean
+}
+
+const text = (value: unknown) => typeof value === "string" ? value : ""
+
+/**
+ * Follows what is said in a call. The person's words are written down a moment after they are spoken, often after
+ * the voice has begun its reply, so each turn takes its place when it starts and its words when they are ready.
+ */
+export function talkSaid(said: Said[], input: unknown): Said[] {
+  const event = record(input)
+  const id = text(event?.item_id)
+  switch (event?.type) {
+    case "input_audio_buffer.committed":
+      return !id || said.some(turn => turn.id === id) ? said : [...said, { id, role: "user", text: "", open: true }]
+    case "conversation.item.input_audio_transcription.completed": {
+      const heard = text(event.transcript).trim()
+      // Silence and noise come back as no words at all.
+      return heard ? said.map(turn => turn.id === id ? { ...turn, text: heard, open: false } : turn) : said.filter(turn => turn.id !== id)
+    }
+    case "conversation.item.input_audio_transcription.failed": return said.filter(turn => turn.id !== id)
+    case "response.output_audio_transcript.delta": {
+      const delta = text(event.delta)
+      if (!id || !delta) return said
+      return said.some(turn => turn.id === id) ? said.map(turn => turn.id === id ? { ...turn, text: turn.text + delta } : turn)
+        : [...said, { id, role: "assistant", text: delta, open: true, response: text(event.response_id) }]
+    }
+    case "response.output_audio_transcript.done": {
+      const whole = text(event.transcript)
+      return whole ? said.map(turn => turn.id === id ? { ...turn, text: whole } : turn) : said
+    }
+    case "response.done": {
+      const reply = text(record(event.response)?.id)
+      // A reply cut short keeps the words it got out.
+      const closed = said.map((turn): Said => turn.role === "assistant" ? { ...turn, open: false } : { ...turn, answered: true })
+      if (!talkActions(event).some(action => action.type === "send")) return closed
+      // The request the agent was sent is the person's own words, and is in the session as their message. What they
+      // said to ask for it is not kept beside it.
+      const asked = closed.map(turn => turn.role).lastIndexOf("user")
+      return asked >= 0 && closed.slice(asked + 1).every(turn => turn.response === reply) ? closed.filter((_, index) => index !== asked) : closed
+    }
+    default: return said
+  }
+}
+
+/**
+ * Takes the turns that are ready to keep, oldest first, and leaves the rest. A turn waits for the ones before it,
+ * so they are kept in the order they were said. When the call is over, `all` takes whatever has words.
+ */
+export function talkSettled(said: Said[], all = false): { turns: TalkTurn[]; rest: Said[] } {
+  const ready = (turn: Said) => !turn.open && (turn.role === "assistant" || turn.answered)
+  const waiting = all ? said.length : said.findIndex(turn => !ready(turn))
+  const settled = said.slice(0, waiting < 0 ? said.length : waiting)
+  return {
+    turns: settled.flatMap(({ id, role, text }): TalkTurn[] => text.trim() ? [{ id, role, text: text.trim().slice(0, 8000) }] : []),
+    rest: said.slice(settled.length),
   }
 }
 
