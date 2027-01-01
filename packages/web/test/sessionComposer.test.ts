@@ -897,9 +897,76 @@ test("a long conversation ends up with its whole history in order, after drawing
     onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
   }))
   assert.deepEqual(first.match(/Message \d+\./g), ["Message 38.", "Message 39.", "Message 40."])
-  await render(false, session, [], undefined, [], { timeline })
+  // Earlier history is asked for once everything loaded is on screen, never while steps are still to be drawn.
+  const drawn: number[] = []
+  await render(false, session, [], undefined, [], { timeline, onTranscriptDrawn: id => {
+    assert.equal(id, session.id)
+    drawn.push(container.querySelectorAll(".transcript .message").length)
+  } })
   const shown = [...container.querySelectorAll(".transcript .message")].map(message => message.textContent!.match(/Message \d+\./)![0])
   assert.deepEqual(shown, events.map(event => event.payload.text))
+  assert.deepEqual(drawn, [40])
+})
+
+test("pages that load above a run of pages still say when everything is drawn", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Not found" }, { status: 404 }))
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const observer = (entry: object) => class {
+    constructor(private notify: (entries: object[]) => void) {}
+    observe() { this.notify([entry]) }
+    disconnect() {}
+  }
+  Object.assign(globalThis, { ResizeObserver: observer({ contentRect: { width: 480 } }), IntersectionObserver: observer({ isIntersecting: false }) })
+  t.after(() => { Reflect.deleteProperty(globalThis, "ResizeObserver"); Reflect.deleteProperty(globalThis, "IntersectionObserver") })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "page-history", userId: "alex", title: "Pages", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 12 }, (_, index): SessionEvent => ({
+    id: `page-${index}`, sessionId: session.id, runId: "run", seq: index + 1, createdAt: now,
+    kind: "gateway_artifact", payload: { artifactId: crypto.randomUUID() } }))
+  let drawn = 0
+  const show = (from: number) => render(false, session, [], undefined, [], {
+    timeline: createSessionTimeline(events.slice(from)).snapshot(), onTranscriptDrawn: () => { drawn++ } })
+  await show(10)
+  assert.equal(drawn, 1)
+  // Pages next to each other share one grid, so the earlier ones are drawn with it at once and no step follows.
+  await show(0)
+  assert.equal(container.querySelectorAll(".inline-artifacts").length, 1)
+  assert.equal(drawn, 2, "the next page of history is not left waiting")
+})
+
+test("history that loads above a reader who scrolled up joins the conversation without moving them", async t => {
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "late-history", userId: "alex", title: "Late", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 40 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: `run-${index >> 1}`, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  const shown = () => [...container.querySelectorAll(".transcript .message")].map(message => message.textContent!.match(/Message \d+\./)![0])
+  // The conversation opens on its last event, an answer, before the reader's own messages have loaded.
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events.slice(39)).snapshot() })
+  assert.deepEqual(shown(), ["Message 40."])
+  // The reader scrolls up. From here only a message they send may bring the view back down.
+  const viewport = container.querySelector<HTMLElement>(".transcript")!
+  let jumps = 0
+  Object.defineProperties(viewport, {
+    scrollHeight: { value: 2000 }, clientHeight: { value: 600 },
+    // Going to the latest message sets the full height. Holding the reader's place adds how far their row moved.
+    scrollTop: { get: () => 0, set: (top: number) => { if (top === 2000) jumps++ } },
+  })
+  await act(async () => { viewport.dispatchEvent(new (viewport.ownerDocument.defaultView!.Event)("scroll")) })
+  assert.ok(container.querySelector(".jump-to-latest"), "the reader is away from the latest message")
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot() })
+  assert.deepEqual(shown(), events.map(event => event.payload.text))
+  assert.equal(jumps, 0, "an earlier message of theirs is not one they just sent")
+  const sent: SessionEvent = { ...events[0], id: "event-sent", seq: 41, runId: "run-sent", payload: { text: "Message 41." } }
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline([...events, sent]).snapshot() })
+  assert.equal(jumps, 1, "sending a message still returns to the latest one")
 })
 
 test("history arriving above keeps the reader's place when the page has moved the conversation in the meantime", async t => {
