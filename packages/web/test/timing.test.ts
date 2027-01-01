@@ -245,7 +245,8 @@ test("loading records first paint, content and the usable frame, and the list's 
 })
 
 test("a sent message is timed until it shows, and only for a send from this browser", () => {
-  const { timing, at, paint, entries, input } = page()
+  const { timing, at, paint, entries, input, ready } = page()
+  ready()
   // Someone else's message in a shared session is not a send. Neither is Enter picking a skill, or a refused
   // message: only an accepted one is on its way.
   timing.messageShown()
@@ -276,7 +277,7 @@ test("a sent message is timed until it shows, and only for a send from this brow
   at(60_200)
   timing.messageShown()
   paint(60_250)
-  assert.deepEqual(entries()[1], { kind: "send", at: 60_000, ms: 250 })
+  assert.deepEqual(entries().at(-1), { kind: "send", at: 60_000, ms: 250 })
 })
 
 test("a long task over 200 ms is kept with what the person was doing", () => {
@@ -606,4 +607,24 @@ test("a session opened by a link finds the request made before the app started",
     kind: "session_open", at: 0, from: "load", cached: false,
     request: 120, network: 780, parse: 620, kb: 2048, wireKb: 300, first: 2100, full: 2100, events: 800, rows: 90,
   }])
+})
+
+test("in a conversation other people write in, a send is not timed and explains nothing that is slow", () => {
+  const { timing, at, paint, ready, entries, input } = page()
+  ready()
+  timing.sharedConversation(true)
+  input("tap", 1000, true)
+  timing.longTask(1100, 300)
+  // Someone else's message arrives first. It is not the one sent.
+  at(1400)
+  timing.messageShown()
+  paint(1450)
+  assert.deepEqual(entries(), [{ kind: "long_task", at: 1100, ms: 300, doing: "tap" }])
+  // Back in a conversation of the person's own, sends are timed again.
+  timing.sharedConversation(false)
+  input("tap", 5000, true)
+  at(5300)
+  timing.messageShown()
+  paint(5350)
+  assert.deepEqual(entries().at(-1), { kind: "send", at: 5000, ms: 350 })
 })

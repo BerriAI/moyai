@@ -300,7 +300,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   React.useEffect(() => {
     if (skipped) React.startTransition(() => setSkipped(count => Math.max(0, count - EARLIER_ROWS)))
   }, [skipped])
-  useTranscriptTiming(session.id, rows.length, skipped, shared ? undefined : lastUserMessageId)
+  useTranscriptTiming(session.id, rows.length, skipped, lastUserMessageId, shared)
   let start = skipped ? Math.min(skipped, Math.max(0, rows.length - LATEST_ROWS)) : 0
   // Pages next to each other share one grid, so the drawn part never starts inside such a run: a grid that
   // gained earlier pages would be drawn anew.

@@ -97,6 +97,7 @@ export function createTiming(clock: Clock) {
   let drawnId: string | undefined
   let pendingMenu: number | undefined
   let pendingSend: number | undefined
+  let othersWrite = false
   let slowest: { id: number; entry: Extract<TimingEntry, { kind: "slow_input" }> } | undefined
 
   function keep(entry: TimingEntry) {
@@ -168,6 +169,7 @@ export function createTiming(clock: Clock) {
      * also pick a skill or be refused, so the input alone does not say a message is on its way.
      */
     sending() {
+      if (othersWrite) return
       const now = clock.now()
       pendingSend = lastInput && lastInput.at > 0 && lastInput.at <= now && now - lastInput.at <= 1000 ? lastInput.at : now
     },
@@ -252,6 +254,15 @@ export function createTiming(clock: Clock) {
         span.rows = rows
         clock.afterPaint(at => { if (opening === span) finishOpening(span, at) })
       }
+    },
+
+    /**
+     * Whether the conversation on the page is one other people write in. A send there is not timed: someone else's
+     * message could arrive first and be taken for the one sent.
+     */
+    sharedConversation(shared: boolean) {
+      othersWrite = shared
+      if (shared) pendingSend = undefined
     },
 
     /** The conversation left the page. One still being drawn is kept with the part that was timed. */
@@ -458,11 +469,8 @@ export function transcriptStep(told: Told, rows: number, full: boolean): Told {
   return full || !rows ? "full" : "first"
 }
 
-/**
- * Reports when a conversation's rows reach the page, and when a message this browser sent appears in it. Pass no
- * message id for a conversation other people write in: theirs could arrive first and be taken for the one sent.
- */
-export function useTranscriptTiming(sessionId: string, rows: number, skipped: number, lastUserMessageId?: string): void {
+/** Reports when a conversation's rows reach the page, and when a message this browser sent appears in it. */
+export function useTranscriptTiming(sessionId: string, rows: number, skipped: number, lastUserMessageId: string | undefined, shared: boolean): void {
   const full = skipped === 0
   // Kept with the conversation on the page, so one that is hidden and shown again is not taken for a new one.
   const told = React.useRef<Told>(undefined)
@@ -473,6 +481,10 @@ export function useTranscriptTiming(sessionId: string, rows: number, skipped: nu
     told.current = next
   }, [sessionId, full])
   React.useLayoutEffect(() => () => timing.transcriptLeft(sessionId), [sessionId])
+  React.useLayoutEffect(() => {
+    timing.sharedConversation(shared)
+    return () => timing.sharedConversation(false)
+  }, [shared])
   // Also kept with the conversation: shown again after being hidden, its last message is not a new one.
   const shown = React.useRef<string>(undefined)
   React.useLayoutEffect(() => {

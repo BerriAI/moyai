@@ -4,8 +4,10 @@ import { deviceNow, timing, timingReport } from "../timing"
 
 /** What this browser timed since the page loaded, to read here or copy to whoever is looking into a slow app. */
 export function SpeedReport() {
-  // Read once when the section opens. Reading it is itself timed, and text that changed under the reader could not be copied whole.
-  const [report] = React.useState(() => timingReport(timing.snapshot(), deviceNow()))
+  // Read once when the section opens: reading it is itself timed, and text that changed under the reader could not
+  // be copied whole. Read after the page behind has been put away, so a conversation left half drawn is in it.
+  const [report, setReport] = React.useState("")
+  React.useLayoutEffect(() => setReport(timingReport(timing.snapshot(), deviceNow())), [])
   return <section className="settings-section">
     <PanelHeader as="h2" title="Speed on this device"
       description="How long this browser took to load Moyai, open sessions, open the menu and send, since this page loaded. It stays on this device and holds no messages, titles or names." />
