@@ -1,3 +1,4 @@
+import { MoyaiPluginIdSchema } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import type { Plugin, PluginApi, Trigger } from "./api.js"
 
@@ -117,6 +118,8 @@ export function createPluginHost(app: FastifyInstance, options: PluginHostOption
       })
     },
     scope(pluginId) {
+      // The id becomes the plugin's path prefix, so one with a slash in it could reach into another plugin's paths.
+      if (!MoyaiPluginIdSchema.safeParse(pluginId).success) throw new Error(`'${pluginId}' is not a valid plugin id.`)
       const pending: Trigger[] = []
       return {
         api: {
@@ -164,6 +167,8 @@ export function createPluginHost(app: FastifyInstance, options: PluginHostOption
           await trigger.start?.()
           continue
         }
+        // A host that was stopped while it was still starting starts nothing more.
+        if (stopped) continue
         let timer: NodeJS.Timeout | undefined
         const starting = Promise.resolve().then(() => trigger.start?.())
         try {
@@ -173,6 +178,8 @@ export function createPluginHost(app: FastifyInstance, options: PluginHostOption
               timer = setTimeout(() => reject(new Error(`it did not finish within ${startTimeoutMs} ms`)), startTimeoutMs)
             }),
           ])
+          // Stopped while this one was starting: its stop already ran too early, so run it again.
+          if (stopped) stopScoped(entry)
         } catch (error) {
           log(`Plugin '${pluginId}' trigger '${trigger.id}' did not start: ${errorText(error)}`)
           // A start that was given up on still runs. If it finishes after the host stopped, stop it again.
