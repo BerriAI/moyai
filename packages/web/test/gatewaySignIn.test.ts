@@ -13,8 +13,10 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
 
 const held = async (hold: Promise<void> | undefined, response: Response) => { await hold; return response }
 
-async function signIn(t: TestContext, { localWorkspace = true, search = "", failStart = false, authenticated = false, early, children = () => "Signed in" }: {
+async function signIn(t: TestContext, { localWorkspace = true, search = "", failStart = false, authenticated = false, early, children = () => "Signed in", mode = "litellm" }: {
   localWorkspace?: boolean; search?: string; failStart?: boolean; authenticated?: boolean
+  /** How the deployment signs people in. `dev` has no sign-in at all. */
+  mode?: string
   /** What the signed-in app draws, given the account. */
   children?: (account: GatewayAccount | undefined, update: AccountUpdate) => React.ReactNode
   /** Answers the page fetched before the app's script arrived, by path. */
@@ -37,7 +39,7 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
     IS_REACT_ACT_ENVIRONMENT: true,
     fetch: async (input: string) => {
       calls.push(input)
-      if (input === "/api/auth/config") return Response.json({ mode: "litellm", localWorkspace, setupRequired: false, passwordSignIn: false, ssoSignIn: true })
+      if (input === "/api/auth/config") return Response.json({ mode, localWorkspace, setupRequired: false, passwordSignIn: false, ssoSignIn: mode === "litellm" })
       // The answer is made when the request arrives, and a test can hold it back on its way to the page.
       if (input === "/api/me") return held(state.hold, state.authenticated
         ? Response.json({ user: { id: "local-user", email: "user@example.test", name: "Local user", role: state.role } })
@@ -243,4 +245,31 @@ test("signing out while the tab comes back is not taken for a login that ended",
   assert.equal(page.starts(), 0)
   assert.deepEqual(page.navigations, [])
   assert.match(page.container.textContent!, /Signed in as member/)
+})
+
+test("a deployment without sign-in takes a changed account on return to the tab too", async t => {
+  const app = signedInApp()
+  const page = await signIn(t, { mode: "dev", authenticated: true, children: app.children })
+  Object.defineProperty(page.window.document, "visibilityState", { configurable: true, get: () => "visible" })
+  const back = () => act(async () => {
+    page.window.document.dispatchEvent(new page.window.Event("visibilitychange"))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  // A default saved in another tab comes with the account, like the role here.
+  page.state.role = "admin"
+  await back()
+  assert.match(page.container.textContent!, /Signed in as admin/)
+})
+
+test("a page with no account asks for none on return to the tab", async t => {
+  const none = signedInApp()
+  const open = await signIn(t, { mode: "dev", children: none.children })
+  Object.defineProperty(open.window.document, "visibilityState", { configurable: true, get: () => "visible" })
+  assert.match(open.container.textContent!, /Signed in as undefined/)
+  await act(async () => {
+    open.window.document.dispatchEvent(new open.window.Event("visibilitychange"))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.deepEqual(open.calls, ["/api/auth/config", "/api/me"])
+  assert.match(open.container.textContent!, /Signed in as undefined/)
 })

@@ -170,12 +170,13 @@ export function GatewaySignIn({ children }: {
   }, [status])
 
   const mode = options?.mode
+  const signedIn = Boolean(account)
   React.useEffect(() => {
     // A role, a team or a login can change while the tab is away, so the account is read again on the way back.
     // The same answer changes nothing, a failed read keeps what is shown, and a login that ended goes to sign-in.
     // An answer asked for before the app saved a change of its own is dropped: it would put the old value back.
-    // Only a deployment with accounts has a login to lose or a role to change.
-    if (status !== "ready" || (mode !== "accounts" && mode !== "litellm" && mode !== "proxy")) return
+    // Without an account there is nothing to read again, and no login that could have ended.
+    if (status !== "ready" || !mode || !signedIn) return
     let request: AbortController | undefined
     const refresh = async () => {
       if (document.visibilityState !== "visible") return
@@ -191,7 +192,7 @@ export function GatewaySignIn({ children }: {
       request?.abort()
       document.removeEventListener("visibilitychange", refresh)
     }
-  }, [status, mode])
+  }, [status, mode, signedIn])
 
   React.useEffect(() => {
     // Login attempts can also return 401. Only an active session can expire.
