@@ -14,11 +14,9 @@ Moyai uses authorization code with S256 PKCE and signs hosted requests with a pe
 
 See [Connect Okta](connect-okta.md) for single sign-on and [Add users and teams](users-and-teams.md).
 
-Set `MOYAI_AUTH_MODE=accounts`, `MOYAI_PUBLIC_URL`, a random `MOYAI_SESSION_SECRET` of at least 32 characters, and `DATABASE_URL`. Everything else is configured in the app.
+This is the default sign-in mode. Set `MOYAI_PUBLIC_URL`, a random `MOYAI_SESSION_SECRET` of at least 32 characters, and `DATABASE_URL`. Everything else is configured in the app.
 
-```sh
-MOYAI_AUTH_MODE=accounts
-```
+`MOYAI_AUTH_MODE=dev` (Helm: `auth.mode=dev`) turns sign-in off and treats every request as an admin. Use it only for local development.
 
 On a new install, the first visitor sees **Set up Moyai** and creates the platform admin with an email and password. The setup screen closes once an admin exists. The admin then opens **Settings**.
 
@@ -34,7 +32,7 @@ On a new install, the first visitor sees **Set up Moyai** and creates the platfo
 
 Roles come only from Moyai's user directory, in every sign-in mode. In `litellm` and `proxy` modes, new people also join as members, and the first person to complete setup becomes the admin.
 
-In Helm, set `auth.mode=accounts`, `auth.sessionSecretExistingSecret`, `database.existingSecret`, and optionally `gateway.apiBase`.
+In Helm, set `auth.sessionSecretExistingSecret`, `database.existingSecret`, and optionally `gateway.apiBase`.
 
 To start with single sign-on already connected, also set `auth.sso.issuer`, `auth.sso.clientId`, and `auth.sso.clientSecretExistingSecret` (key `auth.sso.clientSecretKey`, default `MOYAI_SSO_CLIENT_SECRET`), plus `auth.sso.scopes`, `auth.sso.teamClaim`, or `auth.sso.audience` when they differ from the defaults. Moyai applies these values on startup whenever they change, so edits made in Settings, including turning single sign-on off, stand until the Helm values change. If the issuer's discovery document can't be read, or the values switch to another issuer while no admin signs in with a password, Moyai logs a warning and doesn't save them. There is no setup screen. When no admin exists, the first person to sign in becomes the admin. Someone signing in for the first time with a verified email (`email_verified`) that belongs to an admin's password account also joins as an admin, and everyone who already has an account keeps their role.
 

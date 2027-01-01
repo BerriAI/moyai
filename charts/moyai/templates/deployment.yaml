@@ -25,6 +25,9 @@
 {{- fail (printf "storage.backend=postgres requires auth.mode=proxy, litellm, or accounts to sign checkpoint transfers; auth.mode=%v is not supported" .Values.auth.mode) }}
 {{- end }}
 {{- end }}
+{{- if and (eq .Values.auth.mode "accounts") (not (and $hasDatabase .Values.auth.sessionSecretExistingSecret)) }}
+{{- fail "auth.mode=accounts requires database.existingSecret (or database.url) and auth.sessionSecretExistingSecret. For local development without sign-in, set auth.mode=dev" }}
+{{- end }}
 {{- if and (eq $backend "local") (gt (int .Values.replicaCount) 1) }}
 {{- fail "storage.backend=local keeps checkpoints in one pod's filesystem and cannot be used with replicaCount > 1; use postgres or s3" }}
 {{- end }}

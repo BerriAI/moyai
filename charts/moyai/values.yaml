@@ -231,13 +231,14 @@ storage:
 
 # Auth / SSO
 auth:
-  # For accounts, set publicUrl and sessionSecretExistingSecret; the first visitor creates the
+  # For accounts (the default), set a database, publicUrl and sessionSecretExistingSecret; the first visitor creates the
   # admin and configures single sign-on in Settings.
   # For litellm, set gateway.apiBase, publicUrl and sessionSecretExistingSecret.
   # Connect publicUrl in the gateway dashboard.
   # Legacy shared GitHub installation overrides require proxy mode, an organization-restricted access proxy,
   # and publicUrl set to the external browser URL.
-  mode: dev
+  # dev has no sign-in: everyone who can reach Moyai is an admin. Use it only for local development.
+  mode: accounts
   proxy:
     existingSecret: ""
     secretKey: "MOYAI_AUTH_PROXY_SECRET"
