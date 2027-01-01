@@ -206,7 +206,9 @@ test("a timing that spans the page being in the background is dropped", () => {
   timing.visibilityChanged(false)
   paint(95_050)
   assert.equal(entries().length, 1)
-  // Work the browser held back in the background is not the app being slow, whenever it is reported.
+  // Work the browser held back in the background is not the app being slow, whenever it is reported: here after
+  // two trips to the background, for a task from the first.
+  timing.longTask(200, 58_000)
   timing.longTask(64_900, 400)
   timing.longTask(80_000, 900)
   timing.slowInput(4, "click", 94_900, 300)
@@ -264,13 +266,22 @@ test("a sent message is timed until it shows, and only for a send from this brow
   at(40_000)
   timing.messageShown()
   paint(40_100)
-  // Nor on the messages of another session opened meanwhile.
+  // Nor on the messages of another session the person opened meanwhile.
   input("tap", 50_000, true)
+  input("tap", 50_050)
   at(50_100)
   timing.sessionOpening("a", false)
   timing.messageShown()
   paint(50_200)
   assert.deepEqual(entries(), [{ kind: "send", at: 1000, ms: 650 }])
+  // A send from Home can create a session that is then asked for. Its message shows there, and that is the send.
+  input("tap", 55_000, true)
+  at(55_400)
+  timing.sessionOpening("created", false)
+  at(55_900)
+  timing.messageShown()
+  paint(55_950)
+  assert.deepEqual(entries().at(-1), { kind: "send", at: 55_000, ms: 950 })
   // A message sent without a tap or a key, by voice, counts from when it was accepted.
   at(60_000)
   timing.sending()

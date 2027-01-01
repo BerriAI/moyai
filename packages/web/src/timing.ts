@@ -94,7 +94,8 @@ export function createTiming(clock: Clock) {
   let sessions: number | undefined
   let worstInput = 0, slowInputs = 0, longTasks = 0, worstTask = 0
   let lastInput: { type: Input; at: number; used: boolean } | undefined
-  let hiddenFrom: number | undefined, hiddenUntil: number | undefined
+  /** The last few stretches the page spent in the background. The newest has no end while the page is still there. */
+  const hiddenSpans: Array<{ from: number; until?: number }> = []
   let usableAt: number | undefined
   let shell = false, opened = false
   let opening: Opening | undefined
@@ -110,9 +111,9 @@ export function createTiming(clock: Clock) {
     if (kept.length > KEPT) kept.shift()
   }
 
-  // A page in the background is not painted and its work is held back, so a timing that touches the last time it
-  // was there says nothing about speed. That covers what starts while the page is hidden, too.
-  const hiddenDuring = (start: number, end: number) => hiddenFrom !== undefined && end >= hiddenFrom && start <= (hiddenUntil ?? Infinity)
+  // A page in the background is not painted and its work is held back, so a timing that touches a time it was
+  // there says nothing about speed. That covers what starts while the page is hidden, too.
+  const hiddenDuring = (start: number, end: number) => hiddenSpans.some(span => end >= span.from && start <= (span.until ?? Infinity))
   const hiddenSince = (start: number) => hiddenDuring(start, Infinity)
 
   /** The input that caused what is starting now, used once. Without a recent one the change starts now. */
@@ -185,8 +186,13 @@ export function createTiming(clock: Clock) {
 
     /** The page went to the background, or came back from it. */
     visibilityChanged(hidden: boolean) {
-      if (!hidden) hiddenUntil = clock.now()
-      else if (hiddenFrom === undefined || hiddenUntil !== undefined) { hiddenFrom = clock.now(); hiddenUntil = undefined }
+      const last = hiddenSpans.at(-1)
+      if (!hidden) { if (last && last.until === undefined) last.until = clock.now() }
+      else if (!last || last.until !== undefined) {
+        hiddenSpans.push({ from: clock.now() })
+        // The browser reports slow work late, but not this many trips to the background late.
+        if (hiddenSpans.length > 8) hiddenSpans.shift()
+      }
     },
 
     paint(name: string, at: number) {
@@ -225,7 +231,9 @@ export function createTiming(clock: Clock) {
     sessionOpening(id: string, cached: boolean) {
       // Leaving before the whole conversation was drawn still says how long its latest messages took.
       if (opening) finishOpening(opening)
-      pendingSend = undefined
+      // A message sent in one session must not be found in another the person went to. A session asked for with
+      // nothing done since the send is the one that send created, and the message is about to show in it.
+      if (pendingSend !== undefined && lastInput && lastInput.at > pendingSend) pendingSend = undefined
       const now = clock.now()
       // The first session of a page opened from a link has no input behind it: it has been loading since the page did.
       const started = !opened && !lastInput && (usableAt === undefined || now - usableAt < 1000) ? { at: 0, from: "load" as const } : cause()
