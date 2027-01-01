@@ -424,6 +424,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
     })
     routes.post("/api/internal/slack/upload", {
       errorHandler(error, _request, reply) {
+        reply.header("connection", "close")
         if (error.statusCode === 400) return badUpload(reply, "invalid_framing")
         throw error
       },
@@ -442,6 +443,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
         if (!access) throw new SlackAccessDenied("invalid_grant", "File unavailable in this conversation.")
         return await upload(access, length, size, request.body, signal)
       } catch (error) {
+        reply.header("connection", "close")
         if (error instanceof WorkspaceError && error.statusCode === 400) {
           const reason = error instanceof SlackUploadBadRequest ? error.reason
             : error instanceof DeliveryConflict ? "request_id_conflict"

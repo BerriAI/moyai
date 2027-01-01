@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
 import sharp from "sharp"
+import { fetch as fetchHttp, Pool } from "undici"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import { context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
@@ -1937,6 +1938,55 @@ test("Slack upload denials return and trace only a safe reason", async t => {
   assert.equal(files.posts.length, 0)
 })
 
+for (const [status, reason] of [[403, "destination_mismatch"], [400, "invalid_framing"]] as const) {
+  test(`a streaming Slack upload can succeed immediately after an early ${status}`, async t => {
+    const { app, start, files } = await fixture(t)
+    const { slackToken } = await start()
+    const address = await app.listen({ host: "127.0.0.1", port: 0 })
+    const pool = new Pool(address, { connections: 1 })
+    t.after(() => pool.destroy())
+    t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+      assert.equal(url.hostname, "files.slack.com")
+      assert.equal((await new Request(url, init).arrayBuffer()).byteLength, 4)
+      return new Response("ok")
+    })
+    const upload = (metadata: Buffer, length: number, body: AsyncIterable<Buffer>, size: number, signal: AbortSignal) =>
+      fetchHttp(address + "/api/internal/slack/upload", {
+        method: "POST", dispatcher: pool, duplex: "half", signal, body,
+        headers: {
+          authorization: "Bearer " + slackToken, "content-type": "application/vnd.moyai.slack-file",
+          "content-length": String(metadata.length + size), "x-moyai-upload-length": String(length),
+        },
+      })
+    const rejected = Buffer.from(JSON.stringify({ requestId: 1, filename: "plot.png", channel: "C2" }))
+    const chunkSize = 128 * 1024
+    const firstUpload = new AbortController()
+    t.after(() => firstUpload.abort())
+    const firstSignal = AbortSignal.any([firstUpload.signal, AbortSignal.timeout(5_000)])
+    async function* slowFile() {
+      yield rejected
+      for (let i = 0; i < 4; i++) {
+        await delay(1_000, undefined, { signal: firstSignal })
+        yield Buffer.alloc(chunkSize)
+      }
+    }
+    const first = await upload(rejected, status === 400 ? 0 : rejected.length, slowFile(), 4 * chunkSize, firstSignal)
+    assert.equal(first.status, status)
+    assert.deepEqual(await first.json(), { reason })
+
+    const accepted = Buffer.from(JSON.stringify({ requestId: 2, filename: "plot.png" }))
+    async function* smallFile() {
+      yield accepted
+      yield Buffer.from("plot")
+    }
+    const second = await upload(accepted, accepted.length, smallFile(), 4, AbortSignal.timeout(3_000))
+    assert.equal(second.status, 200)
+    assert.deepEqual(await second.json(), { channel: "C1", fileId: "F2" })
+    assert.equal(files.posts.length, 1)
+    assert.equal(first.headers.get("connection"), "close")
+  })
+}
+
 test("Invalid Slack uploads report their rejected preflight without exposing request values", async t => {
   const { app, start, files } = await fixture(t)
   const turn = await start(false)
@@ -1969,6 +2019,7 @@ test("Invalid Slack uploads report their rejected preflight without exposing req
     })
     assert.equal(response.statusCode, 400, reason)
     assert.deepEqual(response.json(), { reason })
+    assert.equal(response.headers.connection, "close", reason)
     const span = exporter.getFinishedSpans().find(span => span.name === "POST /api/internal/slack/upload")
     assert.equal(span?.attributes["moyai.slack.upload_invalid"], reason)
     assert.equal(span?.attributes["moyai.slack.upload_stage"], undefined)
