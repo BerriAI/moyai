@@ -753,34 +753,57 @@ it("expires a goal past its time budget instead of parking it, and delivers the 
   assert.deepEqual(changes, [session.userId], "live session lists hear about the expiry")
 })
 
-it("a time-boxed goal tells each check how much of the requested time is left, so it is not closed minutes in", async () => {
+it("a time-boxed goal tells each check how much of the requested time is left when it is delivered, so it is not closed minutes in", async () => {
   const store = new MemoryStore()
-  const { session, run } = await setup(store)
+  const sessions = fixture(store)
+  Object.assign(sessions, { dispatchTaskFollowup() {} })
   const clock = clockFrom("2026-01-01T00:00:00Z")
   const goals = new GoalManager(store, clock)
+  Object.assign(sessions, { goals })
+  const { session, run } = await setup(store, { owner: true })
   const created = await goals.create(session, run, { ...params, maxHours: 1, intervalSeconds: 900 })
-  assert.match(created.reminder, /Time box: the owner asked for work until 2026-01-01T01:00:00.000Z, about 60 minutes from now/)
+  assert.match(created.reminder, /Time box: the owner asked for work until 2026-01-01T01:00:00.000Z, 1 hour from now/)
   await goals.update(session, run, { status: "continue", note: "first pass done" })
   const [wake] = await store.sessionWakes({ sessionId: session.id })
-  // The check fires 15 minutes in, so the prompt counts from then, not from when it was queued.
-  assert.match(wake.prompt, /about 45 minutes from now\. Criteria passing early does not end a time box/)
+  assert.equal(wake.dueAt, "2026-01-01T00:15:00.000Z")
+  assert.doesNotMatch(wake.prompt, /Time box/, "the saved check carries no count that could go stale")
+  // The check came due 15 minutes in but the session stayed busy until minute 50.
+  clock.advance(50 * 60_000)
+  await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  await sessions.wakes.tick(clock.now())
+  const check = (await store.listRuns(session.id)).find(queued => queued.status === "queued")
+  assert.match(check?.prompt ?? "", /Persistent goal check/)
+  assert.match(check?.prompt ?? "", /until 2026-01-01T01:00:00.000Z, 10 minutes from now\. Criteria passing early does not end a time box/)
 })
 
-it("leaves the time box line out of unbudgeted, blocked and already expired goals", async () => {
+it("leaves the time box line out of unbudgeted, verifying and already expired goals, and keeps it on a blocked one", async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)
   const clock = clockFrom("2026-01-01T00:00:00Z")
   const goals = new GoalManager(store, clock)
   const created = await goals.create(session, run, params)
   assert.doesNotMatch(created.reminder, /Time box/)
-  await goals.update(session, run, { status: "continue", note: "working" })
-  assert.doesNotMatch((await store.sessionWakes({ sessionId: session.id }))[0].prompt, /Time box/)
+  assert.equal(await goals.timeBox(store, session.id), "")
   assert.equal(timeBoxReminder("2026-01-01T01:00:00.000Z", new Date("2026-01-01T01:00:00Z")), "")
-  assert.match(timeBoxReminder("2026-01-01T03:00:00.000Z", new Date("2026-01-01T00:00:00Z")), /about 3 hours from now/)
+  // Never rounded up: 90 minutes is not "2 hours".
+  assert.match(timeBoxReminder("2026-01-01T01:30:00.000Z", new Date("2026-01-01T00:00:00Z")), /, 1 hour 30 minutes from now/)
+  assert.match(timeBoxReminder("2026-01-01T03:00:00.000Z", new Date("2026-01-01T00:00:30Z")), /, 2 hours 59 minutes from now/)
 
+  // A blocked check continues the work once the blocker clears, so it needs the line too.
   const boxed = await setup(store)
-  await goals.create(boxed.session, boxed.run, { ...params, maxHours: 2 })
+  await goals.create(boxed.session, boxed.run, { ...params, maxHours: 48 })
   await goals.update(boxed.session, boxed.run, { status: "blocked", note: "need a reviewer" })
-  const blockedWake = (await store.sessionWakes({ sessionId: boxed.session.id }))[0]
-  if (blockedWake) assert.doesNotMatch(blockedWake.prompt, /Time box/)
+  clock.advance(24 * 60 * 60_000)
+  assert.match(await goals.timeBox(store, boxed.session.id), /, 24 hours from now/)
+  clock.advance(24 * 60 * 60_000)
+  assert.equal(await goals.timeBox(store, boxed.session.id), "")
+
+  const checked = await setup(store)
+  await goals.create(checked.session, checked.run, { ...params, maxHours: 2 })
+  await goals.update(checked.session, checked.run, {
+    status: "done", note: "all green",
+    criteria: params.criteria.map((_, index) => ({ index: index + 1, status: "passed" as const, evidence: "CI run" })),
+  })
+  assert.equal((await store.sessionGoal(checked.session.id))?.state, "verifying")
+  assert.equal(await goals.timeBox(store, checked.session.id), "")
 })
