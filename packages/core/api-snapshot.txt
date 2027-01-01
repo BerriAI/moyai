@@ -148,3 +148,18 @@ export declare class HookRunner<P extends HookPayloads = HookPayloads> {
 export * from "./gateway/index.js";
 export * from "./harness.js";
 export * from "./hooks.js";
+export * from "./moyai.js";
+
+// ---- dist/moyai.d.ts
+import { HarnessRegistry, type HarnessDefinition } from "./harness.js";
+export type MoyaiOptions = {
+    gateway: string;
+    apiKey: string;
+} | {
+    server: string;
+};
+export declare class Moyai {
+    readonly harnesses: HarnessRegistry;
+    constructor(_options: MoyaiOptions);
+    harness(definition: HarnessDefinition): this;
+}
