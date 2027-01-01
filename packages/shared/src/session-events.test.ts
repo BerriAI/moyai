@@ -24,6 +24,7 @@ const KINDS = [
   "shared_file",
   "preview_published",
   "gateway_artifact",
+  "skill_loaded",
   "approval_request",
   "approval_decision",
   "approval_expired",
