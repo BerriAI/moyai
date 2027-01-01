@@ -56,6 +56,20 @@ export function reloadOnceOnChunkError(deps: ChunkReloadDeps): boolean {
   return true
 }
 
+// A chunk fetched before anyone asked for it can fail with nobody waiting. Reloading then would drop what the
+// person is typing, so its failure is left to the load that needs the chunk.
+let loadsAhead = 0
+
+/** Runs a chunk load that nothing is waiting on. It never rejects and never reloads the page. */
+export async function loadAhead(load: () => Promise<unknown>): Promise<void> {
+  loadsAhead++
+  try {
+    await load()
+  } catch { /* The load that needs the chunk reports the failure. */ } finally {
+    loadsAhead--
+  }
+}
+
 type ChunkErrorEventLike = {
   preventDefault?: () => void
   error?: unknown
@@ -71,6 +85,7 @@ export function installChunkReloadHandlers(
   // dynamic import fails to load. preventDefault suppresses the rethrow, but
   // only when we actually reload — otherwise let React surface the error.
   target.addEventListener("vite:preloadError", (event) => {
+    if (loadsAhead) return
     if (reloadOnceOnChunkError(deps)) event.preventDefault?.()
   })
   target.addEventListener("error", (event) => {

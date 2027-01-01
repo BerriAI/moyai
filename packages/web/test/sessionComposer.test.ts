@@ -24,7 +24,7 @@ const queryTimers = {
   setInterval: (run: () => void, delay?: number) => setInterval(run, delay), clearInterval: (id?: NodeJS.Timeout) => clearInterval(id),
 }
 
-async function sessionView(t: TestContext, initialPath = "/") {
+async function sessionView(t: TestContext, initialPath = "/", transcriptLoaded = true) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
   t.after(async () => {
@@ -45,9 +45,11 @@ async function sessionView(t: TestContext, initialPath = "/") {
   window.HTMLElement.prototype.scrollIntoView = () => {}
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   cleanup.push(() => server.close())
-  const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  const { SessionView, loadTranscript } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
-  // SessionView fetches these panels when they first open. Loading them here lets a test see a panel as soon as it opens.
+  // SessionView fetches the transcript when a session is chosen and these panels when they first open. Loading them
+  // here lets a test see a session or a panel as soon as it is drawn.
+  if (transcriptLoaded) await loadTranscript()
   await server.ssrLoadModule("/components/ArtifactPanel.tsx")
   await server.ssrLoadModule("/components/PullRequestPanel.tsx")
   const { BotsHome, BotSidebar } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
@@ -77,7 +79,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const show = (next: typeof mode) => { mode = next }
   const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, sessions: Session[] = [],
     overrides?: Partial<React.ComponentProps<typeof SessionView>>) => act(() => root.render(React.createElement(AccountQueries, null,
-    React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(React.Activity, { mode, children: React.createElement(SessionView, {
+    React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(React.Activity, { mode, children: React.createElement(React.Suspense, { fallback: "Opening session…" }, React.createElement(SessionView, {
       key: session?.id, composerDraft: draftFor(session?.id),
       session, sessions, timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
       models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
@@ -88,7 +90,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
       onDecideApproval: async () => {},
       ...overrides,
-    }) })),
+    })) })),
   )))
   const form = () => container.querySelector("form.composer")!
   const renderBots = (props: Partial<React.ComponentProps<typeof BotsHome>> = {}) => act(async () => root.render(React.createElement(AccountQueries, null, React.createElement(MemoryRouter, null,
@@ -173,7 +175,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { show, window, container, form, render, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
+  return { show, window, container, form, render, loadTranscript, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -2404,6 +2406,24 @@ test("a bot chat says when its work needs an approval, and only a linked approva
   assert.match(container.textContent, /This approval was already handled/)
   await clickButton(container, "Dismiss")
   assert.doesNotMatch(container.textContent, /This approval was already handled/)
+})
+
+test("a session waits for its transcript's code, so a linked approval still takes focus when the code arrives late", async t => {
+  const { bot, chat } = botChat()
+  const session = { ...chat(bot.ownerId), id: "task", isBotChat: false, botId: null }
+  const approval = ApprovalSchema.parse({
+    id: "ask", sessionId: session.id, runId: "run", toolName: "Review", summary: "Confirm this step", createdAt: bot.createdAt,
+  })
+  t.mock.method(globalThis, "fetch", async () => Response.json({ repositories: [], approvals: [approval], bots: [] }))
+  const { window, container, render, loadTranscript } = await sessionView(t, "/", false)
+  Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", { value: () => {} })
+  // Home needs no transcript, so it is drawn at once.
+  await render(false)
+  assert.ok(container.querySelector("form.composer"))
+  await render(false, session, [], undefined, [], { initialApprovalId: approval.id, approvals: [approval] })
+  await act(async () => { await loadTranscript() })
+  assert.ok(container.querySelector(".transcript-wrap"))
+  assert.equal(document.activeElement?.id, "approval-ask")
 })
 
 test("a regular parent session still opens its child from the header", async t => {

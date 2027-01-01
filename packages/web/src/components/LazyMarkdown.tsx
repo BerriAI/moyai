@@ -9,14 +9,13 @@ export function loadMarkdown(): Promise<void> {
   return loading ??= import("./Markdown").then(module => { renderer = module.Markdown })
 }
 
-function Pending(props: React.ComponentProps<typeof Renderer>) {
-  React.use(loadMarkdown())
-  const Loaded = renderer!
-  return <Loaded {...props} />
+function Loaded(props: React.ComponentProps<typeof Renderer>) {
+  if (!renderer) React.use(loadMarkdown())
+  const Markdown = renderer!
+  return <Markdown {...props} />
 }
 
 /** Markdown for components the first screen loads. It draws at once when the renderer has arrived, and nothing until then. */
 export function Markdown(props: React.ComponentProps<typeof Renderer>) {
-  const Loaded = renderer
-  return Loaded ? <Loaded {...props} /> : <React.Suspense fallback={null}><Pending {...props} /></React.Suspense>
+  return <React.Suspense fallback={null}><Loaded {...props} /></React.Suspense>
 }

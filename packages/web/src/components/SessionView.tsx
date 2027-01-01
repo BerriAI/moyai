@@ -9,6 +9,7 @@ import { ArtifactViewer } from "./Artifacts"
 import { ComputerPanel } from "./ComputerPanel"
 import { WorkspacePanel } from "./WorkspacePanel"
 import { DetailsLink, noDetailRows, SessionDetails, sessionDetailRows, SessionToggles } from "./SessionDetails"
+import "./artifact-panel.css"
 import { tabFromHash, tabKey, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 import type { MessageFiles } from "../v2-api"
@@ -18,6 +19,7 @@ import { SetupPicker } from "./SetupPicker"
 import { SidePanelSplitter, useSidePanelWidth } from "./SidePanelSplitter"
 import { SessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
+import "./pull-request.css"
 import { reviewablePullRequests } from "./pullRequestState"
 import { SessionMediaButton, SessionMediaPanel } from "./SessionMedia"
 import { sessionSidePanel, type SessionSidePanelProps } from "./sessionSidePanel"
@@ -26,6 +28,7 @@ import { SlackSessions } from "./SlackThread"
 import { SlackAccess } from "./SlackAccount"
 import { useChatSharing } from "./ChatSurfaceAccount"
 import type { PromptEditor } from "./PromptInput"
+import type { Transcript as TranscriptView } from "./Transcript"
 import { useComputer } from "./useComputer"
 import { SpeechMissing } from "./Speech"
 import { TalkButton, TalkControls, TalkStage, type Talk } from "./Talk"
@@ -52,9 +55,12 @@ import { usePhone } from "../phone"
 import { loadMarkdown } from "./LazyMarkdown"
 
 const PromptInput = React.lazy(() => import("./PromptInput"))
+let Transcript: typeof TranscriptView | undefined
+let transcriptLoading: Promise<void> | undefined
 /** Fetches the transcript and the Markdown it draws. Home needs neither, so they load when a session is first chosen. */
-export const loadTranscript = () => Promise.all([import("./Transcript"), loadMarkdown()]).then(([module]) => ({ default: module.Transcript }))
-const Transcript = React.lazy(loadTranscript)
+export function loadTranscript(): Promise<void> {
+  return transcriptLoading ??= Promise.all([import("./Transcript"), loadMarkdown()]).then(([module]) => { Transcript = module.Transcript })
+}
 // These panels draw Markdown too and open on request.
 const ArtifactPanel = React.lazy(async () => ({ default: (await import("./ArtifactPanel")).ArtifactPanel }))
 const PullRequestPanel = React.lazy(async () => ({ default: (await import("./PullRequestPanel")).PullRequestPanel }))
@@ -239,6 +245,8 @@ export function SessionView({
   onSendNow,
   composerDraft,
 }: SessionViewProps) {
+  // A session waits for its transcript's code, so nothing below looks for a message before the conversation is drawn.
+  if (session && !Transcript) React.use(loadTranscript())
   const { search } = useLocation()
   const botChat = useBotChatView(session, Boolean(queued || (session && ["running", "allocating"].includes(session.status))), mentionsEnabled)
   const approvalTarget = useApprovalTarget(session?.id, approvals, initialApprovalId)
@@ -724,13 +732,13 @@ export function SessionView({
                     onClick={() => { composerDraft.setMessage({ text: example.message, mentions: [] }); (editor.current ?? promptRef.current)?.focus() }}>{example.summary}</button>)}</div>}
                 </> : botChat.bot?.description && <p>{botChat.bot.description}</p>}
               </div>
-            : <React.Suspense fallback={<div className="transcript-wrap" role="status"><span className="sr-only">Opening session…</span></div>}><Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
+            : Transcript && <Transcript key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
                 harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
                 onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow}
                 onOpenTab={selectTab} openArtifact={artifact}
-                onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} bot={botChat.bot} yoloAllowed={yoloAllowed} /></React.Suspense>}
+                onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} bot={botChat.bot} yoloAllowed={yoloAllowed} />}
           <div className="composer-wrap">
             {backlogDraft && <section className="backlog-draft" aria-label="Saved draft">
               <div className="backlog-draft-header">

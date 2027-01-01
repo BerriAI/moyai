@@ -28,7 +28,7 @@ function staticImports(path: string): string[] {
     if (names && (ts.isNamedImports(names) || ts.isNamedExports(names)) && !(ts.isImportDeclaration(statement) && statement.importClause?.name)
       && names.elements.length > 0 && names.elements.every(element => element.isTypeOnly)) continue
     const name = statement.moduleSpecifier.text
-    if (name.startsWith(".")) found.push(sourceFile(resolve(dirname(path), name)) ?? name)
+    if (name.startsWith(".")) found.push(sourceFile(resolve(dirname(path), name)) ?? (name.endsWith(".css") ? resolve(dirname(path), name) : name))
     else if (name.startsWith("@/")) found.push(sourceFile(resolve(ui, name.slice(2))) ?? name)
     else found.push(name.split("/").slice(0, name.startsWith("@") ? 2 : 1).join("/"))
   }
@@ -71,9 +71,28 @@ test("the first screen loads without the tab pages, the transcript or the Markdo
     assert.ok(existsSync(path), `${file} exists`)
     assert.ok(!importer.has(path), `${file} is imported statically: ${chain(importer, path)}`)
   }
-  for (const name of ["react-markdown", "remark-gfm", "rehype-raw", "rehype-sanitize", "pdfjs-dist", "@novnc/novnc", "lexical"]) {
+  for (const name of ["react-markdown", "remark-gfm", "remark-breaks", "rehype-raw", "rehype-sanitize", "pdfjs-dist", "@novnc/novnc", "lexical", "@lexical/react"]) {
     assert.ok(!importer.has(name), `${name} is imported statically: ${chain(importer, name)}`)
   }
+})
+
+// A stylesheet that arrives with a later chunk comes after every rule already loaded, and is missing until then. Pages
+// share rules (a chip in the transcript is styled by the Files panel's stylesheet), so these stay in the first one.
+test("the stylesheets of pages that load later are still part of the first stylesheet", () => {
+  const importer = entryGraph()
+  const pages = ["Transcript", "ArtifactPanel", "PullRequestPanel", "KanbanBoard", "AutomationsPage", "ArtifactLibrary", "Skills", "AgentsPanel", "ConnectorsPanel", "Connections"]
+  const seen = new Set<string>()
+  const queue = pages.map(page => resolve(src, "components", page + ".tsx"))
+  for (let path = queue.pop(); path; path = queue.pop()) {
+    for (const found of staticImports(path)) {
+      if (seen.has(found)) continue
+      seen.add(found)
+      if (/\.tsx?$/.test(found)) queue.push(found)
+    }
+  }
+  const sheets = [...seen].filter(path => path.endsWith(".css"))
+  assert.ok(sheets.length >= 7, `found the pages' stylesheets, got ${sheets.length}`)
+  for (const sheet of sheets) assert.ok(importer.has(sheet), `${relative(src, sheet)} only loads with a later page`)
 })
 
 test("Markdown on the first screen draws nothing until the renderer arrives, then draws at once", async () => {

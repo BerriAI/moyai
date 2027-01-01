@@ -15,18 +15,29 @@ import { McpConsentPage } from "./components/McpConsent"
 import { readMcpRequest } from "./mcpRequest"
 import { Sidebar } from "./components/Sidebar"
 import { botSession, personalSessions } from "./components/SessionHistory"
+// The pages behind these stylesheets load on demand, but their styles stay in the first stylesheet, in the order they
+// had when the pages were imported here. Other pages use some of their rules, and later stylesheets override them.
+import "./components/effort-select.css"
+import "./components/kanban.css"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, needsYou, type OrganizationAction } from "./components/SessionHistory"
+import "./components/artifacts.css"
+import "./components/artifact-library.css"
+import "./components/automations.css"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
-import { BotsHome } from "./components/BotsPanel"
+import "./components/integrations.css"
 import { Customizations } from "./components/Customizations"
-import { OutcomeDetailPanel } from "./components/OutcomesPanel"
+import "./components/skills.css"
+import "./components/github-access.css"
+import "./components/settings.css"
 import { SessionOpening } from "./components/SessionOpening"
 import { loadTranscript, SessionView } from "./components/SessionView"
 import type { IncognitoMode } from "./components/Incognito"
 import { useComposerDrafts } from "./components/composerDraft"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
+import { BotsHome } from "./components/BotsPanel"
+import { OutcomeDetailPanel } from "./components/OutcomesPanel"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
@@ -48,7 +59,8 @@ import { runStartupFetches } from "./startup"
 import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
-import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
+import { installChunkReloadHandlers, isChunkLoadError, loadAhead, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
+import { loadMarkdown } from "./components/LazyMarkdown"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 import { Menu } from "lucide-react"
 import "./mobile.css"
@@ -65,7 +77,8 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
 // Pages behind a tab load when the tab first opens, so a cold load of Home or a session does not carry them.
 const KanbanBoard = React.lazy(async () => ({ default: (await import("./components/KanbanBoard")).KanbanBoard }))
 const AutomationsPage = React.lazy(async () => ({ default: (await import("./components/AutomationsPage")).AutomationsPage }))
-const ArtifactLibrary = React.lazy(async () => ({ default: (await import("./components/ArtifactLibrary")).ArtifactLibrary }))
+// The library draws Markdown as soon as it opens, so it arrives with the renderer.
+const ArtifactLibrary = React.lazy(async () => ({ default: (await Promise.all([import("./components/ArtifactLibrary"), loadMarkdown()]))[0].ArtifactLibrary }))
 const SkillsPanel = React.lazy(async () => ({ default: (await import("./components/Skills")).SkillsPanel }))
 const AgentsPanel = React.lazy(async () => ({ default: (await import("./components/AgentsPanel")).AgentsPanel }))
 const ConnectorsPanel = React.lazy(async () => ({ default: (await import("./components/ConnectorsPanel")).ConnectorsPanel }))
@@ -73,7 +86,7 @@ const loadConnections = () => import("./components/Connections")
 const Connections = React.lazy(async () => ({ default: (await loadConnections()).Connections }))
 const Settings = React.lazy(() => {
   // Connections is drawn inside Settings, so its chunk is requested alongside instead of after it.
-  void loadConnections().catch(() => {})
+  void loadAhead(loadConnections)
   return import("./components/Settings")
 })
 const emptyTimeline = createSessionTimeline().snapshot()
@@ -135,11 +148,10 @@ function App({ account, onAccountChange }: {
   } | null>(null)
   const [approvalTarget, setApprovalTarget] = React.useState<{ sessionId: string | null; id: string }>()
   const activeSessionId = route.tab === "sessions" ? route.sessionId : retainedSessionId
-  // The transcript's code is requested alongside the session's events, not after they arrive.
-  React.useEffect(() => { if (activeSessionId) void loadTranscript().catch(() => {}) }, [activeSessionId])
-  // Most visits open a session next, so Home fetches that code once it is idle instead of on the tap. Safari has no idle callback.
+  // Most visits open a session next, so Home fetches the transcript's code once it is idle instead of on the tap.
+  // Safari has no idle callback.
   React.useEffect(() => {
-    const load = () => void loadTranscript().catch(() => {})
+    const load = () => void loadAhead(() => Promise.all([import("./components/Transcript"), import("./components/Markdown")]))
     if (!window.requestIdleCallback) {
       const timer = window.setTimeout(load, 2000)
       return () => window.clearTimeout(timer)
@@ -147,6 +159,8 @@ function App({ account, onAccountChange }: {
     const idle = window.requestIdleCallback(load, { timeout: 5000 })
     return () => window.cancelIdleCallback(idle)
   }, [])
+  // A chosen session needs that code at once: it is requested alongside the session's events, not after they arrive.
+  React.useEffect(() => { if (activeSessionId) void loadTranscript().catch(() => {}) }, [activeSessionId])
   const activeSessionIdRef = React.useRef(activeSessionId)
   const composerDrafts = useComposerDrafts()
   const creationGeneration = React.useRef(0)
@@ -1053,6 +1067,7 @@ function App({ account, onAccountChange }: {
         )}
         {(activeSession?.id ?? null) === activeSessionId &&
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
+          <React.Suspense fallback={<SessionOpening />}>
           <SessionView
             key={activeSessionId}
             composerDraft={composerDrafts.open(activeSessionId)}
@@ -1155,6 +1170,7 @@ function App({ account, onAccountChange }: {
               }
             } : undefined}
           />
+          </React.Suspense>
         </React.Activity>}
         <React.Suspense fallback={<p role="status">Loading…</p>}>
         {route.tab === "board" && (
@@ -1207,6 +1223,8 @@ function App({ account, onAccountChange }: {
         {route.tab === "artifacts" && <ArtifactLibrary route={route} navigate={navigate} />}
         {route.tab === "customizations" && (
           <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}>
+            {/* A section that is still loading leaves the list of sections in place. */}
+            <React.Suspense fallback={<div className="management-panel"><div className="panel-content"><p role="status">Loading…</p></div></div>}>
             {route.section === "knowledge" && account && <KnowledgePanel key={account.id} query={route.q}
               onQueryChange={q => navigate({ ...route, q }, { replace: true })}
               isAdmin={account.role === "admin"}
@@ -1225,6 +1243,7 @@ function App({ account, onAccountChange }: {
               onQueryChange={q => navigate({ ...route, q }, { replace: true })} />}
             {route.section === "mcp" && <ConnectorsPanel query={route.q}
               onQueryChange={q => navigate({ ...route, q }, { replace: true })} />}
+            </React.Suspense>
           </Customizations>
         )}
         {route.tab === "bots" && route.outcomeId && (
@@ -1245,11 +1264,11 @@ function App({ account, onAccountChange }: {
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} peopleTab={route.peopleTab} onSelectSection={openSettings}
               onReplaceSection={replaceSettingsSection}
-              connections={route.section === "connections" && <Connections provider={route.provider} workspace={route.workspace}
+              connections={route.section === "connections" && <React.Suspense fallback={<p role="status">Loading connections…</p>}><Connections provider={route.provider} workspace={route.workspace}
                 workspaceApps={workspaceApps} allowOnePassword={account.mode === "accounts" || account.mode === "litellm" || account.mode === "proxy"}
                 allowToolChoice={account.gatewaySignIn} onSelect={openConnection}
                 githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
-                gitLabReturn={gitLabReturn} slackError={slackError} onSlackReturnHandled={clearSlackError} />}
+                gitLabReturn={gitLabReturn} slackError={slackError} onSlackReturnHandled={clearSlackError} /></React.Suspense>}
               harnesses={harnesses} defaults={defaults}
               defaultLoading={modelsLoading || (!harnessCatalog && !harnessCatalogFailed) || awaitingPersonalProfile}
               defaultError={harnessCatalogFailed}

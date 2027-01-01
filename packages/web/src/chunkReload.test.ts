@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import {
   installChunkReloadHandlers,
+  loadAhead,
   isChunkLoadError,
   reloadOnceOnChunkError,
   type ChunkReloadDeps,
@@ -107,6 +108,25 @@ test("vite:preloadError reloads once and only suppresses the rethrow then", () =
   assert.equal(prevented, 1)
   // Second failure on the same URL: no reload, and the error must propagate
   // so the ErrorBoundary can show its fallback.
+  target.dispatch("vite:preloadError", { preventDefault: () => { prevented++ } })
+  assert.equal(calls.reloads, 1)
+  assert.equal(prevented, 1)
+})
+
+test("a chunk fetched ahead of need can fail without reloading the page under the person", async () => {
+  const { deps, calls } = fakeDeps()
+  const target = fakeTarget()
+  installChunkReloadHandlers(target, deps)
+  let prevented = 0
+  let fail = (_error: Error) => {}
+  const ahead = loadAhead(() => new Promise((_resolve, reject) => { fail = reject }))
+  // Vite reports the failed fetch before the load rejects. Nobody is waiting on it, so nothing reloads.
+  target.dispatch("vite:preloadError", { preventDefault: () => { prevented++ } })
+  fail(new TypeError("Failed to fetch dynamically imported module: /assets/Transcript-12345678.js"))
+  await ahead
+  assert.equal(calls.reloads, 0)
+  assert.equal(prevented, 0)
+  // The same failure from a load that is needed still reloads.
   target.dispatch("vite:preloadError", { preventDefault: () => { prevented++ } })
   assert.equal(calls.reloads, 1)
   assert.equal(prevented, 1)
