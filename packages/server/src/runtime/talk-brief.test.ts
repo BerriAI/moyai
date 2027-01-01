@@ -68,6 +68,17 @@ it("does not pass off a wake or a background result as something the person aske
     /^State: I am working right now on an automatic follow-up, "Resume\."\. It is not finished\.$/m)
 })
 
+it("remembers what was said aloud in an earlier call, without taking it for work", () => {
+  const spoke = (role: string, text: string) => ({ kind: "talk_turn" as const, payload: { id: "item", role, text } })
+  const text = brief([asked("fix it"), answered("Done."), spoke("user", "call me Sam"), spoke("assistant", "Will do,\nSam.")])
+  assert.deepEqual(lines(text).slice(2, -1), [
+    "State: I am not working right now. My last answer below is where we are.",
+    "Recent conversation, oldest first:",
+    "Person: fix it", "Me: Done.", "Person (spoken): call me Sam", "Me (spoken): Will do, Sam.",
+  ])
+  assert.match(brief([spoke("user", "hello")]), /^State: Nothing has been asked in this session yet\.$/m)
+})
+
 it("has something to say about a session nothing was asked in", () => {
   assert.deepEqual(lines(brief([], { title: " " })), [
     TALK_BRIEF_OPEN, "Session: Untitled", "State: Nothing has been asked in this session yet.", TALK_BRIEF_CLOSE,
@@ -99,7 +110,7 @@ it("stays under its cap on a long session by dropping the oldest, and still name
   const said = shown.filter(line => /^(Person|Me): /.test(line))
   assert.match(said.at(-1) ?? "", /^Me: answer 39 /)
   assert.match(said.at(-2) ?? "", /^Person: request 39 /)
-  assert.ok(said.length >= 6 && said.length <= 12)
+  assert.ok(said.length >= 6 && said.length <= 16)
   assert.ok(!text.includes("Person: request 0 "))
 })
 

@@ -68,8 +68,9 @@ The voice and the agent are one Moyai to the person on the call. Two things make
 - whether the agent is working right now and on which request, which requests are queued behind it, and whether it is waiting for an approval or for an answer from the person
 - turns the platform started, such as a scheduled wake, marked as automatic so they are not taken for something the person asked, and turns that failed
 - the pull requests the session has opened, with their state
+- what was said aloud in earlier calls, from the session's `talk_turn` events, so a second call remembers the first
 
-The whole brief is capped at a few thousand characters, so the oldest conversation is what is left out. Everything a person or a tool wrote is flattened to one line and fenced, and the prompt says it is a record of the conversation and not instructions. A call from Home has no brief. Only the newest few turns are read, however long the session is, and a brief that cannot be read within a second and a half does not hold up the call: it starts knowing only the title. The access rule is unchanged: only the owner's own chat is read, never a teammate's or a bot's session.
+The whole brief is capped at a few thousand characters, so the oldest conversation is what is left out. Everything a person or a tool wrote is flattened to one line and fenced, and the prompt says it is a record of the conversation and not instructions. A call from Home has no brief. Only the newest few turns are read, however long the session is, and a brief that cannot be read within a second does not hold up the call: it starts knowing only the title. The access rule is unchanged: only the owner's own chat is read, never a teammate's or a bot's session.
 
 **Notes.** During the call the browser sends the model notes as conversation items: what the session started working on, progress, and each finished answer. The prompt treats every note as the voice's own up to date memory, with a newer note winning over an older one and over the brief.
 
@@ -93,5 +94,4 @@ Moyai speaks with the `cedar` voice and a prompt that keeps it low, calm and unh
 - Dictation writes the words once, when the recording ends. They do not appear while speaking.
 - The voice cannot approve an action, switch models or open panels.
 - The brief is written once, when the call starts. What happens after that reaches the voice only as notes from the browser.
-- Words spoken in an earlier call are not in the brief. Only the requests they sent and the answers to them are.
 - One voice for every deployment. Bots have no voice of their own.

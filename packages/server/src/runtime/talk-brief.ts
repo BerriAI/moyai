@@ -3,7 +3,7 @@ import type { Run, Session, SessionEvent } from "@moyai/shared"
 /** What a call is told about its session. */
 export type TalkBriefInput = {
   session: Pick<Session, "title" | "status"> & { needsYou?: string | null }
-  /** The session's events, oldest first. Only the conversation in them is used: requests, answers and failed turns. */
+  /** The session's events, oldest first. Only the conversation in them is used: requests, answers, failed turns and what was said in earlier calls. */
   events: Array<Pick<SessionEvent, "kind" | "payload"> & { runId?: string | null }>
   /** The request that started the session, for when `events` no longer reaches back that far. */
   first?: string
@@ -19,7 +19,7 @@ export const TALK_BRIEF_CLOSE = "</session_record>"
 // The newest answer is what "what did you just do" is about, so it keeps the most.
 const NEWEST = 1200
 const OLDER = 280
-const MESSAGES = 12
+const MESSAGES = 16
 const PULL_REQUESTS = 3
 
 /**
@@ -31,7 +31,7 @@ const line = (text: unknown, max: number) => {
   return flat.length > max ? `${flat.slice(0, max).trimEnd()}…` : flat
 }
 
-type Said = { who: "Person" | "Automatic" | "Me" | "Failed"; text: string; runId?: string | null }
+type Said = { who: "Person" | "Automatic" | "Me" | "Failed" | "Person (spoken)" | "Me (spoken)"; text: string; runId?: string | null }
 const QUEUED = 3
 
 /**
@@ -44,6 +44,8 @@ export function talkBrief({ session, events, first, runs = [], pullRequests = []
   const said = events.flatMap(({ kind, payload, runId }): Said[] => {
     const text = kind === "error" ? payload.message : payload.text
     if (typeof text !== "string" || !text.trim()) return []
+    // What was said aloud in an earlier call, so this call remembers it. It is talk, not work: it never sets the state.
+    if (kind === "talk_turn") return [{ who: payload.role === "assistant" ? "Me (spoken)" : "Person (spoken)", text }]
     // A wake or a delegated result the platform queued is not something the person asked.
     if (kind === "user_message") return [{ who: payload.automatic === true || payload.scheduled === true || payload.background === true ? "Automatic" : "Person", text, runId }]
     return kind === "assistant_message" ? [{ who: "Me", text, runId }] : kind === "error" ? [{ who: "Failed", text, runId }] : []
@@ -57,7 +59,7 @@ export function talkBrief({ session, events, first, runs = [], pullRequests = []
   const active = runs.find(run => run.status !== "queued") ?? (busy ? runs[0] : undefined)
   const current = active ? requestOf(active) : busy ? said.findLast(asks) : undefined
   const queued = runs.filter(run => run !== active).flatMap(run => requestOf(run) ?? []).slice(0, QUEUED)
-  const last = said.at(-1)
+  const last = said.findLast(entry => !entry.who.endsWith("(spoken)"))
   const state = active?.status === "waiting_approval" || session.status === "waiting_approval"
     ? `I have stopped in the middle of ${named(current)} and am waiting for the person to approve or deny an action on their screen.`
     : active || busy ? `I am working right now on ${named(current)}. It is not finished.`
@@ -84,7 +86,7 @@ export function talkBrief({ session, events, first, runs = [], pullRequests = []
     shown.unshift(text)
   }
   const started = opening && shown[0] !== `Person: ${opening}` ? [`First request: ${opening}`] : []
-  const older = said.length > shown.length ? ["(Earlier conversation is left out.)"] : []
+  const older = said.length > shown.length || started.length ? ["(Earlier conversation is left out.)"] : []
   return [
     TALK_BRIEF_OPEN, ...head, ...started,
     ...(shown.length ? ["Recent conversation, oldest first:", ...older, ...shown] : []),
