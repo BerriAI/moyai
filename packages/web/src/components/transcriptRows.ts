@@ -10,13 +10,15 @@ export type TranscriptRow = Item | WorkRow | HeadingRow | { kind: "byline"; id: 
 
 const isPrompt = (item: Item) => item.kind === "message" && item.event.kind === "user_message"
 const isAnswer = (item: Item) => item.kind === "message" && item.event.kind === "assistant_message"
+/** Said aloud in a call, by the person or by the voice. It stands on its own row, as a prompt does. */
+const isSpoken = (item: Item) => item.kind === "message" && item.event.kind === "talk_turn"
 const isStep = (item: Item) => item.kind === "activity"
   || (item.kind === "message" && (item.event.kind === "assistant_segment" || item.event.kind === "assistant_delta"))
 
 // Files, pages and notices have no turn of their own and stay with the one around them.
 function itemTurn(item: Item) {
   if (item.kind === "activity") return item.runId
-  return item.kind === "message" ? eventTurn(item.event) : undefined
+  return item.kind === "message" && !isSpoken(item) ? eventTurn(item.event) : undefined
 }
 
 const otherSpeakers = new WeakMap<Item[], boolean>()
@@ -94,9 +96,16 @@ export function transcriptRows({ items, runTimes, scheduledRuns }: Pick<SessionT
       speaking = false
       continue
     }
+    if (isSpoken(items[start])) {
+      const said = items[start++]
+      rows.push(said)
+      // The voice is not the agent, so the agent's next reply still says who it is from.
+      speaking = false
+      continue
+    }
     let turn = itemTurn(items[start])
     let end = start + 1
-    for (; end < items.length && !isPrompt(items[end]); end++) {
+    for (; end < items.length && !isPrompt(items[end]) && !isSpoken(items[end]); end++) {
       const next = itemTurn(items[end])
       if (next === undefined) continue
       if (turn !== undefined && next !== turn) break
