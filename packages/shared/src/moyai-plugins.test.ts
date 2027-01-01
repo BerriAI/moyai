@@ -1,7 +1,6 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
 import { describe, it } from "node:test"
-import { MOYAI_SDK_VERSION, parseMoyaiPluginYaml, satisfiesVersionRange } from "./moyai-plugins.js"
+import { parseMoyaiPluginYaml, satisfiesVersionRange } from "./moyai-plugins.js"
 
 const MANIFEST = `
 apiVersion: moyai.ai/v1
@@ -44,11 +43,6 @@ describe("moyai-plugin.yaml", () => {
 })
 
 describe("satisfiesVersionRange", () => {
-  it("checks plugins against the version this package ships as", () => {
-    const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }
-    assert.equal(MOYAI_SDK_VERSION, version)
-  })
-
   it("matches the npm range forms a plugin can declare", () => {
     const cases: Array<[version: string, range: string, expected: boolean]> = [
       ["2.0.0", "^2.0.0", true],

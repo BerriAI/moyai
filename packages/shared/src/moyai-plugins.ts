@@ -1,12 +1,6 @@
 import { parse as parseYaml } from "yaml"
 import { z } from "zod"
 
-/**
- * The SDK version a plugin's `sdk` range is checked against. A constant, not a package.json read,
- * because the packed server is one bundled file. A test keeps it equal to this package's version.
- */
-export const MOYAI_SDK_VERSION = "2.0.0"
-
 type Version = [number, number, number]
 
 function parseVersion(raw: string): Version | null {
