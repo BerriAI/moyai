@@ -163,11 +163,11 @@ export function registerProxyApiAuthentication(
     const user = actingUser(request) ?? await authenticate(request)
     if (user) verifiedUsers.set(request, user)
     else {
-      await limitAnonymous?.(request, reply)
-      if (reply.sent) return
-      // A person lands on these two in a browser window, so they render their own signed-out page.
+      // A person lands on these two in a browser window, so they render their own signed-out page. The
+      // rate limit hook that runs next counts the request, so it is not counted here as well.
       if (request.method === "GET" && CONNECTOR_SIGN_IN_PATHS.has(path)) return
-      return reply.status(401).send({ error: "Not authenticated" })
+      await limitAnonymous?.(request, reply)
+      if (!reply.sent) return reply.status(401).send({ error: "Not authenticated" })
     }
   })
 }
