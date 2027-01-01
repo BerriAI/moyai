@@ -58,11 +58,16 @@ async function fixture(t: TestContext, tools?: (call: ToolsCall) => ReturnType<W
     return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
   })
   const calls: ToolsCall[] = []
+  // The lookup is the first step of a turn these tests can see: it runs before anything is sent to
+  // the runner. Delivery records are read here, keyed by run, to show they were stored by then.
+  const watchAtLookup = new Map<string, Record<string, unknown> | undefined>()
   const sessions = new SessionOrchestrator(
     config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config), undefined,
     async (_session, run, actor, source) => {
       const call = { run, interactive: actor.interactive, source }
       calls.push(call)
+      const key = `slack:turn:${run.id}:watch`
+      watchAtLookup.set(run.id, box.open<Record<string, unknown>>(key, await store.getGatewayGrant(key)) ?? undefined)
       return tools?.(call)
     },
   )
@@ -97,9 +102,22 @@ async function fixture(t: TestContext, tools?: (call: ToolsCall) => ReturnType<W
     const turn = await eventually(() => turns.find(turn => turn.runId === run.id))
     return { run, turn, release: () => held.get(run.id)?.() }
   }
-  const userMessage = async (session: Session, runId: string) =>
-    (await store.listEvents(session.id)).find(event => event.runId === runId && event.kind === "user_message")!.payload
-  return { store, sessions, turns, calls, linkId, eventually, finished, install, slackTurn, userMessage }
+  const userEvent = async (session: Session, runId: string) =>
+    (await store.listEvents(session.id)).find(event => event.runId === runId && event.kind === "user_message")!
+  const userMessage = async (session: Session, runId: string) => (await userEvent(session, runId)).payload
+  /**
+   * Where an automatic turn's answer is delivered. The record is written in the step that queues
+   * the turn, so it already exists, pointing at the turn's own message, when the turn first runs.
+   */
+  const watchWhenStarted = async (session: Session, runId: string) => {
+    const watch = watchAtLookup.get(runId)
+    assert.ok(watch, "the delivery record must exist before the turn's first step")
+    assert.equal(watch.cursor, (await userEvent(session, runId)).seq)
+    const key = `slack:turn:${runId}:watch`
+    assert.deepEqual(box.open(key, await store.getGatewayGrant(key)), watch)
+    return watch
+  }
+  return { store, sessions, turns, calls, linkId, eventually, finished, install, slackTurn, userMessage, watchWhenStarted }
 }
 
 test("a Slack DM turn streams its answer and carries the reply rules and workspace tools to the runner", async t => {
@@ -215,7 +233,7 @@ test("a Slack turn whose access was revoked fails before anything reaches the ru
 })
 
 test("a Slack timer that keeps the owner's access comes back as the owner's own Slack turn", async t => {
-  const { store, sessions, turns, calls, linkId, eventually, finished, install, slackTurn, userMessage } = await fixture(t)
+  const { store, sessions, turns, calls, linkId, eventually, finished, install, slackTurn, userMessage, watchWhenStarted } = await fixture(t)
   await install({ allowTools: true })
   const session = await sessions.createSession(owner)
   const source = slackSource("dm", linkId)
@@ -253,18 +271,17 @@ test("a Slack timer that keeps the owner's access comes back as the owner's own 
   assert.equal(calls.at(-1)?.run.id, run.id)
   assert.equal(calls.at(-1)?.interactive, true)
   assert.deepEqual(calls.at(-1)?.source, source)
-  // The wake registers where its answer is delivered, in the same step that queued it.
-  const watchKey = `slack:turn:${run.id}:watch`
-  const watch = box.open<Record<string, unknown>>(watchKey, await store.getGatewayGrant(watchKey))
-  assert.deepEqual(watch?.target, { channel: "D1", senderId: "U2" })
-  assert.equal(watch?.installation, installation)
-  assert.equal(watch?.linkId, linkId)
-  assert.equal(watch?.nativeReply, true)
+  // The wake registers where its answer is delivered before it starts running.
+  const watch = await watchWhenStarted(session, run.id)
+  assert.deepEqual(watch.target, { channel: "D1", senderId: "U2" })
+  assert.equal(watch.installation, installation)
+  assert.equal(watch.linkId, linkId)
+  assert.equal(watch.nativeReply, true)
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
 })
 
 test("a Slack timer without the owner's tool consent runs as a restricted wake in the same thread", async t => {
-  const { store, sessions, turns, linkId, eventually, finished, install, slackTurn, userMessage } = await fixture(t)
+  const { store, sessions, turns, linkId, eventually, finished, install, slackTurn, userMessage, watchWhenStarted } = await fixture(t)
   // Linked, but the owner never allowed tools in channels.
   await install({ allowTools: true })
   const session = await sessions.createSession(owner)
@@ -289,9 +306,8 @@ test("a Slack timer without the owner's tool consent runs as a restricted wake i
   assert.ok(turn.prompt.includes("This is an automatic wake, not new authorization."))
   assert.match(turn.prompt, /You are U1 in a Slack shared thread/)
   assert.equal(turn.streamMessages, true)
-  const watchKey = `slack:turn:${run.id}:watch`
-  const watch = box.open<Record<string, unknown>>(watchKey, await store.getGatewayGrant(watchKey))
-  assert.deepEqual(watch?.target, { channel: "C1", threadTs: "1700.1", senderId: "U2" })
+  const watch = await watchWhenStarted(session, run.id)
+  assert.deepEqual(watch.target, { channel: "C1", threadTs: "1700.1", senderId: "U2" })
 })
 
 test("a Slack timer wake fails before the runner when its workspace access cannot be checked", async t => {
@@ -359,7 +375,7 @@ async function delegatedResult(
 }
 
 test("a delegated result resumes the owner's Slack turn with its access and replays their request", async t => {
-  const { store, calls, linkId, finished, session, source, followup, turn: submitted, userMessage } =
+  const { calls, linkId, finished, session, source, followup, turn: submitted, userMessage, watchWhenStarted } =
     await delegatedResult(t, { allowChannelTools: true })
   const turn = await submitted()
   assert.equal((await finished(followup.id)).status, "completed")
@@ -378,15 +394,14 @@ test("a delegated result resumes the owner's Slack turn with its access and repl
   assert.equal(turn.progressDeadline, undefined)
   assert.deepEqual(calls.at(-1)?.source, source)
   assert.equal(calls.at(-1)?.interactive, true)
-  const watchKey = `slack:turn:${followup.id}:watch`
-  const watch = box.open<Record<string, unknown>>(watchKey, await store.getGatewayGrant(watchKey))
-  assert.deepEqual(watch?.target, { channel: "C1", threadTs: "1700.1", senderId: "U2" })
-  assert.equal(watch?.linkId, linkId)
-  assert.equal(watch?.nativeReply, true)
+  const watch = await watchWhenStarted(session, followup.id)
+  assert.deepEqual(watch.target, { channel: "C1", threadTs: "1700.1", senderId: "U2" })
+  assert.equal(watch.linkId, linkId)
+  assert.equal(watch.nativeReply, true)
 })
 
 test("a delegated result without the owner's Slack tool consent still answers in the thread, unattended", async t => {
-  const { store, finished, session, source, followup, turn: submitted, userMessage } =
+  const { finished, session, source, followup, turn: submitted, userMessage, watchWhenStarted } =
     await delegatedResult(t, { allowTools: true })
   const turn = await submitted()
   assert.equal((await finished(followup.id)).status, "completed")
@@ -399,7 +414,7 @@ test("a delegated result without the owner's Slack tool consent still answers in
   assert.ok(turn.prompt.includes("Reviewer found one bug."))
   assert.ok(!turn.prompt.includes("This turn keeps the access of the turn that started the task."))
   assert.equal(turn.streamMessages, true)
-  assert.ok(await store.getGatewayGrant(`slack:turn:${followup.id}:watch`))
+  assert.deepEqual((await watchWhenStarted(session, followup.id)).target, { channel: "C1", threadTs: "1700.1", senderId: "U2" })
 })
 
 test("a delegated result with the owner's access fails before the runner when workspace access cannot be checked", async t => {
