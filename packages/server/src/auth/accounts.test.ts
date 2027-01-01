@@ -792,6 +792,7 @@ describe("accounts, roles and settings", () => {
     const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     assert.equal((await call("GET", path, admin)).json().url, "")
     assert.deepEqual((await call("GET", "/api/models", admin)).json(), { models: [] })
+    assert.equal((await call("GET", "/api/me", admin)).json().gatewayConnected, false)
 
     const token = randomUUID()
     const input = { url: gatewayUrl + "/v1/", method: "service-account", token }
@@ -802,6 +803,7 @@ describe("accounts, roles and settings", () => {
     assert.equal(saved.statusCode, 200)
     assert.deepEqual(saved.json(), { url: gatewayUrl, method: "service-account", hasToken: true, supportsPasswordSkills: true, updatedAt: saved.json().updatedAt })
     assert.ok(!saved.body.includes(token))
+    assert.equal((await call("GET", "/api/me", admin)).json().gatewayConnected, true)
     const row = await store.getSetting("ai_gateway")
     assert.ok(row?.value.token)
     assert.ok(!JSON.stringify(row).includes(token))

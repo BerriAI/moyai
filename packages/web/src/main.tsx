@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, gatewayUsageUrl, modelAvailableForHarness, resolveSessionPreference } from "@moyai/shared"
-import type { Approval, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, GatewaySettingsView, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./desktop.css"
@@ -23,6 +23,7 @@ import { AutomationsPage } from "./components/AutomationsPage"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
 import { AgentsPanel } from "./components/AgentsPanel"
 import { Customizations } from "./components/Customizations"
+import { GatewayConnect } from "./components/CustomizationsGateway"
 import { SkillsPanel } from "./components/Skills"
 import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
@@ -43,7 +44,7 @@ import {
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
-import { canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
+import { appRouteUrl, canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { usePageUsage } from "./pageUsage"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
@@ -369,6 +370,18 @@ function App({ account, onAccountChange }: {
     void refreshSessions().catch(() => {})
   }
 
+  const canManageGateway = Boolean(account?.permissions?.includes("gateway.manage"))
+  function applyGatewaySettings(settings: GatewaySettingsView) {
+    setGatewayRevision(settings.updatedAt)
+    onAccountChange({
+      gatewaySignIn: Boolean(account?.subject && settings.method === "token-exchange"),
+      personalGateway: settings.method === "personal-key" && !account?.subject,
+      skillsEnabled: account?.signIn === "sso" ? settings.method !== "personal-key" : settings.supportsPasswordSkills,
+      skillsHubUrl: settings.url + "/ui/skills",
+      gatewayConnected: Boolean(settings.url),
+      usageUrl: gatewayUsageUrl(settings.url) ?? undefined,
+    })
+  }
   function openSettings(section: SettingsSection, peopleTab?: SettingsRoute["peopleTab"]) {
     navigate({ tab: "settings", section, peopleTab })
   }
@@ -1149,7 +1162,16 @@ function App({ account, onAccountChange }: {
           onRunStarted={() => void refreshSessions().catch(() => {})} />}
         {route.tab === "artifacts" && <ArtifactLibrary route={route} navigate={navigate} />}
         {route.tab === "customizations" && (
-          <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}>
+          <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}
+            gateway={account?.gatewayConnected === undefined ? undefined : {
+              connected: account.gatewayConnected,
+              modelsUrl: appRouteUrl({ tab: "settings", section: "session-preferences" }),
+              ...(canManageGateway && { settingsUrl: appRouteUrl({ tab: "settings", section: "gateway" }) }),
+              // Only accounts mode keeps the gateway connection in Settings; elsewhere it is deployment configuration.
+              ...(canManageGateway && account.mode === "accounts" && {
+                connect: <GatewayConnect signedInWithSso={account.signIn === "sso"} onSave={applyGatewaySettings} />,
+              }),
+            }}>
             {route.section === "knowledge" && account && <KnowledgePanel key={account.id} query={route.q}
               onQueryChange={q => navigate({ ...route, q }, { replace: true })}
               isAdmin={account.role === "admin"}
@@ -1198,16 +1220,7 @@ function App({ account, onAccountChange }: {
               models={models} modelsError={modelError} modelLoadFailed={modelLoadFailed}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
-              onGatewayChange={settings => {
-                setGatewayRevision(settings.updatedAt)
-                onAccountChange({
-                  gatewaySignIn: Boolean(account?.subject && settings.method === "token-exchange"),
-                  personalGateway: settings.method === "personal-key" && !account?.subject,
-                  skillsEnabled: account?.signIn === "sso" ? settings.method !== "personal-key" : settings.supportsPasswordSkills,
-                  skillsHubUrl: settings.url + "/ui/skills",
-                  usageUrl: gatewayUsageUrl(settings.url) ?? undefined,
-                })
-              }}
+              onGatewayChange={applyGatewaySettings}
               collapsed={settingsCollapsed} />
           </React.Suspense>
         )}

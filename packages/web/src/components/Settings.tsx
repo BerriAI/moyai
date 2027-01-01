@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu, Tabs } from "radix-ui"
 import { BarChart3, Bell, Blocks, Check, Cpu, ExternalLink, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import { BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS, PERMISSIONS, PERMISSION_GROUPS, isBuiltInRole, type GatewayAuthMethod, type GatewaySettingsInput, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type Permission, type RoleView, type SessionProfiles, type SsoSettingsView, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
+import { BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS, PERMISSIONS, PERMISSION_GROUPS, isBuiltInRole, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type Permission, type RoleView, type SessionProfiles, type SsoSettingsView, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
 import { modelAfterHarnessChange, modelLabel, modelsForHarness } from "../modelSelection"
@@ -20,6 +20,7 @@ import { SecretList } from "./SecretList"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SessionExecutionSettings } from "./SessionExecutionSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
+import { GatewaySettingsForm } from "./GatewaySettingsForm"
 import { A2AGatewayCard } from "./A2AGatewayCard"
 import { SsoSettings } from "./SsoSettings"
 import { McpCallbackSettings } from "./McpCallbackSettings"
@@ -1028,76 +1029,4 @@ function GatewaySettings({ onSave, signedInWithSso }: {
     <GatewayOptionsCard showLoginRegistration={false} />
     <A2AGatewayCard />
   </section>
-}
-
-function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave }: {
-  settings: GatewaySettingsView
-  signedInWithSso: boolean
-  saved: boolean
-  onEdit: () => void
-  onSave: (settings: GatewaySettingsView) => void
-}) {
-  const [method, setMethod] = React.useState<GatewayAuthMethod>(settings.method)
-  const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState("")
-  const [status, setStatus] = React.useState("")
-
-  async function testSavedConnection() {
-    setBusy(true); setError(""); setStatus("")
-    try {
-      const { modelCount } = await api.testGateway()
-      setStatus(`Connected. Found ${modelCount} ${modelCount === 1 ? "model" : "models"}.`)
-    } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
-  }
-
-  async function submit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const form = new FormData(event.currentTarget)
-    const input: GatewaySettingsInput = {
-      method,
-      url: String(form.get("url")).trim(),
-      ...(method === "service-account" && { token: String(form.get("token")).trim() || undefined }),
-    }
-    setBusy(true); setError(""); setStatus(""); onEdit()
-    try {
-      onSave(await api.saveGateway(input))
-    } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
-  }
-
-  return <form className="settings-card" onSubmit={submit} onChange={() => { setStatus(""); setError(""); onEdit() }}>
-    <div className="settings-card-body">
-      <p className="management-muted">Connect LiteLLM for models and MCP tools. Changing the gateway URL or authentication method requires SSO users to sign in again.</p>
-      {error && <ErrorNotice>{error}</ErrorNotice>}
-      <div className="settings-form-grid">
-        <Field label="Gateway URL">
-          <input className="management-input" name="url" type="url" required defaultValue={settings.url} placeholder="https://gateway.example.com" />
-        </Field>
-        <Field label="Authentication method">
-          <select className="management-input" value={method} onChange={event => setMethod(event.target.value as GatewayAuthMethod)}>
-            <option value="personal-key">Personal virtual keys</option>
-            <option value="service-account">Service account token</option>
-            <option value="token-exchange">Token exchange</option>
-          </select>
-        </Field>
-        {method === "service-account" && <Field label="Service account token" hint={
-          settings.hasToken ? "Leave blank to keep the saved token for this URL. Everyone uses this token's gateway permissions." : "Everyone uses this token's gateway permissions."
-        }>
-          <input className="management-input" name="token" type="password" autoComplete="new-password" required={!settings.hasToken} />
-        </Field>}
-      </div>
-      {method === "personal-key" && <p className="management-muted">
-        Each user signs in with a password and adds a LiteLLM virtual key in Settings → Personal credentials. Use HTTPS to protect keys in transit.
-      </p>}
-      {method === "token-exchange" && <p className="management-muted">
-        Moyai sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
-        then sign in with SSO to test. Password accounts cannot use this method.
-      </p>}
-    </div>
-    <footer className="settings-card-footer">
-      <span role="status" className="management-muted">{status || (saved ? "Gateway settings saved." : "")}</span>
-      <Button type="submit" disabled={busy}>Save changes</Button>
-      {settings.method !== "personal-key" && <Button type="button" variant="outline" onClick={testSavedConnection}
-        disabled={busy || !settings.url || (settings.method === "token-exchange" && !signedInWithSso)}>Test saved connection</Button>}
-    </footer>
-  </form>
 }
