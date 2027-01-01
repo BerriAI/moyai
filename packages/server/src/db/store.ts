@@ -4,7 +4,6 @@ import { assertSnapshot } from "./snapshot.js"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
-import { botsSlice } from "../plugins/bots/store.js"
 import { sessionScopedSlices, type AnyStoreSlice, type MemorySlice, type SliceMethods, type SliceOperation, type StoreSlice } from "./slice.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
@@ -16,7 +15,6 @@ import {
   slackVisibleText,
   type Approval,
   type Automation,
-  type Bot,
   type Connection,
   type LocalHandoff,
   type SandboxPlugin,
@@ -340,13 +338,6 @@ export interface Store {
   listPendingApprovals(sessionIds: string[]): Promise<Approval[]>
   changeApproval(expected: Approval, session: Session, decision: ApprovalDecision): Promise<Approval | null>
   expirePendingApprovals(runId: string): Promise<void>
-
-  // Bots
-  upsertBot(bot: Bot): Promise<Bot>
-  listBots(): Promise<Bot[]>
-  getBot(id: string): Promise<Bot | null>
-  botInUse(id: string): Promise<boolean>
-  deleteBot(id: string): Promise<boolean>
 
   // Automations
   upsertAutomation(auto: Automation, expectedRevision?: string): Promise<Automation | null>
@@ -2066,13 +2057,6 @@ export class PostgresStore implements Store {
     })
   }
 
-  // Bot storage lives in plugins/bots. These stay until every caller asks it directly.
-  upsertBot(bot: Bot) { return this.slice(botsSlice).upsertBot(bot) }
-  listBots() { return this.slice(botsSlice).listBots() }
-  getBot(id: string) { return this.slice(botsSlice).getBot(id) }
-  botInUse(id: string) { return this.slice(botsSlice).botInUse(id) }
-  deleteBot(id: string) { return this.slice(botsSlice).deleteBot(id) }
-
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     return this.db.transaction(async tx => {
       const { id, ownerId, createdAt, lastRunAt, lastRunSessionId, lastRunStatus, lastRunError, lastStartError, ...settings } = a
@@ -3393,13 +3377,6 @@ export class MemoryStore implements Store {
     this.notifyUserSessions(session.userId)
     return next
   }
-
-  // Bot storage lives in plugins/bots. These stay until every caller asks it directly.
-  upsertBot(bot: Bot) { return this.slice(botsSlice).upsertBot(bot) }
-  listBots() { return this.slice(botsSlice).listBots() }
-  getBot(id: string) { return this.slice(botsSlice).getBot(id) }
-  botInUse(id: string) { return this.slice(botsSlice).botInUse(id) }
-  deleteBot(id: string) { return this.slice(botsSlice).deleteBot(id) }
 
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     const current = this.automations.get(a.id)
