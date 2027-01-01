@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import test, { after, type TestContext } from "node:test"
 import React, { act } from "react"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import type { Speech } from "../src/components/Speech"
 import type { Talk } from "../src/components/Talk"
 

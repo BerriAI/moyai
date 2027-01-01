@@ -3,7 +3,7 @@ import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
 import React, { act } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import { ConnectionOverview } from "../src/components/ConnectionOverview"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
