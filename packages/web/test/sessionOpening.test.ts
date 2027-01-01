@@ -41,6 +41,28 @@ test("forced-colors mode keeps the skeleton marks visible without background fil
   assert.match(skeleton, /(border|outline)[^;]*\b(GrayText|CanvasText|ButtonText)\b/, "outlines the marks with a system color")
 })
 
+// On a phone a panel takes the whole conversation. Removing the chat with display: none throws its style and layout
+// away, so closing the panel had to build the whole transcript again.
+test("a panel that covers the chat on a narrow screen keeps the transcript's layout", () => {
+  const read = (name: string) => readFileSync(new URL(`../src/components/${name}.css`, import.meta.url), "utf8")
+  const session = read("session")
+  assert.match(session, /\.workspace > \.chat \{ grid-area: 1 \/ 1; \}/, "the chat names its cell, so a panel can share it")
+  assert.match(session, /\.workspace \{[^}]*--chat-covered: flex;/)
+  assert.match(session, /@supports not \(content-visibility: hidden\) \{\s*\.workspace \{ --chat-covered: none; \}\s*\}/,
+    "a browser that cannot skip drawing the chat removes it as before")
+  const covers = [
+    ["workspace", ".workspace > .chat:has(~ .workspace-panel, ~ .artifact-panel-slot:not([hidden]))", ".workspace > :is(.workspace-panel, .artifact-panel-slot)"],
+    ["computer", ".workspace > .chat:has(~ .computer-panel)", ".workspace > .computer-panel"],
+    ["artifacts", ".workspace > .chat:has(~ .artifact-viewer)", ".workspace > .artifact-viewer"],
+  ]
+  for (const [sheet, chat, panel] of covers) {
+    const css = read(sheet)
+    const rule = (selector: string) => css.split("\n").find(line => line.trim().startsWith(selector + " {"))
+    assert.match(rule(chat) ?? "", /\{ display: var\(--chat-covered\); content-visibility: hidden; \}/, `${sheet}.css keeps the covered chat laid out`)
+    assert.match(rule(panel) ?? "", /\{ grid-area: 1 \/ 1; z-index: 1; \}/, `${sheet}.css puts the panel over the chat's cell`)
+  }
+})
+
 // Regression for slow long conversations: Chromium cannot tell which elements a rule with :has() may newly match when
 // its last part fits any element, so it styles the whole page again on every insertion. Each history step, streamed
 // word and keystroke then pays for every element in the conversation.
