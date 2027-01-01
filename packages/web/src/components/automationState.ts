@@ -35,28 +35,52 @@ export function dateLabel(date: string) {
   return Number.isNaN(value.getTime()) ? "Unavailable" : value.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" })
 }
 
-const localZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone
+/** The viewer's time zone, when the device names one. Reading it builds a formatter, so a list reads it once and hands it to every row. */
+export const localZone = (): string | undefined => Intl.DateTimeFormat().resolvedOptions().timeZone
+
+// Building a formatter costs far more than using one, and every row of a list asks for the same few.
+// Only those asked for by time zone are kept, so one made before the device changed zone is never used for the new one.
+const formatters = new Map<string, Intl.DateTimeFormat>()
+function formatter(locale: string | undefined, options: Intl.DateTimeFormatOptions) {
+  if (!options.timeZone) return new Intl.DateTimeFormat(locale, options)
+  const key = JSON.stringify([locale, options])
+  let found = formatters.get(key)
+  if (!found) {
+    if (formatters.size >= 200) formatters.clear()
+    formatters.set(key, found = new Intl.DateTimeFormat(locale, options))
+  }
+  return found
+}
+
 /** The schedule's time zone, only when its clock times would otherwise read as the viewer's own. */
 export function scheduleZone(auto: Pick<Automation, "triggerType" | "cronExpression" | "timezone">, viewer = localZone(), at = new Date()): string {
   if (auto.triggerType !== "cron" || /^\S+\s+\*(\s|$)/.test(auto.cronExpression?.trim() ?? "")) return ""
-  const clock = (timeZone: string, timeZoneName?: "short") =>
-    new Intl.DateTimeFormat("en-US", { timeZone, dateStyle: timeZoneName ? undefined : "short", timeStyle: timeZoneName ? undefined : "short", timeZoneName })
+  const clock = (timeZone: string | undefined, timeZoneName?: "short") =>
+    formatter("en-US", { timeZone, dateStyle: timeZoneName ? undefined : "short", timeStyle: timeZoneName ? undefined : "short", timeZoneName })
   try {
     if (clock(auto.timezone).format(at) === clock(viewer).format(at)) return ""
     return clock(auto.timezone, "short").formatToParts(at).find(part => part.type === "timeZoneName")?.value ?? auto.timezone
   } catch { return auto.timezone }
 }
 
-/** "Today, 9:00 AM", "Tomorrow, …", a weekday within the coming week, otherwise the date. */
-export function relativeTime(date: string, now = new Date()): string {
+/**
+ * "Today, 9:00 AM", "Tomorrow, …", a weekday within the coming week, otherwise the date.
+ * A list passes the viewer's `zone`, read once with `localZone`, so its rows share their formatters.
+ */
+export function relativeTime(date: string, now = new Date(), zone?: string): string {
   const value = new Date(date)
   if (Number.isNaN(value.getTime())) return "Unavailable"
   const midnight = (day: Date) => Date.UTC(day.getFullYear(), day.getMonth(), day.getDate())
   const days = (midnight(value) - midnight(now)) / 864e5
+  const text = (options: Intl.DateTimeFormatOptions) => {
+    // A device can report a zone that a formatter then refuses by name. Its own default still works.
+    try { if (zone) return formatter(undefined, { ...options, timeZone: zone }).format(value) } catch { /* Written with the default below. */ }
+    return new Intl.DateTimeFormat(undefined, options).format(value)
+  }
   const day = days === 0 ? "Today" : days === 1 ? "Tomorrow" : days === -1 ? "Yesterday"
-    : value.toLocaleDateString(undefined, days > 1 && days < 7 ? { weekday: "long" }
+    : text(days > 1 && days < 7 ? { weekday: "long" }
       : { month: "short", day: "numeric", ...(Math.abs(days) > 180 && { year: "numeric" }) })
-  return `${day}, ${value.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`
+  return `${day}, ${text({ hour: "numeric", minute: "2-digit" })}`
 }
 
 export type RunState = "running" | "approval" | "finished" | "failed" | "sign_in" | "skipped" | "ended"
