@@ -10,17 +10,17 @@ function readJson(relativePath: string): { scripts?: Record<string, string>; com
 
 // Workspace tests resolve internal packages through their dist/ exports:
 // runner, server, and web tests import @moyai/shared, and server tests also
-// import @moyai/runner. Nothing imports @moyai/server, and web tests run from
-// source, so the root test script must build exactly these two prerequisites,
+// import @moyai/runner and @moyai/core. Nothing imports @moyai/server, and web
+// tests run from source, so the root test script must build exactly these three prerequisites,
 // via one incremental tsc -b that follows the project-reference order, before
 // any downstream workspace tests. After a full build (as in CI, where npm test
 // runs concurrently with the web typecheck) the tsc -b must be a no-op, so it
 // must not be forced.
-it("root npm test builds @moyai/shared and @moyai/runner incrementally before downstream workspace tests", () => {
+it("root npm test builds @moyai/shared, @moyai/runner and @moyai/core incrementally before downstream workspace tests", () => {
   const testScript = readJson("../../../package.json").scripts?.test ?? ""
 
-  const buildIndex = testScript.indexOf("tsc -b packages/shared packages/runner")
-  assert.notEqual(buildIndex, -1, `root test script must tsc -b the shared and runner projects: ${testScript}`)
+  const buildIndex = testScript.indexOf("tsc -b packages/shared packages/runner packages/core &&")
+  assert.notEqual(buildIndex, -1, `root test script must tsc -b the shared, runner and core projects: ${testScript}`)
   assert.ok(!testScript.includes("--force"), `prerequisite build must stay incremental (no --force): ${testScript}`)
 
   for (const workspace of ["@moyai/runner", "@moyai/server", "@moyai/web"]) {
@@ -38,7 +38,7 @@ it("root npm test builds @moyai/shared and @moyai/runner incrementally before do
 // the build info inside dist/ makes "build info without outputs" impossible,
 // so a non-forced tsc -b reliably re-emits after dist/ is removed.
 it("test-prerequisite projects keep tsbuildinfo inside dist so deleting dist forces a rebuild", () => {
-  for (const project of ["shared", "runner"]) {
+  for (const project of ["shared", "runner", "core"]) {
     const options = readJson(`../../${project}/tsconfig.json`).compilerOptions ?? {}
     assert.equal(
       options.tsBuildInfoFile,
