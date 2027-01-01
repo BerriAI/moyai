@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createTiming, KEPT, timedSessionLoad, timingReport, transcriptStep, type Device, type Fetched } from "../src/timing.js"
+import { createTiming, KEPT, timedSessionLoad, transcriptStep, type Device, type Fetched } from "../src/timing.js"
+import { timingReport } from "../src/timingReport.js"
 
 /** A page whose clock and frames the test moves by hand. */
 function page() {

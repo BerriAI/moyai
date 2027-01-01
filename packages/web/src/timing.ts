@@ -12,7 +12,7 @@ import React from "react"
  */
 export const KEPT = 40
 /** An input or a task that holds the page longer than this is kept with what the person was doing. */
-const SLOW_MS = 200
+export const SLOW_MS = 200
 /** A tap explains a change on screen only when the change starts this soon after it. */
 const INPUT_FRESH_MS = 5_000
 /** A press can start a session's request this long before the tap it becomes. */
@@ -344,52 +344,8 @@ export interface Device {
   unmeasured: string[]
 }
 
-const SLOW_INPUTS = "slow inputs", LONG_TASKS = "long tasks"
-
-const doingWords: Record<Doing, string> = {
-  load: "while loading", session_open: "while opening a session", menu_open: "while opening the menu", send: "while sending",
-  typing: "while typing", tap: "after a tap", back: "after going back", idle: "with no input",
-}
-
-/** The timings as plain text, to read on the device or copy to someone else. */
-export function timingReport({ load, sessions, worstInput, slowInputs, longTasks, worstTask, entries }: TimingSnapshot, device: Device): string {
-  const lines = ["Moyai speed on this device"]
-  lines.push([
-    device.cores && `${device.cores} cores`, device.memoryGb && `${device.memoryGb} GB memory`, device.connection,
-    device.phone ? "phone layout" : "wide layout", sessions !== undefined && `${sessions} sessions`,
-  ].filter(Boolean).join(", "))
-  if (device.unmeasured.length) lines.push(`Not measured by this browser: ${device.unmeasured.join(", ")}`)
-  const loaded = [
-    load.paint !== undefined && `first paint ${load.paint} ms`, load.content !== undefined && `content ${load.content} ms`,
-    load.usable !== undefined && `usable ${load.usable} ms`,
-  ].filter(Boolean)
-  lines.push(loaded.length ? `Load: ${loaded.join(", ")}` : "Load: not measured")
-  // A browser that cannot measure inputs or tasks has none to report, which must not read as having had none.
-  const inputs = !device.unmeasured.includes(SLOW_INPUTS), tasks = !device.unmeasured.includes(LONG_TASKS)
-  if (inputs) lines.push(`Slowest input ${worstInput ? `${worstInput} ms` : `under ${SLOW_MS} ms`}.`)
-  if (inputs || tasks) lines.push(`Over ${SLOW_MS} ms: ${[
-    inputs && `${slowInputs} inputs`, tasks && `${longTasks} long tasks${worstTask ? `, longest ${worstTask} ms` : ""}`,
-  ].filter(Boolean).join(", ")}.`)
-  if (entries.length) lines.push("")
-  for (const entry of entries) {
-    const at = `+${(entry.at / 1000).toFixed(1)}s`
-    if (entry.kind === "session_open") {
-      const waited = entry.request !== undefined && entry.network !== undefined
-        ? `: request ${entry.request}, network ${entry.network}${entry.parse === undefined ? "" : `, parse ${entry.parse}`}, `
-          + `draw ${Math.max(0, entry.first - entry.request - entry.network - (entry.parse ?? 0))}`
-        : ""
-      lines.push(`${at} open session (${entry.from}${entry.cached ? ", cached" : ""}) first message ${entry.first} ms, `
-        + `${entry.full === undefined ? "left before all was drawn" : `all ${entry.full} ms`}${waited}`
-        + [
-          entry.kb !== undefined && `${entry.kb} KB (${entry.wireKb} KB sent)`,
-          entry.events !== undefined && `${entry.events} events`, entry.rows !== undefined && `${entry.rows} rows`,
-        ].filter(Boolean).map(part => `; ${part}`).join(""))
-    } else if (entry.kind === "menu_open" || entry.kind === "send") lines.push(`${at} ${entry.kind === "send" ? "send" : "open menu"} ${entry.ms} ms`)
-    else if (entry.kind === "slow_input") lines.push(`${at} slow input ${entry.ms} ms (${entry.event}) ${doingWords[entry.doing]}`)
-    else lines.push(`${at} long task ${entry.ms} ms ${doingWords[entry.doing]}`)
-  }
-  return lines.join("\n")
-}
+/** The names the report gives what a browser may not be able to measure. */
+export const SLOW_INPUTS = "slow inputs", LONG_TASKS = "long tasks"
 
 let waiting: Array<(at: number) => void> = []
 
@@ -431,7 +387,8 @@ export const timing = createTiming({
   },
 })
 
-const unmeasured: string[] = []
+/** What this browser turned out not to measure, by the names the report uses. */
+export const unmeasured: string[] = []
 
 function observe(type: string, label: string, options: PerformanceObserverInit, each: (entry: PerformanceEntry) => void) {
   try {
@@ -461,14 +418,6 @@ export function startTiming(): void {
     // Hovering and scrolling also report here. Only a tap or a key is an input someone waits on.
     if (id || (id === undefined && /^(click|keydown)$/.test(entry.name))) timing.slowInput(id ?? 0, entry.name, entry.startTime, entry.duration)
   })
-}
-
-export function deviceNow(): Device {
-  const device = navigator as Navigator & { deviceMemory?: number; connection?: { effectiveType?: string } }
-  return {
-    cores: device.hardwareConcurrency, memoryGb: device.deviceMemory, connection: device.connection?.effectiveType,
-    phone: window.matchMedia?.("(max-width: 720px)").matches ?? false, unmeasured,
-  }
 }
 
 /** Times opening a session around the request for it, and passes the request's answer through untouched. */

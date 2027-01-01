@@ -1,6 +1,7 @@
 import React from "react"
 import { CopyValue, PanelHeader } from "./ManagementUI"
-import { deviceNow, timing, timingReport } from "../timing"
+import { timing } from "../timing"
+import { deviceNow, timingReport } from "../timingReport"
 
 /** What this browser timed since the page loaded, to read here or copy to whoever is looking into a slow app. */
 export function SpeedReport() {
