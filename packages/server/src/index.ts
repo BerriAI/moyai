@@ -24,10 +24,10 @@ import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoin
 import { createSandboxProvider, waitForSandboxController, type SandboxProvider } from "./runtime/opensandbox.js"
 import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
-// Not the in-process PluginHost from ./plugins/host.js: this one keeps the plugins an admin installed from Git.
-import { PluginHost as InstalledPlugins } from "./runtime/plugin-host.js"
+import { PluginRegistry } from "./runtime/plugin-registry.js"
+import type { TurnHooks } from "./runtime/turn-hooks.js"
 import { pluginSourceAllowed } from "./runtime/plugin-sources.js"
-import { SessionOrchestrator } from "./runtime/lifecycle.js"
+import { PARTICIPATED_LIMIT, SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
 import { AccountLogin } from "./auth/account-login.js"
@@ -38,7 +38,7 @@ import { LiteLLMGateway } from "./gateway/litellm.js"
 import { syncBotAgents } from "./gateway/agents.js"
 import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
-import { stripTrailingSlashes } from "@moyai/core"
+import { HookRunner, stripTrailingSlashes } from "@moyai/core"
 import { GatewaySpendClient } from "./gateway/spend.js"
 import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
@@ -113,8 +113,8 @@ export interface ServerDeps {
   /** Original provider environment, delegated only to explicitly selected local existing agents. */
   localHarnessEnv?: Record<string, string>
   sandboxes?: SandboxProvider
-  /** Tests pass a host that allows local repositories. */
-  installedPlugins?: InstalledPlugins
+  /** Tests allow local repositories. Deployments use MOYAI_PLUGIN_SOURCES. */
+  allowPluginSource?: (repoUrl: string) => boolean
   storage?: CheckpointStorage
   github?: GitHubAccess
 }
@@ -125,7 +125,8 @@ export interface MoyaiServer {
   config: AppConfig
   store: Store
   sandboxes: SandboxProvider
-  installedPlugins: InstalledPlugins
+  /** The plugins an admin installed from Git. It loads each one and hands it to `plugins`, where it runs. */
+  pluginRegistry: PluginRegistry
   orchestrator: SessionOrchestrator
   scheduler: AutomationScheduler
   plugins: PluginHost
@@ -213,11 +214,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots, runtimeSettings, () => readSandboxPoolsConfig(store))
   const sandboxRegistry = new SandboxRegistry(store)
   await sandboxRegistry.load().catch(() => {})
-  // Off unless the operator set MOYAI_PLUGIN_SOURCES and an admin installed a plugin. A broken plugin is skipped, never fatal.
-  const installedPlugins = deps.installedPlugins ?? new InstalledPlugins(store, {
-    allowSource: repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl),
-  })
-  await installedPlugins.loadAll()
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings, gatewayOptions)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const workloadIdentity = createWorkloadIdentity(config, store)
@@ -284,21 +280,31 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     ? new PostgresCheckpointStore(checkpointPool, { maxBytes: () => runtimeSettings.snapshot().checkpointMaxBytes })
     : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
+  // Recovery can dispatch turns, and a turn must not run before installed plugins have registered their hooks. So it
+  // starts once they have loaded, further down, like the session worker.
+  let startRecovery: (() => Promise<void>) | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
-    await orchestrator.recoverAbandonedRuns()
-    abandonedTimer = setInterval(() => void orchestrator.recoverAbandonedRuns().catch(() => {}), 60_000)
-    abandonedTimer.unref()
+    startRecovery = async () => {
+      await orchestrator.recoverAbandonedRuns()
+      abandonedTimer = setInterval(() => void orchestrator.recoverAbandonedRuns().catch(() => {}), 60_000)
+      abandonedTimer.unref()
+    }
   }
   sandboxes.warmup?.(orchestrator.getBlueprint())
   const isReady = async () => await sandboxes.controllerReady?.().catch(() => false) ?? true
   const workerStartup = new AbortController()
   let stopWorker: (() => Promise<void>) | undefined
+  // The worker runs turns too, so it also starts once plugins have loaded.
+  let pluginsLoaded = (): void => {}
+  const afterPlugins = new Promise<void>(resolve => { pluginsLoaded = resolve })
+  let startWorker: (() => Promise<void>) | undefined
   const deferWorkerStart = config.temporalEnabled && store instanceof PostgresStore && Boolean(config.openSandboxReadyReserve)
   if (config.temporalEnabled && store instanceof PostgresStore) {
     const { startSessionWorker } = await import("./runtime/temporal.js")
     const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes, workerStartup.signal)
     if (deferWorkerStart) {
       void (async () => {
+        await afterPlugins
         if (!await waitForSandboxController(sandboxes, workerStartup.signal, 200)) return
         const stop = await start()
         if (workerStartup.signal.aborted) await stop?.()
@@ -313,7 +319,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
         process.kill(process.pid, "SIGTERM")
       })
     } else {
-      stopWorker = await start()
+      startWorker = async () => { stopWorker = await start() }
     }
   }
 
@@ -400,14 +406,19 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPreviewLink(app, config, store)
   const previews = await createPreviewServer(config, store, orchestrator)
   const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin, gatewayOptions), undefined,
-    slack ? async (viewer, sessions) => new Set((await slack.participating(viewer, sessions)).sessions.map(session => session.id)) : undefined,
+    // Only sessions the viewer has joined are checked, as in the sidebar: asking Slack about every session in the
+    // workspace cannot finish within a page load.
+    slack ? async (viewer, sessions) => {
+      const shown = new Set(sessions.map(session => session.id))
+      const joined = (await store.participatedSessions(viewer.id, PARTICIPATED_LIMIT)).filter(session => shown.has(session.id))
+      return new Set((await slack.participating(viewer, joined)).sessions.map(session => session.id))
+    } : undefined,
     userId => gateway.listMcpServers(userId))
   registerAnalyticsRoutes(app, config, analytics)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
-  registerTalkRoutes(app, config, store, gateway)
+  registerTalkRoutes(app, config, store, gateway, orchestrator)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
-  registerPluginRoutes(app, config, installedPlugins)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
   if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
     gateway.botKnowledge = new BotKnowledge(store, botSettings, gatewayLogin)
@@ -446,7 +457,13 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerA2ARoutes(app, config, store, orchestrator, authenticate)
   registerIntegrationRoutes(app, config, store, gateway, connectorFlow, a2aGateway)
   // Features register through the plugin host. Automations ship with the server and load by default.
-  const plugins = createPluginHost(app)
+  // Plugins register turn hooks on this runner. The turn loop is only told about it while a plugin has a hook, so
+  // a server whose plugins register none behaves exactly as one with no hooks.
+  const turnHooks: TurnHooks = new HookRunner()
+  const plugins = createPluginHost(app, {
+    hooks: turnHooks,
+    onHooksChanged: count => { orchestrator.turnHooks = count > 0 ? turnHooks : undefined },
+  })
   plugins.load(automations)
   registerSlackRoutes(app, config, slack, store)
   if (slack) {
@@ -546,6 +563,21 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     await registerStaticWeb(app, staticDir, config.previewDomain, mainPool && new PostgresWebAssets(mainPool))
   }
 
+  // The registry records the plugins an admin installed from Git. It fetches and checks each one, then hands it to the
+  // plugin host above: the plugin's setup gets a host scope as its API, so the host is the one place plugins register
+  // and run. There are none unless the operator set MOYAI_PLUGIN_SOURCES. They load last, after every route of the
+  // server's own, so a plugin that wants a path the server has is the one refused. A broken plugin is skipped and
+  // reported, never fatal.
+  const pluginRegistry = new PluginRegistry(store, {
+    allowSource: deps.allowPluginSource ?? (repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl)),
+    apiFor: plugin => plugins.scope(plugin.id),
+  })
+  registerPluginRoutes(app, config, pluginRegistry, () => pluginRegistry.loaded(), id => plugins.removeHooks(id))
+  await pluginRegistry.loadAll()
+  pluginsLoaded()
+  await startRecovery?.()
+  await startWorker?.()
+
   let closing: Promise<void> | undefined
   async function close() {
     drainingHttp = true
@@ -568,7 +600,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }
     await stopWorker?.()
     await sandboxes.close()
-    await installedPlugins.close()
+    await pluginRegistry.close()
     await store.close()
     await shutdownTelemetry()
   }
@@ -579,7 +611,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     config,
     store,
     sandboxes,
-    installedPlugins,
+    pluginRegistry,
     orchestrator,
     scheduler,
     plugins,

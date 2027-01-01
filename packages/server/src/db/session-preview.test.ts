@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
-import { SessionSchema } from "@moyai/shared"
+import { RunSchema, SessionSchema } from "@moyai/shared"
 import pg from "pg"
 import { MemoryStore, PostgresStore } from "./store.js"
 
@@ -63,11 +63,152 @@ for (const backend of ["memory", "postgres"]) {
       lastActiveAt: now, createdAt: now, updatedAt: now,
     }))
     const needsYou = async () => (await store.listSessions(userId, { sidebar: true }))[0].needsYou ?? null
-    await store.updateSession(id, { needsYou: "Pick a region" })
+    const nextSteps = async () => (await store.listSessions(userId, { sidebar: true }))[0].nextSteps ?? null
+    await store.updateSession(id, { needsYou: "Pick a region", nextSteps: ["Write the docs"] })
     await store.appendEvent(id, null, "user_message", { automatic: true, text: "CI finished" })
     await store.appendEvent(id, null, "assistant_message", { text: "Still waiting" })
     assert.equal(await needsYou(), "Pick a region")
+    assert.deepEqual(await nextSteps(), ["Write the docs"])
     await store.appendEvent(id, null, "user_message", { text: "us-east" }, { userAuthored: true })
     assert.equal(await needsYou(), null)
+    assert.equal(await nextSteps(), null)
+  })
+
+  it(`${backend} keeps the latest tool call as what the sidebar says the agent is doing`, {
+    skip: backend === "postgres" && !databaseUrl,
+  }, async t => {
+    const store = backend === "memory" ? new MemoryStore() : new PostgresStore(new pg.Pool({ connectionString: databaseUrl }))
+    const id = randomUUID(), userId = randomUUID()
+    const now = new Date().toISOString()
+    await store.init()
+    t.after(async () => {
+      try { await store.deleteSession(id) } finally { await store.close() }
+    })
+    await store.createSession(SessionSchema.parse({
+      id, userId, title: "Test", harnessId: "test", modelId: "test", blueprintId: "test",
+      lastActiveAt: now, createdAt: now, updatedAt: now,
+    }))
+    let notified = 0
+    const unsubscribe = store.subscribeSessions(userId, () => { notified += 1 })
+    t.after(unsubscribe)
+    // Postgres delivers its notifications later and on another connection, so the count is checked in memory.
+    const told = (times: number, why?: string) => { if (backend === "memory") assert.equal(notified, times, why) }
+    const activity = async () => (await store.listSessions(userId, { sidebar: true }))[0].activity ?? null
+    notified = 0
+    assert.equal(await activity(), null)
+
+    // The label never carries the command, only what kind of step it is.
+    await store.appendEvent(id, null, "tool_call", { callId: "1", name: "Run npm test -- --secret", details: { kind: "execute", command: "npm test -- --secret" } })
+    assert.equal(await activity(), "Run command")
+    told(1)
+    await store.appendEvent(id, null, "tool_result", { callId: "1", output: "ok" })
+    await store.appendEvent(id, null, "tool_call", { callId: "2", name: "Bash", details: { kind: "execute", command: "ls" } })
+    assert.equal(await activity(), "Run command")
+    told(1, "a repeat of the same step does not reload the session list")
+    await store.appendEvent(id, null, "tool_call", { callId: "3", name: "mcp__images__generate_image" })
+    assert.equal(await activity(), "Generate image")
+    told(2)
+    // Late output from the first command is progress, so it does not take the row back from the newer step.
+    await store.appendEvent(id, null, "tool_call", { callId: "1", name: "Bash", details: { kind: "execute", command: "ls", output: "ok" } })
+    assert.equal(await activity(), "Generate image")
+    told(2)
+    await store.appendEvent(id, null, "assistant_message", { text: "Done" })
+    assert.equal(await activity(), "Generate image")
+
+    await store.appendEvent(id, null, "user_message", { automatic: true, text: "CI finished" })
+    assert.equal(await activity(), null)
+    told(3)
+  })
+}
+
+for (const backend of ["memory", "postgres"]) {
+  it(`${backend} keeps the last picture or video a session showed for its sidebar row`, {
+    skip: backend === "postgres" && !databaseUrl,
+  }, async t => {
+    const store = backend === "memory" ? new MemoryStore() : new PostgresStore(new pg.Pool({ connectionString: databaseUrl }))
+    const id = randomUUID(), userId = randomUUID()
+    const now = new Date().toISOString()
+    await store.init()
+    t.after(async () => {
+      try { await store.deleteSession(id) } finally { await store.close() }
+    })
+    await store.createSession(SessionSchema.parse({
+      id, userId, title: "Test", harnessId: "test", modelId: "test", blueprintId: "test",
+      lastActiveAt: now, createdAt: now, updatedAt: now,
+    }))
+    let notified = 0
+    const unsubscribe = store.subscribeSessions(userId, () => { notified += 1 })
+    t.after(unsubscribe)
+    const proof = async () => (await store.listSessions(userId, { sidebar: true }))[0].proof ?? null
+    assert.equal(await proof(), null)
+    notified = 0
+
+    const image = `image-${randomUUID()}.png`, video = `${randomUUID()}.mp4`
+    await store.appendEvent(id, null, "generated_image", { name: image })
+    assert.equal(await proof(), `images/${image}`)
+    if (backend === "memory") assert.equal(notified, 1)
+    await store.appendEvent(id, null, "shared_file", { name: video, kind: "video", mimeType: "video/mp4", size: 1, filename: "demo.mp4" })
+    assert.equal(await proof(), `media/${video}`)
+    // A name that is not one the server gave out never reaches the row, and a new message keeps what was shown.
+    await store.appendEvent(id, null, "shared_file", { name: "../secret.png" })
+    await store.appendEvent(id, null, "user_message", { text: "Thanks" }, { userAuthored: true })
+    assert.equal(await proof(), `media/${video}`)
+  })
+}
+
+it("postgres clears the sidebar step of a run that a restart abandoned", { skip: !databaseUrl }, async t => {
+  const pool = new pg.Pool({ connectionString: databaseUrl })
+  const store = new PostgresStore(pool)
+  const id = randomUUID(), runId = randomUUID()
+  const now = new Date().toISOString()
+  await store.init()
+  t.after(async () => {
+    try { await store.deleteSession(id) } finally { await store.close() }
+  })
+  await store.createSession(SessionSchema.parse({
+    id, userId: randomUUID(), title: "Test", harnessId: "test", modelId: "test", blueprintId: "test", status: "running",
+    lastActiveAt: now, createdAt: now, updatedAt: now,
+  }))
+  await store.createRun(RunSchema.parse({
+    id: runId, sessionId: id, operationKey: randomUUID(), status: "running", prompt: "work", harnessId: "test", modelId: "test",
+    writerEpoch: 0, startedAt: now,
+  }))
+  await store.appendEvent(id, runId, "tool_call", { callId: "1", name: "Bash" })
+  assert.equal((await store.getSession(id))?.activity, "Run command")
+  await pool.query("UPDATE sessions SET updated_at = now() - interval '5 minutes' WHERE id = $1", [id])
+  await store.recoverAbandonedRuns(id)
+  const recovered = await store.getSession(id)
+  assert.equal(recovered?.status, "failed")
+  assert.equal(recovered?.activity, null)
+})
+
+for (const backend of ["memory", "postgres"]) {
+  it(`${backend} reads only the named rows of a person's sidebar list`, {
+    skip: backend === "postgres" && !databaseUrl,
+  }, async t => {
+    const store = backend === "memory" ? new MemoryStore() : new PostgresStore(new pg.Pool({ connectionString: databaseUrl }))
+    const me = randomUUID(), other = randomUUID()
+    const ids = { first: randomUUID(), second: randomUUID(), theirs: randomUUID() }
+    await store.init()
+    t.after(async () => {
+      try { for (const id of Object.values(ids)) await store.deleteSession(id) } finally { await store.close() }
+    })
+    const session = (id: string, userId: string, title: string, minute: number) => {
+      const at = new Date(Date.UTC(2027, 0, 1, 10, minute)).toISOString()
+      return store.createSession(SessionSchema.parse({ id, userId, title, harnessId: "test", modelId: "test", blueprintId: "test", lastActiveAt: at, createdAt: at, updatedAt: at }))
+    }
+    await session(ids.first, me, "First", 1)
+    await session(ids.second, me, "Second", 2)
+    await session(ids.theirs, other, "Theirs", 3)
+    await store.appendEvent(ids.first, null, "user_message", { text: "Fix the build" }, { userAuthored: true })
+    const whole = await store.listSessions(me, { sidebar: true })
+    assert.deepEqual(whole.map(row => row.title).sort(), ["First", "Second"])
+    const titles = async (named: string[]) => (await store.listSessions(me, { sidebar: true, ids: named })).map(row => row.title)
+    // A named row is the row the whole list holds, preview and pull requests included.
+    assert.deepEqual(await store.listSessions(me, { sidebar: true, ids: [ids.first] }), whole.filter(row => row.id === ids.first))
+    assert.deepEqual((await titles([ids.first, ids.second])).sort(), ["First", "Second"])
+    // Another person's session and an unknown id are not rows of this list, and no ids means no rows.
+    assert.deepEqual(await titles([ids.theirs, randomUUID(), ids.second]), ["Second"])
+    assert.deepEqual(await titles([]), [])
   })
 }

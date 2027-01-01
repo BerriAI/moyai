@@ -9,10 +9,25 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./sessions/turn-limits": {
+      "types": "./dist/sessions/turn-limits.d.ts",
+      "import": "./dist/sessions/turn-limits.js"
+    },
+    "./sandbox/warm-slots": {
+      "types": "./dist/sandbox/warm-slots.d.ts",
+      "import": "./dist/sandbox/warm-slots.js"
     }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import tsx --test --test-timeout=600000 src/*.test.ts src/**/*.test.ts"
+  },
+  "dependencies": {
+    "pg": "^8.13.3"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.11.11"
   }
 }

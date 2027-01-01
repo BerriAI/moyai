@@ -520,132 +520,6 @@
   flex-shrink: 0;
 }
 
-/* Board sidebar pane */
-
-.board-sidebar {
-  animation: appear 140ms ease-out;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.board-nav-section {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  margin-bottom: 12px;
-}
-
-.board-nav-projects {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  scrollbar-width: thin;
-  margin-bottom: 0;
-}
-
-.board-nav-label {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 10px 4px;
-  color: var(--ui-muted);
-  font-size: 11.5px;
-  font-weight: 520;
-}
-
-.board-nav-add {
-  display: inline-grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
-  color: var(--ui-muted);
-  transition: background-color 120ms, color 120ms;
-}
-
-.board-nav-add:hover {
-  background: var(--ui-hover);
-  color: var(--ui-foreground);
-}
-
-.board-nav-item {
-  position: relative;
-  display: flex;
-  align-items: center;
-  border-radius: 8px;
-}
-
-.board-nav-item .sidebar-link {
-  flex: 1;
-  min-width: 0;
-  width: auto;
-  padding-right: 10px;
-}
-
-.board-nav-item .sidebar-link > span {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-align: left;
-}
-
-.board-nav-item .sidebar-link small {
-  margin-left: auto;
-  color: var(--ui-muted);
-  font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
-}
-
-.board-nav-item .sidebar-link .board-needs-input {
-  padding: 1px 5px;
-  border-radius: 6px;
-  color: var(--ui-warning);
-  background: color-mix(in srgb, var(--ui-warning) 12%, transparent);
-}
-
-.board-nav-item.has-menu .board-project-menu {
-  position: absolute;
-  right: 4px;
-  width: 24px;
-  height: 24px;
-  opacity: 0;
-  pointer-events: none;
-  background: var(--ui-subtle);
-  transition: opacity 120ms;
-}
-
-.board-nav-item.has-menu:hover .board-project-menu,
-.board-nav-item.has-menu:focus-within .board-project-menu,
-.board-nav-item.has-menu .board-project-menu[aria-expanded="true"] {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-.board-nav-item.has-menu:hover .sidebar-link small,
-.board-nav-item.has-menu:focus-within .sidebar-link small {
-  opacity: 0;
-}
-
-.board-nav-item[data-drop-target="true"] {
-  background: color-mix(in srgb, var(--ui-accent) 14%, transparent);
-  outline: 1.5px dashed var(--ui-accent);
-  outline-offset: -1px;
-}
-
-.board-projects-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 10px;
-  color: var(--ui-muted);
-  font-size: 12.5px;
-  line-height: 1.45;
-}
-
 /* New task dialog harness selector */
 
 .kanban-harness-grid {
@@ -734,15 +608,10 @@
     overflow: visible;
   }
 
-  .kanban-card-menu,
-  .board-nav-item.has-menu .board-project-menu {
+  .kanban-card-menu {
     opacity: 1;
     pointer-events: auto;
     position: static;
-  }
-
-  .board-nav-item.has-menu:hover .sidebar-link small {
-    opacity: 1;
   }
 }
 
@@ -750,5 +619,4 @@
 @media (pointer: coarse), (max-width: 720px) {
   .kanban-card-menu { width: 40px; height: 40px; }
   .kanban-filter-toggle { width: 44px; height: 44px; }
-  .board-nav-item.has-menu .board-project-menu { width: 40px; height: 40px; }
 }

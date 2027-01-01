@@ -5,16 +5,16 @@ import { afterEach, describe, it } from "node:test"
 import { MemoryStore } from "../db/store.js"
 import { GitPluginLoader } from "./git-plugin-loader.js"
 import { commitFiles, GOOD_ENTRY, makePluginRepo, pluginManifest, removeTempDirs } from "./moyai-plugin-repo.fixture.js"
-import { MOYAI_PLUGINS_SETTING_KEY, PluginHost, pluginGitEnv } from "./plugin-host.js"
+import { MOYAI_PLUGINS_SETTING_KEY, PluginRegistry, pluginGitEnv } from "./plugin-registry.js"
 
 afterEach(removeTempDirs)
 
 const ANY_SOURCE = { sdkVersion: "2.0.0", allowSource: () => true }
 
-describe("PluginHost install list", () => {
+describe("PluginRegistry install list", () => {
   it("starts empty and records an installed plugin with its pinned commit", async () => {
     const store = new MemoryStore()
-    const host = new PluginHost(store, ANY_SOURCE)
+    const host = new PluginRegistry(store, ANY_SOURCE)
     assert.deepEqual(await host.list(), [])
     assert.equal(await store.getSetting(MOYAI_PLUGINS_SETTING_KEY), null)
 
@@ -29,12 +29,12 @@ describe("PluginHost install list", () => {
       },
     )
     // A second host on the same store sees it: the list lives in the store, not the process.
-    assert.deepEqual(await new PluginHost(store, ANY_SOURCE).list(), [installed])
+    assert.deepEqual(await new PluginRegistry(store, ANY_SOURCE).list(), [installed])
   })
 
   it("refuses a plugin whose manifest is invalid or whose SDK range does not include this server", async () => {
     const store = new MemoryStore()
-    const host = new PluginHost(store, ANY_SOURCE)
+    const host = new PluginRegistry(store, ANY_SOURCE)
     const install = (files: Record<string, string>) => host.install({ repoUrl: makePluginRepo(files).url }, "admin-1")
 
     await assert.rejects(install({ "README.md": "no manifest\n" }), /No moyai-plugin.yaml found/)
@@ -49,7 +49,7 @@ describe("PluginHost install list", () => {
     sha256.loadMoyaiPlugin = async input => ({ ...await new GitPluginLoader().loadMoyaiPlugin(input), commitSha: "a".repeat(64) })
     const repo = makePluginRepo({ "moyai-plugin.yaml": pluginManifest("sha256"), "index.mjs": GOOD_ENTRY })
     await assert.rejects(
-      new PluginHost(store, { ...ANY_SOURCE, loader: sha256 }).install({ repoUrl: repo.url }, "admin-1"),
+      new PluginRegistry(store, { ...ANY_SOURCE, loader: sha256 }).install({ repoUrl: repo.url }, "admin-1"),
       (error: Error & { statusCode?: number }) => error.statusCode === 400 && /40-character/.test(error.message),
     )
     assert.deepEqual(await host.list(), [])
@@ -59,7 +59,7 @@ describe("PluginHost install list", () => {
   it("moves the pinned commit on reinstall, refuses an ID clash from another repository, and removes", async () => {
     const repo = makePluginRepo({ "moyai-plugin.yaml": pluginManifest("same-id"), "index.mjs": GOOD_ENTRY })
     const store = new MemoryStore()
-    const host = new PluginHost(store, ANY_SOURCE)
+    const host = new PluginRegistry(store, ANY_SOURCE)
     const first = await host.install({ repoUrl: repo.url }, "admin-1")
     const nextSha = commitFiles(repo.dir, { "moyai-plugin.yaml": pluginManifest("same-id", { version: "1.1.0" }) })
     const second = await host.install({ repoUrl: repo.url }, "admin-2")
@@ -81,7 +81,7 @@ describe("PluginHost install list", () => {
     assert.equal((await host.list())[0]!.repoUrl, repo.url)
     assert.equal(await host.remove("missing"), null)
     assert.deepEqual(await host.remove("same-id"), third)
-    assert.equal(await store.getSetting(MOYAI_PLUGINS_SETTING_KEY), null)
+    assert.deepEqual(await host.list(), [])
   })
 
   it("refuses every repository by default, and any repository the operator did not allow, before fetching", async () => {
@@ -91,8 +91,8 @@ describe("PluginHost install list", () => {
     }
     const store = new MemoryStore()
     const forbidden = (error: Error & { statusCode?: number }) => error.statusCode === 403 && /does not allow plugins from that repository/.test(error.message)
-    await assert.rejects(new PluginHost(store, { sdkVersion: "2.0.0", loader }).install({ repoUrl: "https://github.com/acme/plugin" }, "admin-1"), forbidden)
-    const onlyAcme = new PluginHost(store, { sdkVersion: "2.0.0", loader, allowSource: url => url === "https://github.com/acme/plugin" })
+    await assert.rejects(new PluginRegistry(store, { sdkVersion: "2.0.0", loader }).install({ repoUrl: "https://github.com/acme/plugin" }, "admin-1"), forbidden)
+    const onlyAcme = new PluginRegistry(store, { sdkVersion: "2.0.0", loader, allowSource: url => url === "https://github.com/acme/plugin" })
     await assert.rejects(onlyAcme.install({ repoUrl: "https://github.com/other/plugin" }, "admin-1"), forbidden)
     await assert.rejects(onlyAcme.install({ repoUrl: "https://github.com/acme/plugin" }, "admin-1"), /the loader must not run/)
     assert.equal(await store.getSetting(MOYAI_PLUGINS_SETTING_KEY), null)
@@ -101,9 +101,9 @@ describe("PluginHost install list", () => {
   it("does not undo a removal or an install that finished while it was fetching", async () => {
     const repo = makePluginRepo({ "moyai-plugin.yaml": pluginManifest("racy"), "index.mjs": GOOD_ENTRY })
     const store = new MemoryStore()
-    const host = new PluginHost(store, ANY_SOURCE)
+    const host = new PluginRegistry(store, ANY_SOURCE)
     await host.install({ repoUrl: repo.url }, "admin-1")
-    const conflict = (error: Error & { statusCode?: number }) => error.statusCode === 409 && /changed while it was being installed/.test(error.message)
+    const conflict = (error: Error & { statusCode?: number }) => error.statusCode === 409 && /changed while 'racy' was being installed/.test(error.message)
     const slow = (during: () => Promise<unknown>) => {
       const loader = new GitPluginLoader()
       const load = loader.loadMoyaiPlugin.bind(loader)
@@ -112,7 +112,7 @@ describe("PluginHost install list", () => {
         await during()
         return loaded
       }
-      return new PluginHost(store, { ...ANY_SOURCE, loader })
+      return new PluginRegistry(store, { ...ANY_SOURCE, loader })
     }
     await assert.rejects(slow(() => host.remove("racy")).install({ repoUrl: repo.url }, "admin-2"), conflict)
     assert.deepEqual(await host.list(), [])
@@ -125,6 +125,15 @@ describe("PluginHost install list", () => {
     await host.remove("racy")
     await assert.rejects(slow(() => host.install({ repoUrl: repo.url }, "admin-4")).install({ repoUrl: repo.url }, "admin-5"), conflict)
     assert.equal((await host.list())[0]!.installedBy, "admin-4")
+
+    // Installed and removed again during the fetch: the list looks the same as before, and the removal still wins.
+    await host.remove("racy")
+    const installedThenRemoved = async () => {
+      await host.install({ repoUrl: repo.url }, "admin-6")
+      await host.remove("racy")
+    }
+    await assert.rejects(slow(installedThenRemoved).install({ repoUrl: repo.url }, "admin-7"), conflict)
+    assert.deepEqual(await host.list(), [])
   })
 
   it("checks the repository the loader will store, and refuses redirects by default", async () => {
@@ -132,7 +141,7 @@ describe("PluginHost install list", () => {
     const rewriting = new GitPluginLoader()
     const repo = makePluginRepo({ "moyai-plugin.yaml": pluginManifest("rewritten"), "index.mjs": GOOD_ENTRY })
     rewriting.loadMoyaiPlugin = async () => ({ ...await new GitPluginLoader().loadMoyaiPlugin({ repoUrl: repo.url }), repoUrl: "https://elsewhere.example/acme/tool" })
-    const onlyGiven = new PluginHost(store, { sdkVersion: "2.0.0", loader: rewriting, allowSource: url => url === "https://github.com/acme/tool" })
+    const onlyGiven = new PluginRegistry(store, { sdkVersion: "2.0.0", loader: rewriting, allowSource: url => url === "https://github.com/acme/tool" })
     await assert.rejects(onlyGiven.install({ repoUrl: "https://github.com/acme/tool" }, "admin-1"), (error: Error & { statusCode?: number }) => error.statusCode === 403)
     assert.equal(await store.getSetting(MOYAI_PLUGINS_SETTING_KEY), null)
 
@@ -153,9 +162,9 @@ describe("PluginHost install list", () => {
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
     try {
       const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/acme/tool`
-      await assert.rejects(new PluginHost(store, ANY_SOURCE).install({ repoUrl: url }, "admin-1"), /Failed to fetch plugin repo/)
+      await assert.rejects(new PluginRegistry(store, ANY_SOURCE).install({ repoUrl: url }, "admin-1"), /Failed to fetch plugin repo/)
       assert.deepEqual(hits.filter(hit => hit.startsWith("/moved/")), [])
-      await assert.rejects(new PluginHost(store, { ...ANY_SOURCE, loader: new GitPluginLoader() }).install({ repoUrl: url }, "admin-1"), /Failed to fetch plugin repo/)
+      await assert.rejects(new PluginRegistry(store, { ...ANY_SOURCE, loader: new GitPluginLoader() }).install({ repoUrl: url }, "admin-1"), /Failed to fetch plugin repo/)
       assert.ok(hits.some(hit => hit.startsWith("/moved/")), "without the setting Git follows the redirect")
     } finally {
       server.close()
@@ -165,6 +174,6 @@ describe("PluginHost install list", () => {
   it("refuses a stored list it cannot read", async () => {
     const store = new MemoryStore()
     await store.putSetting(MOYAI_PLUGINS_SETTING_KEY, { plugins: [{ id: "x" }] })
-    await assert.rejects(new PluginHost(store, ANY_SOURCE).list())
+    await assert.rejects(new PluginRegistry(store, ANY_SOURCE).list())
   })
 })

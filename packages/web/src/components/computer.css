@@ -1,5 +1,5 @@
 @container conversation (width >= 780px) {
-  .workspace:not(.computer-expanded):has(.computer-panel) { grid-template-columns: minmax(360px, 1fr) minmax(0, var(--side-width, clamp(420px, 50%, 760px))); }
+  .workspace:not(.computer-expanded):has(> .computer-panel) { grid-template-columns: minmax(360px, 1fr) minmax(0, var(--side-width, clamp(420px, 50%, 760px))); }
 }
 
 .computer-panel {
@@ -52,7 +52,9 @@
 .computer-captures :is(img, video) { max-height: 78dvh; max-width: 92vw; }
 @container conversation (width < 780px) {
   .computer-panel { border: 0; }
-  .workspace:has(.computer-panel) .chat, .computer-panel .computer-expand { display: none; }
+  .workspace > .computer-panel { grid-area: 1 / 1; z-index: 1; }
+  .workspace > .chat:has(~ .computer-panel) { display: var(--chat-covered); content-visibility: hidden; }
+  .computer-panel .computer-expand { display: none; }
 }
 @media (pointer: coarse), (max-width: 720px) {
   .computer-toolbar { padding-block: 0; }

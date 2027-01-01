@@ -6,8 +6,8 @@ import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import test, { after, type TestContext } from "node:test"
-import { act } from "react"
-import { createServer, type ViteDevServer } from "vite"
+import { act, createElement } from "react"
+import { createServer, type ViteDevServer } from "./viteServer"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string; pretendToBeVisual: boolean }) => { window: Window & typeof globalThis }
@@ -346,4 +346,22 @@ test("an account without skills is not offered Skills in Customizations, but a S
   // Following a section link changes the address and the page.
   await app.click(app.document.querySelector('.customizations-nav a[href="/customizations/agents"]'), "Agents")
   await app.settled(() => app.url() === "/customizations/agents" && app.headings().includes("Agents"), "Agents opens")
+})
+
+test("a plugin's settings section may share a name with a property every object inherits", { timeout: 120_000 }, async t => {
+  const app = await openApp(t, "/", admin)
+  // The slot module the running app loaded, so these sections join the ones it draws.
+  const { settingsSection } = await server!.ssrLoadModule("/settingsSection.ts") as typeof import("../src/settingsSection")
+  const names = ["constructor", "toString"]
+  const removals = names.map(id => settingsSection.register({ id, label: "Plugin " + id, icon: (() => null) as never, component: () => createElement("h2", null, "Page of " + id) }))
+  t.after(() => removals.forEach(remove => remove()))
+
+  // Opened first, so Settings looks the name up to wait for its code, and looks up every listed name to fetch ahead.
+  await app.visit("/settings/constructor", { url: "/settings/constructor", page: "settings-layout", heading: "Page of constructor" })
+  assert.deepEqual(app.settingsSection(), { menu: ["Plugin constructor"], shown: "Plugin constructor" })
+  await app.visit("/settings/toString", { url: "/settings/toString", page: "settings-layout", heading: "Page of toString" })
+  assert.deepEqual(app.settingsSection(), { menu: ["Plugin toString"], shown: "Plugin toString" })
+  // The built-in sections still open beside them.
+  await app.visit("/settings/usage", { url: "/settings/usage", page: "settings-layout", heading: "Usage analytics" })
+  assert.deepEqual(app.settingsSection(), { menu: ["Usage"], shown: "Usage" })
 })

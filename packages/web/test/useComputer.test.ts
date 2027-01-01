@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createComputerPoller, createPollSync } from "../src/components/useComputer"
+import { createComputerPoller, createPollSync, latestComputerState } from "../src/components/useComputer"
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve))
 
@@ -231,4 +231,17 @@ test("Computer panel auto-open tracks display history across polls, turns and bi
   assert.equal(step(started, false, true), false)
   assert.equal(step(started, true, true), true)
   assert.equal(step(poll(true), true, true), false)
+})
+
+test("a poll that finds nothing new keeps the state it had, so the session view is not drawn again", () => {
+  const state = (fields: object = {}) => ({
+    available: true, running: true, controlled: false, recording: false, request: null,
+    media: [{ id: "shot-1", kind: "screenshot" as const, createdAt: "2026-01-01T00:00:00Z" }], ...fields,
+  }) as Parameters<typeof latestComputerState>[1]
+  const first = state()
+  assert.equal(latestComputerState(undefined, first), first)
+  assert.equal(latestComputerState(first, state()), first, "an identical answer is the same object")
+  for (const changed of [state({ running: false }), state({ request: { id: "r", reason: "Sign in", signIn: true } }), state({ media: [] })]) {
+    assert.equal(latestComputerState(first, changed), changed)
+  }
 })

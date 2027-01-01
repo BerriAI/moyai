@@ -2,6 +2,7 @@ import React from "react"
 import { Dialog } from "radix-ui"
 import { AlertCircle, Check, ChevronDown, Copy, Search, X, type LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { PageBehind } from "./PageBehind"
 import "./management.css"
 
 export function ManagementDialog({ open, onOpenChange, title, description, icon, titleAction, children, footer, wide = false, onEscapeKeyDown, onOpenAutoFocus, onCloseAutoFocus }: {
@@ -32,6 +33,7 @@ export function ManagementDialog({ open, onOpenChange, title, description, icon,
           onCloseAutoFocus?.(event)
           if (!event.defaultPrevented) { event.preventDefault(); returnFocus.current?.focus() }
         }}>
+        <PageBehind />
         <header className="management-dialog-header">
           <div className="management-dialog-heading">{icon}
             <div><Dialog.Title>{title}</Dialog.Title>{description && <Dialog.Description id={descriptionId}>{description}</Dialog.Description>}</div>
@@ -50,7 +52,7 @@ export function PanelHeader({ title, description, children, as: Heading = "h1" }
   title: React.ReactNode; description?: string; children?: React.ReactNode; as?: "h1" | "h2" | "h3";
 }) {
   return <header className="management-heading">
-    <div><Heading>{title}</Heading>{description && <p>{description}</p>}</div>
+    <div><Heading>{title}</Heading>{description && <p className="management-heading-description">{description}</p>}</div>
     {children && <div className="management-heading-actions">{children}</div>}
   </header>
 }

@@ -1,6 +1,8 @@
 import React from "react"
 import { Check, ChevronDown, ExternalLink, LockKeyhole } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
+import { MenuTrigger } from "./MenuTrigger"
+import { PageBehind } from "./PageBehind"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, ManagementDialog, errorMessage, useLoad } from "./ManagementUI"
@@ -71,13 +73,14 @@ export function OnePasswordConnection() {
           </ul>
           <div className="onepassword-actions">
             <DropdownMenu.Root>
-              <DropdownMenu.Trigger asChild><Button ref={actionButton} variant="outline">Manage connection <ChevronDown /></Button></DropdownMenu.Trigger>
+              <MenuTrigger asChild><Button ref={actionButton} variant="outline">Manage connection <ChevronDown /></Button></MenuTrigger>
               <DropdownMenu.Portal>
                 <DropdownMenu.Content className="menu settings-menu" align="start" sideOffset={4}
                   onCloseAutoFocus={event => { if (dialog) event.preventDefault() }}>
                   <DropdownMenu.Item className="settings-menu-item" onSelect={() => setDialog("replace")}>Replace token</DropdownMenu.Item>
                   <DropdownMenu.Separator className="settings-menu-separator" />
                   <DropdownMenu.Item className="settings-menu-item settings-menu-danger" onSelect={() => setDialog("disconnect")}>Disconnect</DropdownMenu.Item>
+                  <PageBehind scrim />
                 </DropdownMenu.Content>
               </DropdownMenu.Portal>
             </DropdownMenu.Root>

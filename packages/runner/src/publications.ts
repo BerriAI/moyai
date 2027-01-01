@@ -1,5 +1,5 @@
 import type { FileHandle } from "node:fs/promises"
-import { basename, relative, resolve } from "node:path"
+import { basename, isAbsolute, relative, resolve, sep } from "node:path"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import {
@@ -135,10 +135,18 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
           description: "Attach a copy of a text, code or document file from the workspace to the Moyai web chat side panel so the user can open it there. It never posts to Slack. The result gives a link to the attached file: include it in your reply wherever you mention the file, and never say a file is attached without it. To show an image or video inline in the chat, use send_file instead. Never attach secrets. Files must be at most 2 MiB.",
           inputSchema: { path: z.string().min(1).max(4096).describe(workspacePathHint) },
         }, async ({ path }, extra) => {
+          const inWorkspace = relative(workspace, resolve(workspace, path))
           let local: string
           try {
-            local = ArtifactPath.parse(relative(workspace, resolve(workspace, path)))
-          } catch { return failedTool("publication.invalid_path", "Choose a file inside the workspace.") }
+            local = ArtifactPath.parse(inWorkspace)
+          } catch {
+            if (!isAbsolute(inWorkspace) && inWorkspace.split(sep)[0] !== "..") {
+              return failedTool("publication.invalid_path", "Choose a file inside the workspace.")
+            }
+            // A saved desktop capture is the usual path from outside the workspace. Name the tool that takes it.
+            return failedTool("publication.invalid_path", `attach_file only takes a file inside the workspace (${workspace}). ` +
+              "For a desktop capture saved in this sandbox, call send_file with its path. Copy any other file into the workspace first, then attach the copy.")
+          }
           let file
           try {
             file = await openAttachment(workspace, path)

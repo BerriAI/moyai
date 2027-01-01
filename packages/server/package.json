@@ -6,9 +6,9 @@
   "main": "./dist/index.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "pretypecheck": "tsc -b ../core ../runner",
+    "pretypecheck": "tsc -b ../core ../durable ../runner",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --import tsx --test src/*.test.ts src/**/*.test.ts",
+    "test": "node --import tsx --test --test-timeout=600000 src/*.test.ts src/**/*.test.ts",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js"
   },
@@ -24,6 +24,7 @@
     "@fastify/websocket": "11.3.8",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@moyai/core": "*",
+    "@moyai/durable": "*",
     "@moyai/shared": "*",
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/core": "^1.30.1",

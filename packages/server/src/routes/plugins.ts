@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify"
 import { InstallMoyaiPluginInputSchema, type InstalledMoyaiPlugin } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
-import type { PluginHost } from "../runtime/plugin-host.js"
+import type { PluginRegistry } from "../runtime/plugin-registry.js"
 
 function requireAdmin(user: ReturnType<typeof getRequestUser>): { ok: true; id: string } | { ok: false; status: number; error: string } {
   if (!user) return { ok: false, status: 401, error: "Not authenticated" }
@@ -16,17 +16,28 @@ function logChange(message: string, actor: string, plugin: InstalledMoyaiPlugin)
 }
 
 /** Admin-only: a Moyai plugin runs as server code, so only admins may see or change the list. */
-export function registerPluginRoutes(app: FastifyInstance, config: AppConfig, plugins: PluginHost): void {
+export function registerPluginRoutes(
+  app: FastifyInstance,
+  config: AppConfig,
+  plugins: PluginRegistry,
+  /** The installed records this process loaded from: the same ones its load reports describe. */
+  loadedAtStart: () => readonly InstalledMoyaiPlugin[],
+  /** Drops what the removed plugin has running in this process that can be dropped at once: its hooks. */
+  onRemoved: (id: string) => void = () => {},
+): void {
+  const removedHere = new Set<string>()
   app.get("/api/admin/plugins", async (request, reply) => {
     const auth = requireAdmin(getRequestUser(request, config))
     if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
     const installed = await plugins.list()
-    // `load` is null until the server restarts with this commit installed. A report for an older pin of
-    // the same plugin does not describe the record shown, so it is left out.
+    // `load` is null until the server restarts with this record installed. A report describes the
+    // repository, folder and commit that were loaded at start, so it is shown only for that same record.
+    const loaded = loadedAtStart()
     return {
       plugins: installed.map(plugin => {
-        const report = plugins.report(plugin.id)
-        return { ...plugin, load: report?.commitSha === plugin.commitSha ? report : null }
+        const running = loaded.some(was =>
+          was.id === plugin.id && was.repoUrl === plugin.repoUrl && was.subpath === plugin.subpath && was.commitSha === plugin.commitSha)
+        return { ...plugin, load: running && !removedHere.has(plugin.id) ? plugins.report(plugin.id) : null }
       }),
     }
   })
@@ -44,7 +55,12 @@ export function registerPluginRoutes(app: FastifyInstance, config: AppConfig, pl
     const auth = requireAdmin(getRequestUser(request, config))
     if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
     const removed = await plugins.remove(request.params.id)
-    if (removed) logChange("Moyai plugin removed", auth.id, removed)
+    if (removed) {
+      logChange("Moyai plugin removed", auth.id, removed)
+      // Its hooks are gone from this process, so even the same record installed again is not what is running.
+      removedHere.add(removed.id)
+      onRemoved(removed.id)
+    }
     const ok = removed !== null
     return reply.status(ok ? 200 : 404).send({ ok, restartRequired: ok })
   })
