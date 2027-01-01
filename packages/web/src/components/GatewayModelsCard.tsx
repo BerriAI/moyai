@@ -233,7 +233,9 @@ function ModelsDialog({ provider, credential: preferred, existing, done, close }
       if (saved) return done(saved, `${count(saved, "model")} added, then the gateway stopped: ${errorMessage(cause)}`)
       throw cause
     }
-    await done(saved)
+    // A wildcard is one gateway model. The menu lists only the names the gateway expands it into.
+    await done(saved, picked.includes("*")
+      ? `${label} is set to serve all of its models. The model menu shows the ones your gateway can list for it.` : undefined)
   })
   return <ManagementDialog open wide title={`Add ${label} models`}
     icon={<ProviderLogo type={type} label={label} size={36} />}
