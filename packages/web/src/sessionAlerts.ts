@@ -51,3 +51,88 @@ export async function refreshSessionDetailAndList(
     refreshList(),
   ])
 }
+
+/** Past this many changed rows one whole-list request is cheaper than naming them. */
+const MAX_ROWS = 20
+
+/**
+ * Replaces the named rows of the list with fresh ones. Rows merge into the list the client holds, so a
+ * whole-list request that is still out lands first. Resolves false when the whole list is needed instead:
+ * the last whole-list request failed, the list does not hold a named row, an older server sent the whole
+ * list, a row is gone, or a whole-list request that started meanwhile may land later with older rows.
+ */
+export async function refreshSessionRows<T extends { id: string }>(
+  listRows: (ids: string[]) => Promise<{ sessions: T[]; partial?: boolean }>,
+  ids: string[],
+  list: {
+    /** Counts whole-list requests issued, and the one last applied. */
+    issued: { current: number }
+    applied: { current: number }
+    /** Settles when the newest whole-list request has. */
+    out: { current: Promise<unknown> }
+    has: (id: string) => boolean
+  },
+  accept: () => boolean,
+  replaceRows: (rows: Map<string, T>) => void,
+) {
+  for (let out: Promise<unknown> | undefined; out !== list.out.current;) {
+    out = list.out.current
+    await out.catch(() => {})
+  }
+  if (!accept()) return true
+  if (ids.length > MAX_ROWS || list.issued.current !== list.applied.current || !ids.every(list.has)) return false
+  const generation = list.issued.current
+  const { sessions, partial } = await listRows(ids)
+  if (!accept()) return true
+  if (!partial || generation !== list.issued.current) return false
+  const rows = new Map(sessions.map(row => [row.id, row]))
+  if (!ids.every(id => rows.has(id))) return false
+  replaceRows(rows)
+  return true
+}
+
+/**
+ * Applies session list changes one request at a time. A change that arrives while a request is out folds
+ * into the next one, so a burst on a slow link costs one request instead of one each. Named rows are
+ * fetched alone when `refreshRows` can apply them; anything else loads the whole list.
+ */
+export function followSessionList(options: {
+  refreshAll: () => Promise<unknown> | undefined
+  /** Resolves false when the rows could not be applied and the whole list is needed. */
+  refreshRows: (ids: string[]) => Promise<boolean>
+}) {
+  let all = false
+  const rows = new Set<string>()
+  let waiting: Array<() => void> = []
+  let busy = false
+  const drain = async () => {
+    try {
+      while (all || rows.size) {
+        const ids = all ? null : [...rows]
+        const carried = waiting
+        all = false
+        rows.clear()
+        waiting = []
+        const applied = ids !== null && await options.refreshRows(ids).catch(() => false)
+        if (!applied) await Promise.resolve(options.refreshAll()).catch(() => {})
+        for (const done of carried) done()
+      }
+    } finally {
+      busy = false
+    }
+  }
+  /**
+   * Resolves once the request that carries this change has been applied. It does not wait for changes
+   * that arrive later, so a caller is never held up by a list that keeps changing.
+   */
+  return (ids: readonly string[] | null): Promise<void> => {
+    if (ids) for (const id of ids) rows.add(id)
+    else all = true
+    const done = new Promise<void>(resolve => { waiting.push(resolve) })
+    if (!busy) {
+      busy = true
+      void drain()
+    }
+    return done
+  }
+}

@@ -15,6 +15,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Opening a session inside a closed project or group reveals it, and a project chosen by the filter reveals its section, for as long as the page stays open. One closed by hand around the open session stays closed until a different session opens inside it. Search results keep their own choice, so a closed Recent cannot hide them.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
+- The list follows the server live without downloading it again and again. The list stream names the rows that changed and only those are fetched; a session that appears or goes away, a project, goal or timer change, and every new connection load the whole list. An unchanged whole list comes back as a 304, only one whole-list request is out at a time, and a row refresh waits for it so it never lands under older rows.
 
 ## Pinned sessions
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { runStartupFetches } from "../src/startup"
-import { keepPendingSessions, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "../src/sessionAlerts"
+import { followSessionList, keepPendingSessions, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, sessionAlertMessage } from "../src/sessionAlerts"
 
 test("sessions failure preserves models and selection", async () => {
   let onModelErrorCalled = false
@@ -228,4 +228,175 @@ test("a superseded list never reports its pending sessions", async () => {
   answer({ sessions: [], sharedPending: [] })
   await older
   assert.deepEqual(applied, [["slow"]])
+})
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+test("list changes that arrive while a request is out fold into one more request", async () => {
+  const calls: Array<string[] | "all"> = []
+  const gates: Array<ReturnType<typeof deferred<boolean>>> = []
+  const changed = followSessionList({
+    refreshAll: () => { calls.push("all"); const gate = deferred<boolean>(); gates.push(gate); return gate.promise },
+    refreshRows: ids => { calls.push(ids); const gate = deferred<boolean>(); gates.push(gate); return gate.promise },
+  })
+  const first = changed(["a"])
+  // Five signals land while the first request is still out.
+  const burst = [changed(["b"]), changed(["a"]), changed(["c"]), changed(["b"]), changed(["c"])]
+  assert.deepEqual(calls, [["a"]])
+  gates[0].resolve(true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [["a"], ["b", "a", "c"]])
+  await first
+  let settled = false
+  void Promise.all(burst).then(() => { settled = true })
+  // A change that arrives now does not hold up the ones already on their way.
+  const late = changed(["z"])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, false, "a change resolves only after the request that carries it")
+  gates[1].resolve(true)
+  await Promise.all(burst)
+  assert.deepEqual(calls, [["a"], ["b", "a", "c"], ["z"]])
+  gates[2].resolve(true)
+  await late
+  assert.equal(calls.length, 3)
+
+  // Once idle, the next change starts a request of its own.
+  const later = changed(["d"])
+  assert.deepEqual(calls.at(-1), ["d"])
+  gates[3].resolve(true)
+  await later
+})
+
+test("a whole-list change outranks named rows, and rows that cannot be applied load the whole list", async () => {
+  const calls: Array<string[] | "all"> = []
+  let rowsResult: boolean | Error = true
+  const changed = followSessionList({
+    refreshAll: async () => { calls.push("all") },
+    refreshRows: async ids => {
+      calls.push(ids)
+      if (rowsResult instanceof Error) throw rowsResult
+      return rowsResult
+    },
+  })
+  const gate = deferred<boolean>()
+  const holding = followSessionList({
+    refreshAll: async () => { calls.push("all") },
+    refreshRows: () => gate.promise,
+  })
+  const out = holding(["a"])
+  void holding(["b"])
+  void holding(null)
+  void holding(["c"])
+  gate.resolve(true)
+  await out
+  assert.deepEqual(calls, ["all"], "rows folded with a whole-list change are covered by the whole list")
+
+  calls.length = 0
+  await changed(["a"])
+  assert.deepEqual(calls, [["a"]])
+
+  calls.length = 0
+  rowsResult = false
+  await changed(["a"])
+  assert.deepEqual(calls, [["a"], "all"], "rows that could not be applied fall back to the whole list")
+
+  calls.length = 0
+  rowsResult = new Error("offline")
+  await changed(["a"])
+  assert.deepEqual(calls, [["a"], "all"], "a failed row request falls back to the whole list and its retries")
+
+  calls.length = 0
+  await changed(null)
+  assert.deepEqual(calls, ["all"])
+})
+
+test("a failed whole-list refresh does not stop the next change from being followed", async () => {
+  let fail = true
+  const calls: string[] = []
+  const changed = followSessionList({
+    refreshAll: async () => { calls.push("all"); if (fail) throw new Error("offline") },
+    refreshRows: async () => false,
+  })
+  await changed(["a"])
+  fail = false
+  await changed(null)
+  assert.deepEqual(calls, ["all", "all"])
+})
+
+function heldList(ids: string[], generation = 3) {
+  return {
+    issued: { current: generation }, applied: { current: generation },
+    out: { current: Promise.resolve() as Promise<unknown> }, has: (id: string) => ids.includes(id),
+  }
+}
+
+test("fresh rows replace only the rows they name", async () => {
+  const list = heldList(["a", "b"])
+  let applied: Map<string, { id: string; title: string }> | undefined
+  const asked: string[][] = []
+  assert.equal(await refreshSessionRows(
+    async ids => { asked.push(ids); return { partial: true, sessions: [{ id: "a", title: "new" }] } },
+    ["a"], list, () => true, rows => { applied = rows },
+  ), true)
+  assert.deepEqual(asked, [["a"]])
+  assert.deepEqual([...applied!], [["a", { id: "a", title: "new" }]])
+  assert.equal(list.issued.current, 3, "a row refresh never supersedes a whole-list request")
+})
+
+test("a row refresh lands after a whole-list request that is still out", async () => {
+  const list = heldList([])
+  const whole = deferred()
+  list.out.current = whole.promise
+  list.issued.current = 4
+  let asked = 0
+  let applied = 0
+  const rows = refreshSessionRows(async () => { asked += 1; return { partial: true, sessions: [{ id: "a" }] } }, ["a"], list, () => true, () => { applied += 1 })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(asked, 0, "the rows wait instead of starting a second whole-list request")
+  // The whole list lands, holding the row.
+  list.applied.current = 4
+  list.has = id => id === "a"
+  whole.resolve()
+  assert.equal(await rows, true)
+  assert.deepEqual([asked, applied], [1, 1])
+
+  // A whole-list request that failed leaves nothing to merge rows into.
+  const failed = heldList(["a"])
+  failed.out.current = Promise.reject(new Error("offline"))
+  failed.issued.current = 4
+  assert.equal(await refreshSessionRows(async () => { asked += 1; return { partial: true, sessions: [{ id: "a" }] } }, ["a"], failed, () => true, () => { applied += 1 }), false)
+  assert.deepEqual([asked, applied], [1, 1])
+})
+
+test("rows that cannot be trusted ask for the whole list instead", async () => {
+  const list = heldList(["a"])
+  let applied = 0
+  let asked = 0
+  const apply = () => { applied += 1 }
+  // An older server ignores the row request and sends the whole list.
+  assert.equal(await refreshSessionRows(async () => ({ sessions: [{ id: "a" }, { id: "b" }] }), ["a"], list, () => true, apply), false)
+  // A row the list does not hold is never fetched alone.
+  assert.equal(await refreshSessionRows(async () => { asked += 1; return { partial: true, sessions: [{ id: "new" }] } }, ["new"], list, () => true, apply), false)
+  // Nor are more rows than one request should name.
+  const many = Array.from({ length: 21 }, (_, index) => `s${index}`)
+  assert.equal(await refreshSessionRows(async () => { asked += 1; return { partial: true, sessions: [] } }, many, heldList(many), () => true, apply), false)
+  assert.equal(asked, 0)
+  // A row the server no longer lists, such as a deleted session.
+  assert.equal(await refreshSessionRows(async () => ({ partial: true, sessions: [] }), ["a"], list, () => true, apply), false)
+  // A whole-list request issued while the rows were out can land later with older rows.
+  const rows = deferred<{ partial: boolean; sessions: { id: string }[] }>()
+  const racing = refreshSessionRows(() => rows.promise, ["a"], list, () => true, apply)
+  await new Promise(resolve => setImmediate(resolve))
+  list.issued.current += 1
+  rows.resolve({ partial: true, sessions: [{ id: "a" }] })
+  assert.equal(await racing, false)
+  assert.equal(applied, 0)
+  // A view that went away has nothing left to refresh.
+  assert.equal(await refreshSessionRows(async () => ({ partial: true, sessions: [{ id: "a" }] }), ["a"], heldList(["a"]), () => false, apply), true)
+  assert.equal(applied, 0)
 })
