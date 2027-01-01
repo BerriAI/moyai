@@ -203,11 +203,12 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
 
   // Earlier history arriving above must not move what is being read, and not every browser holds the place itself.
   // The first row drawn so far marks the place: history lands above it and nothing else does, so however far
-  // it moved on screen is how far the view has to follow.
+  // it moved on screen is how far the view has to follow. A grid of pages is passed over, since earlier pages
+  // joining it replace the grid.
   const body = React.useRef<HTMLDivElement>(null)
   const place = React.useRef<{ row: Element; top: number }>(undefined)
   const mark = () => {
-    const row = skipped ? body.current?.firstElementChild : undefined
+    const row = skipped ? [...body.current?.children ?? []].find(child => !child.classList.contains("inline-artifacts")) : undefined
     place.current = row ? { row, top: row.getBoundingClientRect().top } : undefined
   }
   React.useLayoutEffect(() => {
