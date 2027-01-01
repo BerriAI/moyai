@@ -4,7 +4,7 @@ import { assertSnapshot } from "./snapshot.js"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
-import type { MemorySlice, SliceMethods, SliceOperation, StoreSlice } from "./slice.js"
+import { sessionScopedSlices, type AnyStoreSlice, type MemorySlice, type SliceMethods, type SliceOperation, type StoreSlice } from "./slice.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -2543,11 +2543,15 @@ function savedSliceFields(slice: MemorySlice, fields: Record<string, unknown>): 
 }
 
 export class MemoryStore implements Store {
-  private readonly slices = new Map<{ memory(): MemorySlice }, MemorySlice>()
+  private readonly slices = new Map<AnyStoreSlice, MemorySlice>()
   // Restored fields of slices nothing has asked for yet. They are saved back unchanged.
   private detached: Record<string, unknown> = {}
 
   slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T {
+    return this.memorySlice(slice) as unknown as T
+  }
+
+  private memorySlice(slice: AnyStoreSlice): MemorySlice {
     let instance = this.slices.get(slice)
     if (!instance) {
       instance = slice.memory()
@@ -2562,7 +2566,7 @@ export class MemoryStore implements Store {
       this.slices.set(slice, instance)
       for (const name of Object.keys(saved ?? {})) delete this.detached[name]
     }
-    return instance as unknown as T
+    return instance
   }
 
   /** Called once for each new slice, before anything uses it. */
@@ -3023,6 +3027,7 @@ export class MemoryStore implements Store {
   async deleteSession(id: string): Promise<boolean> {
     const existing = this.sessions.get(id)
     for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
+    for (const slice of sessionScopedSlices()) this.memorySlice(slice).sessionDeleted?.(id)
     this.goals.delete(id)
     this.sidebarMessages.delete(id)
     for (const pins of this.memberPins.values()) pins.delete(id)

@@ -15,6 +15,8 @@ export interface MemorySlice {
   snapshot(): Record<string, MemorySliceField>
   /** Replaces the data with a snapshot that has already been checked against `snapshot()`. */
   restore(snapshot: Record<string, unknown>): void
+  /** Drops what the slice keeps for a deleted session, as `ON DELETE CASCADE` does in Postgres. */
+  sessionDeleted?(sessionId: string): void
 }
 
 /**
@@ -25,10 +27,23 @@ export interface StoreSlice<T extends SliceMethods<T>> {
   readonly id: string
   /** Every method chooses a persistence policy at compile time. */
   readonly operations: Record<keyof T, SliceOperation>
+  /** The in-memory half keeps data per session, so it is told when one is deleted, even before anything has asked for it. */
+  readonly sessionScoped?: boolean
   postgres(db: NodePgDatabase<Record<string, unknown>>): T
   memory(): T & MemorySlice
 }
 
+/** A slice whose methods the holder does not need to know. */
+export type AnyStoreSlice = StoreSlice<Record<never, never>>
+
+const sessionScoped: AnyStoreSlice[] = []
+
+/** Every defined slice whose in-memory half hears about deleted sessions. */
+export function sessionScopedSlices(): readonly AnyStoreSlice[] {
+  return sessionScoped
+}
+
 export function defineStoreSlice<T extends SliceMethods<T>>(slice: StoreSlice<T>): StoreSlice<T> {
+  if (slice.sessionScoped) sessionScoped.push(slice)
   return slice
 }
