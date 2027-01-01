@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
@@ -3554,4 +3555,61 @@ test("local model choices follow the harness in personal defaults and presets", 
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
   await clickButton(document.body, "openai/gpt-5.4")
   assert.deepEqual([...document.querySelectorAll('[role="option"]')].map(option => option.textContent), ["openai/gpt-5.4"])
+})
+
+test("Home invites someone who has never talked to Moyai to start a call", async t => {
+  const { container, render } = await sessionView(t)
+  const start = t.mock.fn()
+  const talk = { on: false, phase: "off", start, end() {}, mute() {} } as unknown as NonNullable<React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["talk"]>
+  const speech = { talk: true, dictation: true, talkUsed: false }
+  const invited = () => container.querySelectorAll(".home .talk-invite").length
+  await render(false, null, [], undefined, [], { talk, speech })
+  assert.equal(invited(), 1)
+  await act(async () => container.querySelector<HTMLButtonElement>(".talk-invite-start")!.click())
+  assert.equal(start.mock.callCount(), 1)
+
+  // Not before the server has answered, not once they have talked, and not in an incognito chat.
+  await render(false, null, [], undefined, [], { talk, speech: {} })
+  assert.equal(invited(), 0)
+  await render(false, null, [], undefined, [], { talk, speech: { ...speech, talkUsed: true } })
+  assert.equal(invited(), 0)
+  await render(false, null, [], undefined, [], { talk, speech, incognito: "personalized", onChangeIncognito: () => {} })
+  assert.equal(invited(), 0)
+  await render(false, null, [], undefined, [], { talk, speech })
+  assert.equal(invited(), 1)
+})
+
+test("nobody is invited to talk where a call cannot be started, or inside a session", async t => {
+  const { container, render } = await sessionView(t)
+  const talk = { on: false, phase: "off", start() {}, end() {}, mute() {} } as unknown as NonNullable<React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["talk"]>
+  const speech = { talk: true, dictation: true, talkUsed: false }
+  await render(false, null, [], undefined, [], { speech })
+  assert.ok(container.querySelector(".home"))
+  assert.equal(container.querySelector(".talk-invite"), null)
+
+  const session = SessionSchema.parse({
+    id: "spoken", userId: "alex", title: "Spoken", harnessId: "claude-code", modelId: "test-model", blueprintId: "portable-default",
+    status: "idle", sandboxId: "sandbox", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", lastActiveAt: "2026-01-01T00:00:00.000Z",
+  })
+  await render(false, session, [], undefined, [session], { talk, speech })
+  assert.equal(container.querySelector(".home"), null)
+  // The session still has its own button to talk with.
+  assert.ok(container.querySelector(".talk-button"))
+  assert.equal(container.querySelector(".talk-invite"), null)
+})
+
+test("Home marks a call in progress itself, so hiding what is under the orb costs other pages nothing", async t => {
+  const { container, render } = await sessionView(t)
+  const talk = { on: true, phase: "listening", mic: true, muted: false, working: false, caption: "", error: undefined,
+    orb: { current: null }, start() {}, end() {}, mute() {} } as unknown as React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["talk"]
+  await render(false, null, [], undefined, [], { talk })
+  assert.ok(container.querySelector(".home-content[data-talking] > .talk-stage"))
+  const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8")
+  // The rule that hides the rest keys on that mark, however it is laid out in the file.
+  const hiding = [...css.replace(/\/\*[^]*?\*\/|\s+/g, "").matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(rule => rule[2].split(";").includes("display:none"))
+  assert.ok(hiding.some(rule => /^\.home-content\[data-talking\]>:not\(([^)]+)\)$/.test(rule[1])
+    && rule[1].match(/\(([^)]+)\)/)![1].split(",").sort().join() === ".home-prompt,.talk-stage"))
+  await render(false, null, [], undefined, [], { talk: { ...talk!, on: false, phase: "off" } as typeof talk })
+  assert.ok(container.querySelector(".home-content:not([data-talking])"))
+  assert.equal(container.querySelector(".talk-stage"), null)
 })
