@@ -514,10 +514,13 @@ test("the answer's model replaces a list row's stale one, but never a model the 
   assert.equal(choiceAfterAnswer(picked, fromRow, row, answer), picked)
   const same = { ...fromRow }
   assert.equal(choiceAfterAnswer(same, fromRow, row, answer), same)
-  // Nothing changes when the row was not behind, the answer is another session's, or the harness moved.
+  // A harness the row had behind it is corrected the same way, and a pick made meanwhile is kept there too.
+  const moved = { ...answer, harnessId: "other" }
+  assert.deepEqual(choiceAfterAnswer(fromRow, fromRow, row, moved), { harnessId: "other", modelId: "new" })
+  assert.equal(choiceAfterAnswer(picked, fromRow, row, moved), picked)
+  // Nothing changes when the row was not behind or the answer is another session's.
   assert.equal(choiceAfterAnswer(fromRow, fromRow, row, { ...answer, modelId: "old" }), fromRow)
   assert.equal(choiceAfterAnswer(fromRow, fromRow, row, { ...answer, id: "b" }), fromRow)
-  assert.equal(choiceAfterAnswer(fromRow, fromRow, row, { ...answer, harnessId: "other" }), fromRow)
   assert.equal(choiceAfterAnswer(fromRow, null, row, answer), fromRow)
 })
 

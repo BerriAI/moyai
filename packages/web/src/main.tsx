@@ -415,13 +415,16 @@ function App({ account, onAccountChange }: {
     const detail = settleSessionSnapshot(fresh, settledRuns.current, revision)
     // An answer that agrees with the list row already on screen, with nothing running or pending, changes no state and draws nothing again.
     setActiveSession(current => current && current === shownFromList.current && sessionAgrees(current, detail.session) ? current : detail.session)
-    initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
-    // The first answer corrects a model the list row had behind it, then the row's choice is an ordinary one.
+    // The first answer corrects a harness or model the list row had behind it, unless the person has picked since.
+    // After that the row's choice is an ordinary one.
     const fromRow = choiceFromList.current
     const shown = shownFromList.current
     if (fromRow && shown?.id === detail.session.id) {
       choiceFromList.current = null
+      initializeSessionChoice(initializedSessionSelection, detail.session, () => {})
       setSessionChoice(current => choiceAfterAnswer(current, fromRow, shown, detail.session))
+    } else {
+      initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
     }
     setRuns(current => current.length === 0 && detail.runs.length === 0 ? current : detail.runs)
     const pending = detail.approvals.filter(a => !decidedApprovals.current.has(a.id))
@@ -772,6 +775,8 @@ function App({ account, onAccountChange }: {
       cancelled = true
       clearTimeout(terminalRetryTimer)
       transcriptRef.current = null
+      // However the next session was opened, its kept transcript must not be the one this close pushes out.
+      if (activeSessionIdRef.current) transcriptCache.keep(activeSessionIdRef.current)
       transcript.close()
     }
   }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, sessionPress, changed])
