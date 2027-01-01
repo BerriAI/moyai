@@ -20,23 +20,33 @@ const dist = join(import.meta.dirname, "../packages/web/dist")
  */
 const limits = {
   /** The script index.html starts. */
-  script: 550_000,
+  script: 374_300,
   /** The stylesheets index.html links. */
-  styles: 41_900,
-  /** Every script and stylesheet fetched before the app runs: the two above, and what they import by name or preload. */
-  firstLoad: 592_500,
-  /** Every script and stylesheet in the build, which adds the pages and panels loaded when first used. */
+  styles: 41_000,
+  /**
+   * Every script and stylesheet fetched before the app runs: the two above, and what they import by name or preload.
+   * A cold Home load in Chromium asks for exactly these before its first idle callback. The pages fetched ahead
+   * after that (the transcript, the Markdown parser, Settings) are left out on purpose: the first draw does not
+   * wait for them. The app asks for them when the browser reports idle time, or after a few seconds at the latest,
+   * so they can still arrive while someone is tapping. They count toward `everything`.
+   */
+  firstLoad: 415_800,
+  /** Every script and stylesheet in the build, which adds the pages and panels loaded when first used or when idle. */
   everything: 1_454_500,
 }
-/** The sizes the limits were set from (main at 75105672), used to name the file that grew. */
+/** The sizes the limits were set from (main at 46d52049), used to name the file that grew. */
 const recorded = {
-  "appearance.js": 375, "index.js": 534_402, "index.css": 40_722,
-  "PromptInput.js": 81_136, "Settings.js": 25_222, "Settings.css": 688, "rfb.js": 54_624,
+  "appearance.js": 375, "index.js": 363_538, "index.css": 39_869,
+  "Markdown.js": 105_296, "Transcript.js": 8_821, "ArtifactPanel.js": 5_259, "PullRequestPanel.js": 5_313,
+  "KanbanBoard.js": 7_135, "AutomationsPage.js": 10_801, "ArtifactLibrary.js": 3_205, "Skills.js": 6_253,
+  "CatalogScope.js": 1_352, "AgentsPanel.js": 988, "ConnectorsPanel.js": 7_457, "Connections.js": 10_889,
+  "gatewayActions.js": 852, "useSkillCatalog.js": 505, "useConnectorSignIn.js": 717, "globe.js": 186, "circle-check.js": 162,
+  "PromptInput.js": 81_180, "Settings.js": 25_257, "Settings.css": 688, "rfb.js": 54_624,
+  "GatewayModelsCard.js": 15_690, "GatewayModelsCard.css": 733, "SessionExecutionSettings.js": 10_128,
+  "HarnessSettings.js": 4_781, "HarnessSettings.css": 417, "WorkloadIdentitySettings.js": 3_632,
   "PdfPreview.js": 223_275, "PdfPreview.css": 714, "pdf.worker.js": 398_946,
   "UsageAnalyticsPanel.js": 9_236, "UsageAnalyticsPanel.css": 2_648,
-  "MicrosoftTeams.js": 2_300, "WorkspaceIntegrations.js": 2_532,
-  "GatewayModelsCard.js": 15_665, "GatewayModelsCard.css": 733, "SessionExecutionSettings.js": 10_129,
-  "HarnessSettings.js": 4_781, "HarnessSettings.css": 417, "WorkloadIdentitySettings.js": 3_631,
+  "MicrosoftTeams.js": 2_325, "WorkspaceIntegrations.js": 2_538,
 }
 
 const gzipped = path => gzipSync(readFileSync(join(dist, path)), { level: 9 }).length
