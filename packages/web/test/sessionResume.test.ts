@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
-import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache } from "../src/sessionTranscript"
+import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, keepSessionChoice, openCreatedSession, openSessionTranscript, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache } from "../src/sessionTranscript"
 import { slackTimeline } from "../src/components/slackTimeline"
 import { selectCompactionStartedAt, type SessionTimeline } from "../src/components/sessionTimeline"
 import { computeFollowUpRuns } from "../src/sessionQueue"
@@ -837,6 +837,50 @@ test("a stream opened ahead of metadata that fails to load is closed", async () 
   await settle()
   assert.deepEqual(errors, ["offline"])
   assert.deepEqual(closed, [true])
+})
+
+test("a load that fails before the frame is not followed by an early draw", async () => {
+  const cache = new SessionTranscriptCache()
+  cache.remember("A", [message("A", 1)])
+  const frames: (() => void)[] = []
+  const log: string[] = []
+  openSessionTranscript<Detail>({
+    id: "A", cache, revision: { issued: { current: 0 }, applied: { current: 0 } },
+    getSession: async () => { throw new Error("offline") },
+    subscribe: () => () => {},
+    requestFrame: callback => frames.push(callback), cancelFrame: () => {},
+    onLoaded: () => {}, onRemembered: () => { log.push("asked"); return true }, onTimeline: () => { log.push("timeline") }, onEvent: () => {},
+    onError: error => { log.push(error.message) },
+  })
+  await settle()
+  for (const frame of frames) frame()
+  assert.deepEqual(log, ["offline"])
+})
+
+test("a model picked on a session shown early survives its metadata, and the metadata otherwise makes the first choice", () => {
+  const row = { id: "A", harnessId: "claude-code", modelId: "old" }
+  const detail = { id: "A", harnessId: "claude-code", modelId: "current" }
+  const choices: string[] = []
+  const choose = (choice: { modelId: string }) => { choices.push(choice.modelId) }
+
+  // Shown early from a row that is behind: the metadata corrects the model.
+  const untouched = { current: null as string | null }
+  initializeSessionChoice(untouched, detail, choose)
+  assert.deepEqual(choices, ["current"])
+
+  // A pick made before the metadata arrives stands, and later refreshes keep it too.
+  const picked = { current: null as string | null }
+  keepSessionChoice(picked, row)
+  initializeSessionChoice(picked, detail, choose)
+  assert.deepEqual(choices, ["current"])
+
+  // The metadata still wins when the harness changed elsewhere, and a loaded session's marker is left alone.
+  initializeSessionChoice(picked, { ...detail, harnessId: "codex", modelId: "other" }, choose)
+  assert.deepEqual(choices, ["current", "other"])
+  const loaded = { current: JSON.stringify(["A", "codex"]) }
+  keepSessionChoice(loaded, row)
+  assert.equal(loaded.current, JSON.stringify(["A", "codex"]))
+  keepSessionChoice(untouched, null)
 })
 
 test("only a person's own listed session is shown from the menu's row", () => {

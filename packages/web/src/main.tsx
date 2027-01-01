@@ -41,7 +41,7 @@ import {
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
-  openCreatedSession, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache, sessionStatusSettled,
+  openCreatedSession, openSessionTranscript, recordInterruptedRun, keepSessionChoice, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
@@ -334,7 +334,9 @@ function App({ account, onAccountChange }: {
   const preferenceCatalogStatus = draftChoice ? undefined : personalDefaultStatus
   const awaitingPersonalDefault = !activeSessionId && preferenceCatalogStatus === "loading"
   const modelFor = (harness: string) => modelForHarness(models, harness)
+  const shownSession = activeSession?.id === activeSessionId ? activeSession : null
   const setSelectedHarness = (harness: string) => {
+    keepSessionChoice(initializedSessionSelection, shownSession)
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
     else setDraftChoice(selectDraftHarness(models, harness, draft))
   }
@@ -343,6 +345,7 @@ function App({ account, onAccountChange }: {
       await switchSessionHarness(activeSession.harnessId, modelId)
       return
     }
+    keepSessionChoice(initializedSessionSelection, shownSession)
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
     else setDraftChoice(current => ({ ...current, modelId }))
   }
@@ -645,7 +648,8 @@ function App({ account, onAccountChange }: {
         if (!row) return false
         shownEarly = true
         setActiveSession(row)
-        // The row can be behind on the model, so the metadata still makes the first lasting choice.
+        // The row can be behind on the model, so the metadata still makes the first lasting choice,
+        // unless the person picks one before it arrives.
         initializedSessionSelection.current = null
         setSessionChoice({ harnessId: row.harnessId, modelId: row.modelId })
         // Approvals still listed belong to the session that was open before.

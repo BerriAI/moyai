@@ -387,8 +387,10 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
     if (waiting) for (const run of waiting) run()
     else connect(detail.events, drawn)
   }).catch(error => {
-    // A stream opened ahead of metadata that never came has nothing to deliver to.
+    // A stream opened ahead of metadata that never came has nothing to deliver to, and a failed load is not
+    // followed by an early draw.
     if (held) unsubscribe?.()
+    loaded = true
     if (!closed) options.onError(error)
   })
 
@@ -434,7 +436,8 @@ export async function refreshSessionSnapshot<D>(
 /**
  * Adopt the model on a harness change, preserving local model picks on ordinary
  * refreshes. Bot chats also persist model-only changes immediately.
- * The caller clears `initialized` only when leaving to no session.
+ * The caller clears `initialized` when leaving to no session, and when it shows
+ * a session before its metadata so that the metadata makes the first choice.
  */
 export function initializeSessionChoice(
   initialized: { current: string | null },
@@ -445,6 +448,17 @@ export function initializeSessionChoice(
   if (initialized.current === key && !session.isBotChat) return
   initialized.current = key
   setChoice({ harnessId: session.harnessId, modelId: session.modelId })
+}
+
+/**
+ * A harness or model picked by hand on a session shown before its metadata stands when the metadata arrives:
+ * the session as shown becomes the starting point, as the loaded one is for a pick made later.
+ */
+export function keepSessionChoice(
+  initialized: { current: string | null },
+  shown: { id: string; harnessId: string } | null | undefined,
+) {
+  if (initialized.current === null && shown) initialized.current = JSON.stringify([shown.id, shown.harnessId])
 }
 
 export async function applySubmittedRun(
