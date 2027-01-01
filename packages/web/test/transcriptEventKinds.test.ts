@@ -2,7 +2,7 @@
 // tool name gets. They go from raw session events to rendered output, so they hold however the
 // event-kind dispatch inside the transcript is organised.
 import assert from "node:assert/strict"
-import { createRequire, registerHooks } from "node:module"
+import { createRequire, register } from "node:module"
 import test from "node:test"
 import { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
@@ -11,13 +11,13 @@ import { SessionEventKindSchema, type Approval, type HarnessEntry, type Session,
 import { createSessionTimeline, type ToolStep } from "../src/components/sessionTimeline"
 
 // The transcript imports its stylesheets and the Moyai mark, which only the bundler can load.
-registerHooks({
-  load(url, context, nextLoad) {
-    if (/\.css(\?|$)/.test(url)) return { format: "module", source: "", shortCircuit: true }
-    if (/\.png(\?|$)/.test(url)) return { format: "module", source: `export default "/assets/moyai-mark.png"`, shortCircuit: true }
-    return nextLoad(url, context)
-  },
-})
+// `register` is used because it exists in every Node 22 release.
+const assetStubs = `export async function load(url, context, nextLoad) {
+  if (/\\.css(\\?|$)/.test(url)) return { format: "module", source: "", shortCircuit: true }
+  if (/\\.png(\\?|$)/.test(url)) return { format: "module", source: 'export default "/assets/moyai-mark.png"', shortCircuit: true }
+  return nextLoad(url, context)
+}`
+register(`data:text/javascript,${encodeURIComponent(assetStubs)}`)
 const { Transcript } = await import("../src/components/Transcript")
 const { SessionActivity } = await import("../src/components/SessionActivity")
 type TranscriptProps = Parameters<typeof Transcript>[0]
