@@ -1625,6 +1625,28 @@ test("a mention editor does not take focus from a box that was left before it ar
   assert.equal(v.editorFocused(), false)
 })
 
+test("a skill chosen for the message holds the plain box until the editor has put it in", async t => {
+  const v = await mentionScenario(t)
+  const inserted = t.mock.fn()
+  const skill = { id: "skill-1", name: "release-notes", version: null, updatedAt: null }
+  await v.render(false, null, [], undefined, [], { ...v.mentions, pendingSkill: skill, onSkillInserted: inserted })
+  assert.equal(v.form().querySelector("textarea")!.disabled, true)
+  const editor = await v.editor()
+  assert.match(editor?.textContent ?? "", /release-notes/)
+  assert.equal(inserted.mock.callCount(), 1)
+})
+
+test("on Home the plain box grows with a long draft while it stands in for the mention editor", async t => {
+  const v = await mentionScenario(t)
+  t.mock.getter(v.window.HTMLTextAreaElement.prototype, "scrollHeight", () => 180)
+  await v.render(false, null, [], undefined, [], v.mentions)
+  await v.type("one\ntwo\nthree\nfour\nfive\nsix")
+  assert.equal(v.form().querySelector("textarea")!.style.height, "180px")
+  // Without mentions, Home keeps its four rows.
+  await v.render(false, null)
+  assert.equal(v.form().querySelector("textarea")!.style.height, "")
+})
+
 test("a mention editor fetched ahead is in the composer's first draw, with the draft and no focus", async t => {
   const v = await mentionScenario(t)
   await v.render(false, v.a)

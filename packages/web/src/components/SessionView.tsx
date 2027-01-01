@@ -401,10 +401,12 @@ export function SessionView({
 
   React.useLayoutEffect(() => {
     const input = promptRef.current
-    if (!session || !input) return
+    // Home's own box keeps its four rows. Standing in for the mention editor there, it grows with its text as the
+    // editor will, so a long draft does not change height when the editor arrives.
+    if (!input || !(session || mentionsEnabled)) return
     input.style.height = "auto"
     input.style.height = `${Math.min(input.scrollHeight, 240)}px`
-  }, [prompt, session?.id])
+  }, [prompt, session?.id, mentionsEnabled])
 
   const submit = async (e?: React.FormEvent) => {
     e?.preventDefault()
@@ -490,8 +492,10 @@ export function SessionView({
   const placeholder = !session ? "Describe a task or ask a question…"
     : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
   // Standing in for the mention editor, the box takes the editor's height, so nothing moves when the editor arrives.
+  // A skill chosen for this message is put in by the editor, so the box waits for it and cannot send without it.
   const plain = (
     <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session || mentionsEnabled ? 1 : 4}
+      disabled={mentionsEnabled && Boolean(pendingSkill)}
       onChange={e => composerDraft.setMessage({ text: e.target.value, mentions: [] })}
       onKeyDown={e => {
         if (e.nativeEvent.isComposing) return
