@@ -792,11 +792,11 @@ it("records a filtered exception for an unexpected MCP pull request failure", as
 it("opens a browser PR during a running turn only for the selected commit", async t => {
   const { sessions, session, pushBodies, runnerServer } = await setup()
   t.after(() => { runnerServer.close() })
-  await assert.rejects(sessions.openPullRequest(session, { ...prInput, commit: "b".repeat(40) }),
+  await assert.rejects(sessions.git.pullRequests.open(session, { ...prInput, commit: "b".repeat(40) }),
     /checkout changed/i)
   assert.equal(pushBodies.length, 0)
 
-  const result = await sessions.openPullRequest(session, prInput)
+  const result = await sessions.git.pullRequests.open(session, prInput)
   assert.equal(result.url, "https://github.com/Example/project/pull/42")
   assert.equal(pushBodies.length, 1)
   const push = pushBodies[0] as Record<string, unknown>
@@ -1175,7 +1175,7 @@ it("caps non_fast_forward rebase retries and also rebases browser PR pushes", as
     rebaseResult: { body: { ok: true, commit: rebasedCommit } },
   })
   t.after(() => browser.runnerServer.close())
-  const result = await browser.sessions.openPullRequest(browser.session, prInput)
+  const result = await browser.sessions.git.pullRequests.open(browser.session, prInput)
   assert.equal(result.url, "https://github.com/Example/project/pull/42")
   assert.equal(browser.rebaseBodies.length, 1)
   assert.equal(browser.pushBodies.length, 2)
