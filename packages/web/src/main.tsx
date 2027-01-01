@@ -279,6 +279,7 @@ function App({ account, onAccountChange }: {
   }, [])
   const [models, setModels] = React.useState<ModelItem[]>([])
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
+  const gatewayWasConnected = React.useRef(account?.gatewayConnected)
   const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
   const accountId = account?.id
   const onHarnessCatalogLoaded = React.useCallback((result: Awaited<ReturnType<typeof api.harnesses>>) => {
@@ -339,9 +340,6 @@ function App({ account, onAccountChange }: {
         const { gatewayConnected, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl } = await response.json() as Partial<GatewayAccount>
         if (!current || !gatewayConnected) return
         onAccountChange({ gatewayConnected, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl })
-        // What was loaded without a gateway is stale too: models and voices.
-        setGatewayRevision(new Date().toISOString())
-        setSpeechRevision(revision => revision + 1)
       } catch { /* Keep the current state if the check fails. */ }
     }
     void check()
@@ -483,6 +481,8 @@ function App({ account, onAccountChange }: {
 
   const canManageGateway = Boolean(account?.permissions?.includes("gateway.manage"))
   function applyGatewaySettings(settings: GatewaySettingsView) {
+    // The models and voices are asked for again right here, so the account saying it is connected need not do it.
+    gatewayWasConnected.current = Boolean(settings.url)
     setSpeechRevision(revision => revision + 1)
     setGatewayRevision(settings.updatedAt)
     onAccountChange({
@@ -1086,6 +1086,15 @@ function App({ account, onAccountChange }: {
   // Asked again after an admin names a model or the gateway connection changes.
   const [speechRevision, setSpeechRevision] = React.useState(0)
   const speech = useSpeech(accountId, speechRevision)
+  // However the account learns that a gateway was connected, what was loaded without one is stale: models and voices.
+  const gatewayConnected = account?.gatewayConnected
+  React.useEffect(() => {
+    if (gatewayWasConnected.current === false && gatewayConnected) {
+      setGatewayRevision(new Date().toISOString())
+      setSpeechRevision(revision => revision + 1)
+    }
+    gatewayWasConnected.current = gatewayConnected
+  }, [gatewayConnected])
   // The call lives here, above the page, so it carries over from Home into the session its first request starts.
   const opened = activeSession?.id === activeSessionId ? activeSession : null
   // A bot speaks for itself and a teammate's session belongs to its owner, so only Home and a person's own session can be spoken with.
