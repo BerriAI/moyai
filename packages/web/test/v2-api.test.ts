@@ -83,19 +83,11 @@ test("startOidcLogin bypasses the browser HTTP cache and forwards its abort sign
   assert.equal(init?.signal, controller.signal)
 })
 
-test("an unchanged session list comes back as a 304 and whole-list requests never overlap", async t => {
+test("an unchanged session list comes back as a 304 with the list already held", async t => {
   const list = { folders: [], sessions: [{ id: "a", title: "first" }] }
   const next = { folders: [], sessions: [{ id: "a", title: "second" }] }
   let current: { etag: string; body: typeof list } = { etag: 'W/"one"', body: list }
-  const gates: Array<() => void> = []
-  let hold = false
-  let out = 0
-  let mostOut = 0
   const fetch = t.mock.method(globalThis, "fetch", async (_path: string, init?: RequestInit) => {
-    out += 1
-    mostOut = Math.max(mostOut, out)
-    if (hold) await new Promise<void>(resolve => { gates.push(resolve) })
-    out -= 1
     const held = (init?.headers as Record<string, string> | undefined)?.["if-none-match"]
     return held === current.etag
       ? new Response(null, { status: 304, headers: { etag: current.etag } })
@@ -107,34 +99,23 @@ test("an unchanged session list comes back as a 304 and whole-list requests neve
   assert.deepEqual(first, list)
   // The second request names what the first one returned and gets the same list back without a body.
   assert.equal(await api.listSessions(), first)
-  assert.deepEqual(sent(), [undefined, 'W/"one"'])
+  assert.deepEqual(sent().slice(-1), ['W/"one"'])
 
   current = { etag: 'W/"two"', body: next }
   assert.deepEqual(await api.listSessions(), next)
-  assert.deepEqual(sent(), [undefined, 'W/"one"', 'W/"one"'])
+  assert.equal(await api.listSessions(), await api.listSessions())
+  assert.deepEqual(sent().slice(-2), ['W/"two"', 'W/"two"'])
 
-  // Calls made while a request is out wait for it and share one conditional request.
-  hold = true
-  const slow = api.listSessions()
-  const waiting = [api.listSessions(), api.listSessions(), api.listSessions()]
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(fetch.mock.callCount(), 4)
-  gates.shift()!()
-  await slow
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(fetch.mock.callCount(), 5)
-  gates.shift()!()
-  const shared = await Promise.all(waiting)
-  assert.equal(new Set(shared).size, 1)
-  assert.equal(fetch.mock.callCount(), 5)
-  assert.equal(mostOut, 1)
-  assert.equal(sent().at(-1), 'W/"two"')
+  // A server that sends no tag is asked for the whole list every time, as before.
+  fetch.mock.mockImplementation(async () => Response.json(list))
+  assert.deepEqual(await api.listSessions(), list)
+  await api.listSessions()
+  assert.equal(sent().at(-1), undefined)
 
-  // A failed request frees the next one instead of holding the list up.
-  hold = false
+  // A failed request changes nothing about the next one.
   fetch.mock.mockImplementationOnce(async () => Response.json({ error: "down" }, { status: 503 }))
   await assert.rejects(api.listSessions(), { status: 503 })
-  assert.deepEqual(await api.listSessions(), next)
+  assert.deepEqual(await api.listSessions(), list)
 })
 
 test("the held session list is dropped when the sign-in ends", async t => {
@@ -156,28 +137,6 @@ test("the held session list is dropped when the sign-in ends", async t => {
   // Whoever signs in next starts without the previous person's list.
   await api.listSessions()
   assert.equal(sent(), undefined)
-})
-
-test("a whole-list request that hangs does not hold up the next one for good", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
-  let release!: () => void
-  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ folders: [], sessions: [] }))
-  await api.listSessions()
-  fetch.mock.mockImplementationOnce(() => new Promise<Response>(resolve => { release = () => resolve(Response.json({ folders: [], sessions: [] })) }))
-  const hung = api.listSessions()
-  // The wait is measured from when the request went out, not from when a caller started waiting for it.
-  t.mock.timers.tick(20_000)
-  const after = api.listSessions()
-  await Promise.resolve()
-  const before = fetch.mock.callCount()
-  t.mock.timers.tick(9_999)
-  await Promise.resolve()
-  assert.equal(fetch.mock.callCount(), before)
-  t.mock.timers.tick(1)
-  assert.deepEqual(await after, { folders: [], sessions: [] })
-  assert.equal(fetch.mock.callCount(), before + 1)
-  release()
-  await hung
 })
 
 test("a row request names the rows it wants, and stops asking a server that answers with the whole list", async t => {

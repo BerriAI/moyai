@@ -73,6 +73,24 @@ export async function refreshSessionDetailAndList(
 export const LIST_REQUEST_WAIT_MS = 30_000
 
 /**
+ * Resolves once the newest whole-list request has settled, following a newer one that goes out meanwhile,
+ * and after `waitMs` at the latest: a request on a dead connection may never answer.
+ */
+export function listRequestSettled(out: { current: Promise<unknown> }, waitMs = LIST_REQUEST_WAIT_MS) {
+  return new Promise<void>(resolve => {
+    const timer = setTimeout(resolve, waitMs)
+    const follow = (seen: Promise<unknown>) => {
+      void seen.catch(() => {}).then(() => {
+        if (out.current !== seen) return follow(out.current)
+        clearTimeout(timer)
+        resolve()
+      })
+    }
+    follow(out.current)
+  })
+}
+
+/**
  * Whether the list is still behind `required` once the newest whole-list request has settled. A refresh
  * that was overtaken asks this before it retries: retrying while the newer request is still out would
  * discard that request's answer and download the list once more. A newer request that never answers is
@@ -83,14 +101,7 @@ export async function sessionListBehind(
   list: { applied: { current: number }; out: { current: Promise<unknown> } },
   waitMs = LIST_REQUEST_WAIT_MS,
 ) {
-  let over = false
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const waited = new Promise<void>(resolve => { timer = setTimeout(() => { over = true; resolve() }, waitMs) })
-  for (let out: Promise<unknown> | undefined; !over && list.applied.current < required && out !== list.out.current;) {
-    out = list.out.current
-    await Promise.race([out.catch(() => {}), waited])
-  }
-  clearTimeout(timer)
+  if (list.applied.current < required) await listRequestSettled(list.out, waitMs)
   return list.applied.current < required
 }
 

@@ -61,7 +61,7 @@ import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
 import { afterStartupList, runStartupFetches } from "./startup"
-import { followSessionList, keepPendingSessions, keepUnchanged, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "./sessionAlerts"
+import { followSessionList, keepPendingSessions, keepUnchanged, listRequestSettled, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, preloadChunk, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
@@ -602,8 +602,10 @@ function App({ account, onAccountChange }: {
       )
     })
     const listChanged = followSessionList({
-      // The next change waits for this whole-list request, or for the first list it is queued behind.
-      refreshAll: () => {
+      // A whole-list request that is still out goes first, so this one names its answer and costs a 304
+      // unless the list changed, instead of a second download beside it. The next change waits for this one.
+      refreshAll: async () => {
+        await listRequestSettled(sessionListOut)
         syncSessionsFromStream()
         return sessionListOut.current
       },

@@ -223,44 +223,7 @@ type SessionList = { sessions: Session[]; folders: SessionFolder[]; sharedPendin
 // The last whole list the server sent, with its tag. An unchanged list comes back as a 304, not as the list again.
 // It is dropped when the sign-in ends, so one person's list is not kept for the next.
 let heldSessionList: { etag: string; list: SessionList } | undefined
-// One whole-list request at a time. A call made while one is out waits for it and then asks with its tag, so
-// two lists never download side by side on a slow link. Calls that wait together share the next request.
-let sessionListOut: Promise<void> | undefined
-let sessionListOutSince = 0
-let sessionListNext: Promise<SessionList> | undefined
-// A request that hangs on a dead connection must not hold up the list for good, so one that has been out
-// this long is no longer waited for. A large list on a slow phone link can take most of it, and waiting
-// less would bring back the side-by-side downloads.
-const SESSION_LIST_WAIT_MS = 30_000
 let sessionRowsServed = true
-
-function loadSessionList(): Promise<SessionList> {
-  const held = heldSessionList
-  let finish!: () => void
-  const out = new Promise<void>(resolve => { finish = resolve })
-  sessionListOut = out
-  sessionListOutSince = Date.now()
-  return send("/api/sessions", held && { headers: { "if-none-match": held.etag } }, true).then(async res => {
-    if (res.status === 304 && held) return held.list
-    const list = await res.json() as SessionList
-    const etag = res.headers.get("etag")
-    heldSessionList = etag ? { etag, list } : undefined
-    return list
-  }).finally(() => {
-    if (sessionListOut === out) sessionListOut = undefined
-    finish()
-  })
-}
-
-function loadSessionListAfter(out: Promise<void>): Promise<SessionList> {
-  return new Promise<void>(resolve => {
-    const timer = setTimeout(resolve, Math.max(0, SESSION_LIST_WAIT_MS - (Date.now() - sessionListOutSince)))
-    void out.then(() => { clearTimeout(timer); resolve() })
-  }).then(() => {
-    sessionListNext = undefined
-    return loadSessionList()
-  })
-}
 
 function slackChanged<T>(result: T) {
   window.dispatchEvent(new Event("moyai-slack-changed"))
@@ -450,8 +413,15 @@ export const api = {
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
     req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
-  listSessions: (): Promise<SessionList> =>
-    sessionListOut ? sessionListNext ??= loadSessionListAfter(sessionListOut) : loadSessionList(),
+  listSessions: async (): Promise<SessionList> => {
+    const held = heldSessionList
+    const res = await send("/api/sessions", held && { headers: { "if-none-match": held.etag } }, true)
+    if (res.status === 304 && held) return held.list
+    const list = await res.json() as SessionList
+    const etag = res.headers.get("etag")
+    heldSessionList = etag ? { etag, list } : undefined
+    return list
+  },
   /**
    * Only the named rows of the list. A server that predates this sends the whole list, without `partial`.
    * Once it has, rows are not asked for again, so that server is not sent two whole-list requests per change.

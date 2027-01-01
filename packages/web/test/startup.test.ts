@@ -4,7 +4,7 @@ import test, { type TestContext } from "node:test"
 import { BOOT_REQUEST_MAX_AGE_MS, dropBootRequests, takeBootRequest } from "../src/bootRequests"
 import { afterStartupList, runStartupFetches, STARTUP_LIST_WAIT_MS } from "../src/startup"
 import { api } from "../src/v2-api"
-import { followSessionList, keepPendingSessions, keepUnchanged, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "../src/sessionAlerts"
+import { followSessionList, keepPendingSessions, keepUnchanged, listRequestSettled, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "../src/sessionAlerts"
 
 test("sessions failure preserves models and selection", async () => {
   let onModelErrorCalled = false
@@ -417,6 +417,39 @@ test("rows that stopped being wanted while they waited are neither fetched nor a
   rows.resolve({ partial: true, sessions: [{ id: "a" }] })
   assert.equal(await fetching, true)
   assert.deepEqual([asked, applied], [1, 0])
+})
+
+test("the stream's whole-list refresh goes out after one that is still out, and not later than the wait", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  // The first list is still downloading when the stream says the list changed.
+  const first = deferred()
+  const out = { current: first.promise as Promise<unknown> }
+  let settled = 0
+  void listRequestSettled(out).then(() => { settled += 1 })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, 0, "asking now would download the list a second time beside the first")
+  // Another whole-list request goes out before the first has answered: that one is waited for too.
+  const second = deferred()
+  out.current = second.promise
+  first.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, 0)
+  second.reject(new Error("offline"))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, 1, "a failed request is settled too")
+
+  // A request on a dead connection is waited for 30 seconds and no longer.
+  const dead = { current: new Promise<unknown>(() => {}) }
+  void listRequestSettled(dead).then(() => { settled += 1 })
+  t.mock.timers.tick(29_999)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, 1)
+  t.mock.timers.tick(1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, 2)
+
+  // Nothing out: nothing to wait for.
+  await listRequestSettled({ current: Promise.resolve() })
 })
 
 test("an overtaken list refresh waits for the newer request before it decides to retry", async () => {
