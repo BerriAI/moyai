@@ -195,6 +195,19 @@ export class ApiError extends Error {
 const knownCheckouts = new Map<string, { asked: number; repositories: SessionGitStatus["repositories"] }>()
 let checkoutReads = 0
 
+/** A workspace that is briefly not ready answers 409. One more try a moment later usually finds it ready. */
+async function onceMoreWhenUnready<T>(load: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  try {
+    return await load()
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 409) throw error
+    signal?.throwIfAborted()
+    await new Promise(resolve => setTimeout(resolve, 250))
+    signal?.throwIfAborted()
+    return load()
+  }
+}
+
 // One key per set of attached files, so resending a message never sends them twice.
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
 
@@ -418,20 +431,13 @@ export const api = {
       if ((knownCheckouts.get(id)?.asked ?? 0) < asked) knownCheckouts.set(id, { asked, repositories: status.repositories })
       return status
     }
-    try {
-      return await load()
-    } catch (error) {
-      if (!(error instanceof ApiError) || error.status !== 409) throw error
-      signal?.throwIfAborted()
-      await new Promise(resolve => setTimeout(resolve, 250))
-      signal?.throwIfAborted()
-      return load()
-    }
+    return onceMoreWhenUnready(load, signal)
   },
   /** The checkouts from the last Git status read for this session, if there were any. They can be out of date. */
   knownCheckouts: (id: string) => knownCheckouts.get(id)?.repositories.length ? knownCheckouts.get(id)!.repositories : undefined,
-  sessionGitChanges: (id: string, path: string, signal?: AbortSignal) =>
-    req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }),
+  // Files asks for the changes beside the checkouts, not after them, so this read meets an unready workspace too.
+  sessionGitChanges: (id: string, path: string, signal?: AbortSignal) => onceMoreWhenUnready(() =>
+    req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }), signal),
   sessionGitPatch: async (id: string, path: string, file: string, from?: string, signal?: AbortSignal) => {
     const res = await fetch(`/api/sessions/${id}/git/patch?${new URLSearchParams({ path, file, ...(from === undefined ? {} : { from }) })}`, { signal })
     if (!res.ok) {

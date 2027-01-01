@@ -96,6 +96,19 @@ test("the checkouts a Git status read found are kept for the Files panel", async
   assert.equal(api.knownCheckouts("another-session"), undefined)
 })
 
+test("a read of the changes tries once more when the workspace is briefly not ready", async t => {
+  const answers = [Response.json({ error: "not ready" }, { status: 409 }), Response.json({ files: [{ file: "src/app.ts", status: "modified" }], truncated: false })]
+  const fetch = t.mock.method(globalThis, "fetch", async () => answers.shift()!)
+  assert.deepEqual(await api.sessionGitChanges("session-unready", "repositories/acme/widgets"), { files: [{ file: "src/app.ts", status: "modified" }], truncated: false })
+  assert.equal(fetch.mock.callCount(), 2)
+  // Any other failure is reported at once, and so is a workspace that is still not ready the second time.
+  answers.push(Response.json({ error: "gone" }, { status: 404 }))
+  await assert.rejects(api.sessionGitChanges("session-unready", "repositories/acme/widgets"), /gone/)
+  answers.push(Response.json({ error: "not ready" }, { status: 409 }), Response.json({ error: "not ready" }, { status: 409 }))
+  await assert.rejects(api.sessionGitChanges("session-unready", "repositories/acme/widgets"), /not ready/)
+  assert.equal(fetch.mock.callCount(), 5)
+})
+
 test("a slow answer to an earlier Git status read does not replace a later one's checkouts", async t => {
   const repository = (path: string) => ({ path, repository: "acme/widgets", branch: "main", dirty: false, ahead: null, upstream: null, lastCommit: null })
   const answers: ((response: Response) => void)[] = []
