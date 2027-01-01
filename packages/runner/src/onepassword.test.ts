@@ -12,14 +12,16 @@ import { z } from "zod"
 import { AcpBridge } from "./acp-bridge.js"
 import { createRunnerApp } from "./index.js"
 import { registerOnePassword } from "./onepassword.js"
+import { readToolErrorClass } from "./tool-errors.js"
 
 test("MCP returns metadata and a turn-local path, redacts the field and removes it at turn end", async t => {
   const app = Fastify()
   const runner = Fastify()
   const token = randomUUID()
   const value = randomUUID()
-  app.post<{ Body: { field?: string } }>("/api/internal/onepassword", async request => {
+  app.post<{ Body: { field?: string; query?: string; vault?: string } }>("/api/internal/onepassword", async request => {
     assert.equal(request.headers.authorization, `Bearer ${token}`)
+    if (request.body.query || request.body.vault === "empty") return { entries: [] }
     return request.body.field ? { value } : { entries: [{ id: "v", title: "Test", value }] }
   })
   const url = await app.listen({ host: "localhost", port: 0 })
@@ -39,6 +41,15 @@ test("MCP returns metadata and a turn-local path, redacts the field and removes 
   const list = await client.callTool({ name: "list_onepassword", arguments: {} })
   assert.ok(JSON.stringify(list).includes("Test"))
   assert.ok(!JSON.stringify(list).includes(value))
+  assert.ok(!JSON.stringify(list).includes("Nothing matched"))
+  const none = await client.callTool({ name: "list_onepassword", arguments: { query: "none" } })
+  assert.equal(none.isError, false)
+  assert.match(JSON.stringify(none), /\\"entries\\":\[\].*Nothing matched/)
+  // Without a filter there is nothing to drop, so the note says the container is empty.
+  const empty = await client.callTool({ name: "list_onepassword", arguments: { vault: "empty" } })
+  assert.equal(empty.isError, false)
+  assert.match(JSON.stringify(empty), /That vault has no items/)
+  assert.ok(!JSON.stringify(empty).includes("Drop the query"))
   const result = await client.callTool({ name: "use_onepassword_field", arguments: { vault: "v", item: "item", field: "key" } })
   assert.ok(!JSON.stringify(result).includes(value))
   assert.ok(!JSON.stringify(result).includes(token))
@@ -51,6 +62,82 @@ test("MCP returns metadata and a turn-local path, redacts the field and removes 
   await assert.rejects(stat(path), { code: "ENOENT" })
   await assert.rejects(client.callTool({ name: "list_onepassword", arguments: {} }))
   tools.end()
+})
+
+test("a lookup miss, a refused grant, a dropped connection and a cancelled turn each return their own error class", async t => {
+  const app = Fastify()
+  const runner = Fastify()
+  const turn = new AbortController()
+  let answer: number | "drop" | "end turn" = 404
+  const privateDetail = randomUUID()
+  let miss: object | undefined
+  app.post("/api/internal/onepassword", async (request, reply) => {
+    if (answer === "drop") return request.raw.destroy()
+    if (answer === "end turn") return turn.abort()
+    return reply.code(answer).send(miss ?? { error: privateDetail })
+  })
+  const url = await app.listen({ host: "localhost", port: 0 })
+  const tools = registerOnePassword(runner, url)
+  const client = new Client({ name: "test", version: "1" })
+  t.after(async () => {
+    tools.end()
+    await client.close()
+    await Promise.all([app.close(), runner.close()])
+  })
+  await runner.listen({ host: "localhost", port: 0 })
+  const grant = tools.begin(randomUUID(), turn.signal, () => {})
+  assert.ok(grant)
+  const headers = { authorization: `Bearer ${grant.token}` }
+  await client.connect(new StreamableHTTPClientTransport(new URL(grant.url), { requestInit: { headers } }))
+  const call = async (name: string, args: Record<string, string>, status?: number) => {
+    const result = await client.callTool({ name, arguments: args })
+    assert.equal(result.isError, true)
+    const { text } = z.array(z.object({ text: z.string() })).parse(result.content)[0]
+    assert.ok(!text.includes(privateDetail))
+    if (status) assert.ok(text.includes(`(HTTP ${status})`), text)
+    return readToolErrorClass(`mcp__onepassword__${name}`, text)
+  }
+  assert.equal(await call("list_onepassword", { vault: "nope" }), "onepassword.no_match")
+  assert.equal(await call("use_onepassword_field", { vault: "v", item: "i", field: "nope" }), "onepassword.no_match")
+  // A described miss stays an error, and tells the agent what to pick in one step.
+  const said = async (name: string, args: Record<string, string>) => {
+    const result = await client.callTool({ name, arguments: args })
+    assert.equal(result.isError, true)
+    const { text } = z.array(z.object({ text: z.string() })).parse(result.content)[0]
+    assert.equal(readToolErrorClass(`mcp__onepassword__${name}`, text), "onepassword.no_match")
+    assert.ok(!text.includes(privateDetail))
+    return text
+  }
+  miss = { missing: "vault", entries: [{ id: "v1", title: "Engineering" }], value: privateDetail }
+  assert.match(await said("list_onepassword", { vault: "engineering" }),
+    /No unique vault named "engineering"\. .*Retry with one of these vault IDs: \[\{"id":"v1","title":"Engineering"\}\]\.$/)
+  assert.match(await said("list_onepassword", { item: "Deploy key" }), /An item needs its vault\. Retry with one of these vault IDs/)
+  miss = { missing: "item", entries: [{ id: "i1", title: "Deploy key" }], more: true }
+  assert.match(await said("list_onepassword", { vault: "v1", item: "deploy" }),
+    /No unique item named "deploy" in that vault\. .*"id":"i1".* call list_onepassword with only this vault to page through them\.$/)
+  miss = { missing: "vault", entries: [{ id: "v1", title: "Engineering" }], more: true }
+  assert.match(await said("list_onepassword", { vault: "eng" }), /call list_onepassword with no arguments to page through them\.$/)
+  miss = { missing: "field", entries: [{ id: "f1", title: "password" }], more: true }
+  assert.match(await said("use_onepassword_field", { vault: "v1", item: "i1", field: "token" }),
+    /"id":"f1".* call list_onepassword with this vault and item to page through them\.$/)
+  miss = { missing: "field", entries: [] }
+  assert.match(await said("use_onepassword_field", { vault: "v1", item: "i1", field: "token" }),
+    /No unique field named "token" with a value in that item\. .*There are no fields with a value in that item to pick from\.$/)
+  miss = undefined
+  answer = 403
+  assert.equal(await call("list_onepassword", {}, answer), "onepassword.access_denied")
+  answer = 401
+  assert.equal(await call("list_onepassword", {}, answer), "onepassword.access_denied")
+  answer = 400
+  assert.equal(await call("list_onepassword", {}, answer), "onepassword.invalid_request")
+  answer = 502
+  assert.equal(await call("use_onepassword_field", { vault: "v", item: "i", field: "key" }, answer), "onepassword.upstream_error")
+  answer = 429
+  assert.equal(await call("list_onepassword", {}, answer), "onepassword.unavailable")
+  answer = "drop"
+  assert.equal(await call("list_onepassword", {}), "onepassword.lookup_failed")
+  answer = "end turn"
+  assert.equal(await call("list_onepassword", {}), "onepassword.cancelled")
 })
 
 test("a field read retires native history even on recovery, replay and a racing interrupt", async t => {

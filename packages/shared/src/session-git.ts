@@ -23,7 +23,7 @@ export const githubToolActions = [
   "request_reviewers", "add_assignees", "remove_assignees", "comment_on_pr", "edit_comment",
   "delete_comment", "submit_pr_review", "pr_checks", "commit_checks", "ci_job_logs",
   "workflow_runs", "list_issues", "view_issue", "create_issue", "update_issue",
-  "comment_on_issue", "list_labels", "create_label", "list_releases", "create_release",
+  "comment_on_issue", "list_discussions", "view_discussion", "comment_on_discussion", "list_labels", "create_label", "list_releases", "create_release",
 ] as const
 export type GitHubToolAction = typeof githubToolActions[number]
 
@@ -37,7 +37,7 @@ const githubToolErrorReasons = new Set<string>([
   "repo_archived", "repo_write_denied", "user_lacks_push", "default_branch_head", "existing_pr_base_mismatch",
   "no_commits", "pr_already_exists", "base_branch_not_found", "automation_initiator", "turn_inactive",
   "workspace_inactive", "workspace_changed", "workspace_changed_before_push", "runner_unreachable",
-  "runner_unauthorized", "request_body_limit", "invalid_rebase_response", "legacy_handoff_grant",
+  "runner_unauthorized", "request_body_limit", "missing_objects", "invalid_rebase_response", "legacy_handoff_grant",
   "original_requester_unverified", "handoff_missing_base_branch", "handoff_invalid", "handoff_only_turn",
   "github_repository_mismatch", "github_installation_token_failed", "installation_not_authorized", "github_oauth_failed", "api_transport_error",
   "log_download_transport_error", "log_download_failed", "invalid_log_download_url",
@@ -78,6 +78,7 @@ export const SESSION_GIT_TIMEOUTS = {
 
 export const GitHubRepoName = z.string().regex(/^[\w-]+\/[\w.-]+$/)
   .refine(name => !name.endsWith("/.") && !name.endsWith("/.."), "Invalid GitHub repository name")
+  .describe('Repository in "owner/repo" format')
 
 /**
  * Repository key accepted from agents: bare "owner/name" for GitHub, or
@@ -147,6 +148,12 @@ export const RunnerGitRebaseResult = z.object({
   ok: z.literal(true),
   commit: commitId,
 })
+
+/**
+ * What to do when a push fails because the checkout lacks objects. It walks every commit the remote lacks without
+ * skipping files other branches share, so it cannot miss an object the push needs.
+ */
+export const GIT_PUSH_MISSING_OBJECTS_GUIDANCE = "Objects the push needs are missing from the checkout, for example files a partial clone never downloaded. Fetch them by running this in the checkout, then try again: `git rev-list HEAD --not --remotes | git rev-list --quiet --objects --missing=print --no-walk --stdin | sed 's/^?//' | xargs -r git fetch origin`. Repeating the call without them fails the same way."
 
 export const RunnerGitPushConflictReason = z.enum([
   "sandbox_mismatch", "push_in_progress", "stale_writer", "run_inactive", "desktop_in_use",

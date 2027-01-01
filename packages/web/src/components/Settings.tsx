@@ -1,9 +1,10 @@
 import React from "react"
 import { DropdownMenu, Tabs } from "radix-ui"
-import { BarChart3, Blocks, Check, Cpu, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BarChart3, Bell, Blocks, Check, Cpu, ExternalLink, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import { BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS, PERMISSIONS, PERMISSION_GROUPS, isBuiltInRole, type GatewayAuthMethod, type GatewaySettingsInput, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type Permission, type RoleView, type SessionProfiles, type SsoSettingsView, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
+import { modelAfterHarnessChange, modelLabel, modelsForHarness } from "../modelSelection"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, Select, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
@@ -14,18 +15,22 @@ import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
 import { OrganizationInstructions, PersonalResponsePreferences, TeamInstructions } from "./ResponsePreferences"
 import { SearchSelect } from "./SearchSelect"
+import { SecretList } from "./SecretList"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SessionExecutionSettings } from "./SessionExecutionSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
+import { A2AGatewayCard } from "./A2AGatewayCard"
 import { SsoSettings } from "./SsoSettings"
+import { McpCallbackSettings } from "./McpCallbackSettings"
 import { PostHogSettings } from "./PostHogSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
-import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
 import { resolveSettingsSection, type PeopleAccessTab, type SettingsSection } from "../appRoute"
+import { currentAppearance, setAppearance, subscribeAppearance, type Appearance } from "../appearance"
+import { archiveAfterDays, setArchiveAfterDays, subscribeArchiveAfter, type ArchiveAfterDays } from "../archivePreference"
+import { desktop } from "../desktop"
+import { NotificationSettings } from "./NotificationSettings"
 import "./settings.css"
-
-const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 
 const BUILT_IN_ROLE_LABEL: Record<string, string> = { admin: "Admin", member: "Member" }
 
@@ -53,9 +58,26 @@ function canAuthorizeRole(roleId: string, roles: RoleView[] | undefined, held: r
   if (!role) return isAdmin || roleId === "member"
   return role.permissions.every(permission => held.includes(permission))
 }
+function UsageSettings({ usageUrl, canManageGateway }: { usageUrl?: string; canManageGateway: boolean }) {
+  return <div className="settings-section">
+    <PanelHeader title="Usage"
+      description="Moyai tags every gateway request with its moyai request tags, so spend and usage live in your AI gateway's dashboard." />
+    {usageUrl
+      ? <div>
+        <Button asChild>
+          <a href={usageUrl} target="_blank" rel="noreferrer">Open usage in the AI gateway <ExternalLink size={14} aria-hidden /></a>
+        </Button>
+      </div>
+      : <EmptyState icon={BarChart3} title="No AI gateway connected"
+        description={canManageGateway
+          ? "Connect a LiteLLM Gateway in Settings > AI Gateway to see usage."
+          : "Ask an admin to connect a LiteLLM Gateway to see usage."} />}
+  </div>
+}
+
 type SettingsNavItem = [SettingsSection, string, LucideIcon]
 
-export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -71,7 +93,6 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   onProfilesChange: (profiles: SessionProfiles) => void
   onRetryProfiles: () => void
   onCatalogChange: () => Promise<void>
-  onOpenSession: (sessionId: string) => void
   collapsed: boolean
   section: SettingsSection
   peopleTab?: PeopleAccessTab
@@ -103,6 +124,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
     { label: "Personal", items: [
       ["profile", "Profile", UserRound], ["session-preferences", "Session preferences", SlidersHorizontal], ["personal-credentials", "Personal credentials", KeyRound],
     ] },
+    ...(desktop ? [{ label: "Desktop App", items: [["notifications", "Notifications", Bell] as SettingsNavItem] }] : []),
     { label: "Workspace", items: workspace },
     ...(administration.length ? [{ label: "Administration", items: administration }] : []),
   ]
@@ -159,11 +181,12 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
       </label>
     </header>
     <div className="management-panel" key={active}>
-      <div className={active === "usage" || (active === "people-and-access" && selectedPeopleTab === "roles") ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
+      <div className={active === "people-and-access" && selectedPeopleTab === "roles" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         <header className="settings-location">
           Settings <span aria-hidden="true">/</span> <span aria-current="page">{activeLabel}</span>
         </header>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "profile" && <AppearanceSettings />}
         {active === "profile" && account && <PersonalResponsePreferences key={"preferences:" + account.id} account={account} onAccountChange={onAccountChange} />}
         {active === "personal-credentials" && <>
           <PanelHeader title="Personal credentials" description="Only you can use these credentials in Moyai." />
@@ -178,11 +201,8 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
           <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
             onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />
         </div>}
-        {active === "usage" && (
-          <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
-            <UsageAnalyticsPanel onOpenSession={onOpenSession} />
-          </React.Suspense>
-        )}
+        {active === "notifications" && <NotificationSettings />}
+        {active === "usage" && <UsageSettings usageUrl={account?.usageUrl} canManageGateway={canDo("gateway.manage")} />}
         {active === "people-and-access" && <Tabs.Root className="settings-section" value={selectedPeopleTab} activationMode="manual"
           onValueChange={value => {
             const tab = peopleTabs.find(({ id }) => id === value)
@@ -212,9 +232,10 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
             : <section className="settings-section">
                 <PanelHeader title="AI Gateway"
                   description={account?.mode === "litellm"
-                    ? "Configure LiteLLM request tags and static OAuth login registration for this deployment."
-                    : "Configure LiteLLM request tags for this deployment."} />
+                    ? "Configure LiteLLM Admin MCP, request tags and static OAuth login registration for this deployment."
+                    : "Configure LiteLLM Admin MCP and request tags for this deployment."} />
                 <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
+                <A2AGatewayCard />
               </section>
         )}
         {active === "harnesses" && <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
@@ -228,6 +249,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
           <PanelHeader title="Security & privacy" description="Manage your organization’s cloud access and privacy settings." />
           {canDo("cloud.manage") && <WorkloadIdentitySettings />}
           {admin && directory && <TelemetrySettings />}
+          {admin && <McpCallbackSettings />}
           {admin && <PostHogSettings />}
         </>}
       </div>
@@ -246,46 +268,9 @@ function SsoTab({ selected }: { selected: boolean }) {
 }
 
 function PersonalSecrets() {
-  const [names, setNames] = React.useState<string[]>([])
-  const [error, setError] = React.useState("")
-  const [busy, setBusy] = React.useState(false)
-  const [loader] = React.useState(() => personalSecretNamesLoader(api.secretNames, setNames, () => {
-    setError("Could not load secrets.")
-  }))
-  React.useEffect(() => {
-    void loader.reload()
-    return loader.invalidate
-  }, [loader])
-  async function save(name: string, value: string | null, reset?: () => void) {
-    setError("")
-    setBusy(true)
-    try {
-      await savePersonalSecret(api.changeSecret, name, value, reset, loader.reload)
-    } catch {
-      setError("Could not update the secret.")
-    } finally {
-      setBusy(false)
-    }
-  }
   return <section className="settings-section">
     <PanelHeader as="h2" title="Session secrets" description="Your secrets are available only in turns you start, as MOYAI_SECRET_<NAME>. Saved values cannot be viewed." />
-    {error && <p role="alert">{error}</p>}
-    {names.length > 0 && <div className="settings-card"><table className="settings-table">
-      <thead><tr><th>Name</th><th>Action</th></tr></thead>
-      <tbody>{names.map(name => <tr key={name}><td><code>{name}</code></td><td>
-        <Button type="button" variant="outline" disabled={busy} onClick={() => void save(name, null)}>Remove</Button>
-      </td></tr>)}</tbody>
-    </table></div>}
-    <form className="settings-card" onSubmit={event => {
-      event.preventDefault()
-      const form = event.currentTarget
-      const data = new FormData(form)
-      void save(String(data.get("name")), String(data.get("value")), () => form.reset())
-    }}>
-      <Field label="Name"><input name="name" required pattern="[A-Z][A-Z0-9_]{0,63}" maxLength={64} autoComplete="off" disabled={busy} /></Field>
-      <Field label="Value"><input name="value" required type="password" maxLength={8192} autoComplete="new-password" disabled={busy} /></Field>
-      <footer className="settings-card-footer"><Button type="submit" disabled={busy}>Save secret</Button></footer>
-    </form>
+    <SecretList load={api.secretNames} change={api.changeSecret} />
   </section>
 }
 
@@ -353,6 +338,32 @@ function ProfileSettings({ account, onAccountChange }: { account?: GatewayAccoun
       </footer>}
     </form>
     {passwordOpen && <PasswordDialog onClose={() => setPasswordOpen(false)} />}
+  </section>
+}
+
+function AppearanceSettings() {
+  const theme = React.useSyncExternalStore(subscribeAppearance, currentAppearance)
+  const archiveAfter = React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays)
+  return <section className="settings-section">
+    <PanelHeader as="h2" title="Appearance" />
+    <Field label="Theme">
+      <Select aria-label="Theme" value={theme} onChange={event => setAppearance(event.currentTarget.value as Appearance)}>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </Select>
+    </Field>
+    <Field label="Auto-archive sessions after" hint="Quiet sessions and their children leave the list and board for the Archive.">
+      <Select aria-label="Auto-archive sessions after" value={String(archiveAfter)}
+        onChange={event => setArchiveAfterDays(Number(event.currentTarget.value) as ArchiveAfterDays)}>
+        <option value="1">1 day</option>
+        <option value="2">2 days</option>
+        <option value="3">3 days</option>
+        <option value="7">1 week</option>
+        <option value="14">2 weeks</option>
+        <option value="30">30 days</option>
+        <option value="0">Never</option>
+      </Select>
+    </Field>
   </section>
 }
 
@@ -870,7 +881,7 @@ function TelemetrySettings() {
 
   return <section className="settings-section">
     <PanelHeader as="h2" title="Telemetry"
-      description="Once a day, Moyai sends LiteLLM an anonymous count of how much this deployment uses the AI gateway, MCP gateway and skills. It never sends prompts, code, names, emails, repositories, MCP server names or skill names. Nothing is sent during the first 24 hours after install." />
+      description="Once a day, Moyai sends LiteLLM an anonymous count of how much this deployment uses the AI gateway, MCP gateway and skills, and how often each page is opened. It never says who opened a page. It never sends prompts, code, names, emails, repositories, MCP server names or skill names. Nothing is sent during the first 24 hours after install." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading telemetry settings…</p>}
     {data && <div className="settings-card">
@@ -914,9 +925,12 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
-  const modelOptions = models.map(({ id, isAutoRouter }) => ({ value: id, label: isAutoRouter ? `${id} (auto router)` : id }))
-  if (data?.modelId && !models.some(model => model.id === data.modelId)) {
-    modelOptions.push({ value: data.modelId, label: data.modelId + " (unavailable)" })
+  const chosenHarness = (draft.harnessId === undefined ? data?.harnessId : draft.harnessId) || data?.fallback.harnessId || ""
+  const chosenModel = (draft.modelId === undefined ? data?.modelId : draft.modelId) ?? ""
+  const offered = modelsForHarness(models, chosenHarness)
+  const modelOptions = offered.map(({ id, isAutoRouter }) => ({ value: id, label: isAutoRouter ? `${modelLabel(id)} (auto router)` : modelLabel(id) }))
+  if (chosenModel && !offered.some(model => model.id === chosenModel)) {
+    modelOptions.push({ value: chosenModel, label: modelLabel(chosenModel) + " (unavailable)" })
   }
 
   return <div className="settings-section-group">
@@ -929,14 +943,16 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
         <div className="settings-form-grid">
           <Field label="Default harness">
             <SearchSelect label="Default harness" value={(draft.harnessId === undefined ? data.harnessId : draft.harnessId) ?? ""}
-              disabled={busy} onChange={harnessId => edit({ harnessId })}
+              disabled={busy} onChange={harnessId => edit({ harnessId,
+                ...(chosenModel ? { modelId: modelAfterHarnessChange(models, harnessId || data.fallback.harnessId, chosenModel) } : {}),
+              })}
               options={[{ value: "", label: "Automatic (based on model)" },
                 ...harnesses.map(harness => ({ value: harness.id, label: harness.name, icon: <HarnessLogo harnessId={harness.id} size={15} /> }))]} />
           </Field>
           <Field label="Default model">
             <SearchSelect label="Default model" value={(draft.modelId === undefined ? data.modelId : draft.modelId) ?? ""}
               disabled={busy} onChange={modelId => edit({ modelId })}
-              options={[{ value: "", label: "Deployment default (" + data.fallback.modelId + ")" }, ...modelOptions]} />
+              options={[{ value: "", label: "Deployment default (" + modelLabel(modelAfterHarnessChange(models, chosenHarness, data.fallback.modelId)) + ")" }, ...modelOptions]} />
           </Field>
         </div>
       </div>
@@ -1005,6 +1021,7 @@ function GatewaySettings({ onSave, signedInWithSso }: {
     {settings && <GatewaySettingsForm key={settings.updatedAt ?? "new"} settings={settings} signedInWithSso={signedInWithSso}
       saved={saved} onEdit={() => setSaved(false)} onSave={next => { setData(next); setSaved(true); onSave(next) }} />}
     <GatewayOptionsCard showLoginRegistration={false} />
+    <A2AGatewayCard />
   </section>
 }
 

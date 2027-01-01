@@ -1,6 +1,6 @@
 import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema, ephemeralStorageRequestExceedsLimit, memoryQuantityPattern, memoryRequestExceedsLimit } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
@@ -16,13 +16,26 @@ function cpuMillicores(quantity: string): bigint | undefined {
   return millicores ? BigInt(whole) : BigInt(whole) * 1000n + BigInt(fraction.padEnd(3, "0"))
 }
 
-const MemoryLimit = z.string()
-  .regex(/^\d+(?:\.\d+)?(?:[KMGTPE]i|[kMGTPE])$/, "Include a memory unit, e.g. 512Mi or 32Gi")
+export const MemoryLimit = z.string()
+  .regex(memoryQuantityPattern, "Include a memory unit, e.g. 512Mi or 32Gi")
   .refine(value => parseFloat(value) > 0, "Memory must be positive")
+
+export const EphemeralStorageQuantity = z.string()
+  .regex(memoryQuantityPattern, "Include a storage unit, e.g. 512Mi or 20Gi")
+  .refine(value => parseFloat(value) > 0, "Ephemeral storage must be positive")
+
+export { ephemeralStorageRequestExceedsLimit, memoryRequestExceedsLimit }
 
 const BlueprintResourcesSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
-  z.object({ cpu: CpuQuantity.optional(), cpuRequest: CpuQuantity.optional(), memory: MemoryLimit.optional() }).strict(),
+  z.object({
+    cpu: CpuQuantity.optional(),
+    cpuRequest: CpuQuantity.optional(),
+    memory: MemoryLimit.optional(),
+    memoryRequest: MemoryLimit.optional(),
+    ephemeralStorageRequest: EphemeralStorageQuantity.optional(),
+    ephemeralStorageLimit: EphemeralStorageQuantity.optional(),
+  }).strict(),
 ).superRefine((overrides, ctx) => {
   for (const blueprint of DEFAULT_BLUEPRINTS) {
     const override = overrides[blueprint.id]
@@ -93,6 +106,9 @@ function sandboxTestServices(env: NodeJS.ProcessEnv) {
 
 export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
 
+/** In-cluster placeholder, not an operator-chosen gateway, so no browser-facing links derive from it. */
+export const DEFAULT_LITELLM_API_BASE = "http://litellm-gateway.litellm.svc.cluster.local:4000/v1"
+
 const ConfigSchema = z.object({
   port: z.coerce.number().int().default(8787),
   httpDrainSeconds: z.coerce.number().int().min(1).max(2147483).default(45),
@@ -136,7 +152,7 @@ const ConfigSchema = z.object({
   sandboxIdleTimeoutSeconds: z.coerce.number().int().default(900),
 
   // AI Gateway (LiteLLM default)
-  litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
+  litellmApiBase: z.string().default(DEFAULT_LITELLM_API_BASE),
   litellmApiUrl: z.string().optional(),
   /** LITELLM_API_BASE when set explicitly for an accounts deployment without LITELLM_API_URL. */
   litellmSeedBase: z.string().optional(),
@@ -173,6 +189,7 @@ const ConfigSchema = z.object({
   teamsSetupClientId: z.string().min(1).optional(),
   webhookSecret: z.string().min(1).optional(),
   // Inbound agent-to-agent (A2A) verification (required outside isolated dev deployments).
+  a2aRegistration: z.enum(["auto", "manual"]).default("auto"),
   a2aSecret: z.string().min(1).optional(),
   a2aAdvertisedBaseUrl: z.string().refine(value => {
     if (!/^https?:\/\//i.test(value) || !URL.canParse(value)) return false
@@ -180,6 +197,8 @@ const ConfigSchema = z.object({
     return !url.username && !url.password && !url.href.includes("?") && !url.href.includes("#")
   }, "MOYAI_A2A_ADVERTISED_BASE_URL must be an HTTP or HTTPS URL without credentials, query or fragment.")
     .optional(),
+
+  /** OAuth callbacks MCP clients may use, besides loopback addresses and the AI gateway's own. */
 
   // Durable object storage (S3-compatible)
   s3Bucket: z.string().optional(),
@@ -193,6 +212,11 @@ const ConfigSchema = z.object({
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
   // Accounts mode keeps users, roles and single sign-on settings in Moyai's database.
   authMode: z.enum(["accounts", "litellm", "proxy", "local", "dev"]).default("dev"),
+  // Set only by the loopback launcher: its signed-in owner does not need workspace setup.
+  localWorkspace: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
+  localHarnessAuthIds: z.string().default("").transform(value => value.split(",").map(id => id.trim()).filter(Boolean))
+    .refine(ids => ids.every(id => ["claude-code", "codex", "antigravity", "copilot"].includes(id)), "Unknown local harness"),
+  localGatewayEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
   authProxySecret: z.string().min(32).optional(),
   sessionSecret: z.string().default(DEFAULT_SESSION_SECRET),
   // Accounts mode: single sign-on saved on startup when none is saved yet.
@@ -314,6 +338,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       : undefined,
     teamsSetupClientId: env.MOYAI_TEAMS_SETUP_CLIENT_ID?.trim() || undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
+    a2aRegistration: env.MOYAI_A2A_REGISTRATION,
     a2aSecret: env.MOYAI_A2A_SECRET || undefined,
     a2aAdvertisedBaseUrl: env.MOYAI_A2A_ADVERTISED_BASE_URL?.trim() || undefined,
     s3Bucket: env.MOYAI_S3_BUCKET,
@@ -322,6 +347,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     checkpointStorage: env.MOYAI_CHECKPOINT_STORAGE?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
+    localWorkspace: env.MOYAI_LOCAL_WORKSPACE,
+    localHarnessAuthIds: env.MOYAI_LOCAL_HARNESS_AUTH_IDS,
+    localGatewayEnabled: env.MOYAI_LOCAL_GATEWAY_ENABLED,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
     sessionSecret: env.MOYAI_SESSION_SECRET,
     ssoSeed: env.MOYAI_AUTH_MODE === "accounts" ? ssoSeed(env) : undefined,

@@ -1,6 +1,8 @@
 import type { FastifyInstance, FastifyReply } from "fastify"
 import type { AppConfig } from "../config.js"
-import { getRequestUser } from "../auth/auth.js"
+import { actingUser, getRequestUser } from "../auth/auth.js"
+import type { Store } from "../db/store.js"
+import { hiddenBots, requestSessions } from "../runtime/incognito.js"
 import type { OutcomeService } from "../runtime/outcomes.js"
 
 async function handle(reply: FastifyReply, action: () => Promise<unknown>) {
@@ -13,11 +15,12 @@ async function handle(reply: FastifyReply, action: () => Promise<unknown>) {
   }
 }
 
-export function registerOutcomeRoutes(app: FastifyInstance, config: AppConfig, outcomes: OutcomeService): void {
+export function registerOutcomeRoutes(app: FastifyInstance, config: AppConfig, store: Store, outcomes: OutcomeService): void {
   app.get("/api/outcomes", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return { outcomes: await outcomes.list(user.id) }
+    const hidden = actingUser(request) ? await hiddenBots(store) : undefined
+    return { outcomes: (await outcomes.list(user.id)).filter(outcome => !hidden?.has(outcome.botId)) }
   })
 
   app.post("/api/outcomes", async (request, reply) => {
@@ -29,7 +32,7 @@ export function registerOutcomeRoutes(app: FastifyInstance, config: AppConfig, o
   app.get<{ Params: { id: string } }>("/api/outcomes/:id", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return handle(reply, () => outcomes.detail(user.id, request.params.id))
+    return handle(reply, async () => outcomes.detail(user.id, request.params.id, await requestSessions(store, user.id, Boolean(actingUser(request)))))
   })
 
   app.patch<{ Params: { id: string } }>("/api/outcomes/:id", async (request, reply) => {

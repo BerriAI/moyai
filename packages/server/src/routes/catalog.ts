@@ -3,9 +3,10 @@ import { z } from "zod"
 import { registerKnowledge } from "./knowledge.js"
 import { registerArtifacts } from "./artifacts.js"
 import { gatewayPermissions, manageGateway } from "../gateway/management.js"
-import { GATEWAY_REQUEST_BYTES, SkillDraftSchema, SkillName, resourceId } from "@moyai/shared"
+import { GATEWAY_REQUEST_BYTES, NATIVE_DEFAULT_MODEL, SkillDraftSchema, SkillName, resourceId } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
+import { scopeGatewayModels } from "../local-harnesses.js"
 import type { FastifyInstance } from "fastify"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SandboxProvider } from "../runtime/opensandbox.js"
@@ -47,8 +48,15 @@ export function registerCatalogRoutes(
 
   app.get("/api/models", async (request) => {
     const fallbackDefaultModel = !gateway.login ? (await readSessionDefaults(store)).modelId ?? undefined : undefined
+    const existing = config.localWorkspace ? config.localHarnessAuthIds : []
+    const models = await gateway.listModels(getRequestUser(request, config)?.id, undefined, undefined, {
+      fallbackDefaultModel: fallbackDefaultModel === NATIVE_DEFAULT_MODEL ? undefined : fallbackDefaultModel,
+    })
     return {
-      models: await gateway.listModels(getRequestUser(request, config)?.id, undefined, undefined, { fallbackDefaultModel }),
+      models: existing.length ? [
+        { id: NATIVE_DEFAULT_MODEL, name: "Agent’s configured model", provider: "local", harnessIds: existing },
+        ...scopeGatewayModels(existing, models),
+      ] : models,
     }
   })
 

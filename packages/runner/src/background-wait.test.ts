@@ -18,7 +18,9 @@ import {
   CODEX_BACKGROUND_WAIT_INSTRUCTIONS,
   backgroundWaitInstructions,
   registerBackgroundWait,
+  watchRejectionRule,
 } from "./background-wait.js"
+import { TurnSteering } from "./steering.js"
 
 it("reports a wait before polling, but not when the status is already present", { timeout: 5000 }, async t => {
   const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-start-"))
@@ -55,6 +57,62 @@ it("reports a wait before polling, but not when the status is already present", 
   await writeFile(statusFile, "0")
   assert.notEqual((await pending).isError, true)
   assert.equal(reports, 1)
+})
+
+it("returns a resumable result when the user steers during or just before a wait", { timeout: 10_000 }, async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-steer-"))
+  const runner = Fastify()
+  const wait = registerBackgroundWait(runner, workspace)
+  const client = new Client({ name: "wait-steer-test", version: "1" })
+  t.after(async () => {
+    wait.end()
+    await client.close()
+    await runner.close()
+    await rm(workspace, { recursive: true, force: true })
+  })
+  await runner.listen({ port: 0, host: "localhost" })
+  let reportWait!: () => void
+  const waiting = new Promise<void>(resolve => { reportWait = resolve })
+  const server = wait.begin(new AbortController().signal, reportWait)!
+  await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+    requestInit: { headers: { authorization: "Bearer " + server.token } },
+  }))
+  const call = async (status_file: string, watch_id?: string) => {
+    const result = await client.callTool({ name: "wait_for_task", arguments: { status_file, timeout_seconds: 60, watch_id } })
+    assert.notEqual(result.isError, true)
+    return JSON.parse((result.content as Array<{ text: string }>)[0].text)
+  }
+  const steering = new TurnSteering({ runId: "run", sessionId: "session", writerEpoch: 1 }, undefined, wait.steered)
+  steering.connect(async text => ({ outcome: text === "idle" ? "promptRequired" : "injected" }))
+
+  // Messages sent close together free every wait in progress, once.
+  const pending = Promise.all([call("one.status"), call("two.status")])
+  await waiting
+  assert.equal(await steering.submit("1", "update"), "injected")
+  await delay(100)
+  assert.equal(await steering.submit("1b", "and this"), "injected")
+  const [one, two] = await pending
+  for (const result of [one, two]) {
+    assert.equal(result.outcome, "pending")
+    assert.match(result.interrupted, /new user message/)
+  }
+
+  // The same watch resumes and is not interrupted twice, nor by input the harness did not take.
+  assert.equal(await steering.submit("2", "idle"), "promptRequired")
+  let resumed = false
+  const finished = call("one.status", one.watch_id).then(result => { resumed = true; return result })
+  await delay(600)
+  assert.equal(resumed, false)
+  await writeFile(join(workspace, "one.status"), "0")
+  const result = await finished
+  assert.equal(result.outcome, "exited")
+  assert.equal(result.interrupted, undefined)
+  assert.equal(result.watchRestarted, undefined)
+
+  // A message that lands while the model is still writing its wait call frees that wait too.
+  assert.equal(await steering.submit("3", "another"), "injected")
+  await delay(400)
+  assert.match((await call("two.status", two.watch_id)).interrupted, /new user message/)
 })
 
 it("returns a resumable result before a relayed wait hits the client's HTTP deadline", { timeout: 12_000 }, async t => {
@@ -411,6 +469,36 @@ it("steers wait files away from /tmp before launch and explains how to recover f
   assert.ok(tool.description)
   assert.ok(tool.description.includes(workspace))
   assert.match(tool.description, /not .*\/tmp/)
+
+  // Each refusal names the argument and the rule it broke, so the next call can be the fix.
+  assert.match(message, /Rejected status_file: the path is outside the workspace/)
+  await mkdir(join(workspace, ".logs"))
+  await mkdir(join(workspace, "secret-scanner"))
+  await mkdir(join(workspace, "dir.status"))
+  await writeFile(join(workspace, "job.log"), "started\n")
+  await symlink(join(outside, "job.status"), join(workspace, "linked.status"))
+  for (const [args, reason, rule] of [
+    [{ status_file: join(workspace, ".logs", "job.status") }, /Rejected status_file: the path part "\.logs" is not allowed\. No part of the path may start with a dot/, "status_file: private_name"],
+    [{ status_file: "job.status", log_file: "secret-scanner/job.log" }, /Rejected log_file: the path part "secret-scanner" is not allowed/, "log_file: private_name"],
+    [{ status_file: "nope.status", log_file: "node_modules/job.log", pattern: "x" }, /Rejected log_file: the path part "node_modules"/, "log_file: private_name"],
+    [{ status_file: "../job.status" }, /Rejected status_file: the path contains '\.\.'/, "status_file: invalid_path"],
+    [{ status_file: "linked.status" }, /Rejected status_file: the path is or passes through a symlink/, "status_file: linked"],
+    [{ status_file: "dir.status" }, /Rejected status_file: the path is a directory/, "status_file: not_regular_file"],
+  ] as const) {
+    const result = await client.callTool({ name: "wait_for_task", arguments: { timeout_seconds: 5, ...args } })
+    assert.equal(result.isError, true, JSON.stringify(args))
+    const text = String((result.content as Array<{ text: string }>)[0].text)
+    assert.match(text, /^Moyai tool error: wait\.watch_file_rejected\nWatch regular, non-hidden files inside the workspace\. /)
+    assert.match(text, reason)
+    assert.match(text, /do not relaunch/i)
+    // Telemetry gets the argument and the rule, never the path.
+    assert.equal(watchRejectionRule(text), rule)
+  }
+  assert.equal(watchRejectionRule(message), "status_file: outside_workspace")
+  for (const [says, rule] of [["the file is not readable.", "unreadable"], ["the file could not be opened.", "open_failed"]]) {
+    assert.equal(watchRejectionRule(`Watch regular files. Rejected log_file: ${says} Create the files inside.`), "log_file: " + rule)
+  }
+  assert.equal(watchRejectionRule("Watch regular, non-hidden files inside the workspace."), undefined)
 
   await writeFile(join(workspace, "job.status"), "0")
   const accepted = await client.callTool({ name: "wait_for_task", arguments: { status_file: join(workspace, "job.status") } })

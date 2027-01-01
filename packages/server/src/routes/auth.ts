@@ -1,19 +1,22 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import {
-  ACCESS_COOKIE, BASELINE_PERMISSIONS, builtInPermissions, DEFAULT_HARNESSES, DesktopSignInRequest, SessionPreferenceSchema,
+  ACCESS_COOKIE, BASELINE_PERMISSIONS, builtInPermissions, DEFAULT_HARNESSES, DesktopSignInRequest, gatewayUsageUrl, KnowledgeSkip, SessionPreferenceSchema,
   type AuthOptions,
 } from "@moyai/shared"
 import { sealSignIn } from "@moyai/shared/desktop-sign-in"
-import type { AppConfig } from "../config.js"
+import { DEFAULT_LITELLM_API_BASE, type AppConfig } from "../config.js"
 import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
 import { AccountError, directoryId, MIN_PASSWORD_LENGTH, publicUser, type Accounts } from "../auth/accounts.js"
 import type { SsoConfiguration } from "../auth/sso.js"
 import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
+import { stripTrailingSlashes } from "../gateway/url.js"
 import { readSessionPreference, writeSessionPreference } from "../session-defaults.js"
-import { readResponsePreference, ResponsePreferenceText, writeResponsePreference } from "../response-preferences.js"
+import {
+  readKnowledgeSkips, readResponsePreference, ResponsePreferenceText, writeKnowledgeSkip, writeResponsePreference,
+} from "../response-preferences.js"
 import type { ProfileStore } from "../profiles.js"
 import { teamAlias } from "../team-aliases.js"
 
@@ -24,6 +27,7 @@ export const DisplayName = z.string().trim().min(1).max(160)
 const Setup = z.object({ name: DisplayName, email: Email, password: Password })
 const SignIn = z.object({ email: z.string().max(254), password: z.string().max(256) })
 const ResponsePreferenceInput = z.object({ accountId: z.string().min(1), text: ResponsePreferenceText.nullable() }).strict()
+const KnowledgeSkipInput = z.object({ accountId: z.string().min(1), change: KnowledgeSkip }).strict()
 const SessionPreferenceInput = z.object({ accountId: z.string().min(1), choice: SessionPreferenceSchema.nullable() }).strict()
 
 export interface AuthRouteOptions {
@@ -36,6 +40,22 @@ export interface AuthRouteOptions {
   profiles?: ProfileStore
 }
 
+/**
+ * Without admin gateway settings or a gateway login (dev, local, proxy modes), an explicitly
+ * configured API base still names the gateway; the unset in-cluster default does not. Only the
+ * origin and path reach the browser, so credentials or query secrets in the base stay server-side.
+ */
+function usageFallbackRoot(config: AppConfig): string | undefined {
+  if (!config.litellmApiBase || config.litellmApiBase === DEFAULT_LITELLM_API_BASE) return undefined
+  let url: URL
+  try {
+    url = new URL(config.litellmApiBase.trim())
+  } catch {
+    return undefined
+  }
+  return url.origin + stripTrailingSlashes(url.pathname).replace(/\/v1$/, "")
+}
+
 export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings, store, profiles }: AuthRouteOptions = {}): void {
   app.get("/api/health", async () => ({
     status: "ok",
@@ -45,6 +65,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
 
   app.get("/api/auth/config", async (): Promise<AuthOptions> => ({
     mode: config.authMode,
+    ...(config.localWorkspace && { localWorkspace: true }),
     setupRequired: accounts ? await accounts.setupRequired() : false,
     passwordSignIn: Boolean(accounts && config.authMode !== "proxy"),
     ssoSignIn: config.authMode === "litellm" || Boolean(await sso?.login()),
@@ -63,6 +84,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
       sessionPreference: store && await readSessionPreference(store, account?.id ?? directoryId(user)),
       responsePreference: store && await readResponsePreference(store, account?.id ?? directoryId(user)),
+      knowledgeSkips: store && await readKnowledgeSkips(store, account?.id ?? directoryId(user)),
       signIn,
       // A service account can supply models and skills without delegating the user's own tools.
       gatewaySignIn: Boolean(user.subject && (config.authMode === "litellm" || gateway?.method === "token-exchange")),
@@ -71,6 +93,10 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
         ? Boolean(gateway && (signIn === "sso" ? gateway.method !== "personal-key" : supportsPasswordSkills(gateway)))
         : skillsEnabled,
       skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
+      usageUrl: (() => {
+        const root = gatewaySettings ? gateway?.url : login?.gatewayUiRoot ?? usageFallbackRoot(config)
+        return (root && gatewayUsageUrl(root)) || undefined
+      })(),
     }
   })
 
@@ -98,6 +124,15 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     const owner = (await accounts?.me(user))?.id ?? directoryId(user)
     if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your preferences." })
     return { responsePreference: await writeResponsePreference(store, owner, text) }
+  })
+
+  if (store) app.put("/api/me/knowledge-skips", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { accountId, change } = KnowledgeSkipInput.parse(request.body)
+    const owner = (await accounts?.me(user))?.id ?? directoryId(user)
+    if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your choice." })
+    return { knowledgeSkips: await writeKnowledgeSkip(store, owner, change) }
   })
 
   app.post("/api/auth/login", async (request, reply) => {

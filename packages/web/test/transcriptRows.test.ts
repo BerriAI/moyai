@@ -3,7 +3,7 @@ import test from "node:test"
 import type { SessionEvent } from "@moyai/shared"
 import { createSessionTimeline } from "../src/components/sessionTimeline"
 import { slackTimeline } from "../src/components/slackTimeline"
-import { hasOtherSpeakers, transcriptRows } from "../src/components/transcriptRows"
+import { hasOtherSpeakers, stoppedReplies, transcriptRows } from "../src/components/transcriptRows"
 
 let seq = 0
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], at: number, runId: string | null = "run"): SessionEvent {
@@ -15,7 +15,7 @@ const say = (text: string, at: number, runId?: string | null) => event("assistan
 const tool = (at: number, runId?: string | null) => event("tool_call", { callId: `c${seq}`, name: "Read" }, at, runId)
 const answer = (at: number, runId?: string | null) => event("assistant_message", { text: "Done." }, at, runId)
 
-function rows(events: SessionEvent[], options: { shared?: boolean; activeRunId?: string } = {}) {
+function rows(events: SessionEvent[], options: { shared?: boolean; activeRunId?: string; headings?: boolean } = {}) {
   return transcriptRows(createSessionTimeline(events).snapshot(), { shared: false, ...options })
 }
 const shape = (list: ReturnType<typeof rows>): unknown[] => list.map(row =>
@@ -36,6 +36,23 @@ test("a turn without steps, or one that failed or stopped, has nothing folded", 
     const list = rows([prompt(0), running(1), say("Partial.", 2), tool(3), end], { activeRunId: "run" })
     assert.deepEqual(shape(list), ["user_message", "assistant_segment", "activity", end.kind])
   }
+})
+
+test("a turn that ended without an answer offers its last reply instead", () => {
+  const first = say("Looking.", 2), final = say("Found it.", 4)
+  const working = [prompt(0), running(1), first, tool(3), final]
+  const replies = (events: SessionEvent[]) => [...stoppedReplies(createSessionTimeline(events).snapshot())]
+  for (const end of [event("status", { status: "interrupted" }, 5), event("error", { message: "Failed" }, 5)]) {
+    assert.deepEqual(replies([...working, end]), [final.id])
+    assert.deepEqual(replies([...working, end, prompt(6, "next"), running(7, "next"), say("Next.", 8, "next")]), [final.id], "the next turn changes nothing")
+  }
+  assert.deepEqual(replies([...working, tool(5)]), [], "a working turn has no final reply yet")
+  assert.deepEqual(replies([...working, answer(6)]), [], "an answered turn has its answer")
+  const copied = say("Copied.", 1, null), later = say("Later.", 5, null)
+  assert.deepEqual(replies([prompt(0, null), copied, prompt(2, null), say("Step.", 3, null), answer(4, null), prompt(4, null), later]),
+    [copied.id, later.id], "copied turns are split by their prompts")
+  assert.deepEqual(replies([prompt(0, null), say("Step.", 1, null), event("user_message", { text: "also this", steered: true }, 2, null), answer(3, null)]),
+    [], "a steer stays in its turn")
 })
 
 test("a running turn keeps its steps open under a clock, and only the last part of a steered turn is timed", () => {
@@ -72,4 +89,22 @@ test("a Slack thread that has not loaded is shared only when two people wrote in
   const shared = (events: SessionEvent[]) => hasOtherSpeakers(createSessionTimeline(slackTimeline(events)).snapshot().items)
   assert.equal(shared([from("U2", "1"), from("U2", "2")]), false)
   assert.equal(shared([from("U2", "1"), from("U3", "2")]), true)
+})
+
+test("a bot chat heads each reply with its time, so scheduled runs in a row stay apart", () => {
+  const day = 86_400
+  const wake = (at: number, runId: string, scheduled = true) => event("user_message", { text: "Audit", automatic: true, ...(scheduled && { scheduled }) }, at, runId)
+  const list = rows([prompt(day, "a"), running(day + 1, "a"), tool(day + 2, "a"), answer(day + 9, "a"),
+    wake(day + 60, "b"), running(day + 60, "b"), answer(day + 70, "b"),
+    wake(3 * day, "c"), running(3 * day, "c"), answer(3 * day + 5, "c"),
+    wake(3 * day + 60, "d", false), running(3 * day + 60, "d"), answer(3 * day + 65, "d")], { headings: true })
+  assert.deepEqual(shape(list), ["heading", "user_message", "heading", { work: ["activity"] }, "assistant_message",
+    "heading", "assistant_message", "heading", "assistant_message", "heading", "assistant_message"])
+  assert.deepEqual(list.flatMap(row => row.kind === "heading" ? [[Date.parse(row.at) / 1000, row.newDay, row.prompt, row.scheduled]] : []), [
+    [day, true, true, false], [day + 1, false, false, false], [day + 60, false, false, true], [3 * day, true, false, true], [3 * day + 60, false, false, false]])
+})
+
+test("the rest of a steered turn is headed after the steer, and a second prompt that day needs no label", () => {
+  const list = rows([prompt(0), running(1), say("Looking.", 2), event("user_message", { text: "also this", steered: true }, 4), answer(9)], { headings: true })
+  assert.deepEqual(list.flatMap(row => row.kind === "heading" ? [Date.parse(row.at) / 1000] : []), [0, 1, 4])
 })

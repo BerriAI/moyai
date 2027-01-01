@@ -103,6 +103,94 @@ test("RuntimeSettings persists overrides across instances and resets back to def
   assert.equal(reset.blueprints.find(b => b.id === "portable-default")?.effective.cpu, DEFAULT_BLUEPRINTS[0]!.cpuLimit)
 })
 
+test("RuntimeSettings keeps the portable memory request when raising the limit and clamps it when lowering the limit", async () => {
+  const settings = new RuntimeSettings(loadConfig({ MOYAI_AUTH_MODE: "dev" }), new MemoryStore())
+
+  const raised = await settings.save({ blueprints: { "portable-default": { memory: "16Gi" } } })
+  const portable = raised.blueprints.find(b => b.id === "portable-default")!
+  assert.equal(portable.defaults.memoryRequest, "4Gi")
+  assert.equal(portable.overrides.memoryRequest, null)
+  assert.equal(portable.effective.memory, "16Gi")
+  assert.equal(portable.effective.memoryRequest, "4Gi")
+
+  const lowered = await settings.save({ blueprints: { "portable-default": { memory: "2Gi" } } })
+  assert.equal(lowered.blueprints.find(b => b.id === "portable-default")?.effective.memoryRequest, "2Gi")
+})
+
+test("RuntimeSettings persists and clears explicit memory requests", async () => {
+  const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
+  const store = new MemoryStore()
+  const settings = new RuntimeSettings(config, store)
+
+  const saved = await settings.save({ blueprints: { "portable-default": { memory: "2Gi", memoryRequest: "2.1G" } } })
+  assert.equal(saved.blueprints.find(b => b.id === "portable-default")?.overrides.memoryRequest, "2.1G")
+  const reloaded = new RuntimeSettings(config, store)
+  assert.equal((await reloaded.load()).blueprints.get("portable-default")?.memoryRequest, "2.1G")
+  let notified = 0
+  reloaded.onChange(() => { notified++ })
+
+  const cleared = await reloaded.save({ blueprints: { "portable-default": { memoryRequest: null } } })
+  assert.equal(cleared.blueprints.find(b => b.id === "portable-default")?.effective.memoryRequest, "2Gi")
+  assert.equal(notified, 1)
+})
+
+test("RuntimeSettings rejects an explicit memory request above its limit", async () => {
+  const settings = new RuntimeSettings(loadConfig({ MOYAI_AUTH_MODE: "dev" }), new MemoryStore())
+  await assert.rejects(
+    () => settings.save({ blueprints: { "portable-default": { memory: "2Gi", memoryRequest: "2.2G" } } }),
+    { name: "Error", message: /Memory request .* must not exceed its memory limit \(2Gi\)/ },
+  )
+})
+
+test("RuntimeSettings leaves ephemeral storage unset by default and persists, clamps, and clears overrides", async () => {
+  const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
+  const store = new MemoryStore()
+  const settings = new RuntimeSettings(config, store)
+
+  const initial = (await settings.view()).blueprints.find(b => b.id === "portable-default")!
+  assert.equal(initial.effective.ephemeralStorageRequest, null)
+  assert.equal(initial.effective.ephemeralStorageLimit, null)
+  assert.equal((await settings.load()).blueprints.get("portable-default")?.ephemeralStorageRequest, undefined)
+
+  const saved = await settings.save({
+    blueprints: { "portable-default": { ephemeralStorageRequest: " 20Gi ", ephemeralStorageLimit: "40Gi" } },
+  })
+  const portable = saved.blueprints.find(b => b.id === "portable-default")!
+  assert.equal(portable.overrides.ephemeralStorageRequest, "20Gi")
+  assert.equal(portable.effective.ephemeralStorageLimit, "40Gi")
+  const reloaded = new RuntimeSettings(config, store)
+  const blueprint = (await reloaded.load()).blueprints.get("portable-default")
+  assert.equal(blueprint?.ephemeralStorageRequest, "20Gi")
+  assert.equal(blueprint?.ephemeralStorageLimit, "40Gi")
+
+  let notified = 0
+  reloaded.onChange(() => { notified++ })
+  const cleared = await reloaded.save({
+    blueprints: { "portable-default": { ephemeralStorageRequest: null, ephemeralStorageLimit: null } },
+  })
+  assert.equal(cleared.blueprints.find(b => b.id === "portable-default")?.effective.ephemeralStorageRequest, null)
+  assert.equal(cleared.blueprints.find(b => b.id === "portable-default")?.overrides.ephemeralStorageLimit, null)
+  assert.equal(notified, 1)
+
+  const inherited = new RuntimeSettings({
+    ...config,
+    blueprintResources: { "portable-default": { ephemeralStorageRequest: "30Gi" } },
+  }, new MemoryStore())
+  assert.equal((await inherited.load()).blueprints.get("portable-default")?.ephemeralStorageRequest, "30Gi")
+  const lowered = await inherited.save({ blueprints: { "portable-default": { ephemeralStorageLimit: "10Gi" } } })
+  assert.equal(lowered.blueprints.find(b => b.id === "portable-default")?.effective.ephemeralStorageRequest, "10Gi")
+})
+
+test("RuntimeSettings rejects invalid ephemeral storage overrides", async () => {
+  const settings = new RuntimeSettings(loadConfig({ MOYAI_AUTH_MODE: "dev" }), new MemoryStore())
+  await assert.rejects(
+    () => settings.save({ blueprints: { "portable-default": { ephemeralStorageRequest: "41Gi", ephemeralStorageLimit: "40Gi" } } }),
+    { name: "Error", message: /Ephemeral storage request .* must not exceed its ephemeral storage limit \(40Gi\)/ },
+  )
+  await assert.rejects(() => settings.save({ blueprints: { "portable-default": { ephemeralStorageRequest: "20" } } }))
+  await assert.rejects(() => settings.save({ blueprints: { "portable-default": { ephemeralStorageLimit: "0Gi" } } }))
+})
+
 test("RuntimeSettings rejects invalid warm pool bounds, CPU requests above limits, unknown blueprints, and oversized checkpoints", async () => {
   const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
   const settings = new RuntimeSettings(config, new MemoryStore())

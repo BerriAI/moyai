@@ -1,7 +1,7 @@
 import React from "react"
 import { Check, ChevronDown, Plus, Route } from "lucide-react"
 import { Popover } from "radix-ui"
-import { profileNamePattern, type HarnessEntry, type ReasoningEffort, type SessionProfile, type SessionProfiles } from "@moyai/shared"
+import { modelAvailableForHarness, profileNamePattern, type HarnessEntry, type ReasoningEffort, type SessionProfile, type SessionProfiles } from "@moyai/shared"
 import type { ModelItem } from "../v2-api"
 import { matchingProfile, modelDisplay, modelsForHarness, suggestProfileName } from "../modelSelection"
 import { effortLabel, useEffort } from "./EffortSelect"
@@ -50,11 +50,11 @@ export function SetupPicker({
   const summary = [setup || "Choose a model", isAutoRouter && "Auto router", levels.label && `${levels.label} effort`].filter(Boolean).join(", ")
   const names = Object.keys(profiles ?? {}).sort((a, b) => a.localeCompare(b, "en"))
   const canSave = Boolean(profiles && onSaveProfile && !profile && harnesses.some(harness => harness.id === harnessId)
-    && models.some(model => model.id === modelId))
+    && models.some(model => model.id === modelId && modelAvailableForHarness(model, harnessId)))
   const options = React.useMemo(() => modelsForHarness(models, harnessId).map(model => {
     const { name, provider } = modelDisplay(model.id)
     return {
-      value: model.id, label: name, hint: provider, title: model.id,
+      value: model.id, label: name, hint: provider, title: model.id, searchFirst: name.endsWith(" Latest"),
       badge: model.isAutoRouter ? { label: "Auto router", icon: <Route size={12} aria-hidden /> } : undefined,
     }
   }), [models, harnessId])

@@ -27,6 +27,8 @@ export interface LoginProvider {
   startPath: string
   callbackPath: string
   current(): Promise<DelegatedGatewayLogin | null>
+  /** Browser-facing gateway UI root, when the identity provider knows one that differs from the API URL. */
+  gatewayUiRoot?(): string | undefined
 }
 
 /**
@@ -42,7 +44,6 @@ export class AccountLogin implements DelegatedGatewayLogin {
   readonly skillsHubUrl?: string
   readonly mcpDashboardUrl?: string
   readonly mcpConnectUrl?: string
-  readonly gatewayUiRoot?: string
   private readonly key: Buffer
   private readonly inferenceKeys = new InferenceKeys()
   private readonly gatewayRoot?: string
@@ -63,8 +64,12 @@ export class AccountLogin implements DelegatedGatewayLogin {
       this.skillsHubUrl = `${this.gatewayRoot}/ui/skills`
       this.mcpDashboardUrl = `${this.gatewayRoot}/ui/mcp-servers`
       this.mcpConnectUrl = `${this.gatewayRoot}/ui/connect`
-      this.gatewayUiRoot = this.gatewayRoot
     }
+  }
+
+  // The identity provider's browser-facing issuer can differ from the API URL and change after registration.
+  get gatewayUiRoot(): string | undefined {
+    return this.provider.gatewayUiRoot?.() ?? this.gatewayRoot
   }
 
   private async login(): Promise<DelegatedGatewayLogin> {
