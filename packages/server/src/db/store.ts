@@ -277,6 +277,8 @@ export interface Store {
   getRun(id: string): Promise<Run | null>
   githubPermissionDenials(runId: string): Promise<Record<string, string>>
   recordGitHubPermissionDenial(runId: string, key: string, permission: string): Promise<void>
+  slackChannelDenials(runId: string): Promise<Record<string, string>>
+  recordSlackChannelDenial(runId: string, channel: string, denial: string): Promise<void>
   getMoyaiApiDenial(runId: string, key: string): Promise<MoyaiApiDenial | undefined>
   recordMoyaiApiDenial(runId: string, key: string, denial: MoyaiApiDenial): Promise<void>
   clearMoyaiApiDenials(runId: string): Promise<void>
@@ -317,7 +319,7 @@ export interface Store {
   isEventPushConnected?(): boolean
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean; userAuthored?: boolean; ownerSchedule?: boolean } | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean; userAuthored?: boolean; ownerSchedule?: boolean; othersWork?: boolean | null } | undefined>
   pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   latestUserMessage(sessionId: string, runId: string): Promise<{ seq: number; text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff" | "in-place-handoff"): Promise<TranscriptContext>
@@ -1578,6 +1580,17 @@ export class PostgresStore implements Store {
       .where(eq(runsTable.id, runId))
   }
 
+  async slackChannelDenials(runId: string) {
+    const [row] = await this.db.select({ denials: runsTable.slackChannelDenials }).from(runsTable).where(eq(runsTable.id, runId))
+    return row?.denials ?? {}
+  }
+
+  async recordSlackChannelDenial(runId: string, channel: string, denial: string) {
+    await this.db.update(runsTable)
+      .set({ slackChannelDenials: sql`${runsTable.slackChannelDenials} || jsonb_build_object(${channel}::text, ${denial}::text)` })
+      .where(eq(runsTable.id, runId))
+  }
+
   async getMoyaiApiDenial(runId: string, key: string) {
     const [row] = await this.db.select({ denial: sql<MoyaiApiDenial | null>`${runsTable.moyaiApiDenials} -> ${key}::text` })
       .from(runsTable).where(eq(runsTable.id, runId))
@@ -1876,12 +1889,12 @@ export class PostgresStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean; userAuthored?: boolean; ownerSchedule?: boolean }>(sql`
+    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean; userAuthored?: boolean; ownerSchedule?: boolean; othersWork?: boolean | null }>(sql`
       SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source,
         payload->'uploads' AS uploads, payload->'taskOrigin' AS "taskOrigin",
         payload->'reportToParent' AS "reportToParent", payload->'background' AS background,
         payload->'interactive' AS interactive, payload->'userAuthored' AS "userAuthored",
-        payload->'ownerSchedule' AS "ownerSchedule" FROM session_events
+        payload->'ownerSchedule' AS "ownerSchedule", payload->'othersWork' AS "othersWork" FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
       ORDER BY seq ASC LIMIT 1
     `)
@@ -2070,6 +2083,8 @@ export class PostgresStore implements Store {
           avatarColor: b.avatarColor,
           visibility: b.visibility ?? "private",
           chatGuests: b.chatGuests ?? [],
+          sharedTeamIds: b.sharedTeamIds ?? [],
+          sharedOrganizationId: b.sharedOrganizationId ?? null,
           workspaceEdit: b.workspaceEdit ?? null,
           incognito: b.incognito ?? false,
           mcpAccess: b.mcpAccess ?? "all",
@@ -2176,7 +2191,17 @@ export class PostgresStore implements Store {
       const values = { ...settings, updatedAt: new Date(a.updatedAt) }
       // A stale edit must not undo a concurrent pause or recreate a deleted schedule.
       const [saved] = expectedRevision
-        ? await tx.update(automationsTable).set(values).where(and(
+        // Only a checked edit may move whose access runs use.
+        ? await tx.update(automationsTable).set({
+          ...values, ownerId,
+          // The last result belongs to the person it ran as. Without its session link,
+          // a run of theirs that is still going cannot report here either.
+          lastRunAt: sql`CASE WHEN owner_id = ${ownerId} THEN last_run_at END`,
+          lastRunSessionId: sql`CASE WHEN owner_id = ${ownerId} THEN last_run_session_id END`,
+          lastRunStatus: sql`CASE WHEN owner_id = ${ownerId} THEN last_run_status END`,
+          lastRunError: sql`CASE WHEN owner_id = ${ownerId} THEN last_run_error END`,
+          lastStartError: sql`CASE WHEN owner_id = ${ownerId} THEN last_start_error END`,
+        }).where(and(
           eq(automationsTable.id, id),
           sql`date_trunc('milliseconds', updated_at) = ${expectedRevision}::timestamptz`,
         )).returning()
@@ -2590,6 +2615,7 @@ export class MemoryStore implements Store {
       runs: this.runs,
       runTimings: this.runTimings,
       runGitHubDenials: this.runGitHubDenials,
+      runSlackChannelDenials: this.runSlackChannelDenials,
       runApiDenials: this.runApiDenials,
       sidebarMessages: this.sidebarMessages,
       memberPins: this.memberPins,
@@ -2617,6 +2643,9 @@ export class MemoryStore implements Store {
   }
 
   restore(snapshot: unknown) {
+    if (snapshot && Object.getPrototypeOf(snapshot) === Object.prototype && !Object.hasOwn(snapshot, "runSlackChannelDenials")) {
+      snapshot = { ...snapshot, runSlackChannelDenials: new Map() }
+    }
     assertSnapshot(this.snapshot(), snapshot)
     const { attachments, media, ...data } = snapshot
     this.attachments.restore(attachments)
@@ -2797,6 +2826,7 @@ export class MemoryStore implements Store {
   private runs = new Map<string, Run>()
   private runTimings = new Map<string, Set<string>>()
   private runGitHubDenials = new Map<string, Record<string, string>>()
+  private runSlackChannelDenials = new Map<string, Record<string, string>>()
   private runApiDenials = new Map<string, Map<string, MoyaiApiDenial>>()
   private sidebarMessages = new Map<string, SidebarMessage>()
   /** Pins on other people's sessions, by user and then session. */
@@ -3082,6 +3112,12 @@ export class MemoryStore implements Store {
   async recordGitHubPermissionDenial(runId: string, key: string, permission: string) {
     if (this.runs.has(runId)) this.runGitHubDenials.set(runId, { ...this.runGitHubDenials.get(runId), [key]: permission })
   }
+  async slackChannelDenials(runId: string) {
+    return this.runSlackChannelDenials.get(runId) ?? {}
+  }
+  async recordSlackChannelDenial(runId: string, channel: string, denial: string) {
+    if (this.runs.has(runId)) this.runSlackChannelDenials.set(runId, { ...this.runSlackChannelDenials.get(runId), [channel]: denial })
+  }
   async getMoyaiApiDenial(runId: string, key: string) {
     return this.runApiDenials.get(runId)?.get(key)
   }
@@ -3263,7 +3299,7 @@ export class MemoryStore implements Store {
 
   async turnStart(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
-    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, uploads: event.payload.uploads, taskOrigin: event.payload.taskOrigin, reportToParent: event.payload.reportToParent, background: event.payload.background === true, interactive: event.payload.interactive === true, userAuthored: event.payload.userAuthored === true, ownerSchedule: event.payload.ownerSchedule === true }
+    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, uploads: event.payload.uploads, taskOrigin: event.payload.taskOrigin, reportToParent: event.payload.reportToParent, background: event.payload.background === true, interactive: event.payload.interactive === true, userAuthored: event.payload.userAuthored === true, ownerSchedule: event.payload.ownerSchedule === true, othersWork: event.payload.othersWork as boolean | undefined }
   }
 
   async pendingTaskFollowup(sessionId: string) {
@@ -3465,13 +3501,14 @@ export class MemoryStore implements Store {
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     const current = this.automations.get(a.id)
     if (expectedRevision && current?.updatedAt !== expectedRevision) return null
+    const last = current?.ownerId === a.ownerId ? current : undefined
     const saved = current ? {
       ...a,
-      lastRunAt: current.lastRunAt,
-      lastRunSessionId: current.lastRunSessionId,
-      lastRunStatus: current.lastRunStatus,
-      lastRunError: current.lastRunError,
-      lastStartError: current.lastStartError,
+      lastRunAt: last?.lastRunAt ?? null,
+      lastRunSessionId: last?.lastRunSessionId ?? null,
+      lastRunStatus: last?.lastRunStatus ?? null,
+      lastRunError: last?.lastRunError ?? null,
+      lastStartError: last?.lastStartError ?? null,
     } : { ...a }
     this.automations.set(a.id, saved)
     return { ...saved }
@@ -3753,7 +3790,8 @@ function mapSession(r: typeof sessionsTable.$inferSelect): Session {
 }
 
 function mapRun(r: typeof runsTable.$inferSelect): Run {
-  const { ttfrObservations: _ttfrObservations, githubPermissionDenials: _githubPermissionDenials, moyaiApiDenials: _moyaiApiDenials, ...run } = r
+  const { ttfrObservations: _ttfrObservations, githubPermissionDenials: _githubPermissionDenials,
+    slackChannelDenials: _slackChannelDenials, moyaiApiDenials: _moyaiApiDenials, ...run } = r
   return {
     ...run,
     status: r.status as Run["status"],

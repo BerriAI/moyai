@@ -42,4 +42,5 @@ export const updateAutomationInput = {
   modelId: z.string().trim().min(1).max(512).nullable().optional().describe("Gateway model ID for each run. Null uses the workspace default model. Ignored while a bot is set."),
   maxConcurrency: z.number().int().min(1).optional(),
   enabled: z.boolean().optional(),
+  expectedUpdatedAt: z.string().optional().describe("The updatedAt list_automations returned. Needed when changing what someone else's automation does."),
 }

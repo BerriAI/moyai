@@ -69,6 +69,7 @@ import { AutomationScheduler, registerAutomationRoutes } from "./routes/automati
 import { registerA2ARoutes } from "./routes/a2a.js"
 import { AutomationService } from "./runtime/automation-service.js"
 import { registerPlatformToolCatalogRoutes } from "./runtime/platform-tools.js"
+import { gatewayGroupSource, useGroupSource } from "./runtime/sharing-groups.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
@@ -399,6 +400,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
     app.addHook("onClose", async () => clearInterval(timer))
   }
+  const groupSource = gatewayGroupSource(config, store, gateway)
+  if (groupSource) useGroupSource(store, groupSource)
   registerIncognitoGuard(app, store)
   registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
   const automationService = new AutomationService(config, store, scheduler)

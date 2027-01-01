@@ -6438,3 +6438,20 @@ test("a mentioned person is named only for linked viewers", async t => {
   assert.equal(await name("../channels"), undefined)
   assert.equal(await name("U3", { ...user, id: "unlinked" }), undefined)
 })
+
+test("a linked viewer gets their own Slack profile picture", async t => {
+  const { send, signIn, link, workspace } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  assert.equal(await workspace.viewerAvatar(user), undefined)
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const asked: unknown[] = []
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    assert.equal(method, "users.info")
+    asked.push(body.user)
+    return { ok: true, user: { id: body.user, name: "taylor", profile: { image_192: "https://avatars.example.test/taylor.png" } } }
+  })
+  assert.equal(await workspace.viewerAvatar(user), "https://avatars.example.test/taylor.png")
+  assert.equal(await workspace.viewerAvatar({ ...user, id: "unlinked" }), undefined)
+  assert.equal(asked.length, 1)
+})

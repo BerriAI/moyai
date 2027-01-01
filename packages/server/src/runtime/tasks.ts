@@ -55,6 +55,9 @@ export function taskError(statusCode: number, message: string) {
   return Object.assign(new Error(message), { statusCode })
 }
 
+/** A title on one bounded line. Others can name what the owner's runs and chats show, and a line break could pass for a new turn. */
+export const titleLine = (title: string) => Array.from(title.replace(/[\s\p{Cc}]+/gu, " ").trim()).slice(0, 160).join("")
+
 export function chatSettings(bot: Bot) {
   return { title: bot.name, botId: bot.id, harnessId: bot.harnessId, blueprintId: bot.blueprintId, modelId: bot.modelId, isBotChat: true }
 }

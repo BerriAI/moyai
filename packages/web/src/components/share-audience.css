@@ -1,0 +1,25 @@
+.share-audience { display: grid; gap: 10px; }
+.share-audience > strong { font-size: 14px; font-weight: 540; }
+.share-level { display: flex; align-items: center; gap: 14px; padding: 12px 14px; background: var(--ui-secondary); border-radius: 12px; }
+.share-level > div { min-width: 0; }
+.share-icon { flex: none; display: grid; place-items: center; width: 38px; height: 38px; border-radius: 50%; color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 14%, transparent); }
+.share-level-trigger { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; margin: 0 -8px; padding: 3px 8px; border-radius: var(--ui-radius); font-size: 15px; font-weight: 500; text-align: left; overflow-wrap: anywhere; }
+.share-level-trigger:is(:hover, [data-state=open]):enabled { background: var(--ui-hover); }
+.share-level-trigger:focus-visible { outline-offset: -2px; }
+.share-level-trigger svg { flex: none; color: var(--ui-muted); }
+.share-level p, .share-note { font-size: 13px; color: var(--ui-muted); }
+.share-reach { display: grid; gap: 6px; font-size: 13px; }
+.share-reach ul { display: grid; gap: 3px; margin: 0; padding-left: 18px; list-style: disc; overflow-wrap: anywhere; }
+.share-note { display: flex; justify-content: space-between; gap: 12px; }
+.share-note button { flex: none; color: var(--ui-accent); }
+.share-menu { width: 260px; max-width: calc(100vw - 24px); max-height: min(340px, var(--radix-dropdown-menu-content-available-height)); overflow-y: auto; }
+.share-check { flex: none; display: grid; place-items: center; width: 16px; height: 16px; color: var(--ui-accent); }
+.share-teams-trigger { width: 100%; }
+.share-teams-trigger [data-empty] { color: var(--ui-muted); }
+.share-teams { width: var(--radix-dropdown-menu-trigger-width); max-height: min(236px, var(--radix-dropdown-menu-content-available-height)); overflow-y: auto; scrollbar-width: thin; overscroll-behavior: contain; }
+.share-teams [role=menuitemcheckbox] { display: flex; align-items: center; gap: 10px; min-height: var(--ui-control-height); padding: 7px 10px; border-radius: var(--ui-radius); font-size: 14px; cursor: pointer; overflow-wrap: anywhere; }
+.share-teams > p { padding: 10px; font-size: 13px; color: var(--ui-muted); }
+.share-box { flex: none; display: grid; place-items: center; width: 17px; height: 17px; border: 1.5px solid var(--ui-muted); border-radius: 5px; }
+.share-box svg { visibility: hidden; }
+[aria-checked=true] > .share-box { color: var(--ui-background); background: var(--ui-accent); border-color: var(--ui-accent); }
+[aria-checked=true] > .share-box svg { visibility: visible; }

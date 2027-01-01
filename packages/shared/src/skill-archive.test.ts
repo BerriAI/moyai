@@ -1,10 +1,32 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
 import { zipSync, strToU8, type Zippable } from "fflate"
-import { buildSkillArchive, readSkillArchive, readSkillZip } from "./skill-archive.js"
+import { buildSkillArchive, pluginSkillArchive, readSkillArchive, readSkillZip } from "./skill-archive.js"
 
 const manifest = "# Release notes\n\nRead references/format.txt."
 const archive = (extra: Zippable = {}) => Buffer.from(zipSync({ "SKILL.md": strToU8(manifest), ...extra }, { level: 0 }))
+
+it("isolates the matching plugin skill and rejects ambiguous or unsafe bundles", async () => {
+  const plugin = buildSkillArchive({
+    "wrapper/skills/other/SKILL.md": "Other",
+    "wrapper/skills/review/SKILL.md": manifest,
+    "wrapper/skills/review/scripts/check": "run",
+    "wrapper/skills/review/agents/editor.md": "Editor",
+    "wrapper/agents/unrelated.md": "Unrelated",
+    "wrapper/.claude-plugin/plugin.json": "{}",
+  }, new Set(["wrapper/skills/review/scripts/check"]))
+  const zip = await pluginSkillArchive(plugin, "review")
+  const preview = await readSkillArchive(zip, async (path, _content, executable) => {
+    assert.equal(executable, path === "scripts/check")
+  })
+  assert.deepEqual(preview, { instructions: manifest, files: ["SKILL.md", "scripts/check", "agents/editor.md"] })
+  await assert.rejects(pluginSkillArchive(plugin, "unknown"))
+  await assert.rejects(pluginSkillArchive(buildSkillArchive({ "skills/review/SKILL.md": manifest, "../unsafe": "" }), "review"))
+  for (const path of ["SKILL.md", "skills/only/SKILL.md"]) {
+    const single = buildSkillArchive({ [path]: manifest, "hooks/hooks.json": "{}" })
+    assert.deepEqual((await readSkillArchive(await pluginSkillArchive(single, "review"))).files, ["SKILL.md"])
+  }
+})
 
 it("previews the root instructions and unpacks binary and executable support files", async () => {
   const bytes = archive({
