@@ -22,15 +22,15 @@ const limits = {
   /** The script index.html starts. */
   script: 537_000,
   /** The stylesheets index.html links. */
-  styles: 40_700,
+  styles: 42_200,
   /** Every script and stylesheet fetched before the app runs: the two above, and what they import by name or preload. */
   firstLoad: 578_000,
   /** Every script and stylesheet in the build, which adds the pages and panels loaded when first used. */
   everything: 1_434_000,
 }
-/** The sizes the limits were set from (main at bf0a66a3), used to name the file that grew. */
+/** The sizes the limits were set from (main at bf0a66a3, and index.css when the design scale tokens were added), used to name the file that grew. */
 const recorded = {
-  "appearance.js": 375, "index.js": 521_158, "index.css": 39_474,
+  "appearance.js": 375, "index.js": 521_158, "index.css": 40_995,
   "PromptInput.js": 80_930, "Settings.js": 57_345, "Settings.css": 1_407, "rfb.js": 54_624,
   "PdfPreview.js": 223_276, "PdfPreview.css": 714, "pdf.worker.js": 398_946,
   "UsageAnalyticsPanel.js": 6_420, "UsageAnalyticsPanel.css": 2_077,

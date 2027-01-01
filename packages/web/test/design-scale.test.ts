@@ -25,11 +25,15 @@ const rules: Rule[] = [
     use: "--ui-radius-xs|sm (4, 6px), --ui-radius (8px), --ui-radius-lg|xl|full (12, 16, 999px)" },
   { name: "space", property: /^(?:gap|row-gap|column-gap|padding(?:-[a-z]+)*|margin(?:-[a-z]+)*)$/, units: /^px$/,
     allowed: (value, unit) => px(SPACE)(Math.abs(value), unit), use: "--ui-space-1 to --ui-space-10 (2, 4, 6, 8, 12, 16, 20, 24, 32, 48px)" },
-  { name: "duration", property: /^transition(?:-duration)?$/, units: /^m?s$/,
+  { name: "duration", property: /^(?:transition|animation)(?:-duration)?$/, units: /^m?s$/,
     allowed: (value, unit) => [0, 120, 160, 200].includes(unit === "s" ? Math.round(value * 1000) : value),
     use: "--ui-duration-fast, --ui-duration, --ui-duration-slow (120, 160, 200ms)" },
 ]
 const colourUse = "a --ui-* colour token, or color-mix() of tokens"
+const size = rules[0], weight = rules[1]
+// A colour by name is as fixed as one by number. Only read where a colour can be, so `white-space` is not one.
+const paints = /color|background|border|outline|fill|stroke|shadow|^caret|^accent|decoration/
+const named = /(?<![\w-])(?:white|black|red|green|blue|yellow|orange|purple|pink|gr[ae]y|silver|navy|teal|cyan|magenta|brown|gold|maroon|olive|lime|aqua|fuchsia|indigo|violet|crimson|coral|salmon|tomato|beige|ivory|khaki|lavender|plum|tan|orchid|turquoise|[a-z]+(?:gr[ae]y|blue|green|red|white))(?![\w-])/i
 
 /** Drops var(), calc(), clamp(), min(), max() and env() with everything inside them: what they hold is a token or a deliberate formula. */
 function withoutFunctions(value: string): string {
@@ -56,15 +60,24 @@ export function findingsIn(file: string, source: string): Finding[] {
     const line = css.slice(0, match.index).split("\n").length
     const value = withoutFunctions(raw)
     const text = `${property}: ${raw.trim()}`
+    if (property === "font") {
+      // The shorthand: an optional weight, then the size, then "/" and a line height.
+      const found = /(?:(?<![\w.-])([1-9]00|[1-9]\d0|[1-9]\d\d)\s+)?(\d*\.?\d+)px/.exec(value)
+      if (found?.[1] && !weight.allowed(Number(found[1]), "")) findings.push({ file, line, rule: weight.name, text, use: weight.use })
+      if (found && !size.allowed(Number(found[2]), "px")) findings.push({ file, line, rule: size.name, text, use: size.use })
+    }
     for (const rule of rules) {
       if (!rule.property.test(property)) continue
+      // A looping effect such as a spinner runs for as long as it suits the motion. The scale is for things that arrive and leave.
+      if (rule.name === "duration" && /\binfinite\b/.test(raw)) continue
       for (const number of value.matchAll(/(?<![\w.#-])(-?\d*\.?\d+)([a-z%]*)/g)) {
         const unit = number[2]
         if (!rule.units.test(unit)) continue
         if (!rule.allowed(Number(number[1]), unit)) findings.push({ file, line, rule: rule.name, text, use: rule.use })
       }
     }
-    if (/#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?|oklch|oklab)\(/i.test(raw.replace(/url\([^)]*\)/g, ""))) {
+    if (/#[0-9a-f]{3,8}\b|(?<![\w-])(?:rgba?|hsla?|hwb|lab|lch|oklch|oklab|color)\(/i.test(raw.replace(/url\([^)]*\)/g, ""))
+      || (paints.test(property) && named.test(value.replace(/url\([^)]*\)|"[^"]*"|'[^']*'/g, "")))) {
       findings.push({ file, line, rule: "colour", text, use: colourUse })
     }
   }
@@ -109,6 +122,13 @@ test("the scale check reads a stylesheet the way it is written", () => {
   assert.deepEqual(found(".a { color: #8794ff; background: rgb(0 0 0 / .5); }"), ["colour", "colour"])
   assert.deepEqual(found(".a { background: color-mix(in srgb, var(--ui-accent) 14%, transparent); --local: 13px; }"), [])
   assert.deepEqual(found("/* font-size: 15px */ .a { line-height: 20px; width: 37px; }"), [])
+  assert.deepEqual(found(".a { font: 500 14px/1.5 var(--ui-font); }"), [])
+  assert.deepEqual(found(".a { font: 640 15px/1.5 var(--ui-font); }"), ["font-weight", "font-size"])
+  assert.deepEqual(found(".a { font: 12.5px var(--ui-font-mono); }"), ["font-size"])
+  assert.deepEqual(found(".a { animation: appear 140ms ease-out; }"), ["duration"])
+  assert.deepEqual(found(".a { animation: appear 160ms var(--ui-ease-out); animation: spin 1s linear infinite; }"), [])
+  assert.deepEqual(found(".a { background: white; border: 1px solid lightgray; color: lch(50% 40 20); }"), ["colour", "colour", "colour"])
+  assert.deepEqual(found(".a { white-space: nowrap; color: transparent; fill: currentColor; background: color-mix(in srgb, var(--ui-accent) 8%, transparent); }"), [])
 })
 
 test("no stylesheet drifts further from the design scales", () => {

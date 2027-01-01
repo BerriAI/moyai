@@ -80,6 +80,8 @@ Icons are lucide: 16px in rows and toggles, 14px in docked-panel toolbars, 18px 
 
 Stylesheets written before the scales still hold other values, such as 12.5px text, a 550 weight or a 10px radius. Each file's count is recorded in [design-scale-baseline.json](../test/design-scale-baseline.json) and may only go down. When you touch a rule, move its values onto the scale and lower the record.
 
+Some measurements further down this page predate the scales too: the 18px between turns, the `10px 14px` bubble padding, the 14px corners on the details card and the user bubble, the 10px rail buttons and the 17px rail gap. They describe what ships today, not what to copy. New work takes the nearest step, and the measurement here changes in the same pull request as the component.
+
 ## Layout sizes
 
 | Element | Size |
