@@ -30,8 +30,9 @@ import { SlackAccess } from "./SlackAccount"
 import { useChatSharing } from "./ChatSurfaceAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
-import { SpeechMissing } from "./Speech"
+import { SpeechMissing, type Speech } from "./Speech"
 import { TalkButton, TalkControls, TalkStage, type Talk } from "./Talk"
+import { useTalkInvite } from "./TalkInvite"
 import { DictationBar, useDictation } from "./Dictation"
 import "./session.css"
 import "./markdown.css"
@@ -89,8 +90,10 @@ interface SessionViewProps {
   yoloAllowed?: boolean
   /** The voice call for this page, when this session can be spoken with. */
   talk?: Talk
+  /** The signed-in person, so what they closed for this visit is not closed for the next person in this tab. */
+  accountId?: string
   /** Whether the gateway serves each kind of speech. Undefined until known, and then the control stays hidden. */
-  speech?: { talk?: boolean; dictation?: boolean }
+  speech?: Speech
   /** This person may change the gateway's settings, including the speech models. */
   canManageGateway?: boolean
   followUpRuns?: Array<{ id: string }>
@@ -191,7 +194,7 @@ export function SessionView({
   activeRunId = null,
   queuesFollowUps,
   yoloAllowed = true,
-  talk: call, speech = {},
+  talk: call, speech = {}, accountId,
   followUpRuns,
   runningRunId,
   compactionStartedAt,
@@ -441,6 +444,7 @@ export function SessionView({
   // On a phone the call starts from the composer. The top row shows the button only while a call is up,
   // so it can be ended from a panel that covers the composer.
   const talkButton = talk && (!phone || talk.on) && <TalkButton talk={talk} onUnavailable={talkUnavailable} />
+  const talkInvite = useTalkInvite(talk, speech, accountId)
 
   // The words always go into the composer first, after whatever is there. Stop leaves them to edit. Send then sends
   // them, and a send that fails finds them still in the composer, as a typed one would.
@@ -582,6 +586,7 @@ export function SessionView({
     <section className="home" {...uploads.dropZone}>
       {onChangeIncognito && <IncognitoControls mode={incognito} onChange={onChangeIncognito} />}
       {talkButton}
+      {!incognito && talkInvite}
       <div className="home-content">
         {talk?.on ? <TalkStage talk={talk} size="large" /> : incognito ? <IncognitoIntro mode={incognito} /> : <h1>What are we building?</h1>}
         {phone && !incognito && <HomeActivity sessions={personalSessions(sessions)} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
