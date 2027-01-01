@@ -3,12 +3,14 @@ import {
   AlertTriangle,
   ArrowUpDown,
   BarChart3,
+  BookOpen,
   ChevronDown,
   ChevronRight,
   Download,
   ExternalLink,
   GitMerge,
   GitPullRequest,
+  Plug,
   RefreshCw,
 } from "lucide-react"
 import {
@@ -29,10 +31,18 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { EmptyState, ErrorNotice, PanelHeader, SearchField } from "./ManagementUI"
 import { HarnessLogo } from "./HarnessLogo"
+import { UsageToolsTable } from "./UsageToolsTable"
+import { filterUsageTools } from "../usageTools"
 import "./management.css"
 import "./analytics.css"
 
-type BreakdownTab = "users" | "sessions" | "models"
+type BreakdownTab = "users" | "sessions" | "models" | "mcps" | "skills"
+const SEARCH_PLACEHOLDERS: Record<Exclude<BreakdownTab, "models">, string> = {
+  users: "Search users or emails...",
+  sessions: "Search sessions, features, PRs...",
+  mcps: "Search MCP servers...",
+  skills: "Search skills...",
+}
 type SessionSortKey = "spendUsd" | "costPerPrUsd" | "costPerMergedPrUsd" | "prs" | "runsCount" | "totalTokens" | "createdAt"
 type UserSortKey = "sessionsCount" | "spendUsd" | "costPerSessionUsd" | "costPerPrUsd" | "costPerMergedPrUsd"
 
@@ -757,13 +767,31 @@ export default function UsageAnalyticsPanel({
                   >
                     Models &amp; Harnesses <span>{data.models.length}</span>
                   </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "mcps"}
+                    className={tab === "mcps" ? "active" : undefined}
+                    onClick={() => setTab("mcps")}
+                  >
+                    MCPs <span>{data.mcps.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "skills"}
+                    className={tab === "skills" ? "active" : undefined}
+                    onClick={() => setTab("skills")}
+                  >
+                    Skills <span>{data.skills.length}</span>
+                  </button>
                 </div>
 
                 {tab !== "models" && (
                   <SearchField
                     value={search}
                     onChange={setSearch}
-                    placeholder={tab === "users" ? "Search users or emails..." : "Search sessions, features, PRs..."}
+                    placeholder={SEARCH_PLACEHOLDERS[tab]}
                   />
                 )}
               </div>
@@ -977,6 +1005,24 @@ export default function UsageAnalyticsPanel({
                     </table>
                   </div>
                 )
+              )}
+
+              {tab === "mcps" && (
+                <UsageToolsTable
+                  rows={filterUsageTools(data.mcps, search)}
+                  kind="mcp"
+                  icon={Plug}
+                  note="MCP tool calls made by sessions started in this period, grouped by server."
+                />
+              )}
+
+              {tab === "skills" && (
+                <UsageToolsTable
+                  rows={filterUsageTools(data.skills, search)}
+                  kind="skill"
+                  icon={BookOpen}
+                  note="Skills Hub loads by sessions started in this period, from the tool or the composer. Counting began when this view shipped, and built-in skills are not counted."
+                />
               )}
 
               {tab === "models" && (

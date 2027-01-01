@@ -736,6 +736,82 @@
   color: var(--ui-muted);
 }
 
+.an-tool-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.an-tool-rank {
+  width: 18px;
+  font-size: 11px;
+  color: var(--ui-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.an-tool-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-background);
+  color: var(--ui-foreground);
+}
+
+.an-tool-logo img,
+.an-tool-logo .connector-logo {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+}
+
+.an-tool-logo img.an-tool-logo-mark {
+  object-fit: cover;
+  object-position: left;
+  border-radius: 4px;
+}
+
+.an-tool-monogram {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ui-muted);
+}
+
+.an-tool-name {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.an-tool-bar-col {
+  width: 24%;
+  min-width: 120px;
+}
+
+/* A hovered row takes the default track colour, so the track needs its own. */
+.an-tools-table .an-size-bar {
+  background: var(--ui-border);
+}
+
+.an-tool-bar-fill {
+  background: #2563eb;
+  border-radius: 999px;
+}
+
+.an-tool-note {
+  padding: 10px 18px 14px;
+  font-size: 12px;
+  border-top: 1px solid var(--ui-border);
+}
+
 @media (max-width: 960px) {
   .an-models-grid {
     grid-template-columns: 1fr;

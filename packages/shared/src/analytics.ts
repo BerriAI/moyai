@@ -162,6 +162,22 @@ export interface UsageAnalyticsHarnessRow {
   costPerPrUsd: number | null
 }
 
+/** One MCP server or one skill, ranked by how often sessions in the window used it. */
+export interface UsageAnalyticsToolRow {
+  /** Stable key: the MCP server's name as tool calls spell it, or the skill name. */
+  id: string
+  name: string
+  /** MCP tool calls, or skill loads. */
+  callsCount: number
+  sessionsCount: number
+  usersCount: number
+  shareOfCalls: number
+  /** MCP servers only: a connector on the AI gateway, or a server Moyai runs in every sandbox. */
+  source?: "gateway" | "builtin"
+  /** The gateway's logo for a connector it still lists. */
+  logoUrl?: string
+}
+
 export interface UsageAnalyticsGatewayStatus {
   source: "litellm" | "unavailable"
   message?: string
@@ -189,6 +205,8 @@ export interface UsageAnalyticsResponse {
   users: UsageAnalyticsUserRow[]
   models: UsageAnalyticsModelRow[]
   harnesses: UsageAnalyticsHarnessRow[]
+  mcps: UsageAnalyticsToolRow[]
+  skills: UsageAnalyticsToolRow[]
   filters: {
     teams: Array<{ id: string; label: string }>
     harnesses: string[]

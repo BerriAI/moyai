@@ -1,5 +1,6 @@
 import {
   USAGE_ANALYTICS_FEATURES,
+  type GatewayMcpServer,
   type Session,
   type UsageAnalyticsDailyPoint,
   type UsageAnalyticsDays,
@@ -22,6 +23,7 @@ import { can } from "../auth/roles.js"
 import type { DirectoryUser, SessionPullRequest, Store } from "../db/store.js"
 import type { GatewaySpendFetcher, GatewaySpendEntry } from "../gateway/spend.js"
 import { readTeamAliases } from "../team-aliases.js"
+import { rankToolUse } from "./tools.js"
 
 const MS_PER_DAY = 86_400_000
 
@@ -176,6 +178,8 @@ export class UsageAnalyticsService {
     private readonly store: Store,
     private readonly spendClient: GatewaySpendFetcher,
     private readonly now: () => Date = () => new Date(),
+    /** The viewer's gateway connectors, for their names and logos. Rankings work without it. */
+    private readonly listMcpServers?: (userId: string) => Promise<GatewayMcpServer[]>,
   ) {}
 
   async getUsage(user: AuthUser, query: UsageAnalyticsQuery): Promise<UsageAnalyticsResponse> {
@@ -228,9 +232,11 @@ export class UsageAnalyticsService {
     })
 
     const currentSessionIds = currentSessions.map(session => session.id)
-    const [pullRequests, runCounts] = await Promise.all([
+    const [pullRequests, runCounts, toolUse, mcpServers] = await Promise.all([
       this.store.listSessionPullRequests(currentSessionIds),
       this.store.countRunsBySession(currentSessionIds),
+      this.store.countToolUse(currentSessionIds),
+      this.listMcpServers?.(user.id).catch(() => []) ?? [],
     ])
 
     const prsBySession = new Map<string, SessionPullRequest[]>()
@@ -246,6 +252,13 @@ export class UsageAnalyticsService {
       for (const grantId of entry.grantIds) usersById.set(grantId, entry)
     }
     for (const entry of directoryUsers) usersById.set(entry.id, entry)
+
+    // One person can own sessions under several sign-in IDs; count them once.
+    const tools = rankToolUse(
+      toolUse,
+      new Map(currentSessions.map(session => [session.id, usersById.get(session.userId)?.id ?? session.userId])),
+      mcpServers,
+    )
 
     const filteredSessionMap = new Map<string, Session>(filteredSessions.map(s => [s.id, s]))
     const sessionSpend = new Map<string, SessionSpendAccumulator>()
@@ -610,6 +623,8 @@ export class UsageAnalyticsService {
       users,
       models,
       harnesses,
+      mcps: tools.mcps,
+      skills: tools.skills,
       filters,
     }
   }

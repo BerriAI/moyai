@@ -384,7 +384,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPublications(app, config, store, orchestrator)
   registerPreviewLink(app, config, store)
   const previews = await createPreviewServer(config, store, orchestrator)
-  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin, gatewayOptions))
+  const analytics = new UsageAnalyticsService(
+    store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin, gatewayOptions), undefined,
+    userId => gateway.listMcpServers(userId),
+  )
   registerAnalyticsRoutes(app, config, analytics)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerTalkRoutes(app, config, store, gateway)

@@ -11,6 +11,44 @@ import { loadConfig } from "../config.js"
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 for (const backend of ["memory", "postgres"]) {
+  it(`counts each session's tool calls and skill loads once (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const [id, other] = [randomUUID(), randomUUID()]
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM session_events WHERE session_id = ANY($1)", [[id, other]])
+        await pool?.query("DELETE FROM sessions WHERE id = ANY($1)", [[id, other]])
+      } finally { await store.close() }
+    })
+    await store.init()
+    const now = new Date().toISOString()
+    for (const sessionId of [id, other]) await store.createSession(SessionSchema.parse({
+      id: sessionId, title: "Tools", userId: randomUUID(), harnessId: "h", blueprintId: "b", modelId: "m",
+      createdAt: now, updatedAt: now, lastActiveAt: now,
+    }))
+    const tool = "mcp__litellm__linear-list_issues"
+    await store.appendEvent(id, null, "tool_call", { callId: "a", name: tool, input: {} })
+    // Stored again when the call's details update.
+    await store.appendEvent(id, null, "tool_call", { callId: "a", name: tool, input: {}, details: { kind: "execute" } })
+    await store.appendEvent(id, null, "tool_call", { callId: "b", name: tool, input: {} })
+    await store.appendEvent(id, null, "tool_call", { callId: "c", name: "Bash", input: {} })
+    // Copied in from another session's transcript.
+    await store.appendEvent(id, null, "tool_call", { callId: "d", name: tool, input: {}, sourceRunId: "elsewhere" })
+    await store.appendEvent(id, null, "skill_loaded", { name: "ydrive" })
+    await store.appendEvent(id, null, "skill_loaded", { name: "ydrive" })
+    await store.appendEvent(id, null, "assistant_message", { text: "done", name: "ignored" })
+    await store.appendEvent(other, null, "skill_loaded", { name: "botloop" })
+    const sort = (rows: Awaited<ReturnType<typeof store.countToolUse>>) => rows.sort((a, b) => a.name.localeCompare(b.name))
+    assert.deepEqual(sort(await store.countToolUse([id])), [
+      { sessionId: id, kind: "tool_call", name: "Bash", count: 1 },
+      { sessionId: id, kind: "tool_call", name: tool, count: 2 },
+      { sessionId: id, kind: "skill_loaded", name: "ydrive", count: 2 },
+    ])
+    assert.deepEqual(await store.countToolUse([]), [])
+    assert.equal((await store.countToolUse([id, other])).length, 4)
+  })
+
   it(`reads an automation's run outcomes from each session's first turn (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()

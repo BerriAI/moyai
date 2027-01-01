@@ -200,6 +200,13 @@ type AutomationOutcome = {
   lastStartError?: string | null
 }
 
+export type ToolUseCount = {
+  sessionId: string
+  kind: "tool_call" | "skill_loaded"
+  name: string
+  count: number
+}
+
 export interface Store {
   readonly attachments: AttachmentStore
   readonly media: MediaStore
@@ -307,6 +314,8 @@ export interface Store {
   lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string): Promise<Record<string, unknown> | undefined>
   /** The newest publication of each file and preview these sessions made, newest first. */
   listPublications(sessionIds: string[]): Promise<Pick<SessionEvent, "sessionId" | "kind" | "payload">[]>
+  /** How often each of these sessions called each tool and loaded each skill. Copied transcripts are not counted. */
+  countToolUse(sessionIds: string[]): Promise<ToolUseCount[]>
   latestAnswers(sessionIds: string[]): Promise<Map<string, string>>
   previewSessionId(id: string, ownerId: string): Promise<string | undefined>
   previewIdByName(sessionId: string, name: string): Promise<string | undefined>
@@ -1808,6 +1817,19 @@ export class PostgresStore implements Store {
     return rows
   }
 
+  async countToolUse(sessionIds: string[]) {
+    if (!sessionIds.length) return []
+    // A tool call is stored again when its details update, so count call IDs, not events.
+    const { rows } = await this.db.execute<ToolUseCount>(sql`
+      SELECT session_id AS "sessionId", kind, payload->>'name' AS name,
+        count(DISTINCT COALESCE(payload->>'callId', id))::int AS count
+      FROM session_events WHERE session_id = ANY(${sql.param(sessionIds)}::text[])
+        AND kind IN ('tool_call', 'skill_loaded') AND payload->>'name' IS NOT NULL
+        AND payload->'sourceRunId' IS NULL
+      GROUP BY session_id, kind, payload->>'name'`)
+    return rows.map(row => ({ ...row, count: Number(row.count) }))
+  }
+
   async latestAnswers(sessionIds: string[]) {
     if (!sessionIds.length) return new Map<string, string>()
     const { rows } = await this.db.execute<{ id: string; text: string | null }>(sql`
@@ -2666,6 +2688,18 @@ export class MemoryStore implements Store {
     }
     return [...latest.values()].sort((a, b) => b.seq - a.seq)
       .map(({ sessionId, kind, payload }) => ({ sessionId, kind, payload }))
+  }
+  async countToolUse(sessionIds: string[]) {
+    const calls = new Map<string, ToolUseCount & { ids: Set<string> }>()
+    for (const sessionId of new Set(sessionIds)) for (const event of this.events.get(sessionId) ?? []) {
+      const { kind, payload } = event
+      if ((kind !== "tool_call" && kind !== "skill_loaded") || typeof payload.name !== "string" || payload.sourceRunId !== undefined) continue
+      const key = JSON.stringify([sessionId, kind, payload.name])
+      const entry = calls.get(key) ?? { sessionId, kind, name: payload.name, count: 0, ids: new Set<string>() }
+      entry.ids.add(typeof payload.callId === "string" ? payload.callId : event.id)
+      calls.set(key, entry)
+    }
+    return [...calls.values()].map(({ ids, ...row }) => ({ ...row, count: ids.size }))
   }
   async latestAnswers(sessionIds: string[]) {
     const answers = new Map<string, string>()
