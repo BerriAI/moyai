@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { pacedFrames, type PacingClock } from "../src/streamPacing"
 import type { Run, SessionEvent } from "@moyai/shared"
 import {
   appendSessionEvent, interruptedRunSettlement, recordInterruptedRun, SessionTranscriptCache,
@@ -362,4 +363,126 @@ test("inactive transcripts are bounded without keeping a partial history", () =>
   cache.remember("oversized", [event(1), { ...event(2), payload: { text: "x".repeat(1_000_000) } }])
   assert.equal(cache.take("oversized"), undefined)
   assert.deepEqual(cache.take("recent"), [event(1)])
+})
+
+/** A main thread whose time only moves when the test says so. */
+function pacingClock() {
+  let now = 0
+  let ids = 0
+  const frames = new Map<number, () => void>()
+  const timers = new Map<number, { at: number; run: () => void }>()
+  let work: (() => void)[] = []
+  const clock: PacingClock = {
+    now: () => now,
+    requestFrame: callback => { frames.set(++ids, callback); return ids },
+    cancelFrame: handle => { frames.delete(handle) },
+    setTimeout: (run, delay) => { timers.set(++ids, { at: now + delay, run }); return ids },
+    clearTimeout: handle => { timers.delete(handle) },
+    afterWork: callback => { work.push(callback) },
+  }
+  return {
+    clock,
+    /** Runs the frame that is due, then the work it left behind, which takes `busy` milliseconds. */
+    frame(busy = 0) {
+      const due = [...frames.values()]
+      frames.clear()
+      for (const run of due) run()
+      now += busy
+      const after = work
+      work = []
+      for (const run of after) run()
+    },
+    /** Lets time pass with nothing to do, firing the timers that come due. */
+    idle(ms: number) {
+      now += ms
+      for (const [id, timer] of timers) if (timer.at <= now) { timers.delete(id); timer.run() }
+    },
+    waitingFrames: () => frames.size,
+  }
+}
+
+test("a draw that cost little is followed by the next frame, and a costly one by as long a pause as its work took", () => {
+  const main = pacingClock()
+  const frames = pacedFrames(main.clock)
+  let draws = 0
+  const draw = () => { draws++ }
+
+  // Half a millisecond of work each: a draw in every frame, as without pacing.
+  for (let frame = 1; frame <= 4; frame++) {
+    frames.request(draw)
+    main.idle(16)
+    main.frame(0.5)
+    assert.equal(draws, frame)
+  }
+  main.idle(16)
+  main.frame()
+
+  // Sixty milliseconds to render, ten idle, thirty to paint: ninety of work, so ninety of rest before the next draw.
+  frames.request(draw)
+  main.frame(60)
+  assert.equal(draws, 5)
+  frames.request(draw)
+  main.idle(10)
+  main.frame(30)
+  assert.equal(draws, 5, "the next draw waits while the last one is painted")
+  main.idle(89)
+  assert.equal(main.waitingFrames(), 0, "the pause is not over")
+  main.idle(1)
+  assert.equal(main.waitingFrames(), 1)
+  main.frame()
+  assert.equal(draws, 6)
+})
+
+test("a draw asked for before the last one's cost is known still waits out the pause", () => {
+  const main = pacingClock()
+  const frames = pacedFrames(main.clock)
+  let draws = 0
+  // More text is already waiting when the draw runs, so the next draw is asked for before this one is timed.
+  frames.request(() => { draws++; frames.request(() => { draws++ }) })
+  main.frame(60)
+  assert.equal(draws, 1)
+  main.frame(30)
+  assert.equal(draws, 1, "its frame came, and the pause sent it back to wait")
+  main.idle(89)
+  assert.equal(main.waitingFrames(), 0)
+  main.idle(1)
+  main.frame()
+  assert.equal(draws, 2)
+})
+
+test("one slow draw holds the next back a quarter of a second at most, and a cancelled draw never runs", () => {
+  const main = pacingClock()
+  const frames = pacedFrames(main.clock)
+  let draws = 0
+  const draw = () => { draws++ }
+  frames.request(draw)
+  main.frame(4000)
+  main.frame(1000)
+  frames.request(draw)
+  main.idle(249)
+  assert.equal(main.waitingFrames(), 0)
+  main.idle(1)
+  main.frame()
+  assert.equal(draws, 2)
+  main.frame()
+  main.idle(1000)
+
+  // Cancelled while it waits out the pause, and while it waits for its frame.
+  frames.request(draw)
+  main.frame(100)
+  assert.equal(draws, 3)
+  const paused = frames.request(draw)
+  frames.cancel(paused)
+  main.frame(100)
+  main.idle(1000)
+  const due = frames.request(draw)
+  frames.cancel(due)
+  main.frame()
+  main.idle(1000)
+  main.frame()
+  assert.equal(draws, 3)
+  // The pacing carries on afterwards.
+  frames.request(draw)
+  main.frame()
+  assert.equal(draws, 4)
 })
