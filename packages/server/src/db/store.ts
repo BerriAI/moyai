@@ -3124,6 +3124,12 @@ export class MemoryStore implements Store {
   }
 
   async createRun(r: Run): Promise<Run> {
+    // Nothing is awaited between this check and the insert, so two concurrent calls cannot both pass it.
+    for (const run of this.runs.values()) {
+      if (run.sessionId === r.sessionId && run.operationKey === r.operationKey) {
+        throw new Error("A run with this operation key already exists in the session.")
+      }
+    }
     this.runs.set(r.id, { ...r })
     if (r.initiatorUserId) this.notifyUserSessions(r.initiatorUserId)
     return { ...r }
