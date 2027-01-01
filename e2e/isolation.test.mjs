@@ -13,7 +13,8 @@ test("a runner does not inherit the server's keys", async t => {
   const runner = join(home, "runner.mjs")
   // Stands in for the runner and answers with the environment every agent would inherit.
   writeFileSync(runner, `import { createServer } from "node:http"
-createServer((req, res) => res.end(JSON.stringify(process.env))).listen(process.env.PORT, "127.0.0.1")`)
+const server = createServer((req, res) => res.end(JSON.stringify(process.env)))
+server.listen(process.env.PORT, "127.0.0.1", () => process.send({ type: "moyai:listening", port: server.address().port }))`)
   const secrets = { LITELLM_API_KEY: "sk-gateway", MOYAI_SESSION_SECRET: "session", DATABASE_URL: "postgresql://user:pass@db/moyai", MOYAI_A2A_SECRET: "a2a", MOYAI_SETTING_ADDED_LATER: "unknown", SLACK_SIGNING_SECRET: "slack" }
   const before = { ...process.env }
   Object.assign(process.env, secrets, { MOYAI_INTERNAL_URL: "http://127.0.0.1:1", MOYAI_COMPUTER_ENABLED: "false", MY_OWN_SETTING: "kept" })

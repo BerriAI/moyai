@@ -1,18 +1,8 @@
 import { spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { mkdirSync } from "node:fs"
-import { createServer } from "node:net"
 import { join } from "node:path"
 import { ComputerLease } from "./computer-lease.mjs"
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const probe = createServer().once("error", reject).listen(0, "127.0.0.1", () => {
-      const { port } = probe.address()
-      probe.close(() => resolve(port))
-    })
-  })
-}
 
 // Everything in a runner's environment is readable by the agent it runs. The person's own settings pass through,
 // but server settings do not: many are secrets, so only the ones a runner reads are named.
@@ -41,14 +31,12 @@ export class LocalSandboxes {
     const starting = (async () => {
       const dir = join(this.sessions, sandboxId.slice("local-".length, sandboxId.lastIndexOf(".")))
       mkdirSync(dir, { recursive: true })
-      const port = await freePort()
-      const endpoint = `http://127.0.0.1:${port}`
       // Anyone on this computer can open the port. Only requests with this runner's own key are answered.
       const key = randomBytes(32).toString("hex")
       const headers = { "x-moyai-local-key": key }
       const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !SERVER_SETTING.test(name) || RUNNER_SETTING.test(name)))
       const child = spawn(process.execPath, [this.runner], {
-        env: { ...inherited, PORT: String(port), HOST: "127.0.0.1", MOYAI_WORKSPACE_DIR: dir, MOYAI_RUNNER_LOCAL: "true", MOYAI_RUNNER_LOCAL_KEY: key },
+        env: { ...inherited, PORT: "0", HOST: "127.0.0.1", MOYAI_WORKSPACE_DIR: dir, MOYAI_RUNNER_LOCAL: "true", MOYAI_RUNNER_LOCAL_KEY: key },
         stdio: ["ignore", "ignore", this.quiet ? "ignore" : "inherit", "ipc"],
       })
       this.#computer.attach(child)
@@ -57,19 +45,22 @@ export class LocalSandboxes {
         this.#children.delete(child)
         if (this.#runners.get(sandboxId) === starting) this.#runners.delete(sandboxId)
       })
-      const ready = (async () => {
-        const deadline = Date.now() + 30_000
-        const healthy = () => fetch(`${endpoint}/health`, { headers, signal: AbortSignal.timeout(1000) }).then(response => response.ok, () => false)
-        while (!await healthy()) {
-          if (!this.#children.has(child)) throw new Error(`Sandbox runner exited (${child.exitCode ?? child.signalCode})`)
-          if (Date.now() > deadline) {
-            child.kill("SIGKILL")
-            throw new Error("Sandbox runner did not start within 30 seconds")
-          }
-          await new Promise(resolve => setTimeout(resolve, 25))
-        }
-        return { endpoint, headers, child }
-      })()
+      // The runner picks its own port and reports it once it is listening, so no other process can take it in between.
+      const ready = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL")
+          reject(new Error("Sandbox runner did not start within 30 seconds"))
+        }, 30_000)
+        child.once("exit", (code, signal) => {
+          clearTimeout(timer)
+          reject(new Error(`Sandbox runner exited (${code ?? signal})`))
+        })
+        child.on("message", message => {
+          if (message?.type !== "moyai:listening") return
+          clearTimeout(timer)
+          resolve({ endpoint: `http://127.0.0.1:${message.port}`, headers, child })
+        })
+      })
       ready.catch(() => {})
       return { child, ready }
     })()

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process"
-import { existsSync, renameSync, statSync } from "node:fs"
+import { existsSync, readFileSync, renameSync, statSync } from "node:fs"
 import { join } from "node:path"
 
 /**
@@ -11,7 +11,9 @@ import { join } from "node:path"
 export async function build(root, terminal) {
   const output = name => join(root, "packages", name, "dist")
   const runner = join(output("runner"), "index.js")
-  if (!existsSync(join(output("server"), "index.js")) || !existsSync(runner) || !existsSync(join(output("web"), "index.html"))) {
+  // The launcher waits for a runner to report its port, which one built by an older checkout never does.
+  const reportsPort = existsSync(runner) && readFileSync(runner, "utf8").includes("moyai:listening")
+  if (!existsSync(join(output("server"), "index.js")) || !reportsPort || !existsSync(join(output("web"), "index.html"))) {
     console.log("Building Moyai (first run only)...")
     execFileSync("npm", ["run", "build"], { cwd: root, stdio: "inherit" })
   }

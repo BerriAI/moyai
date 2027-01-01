@@ -3,6 +3,7 @@ import { execFile } from "node:child_process"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { lstatSync } from "node:fs"
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
+import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
@@ -1476,6 +1477,8 @@ if (isMain) {
   enforceSudoPolicy()
   initRunnerTelemetry()
   const port = Number(process.env.PORT ?? 8788)
+  // Agents inherit this environment, and an app one of them starts would listen on a random port too.
+  if (port === 0) delete process.env.PORT
   const host = process.env.HOST ?? "0.0.0.0"
   const app = createRunnerApp()
   for (const sig of ["SIGTERM", "SIGINT"] as const) {
@@ -1484,6 +1487,9 @@ if (isMain) {
     })
   }
   app.listen({ port, host }).then(() => {
+    const { port } = app.server.address() as AddressInfo
     console.log(`[moyai-runner] listening on http://${host}:${port}`)
+    // The local launcher starts its runners on port 0 and learns the port from this.
+    process.send?.({ type: "moyai:listening", port })
   })
 }
