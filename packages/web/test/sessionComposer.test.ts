@@ -951,15 +951,22 @@ test("history that loads above a reader who scrolled up joins the conversation w
   // The conversation opens on its last event, an answer, before the reader's own messages have loaded.
   await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events.slice(39)).snapshot() })
   assert.deepEqual(shown(), ["Message 40."])
-  // The reader scrolls up. From here only a message they send may bring the view back down.
+  // The page has no layout here, so the view is given one: 2000 tall in a 600 window, resting on the latest message.
   const viewport = container.querySelector<HTMLElement>(".transcript")!
   let jumps = 0
+  let top = 1400
   Object.defineProperties(viewport, {
     scrollHeight: { value: 2000 }, clientHeight: { value: 600 },
     // Going to the latest message sets the full height. Holding the reader's place adds how far their row moved.
-    scrollTop: { get: () => 0, set: (top: number) => { if (top === 2000) jumps++ } },
+    scrollTop: { get: () => top, set: (to: number) => { if (to === 2000) jumps++ } },
   })
-  await act(async () => { viewport.dispatchEvent(new (viewport.ownerDocument.defaultView!.Event)("scroll")) })
+  const scroll = () => act(async () => { viewport.dispatchEvent(new (viewport.ownerDocument.defaultView!.Event)("scroll")) })
+  await scroll()
+  assert.equal(container.querySelector(".jump-to-latest"), null, "resting on the latest message")
+  // The reader scrolls up. A view that did not move and only gained its height would be one that lost or gained
+  // room, which stays on the latest message. From here only a message they send may bring the view back down.
+  top = 800
+  await scroll()
   assert.ok(container.querySelector(".jump-to-latest"), "the reader is away from the latest message")
   await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot() })
   assert.deepEqual(shown(), events.map(event => event.payload.text))
