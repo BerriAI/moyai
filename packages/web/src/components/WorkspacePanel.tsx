@@ -7,7 +7,7 @@ import { errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
 import { EditPreview } from "./SessionActivity"
 import type { SessionTimeline } from "./sessionTimeline"
-import { formatByteSize, parseUnifiedDiff, type FileDiff } from "./diff"
+import { diffBlocks, diffColumns, layOutBlocksWhenIdle, formatByteSize, parseUnifiedDiff, type FileDiff } from "./diff"
 import { tabKey, type ArtifactTab } from "./artifactTabs"
 import "./workspace.css"
 
@@ -83,7 +83,9 @@ function WorkspaceChanges({ session, running, completedTurn }: {
   session: Session; running: boolean; completedTurn?: string
 }) {
   const { id } = session
-  const [repositories, setRepositories] = React.useState<SessionGitRepository[] | "failed">()
+  // Start from the checkouts the details card already read, so the changes load while the list is read again.
+  const [repositories, setRepositories] = React.useState<SessionGitRepository[] | "failed" | undefined>(() => api.knownCheckouts(id))
+  const read = React.useRef(false)
   const [path, setPath] = React.useState("")
   // Results carry the checkout they were read from, so a stale response never renders under another repository.
   const [loaded, setLoaded] = React.useState<{ path: string; files: SessionGitChange[]; truncated: boolean }>()
@@ -97,9 +99,14 @@ function WorkspaceChanges({ session, running, completedTurn }: {
   React.useEffect(() => {
     const controller = new AbortController()
     void api.sessionGit(id, controller.signal)
-      .then(result => { if (!controller.signal.aborted) setRepositories(result.repositories) })
-      // A failed refresh keeps the last known checkouts; only the first load reports the failure.
-      .catch(() => { if (!controller.signal.aborted) setRepositories(current => Array.isArray(current) ? current : "failed") })
+      .then(result => {
+        if (controller.signal.aborted) return
+        read.current = true
+        setRepositories(result.repositories)
+      })
+      // A failed refresh keeps the last known checkouts; only the first load reports the failure. The list Files
+      // started from is not one it has read, so a first load that fails says so and offers Retry.
+      .catch(() => { if (!controller.signal.aborted) setRepositories(current => read.current && Array.isArray(current) ? current : "failed") })
     return () => controller.abort()
     // The checkout list also resolves pull-request state on GitHub, so the 15s poll leaves it alone.
   }, [id, completedTurn, repositories === "failed" ? refreshedAt : 0])
@@ -204,24 +211,37 @@ function ChangedFile({ sessionId, path, change, completedTurn, refreshedAt }: {
 export function DiffView({ diff }: { diff: FileDiff }) {
   if (diff.binary) return <p className="workspace-note">This is a binary file.</p>
   if (!diff.hunks.length) return <p className="workspace-note">No line changes to show. The file may only be renamed or change mode.</p>
+  return <DiffLines diff={diff} />
+}
+
+// A large file has thousands of lines. They are drawn in blocks the browser lays out and paints only near the screen,
+// and the blocks further away are laid out afterwards in quiet moments.
+const DiffLines = React.memo(function DiffLines({ diff }: { diff: FileDiff }) {
+  const lines = React.useRef<HTMLDivElement>(null)
+  React.useEffect(() => layOutBlocksWhenIdle(lines.current!.querySelectorAll(".diff-block")), [diff])
   return (
-    <div className="workspace-diff">
+    <div ref={lines} className="workspace-diff" style={{ "--diff-columns": diffColumns(diff) } as React.CSSProperties}>
+      <div className="diff-width" />
       {diff.hunks.map((hunk, index) => (
         <React.Fragment key={index}>
           <div className="diff-hunk">{hunk.header}</div>
-          {hunk.lines.map((line, lineIndex) => (
-            <div key={lineIndex} className={`diff-line diff-${line.kind}`}>
-              <span className="diff-gutter" aria-hidden>{line.oldLine ?? ""}</span>
-              <span className="diff-gutter" aria-hidden>{line.newLine ?? ""}</span>
-              <span className="diff-sign" aria-hidden>{line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}</span>
-              <span className="diff-text">{line.text}</span>
+          {diffBlocks(hunk.lines).map((block, blockIndex) => (
+            <div key={blockIndex} className="diff-block" style={{ "--diff-lines": block.length } as React.CSSProperties}>
+              {block.map((line, lineIndex) => (
+                <div key={lineIndex} className={`diff-line diff-${line.kind}`}>
+                  <span className="diff-gutter" aria-hidden>{line.oldLine ?? ""}</span>
+                  <span className="diff-gutter" aria-hidden>{line.newLine ?? ""}</span>
+                  <span className="diff-sign" aria-hidden>{line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}</span>
+                  <span className="diff-text">{line.text}</span>
+                </div>
+              ))}
             </div>
           ))}
         </React.Fragment>
       ))}
     </div>
   )
-}
+})
 
 function WorkspaceFiles({ session, completedTurn, onOpenFile }: {
   session: Session; completedTurn?: string; onOpenFile: (file: string) => void

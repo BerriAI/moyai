@@ -13,6 +13,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A closed section shows its count and draws none of its rows. The Archive starts closed, so its rows are first drawn when it is opened.
 - Opening or closing a section (Pinned, Needs you, Working, Recent, Archive), a project, a child or related group, or an automation group by hand is remembered per browser: it holds when the sidebar closes and reopens, when the list remounts, after a reload, and in other tabs. Only choices made by hand are saved, the most recent 300 of them; anything never toggled keeps its default.
 - Opening a session inside a closed project or group reveals it, and a project chosen by the filter reveals its section, for as long as the page stays open. One closed by hand around the open session stays closed until a different session opens inside it. Search results keep their own choice, so a closed Recent cannot hide them.
+- A list update costs time in proportion to the number of sessions, not to its square, and a row's title and times are worked out again only for a session that changed. With no filter applied, the list regroups for a new list, minute, open session or unread update, not each time the page around it renders, such as while a reply streams or a key is typed on Home. A relative time ("4 days ago") is formatted only for a row that is drawn.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
 
@@ -98,7 +99,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Typing does not redraw the conversation, and a streamed reply does not redraw the session list.
 - Reading the session list, the open session, profiles, speech availability or a Slack thread again and getting the same answer redraws nothing. This covers a return to the tab and a window focus.
 - A handler given to the session list, the conversation or the composer acts on the page as it is on screen when it is called, even if that part has not been redrawn since. One held by a page that is hidden acts as when that page was last shown, so a send still waiting there cannot open its session over the page the person moved to.
-- When the open session and its list row both carry a goal, the newer one shows, whichever arrived last. A goal that only the list row carries is taken when the list changes.
+- When the open session and its list row both carry a goal, the newer one shows, whichever arrived last. A goal that only the list row carries is taken when that row changes, not when the list changes elsewhere.
 
 ## First load
 
@@ -107,6 +108,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A page that is still loading shows a status line in its place. The open session stays mounted behind it, and the list of sections in Customizations and Settings stays on screen.
 - Code fetched ahead of need never reloads the page when its download fails. The reload is left to the moment the code is needed.
 - The styles of pages that load later stay in the first stylesheet, in their original order, because pages share rules.
+
+## Session panels
+
+- On a narrow screen a panel (Files, a pull request, an artifact or Computer) covers the chat instead of removing it. Closing the panel shows the transcript where the reader left it, without drawing it again.
+- A long diff draws the lines near the screen first and lays the rest out in quiet moments. Its scrollbars do not move as more of it is drawn, and every line can be found, selected and scrolled to sideways.
+- A pull request’s overview is drawn before its description. The description follows a moment later, or at once when it is opened first.
+- Files asks for a checkout's changes at once when the details card has already read the checkouts, and reads the checkouts again beside it.
+- A Computer poll that finds nothing new does not draw the session again.
 
 ## Navigation
 
