@@ -454,9 +454,10 @@ export function useTalk(options: TalkOptions) {
       // The line is offered with room for the microphone before there is one, so neither the browser's question nor
       // a slow microphone holds up the call. It joins the line when it arrives.
       const line = peer.addTransceiver("audio", { direction: "sendrecv" })
-      // One track after another, so the one asked for last is the one the line ends up sending.
+      // One track after another, so the one asked for last is the one the line ends up sending. A call that has
+      // ended took the microphone off its line, and nothing waiting here puts it back.
       let sent: Promise<unknown> = Promise.resolve()
-      const send = (track: MediaStreamTrack) => (sent = sent.catch(() => {}).then(() => line.sender.replaceTrack(track)))
+      const send = (track: MediaStreamTrack) => (sent = sent.catch(() => {}).then(() => call.current === current ? line.sender.replaceTrack(track) : undefined))
       // The microphone is here but the hold for it is still being made.
       let making = false
       void openMicrophone().catch(() => undefined).then(async mic => {
