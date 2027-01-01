@@ -274,7 +274,7 @@ export class LiteLLMGateway {
     // Never delegate an installation's shared credential to Admin MCP.
     const [adminMcp, imageEligible] = await Promise.all([
       interactive && !mcp && (perUser || (!!user.subject && !this.settings)) && this.adminMcpEnabled(),
-      delegatedTools && this.imageModelEligible(userId, revision, policyModelId ?? ""),
+      delegatedTools && this.imageModelEligible(userId, revision, policyModelId ?? "", connection),
     ])
     let gatewayMcpToken: string | undefined
     if (mcp === "task" || mcp === "owner-task" || mcp === "automation" || mcp === "inherited") {
@@ -332,9 +332,11 @@ export class LiteLLMGateway {
     return fetch(url, { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) })
   }
 
-  private async imageModelEligible(userId: string, revision: string, chat: string): Promise<boolean> {
+  private async imageModelEligible(
+    userId: string, revision: string, chat: string, connection: Awaited<ReturnType<GatewaySettings["current"]>> | undefined,
+  ): Promise<boolean> {
     if (!this.login) return true
-    const key = `${userId}\0${revision}\0${chat}`
+    const key = this.modelCacheKey(connection, userId, revision, chat)
     const cached = this.imageEligibility.get(key)
     if (cached && cached.until > Date.now()) return cached.eligible
     this.imageEligibility.delete(key)
@@ -347,15 +349,22 @@ export class LiteLLMGateway {
     return eligible
   }
 
+  private modelCacheKey(
+    connection: Awaited<ReturnType<GatewaySettings["current"]>> | undefined,
+    userId: string | null | undefined, revision: string | undefined, chat?: string,
+  ) {
+    const credential = connection?.token ?? this.config.litellmApiKey
+    const fingerprint = credential ? createHash("sha256").update(credential).digest("hex") : undefined
+    return JSON.stringify([connection?.url, connection?.revision, fingerprint, userId, revision, chat])
+  }
+
   private async modelMetadata(userId?: string | null, revision?: string, waitForMetadata = true) {
     if (!this.enabled) return new Map<string, ModelCapabilities>()
     const service = userId === null
     if (this.login && !service && (!userId || !revision)) return new Map<string, ModelCapabilities>()
     const connection = await this.settings?.current().catch(() => null)
     if (this.settings && !connection) return new Map<string, ModelCapabilities>()
-    const credential = connection?.token ?? this.config.litellmApiKey
-    const fingerprint = credential ? createHash("sha256").update(credential).digest("hex") : undefined
-    const key = JSON.stringify([connection?.url, connection?.revision, fingerprint, userId, revision])
+    const key = this.modelCacheKey(connection, userId, revision)
     const now = Date.now()
     const timeoutMs = waitForMetadata ? 1000 : 5_000
     const cached = this.metadata.get(key)

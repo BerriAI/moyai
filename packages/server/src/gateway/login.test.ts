@@ -616,7 +616,7 @@ describe("delegated LiteLLM sign-in", () => {
     assert.ok(clean.gatewayApiKey && clean.computerKey && clean.orchestration)
   })
 
-  async function taskMcpFixture(t: TestContext) {
+  async function taskMcpFixture(t: TestContext, hostedImages = false) {
     const sandboxes = new WarmEndpointPoolProvider(["https://runner.example.test"])
     const { app, store, orchestrator, scheduler, close } = await createServer({ config, sandboxes })
     const login = new GatewayLogin(config, store)
@@ -628,6 +628,10 @@ describe("delegated LiteLLM sign-in", () => {
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
       if (url === `${issuer}/mcp`) return Response.json({ result: { content: [] } })
+      if (hostedImages && url === issuer + "/model/info") {
+        return Response.json({ data: [{ model_name: config.defaultModel, model_info: { mode: "responses" } }] })
+      }
+      if (hostedImages && url === issuer + "/v1/models") return Response.json({ data: [{ id: config.defaultModel }] })
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
       const turn: RunnerTurnRequest = JSON.parse(String(init.body))
       await new Promise<void>(finish => turns.set(turn.sessionId, { ...turn, finish }))
@@ -914,6 +918,13 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(orphan.gatewayMcpToken, undefined)
     assert.equal(orphan.delegation, undefined)
     assert.deepEqual(orphan.personalSecrets, {})
+  })
+
+  it("offers hosted image access on an automation's pinned chat model", async t => {
+    const { automate, store } = await taskMcpFixture(t, true)
+    const turn = await automate()
+    assert.equal((await store.getRun(turn.runId))?.modelId, config.defaultModel)
+    assert.equal(Boolean(turn.gatewayImageToken), true)
   })
 
   it("withholds MCP on a session wake and rejects the completed automation's token", async t => {
@@ -1255,26 +1266,31 @@ describe("delegated LiteLLM sign-in", () => {
   })
 
   describe("runner image model eligibility", () => {
-    async function signedInGateway(t: TestContext) {
+    async function signedInGateway(t: TestContext, serviceAccount = false) {
       const store = new MemoryStore()
       const login = new GatewayLogin(config, store)
-      const gateway = new LiteLLMGateway(config, delegated(login, store))
+      const settings = serviceAccount ? new GatewaySettings(config, store) : undefined
+      const gateway = new LiteLLMGateway(config, delegated(login, store), settings)
+      const saveGatewayCredential = (credential: string) => settings?.save({ url: issuer, method: "service-account", token: credential })
+      await saveGatewayCredential("old-test-key")
       const image = "openai/gpt-image-2"
-      let catalog: "empty" | "direct" | "hosted" | "unavailable" = "empty"
+      let catalog: "empty" | "direct" | "edit" | "hosted" | "unavailable" = "empty"
       const lookups: string[] = []
       t.mock.method(globalThis, "fetch", async (url: string) => {
         if (url === issuer + "/token") return Response.json(token)
         const path = new URL(url).pathname
         lookups.push(path)
+        const imageInfo = catalog === "direct" ? { mode: "image_generation" }
+          : catalog === "edit" ? { mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } : undefined
         if (path === "/model/info") {
           if (catalog === "unavailable") return new Response(null, { status: 500 })
           return Response.json({ data: [
             { model_name: "chat", model_info: { mode: catalog === "hosted" ? "responses" : "chat" } },
-            ...(catalog === "direct" ? [{ model_name: image, model_info: { mode: "image_generation" } }] : []),
+            ...(imageInfo ? [{ model_name: image, model_info: imageInfo }] : []),
           ] })
         }
         assert.equal(path, "/v1/models")
-        return Response.json({ data: [{ id: "chat" }, ...(catalog === "direct" ? [{ id: image }] : [])] })
+        return Response.json({ data: [{ id: "chat" }, ...(imageInfo ? [{ id: image, ...imageInfo }] : [])] })
       })
       const { flow, url } = await login.begin()
       const user = await login.identify(await login.finish(flow, new URL(url).searchParams.get("state"), "code"))
@@ -1282,6 +1298,7 @@ describe("delegated LiteLLM sign-in", () => {
         access: async (chat?: string) => Boolean((await gateway.runnerAccess(user.id, "run", "trace", true,
           undefined, undefined, undefined, chat)).gatewayImageToken),
         setCatalog: (value: typeof catalog) => { catalog = value },
+        saveGatewayCredential,
         lookups,
       }
     }
@@ -1301,6 +1318,23 @@ describe("delegated LiteLLM sign-in", () => {
       assert.deepEqual(lookups, ["/model/info", "/v1/models"])
       assert.equal(await access(), true)
       assert.deepEqual(lookups, ["/model/info", "/v1/models"])
+    })
+
+    it("offers image access for an edit-only model without fetching the catalog twice", async t => {
+      const { access, setCatalog, lookups } = await signedInGateway(t)
+      setCatalog("edit")
+      assert.equal(await access(), true)
+      assert.deepEqual(lookups, ["/model/info", "/v1/models"])
+    })
+
+    it("rechecks image eligibility when the service-account credential is replaced", async t => {
+      const { access, lookups, saveGatewayCredential, setCatalog } = await signedInGateway(t, true)
+      assert.equal(await access(), false)
+      setCatalog("direct")
+      assert.equal(await access(), false)
+      await saveGatewayCredential("replacement-test-key")
+      assert.equal(await access(), true)
+      assert.deepEqual(lookups, ["/model/info", "/v1/models", "/model/info", "/v1/models"])
     })
 
     it("offers image access when the pinned chat model supports hosted Responses", async t => {
