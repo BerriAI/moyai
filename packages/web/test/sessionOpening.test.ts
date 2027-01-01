@@ -241,3 +241,13 @@ test("pseudo-elements carry what the reset for every element no longer gives the
   assert.ok(moving.includes(".talk-orb::before"), "finds the moving highlights of the Talk orb")
   for (const selector of moving) assert.ok(still?.selectors.includes(selector), `reduced motion stops ${selector}`)
 })
+
+// Regression for the details card: giving the workspace its position only while the card is open made every tap on
+// the card's button rework the paint of the whole conversation.
+test("opening the details card does not change how the workspace itself is positioned", () => {
+  const details = readFileSync(new URL("../src/components/details.css", import.meta.url), "utf8")
+  assert.match(details, /^\.workspace \{ position: relative; \}$/m, "the workspace is always positioned")
+  for (const css of [details, readFileSync(new URL("../src/mobile.css", import.meta.url), "utf8")]) {
+    for (const [, body] of css.matchAll(/\.workspace\.details-open \{([^}]*)\}/g)) assert.doesNotMatch(body, /\bposition:/)
+  }
+})
