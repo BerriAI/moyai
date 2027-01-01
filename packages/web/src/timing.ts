@@ -124,7 +124,7 @@ export function createTiming(clock: Clock) {
     if (usableAt === undefined || start < usableAt) return "load"
     if (opening && opening.start <= end && (opening.asked || (!opening.again && (opening.loaded === undefined || start - opening.loaded < DRAW_WAIT_MS)))) return "session_open"
     if (pendingMenu !== undefined && pendingMenu <= end) return "menu_open"
-    if (pendingSend !== undefined && pendingSend <= end) return "send"
+    if (pendingSend !== undefined && pendingSend <= end && start - pendingSend <= SEND_WAIT_MS) return "send"
     for (let index = done.length - 1; index >= 0; index--) {
       const entry = done[index]
       if (entry.kind === "slow_input" || entry.kind === "long_task") continue
@@ -141,11 +141,12 @@ export function createTiming(clock: Clock) {
     if (opening === span) opening = undefined
     if (span.first === undefined || span.loaded === undefined || hiddenSince(span.start)) return
     // Every refresh asks for the same address, so the request is picked by when it ran. It is looked up here, after
-    // the conversation is on screen, to keep the lookup out of the time being measured.
-    const request = clock.request?.(sessionPath(span.id, span.cached), span.requested - 5, span.loaded + 5)
+    // the conversation is on screen, to keep the lookup out of the time being measured. A session opened by a link
+    // may have been asked for while the app's script was still downloading, at any time since the page started.
+    const request = clock.request?.(sessionPath(span.id, span.cached), span.from === "load" ? 0 : span.requested - 5, span.loaded + 5)
     keep({
       kind: "session_open", at: whole(span.start), from: span.from, cached: span.cached,
-      request: whole(span.requested - span.start),
+      request: whole((request ? request.start : span.requested) - span.start),
       network: whole(request ? request.end - request.start : span.loaded - span.requested),
       ...(request && { parse: whole(span.loaded - request.end), kb: whole(request.bytes / 1024), wireKb: whole(request.wireBytes / 1024) }),
       first: whole(span.first),
@@ -156,10 +157,18 @@ export function createTiming(clock: Clock) {
   }
 
   return {
-    /** A tap, a key or a step through history. `send` marks one that sends the composer's message. */
-    input(type: Input, at: number, send = false) {
+    /** A tap, a key or a step through history. */
+    input(type: Input, at: number) {
       lastInput = { type, at, used: false }
-      if (send) pendingSend = at
+    },
+
+    /**
+     * A message was accepted for sending. It counts from the tap or the key that sent it. Enter in the composer can
+     * also pick a skill or be refused, so the input alone does not say a message is on its way.
+     */
+    sending() {
+      const now = clock.now()
+      pendingSend = lastInput && lastInput.at > 0 && lastInput.at <= now && now - lastInput.at <= 1000 ? lastInput.at : now
     },
 
     /** The page went to the background or came back from it. */
@@ -182,6 +191,7 @@ export function createTiming(clock: Clock) {
       })
     },
 
+    /** The session list reached the app: timed to the frame after it. A phone draws none of it until the menu opens. */
     sessionsListed(count: number) {
       // Before the list arrives there are none to count, which is not the same as having none.
       if (count || listed) sessions = count
@@ -229,8 +239,11 @@ export function createTiming(clock: Clock) {
       const span = opening
       if (!span || span.id !== id || span.loaded === undefined) return
       if (mounted) {
-        // With nothing to draw, a row that arrives later is a reply and not the session opening.
-        if (!rows || clock.now() - span.loaded > DRAW_WAIT_MS) { opening = undefined; return }
+        // With nothing to draw, a row that arrives later is a reply and not the session opening. Neither is a
+        // conversation drawn after the person did something else: an empty chat shows a welcome and no conversation
+        // until its first message is sent, and a session that loaded behind another tab is drawn on coming back.
+        const acted = lastInput !== undefined && lastInput.at > span.loaded
+        if (!rows || acted || clock.now() - span.loaded > DRAW_WAIT_MS) { opening = undefined; return }
         span.asked = "first"
         clock.afterPaint(at => { span.first = at - span.start })
       }
@@ -251,7 +264,7 @@ export function createTiming(clock: Clock) {
       const start = pendingSend
       pendingSend = undefined
       const waited = start === undefined ? -1 : clock.now() - start
-      if (start === undefined || start <= 0 || waited < 0 || waited > SEND_WAIT_MS) return
+      if (start === undefined || waited > SEND_WAIT_MS) return
       clock.afterPaint(at => {
         if (hiddenSince(start)) return
         keep({ kind: "send", at: whole(start), ms: whole(at - start) })
@@ -299,6 +312,8 @@ export interface Device {
   unmeasured: string[]
 }
 
+const SLOW_INPUTS = "slow inputs", LONG_TASKS = "long tasks"
+
 const doingWords: Record<Doing, string> = {
   load: "while loading", session_open: "while opening a session", menu_open: "while opening the menu", send: "while sending",
   typing: "while typing", tap: "after a tap", back: "after going back", idle: "with no input",
@@ -314,10 +329,15 @@ export function timingReport({ load, sessions, worstInput, slowInputs, longTasks
   if (device.unmeasured.length) lines.push(`Not measured by this browser: ${device.unmeasured.join(", ")}`)
   const loaded = [
     load.paint !== undefined && `first paint ${load.paint} ms`, load.content !== undefined && `content ${load.content} ms`,
-    load.usable !== undefined && `usable ${load.usable} ms`, load.list !== undefined && `session list ${load.list} ms`,
+    load.usable !== undefined && `usable ${load.usable} ms`, load.list !== undefined && `sessions loaded ${load.list} ms`,
   ].filter(Boolean)
   lines.push(loaded.length ? `Load: ${loaded.join(", ")}` : "Load: not measured")
-  lines.push(`Slowest input ${worstInput ? `${worstInput} ms` : `under ${SLOW_MS} ms`}. Over ${SLOW_MS} ms: ${slowInputs} inputs, ${longTasks} long tasks${worstTask ? `, longest ${worstTask} ms` : ""}.`)
+  // A browser that cannot measure inputs or tasks has none to report, which must not read as having had none.
+  const inputs = !device.unmeasured.includes(SLOW_INPUTS), tasks = !device.unmeasured.includes(LONG_TASKS)
+  if (inputs) lines.push(`Slowest input ${worstInput ? `${worstInput} ms` : `under ${SLOW_MS} ms`}.`)
+  if (inputs || tasks) lines.push(`Over ${SLOW_MS} ms: ${[
+    inputs && `${slowInputs} inputs`, tasks && `${longTasks} long tasks${worstTask ? `, longest ${worstTask} ms` : ""}`,
+  ].filter(Boolean).join(", ")}.`)
   if (entries.length) lines.push("")
   for (const entry of entries) {
     const at = `+${(entry.at / 1000).toFixed(1)}s`
@@ -394,21 +414,16 @@ export function startTiming(): void {
   if (document.visibilityState === "hidden") timing.visibilityChanged()
   document.addEventListener("visibilitychange", () => timing.visibilityChanged())
   const passive = { capture: true, passive: true }
-  document.addEventListener("click", event => {
-    timing.input("tap", event.timeStamp, event.target instanceof Element && Boolean(event.target.closest(".composer-send")))
-  }, passive)
-  document.addEventListener("keydown", event => {
-    timing.input("key", event.timeStamp, event.key === "Enter" && !event.shiftKey && !event.isComposing
-      && event.target instanceof Element && Boolean(event.target.closest(".composer")))
-  }, passive)
+  document.addEventListener("click", event => timing.input("tap", event.timeStamp), passive)
+  document.addEventListener("keydown", event => timing.input("key", event.timeStamp), passive)
   window.addEventListener("popstate", event => timing.input("back", event.timeStamp))
   try {
     // The browser stops timing requests once it holds 250 of them. Nothing else here reads them, so they make room.
     performance.addEventListener("resourcetimingbufferfull", () => performance.clearResourceTimings())
   } catch { /* Without it the request sizes stop being filled in, and the timings go on. */ }
   observe("paint", "first paint", { buffered: true }, entry => timing.paint(entry.name, entry.startTime))
-  observe("longtask", "long tasks", { buffered: true }, entry => timing.longTask(entry.startTime, entry.duration))
-  observe("event", "slow inputs", { buffered: true, durationThreshold: SLOW_MS } as PerformanceObserverInit, entry => {
+  observe("longtask", LONG_TASKS, { buffered: true }, entry => timing.longTask(entry.startTime, entry.duration))
+  observe("event", SLOW_INPUTS, { buffered: true, durationThreshold: SLOW_MS } as PerformanceObserverInit, entry => {
     const id = (entry as PerformanceEntry & { interactionId?: number }).interactionId
     // Hovering and scrolling also report here. Only a tap or a key is an input someone waits on.
     if (id || (id === undefined && /^(click|keydown)$/.test(entry.name))) timing.slowInput(id ?? 0, entry.name, entry.startTime, entry.duration)
@@ -469,5 +484,5 @@ export function useTranscriptTiming(sessionId: string, rows: number, skipped: nu
 export function useShellTiming(menuOpen: boolean, sessions: number): void {
   React.useLayoutEffect(() => { timing.shellDrawn() }, [])
   React.useLayoutEffect(() => { if (menuOpen) timing.menuOpened() }, [menuOpen])
-  React.useEffect(() => { timing.sessionsListed(sessions) }, [sessions])
+  React.useLayoutEffect(() => { timing.sessionsListed(sessions) }, [sessions])
 }

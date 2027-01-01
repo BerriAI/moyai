@@ -25,10 +25,11 @@ function page() {
       requests.set(path, [...requests.get(path) ?? [], { start, end, bytes, wireBytes }])
     },
     at(time: number) { clock.time = time },
-    /** An input at `time`, which the page hears about no earlier than that. */
+    /** An input at `time`, which the page hears about no earlier than that. `send` when it sends a message. */
     input(type: "tap" | "key" | "back", time: number, send = false) {
       clock.time = Math.max(clock.time, time)
-      timing.input(type, time, send)
+      timing.input(type, time)
+      if (send) timing.sending()
     },
     /** The app's frame is up, so what follows is no longer part of loading. */
     ready() { timing.shellDrawn(); paint(clock.time) },
@@ -54,7 +55,7 @@ test("opening a session from a tap is split into request, network, parse and dra
   paint(3100)
   assert.deepEqual(entries(), [{
     kind: "session_open", at: 1000, from: "tap", cached: false,
-    request: 40, network: 300, parse: 58, first: 900, full: 2100, kb: 2048, wireKb: 300, events: 3000, rows: 400,
+    request: 42, network: 300, parse: 58, first: 900, full: 2100, kb: 2048, wireKb: 300, events: 3000, rows: 400,
   }])
 })
 
@@ -117,7 +118,7 @@ test("a remembered session says so and claims no event count", () => {
   opening.loaded(0)
   timing.transcriptDrawn("a", 30, true, true)
   paint(640)
-  assert.deepEqual(entries(), [{ kind: "session_open", at: 500, from: "back", cached: true, request: 5, network: 34, parse: 5, kb: 2, wireKb: 1, first: 140, full: 140, rows: 30 }])
+  assert.deepEqual(entries(), [{ kind: "session_open", at: 500, from: "back", cached: true, request: 6, network: 34, parse: 5, kb: 2, wireKb: 1, first: 140, full: 140, rows: 30 }])
   // Every refresh asks for the same address, before and after. The request is the one that ran while this opened.
   input("tap", 9000)
   at(9010)
@@ -131,7 +132,7 @@ test("a remembered session says so and claims no event count", () => {
   requested("/api/sessions/b?metadataOnly=true", 9200, 9260, 8192, 1024)
   timing.transcriptDrawn("b", 30, true, false)
   paint(9400)
-  assert.deepEqual(entries()[1], { kind: "session_open", at: 9000, from: "tap", cached: true, request: 10, network: 28, parse: 10, kb: 3, wireKb: 2, first: 100, full: 400, rows: 30 })
+  assert.deepEqual(entries()[1], { kind: "session_open", at: 9000, from: "tap", cached: true, request: 12, network: 28, parse: 10, kb: 3, wireKb: 2, first: 100, full: 400, rows: 30 })
   // When the browser has dropped its timing of the request, the wait for the answer stands in and no size is claimed.
   input("tap", 20_000)
   at(20_010)
@@ -231,9 +232,14 @@ test("loading records first paint, content, the usable frame and the session lis
 
 test("a sent message is timed until it shows, and only for a send from this browser", () => {
   const { timing, at, paint, entries, input } = page()
-  // Someone else's message in a shared session is not a send.
+  // Someone else's message in a shared session is not a send. Neither is Enter picking a skill, or a refused
+  // message: only an accepted one is on its way.
   timing.messageShown()
   paint(100)
+  input("key", 400)
+  at(500)
+  timing.messageShown()
+  paint(600)
   input("key", 1000, true)
   at(1600)
   timing.messageShown()
@@ -250,6 +256,13 @@ test("a sent message is timed until it shows, and only for a send from this brow
   timing.messageShown()
   paint(50_200)
   assert.deepEqual(entries(), [{ kind: "send", at: 1000, ms: 650 }])
+  // A message sent without a tap or a key, by voice, counts from when it was accepted.
+  at(60_000)
+  timing.sending()
+  at(60_200)
+  timing.messageShown()
+  paint(60_250)
+  assert.deepEqual(entries()[1], { kind: "send", at: 60_000, ms: 250 })
 })
 
 test("a long task over 200 ms is kept with what the person was doing", () => {
@@ -279,12 +292,14 @@ test("a long task over 200 ms is kept with what the person was doing", () => {
   timing.longTask(6100, 500)
   input("tap", 7000, true)
   timing.longTask(7400, 260)
+  // A send that never showed stops explaining what is slow.
+  timing.longTask(60_000, 270)
   assert.deepEqual(entries().filter(entry => entry.kind === "long_task").map(entry => [entry.at, entry.ms, entry.doing]), [
     [100, 700, "load"], [1500, 250, "idle"], [2010, 300, "typing"], [3001, 400, "menu_open"], [3100, 210, "menu_open"],
-    [3600, 900, "session_open"], [4300, 220, "session_open"], [6100, 500, "back"], [7400, 260, "send"],
+    [3600, 900, "session_open"], [4300, 220, "session_open"], [6100, 500, "back"], [7400, 260, "send"], [60_000, 270, "idle"],
   ])
   const { longTasks, worstTask } = timing.snapshot()
-  assert.deepEqual([longTasks, worstTask], [9, 900])
+  assert.deepEqual([longTasks, worstTask], [10, 900])
 })
 
 test("the events of one interaction count as one slow input, at its longest", () => {
@@ -379,11 +394,12 @@ test("the report is numbers and fixed words, with nothing that names a session",
   assert.equal(report, [
     "Moyai speed on this device",
     "8 cores, 4 GB memory, 4g, phone layout, 342 sessions",
-    "Load: first paint 400 ms, content 420 ms, usable 900 ms, session list 1500 ms",
-    "Slowest input 1141 ms. Over 200 ms: 1 inputs, 1 long tasks, longest 812 ms.",
+    "Load: first paint 400 ms, content 420 ms, usable 900 ms, sessions loaded 1500 ms",
+    "Slowest input 1141 ms.",
+    "Over 200 ms: 1 inputs, 1 long tasks, longest 812 ms.",
     "",
     "+2.0s open menu 357 ms",
-    "+3.0s open session (tap) first message 1141 ms, all 2310 ms: request 40, network 240, parse 35, draw 826; 1204 KB (180 KB sent); 3000 events; 412 rows",
+    "+3.0s open session (tap) first message 1141 ms, all 2310 ms: request 41, network 240, parse 35, draw 825; 1204 KB (180 KB sent); 3000 events; 412 rows",
     "+3.0s slow input 1141 ms (click) while opening a session",
     "+3.3s long task 812 ms while opening a session",
     "+8.0s send 420 ms",
@@ -391,15 +407,29 @@ test("the report is numbers and fixed words, with nothing that names a session",
   assert.doesNotMatch(report, /sess-private-1/)
 })
 
-test("the report says what a browser could not measure and what was never timed", () => {
+test("the report says what a browser could not measure and claims nothing about it", () => {
   const { timing, at, paint, input } = page()
-  const bare = timingReport(timing.snapshot(), { phone: false, unmeasured: ["long tasks", "slow inputs"] })
-  assert.equal(bare, [
+  // Nothing was slow, which is only worth saying where slowness would have been seen.
+  assert.equal(timingReport(timing.snapshot(), { phone: false, unmeasured: [] }), [
     "Moyai speed on this device",
     "wide layout",
-    "Not measured by this browser: long tasks, slow inputs",
     "Load: not measured",
-    "Slowest input under 200 ms. Over 200 ms: 0 inputs, 0 long tasks.",
+    "Slowest input under 200 ms.",
+    "Over 200 ms: 0 inputs, 0 long tasks.",
+  ].join("\n"))
+  assert.equal(timingReport(timing.snapshot(), { phone: false, unmeasured: ["long tasks"] }), [
+    "Moyai speed on this device",
+    "wide layout",
+    "Not measured by this browser: long tasks",
+    "Load: not measured",
+    "Slowest input under 200 ms.",
+    "Over 200 ms: 0 inputs.",
+  ].join("\n"))
+  assert.equal(timingReport(timing.snapshot(), { phone: false, unmeasured: ["first paint", "long tasks", "slow inputs"] }), [
+    "Moyai speed on this device",
+    "wide layout",
+    "Not measured by this browser: first paint, long tasks, slow inputs",
+    "Load: not measured",
   ].join("\n"))
   input("tap", 100)
   at(110)
@@ -428,7 +458,7 @@ test("timing a session's request passes its answer and its failure through untou
   assert.equal(await answer, detail)
   timing.transcriptDrawn("a/b", 3, true, true)
   paint(150)
-  assert.deepEqual(entries(), [{ kind: "session_open", at: 50, from: "tap", cached: false, request: 10, network: 20, parse: 8, kb: 4, wireKb: 1, first: 100, full: 100, events: 3, rows: 3 }])
+  assert.deepEqual(entries(), [{ kind: "session_open", at: 50, from: "tap", cached: false, request: 12, network: 20, parse: 8, kb: 4, wireKb: 1, first: 100, full: 100, events: 3, rows: 3 }])
   await assert.rejects(load("gone", true), /Not found/)
   timing.transcriptDrawn("gone", 3, true, true)
   paint(400)
@@ -514,6 +544,16 @@ test("a conversation drawn long after its session loaded is not the session open
   timing.messageShown()
   paint(180_450)
   assert.deepEqual(entries(), [{ kind: "send", at: 180_000, ms: 450 }])
+  // However soon the first message is sent, writing it is not the chat opening.
+  input("tap", 181_000)
+  at(181_010)
+  timing.sessionOpening("quick", false).loaded(0)
+  input("key", 183_000, true)
+  at(183_300)
+  timing.transcriptDrawn("quick", 1, true, true)
+  timing.messageShown()
+  paint(183_350)
+  assert.deepEqual(entries().map(entry => entry.kind), ["send", "send"])
   // A session that loaded behind another tab is drawn when the person comes back to it.
   input("tap", 200_000)
   at(200_010)
@@ -521,7 +561,7 @@ test("a conversation drawn long after its session loaded is not the session open
   at(260_000)
   timing.transcriptDrawn("later", 9, true, true)
   paint(260_050)
-  assert.equal(entries().length, 1)
+  assert.deepEqual(entries().map(entry => entry.kind), ["send", "send"])
 })
 
 test("only a session that opens as the page loads counts from the start of the load", () => {
@@ -534,4 +574,20 @@ test("only a session that opens as the page loads counts from the start of the l
   timing.transcriptDrawn("a", 5, true, true)
   paint(40_200)
   assert.deepEqual(entries().map(entry => entry.kind === "session_open" && [entry.at, entry.from, entry.full]), [[40_000, "route", 200]])
+})
+
+test("a session opened by a link finds the request made before the app started", () => {
+  const { timing, at, paint, entries, requested } = page()
+  // The page asks for the session while the app's script is still downloading.
+  requested("/api/sessions/a", 120, 900, 2048 * 1024, 300 * 1024)
+  at(1500)
+  const opening = timing.sessionOpening("a", false)
+  at(1520)
+  opening.loaded(800)
+  timing.transcriptDrawn("a", 90, true, true)
+  paint(2100)
+  assert.deepEqual(entries(), [{
+    kind: "session_open", at: 0, from: "load", cached: false,
+    request: 120, network: 780, parse: 620, kb: 2048, wireKb: 300, first: 2100, full: 2100, events: 800, rows: 90,
+  }])
 })

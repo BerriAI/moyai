@@ -47,7 +47,7 @@ import {
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
 import { appRouteUrl, canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { usePageUsage } from "./pageUsage"
-import { startTiming, timedSessionLoad } from "./timing"
+import { startTiming, timedSessionLoad, timing } from "./timing"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { desktop, readDesktopRequest, UnseenSessions, useDesktopApp } from "./desktop"
@@ -891,6 +891,7 @@ function App({ account, onAccountChange }: {
       await runComposerCommand(command)
       return
     }
+    timing.sending()
     if (!activeSessionId) {
       const options = draftSessionOptions(models, selectedModel, draft, composerDefaults, Boolean(account), modelError, preferenceCatalogStatus)
       await openCreatedSession(() => api.createSession({

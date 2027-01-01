@@ -82,7 +82,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - It also lists each input and each task that held the page for more than 200 ms, with what the person was doing.
 - The most recent 40 things the person did and the most recent 40 slow inputs and tasks stay in the page's memory. Nothing is sent anywhere.
 - A timing holds numbers and fixed words only: no message text, titles, names, emails or ids.
-- A timing that spans the page being in the background is dropped. What a browser cannot measure is listed as not measured, never shown as zero.
+- A timing that spans the page being in the background is dropped. What a browser cannot measure is listed as not measured and left out, never shown as zero.
 - Asking for the open session again, as switching tabs does, is not counted as opening it.
 
 ## Navigation
