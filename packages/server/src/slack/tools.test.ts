@@ -2788,7 +2788,7 @@ test("a turn in a session that started in Slack is told how a file reaches the r
   const run = (await store.getRun(runId))!
   const { source } = (await store.turnStart(sessionId, runId))!
   // Every reply delivered to the conversation, including a goal check with no Slack tools.
-  assert.match(workspaceReply(source)!.instructions, /A file is in this conversation only when a send_file result confirms it was posted to Slack\. attach_file shows a file only in the Moyai web chat and returns a link to it: .* put that link in your reply\. Never call a file attached without one of the two\./)
+  assert.match(workspaceReply(source)!.instructions, /A file is in this conversation only when a send_file result confirms it was posted here\. attach_file shows a file only in the Moyai web chat and returns a link to it: .* put that link in your reply\. Never call a file attached without one of the two\./)
   // A goal check or web follow-up that runs as a private chat, while the requester reads in Slack.
   const web = await tools.forTurn(session, { ...run, initiatorSource: "web" }, { ...actor, interactive: true }, undefined)
   assert.match(web!.instructions, /private Moyai chat/)
