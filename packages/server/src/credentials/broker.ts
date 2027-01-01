@@ -30,6 +30,8 @@ export class CredentialBroker {
   /** Where a credential is attached to a turn. Slack's workspace grant is the built-in one. */
   readonly hooks = new CredentialHooks()
   private readonly box: SecretBox
+  /** Runs this process knows to hold sealed hook secrets, from sealing them or from reading them back on a resume. */
+  private readonly sealed = new Set<string>()
 
   constructor(private readonly config: AppConfig, private readonly store: Store, github: GitHubAccess, gateway: LiteLLMGateway,
     workspaceTools?: WorkspaceTools, providers?: GitProviderRegistry) {
@@ -62,12 +64,14 @@ export class CredentialBroker {
     // Nothing is saved for a turn another part of the request has already failed: turnEnded has run by then.
     await this.store.updateGatewayGrant(key, async (raw, store) => (await store.getRun(run.id))?.finishedAt ? null
       : this.box.seal(key, [...new Set([...this.box.open<string[]>(key, raw) ?? [], ...values])]))
+    this.sealed.add(run.id)
     return { instructions: "", ...workspace, secrets }
   }
 
   /** Drops the turn's saved hook secrets once its end is committed. A run ended by a restart drops them where it is ended. */
   turnEnded(store: Store, run: Run) {
-    if (!this.hooks.external) return
+    // A turn resumed here may hold values a hook sealed in another process, with no such hook registered in this one.
+    if (!this.sealed.delete(run.id) && !this.hooks.external) return
     const key = turnSecretsKey(run.id)
     store.afterCommit(() => void this.store.updateGatewayGrant(key, async () => null).catch(() => {}))
   }
@@ -83,8 +87,10 @@ export class CredentialBroker {
     const session = await this.store.getSession(run.sessionId)
     const bot = session?.botId ? await this.store.getBot(session.botId) : null
     const key = turnSecretsKey(run.id)
+    const hooked = this.box.open<string[]>(key, await this.store.getGatewayGrant(key)) ?? []
+    if (hooked.length) this.sealed.add(run.id)
     return [
-      ...(this.box.open<string[]>(key, await this.store.getGatewayGrant(key)) ?? []),
+      ...hooked,
       ...(userId ? Object.values(await this.personalSecrets.read(userId)) : []),
       ...(bot && bot.ownerId === run.initiatorUserId ? Object.values(await this.botSecrets.read(bot.id)) : []),
     ]
@@ -115,6 +121,9 @@ export class CredentialBroker {
         gatewayImageToken: gateway.gatewayImageToken, gatewayScriptToken: gateway.gatewayScriptToken,
         gatewayMcpToken, skills: gateway.skills,
       },
+      // Stream chunks are dropped for a turn that holds any personal secret, and for one that held a hook's secret
+      // earlier in the same run: a request rebuilt without it can still meet the earlier value, split across chunks.
+      hasPersonalSecrets: Object.keys(personalSecrets).length > 0 || this.sealed.has(run.id),
       workspaceFiles: repositories.workspaceFiles,
       env,
       // Both values of a shared name: the workspace may still hold the other from an earlier turn.
