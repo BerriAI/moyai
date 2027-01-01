@@ -147,6 +147,66 @@ function parsedOnce(key: string, size: number, parse: () => React.ReactNode) {
   return entry.tree
 }
 
+// A browser compiles the parser as it runs, so the first replies after a page load parse several times slower
+// than later ones. These samples use what replies use, one construct each so that no single parse is long.
+const WARM_SAMPLES = [
+  "Plain words.",
+  "Some **strong** and *emphasis*.",
+  "## A heading with `code`",
+  "A [link](https://example.com/a?b=c) and ~~struck~~ text.",
+  "See https://example.com/path and www.example.com for more.",
+  "- one\n- two",
+  "1. First step\n2. Second step\n   - A nested point\n   - [x] A finished task",
+  "> A quoted line",
+  "```ts\nexport const answer: number = 42\n```",
+  "| Name | Value |\n| --- | ---: |\n| one | 1 |",
+  "Ask <@U123ABC> in <#C123ABC|general>.\n\n![image](/workspace/a.png)\n\n---",
+]
+const WARM_SAMPLE = WARM_SAMPLES.join("\n\n")
+/** How much sample text brings the parser up to speed, in characters. More adds little. */
+const WARM_CHARACTERS = 8_000
+/** How long after a touch, a key or a scroll the page counts as in use, in milliseconds. */
+const WARM_QUIET = 1000
+
+/**
+ * Parses samples one step at a time, so the first conversation opened does not wait for the parser to be compiled.
+ * `idle` runs a step once the page has nothing else to do, and a step parses nothing while the reader is `interacting`.
+ */
+export function warmParser(idle: (step: () => void) => void, interacting: () => boolean,
+  parse = (text: string) => { ReactMarkdown({ remarkPlugins: replyPlugins, components: primitives, children: text }) }) {
+  let steps = 0
+  let parsed = 0
+  const step = () => {
+    if (!interacting()) {
+      // Each construct alone first: the very first parses are the slowest.
+      const text = WARM_SAMPLES[steps++] ?? WARM_SAMPLE
+      parse(text)
+      parsed += text.length
+    }
+    if (parsed < WARM_CHARACTERS) idle(step)
+  }
+  idle(step)
+}
+
+type Page = Pick<Window, "addEventListener" | "setTimeout" | "performance" | "document"> & { requestIdleCallback?: (step: () => void) => unknown }
+/** Warms the parser up once the page has loaded, in its idle time and never while it is in use. */
+export function warmParserWhenIdle(page: Page, parse?: (text: string) => void) {
+  let used = -Infinity
+  for (const type of ["pointerdown", "touchstart", "touchmove", "keydown", "wheel", "scroll"]) {
+    page.addEventListener(type, () => { used = page.performance.now() }, { capture: true, passive: true })
+  }
+  const interacting = () => page.performance.now() - used < WARM_QUIET
+  const idle = (step: () => void) => {
+    if (interacting()) page.setTimeout(() => idle(step), WARM_QUIET)
+    else if (page.requestIdleCallback) page.requestIdleCallback(step)
+    // Safari has no idle callback.
+    else page.setTimeout(step, 50)
+  }
+  const start = () => warmParser(idle, interacting, parse)
+  if (page.document.readyState === "complete") start()
+  else page.addEventListener("load", start, { once: true })
+}
+
 /**
  * Shared Markdown renderer: GFM (tables, task lists, strikethrough,
  * autolinks) plus the primitives above. `breaks` treats single newlines as
