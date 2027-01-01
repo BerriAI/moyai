@@ -60,3 +60,18 @@ test("a plugin adds a settings section: it is listed, has an address and shows i
   }
   assert.deepEqual(parseAppRoute("/settings/audit"), { tab: "settings", section: "profile" })
 })
+
+test("a plugin's section owns its address, ahead of a former one, and an id that needs encoding keeps its address", () => {
+  assert.deepEqual(parseAppRoute("/settings/teams"), { tab: "settings", section: "people-and-access", peopleTab: "teams" })
+  const removals = ["teams", "audit/log"].map(id => settingsSection.register({ id, label: id, icon: FileText, component: () => null }))
+  try {
+    assert.deepEqual(parseAppRoute("/settings/teams"), { tab: "settings", section: "teams" })
+    assert.equal(appRouteUrl({ tab: "settings", section: "audit/log" }), "/settings/audit%2Flog")
+    assert.deepEqual(parseAppRoute("/settings/audit%2Flog"), { tab: "settings", section: "audit/log" })
+    // Built-in sections keep their own parsing.
+    assert.deepEqual(parseAppRoute("/settings/connections", "?provider=github&view=account"), { tab: "settings", section: "connections", provider: "github" })
+  } finally {
+    for (const remove of removals) remove()
+  }
+  assert.deepEqual(parseAppRoute("/settings/teams"), { tab: "settings", section: "people-and-access", peopleTab: "teams" })
+})

@@ -96,6 +96,10 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
     case "sessions": return { tab: page, sessionId: decodeSegment(segment)?.trim() || null }
     case "settings": {
       const segmentValue = decodeSegment(segment)
+      // A section a plugin added owns its address, ahead of the former addresses below.
+      if (segmentValue && !settingsSections.some(value => value === segmentValue) && settingsSection.get(segmentValue)) {
+        return { tab: page, section: segmentValue }
+      }
       if (segmentValue === "knowledge") return { tab: "customizations", section: "knowledge", q }
       if (segmentValue === "automation-triggers") return defaultRoute("automations")
       if (isOnePasswordLocator(segmentValue) || (
@@ -121,8 +125,7 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
         : segmentValue === "cloud-access" || segmentValue === "telemetry" ? "security-privacy"
         : segmentValue === "runtime" || segmentValue === "sandboxes" ? "session-execution"
         : segmentValue
-      const section = settingsSections.find(value => value === requested)
-        ?? (requested && settingsSection.get(requested)?.id) ?? "profile"
+      const section = settingsSections.find(value => value === requested) ?? "profile"
       return { tab: page, section }
     }
     case "automations": return { tab: page, automationId: decodeSegment(segment), q }
@@ -176,7 +179,7 @@ export function appRouteUrl(
   switch (route.tab) {
     case "sessions": path = route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/"; break
     case "settings":
-      if (route.section !== "profile") path += "/" + route.section
+      if (route.section !== "profile") path += "/" + encodeURIComponent(route.section)
       if (route.section === "connections" && route.provider) {
         params.set("provider", route.provider)
         params.set("view", route.workspace || route.provider === "onepassword" ? "workspace" : "account")
