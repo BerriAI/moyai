@@ -53,8 +53,8 @@ async function tab(t: TestContext) {
   const mount = async (...given: [call?: Talk, speech?: Speech]) => {
     const [call, speech = fresh] = given.length ? given : [talk()]
     const { useTalkInvite } = page
-    function Home({ talk, speech }: { talk?: Talk; speech: Speech }) {
-      return React.createElement("main", null, useTalkInvite(talk, speech))
+    function Home({ talk, speech, accountId }: { talk?: Talk; speech: Speech; accountId?: string }) {
+      return React.createElement("main", null, useTalkInvite(talk, speech, accountId))
     }
     const container = window.document.body.appendChild(window.document.createElement("div"))
     const root = createRoot(container)
@@ -65,7 +65,8 @@ async function tab(t: TestContext) {
       container.remove()
     }
     mounted.push(unmount)
-    const render = (call: Talk | undefined, speech: Speech = fresh) => act(() => root.render(React.createElement(Home, { talk: call, speech })))
+    const render = (call: Talk | undefined, speech: Speech = fresh, accountId?: string) =>
+      act(() => root.render(React.createElement(Home, { talk: call, speech, accountId })))
     await render(call, speech)
     const invite = () => container.querySelector(".talk-invite")
     // A yes or no, so a failure says which was expected without printing the page.
@@ -245,4 +246,25 @@ test("a browser that keeps nothing for the visit still shows the invite, and kee
     assert.equal(called.shown(), false)
     assert.equal((await mount()).shown(), false)
   }
+})
+
+test("what one person closed is still offered to the next person who signs in on the same tab", async t => {
+  const { mount, reload, talk, window } = await tab(t)
+  const home = await mount()
+  await home.render(talk(), fresh, "ada")
+  await home.click("close")
+  assert.equal(home.shown(), false)
+  assert.equal(window.sessionStorage.getItem(`${hiddenKey}:ada`), "1")
+  // Ada signs out and Sam signs in without the page loading again.
+  await home.render(talk(), fresh, "sam")
+  assert.equal(home.shown(), true)
+  await home.render(talk(), fresh, "ada")
+  assert.equal(home.shown(), false)
+  // The same holds after a reload, when only the browser's storage remembers.
+  await reload()
+  const again = await mount()
+  await again.render(talk(), fresh, "ada")
+  assert.equal(again.shown(), false)
+  await again.render(talk(), fresh, "sam")
+  assert.equal(again.shown(), true)
 })

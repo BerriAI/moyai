@@ -291,6 +291,18 @@ it("still answers the call when it cannot be remembered", async t => {
   assert.equal((await speech()).talkUsed, false)
 })
 
+it("does not hold a call up for a database that is slow to remember it", async t => {
+  // The write never settles, as when the database has stalled.
+  const initSetting = t.mock.fn<Store["initSetting"]>(() => new Promise(() => {}))
+  const { talk } = await setup(t, { store: { initSetting } })
+  const started = Date.now()
+  const response = await talk()
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.json(), { sdp: "v=0 answer" })
+  assert.equal(initSetting.mock.callCount(), 1)
+  assert.ok(Date.now() - started < 5000)
+})
+
 it("still answers the call when the person cannot be looked up, and invites nobody it cannot read about", async t => {
   const away = async () => { throw new Error("The database is away.") }
   const lookup = await setup(t, { store: { getUser: away } })

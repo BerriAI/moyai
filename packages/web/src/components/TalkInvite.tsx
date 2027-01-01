@@ -5,23 +5,26 @@ import type { Talk } from "./Talk"
 import "./talk-invite.css"
 
 const hiddenKey = "moyai-talk-invite-hidden"
-// Kept for the visit, so closing it is not undone by a reload. Whether Talk was ever used is the server's to say.
-let closed = false
-const readHidden = () => {
-  try { return closed || sessionStorage.getItem(hiddenKey) === "1" } catch { return closed }
+// Kept for the visit and for the person who closed it, so a reload does not undo it and whoever signs in next in this
+// tab is still invited. Whether Talk was ever used is the server's to say.
+const closed = new Set<string>()
+const keyFor = (accountId: string) => accountId ? `${hiddenKey}:${accountId}` : hiddenKey
+const readHidden = (accountId: string) => {
+  try { return closed.has(accountId) || sessionStorage.getItem(keyFor(accountId)) === "1" } catch { return closed.has(accountId) }
 }
 
 /**
  * Tells someone who has never started a call that they can talk to Moyai, at the top of Home. It is offered only
  * where Talk works and only until their first call starts. After that the server never offers it to them again.
  */
-export function useTalkInvite(talk: Talk | undefined, speech: Speech) {
-  const [hidden, setHidden] = React.useState(readHidden)
+export function useTalkInvite(talk: Talk | undefined, speech: Speech, accountId = "") {
+  const [closes, setCloses] = React.useState(0)
+  const hidden = React.useMemo(() => readHidden(accountId), [accountId, closes])
   const hide = React.useCallback(() => {
-    closed = true
-    setHidden(true)
-    try { sessionStorage.setItem(hiddenKey, "1") } catch { /* It stays closed until the page is reloaded. */ }
-  }, [])
+    closed.add(accountId)
+    setCloses(count => count + 1)
+    try { sessionStorage.setItem(keyFor(accountId), "1") } catch { /* It stays closed until the page is reloaded. */ }
+  }, [accountId])
   // A call that connected, from anywhere, means they have found Talk. One that failed to start brings the invitation back.
   const on = talk?.on
   const live = Boolean(on) && talk?.phase !== "connecting"

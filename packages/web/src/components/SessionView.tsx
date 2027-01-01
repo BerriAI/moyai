@@ -105,6 +105,8 @@ interface SessionViewProps {
   yoloAllowed?: boolean
   /** The voice call for this page, when this session can be spoken with. */
   talk?: Talk
+  /** The signed-in person, so what they closed for this visit is not closed for the next person in this tab. */
+  accountId?: string
   /** Whether the gateway serves each kind of speech. Undefined until known, and then the control stays hidden. */
   speech?: Speech
   /** This person may change the gateway's settings, including the speech models. */
@@ -207,7 +209,7 @@ export function SessionView({
   activeRunId = null,
   queuesFollowUps,
   yoloAllowed = true,
-  talk: call, speech = {},
+  talk: call, speech = {}, accountId,
   followUpRuns,
   runningRunId,
   compactionStartedAt,
@@ -455,7 +457,7 @@ export function SessionView({
   const talk = speech.talk === undefined && !call?.on ? undefined : call
   const [missing, setMissing] = React.useState<"talk" | "dictation" | null>(null)
   const talkButton = talk && <TalkButton talk={talk} onUnavailable={speech.talk || talk.on ? undefined : () => setMissing("talk")} />
-  const talkInvite = useTalkInvite(talk, speech)
+  const talkInvite = useTalkInvite(talk, speech, accountId)
 
   // The words always go into the composer first, after whatever is there. Stop leaves them to edit. Send then sends
   // them, and a send that fails finds them still in the composer, as a typed one would.

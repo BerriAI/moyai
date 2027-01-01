@@ -16,9 +16,9 @@
 .talk-invite-close { flex: none; display: grid; place-items: center; width: 28px; height: 28px; margin-left: -4px; border-radius: 50%; color: var(--ui-muted); }
 .talk-invite-close:hover { background: var(--ui-hover); color: var(--ui-foreground); }
 
-/* A narrow Home has room for the first sentence only. */
+/* A narrow Home has room for the first sentence only. The second stays for screen readers. */
 @container home (max-width: 860px) {
-  .talk-invite p span { display: none; }
+  .talk-invite p span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
 
 @media (min-width: 721px) {
