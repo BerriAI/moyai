@@ -117,3 +117,35 @@ it("reports an interrupted turn and a failed one to after hooks, and a throwing 
     { status: "failed", text: "Internal error: model overloaded" },
   ])
 })
+
+it("cancels, and never picks allow always, when the harness offers no one-time allow", async () => {
+  const { fake, moyai, run } = setup([{
+    steps: [{
+      requestPermission: {
+        toolCall: { toolCallId: "call-1", title: "Run npm test" },
+        options: [{ optionId: "always", name: "Always allow", kind: "allow_always" }],
+      },
+    }],
+  }])
+  moyai.before("tool", () => {})
+
+  await collect(run("go"))
+
+  assert.deepEqual(fake.requests().find(request => request.method === "permission")?.params, { outcome: { outcome: "cancelled" } })
+})
+
+it("tells after hooks what was asked even when a before hook edits the turn in place, and reports a cancelled turn as interrupted", async () => {
+  const { fake, moyai, run } = setup([{ steps: ["stopping"], stopReason: "cancelled" }])
+  const ended: TurnPayload[] = []
+  moyai.before("turn", turn => { turn.prompt = "rewritten"; turn.model = "other" })
+  moyai.after("turn", turn => { ended.push(turn) })
+
+  await collect(run("original"))
+
+  const sent = fake.requests().find(request => request.method === "session/prompt")?.params as { prompt: unknown }
+  assert.deepEqual(sent.prompt, [{ type: "text", text: "rewritten" }])
+  assert.deepEqual(ended, [{
+    harness: "fake", model: "test-model", workspace, prompt: "original",
+    result: { status: "interrupted", text: "stopping" },
+  }])
+})
