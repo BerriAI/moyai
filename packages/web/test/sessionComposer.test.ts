@@ -3146,7 +3146,7 @@ test("Settings Profile shows what this browser timed, ready to copy, and says no
   // Nothing has been timed in this page, and a browser that cannot measure something says so.
   assert.match(report, /^Moyai speed on this device\n/)
   assert.match(report, /\nLoad: not measured\n/)
-  assert.match(report, /\nSlowest input under 200 ms\. Over 200 ms: 0 inputs, 0 long tasks\.$/)
+  assert.match(report, /\nSlowest input under 200 ms\.\nOver 200 ms: 0 inputs, 0 long tasks\.$/)
   assert.doesNotMatch(report, /alex/i)
   assert.ok(section.querySelector('button[aria-label="Copy speed report"]'))
 
