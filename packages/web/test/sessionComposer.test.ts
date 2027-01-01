@@ -1314,12 +1314,18 @@ test("a reader who scrolls up between two steps of history keeps their place, an
   await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
   assert.equal(fromEnd(), 0)
   assert.equal(host.querySelector(".jump-to-latest"), null)
+  // A reader who moves up even a little while the view loses room is reading, and is not put back.
+  room = 520
+  view().scrollTop -= 20
+  await act(async () => { for (const notify of observers) notify() })
+  assert.equal(fromEnd(), 116)
+  assert.ok(host.querySelector(".jump-to-latest"))
   // A reader who has scrolled up is left where they are when the view loses room.
   view().scrollTop -= 500
   await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
-  room = 560
+  room = 480
   await act(async () => { for (const notify of observers) notify() })
-  assert.equal(fromEnd(), 556)
+  assert.equal(fromEnd(), 656)
   assert.ok(host.querySelector(".jump-to-latest"))
   await act(async () => root.unmount())
 })

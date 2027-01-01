@@ -492,8 +492,9 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     const { top, height } = seen.current
     // A hidden conversation has no height, and reads as resting at the end wherever the reader left it.
     if (!node.clientHeight || node.scrollTop === top && node.clientHeight === height) return false
-    // Losing or gaining room moves the view by no more than the room itself. Further than that is the reader.
-    if (follow.current && Math.abs(node.scrollTop - top) <= Math.abs(node.clientHeight - height)) {
+    // Losing or gaining room never moves the view up short of the end, and moves it down by no more than the room
+    // itself. Anything else is the reader, even a small move up while the keyboard opens.
+    if (follow.current && node.scrollTop >= top - 1 && node.scrollTop - top <= Math.abs(node.clientHeight - height)) {
       jump()
       return false
     }
