@@ -676,6 +676,18 @@ it("tells news that arrived while the hold was deciding, once it has", async t =
   assert.equal(asked(), 1)
 })
 
+it("does not make news wait for an answer to words a muted hold never sent", async t => {
+  const page = await scene(t, { hold: true, approval: true })
+  await page.tap()
+  await page.step(() => page.asked[0].give(new FakeStream()))
+  const [peer] = page.peers, [hold] = page.holds
+  await page.mute()
+  await page.step(() => page.posts[0].answer())
+  await page.open(peer)
+  await page.step(() => hold.say({ spoke: true }))
+  assert.equal(peer.channel.sent.filter(message => message.type === "response.create").length, 1)
+})
+
 it("tells waiting news after a quarter of a second when the hold does not answer", async t => {
   const { page, hold, asked } = await holdingWithNews(t)
   await page.wait(249)

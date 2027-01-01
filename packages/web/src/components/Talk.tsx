@@ -485,6 +485,8 @@ export function useTalk(options: TalkOptions) {
           void kept.live.then(async () => {
             if (call.current !== current || current.hold !== kept) return
             await send(track)
+            // The call may have ended while the track was changing, and another begun.
+            if (call.current !== current || current.hold !== kept) return
             try { kept.close() } catch {}
             current.hold = undefined
             setState(now => ({ ...now, kept: false }))
@@ -555,7 +557,8 @@ export function useTalk(options: TalkOptions) {
         // A hold that was closed meanwhile cannot say, and counts as nobody having spoken.
         void sent.catch(() => {}).then(() => Promise.race([hold.release(), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 250))])).catch(() => false).then(spoke => {
           if (call.current !== current) return
-          if (spoke) {
+          // What a muted hold kept was not sent, so there is nothing for the model to answer.
+          if (spoke && !current.muted) {
             // The news waits for the answer to what they said, as it does for any reply. The wait is counted from
             // the last of their words, which the hold is still sending. If no answer starts, it is said anyway.
             current.unanswered = true
