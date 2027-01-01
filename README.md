@@ -146,6 +146,8 @@ charts/
 
 See [VISION.md](VISION.md) for the design philosophy: let the model and harness do the heavy lifting, add only what they cannot do for themselves.
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the target layout: a thin `@moyai/core`, a `@moyai/durable` server, and everything else as an app or plugin. The packages above are what is in the repo today.
+
 ---
 
 ## Documentation
