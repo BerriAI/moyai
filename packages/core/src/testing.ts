@@ -24,7 +24,7 @@ export interface FakeTurn {
 
 /** What the fake harness was asked, in order. */
 export interface FakeRequest {
-  method: "launch" | "initialize" | "session/new" | "session/load" | "session/set_config_option" | "session/set_model" | "session/prompt" | "permission"
+  method: "launch" | "initialize" | "session/new" | "session/load" | "session/set_config_option" | "session/set_model" | "session/prompt" | "session/cancel" | "permission"
   params: unknown
 }
 
