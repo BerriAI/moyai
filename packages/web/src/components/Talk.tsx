@@ -40,7 +40,11 @@ interface Call {
   saving: Promise<unknown>
   /** Requests on their way to the agent. On Home one of them starts the session that keeps the call. */
   flying: number
+  /** Something that was said could not be saved. Said once the call is over. */
+  lost?: boolean
 }
+
+const LOST = "What was said in this call could not be saved."
 
 // How many turns one request carries: well under what a closing page is allowed to send.
 const BATCH = 50
@@ -78,7 +82,7 @@ interface TalkOptions {
   /**
    * Resolves once the session shows the request running or queued, so `busy` takes over without a gap.
    * `said` is what the call said on Home before this request, for the session it starts to open with. It resolves
-   * with that session, or with nothing when the request went to the session already open.
+   * with the session the request went to, or with nothing when no message was written, as for a command.
    */
   onSend: (message: string, said: TalkTurn[]) => Promise<string | undefined>
   /** Keeps a call that ended on Home without starting a session, as a session of its own. Resolves with that session. */
@@ -103,6 +107,8 @@ export function useTalk(options: TalkOptions) {
   const orb = React.useRef<HTMLSpanElement>(null)
   const latest = React.useRef(options)
   latest.current = options
+  // Hangs up a call that was ended and is still waiting for the person's last words to be written down.
+  const leaving = React.useRef<((now: boolean) => void) | null>(null)
   // The turns of the call that is up. They are kept as they are said, and read back only once it is over.
   const said = React.useRef(new Set<string>())
 
@@ -165,7 +171,10 @@ export function useTalk(options: TalkOptions) {
   }
 
   // Said when what a call said could not be kept, once the call is over.
-  const lost = () => setState(now => now.phase === "off" && !now.error ? { ...now, error: "What was said in this call could not be saved." } : now)
+  const lost = (current: Call) => {
+    current.lost = true
+    if (call.current !== current) setState(now => now.phase === "off" && !now.error ? { ...now, error: LOST } : now)
+  }
   const later = () => new Promise(resolve => setTimeout(resolve, 1500))
   // Saves turns to a session, after whatever is already being saved, so they stay in the order they were said.
   // A closing page cannot wait its turn, so `now` sends them at once.
@@ -175,7 +184,7 @@ export function useTalk(options: TalkOptions) {
       if (now) void api.talkTurns(sessionId, batch, true).catch(() => {})
       // A turn is told apart by its id, so one that is sent again after a failure is still kept once.
       else current.saving = current.saving.then(() => api.talkTurns(sessionId, batch, true))
-        .catch(() => later().then(() => api.talkTurns(sessionId, batch))).catch(lost)
+        .catch(() => later().then(() => api.talkTurns(sessionId, batch))).catch(() => lost(current))
     }
   }
   // Turns that are ready to keep, and are not shown while the call is up.
@@ -196,45 +205,49 @@ export function useTalk(options: TalkOptions) {
     // A request that is on its way may be starting the session. Its answer decides where these go.
     if (!over || current.flying) return
     const ready = current.ready.splice(0)
-    const open = () => latest.current.onKeep(ready.slice(0, OPENING))
-    void open().catch(() => later().then(open)).then(started => { if (started) save(current, started, ready.slice(OPENING)) }, lost)
+    // Tried once: a second try could open a second session for the same call.
+    void latest.current.onKeep(ready.slice(0, OPENING)).then(started => { if (started) save(current, started, ready.slice(OPENING)) }, () => lost(current))
   }
 
   // `closing` is a page or component that is going away, which cannot wait for anything.
   const end = React.useCallback((error = "", closing = false) => {
     const current = call.current
-    if (!current) return
+    // A call that was ended and is waiting for its last words is not made to wait by a page that is going away.
+    if (!current) return closing ? leaving.current?.(true) : undefined
     call.current = null
     if (current.frame) cancelAnimationFrame(current.frame)
     for (const track of current.mic?.getTracks() ?? []) track.stop()
     current.speaker.srcObject = null
     void current.meter?.close().catch(() => {})
+    let timer: ReturnType<typeof setTimeout> | undefined
     let hungUp = false
-    const hangUp = () => {
+    const hangUp = (now: boolean) => {
+      if (leaving.current === hangUp) leaving.current = null
       if (hungUp) return
       hungUp = true
+      clearTimeout(timer)
       current.events.onmessage = current.events.onclose = null
       current.events.close()
       current.peer.close()
-      keep(current, closing)
+      keep(current, now)
     }
     // The person's last words are written down a moment after they are said. The line stays open for them, with
     // the microphone and the sound off, so a call ended straight after speaking still keeps what was said.
-    if (closing || current.events.readyState !== "open" || !talkUnheard(current.said)) hangUp()
+    if (closing || current.events.readyState !== "open" || !talkUnheard(current.said)) hangUp(closing)
     else {
-      const timer = setTimeout(hangUp, LAST_WORDS)
-      const done = () => { clearTimeout(timer); hangUp() }
-      current.events.onclose = done
+      leaving.current = hangUp
+      timer = setTimeout(() => hangUp(false), LAST_WORDS)
+      current.events.onclose = () => hangUp(false)
       current.events.onmessage = message => {
         try {
           const event: unknown = JSON.parse(String(message.data))
-          // Only the writing down is followed. Whatever the voice goes on to say is not heard, so it is not kept.
-          if (String((event as { type?: unknown } | null)?.type).startsWith("conversation.item.input_audio_transcription.")) current.said = talkSaid(current.said, event)
+          // Only the person's words are followed. What the voice goes on to say is not heard, so it is not kept.
+          if (/^(input_audio_buffer|conversation\.item\.input_audio_transcription)\./.test(String((event as { type?: unknown } | null)?.type))) current.said = talkSaid(current.said, event)
         } catch {}
-        if (!talkUnheard(current.said)) done()
+        if (!talkUnheard(current.said)) hangUp(false)
       }
     }
-    setState({ ...off, error })
+    setState({ ...off, error: error || (current.lost ? LOST : "") })
   }, [])
 
   // The orb follows whoever is louder, the person or the voice. It moves without rendering.
@@ -279,12 +292,14 @@ export function useTalk(options: TalkOptions) {
       else if (action.type === "send") {
         if (!latest.current.sessionId) current.starting.push({ callId: action.callId, message: action.message })
         current.spoke = true
-        // An earlier turn can still be waiting for its words. It is kept with what it has, so that nothing said
-        // before the request lands after it.
+        // What was said before the request is kept ahead of it, ready or not. Words that are still being written
+        // down keep their place in the call and follow when they arrive.
         const asked = current.said.findIndex(turn => turn.sent === action.callId)
         if (asked > 0) {
-          take(current, talkSettled(current.said.slice(0, asked), true).turns)
-          current.said = current.said.slice(asked)
+          const earlier = current.said.slice(0, asked)
+          const unheard = (turn: Said) => turn.role === "user" && turn.open
+          take(current, talkSettled(earlier.filter(turn => !unheard(turn)), true).turns)
+          current.said = [...earlier.filter(unheard), ...current.said.slice(asked)]
         }
         // What was said on Home before this request opens the session it starts, ahead of the request itself.
         const home = !current.session && !latest.current.sessionId
@@ -300,14 +315,16 @@ export function useTalk(options: TalkOptions) {
         }
         // The call is answered once the request is on its way. The agent's answer follows on its own, as every
         // finished turn does, so no answer has to be matched to the request that asked for it.
-        const sent = current.saving.then(() => latest.current.onSend(action.message, before))
+        // It goes to the session the person was in when they asked, whatever page is open once it is its turn.
+        const { onSend } = latest.current
+        const sent = current.saving.then(() => onSend(action.message, before))
         // What is said next is kept after the request, which is what it answers.
         current.saving = Promise.allSettled([current.saving, sent])
         sent.then(started => {
-          settled(true)
-          // The session this request started keeps the call from here, whether or not the call is still up.
+          // No message was written, as when the words were a command, so the words are still what was said.
+          settled(Boolean(started))
+          // The session the request went to keeps the call from here, whether or not the call is still up.
           if (started) current.session ??= started
-          // Nothing was started, as when the words were a command, so what was said is still to be kept.
           else current.ready.unshift(...before)
           answer(current, action.callId, "Sent. The agent's answer will follow.", false)
           keep(current)

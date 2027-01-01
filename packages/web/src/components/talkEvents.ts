@@ -75,6 +75,8 @@ export function talkSaid(said: Said[], input: unknown): Said[] {
   const event = record(input)
   const id = text(event?.item_id)
   switch (event?.type) {
+    // From the moment they start, so a call ended mid-sentence knows there are words still to come.
+    case "input_audio_buffer.speech_started":
     case "input_audio_buffer.committed":
       return !id || said.some(turn => turn.id === id) ? said : [...said, { id, role: "user", text: "", open: true }]
     case "conversation.item.input_audio_transcription.completed": {

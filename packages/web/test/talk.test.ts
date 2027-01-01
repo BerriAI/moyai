@@ -228,6 +228,14 @@ it("knows when the person's last words are still being written down, so a call e
   assert.deepEqual(kept(written, true), ["Hello.", "Remind me to call Sam"])
 })
 
+it("counts the person as speaking from their first sound, so a call ended mid-sentence waits for the words", () => {
+  const said = hear([{ type: "input_audio_buffer.speech_started", item_id: "u1" }])
+  assert.equal(talkUnheard(said), true)
+  // The same words are one turn, however many events announce them.
+  const written = hear([committed("u1"), heard("u1", "One more thing")], said)
+  assert.deepEqual(kept(written, true), ["One more thing"])
+})
+
 it("gives up on words that are never written down, so they do not hold back the rest of the call", () => {
   const stuck = hear([committed("u1"), begun(), voice("a1", "Sorry?"), replied()])
   // One reply later they may still arrive.

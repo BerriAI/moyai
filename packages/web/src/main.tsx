@@ -821,7 +821,7 @@ function App({ account, onAccountChange }: {
 
   // `call` is a voice call's words from Home. They open the new session, ahead of the prompt or without one.
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles,
-    call?: { said: TalkTurn[]; started: (sessionId: string) => void; quiet?: boolean }) => {
+    call?: { said: TalkTurn[]; /** Told the session a message was written to. */ started: (sessionId: string) => void; quiet?: boolean }) => {
     const said = call?.said
     // !flag sends feedback instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
@@ -884,6 +884,7 @@ function App({ account, onAccountChange }: {
       await submitSessionMessage(sessionId, () =>
         shared ? api.sendMessage(sessionId, prompt)
           : api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads, undefined, pendingEffort))
+      call?.started(sessionId)
     }
   }
 
@@ -914,10 +915,10 @@ function App({ account, onAccountChange }: {
       }
     },
     // A call that asked for no work still becomes a session, so it can be read back. It opens if Home is still in view,
-    // and never over a typed message that is on its way to a session of its own.
+    // and never over another page or a typed message that is on its way to a session of its own.
     onKeep: async said => {
       let started: string | undefined
-      const quiet = composerDrafts.open(activeSessionId).get().submitting
+      const quiet = composerDrafts.open(activeSessionId).get().submitting || activeTab !== "sessions"
       await handleSubmitPrompt("", undefined, undefined, { said, quiet, started: id => { started = id } })
       return started
     },
