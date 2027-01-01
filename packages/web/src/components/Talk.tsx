@@ -21,6 +21,8 @@ interface Call {
   frame?: number
   /** Says so when the line is taking unusually long to open. */
   slow?: number
+  /** Stops waiting for the model to answer what was said before the line was up. */
+  due?: number
   /** Muted before the microphone arrived, so it starts muted. */
   muted: boolean
   /** Gives up the request for a line when the call ends first, so a tap taken back does not open one. */
@@ -162,6 +164,7 @@ export function useTalk(options: TalkOptions) {
     call.current = null
     if (current.frame) cancelAnimationFrame(current.frame)
     clearTimeout(current.slow)
+    clearTimeout(current.due)
     current.asking.abort()
     try { current.hold?.close() } catch {}
     if (current.mic) closeMicrophone(current.mic)
@@ -201,7 +204,10 @@ export function useTalk(options: TalkOptions) {
 
   const hear = (current: Call, event: unknown) => {
     const type = (event as { type?: unknown } | null)?.type
-    if (type === "response.created") current.replying = true
+    if (type === "response.created") {
+      current.replying = true
+      clearTimeout(current.due)
+    }
     if (type === "response.done") current.replying = false
     const actions = talkActions(event)
     // Counted before any is handled, so a quick answer to one call cannot ask for speech while another is open.
@@ -289,9 +295,10 @@ export function useTalk(options: TalkOptions) {
             current.hold = undefined
             setState(now => ({ ...now, kept: false }))
           }).catch(() => {
-            // The hold still passes the microphone through while its audio runs. Once that has stopped too, nothing
-            // carries the person, and the call says so.
-            if (call.current !== current || current.hold !== kept || meter?.state === "running") return
+            // A microphone that cannot be put back on the line is let go with its hold, and the call says so.
+            if (call.current !== current || current.hold !== kept) return
+            current.hold = undefined
+            try { kept.close() } catch {}
             for (const track of current.mic?.getTracks() ?? []) track.stop()
             setState(now => ({ ...now, mic: false, kept: false }))
           })
@@ -343,7 +350,6 @@ export function useTalk(options: TalkOptions) {
         const last = latestAnswer(timeline.items)
         if (last) tell(talkNote(`The agent's latest answer in this session, for context. Do not read it out unless asked.\n\n${last.text.slice(0, 2000)}`))
         // Whatever happened while the call was connecting comes first. Otherwise a few words show it can hear.
-        brief()
         const greet = () => {
           if (call.current !== current || current.replying || current.events.readyState !== "open") return
           current.replying = true
@@ -353,11 +359,27 @@ export function useTalk(options: TalkOptions) {
         const [track] = current.mic?.getAudioTracks() ?? []
         // A line that comes up while the hold is being made gets the microphone at once, not when the hold is ready.
         if (making && track) void send(track).catch(() => {})
-        if (!hold) return greet()
-        // It lets go once its track is on the line, so the start of what it kept is not played to nobody. Someone
-        // who has already spoken is answered, not greeted over. A hold that does not say is not waited for.
-        void sent.catch(() => {}).then(() => Promise.race([hold.release(), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 250))]))
-          .then(spoke => { if (!spoke) greet() })
+        if (!hold) {
+          brief()
+          return greet()
+        }
+        // It lets go once its track is on the line, so the start of what it kept is not played to nobody. A hold
+        // that does not say whether anything was said is not waited for.
+        void sent.catch(() => {}).then(() => Promise.race([hold.release(), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 250))])).then(spoke => {
+          if (call.current !== current) return
+          // Someone who has already spoken is answered first, not greeted or told news over their own words. The
+          // news waits for that answer as it does for any reply. If no answer starts, it is said anyway.
+          if (spoke && !current.replying) {
+            current.replying = true
+            current.due = window.setTimeout(() => {
+              if (call.current !== current) return
+              current.replying = false
+              flush(current)
+            }, 5000)
+          }
+          brief()
+          if (!spoke) greet()
+        })
       }
       await peer.setLocalDescription(await peer.createOffer())
       const { sdp } = await api.talk(sessionId, peer.localDescription?.sdp ?? "", current.asking.signal)

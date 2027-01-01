@@ -76,10 +76,12 @@ interface Options {
   hold?: boolean
   /** The hold's module will not load, so nothing can be kept. */
   moduleFails?: boolean
+  /** The agent is waiting for an approval, which the call has to mention. */
+  approval?: boolean
 }
 
 /** A page with a Talk button, the stage and the call's controls, and a browser whose microphone, line and server the test drives. */
-async function scene(t: TestContext, { media = true, replaceFails = false, hold = false, moduleFails = false }: Options = {}) {
+async function scene(t: TestContext, { media = true, replaceFails = false, hold = false, moduleFails = false, approval = false }: Options = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   /** Everything the call did, in order. */
   const log: string[] = []
@@ -239,7 +241,7 @@ async function scene(t: TestContext, { media = true, replaceFails = false, hold 
   const timeline = createSessionTimeline([]).snapshot()
   const hook: { talk?: Talk } = {}
   function Harness() {
-    const talk = useTalk({ timeline, allowed: true, busy: false, needsApproval: false, onSend: async () => {}, onStop: async () => {} })
+    const talk = useTalk({ timeline, allowed: true, busy: false, needsApproval: approval, onSend: async () => {}, onStop: async () => {} })
     hook.talk = talk
     return React.createElement(React.Fragment, null,
       React.createElement(TalkButton, { talk }), React.createElement(TalkStage, { talk, size: "large" }), React.createElement(TalkControls, { talk }))
@@ -715,6 +717,38 @@ it("says the microphone is off when neither the hold nor the microphone can join
   // The hold is let go too, and the call goes on without a microphone.
   assert.equal(page.contexts[0].out.tracks[0].stopped, true)
   assert.equal(page.peers[0].closed, false)
+})
+
+it("answers what was said before the line was up before it tells any news", async t => {
+  const page = await scene(t, { hold: true, approval: true })
+  await page.tap()
+  await page.step(() => page.asked[0].give(new FakeStream()))
+  const [peer] = page.peers, [hold] = page.holds
+  const asked = () => peer.channel.sent.filter(message => message.type === "response.create").length
+  await page.step(() => page.posts[0].answer())
+  await page.open(peer)
+  await page.step(() => hold.say({ spoke: true }))
+  // The approval is handed over, but the model is not asked to speak over the person's own words.
+  assert.ok(peer.channel.sent.some(message => message.type === "conversation.item.create"))
+  assert.equal(asked(), 0)
+  // It answers them, and then says the news.
+  await page.step(() => peer.channel.onmessage?.({ data: JSON.stringify({ type: "response.created" }) }))
+  await page.step(() => peer.channel.onmessage?.({ data: JSON.stringify({ type: "response.done", response: { output: [] } }) }))
+  assert.equal(asked(), 1)
+})
+
+it("tells the news anyway when no answer to what was said starts", async t => {
+  const page = await scene(t, { hold: true, approval: true })
+  await page.tap()
+  await page.step(() => page.asked[0].give(new FakeStream()))
+  const [peer] = page.peers, [hold] = page.holds
+  const asked = () => peer.channel.sent.filter(message => message.type === "response.create").length
+  await page.step(() => page.posts[0].answer())
+  await page.open(peer)
+  await page.step(() => hold.say({ spoke: true }))
+  assert.equal(asked(), 0)
+  await page.wait(5000)
+  assert.equal(asked(), 1)
 })
 
 it("does not keep a microphone that arrives after the line is up", async t => {
