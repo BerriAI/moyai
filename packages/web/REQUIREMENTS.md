@@ -80,12 +80,17 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
 - Those steps start small and double while the page lays each one out in time, up to 24 rows, and shrink after a slow one, so a long conversation is not drawn again once for every six rows. History that lands above what is drawn while the conversation is open, such as a Slack thread once it is read, arrives in the same steps.
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up. The place is kept when the page around the conversation moves it in the meantime.
+- A session's row asks for its session ahead of the click that opens it, one session at a time: a mouse as it presses, a finger as it lifts from a tap. A touch that scrolls or holds asks for nothing, and a request no click follows within two seconds is stopped. Up to two conversations are kept for the way back, each up to about eight million characters, and opening one never pushes its own kept copy out.
 - A finished turn's steps, a group of tool calls and a tool call's output are each drawn when their row is first opened, and stay as they were left after that. Until then they are not in the page, so the browser's find does not reach them. A long turn shows its first steps with the tap and the rest right after.
 - A running turn keeps its steps in view, its current step says what it is doing, and an opened step follows its live output.
 - A finished reply or Slack message is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer ones have taken its place.
 - Going back to one of a person's own conversations that is still remembered draws it at once, from the transcript kept and the state its menu row shows, and the server's answer then corrects it. A session waiting on an approval, a Slack conversation, a bot chat and a session someone else shared wait for that answer.
 - A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
 - A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.
+
+## Scrolling a conversation
+
+- Scrolling up from the latest message stops the view following new output at once and shows a "Jump to latest message" button, so a reply that is still arriving does not pull the reader back. Following resumes, and the button goes, when the reader reaches the end again, taps the button or sends a message.
 
 ## A reply that is streaming
 
@@ -109,6 +114,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A page that is still loading shows a status line in its place. The open session stays mounted behind it, and the list of sections in Customizations and Settings stays on screen.
 - Code fetched ahead of need never reloads the page when its download fails. The reload is left to the moment the code is needed.
 - The styles of pages that load later stay in the first stylesheet, in their original order, because pages share rules.
+
+## Session panels
+
+- On a narrow screen a panel (Files, a pull request, an artifact or Computer) covers the chat instead of removing it. Closing the panel shows the transcript where the reader left it, without drawing it again.
+- A long diff draws the lines near the screen first and lays the rest out in quiet moments. Its scrollbars do not move as more of it is drawn, and every line can be found, selected and scrolled to sideways.
+- A pull request’s overview is drawn before its description. The description follows a moment later, or at once when it is opened first.
+- Files asks for a checkout's changes at once when the details card has already read the checkouts, and reads the checkouts again beside it.
+- A Computer poll that finds nothing new does not draw the session again.
 
 ## Navigation
 

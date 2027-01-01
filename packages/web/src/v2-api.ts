@@ -192,6 +192,24 @@ export class ApiError extends Error {
   }
 }
 
+// The checkouts each session last reported. The details card reads them before Files opens, so Files can ask for
+// the changes at once instead of waiting for the list a second time.
+const knownCheckouts = new Map<string, { asked: number; repositories: SessionGitStatus["repositories"] }>()
+let checkoutReads = 0
+
+/** A workspace that is briefly not ready answers 409. One more try a moment later usually finds it ready. */
+async function onceMoreWhenUnready<T>(load: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  try {
+    return await load()
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 409) throw error
+    signal?.throwIfAborted()
+    await new Promise(resolve => setTimeout(resolve, 250))
+    signal?.throwIfAborted()
+    return load()
+  }
+}
+
 // One key per set of attached files, so resending a message never sends them twice.
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
 
@@ -403,24 +421,25 @@ export const api = {
   controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
     req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
   listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[]; sharedPending?: string[]; stamp?: string }>("/api/sessions"),
-  getSession: (id: string, metadataOnly = false) =>
+  getSession: (id: string, metadataOnly = false, signal?: AbortSignal) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
-      `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
+      `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`, { signal },
     ),
   sessionGit: async (id: string, signal?: AbortSignal) => {
-    const load = () => req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal })
-    try {
-      return await load()
-    } catch (error) {
-      if (!(error instanceof ApiError) || error.status !== 409) throw error
-      signal?.throwIfAborted()
-      await new Promise(resolve => setTimeout(resolve, 250))
-      signal?.throwIfAborted()
-      return load()
+    const load = async () => {
+      const asked = ++checkoutReads
+      const status = await req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal })
+      // The card and Files can read at the same time. An answer to the earlier question must not replace a later one.
+      if ((knownCheckouts.get(id)?.asked ?? 0) < asked) knownCheckouts.set(id, { asked, repositories: status.repositories })
+      return status
     }
+    return onceMoreWhenUnready(load, signal)
   },
-  sessionGitChanges: (id: string, path: string, signal?: AbortSignal) =>
-    req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }),
+  /** The checkouts from the last Git status read for this session, if there were any. They can be out of date. */
+  knownCheckouts: (id: string) => knownCheckouts.get(id)?.repositories.length ? knownCheckouts.get(id)!.repositories : undefined,
+  // Files asks for the changes beside the checkouts, not after them, so this read meets an unready workspace too.
+  sessionGitChanges: (id: string, path: string, signal?: AbortSignal) => onceMoreWhenUnready(() =>
+    req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }), signal),
   sessionGitPatch: async (id: string, path: string, file: string, from?: string, signal?: AbortSignal) => {
     const res = await fetch(`/api/sessions/${id}/git/patch?${new URLSearchParams({ path, file, ...(from === undefined ? {} : { from }) })}`, { signal })
     if (!res.ok) {
