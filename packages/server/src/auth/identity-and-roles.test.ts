@@ -1,8 +1,7 @@
 import assert from "node:assert/strict"
-import { randomBytes } from "node:crypto"
-import { describe, it, type TestContext } from "node:test"
-import cookie from "@fastify/cookie"
-import Fastify from "fastify"
+import { createHmac, randomBytes } from "node:crypto"
+import { describe, it } from "node:test"
+import type { FastifyRequest } from "fastify"
 import { ALL_PERMISSIONS, BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -43,29 +42,33 @@ describe("signed session tokens", () => {
 
   it("refuses a correctly signed payload that is not a JSON identity", () => {
     const key = secret()
-    const payload = Buffer.from("not json").toString("base64url")
-    const forged = signSessionToken(alice, key).split(".")[1]!
-    assert.equal(verifySessionToken(`${payload}.${forged}`, key), null)
+    const sign = (payload: string) => `${payload}.${createHmac("sha256", key).update(payload).digest("base64url")}`
+    // The helper signs the way real tokens are signed, so the signature check passes and the payload is what is refused.
+    const real = Buffer.from(JSON.stringify(alice)).toString("base64url")
+    assert.equal(sign(real), signSessionToken(alice, key))
+    assert.deepEqual(verifySessionToken(sign(real), key), alice)
+    for (const text of ["not json", "{\"id\":"]) {
+      assert.equal(verifySessionToken(sign(Buffer.from(text).toString("base64url")), key), null, text)
+    }
   })
 })
 
 describe("the person behind a request", () => {
-  async function app(t: TestContext, env: Record<string, string>) {
+  /** Reads the identity off a request as the server's handlers do: parsed headers and cookies, no network. */
+  function app(env: Record<string, string>) {
     const config = loadConfig({ MOYAI_SESSION_SECRET: secret(), ...env })
-    const server = Fastify()
-    await server.register(cookie)
-    server.get("/who", async request => ({ user: getRequestUser(request, config), acting: actingUser(request) }))
-    t.after(() => server.close())
-    const who = async (headers: Record<string, string> = {}) =>
-      (await server.inject({ method: "GET", url: "/who", headers })).json() as { user: AuthUser | null; acting: AuthUser | null }
+    const who = async (headers: Record<string, string> = {}, cookies: Record<string, string> = {}) => {
+      const request = { headers, cookies } as unknown as FastifyRequest
+      return { user: getRequestUser(request, config), acting: actingUser(request) }
+    }
     return { config, who }
   }
 
-  it("takes a signed cookie or bearer token in development, and falls back to the development admin only there", async t => {
-    const { config, who } = await app(t, { MOYAI_AUTH_MODE: "dev" })
+  it("takes a signed cookie or bearer token in development, and falls back to the development admin only there", async () => {
+    const { config, who } = app({ MOYAI_AUTH_MODE: "dev" })
     const token = signSessionToken(alice, config.sessionSecret)
     assert.deepEqual((await who({ authorization: `Bearer ${token}` })).user, alice)
-    assert.deepEqual((await who({ cookie: `moyai_session=${token}` })).user, alice)
+    assert.deepEqual((await who({}, { moyai_session: token })).user, alice)
     const fallback = { id: "user-dev", email: "dev@moyai.local", name: "Moyai Developer", role: "admin", teamId: "team-default" }
     assert.deepEqual((await who()).user, fallback)
     // A bad token is not an identity: the request is the development user, never the person it names.
@@ -73,8 +76,8 @@ describe("the person behind a request", () => {
     assert.deepEqual((await who({ authorization: `Bearer ${forged}` })).user, fallback)
   })
 
-  it("has no development fallback in local mode: an unsigned or forged request is nobody", async t => {
-    const { config, who } = await app(t, { MOYAI_AUTH_MODE: "local" })
+  it("has no development fallback in local mode: an unsigned or forged request is nobody", async () => {
+    const { config, who } = app({ MOYAI_AUTH_MODE: "local" })
     assert.equal(usesDirectory(config), false)
     assert.equal((await who()).user, null)
     assert.equal((await who({ authorization: `Bearer ${signSessionToken(alice, secret())}` })).user, null)
@@ -82,8 +85,8 @@ describe("the person behind a request", () => {
   })
 
   for (const mode of ["proxy", "litellm", "accounts"]) {
-    it(`accepts no cookie, bearer token or development fallback as an identity in ${mode} mode`, async t => {
-      const { config, who } = await app(t, {
+    it(`accepts no cookie, bearer token or development fallback as an identity in ${mode} mode`, async () => {
+      const { config, who } = app({
         MOYAI_AUTH_MODE: mode, MOYAI_AUTH_PROXY_SECRET: secret(), MOYAI_PUBLIC_URL: "https://moyai.example.test",
         ...(mode === "litellm" && { LITELLM_API_URL: "https://gateway.example.test" }),
       })
@@ -92,13 +95,13 @@ describe("the person behind a request", () => {
       const token = signSessionToken({ ...alice, role: "admin" }, config.sessionSecret)
       assert.equal((await who()).user, null)
       assert.equal((await who({ authorization: `Bearer ${token}` })).user, null)
-      assert.equal((await who({ cookie: `moyai_session=${token}` })).user, null)
-      assert.equal((await who({ cookie: `__Host-moyai_session=${token}` })).user, null)
+      assert.equal((await who({}, { moyai_session: token })).user, null)
+      assert.equal((await who({}, { "__Host-moyai_session": token })).user, null)
     })
   }
 
-  it("lets an in-process call act as a person only for that call, and never from a guessed header", async t => {
-    const { who } = await app(t, { MOYAI_AUTH_MODE: "accounts" })
+  it("lets an in-process call act as a person only for that call, and never from a guessed header", async () => {
+    const { who } = app({ MOYAI_AUTH_MODE: "accounts" })
     let used: Record<string, string> = {}
     const during = await injectAsUser(alice, async headers => {
       used = headers
@@ -119,8 +122,8 @@ describe("the person behind a request", () => {
     }
   })
 
-  it("gives each in-process call its own token, so one caller's call cannot act as another's person", async t => {
-    const { who } = await app(t, { MOYAI_AUTH_MODE: "accounts" })
+  it("gives each in-process call its own token, so one caller's call cannot act as another's person", async () => {
+    const { who } = app({ MOYAI_AUTH_MODE: "accounts" })
     const bob: AuthUser = { ...alice, id: "bob", email: "bob@example.test", name: "Bob" }
     const tokens: string[] = []
     const [first, second] = await Promise.all([alice, bob].map(user => injectAsUser(user, async headers => {
