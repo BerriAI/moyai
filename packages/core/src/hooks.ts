@@ -16,8 +16,11 @@ export interface HookContext {
  */
 export type BeforeHook<T> = (payload: T, context: HookContext) => T | void | Promise<T | void>;
 
+/** Runs after a turn or a tool call. Observes only: its result is ignored. */
+export type AfterHook<T> = (payload: T, context: HookContext) => unknown;
+
 export interface HookOptions {
-  /** Name used in block results. Defaults to the function name. */
+  /** Name used in block results and logs. Defaults to the function name. */
   name?: string;
   /** Lower runs first. Hooks with the same order run in registration order. Default 0. */
   order?: number;
@@ -31,9 +34,18 @@ export type BeforeResult<T> =
   | { blocked: false; payload: T }
   | { blocked: true; hook: string; reason: HookFailure; error: unknown };
 
+export interface AfterHookError {
+  point: HookPoint;
+  hook: string;
+  reason: HookFailure;
+  error: unknown;
+}
+
 export interface HookRunnerOptions {
   /** Timeout for a hook that sets none. Default 30 seconds. */
   timeoutMs?: number;
+  /** Receives after-hook failures. Defaults to console.warn. */
+  onAfterError?: (failure: AfterHookError) => void;
 }
 
 export class HookTimeoutError extends Error {
@@ -55,20 +67,30 @@ interface Entry<F> {
   timeoutMs: number;
 }
 
-type BeforeLists<P extends HookPayloads> = { [K in HookPoint]: Entry<BeforeHook<P[K]>>[] };
+type Lists<P extends HookPayloads, K extends "before" | "after"> = {
+  [Point in HookPoint]: Entry<K extends "before" ? BeforeHook<P[Point]> : AfterHook<P[Point]>>[];
+};
 
 export class HookRunner<P extends HookPayloads = HookPayloads> {
   private readonly timeoutMs: number;
-  private readonly beforeHooks: BeforeLists<P> = { turn: [], tool: [] };
+  private readonly onAfterError: (failure: AfterHookError) => void;
+  private readonly beforeHooks: Lists<P, "before"> = { turn: [], tool: [] };
+  private readonly afterHooks: Lists<P, "after"> = { turn: [], tool: [] };
   private seq = 0;
 
   constructor(options: HookRunnerOptions = {}) {
     this.timeoutMs = checkTimeout(options.timeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS);
+    this.onAfterError = options.onAfterError ?? logAfterError;
   }
 
   /** Registers a before hook. Returns a function that removes it. */
   before<K extends HookPoint>(point: K, fn: BeforeHook<P[K]>, options?: HookOptions): () => void {
     return this.add(this.beforeHooks[checkPoint(point)], fn, options);
+  }
+
+  /** Registers an after hook. Returns a function that removes it. */
+  after<K extends HookPoint>(point: K, fn: AfterHook<P[K]>, options?: HookOptions): () => void {
+    return this.add(this.afterHooks[checkPoint(point)], fn, options);
   }
 
   /**
@@ -85,6 +107,22 @@ export class HookRunner<P extends HookPayloads = HookPayloads> {
       if (outcome.value !== undefined) current = outcome.value as P[K];
     }
     return { blocked: false, payload: current };
+  }
+
+  /**
+   * Runs the after hooks one at a time, in order. Fails open: a throw or
+   * timeout is reported and the next hook still runs. Never rejects.
+   */
+  async runAfter<K extends HookPoint>(point: K, payload: P[K]): Promise<void> {
+    for (const entry of [...this.afterHooks[checkPoint(point)]]) {
+      const outcome = await settle(entry, payload);
+      if (outcome.ok) continue;
+      try {
+        this.onAfterError({ point, hook: entry.name, reason: outcome.reason, error: outcome.error });
+      } catch {
+        // A broken reporter must not fail the turn either.
+      }
+    }
   }
 
   private add<F extends (...args: never[]) => unknown>(list: Entry<F>[], fn: F, options: HookOptions = {}): () => void {
@@ -142,4 +180,8 @@ async function settle<T>(entry: Entry<(payload: T, context: HookContext) => unkn
   } finally {
     clearTimeout(timer);
   }
+}
+
+function logAfterError({ point, hook, reason, error }: AfterHookError): void {
+  console.warn(`[moyai] after ${point} hook "${hook}" ${reason === "timeout" ? "timed out" : "threw"}, skipped:`, error);
 }

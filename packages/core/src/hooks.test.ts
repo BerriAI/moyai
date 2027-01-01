@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HookRunner, HookTimeoutError } from "./hooks.js";
+import { type AfterHookError, HookRunner, HookTimeoutError } from "./hooks.js";
 
 type Payloads = { turn: { prompt: string }; tool: { name: string; args: string[] } };
 const never = () => new Promise<never>(() => {});
 
 function collect() {
-  return { runner: new HookRunner<Payloads>() };
+  const errors: AfterHookError[] = [];
+  return { errors, runner: new HookRunner<Payloads>({ onAfterError: (e) => errors.push(e) }) };
 }
 
 for (const point of ["turn", "tool"] as const) {
@@ -43,6 +44,30 @@ for (const point of ["turn", "tool"] as const) {
     assert.equal(signal?.aborted, true);
     assert.equal(laterRan, false);
   });
+
+  test(`after ${point}: a throw is reported and the next hook still runs`, async () => {
+    const { runner, errors } = collect();
+    const boom = new Error("broken observer");
+    const seen: unknown[] = [];
+    runner.after(point, () => { throw boom; }, { name: "bad" });
+    runner.after(point, (p) => { seen.push(p); });
+    await runner.runAfter(point, payload);
+    assert.deepEqual(errors, [{ point, hook: "bad", reason: "threw", error: boom }]);
+    assert.deepEqual(seen, [payload]);
+  });
+
+  test(`after ${point}: a timeout is reported and the next hook still runs`, async () => {
+    const { runner, errors } = collect();
+    let nextRan = false;
+    runner.after(point, never, { name: "slow", timeoutMs: 10 });
+    runner.after(point, () => { nextRan = true; });
+    await runner.runAfter(point, payload);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0]?.hook, "slow");
+    assert.equal(errors[0]?.reason, "timeout");
+    assert.ok(errors[0]?.error instanceof HookTimeoutError);
+    assert.equal(nextRan, true);
+  });
 }
 
 test("hooks run by order, then by registration order", async () => {
@@ -53,8 +78,11 @@ test("hooks run by order, then by registration order", async () => {
   runner.before("turn", () => { calls.push("c"); });
   runner.before("turn", () => { calls.push("z"); }, { order: 10 });
   runner.before("turn", () => { calls.push("d"); });
+  runner.after("turn", () => { calls.push("after-2"); }, { order: 2 });
+  runner.after("turn", () => { calls.push("after-1"); }, { order: 1 });
   await runner.runBefore("turn", { prompt: "hi" });
-  assert.deepEqual(calls, ["a", "b", "c", "d", "z"]);
+  await runner.runAfter("turn", { prompt: "hi" });
+  assert.deepEqual(calls, ["a", "b", "c", "d", "z", "after-1", "after-2"]);
 });
 
 test("before hooks can change the payload; returning nothing keeps it", async () => {
@@ -68,10 +96,23 @@ test("before hooks can change the payload; returning nothing keeps it", async ()
   });
 });
 
-test("no hooks: before passes the payload through", async () => {
+test("after hooks cannot change the payload and points are kept apart", async () => {
+  const { runner, errors } = collect();
+  const payload = { prompt: "hi" };
+  let toolRan = false;
+  runner.after("turn", () => ({ prompt: "changed" }));
+  runner.after("tool", () => { toolRan = true; });
+  await runner.runAfter("turn", payload);
+  assert.deepEqual(payload, { prompt: "hi" });
+  assert.equal(toolRan, false);
+  assert.deepEqual(errors, []);
+});
+
+test("no hooks: before passes the payload through and after resolves", async () => {
   const { runner } = collect();
   const payload = { prompt: "hi" };
   assert.deepEqual(await runner.runBefore("turn", payload), { blocked: false, payload });
+  await runner.runAfter("turn", payload);
 });
 
 test("the returned function removes the hook", async () => {
@@ -104,10 +145,19 @@ test("a hook that rejects after its timeout leaves no unhandled rejection", asyn
   }
 });
 
+test("a throwing error reporter does not fail runAfter", async () => {
+  const runner = new HookRunner<Payloads>({ onAfterError: () => { throw new Error("reporter down"); } });
+  let nextRan = false;
+  runner.after("turn", () => { throw new Error("bad"); });
+  runner.after("turn", () => { nextRan = true; });
+  await runner.runAfter("turn", { prompt: "hi" });
+  assert.equal(nextRan, true);
+});
+
 test("bad registrations are rejected", () => {
   const { runner } = collect();
   assert.throws(() => runner.before("turn", () => {}, { timeoutMs: 0 }), RangeError);
-  assert.throws(() => runner.before("tool", () => {}, { timeoutMs: Number.POSITIVE_INFINITY }), RangeError);
+  assert.throws(() => runner.after("tool", () => {}, { timeoutMs: Number.POSITIVE_INFINITY }), RangeError);
   assert.throws(() => runner.before("turn", () => {}, { order: Number.NaN }), RangeError);
   assert.throws(() => runner.before("session" as "turn", () => {}), TypeError);
   assert.throws(() => new HookRunner({ timeoutMs: -1 }), RangeError);
