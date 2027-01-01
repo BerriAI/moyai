@@ -2,19 +2,9 @@ import type { Run, Session } from "@moyai/shared"
 import { isChatSurfaceId } from "../agentchat/types.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { WorkspaceAccessRevoked } from "../workspace/messages.js"
-import { workspaceReply } from "../workspace/reply.js"
+import type { TurnActor, WorkspaceTools } from "../workspace/tools.js"
 
-export interface TurnActor {
-  userId: string
-  teamId: string | null
-  interactive: boolean
-  loginRevision?: string | null
-  queuedLoginRevision?: string | null
-}
-
-export type WorkspaceTools = (
-  session: Session, run: Run, actor: TurnActor, source: unknown,
-) => Promise<{ slackToken?: string; slackScope?: "wake"; slackOrigin?: boolean; instructions: string } | undefined>
+export type { TurnActor, WorkspaceTools }
 
 export class SlackCredentials {
   constructor(private readonly tools?: WorkspaceTools) {}
@@ -38,9 +28,5 @@ export class SlackCredentials {
       return
     }
     return turn
-  }
-
-  reply(source: unknown) {
-    return workspaceReply(source)
   }
 }
