@@ -46,16 +46,6 @@ export function sessionScopedSlices(): readonly AnyStoreSlice[] {
   return sessionScoped
 }
 
-/** A slice whose methods the holder does not need to know. */
-export type AnyStoreSlice = StoreSlice<Record<never, never>>
-
-const sessionScoped: AnyStoreSlice[] = []
-
-/** Every slice defined with `defineSessionScopedSlice`. */
-export function sessionScopedSlices(): readonly AnyStoreSlice[] {
-  return sessionScoped
-}
-
 export function defineStoreSlice<T extends SliceMethods<T>>(slice: StoreSlice<T>): StoreSlice<T> {
   return slice
 }
