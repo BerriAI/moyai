@@ -96,6 +96,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Refreshing any page, reloading after a chunk error, or using browser back/forward restores the exact tab, session, or settings section.
 - Switching from a session to another tab (such as Skills or Settings) keeps the active session mounted via `React.Activity` so drafts and undo history survive until the user opens a different session.
 - SSO redirects and session-expiry bounces save the full in-app route and restore it after sign-in instead of landing on Home.
+- Opening a session or another page does not ask the server who is signed in again, and the app is not drawn again with a new account. The account is read when the app loads, after sign-in, when the browser restores the page and on return to the tab, where the same answer changes nothing. A login that has ended is noticed on return to the tab and by any request the server refuses.
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.
 

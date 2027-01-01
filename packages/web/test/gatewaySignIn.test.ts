@@ -3,15 +3,18 @@ import { readFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
 import React, { act } from "react"
-import { MemoryRouter } from "react-router"
+import { MemoryRouter, useNavigate } from "react-router"
 import { createServer } from "vite"
+import type { GatewayAccount } from "../src/components/GatewaySignIn"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
 }
 
-async function signIn(t: TestContext, { localWorkspace = true, search = "", failStart = false, authenticated = false, early }: {
+async function signIn(t: TestContext, { localWorkspace = true, search = "", failStart = false, authenticated = false, early, children = () => "Signed in" }: {
   localWorkspace?: boolean; search?: string; failStart?: boolean; authenticated?: boolean
+  /** What the signed-in app draws, given the account. */
+  children?: (account?: GatewayAccount) => React.ReactNode
   /** Answers the page fetched before the app's script arrived, by path. */
   early?: Record<string, Response>
 } = {}) {
@@ -25,7 +28,7 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
   const location = Object.assign(new URL(window.location.href), {
     replace: (url: string) => navigations.push(url), assign: (url: string) => navigations.push(url),
   })
-  const state = { failStart }
+  const state = { failStart, authenticated, role: "member" }
   const globals = {
     window, document: window.document, location, Event: window.Event, Element: window.Element,
     HTMLElement: window.HTMLElement, Node: window.Node, MutationObserver: window.MutationObserver,
@@ -33,8 +36,8 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
     fetch: async (input: string) => {
       calls.push(input)
       if (input === "/api/auth/config") return Response.json({ mode: "litellm", localWorkspace, setupRequired: false, passwordSignIn: false, ssoSignIn: true })
-      if (input === "/api/me") return authenticated
-        ? Response.json({ user: { id: "local-user", email: "user@example.test", name: "Local user" } })
+      if (input === "/api/me") return state.authenticated
+        ? Response.json({ user: { id: "local-user", email: "user@example.test", name: "Local user", role: state.role } })
         : Response.json({}, { status: 401 })
       if (input === "/api/auth/litellm/start") return state.failStart
         ? Response.json({ error: "Gateway unavailable. Try again." }, { status: 503 })
@@ -55,7 +58,7 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
   const root = createRoot(container)
   cleanup.push(() => act(async () => root.unmount()))
   await act(async () => {
-    root.render(React.createElement(MemoryRouter, { initialEntries: [`/${search}`] }, React.createElement(GatewaySignIn, { children: () => "Signed in" })))
+    root.render(React.createElement(MemoryRouter, { initialEntries: [`/${search}`] }, React.createElement(GatewaySignIn, { children })))
   })
   const starts = () => calls.filter(path => path === "/api/auth/litellm/start").length
   const button = () => container.querySelector("button") as HTMLButtonElement
@@ -145,4 +148,53 @@ test("the page shows the loading screen before the app's script arrives", async 
   const markup = (text: string) => text.replace(/ src="[^"]*"/, "").replace(/ ?\/>/g, ">")
   assert.ok(page.container.querySelector("[aria-busy=true]"))
   assert.equal(markup(root ?? ""), markup(page.container.innerHTML))
+})
+
+/** A signed-in app that records each account it is drawn with and can be sent to another page. */
+function signedInApp() {
+  const drawn: (GatewayAccount | undefined)[] = []
+  const app = { drawn, go: (_path: string) => {}, children: (account?: GatewayAccount) => React.createElement(Page, { account }) }
+  function Page({ account }: { account?: GatewayAccount }) {
+    drawn.push(account)
+    app.go = useNavigate()
+    return `Signed in as ${account?.role}`
+  }
+  return app
+}
+
+test("opening another page neither asks who is signed in again nor hands the app a new account", async t => {
+  const app = signedInApp()
+  const page = await signIn(t, { localWorkspace: false, authenticated: true, children: app.children })
+  assert.deepEqual(page.calls, ["/api/auth/config", "/api/me"])
+  const account = app.drawn.at(-1)
+  assert.equal(account?.id, "local-user")
+  for (const path of ["/sessions/one", "/sessions/two", "/automations"]) await act(async () => app.go(path))
+  assert.deepEqual(page.calls, ["/api/auth/config", "/api/me"])
+  assert.ok(app.drawn.every(drawn => drawn === account), "the account is one object throughout")
+})
+
+test("coming back to the tab reads the account again: the same one changes nothing, a new role shows, and an ended login goes to sign-in", async t => {
+  const app = signedInApp()
+  const page = await signIn(t, { localWorkspace: false, authenticated: true, children: app.children })
+  let visibility = "hidden"
+  Object.defineProperty(page.window.document, "visibilityState", { configurable: true, get: () => visibility })
+  const back = () => act(async () => {
+    page.window.document.dispatchEvent(new page.window.Event("visibilitychange"))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const reads = () => page.calls.filter(path => path === "/api/me").length
+  await back()
+  assert.equal(reads(), 1, "a hidden tab asks nothing")
+  visibility = "visible"
+  const draws = app.drawn.length
+  await back()
+  assert.equal(reads(), 2)
+  assert.equal(app.drawn.length, draws, "the same account draws nothing again")
+  page.state.role = "admin"
+  await back()
+  assert.match(page.container.textContent!, /Signed in as admin/)
+  page.state.authenticated = false
+  await back()
+  assert.equal(page.button().textContent, "Continue with LiteLLM")
+  assert.deepEqual(page.calls.filter(path => path === "/api/auth/config"), ["/api/auth/config"])
 })

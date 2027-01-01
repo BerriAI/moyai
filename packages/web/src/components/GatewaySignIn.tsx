@@ -12,6 +12,7 @@ import { createSessionLoader, createSessionRecovery, shouldRetrySessionLoadOnPag
 import { api } from "../v2-api"
 import { dropBootRequests, takeBootRequest } from "../bootRequests"
 import { desktop } from "../desktop"
+import { keepSame } from "../sameData"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
 export interface GatewayAccount {
@@ -56,6 +57,16 @@ const SIGNIN_MESSAGES: Record<string, string> = {
 
 export type AccountUpdate = (patch: Partial<GatewayAccount>) => void
 
+/** The account as the app holds it, from what `/api/me` answered. */
+function accountFrom(me: Record<string, unknown> & { user: object }, mode: AuthOptions["mode"]): GatewayAccount {
+  const { user, directoryId, teamAlias, sessionPreference, responsePreference, knowledgeSkips, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, gatewayConnected, usageUrl } = me
+  return {
+    ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, knowledgeSkips, signIn, personalGateway, skillsEnabled, skillsHubUrl, gatewayConnected, usageUrl, mode,
+    gatewaySignIn: gatewaySignIn ?? mode === "litellm",
+    canSignOut: mode === "accounts" || mode === "litellm",
+  } as GatewayAccount
+}
+
 function saveCurrentRoute() {
   savePendingRoute(location.pathname + location.search + location.hash)
 }
@@ -67,6 +78,9 @@ export function GatewaySignIn({ children }: {
   const routerNavigate = useNavigate()
   const locationRef = React.useRef(routerLocation)
   locationRef.current = routerLocation
+  // The router hands out a new navigate with every path. Read here, it does not make `load` new with it.
+  const navigateRef = React.useRef(routerNavigate)
+  navigateRef.current = routerNavigate
   const [emailLogin, setEmailLogin] = React.useState(() => new URLSearchParams(routerLocation.search).has("local"))
   const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "setup" | "error">("loading")
   const statusRef = React.useRef(status)
@@ -85,7 +99,7 @@ export function GatewaySignIn({ children }: {
     await loaderRef.current!.run(async (signal, isCurrent) => {
       const config = await api.authConfig(signal)
       if (!isCurrent()) return
-      setOptions(config)
+      setOptions(known => keepSame(known, config))
       const signedIn = config.mode === "accounts" || config.mode === "litellm" || config.mode === "proxy"
       const response = (await takeBootRequest("/api/me")) ?? await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
       if (!isCurrent()) return
@@ -106,23 +120,20 @@ export function GatewaySignIn({ children }: {
       }
       if (signedIn && !response?.ok) throw new Error()
       if (response?.ok) {
-        const { user, directoryId, teamAlias, sessionPreference, responsePreference, knowledgeSkips, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, gatewayConnected, usageUrl } = await response.json()
+        const account = accountFrom(await response.json(), config.mode)
         if (!isCurrent()) return
-        setAccount({
-          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, knowledgeSkips, signIn, personalGateway, skillsEnabled, skillsHubUrl, gatewayConnected, usageUrl, mode: config.mode,
-          gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
-          canSignOut: config.mode === "accounts" || config.mode === "litellm",
-        })
+        setAccount(known => keepSame(known, account))
       }
       if (config.setupRequired && claimsSetup(config.mode)) {
         setStatus("setup")
         return
       }
       const pendingRoute = consumePendingRoute(locationRef.current.pathname)
-      if (pendingRoute) routerNavigate(pendingRoute, { replace: true })
+      if (pendingRoute) navigateRef.current(pendingRoute, { replace: true })
       setStatus("ready")
     })
-  }, [routerNavigate])
+    // Not on navigation: opening a session or another page changes nothing about who is signed in.
+  }, [])
 
   React.useEffect(() => {
     const loader = loaderRef.current!
@@ -152,6 +163,30 @@ export function GatewaySignIn({ children }: {
   React.useEffect(() => {
     if (status !== "loading" && status !== "ready") dropBootRequests()
   }, [status])
+
+  const mode = options?.mode
+  React.useEffect(() => {
+    // A role, a team or a login can change while the tab is away, so the account is read again on the way back.
+    // The same answer changes nothing, a failed read keeps what is shown, and a login that ended goes to sign-in.
+    if (status !== "ready" || !mode) return
+    let request: AbortController | undefined
+    const refresh = async () => {
+      if (document.visibilityState !== "visible") return
+      request?.abort()
+      const { signal } = request = new AbortController()
+      const response = await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
+      if (signal.aborted || !response) return
+      // Only a deployment with accounts has a login to lose.
+      if (response.status === 401 && (mode === "accounts" || mode === "litellm" || mode === "proxy")) return void window.dispatchEvent(new Event("moyai-session-ended"))
+      const me = response.ok ? await response.json().catch(() => null) : null
+      if (me && !signal.aborted) setAccount(known => known && keepSame(known, accountFrom(me, mode)))
+    }
+    document.addEventListener("visibilitychange", refresh)
+    return () => {
+      request?.abort()
+      document.removeEventListener("visibilitychange", refresh)
+    }
+  }, [status, mode])
 
   React.useEffect(() => {
     // Login attempts can also return 401. Only an active session can expire.
