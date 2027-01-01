@@ -22,25 +22,30 @@ const limits = {
   /** The script index.html starts. */
   script: 374_300,
   /** The stylesheets index.html links. */
-  styles: 41_900,
-  /** Every script and stylesheet fetched before the app runs: the two above, and what they import by name or preload. */
-  firstLoad: 416_600,
-  /** Every script and stylesheet in the build, which adds the pages and panels loaded when first used. */
+  styles: 41_000,
+  /**
+   * Every script and stylesheet fetched before the app runs: the two above, and what they import by name or preload.
+   * A cold Home load in Chromium asks for exactly these before the page is first idle. The pages fetched ahead once
+   * it is idle (the transcript, the Markdown parser, Settings) are left out on purpose: they wait for a free main
+   * thread, so they do not hold up the first draw or the first tap. They count toward `everything`.
+   */
+  firstLoad: 415_800,
+  /** Every script and stylesheet in the build, which adds the pages and panels loaded when first used or when idle. */
   everything: 1_454_500,
 }
-/** The sizes the limits were set from (main at 75105672 with the first load split), used to name the file that grew. */
+/** The sizes the limits were set from (main at 46d52049), used to name the file that grew. */
 const recorded = {
-  "appearance.js": 375, "index.js": 363_308, "index.css": 40_722,
-  "Markdown.js": 105_296, "Transcript.js": 8_824, "ArtifactPanel.js": 5_259, "PullRequestPanel.js": 5_316,
-  "KanbanBoard.js": 7_138, "AutomationsPage.js": 10_804, "ArtifactLibrary.js": 3_206, "Skills.js": 5_966,
-  "AgentsPanel.js": 992, "ConnectorsPanel.js": 7_154, "Connections.js": 10_894,
-  "gatewayActions.js": 853, "useSkillCatalog.js": 506, "useConnectorSignIn.js": 718, "globe.js": 186, "circle-check.js": 163,
-  "PromptInput.js": 81_182, "Settings.js": 25_265, "Settings.css": 688, "rfb.js": 54_624,
-  "GatewayModelsCard.js": 15_691, "GatewayModelsCard.css": 733, "SessionExecutionSettings.js": 10_128,
-  "HarnessSettings.js": 4_785, "HarnessSettings.css": 417, "WorkloadIdentitySettings.js": 3_633,
+  "appearance.js": 375, "index.js": 363_538, "index.css": 39_869,
+  "Markdown.js": 105_296, "Transcript.js": 8_821, "ArtifactPanel.js": 5_259, "PullRequestPanel.js": 5_313,
+  "KanbanBoard.js": 7_135, "AutomationsPage.js": 10_801, "ArtifactLibrary.js": 3_205, "Skills.js": 6_253,
+  "CatalogScope.js": 1_352, "AgentsPanel.js": 988, "ConnectorsPanel.js": 7_457, "Connections.js": 10_889,
+  "gatewayActions.js": 852, "useSkillCatalog.js": 505, "useConnectorSignIn.js": 717, "globe.js": 186, "circle-check.js": 162,
+  "PromptInput.js": 81_180, "Settings.js": 25_257, "Settings.css": 688, "rfb.js": 54_624,
+  "GatewayModelsCard.js": 15_690, "GatewayModelsCard.css": 733, "SessionExecutionSettings.js": 10_128,
+  "HarnessSettings.js": 4_781, "HarnessSettings.css": 417, "WorkloadIdentitySettings.js": 3_632,
   "PdfPreview.js": 223_275, "PdfPreview.css": 714, "pdf.worker.js": 398_946,
-  "UsageAnalyticsPanel.js": 9_234, "UsageAnalyticsPanel.css": 2_648,
-  "MicrosoftTeams.js": 2_326, "WorkspaceIntegrations.js": 2_540,
+  "UsageAnalyticsPanel.js": 9_236, "UsageAnalyticsPanel.css": 2_648,
+  "MicrosoftTeams.js": 2_325, "WorkspaceIntegrations.js": 2_538,
 }
 
 const gzipped = path => gzipSync(readFileSync(join(dist, path)), { level: 9 }).length
