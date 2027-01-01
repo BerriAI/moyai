@@ -11,7 +11,9 @@ The package lives in this repository at `packages/core` and is not published to 
 ```ts
 import { Moyai } from "@moyai/core"
 
-const moyai = new Moyai({ gateway: "https://litellm.example.com", apiKey: process.env.LITELLM_API_KEY })
+const apiKey = process.env.LITELLM_API_KEY
+if (!apiKey) throw new Error("Set LITELLM_API_KEY before running this example")
+const moyai = new Moyai({ gateway: "https://litellm.example.com", apiKey })
 
 moyai.harness({
   id: "my-agent",
