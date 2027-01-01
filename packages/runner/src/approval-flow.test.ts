@@ -263,10 +263,10 @@ describe("runner approval flow", () => {
         // A malformed decision is refused and leaves the request pending.
         const malformed = await decide(event.approvalId, { approved: "yes" })
         assert.ok(malformed.statusCode >= 400, malformed.body)
+        // The approvalId in the URL wins over one in the body, on the decision that reaches the harness.
+        await status("approve", event.approvalId, { approvalId: "some-other-approval", approved: true })
         await status("approve", event.approvalId, { approved: true })
-        await status("approve", event.approvalId, { approved: true })
-        // The approvalId in the URL wins over one in the body.
-        await status("approve", event.approvalId, { approvalId: "ignored", approved: true, reason: "again" })
+        await status("approve", event.approvalId, { approvalId: "some-other-approval", approved: true, reason: "again" })
         await status("approve then deny", event.approvalId, { approved: false })
         await status("approve then always", event.approvalId, { approved: true, always: true })
       } else {

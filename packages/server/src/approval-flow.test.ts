@@ -18,10 +18,25 @@ import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 
 const owner = "user-dev"
 
+/**
+ * Cleanup that is registered before the first resource exists, so a failed setup still releases
+ * what it created. Steps run newest first, and a failing step does not skip the rest.
+ */
+function cleanupAfter(t: TestContext) {
+  const steps: Array<() => unknown> = []
+  t.after(async () => {
+    const errors: unknown[] = []
+    for (const step of steps.reverse()) await Promise.resolve().then(step).catch(error => errors.push(error))
+    if (errors.length) throw errors[0]
+  })
+  return (step: () => unknown) => void steps.push(step)
+}
+
 type Decision = { approvalId: string; body: Record<string, unknown>; ownerKey: unknown }
 
 /** One asking session on a server whose runner is a scripted HTTP server. */
 async function fixture(t: TestContext) {
+  const cleanup = cleanupAfter(t)
   const turns: Array<{ runId: string; permissionMode?: string; computerKey?: string }> = []
   const decisions: Decision[] = []
   const acknowledged: string[] = []
@@ -49,6 +64,10 @@ async function fixture(t: TestContext) {
     res.flushHeaders()
     streams.set(body.runId, res)
   })
+  cleanup(() => new Promise<void>(resolve => {
+    runner.close(() => resolve())
+    runner.closeAllConnections()
+  }))
   await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
   const address = runner.address()
   assert.ok(address && typeof address !== "string")
@@ -57,10 +76,9 @@ async function fixture(t: TestContext) {
     MOYAI_SANDBOX_ENDPOINTS: `http://127.0.0.1:${address.port}`,
   })
   const server = await createServer({ config })
-  t.after(async () => {
+  cleanup(() => server.close())
+  cleanup(() => {
     for (const stream of streams.values()) if (!stream.writableEnded) stream.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
-    await server.close()
-    await new Promise<void>(resolve => runner.close(() => resolve()))
   })
   const { app, store } = server
   const session = await server.orchestrator.createSession({ userId: owner })
@@ -408,15 +426,22 @@ createInterface({ input: process.stdin }).on("line", async line => {
 
 describe("approval flow end to end: control plane, real runner, scripted harness", () => {
   it("the harness asks, the owner decides over HTTP, and the harness gets exactly that answer", { timeout: 60_000 }, async t => {
+    const cleanup = cleanupAfter(t)
     const root = await mkdtemp(join(tmpdir(), "moyai-approval-e2e-"))
     const log = join(root, "answers.log")
     const [claude] = DEFAULT_HARNESSES
+    cleanup(() => rm(root, { recursive: true, force: true }))
     await writeFile(join(root, claude.command), agent, { mode: 0o700 })
     const originalPath = process.env.PATH
+    cleanup(() => {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+    })
     process.env.PATH = [root, originalPath].filter(Boolean).join(delimiter)
     const { privateKey, publicKey } = runnerBindKeys()
     // Binding a session resets the workspace, so the agent and its log live beside it.
     const runner = createRunnerApp({ workspaceDir: join(root, "workspace"), computer: false, bindPublicKey: publicKey })
+    cleanup(() => runner.close())
     runner.addHook("preHandler", async request => {
       if (request.method !== "POST" || request.url !== "/turns") return
       const turn = request.body as RunnerTurnRequest
@@ -428,13 +453,7 @@ describe("approval flow end to end: control plane, real runner, scripted harness
         MOYAI_LOCAL_CHECKPOINT_DIR: join(root, "checkpoints"), MOYAI_SANDBOX_ENDPOINTS: endpoint,
         MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey }),
     })
-    t.after(async () => {
-      await server.close()
-      await runner.close()
-      if (originalPath === undefined) delete process.env.PATH
-      else process.env.PATH = originalPath
-      await rm(root, { recursive: true, force: true })
-    })
+    cleanup(() => server.close())
     const { app, store } = server
     const session = await server.orchestrator.createSession({ userId: owner, harnessId: claude.id })
     const patched = await app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { permissionMode: "ask" } })
