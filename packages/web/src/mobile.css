@@ -178,7 +178,8 @@
     .workspace.details-open .session-details {
       position: absolute; z-index: 21; top: 0; right: 16px; left: 16px; width: auto; max-width: none; max-height: min(70dvh, 100%); margin: 0; font-size: 15px;
     }
-    .details-shade { position: absolute; z-index: 20; inset: 0; }
+    /* The shade reaches up over the strip of transcript under the floating top row, so a tap there closes the card too. */
+    .details-shade { position: absolute; z-index: 20; inset: -60px 0 0; }
     .session-details section { padding: 8px; }
     .details-row { min-height: 48px; padding: 0 12px; gap: 14px; }
     .details-row > svg:first-child { width: 20px; height: 20px; }

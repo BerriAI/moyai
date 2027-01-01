@@ -41,8 +41,8 @@ function TalkInvite({ onStart, onClose }: { onStart: () => void; onClose: () => 
   // On a phone that button sits in the composer, and gives its place to Send or the microphone when it is not offered.
   const leave = (then: () => void) => (event: React.MouseEvent<HTMLButtonElement>) => {
     const home = event.currentTarget.closest(".home")
-    const button = home?.querySelector<HTMLElement>(":scope > .talk-button")
-      ?? home?.querySelector<HTMLElement>(".composer-talk, .composer-mic, .composer-send")
+    const find = (selector: string) => home?.querySelector<HTMLElement>(selector)
+    const button = find(":scope > .talk-button") ?? find(".composer-talk") ?? find(".composer-mic, .composer-send")
     button?.focus()
     then()
   }
