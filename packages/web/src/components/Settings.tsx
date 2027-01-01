@@ -22,6 +22,7 @@ import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SessionExecutionSettings } from "./SessionExecutionSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
 import { GatewaySettingsForm } from "./GatewaySettingsForm"
+import { GatewayModelsCard } from "./GatewayModelsCard"
 import { A2AGatewayCard } from "./A2AGatewayCard"
 import { SsoSettings } from "./SsoSettings"
 import { McpCallbackSettings } from "./McpCallbackSettings"
@@ -81,7 +82,7 @@ function UsageSettings({ usageUrl, canManageGateway }: { usageUrl?: string; canM
 
 type SettingsNavItem = [SettingsSection, string, LucideIcon]
 
-export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onSpeechChange }: {
+export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onModelsChange, onSpeechChange }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -97,6 +98,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   onProfilesChange: (profiles: SessionProfiles) => void
   onRetryProfiles: () => void
   onCatalogChange: () => Promise<void>
+  onModelsChange: () => Promise<void>
   /** An admin named a voice or dictation model. */
   onSpeechChange?: () => void
   collapsed: boolean
@@ -236,7 +238,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
         </Tabs.Root>}
         {active === "gateway" && canDo("gateway.manage") && <>
           {account?.mode === "accounts"
-            ? <GatewaySettings onSave={settings => { setGatewaySaves(saves => saves + 1); onGatewayChange(settings) }} signedInWithSso={account.signIn === "sso"} />
+            ? <GatewaySettings onSave={settings => { setGatewaySaves(saves => saves + 1); onGatewayChange(settings) }} signedInWithSso={account.signIn === "sso"} onModelsChange={onModelsChange} />
             : <section className="settings-section">
                 <PanelHeader title="AI Gateway"
                   description={account?.mode === "litellm"
@@ -1016,9 +1018,10 @@ function PersonalGateway({ accountId }: { accountId: string }) {
   </section>
 }
 
-function GatewaySettings({ onSave, signedInWithSso }: {
+function GatewaySettings({ onSave, signedInWithSso, onModelsChange }: {
   onSave: (settings: GatewaySettingsView) => void
   signedInWithSso: boolean
+  onModelsChange: () => Promise<void>
 }) {
   const { data: settings, setData, error } = useLoad<GatewaySettingsView>(api.gatewaySettings)
   const [saved, setSaved] = React.useState(false)
@@ -1029,6 +1032,7 @@ function GatewaySettings({ onSave, signedInWithSso }: {
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {settings && <GatewaySettingsForm key={settings.updatedAt ?? "new"} settings={settings} signedInWithSso={signedInWithSso}
       saved={saved} onEdit={() => setSaved(false)} onSave={next => { setData(next); setSaved(true); onSave(next) }} />}
+    {settings?.url && <GatewayModelsCard key={"models:" + (settings.updatedAt ?? "new")} onChanged={onModelsChange} />}
     <GatewayOptionsCard showLoginRegistration={false} />
     <A2AGatewayCard />
   </section>

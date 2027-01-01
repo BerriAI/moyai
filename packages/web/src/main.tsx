@@ -74,6 +74,7 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
+const NO_MODELS = "No models are available. Ask an admin to check the AI Gateway settings."
 /** Whether the composer of a chat offers skills and connectors. Other chats send a chosen skill to a new one. */
 const takesSkills = (session: Session) => !session.unpersonalized && (!session.botId || Boolean(session.botPersonalTools))
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
@@ -306,6 +307,7 @@ function App({ account, onAccountChange }: {
   const [modelError, setModelError] = React.useState("")
   const [modelLoadFailed, setModelLoadFailed] = React.useState(false)
   const [modelsLoading, setModelsLoading] = React.useState(true)
+  const modelReloads = React.useRef(0)
   const awaitingPersonalProfile = account?.sessionPreference?.kind === "profile" && !profiles && !profileError
   const personalDefaultStatus = draftPreferenceCatalogStatus(account?.sessionPreference, undefined, defaults, harnessCatalogFailed, awaitingPersonalProfile)
   const preferenceCatalogStatus = draftChoice ? undefined : personalDefaultStatus
@@ -454,6 +456,8 @@ function App({ account, onAccountChange }: {
 
   React.useEffect(() => {
     let cancelled = false
+    // One counter orders every model load, so whichever started last is the only one applied.
+    const reloads = ++modelReloads.current
     setModelError("")
     setModelLoadFailed(false)
     setModelsLoading(true)
@@ -466,20 +470,18 @@ function App({ account, onAccountChange }: {
         failed(error)
       }),
       api.models().then((r) => {
-        if (cancelled) return
+        if (cancelled || reloads !== modelReloads.current) return
         setModelsLoading(false)
         const sorted = sortModels(r.models)
         setModels(sorted)
-        if (accountId && !sorted.length) {
-          setModelError("No models are available. Ask an admin to check the AI Gateway settings.")
-        }
+        if (accountId && !sorted.length) setModelError(NO_MODELS)
       }),
     ])
     void runStartupFetches(
       catalog,
       refreshSessions(() => !cancelled),
       (error) => {
-        if (cancelled) return
+        if (cancelled || reloads !== modelReloads.current) return
         setModelLoadFailed(true)
         setModelsLoading(false)
         setModels([])
@@ -1283,6 +1285,24 @@ function App({ account, onAccountChange }: {
               models={models} modelsError={modelError} modelLoadFailed={modelLoadFailed}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
+              onModelsChange={async () => {
+                // A load still in flight holds the list from before this change, so it is ignored.
+                const reload = ++modelReloads.current
+                try {
+                  const sorted = sortModels((await api.models(true)).models)
+                  if (reload !== modelReloads.current) return
+                  setModels(sorted)
+                  setModelLoadFailed(false)
+                  setModelError(accountId && !sorted.length ? NO_MODELS : "")
+                } catch (error) {
+                  // The startup load was set aside above, so this reload has to settle the state itself.
+                  if (reload !== modelReloads.current) return
+                  setModelLoadFailed(true)
+                  setModelError(error instanceof Error ? error.message : String(error))
+                } finally {
+                  if (reload === modelReloads.current) setModelsLoading(false)
+                }
+              }}
               onSpeechChange={() => setSpeechRevision(revision => revision + 1)}
               onGatewayChange={applyGatewaySettings}
               collapsed={settingsCollapsed} />
