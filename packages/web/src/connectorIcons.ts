@@ -1,5 +1,5 @@
 import {
-  siAirtable, siAsana, siAtlassian, siBox, siBrave, siCloudflare, siConfluence, siDatadog, siDiscord, siDocker, siDropbox,
+  si1password, siAirtable, siAsana, siAtlassian, siBox, siBrave, siCloudflare, siConfluence, siDatadog, siDiscord, siDocker, siDropbox,
   siElastic, siFigma, siFirebase, siGitlab, siGithub, siGmail, siGooglecalendar, siGoogledrive, siGrafana, siHubspot,
   siHuggingface, siIntercom, siJira, siLinear, siMailchimp, siMiro, siMongodb, siNeon, siNotion, siPagerduty, siPaypal,
   siPerplexity, siPosthog, siPostgresql, siPrisma, siSentry, siShopify, siSnowflake, siSquare, siStripe, siSupabase,
@@ -10,7 +10,7 @@ import {
 // are simple-icons slugs; the gateway may name more than we ship, and those
 // fall back to a plug icon.
 const icons: SimpleIcon[] = [
-  siAirtable, siAsana, siAtlassian, siBox, siBrave, siCloudflare, siConfluence, siDatadog, siDiscord, siDocker, siDropbox,
+  si1password, siAirtable, siAsana, siAtlassian, siBox, siBrave, siCloudflare, siConfluence, siDatadog, siDiscord, siDocker, siDropbox,
   siElastic, siFigma, siFirebase, siGitlab, siGithub, siGmail, siGooglecalendar, siGoogledrive, siGrafana, siHubspot,
   siHuggingface, siIntercom, siJira, siLinear, siMailchimp, siMiro, siMongodb, siNeon, siNotion, siPagerduty, siPaypal,
   siPerplexity, siPosthog, siPostgresql, siPrisma, siSentry, siShopify, siSnowflake, siSquare, siStripe, siSupabase,

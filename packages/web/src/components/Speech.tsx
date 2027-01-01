@@ -2,9 +2,12 @@ import React from "react"
 import { api } from "../v2-api"
 import "./speech.css"
 
+/** What is known of this person's speech. `talkUsed` is false only once the server has said they never started a call. */
+export interface Speech { talk?: boolean; dictation?: boolean; talkUsed?: boolean }
+
 /** Whether this person's gateway has a voice to talk with and a model to take dictation. */
 export function useSpeech(accountId?: string, revision = 0) {
-  const [speech, setSpeech] = React.useState<{ talk?: boolean; dictation?: boolean }>({})
+  const [speech, setSpeech] = React.useState<Speech>({})
   const known = React.useRef(accountId)
   React.useEffect(() => {
     let current = true
