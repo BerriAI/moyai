@@ -85,6 +85,12 @@ it("says the gateway refused the voice model without opening a call", async t =>
   assert.equal(seen.length, 1)
 })
 
+it("opens no call for someone who has already hung up", async t => {
+  const { litellm, seen } = await gateway(t)
+  await assert.rejects(litellm.realtimeCall("user", "v=0 offer", {}, AbortSignal.abort()))
+  assert.deepEqual(seen.map(call => call.path), ["/v1/realtime/client_secrets"])
+})
+
 it("turns one recording into text", async t => {
   const { litellm, seen } = await gateway(t)
   assert.equal(await litellm.transcribe("user", "openai/gpt-4o-mini-transcribe", Buffer.from("opus bytes"), "audio/webm"), "Run the auth tests.")
