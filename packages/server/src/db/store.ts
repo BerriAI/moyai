@@ -904,6 +904,11 @@ export class PostgresStore implements Store {
         for (const { id: runId } of rows) {
           await recoveryStore.appendEvent(id, runId, "error", { message: "Interrupted by server restart", status: "failed" })
         }
+        // These runs finished without updateRun, which is what clears the step a sidebar row names.
+        await tx.execute(sql`
+          UPDATE sessions SET activity = NULL, activity_run_id = NULL
+          WHERE id = ${id} AND activity_run_id IN (${sql.join(rows.map(run => sql`${run.id}`), sql`, `)})
+        `)
         const updated = await tx.execute(sql`
           UPDATE sessions SET status = 'failed', updated_at = now()
           WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
@@ -2938,8 +2943,6 @@ export class MemoryStore implements Store {
   private runSlackChannelDenials = new Map<string, Record<string, string>>()
   private runApiDenials = new Map<string, Map<string, MoyaiApiDenial>>()
   private sidebarMessages = new Map<string, SidebarMessage>()
-  /** The run whose tool named each session's sidebar activity. */
-  private activityRuns = new Map<string, string>()
   /** Pins on other people's sessions, by user and then session. */
   private memberPins = new Map<string, Map<string, boolean>>()
   private events = new Map<string, SessionEvent[]>()
@@ -3158,7 +3161,6 @@ export class MemoryStore implements Store {
     for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
     this.goals.delete(id)
     this.sidebarMessages.delete(id)
-    this.activityRuns.delete(id)
     for (const pins of this.memberPins.values()) pins.delete(id)
     this.events.delete(id)
     this.images.delete(id)
@@ -3322,9 +3324,10 @@ export class MemoryStore implements Store {
     this.runs.set(id, next)
     if (patch.finishedAt) {
       this.runApiDenials.delete(id)
+      // The step the sidebar row names belongs to the run whose event last set it.
       const session = this.sessions.get(next.sessionId)
-      if (session && this.activityRuns.get(session.id) === id) {
-        this.activityRuns.delete(session.id)
+      const named = session?.activity && this.events.get(session.id)?.findLast(e => sidebarActivity(e.kind, e.payload) !== undefined)
+      if (session && named && named.runId === id) {
         session.activity = null
         this.notifyUserSessions(session.userId)
       }
@@ -3368,11 +3371,7 @@ export class MemoryStore implements Store {
     const message = sidebarMessage(kind, payload, options)
     const doing = sidebarActivity(kind, payload)
     const changed = doing !== undefined && doing !== (session.activity ?? null)
-    if (doing !== undefined) {
-      session.activity = doing
-      if (doing === null || !runId) this.activityRuns.delete(sessionId)
-      else this.activityRuns.set(sessionId, runId)
-    }
+    if (doing !== undefined) session.activity = doing
     if (message) {
       this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
       session.needsYou = null

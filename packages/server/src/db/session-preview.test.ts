@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
-import { SessionSchema } from "@moyai/shared"
+import { RunSchema, SessionSchema } from "@moyai/shared"
 import pg from "pg"
 import { MemoryStore, PostgresStore } from "./store.js"
 
@@ -120,3 +120,29 @@ for (const backend of ["memory", "postgres"]) {
     told(3)
   })
 }
+
+it("postgres clears the sidebar step of a run that a restart abandoned", { skip: !databaseUrl }, async t => {
+  const pool = new pg.Pool({ connectionString: databaseUrl })
+  const store = new PostgresStore(pool)
+  const id = randomUUID(), runId = randomUUID()
+  const now = new Date().toISOString()
+  await store.init()
+  t.after(async () => {
+    try { await store.deleteSession(id) } finally { await store.close() }
+  })
+  await store.createSession(SessionSchema.parse({
+    id, userId: randomUUID(), title: "Test", harnessId: "test", modelId: "test", blueprintId: "test", status: "running",
+    lastActiveAt: now, createdAt: now, updatedAt: now,
+  }))
+  await store.createRun(RunSchema.parse({
+    id: runId, sessionId: id, operationKey: randomUUID(), status: "running", prompt: "work", harnessId: "test", modelId: "test",
+    writerEpoch: 0, startedAt: now,
+  }))
+  await store.appendEvent(id, runId, "tool_call", { callId: "1", name: "Bash" })
+  assert.equal((await store.getSession(id))?.activity, "Run command")
+  await pool.query("UPDATE sessions SET updated_at = now() - interval '5 minutes' WHERE id = $1", [id])
+  await store.recoverAbandonedRuns(id)
+  const recovered = await store.getSession(id)
+  assert.equal(recovered?.status, "failed")
+  assert.equal(recovered?.activity, null)
+})
