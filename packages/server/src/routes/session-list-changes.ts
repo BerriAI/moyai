@@ -13,22 +13,31 @@ export interface SessionListFrame {
   refetch?: true
 }
 
-/** Hashes each session and names the list by its content: the same sessions, folders and joined sessions give
-    the same stamp in any order. */
-function hashList(sessions: Session[], folders: string, shared: string) {
+/** Hashes each session's text and names the list by its content: the same sessions, folders and joined sessions
+    give the same stamp in any order. */
+function hashList(sessions: Iterable<[id: string, text: string]>, folders: string, shared: string) {
   const hashes = new Map<string, string>()
   const all = Buffer.alloc(32)
-  for (const session of sessions) {
-    const hash = createHash("sha256").update(JSON.stringify(session)).digest()
+  for (const [id, text] of sessions) {
+    const hash = createHash("sha256").update(text).digest()
     for (let i = 0; i < 32; i++) all[i] ^= hash[i]
-    hashes.set(session.id, hash.toString("base64"))
+    hashes.set(id, hash.toString("base64"))
   }
   return { hashes, stamp: createHash("sha256").update(all).update(folders).update("\n").update(shared).digest("base64") }
 }
 
-/** The stamp of a whole list response, so a viewer can tell it is the list their stream starts from. */
-export function sessionListStamp(sessions: Session[], details: SessionListDetails) {
-  return hashList(sessions, JSON.stringify(details.folders), details.shared).stamp
+/** The text of a whole list response. `stamp` names the viewer's own sessions as their stream does, so a page that
+    just read the list can tell it is the one its stream starts from. Each session is written out once, for the
+    response and for the stamp: a list can hold thousands. Without `shared` the response carries no stamp. */
+export function sessionListBody(
+  list: { folders: SessionFolder[]; sessions: Session[]; sharedPending?: string[] }, viewerId: string, shared: string | undefined,
+) {
+  const folders = JSON.stringify(list.folders)
+  const texts = list.sessions.map(session => JSON.stringify(session))
+  const own = list.sessions.flatMap((session, index): [string, string][] => session.userId === viewerId ? [[session.id, texts[index]]] : [])
+  return `{"folders":${folders},"sessions":[${texts.join(",")}]`
+    + (shared === undefined ? "" : `,"stamp":${JSON.stringify(hashList(own, folders, shared).stamp)}`)
+    + (list.sharedPending ? `,"sharedPending":${JSON.stringify(list.sharedPending)}` : "") + "}"
 }
 
 /** Follows what one connection has been sent, so each message carries what changed and not the whole list.
@@ -40,7 +49,7 @@ export function sessionListChanges() {
   let sentShared = ""
   return (sessions: Session[], details: SessionListDetails): SessionListFrame | null => {
     const folders = JSON.stringify(details.folders)
-    const { hashes: next, stamp } = hashList(sessions, folders, details.shared)
+    const { hashes: next, stamp } = hashList(sessions.map(session => [session.id, JSON.stringify(session)]), folders, details.shared)
     const changed = sessions.filter(session => sent?.get(session.id) !== next.get(session.id))
     const removed = sent ? [...sent.keys()].filter(id => !next.has(id)) : []
     const first = !sent

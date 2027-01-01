@@ -38,7 +38,7 @@ import type { SlackWorkspace } from "../slack/workspace.js"
 import type { AgentChatRegistry } from "../agentchat/registry.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { joinedSessionsState, type SessionListDetails } from "../runtime/session-list.js"
-import { sessionListChanges, sessionListStamp } from "./session-list-changes.js"
+import { sessionListBody, sessionListChanges } from "./session-list-changes.js"
 import { WORKSPACE_MEDIA_TYPES } from "@moyai/shared"
 import { actingUser, getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
@@ -295,11 +295,9 @@ export function registerSessionRoutes(
     const sessions = (await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
       .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id))))))
       .map(session => ({ ...session, sandboxEndpoint: null }))
-    return { folders, sessions,
-      // Names the viewer's own part of the list as their stream does, so a page that just read it is not told to read it again.
-      ...(joined && { stamp: sessionListStamp(sessions.filter(session => session.userId === user.id), { folders, shared: joined.shared }) }),
-      // Slack was slow about these. The client asks again shortly.
-      ...(shared.pending.length && { sharedPending: shared.pending }) }
+    // Slack was slow about the pending ones. The client asks again shortly.
+    return reply.type("application/json; charset=utf-8")
+      .send(sessionListBody({ folders, sessions, ...(shared.pending.length && { sharedPending: shared.pending }) }, user.id, joined?.shared))
   })
 
   app.get("/api/sessions/stream", async (request, reply) => {

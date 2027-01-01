@@ -1,10 +1,13 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { Session } from "@moyai/shared"
-import { sessionListChanges, sessionListStamp } from "./session-list-changes.js"
+import { sessionListBody, sessionListChanges } from "./session-list-changes.js"
 
-const session = (id: string, more: Partial<Session> = {}) => ({ id, title: id, status: "idle", updatedAt: "2027-01-01T00:00:00.000Z", ...more }) as Session
+const session = (id: string, more: Partial<Session> = {}) => ({ id, title: id, userId: "me", status: "idle", updatedAt: "2027-01-01T00:00:00.000Z", ...more }) as Session
 const details = (more: { folders?: { id: string; name: string }[]; shared?: string } = {}) => ({ folders: [], shared: "[]", ...more })
+// The stamp a list response carries for the same content.
+const sessionListStamp = (sessions: Session[], { folders, shared }: ReturnType<typeof details>) =>
+  (JSON.parse(sessionListBody({ folders, sessions }, "me", shared)) as { stamp: string }).stamp
 
 test("a connection is told what changed, not the whole list again", () => {
   const changes = sessionListChanges()
@@ -57,4 +60,18 @@ test("each connection follows its own list", () => {
   // The second connection opened after the rename, so it has nothing to catch up on.
   two([renamed], details())
   assert.equal(two([renamed], details()), null)
+})
+
+test("a list response is the same JSON as before, with the stamp of the viewer's own sessions", () => {
+  const mine = session("a", { title: 'Quote " and \\ and \n newline' }), theirs = session("b", { userId: "ada", sharedBy: "Ada" } as Partial<Session>)
+  const folders = [{ id: "f1", name: "Billing" }]
+  const body = sessionListBody({ folders, sessions: [mine, theirs], sharedPending: ["c"] }, "me", "[]")
+  const { stamp, ...rest } = JSON.parse(body) as { stamp: string }
+  assert.deepEqual(rest, { folders, sessions: [mine, theirs], sharedPending: ["c"] })
+  // A joined session is not part of the stamp: the viewer's stream never sends it.
+  assert.equal(stamp, sessionListStamp([mine], details({ folders })))
+  assert.equal(sessionListChanges()([mine], details({ folders }))?.stamp, stamp)
+
+  // Without the joined sessions' key the list still goes out, unnamed.
+  assert.deepEqual(JSON.parse(sessionListBody({ folders: [], sessions: [mine] }, "me", undefined)), { folders: [], sessions: [mine] })
 })
