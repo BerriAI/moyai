@@ -162,6 +162,49 @@ it("parks a blocked goal with a daily recheck and resumes on owner command", asy
   assert.equal(wake.dueAt, clock.now().toISOString())
 })
 
+it("waits longer between rechecks each time a blocked goal's own check finds the same blocker", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  await goals.create(session, run, params)
+  const day = 24 * 60 * 60_000
+  const first = await goals.update(session, run, { status: "blocked", note: "need repo admin approval" })
+  assert.match(first.reminder ?? "", /Tell the owner exactly what you need/)
+  const recheckRun = () => ({ ...run, id: randomUUID(), operationKey: `session-wake:${goalWakeId(session.id)}:${clock.now().toISOString()}` })
+  for (const expected of [2, 4, 7, 7]) {
+    const [due] = await store.sessionWakes({ sessionId: session.id })
+    clock.advance(Date.parse(due.dueAt!) - clock.now().getTime())
+    const thisRecheck = recheckRun()
+    const again = await goals.update(session, thisRecheck, { status: "blocked", note: "need repo admin approval" })
+    assert.match(again.reminder ?? "", new RegExp(`no visible text[\\s\\S]*re-checks in ${expected} days`))
+    const [recheck] = await store.sessionWakes({ sessionId: session.id })
+    assert.equal(Date.parse(recheck.dueAt!) - clock.now().getTime(), expected * day)
+    // A second report from the same recheck neither doubles the wait again nor spends a tick.
+    const ticks = (await store.sessionGoal(session.id))?.ticks
+    const retried = await goals.update(session, thisRecheck, { status: "blocked", note: "need repo admin approval (retry)" })
+    assert.match(retried.reminder ?? "", new RegExp(`re-checks in ${expected} days`))
+    assert.equal(Date.parse((await store.sessionWakes({ sessionId: session.id }))[0].dueAt!) - clock.now().getTime(), expected * day)
+    assert.equal((await store.sessionGoal(session.id))?.ticks, ticks)
+  }
+  // The owner writing into a running recheck makes it a turn that answers them: a day again, and free to reply.
+  const answered = recheckRun()
+  await store.appendEvent(session.id, answered.id, "user_message", { text: "what do you still need?", steered: true })
+  const replied = await goals.update(session, answered, { status: "blocked", note: "need repo admin approval" })
+  assert.match(replied.reminder ?? "", /Tell the owner exactly what you need/)
+  assert.equal(Date.parse((await store.sessionWakes({ sessionId: session.id }))[0].dueAt!) - clock.now().getTime(), day)
+  assert.equal((await store.sessionGoal(session.id))?.blockedRechecks, undefined)
+  await goals.update(session, recheckRun(), { status: "blocked", note: "need repo admin approval" })
+  assert.equal((await store.sessionGoal(session.id))?.blockedRechecks, 1)
+  // The owner replying in the session and the blocker being restated starts over at a day.
+  const restated = await goals.update(session, run, { status: "blocked", note: "now need a second approval" })
+  assert.match(restated.reminder ?? "", /Tell the owner exactly what you need/)
+  const [recheck] = await store.sessionWakes({ sessionId: session.id })
+  assert.equal(Date.parse(recheck.dueAt!) - clock.now().getTime(), day)
+  assert.equal((await store.sessionGoal(session.id))?.blockedRechecks, undefined)
+  assert.equal((await store.sessionGoal(session.id))?.blockedRecheckRunId, undefined)
+})
+
 it("re-arms a tick whose turn died without reporting, once the grace period passes", async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)
@@ -751,6 +794,25 @@ it("expires a goal past its time budget instead of parking it, and delivers the 
   assert.doesNotMatch(queued[0].prompt, /Persistent goal check/)
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
   assert.deepEqual(changes, [session.userId], "live session lists hear about the expiry")
+})
+
+it("a repeated report from a blocked recheck that spent the last tick does not expire the goal", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  await goals.create(session, run, { ...params, maxTicks: 3 })
+  await goals.update(session, run, { status: "blocked", note: "need repo admin approval" })
+  clock.advance(24 * 60 * 60_000)
+  const recheck = { ...run, id: randomUUID(), operationKey: `session-wake:${goalWakeId(session.id)}:${clock.now().toISOString()}` }
+  await goals.update(session, recheck, { status: "blocked", note: "need repo admin approval" })
+  assert.equal((await store.sessionGoal(session.id))?.ticks, 3)
+  const retried = await goals.update(session, recheck, { status: "blocked", note: "need repo admin approval, corrected" })
+  assert.equal(retried.state, "blocked")
+  assert.equal((await store.sessionWakes({ sessionId: session.id })).length, 1)
+  // The next recheck would spend a fourth tick, so that one does expire it.
+  const next = { ...recheck, id: randomUUID() }
+  assert.equal((await goals.update(session, next, { status: "blocked", note: "need repo admin approval" })).state, "expired")
 })
 
 it("a time-boxed goal tells each check how much of the requested time is left when it is delivered, so it is not closed minutes in", async () => {

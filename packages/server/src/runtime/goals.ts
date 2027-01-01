@@ -1,6 +1,7 @@
 import type { Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SessionWake } from "./session-wakes.js"
+import { wakePrefix } from "./tasks.js"
 
 export type GoalState = "active" | "verifying" | "paused" | "blocked" | "done" | "cancelled" | "expired"
 
@@ -33,6 +34,10 @@ export type Goal = {
   ticks: number
   /** Watchdog re-arms in a row since the last goal_update; cleared by goal_update and by a resume. */
   missedUpdates?: number
+  /** Blocked reports in a row from the goal's own rechecks; each one doubles the wait before the next. */
+  blockedRechecks?: number
+  /** The recheck that last added to blockedRechecks, so a second report from it counts once. */
+  blockedRecheckRunId?: string
   /** Optional budgets: null means the goal runs until met (or the owner stops it). */
   maxTicks: number | null
   expiresAt: string | null
@@ -64,6 +69,21 @@ const MAX_INTERVAL_SECONDS = 24 * 60 * 60
 const MAX_MAX_TICKS = 100_000
 const MAX_MAX_HOURS = 24 * 365
 const BLOCKED_RECHECK_MS = 24 * 60 * 60 * 1000
+const MAX_BLOCKED_RECHECK_MS = 7 * BLOCKED_RECHECK_MS
+
+/**
+ * A blocker that outlives its first daily recheck is usually a person who has not
+ * answered. Each unchanged recheck doubles the wait, up to a week, so the session
+ * is not woken (and the owner not pinged) every day for a question already asked.
+ */
+function blockedRecheckMs(rechecks: number) {
+  return Math.min(BLOCKED_RECHECK_MS * 2 ** Math.min(rechecks, 3), MAX_BLOCKED_RECHECK_MS)
+}
+
+function days(ms: number) {
+  const count = Math.round(ms / BLOCKED_RECHECK_MS)
+  return count === 1 ? "a day" : `${count} days`
+}
 const SWEEP_INTERVAL_MS = 60_000
 /** A tick that ended without goal_update and left no wake is re-armed after this. */
 const MIN_GRACE_MS = 10 * 60_000
@@ -331,7 +351,7 @@ export class GoalManager {
         ? goal.criteria.map(({ text }) => ({ text, status: "pending" as const }))
         : goal.criteria
       const criteria = applyCriterionUpdates(prior, params.criteria)
-      const base: Goal = { ...goal, verificationRunId: undefined, missedUpdates: undefined, criteria, note, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
+      const base: Goal = { ...goal, verificationRunId: undefined, missedUpdates: undefined, blockedRechecks: undefined, blockedRecheckRunId: undefined, criteria, note, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
       if (params.status === "done") {
         const unmet = criteria.map(formatCriterion)
           .filter((_, index) => criteria[index].status !== "passed" || !criteria[index].evidence)
@@ -373,16 +393,35 @@ export class GoalManager {
           await tx.saveGoal(base)
           return { ...summary(base), reminder: "Blocker recorded, but the owner resumed this goal after your turn started; the already-scheduled check stands." }
         }
-        if ((goal.maxTicks !== null && base.ticks + 1 > goal.maxTicks)
+        // Only the goal's own recheck finding the same blocker backs off. A turn the
+        // owner started, or the first report of a blocker, begins again at a day.
+        // A message steered into the recheck makes it a turn that answers someone, so
+        // it begins again at a day too and is free to reply.
+        const recheck = goal.state === "blocked" && run.operationKey.startsWith(wakePrefix + goalWakeId(current.id))
+          && !(await tx.listEvents(current.id)).some(event => event.runId === run.id && event.kind === "user_message" && event.payload.steered)
+        // A recheck that reports twice (a retry, a corrected note) backs off and spends a tick once.
+        const repeat = recheck && goal.blockedRecheckRunId === run.id
+        const spent = repeat ? 0 : 1
+        if ((goal.maxTicks !== null && base.ticks + spent > goal.maxTicks)
           || (goal.expiresAt !== null && now.toISOString() >= goal.expiresAt)) {
           await tx.removeWake(current.id, goalWakeId(current.id))
           await tx.saveGoal({ ...base, state: "expired" })
           return { ...summary({ ...base, state: "expired" }), reminder: "Budget exhausted: this goal is now expired. Do not schedule more work; report what is done and what remains." }
         }
-        const next: Goal = { ...base, state: "blocked", ticks: base.ticks + 1 }
+        const blockedRechecks = recheck ? (goal.blockedRechecks ?? 0) + spent : 0
+        const wait = blockedRecheckMs(blockedRechecks)
+        const next: Goal = {
+          ...base, state: "blocked", ticks: base.ticks + spent,
+          ...(blockedRechecks > 0 && { blockedRechecks, blockedRecheckRunId: run.id }),
+        }
         await tx.saveGoal(next)
-        await this.arm(tx, next, new Date(now.getTime() + BLOCKED_RECHECK_MS))
-        return { ...summary(next), reminder: "Goal parked as blocked. Tell the owner exactly what you need; it re-checks daily and resumes when they reply or send !goal resume." }
+        await this.arm(tx, next, new Date(now.getTime() + wait))
+        return {
+          ...summary(next),
+          reminder: recheck
+            ? `Still blocked. The owner already has your request, so do not repeat it: end this turn with no visible text unless something changed since the last check. It re-checks in ${days(wait)} and resumes when they reply or send !goal resume.`
+            : "Goal parked as blocked. Tell the owner exactly what you need; it re-checks in a day, then less often while nothing changes, and resumes when they reply or send !goal resume.",
+        }
       }
       if (goal.state === "paused") {
         // A pause always wins: record the report without spending ticks or budget.
@@ -424,7 +463,7 @@ export class GoalManager {
   async resume(session: Session) {
     return this.transition(session, goal => {
       if (goal.state !== "paused" && goal.state !== "blocked") return `This goal is ${goal.state}; only a paused or blocked goal can be resumed.`
-      return { ...goal, state: "active" as const, missedUpdates: undefined, note: withoutStalledNote(goal.note) }
+      return { ...goal, state: "active" as const, missedUpdates: undefined, blockedRechecks: undefined, blockedRecheckRunId: undefined, note: withoutStalledNote(goal.note) }
     }, { armNow: true })
   }
 
