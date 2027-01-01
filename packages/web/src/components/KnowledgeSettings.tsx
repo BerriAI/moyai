@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { formatRelativeTime } from "./kanbanState"
-import { ALWAYS_ON_MAX, addAlwaysOn, isAlwaysOn, removeAlwaysOn, replaceAlwaysOn } from "./alwaysOn"
+import { ALWAYS_ON_MAX, addAlwaysOn, alwaysOnLine, isAlwaysOn, removeAlwaysOn, replaceAlwaysOn } from "./alwaysOn"
 import "./knowledge.css"
 
 const flag = "litellm_settings:\n  beta_memory_features_enabled: true"
@@ -352,13 +352,18 @@ export function KnowledgePanel({
   const always = onAlwaysOn && !scopedBot ? {
     preference, busy: saves > 0,
     onToggle: (value: string, on: boolean) => void change(current =>
-      on ? fit(addAlwaysOn(current, value), current) : { text: removeAlwaysOn(current, value) }),
+      on ? fit(addAlwaysOn(current, value), current) : { text: removeAlwaysOn(current, value) }).then(() => settle(value)),
   } : undefined
+  // A line stops being stale once the person acts on that text again, so a retry never undoes a newer choice.
+  const settle = (value: string | null, failed?: string) => setStale(lines => {
+    const kept = lines.filter(line => !value || alwaysOnLine(line) !== alwaysOnLine(value))
+    return failed === undefined || kept.includes(failed) ? kept : [...kept, failed]
+  })
   // An always-on entry that was edited keeps its line; one that was deleted or shared loses it.
   // If that save fails the old line is still followed and may have no row left to turn it off, so it is kept for a retry.
   const follow = ({ from, to }: PersonalChange) => {
     if (always) void change(current => fit(replaceAlwaysOn(current, from, to), removeAlwaysOn(current, from)))
-      .then(saved => { if (!saved) setStale(lines => [...lines, from]) })
+      .then(saved => settle(to, saved ? undefined : from))
   }
   // A retry only removes the old lines, so it can never bring back text from before a later edit.
   const dropStale = () => void change(current => ({ text: stale.reduce(removeAlwaysOn, current) }))

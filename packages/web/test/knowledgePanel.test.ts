@@ -478,4 +478,20 @@ test("an edit made while an always-on save is pending keeps both changes, and a 
   assert.equal(saved[3], "Use spaces.\nUse tabs.")
   assert.doesNotMatch(container.textContent ?? "", staleNotice)
   assert.doesNotMatch(container.textContent ?? "", /Couldn’t save/)
+
+  // Acting on that text again settles it, so a retry can't undo the newer choice.
+  fail = true
+  await render({ ...props, alwaysOn: "Lead with the verdict." })
+  await settle(() => !(container.textContent ?? "").includes("Loading knowledge"))
+  await press("Edit entry", 0)
+  await press("Delete")
+  await press("Delete")
+  await settle(() => staleNotice.test(container.textContent ?? ""))
+  fail = false
+  await settle(() => !(container.textContent ?? "").includes("Loading knowledge"))
+  await act(async () => [...container.querySelectorAll<HTMLInputElement>("input[type=checkbox]")]
+    .find(input => input.getAttribute("aria-label") === "Always on: Lead with\nthe verdict.")!.click())
+  await settle(() => saved.length === 5)
+  assert.equal(saved[4], null)
+  assert.doesNotMatch(container.textContent ?? "", staleNotice)
 })
