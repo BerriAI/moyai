@@ -52,8 +52,8 @@ export interface PromptEditor {
   insertTrigger: (symbol: "/" | "@") => void
   /** Adds words after what is already written. The editor holds its own text once mounted, so they go in here. */
   append: (text: string) => void
-  /** The same object for as long as this editor keeps its own text, also while its page is hidden. */
-  instance: object
+  /** What is written in the editor now. */
+  text: () => string
 }
 
 interface PromptInputProps {
@@ -95,7 +95,7 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
         setShortcut(symbol)
       })
     },
-    instance: editor,
+    text: () => editor.getEditorState().read(() => $readDraft().text),
     append(text) {
       editor.update(() => $appendText(text), { tag: HISTORY_PUSH_TAG, discrete: true })
     },
