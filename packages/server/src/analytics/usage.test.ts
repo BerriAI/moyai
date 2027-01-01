@@ -920,6 +920,21 @@ describe("GatewaySpendClient all-session rollups", () => {
       assert.equal(spendOf(other, null), 8)
     }, { failUnfiltered: () => failing })
   })
+
+  it("gives overlapping loads their own sessions when the gateway cannot list every tag", async () => {
+    await withGateway(async client => {
+      const [both, one] = await Promise.all([
+        client.fetchSpend({ ...range, sessionIds: ["sess-a", "sess-b"], allSessions: true }),
+        client.fetchSpend({ ...range, sessionIds: ["sess-b"], allSessions: true }),
+      ])
+
+      assert.equal(spendOf(both, "sess-a"), 4)
+      assert.equal(spendOf(both, null), 4)
+      assert.equal(spendOf(one, "sess-a"), 0)
+      assert.equal(spendOf(one, "sess-b"), 2)
+      assert.equal(spendOf(one, null), 8)
+    }, { failUnfiltered: () => true })
+  })
 })
 
 describe("GET /api/analytics/usage route", () => {

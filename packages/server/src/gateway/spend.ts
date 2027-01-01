@@ -259,7 +259,7 @@ function sessionEntry(metrics: RollupMetrics, date: string, sessionId: string, t
 
 export class GatewaySpendClient implements GatewaySpendFetcher {
   private readonly cache = new Map<string, CacheEntry>()
-  private readonly inflight = new Map<string, Promise<Loaded>>()
+  private readonly inflight = new Map<string, Promise<Loaded | null>>()
   private nameSessionsUntil = 0
   private readonly credentialIds = new Map<string, number>()
 
@@ -278,6 +278,12 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
 
   private async cached(params: GatewaySpendParams & { refresh?: boolean }): Promise<Loaded> {
     const allSessions = Boolean(params.allSessions) && Date.now() >= this.nameSessionsUntil
+    // Callers share one all-session read whatever sessions they want, so when it fails each names its own.
+    return await this.read(params, allSessions) ?? (await this.read(params, false))!
+  }
+
+  /** Null when the all-session read failed. Naming the sessions never returns null. */
+  private async read(params: GatewaySpendParams & { refresh?: boolean }, allSessions: boolean): Promise<Loaded | null> {
     const gateway = await this.gatewayIdentity(params.userId)
     // Without a known gateway, or with request tags turned off, there is nothing safe to cache; read through.
     if (gateway === null) return this.loadSpend(params, allSessions)
@@ -307,9 +313,8 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     const pending = this.inflight.get(cacheKey)
     if (pending) return pending
     const promise = this.loadSpend(params, allSessions).then(result => {
-      // Keep serving the last good result if a background refresh fails. A result that had to name its
-      // sessions after all belongs to those sessions only, so it is not kept under the all-session key.
-      if ("sessions" in result || (result.source === "litellm" && !allSessions)) {
+      // Keep serving the last good result if a background refresh fails.
+      if (result && ("sessions" in result || result.source === "litellm")) {
         this.cache.delete(cacheKey)
         if (this.cache.size >= 64) {
           const oldest = this.cache.keys().next().value
@@ -349,7 +354,7 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     return base ? `${base}#${fingerprint(this.config.litellmApiKey)}` : null
   }
 
-  private async loadSpend(params: GatewaySpendParams, allSessions: boolean): Promise<Loaded> {
+  private async loadSpend(params: GatewaySpendParams, allSessions: boolean): Promise<Loaded | null> {
     const availability = await this.checkAvailability()
     if (availability) return availability
     if (!(await this.effectiveOptions()).gatewayRequestTagsEnabled) {
@@ -364,8 +369,9 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
       const all = await this.fetchAllSessionsRollup(params)
       if (all) return all
       // The gateway could not list every session tag (an older version, or too much to return in time).
-      // Name the sessions instead, which also reports why when the gateway is down altogether.
+      // Callers name their sessions instead, which also reports why when the gateway is down altogether.
       this.nameSessionsUntil = Date.now() + ALL_SESSIONS_RETRY_MS
+      return null
     }
     const rollup = await this.fetchTagRollup(params)
     if (rollup !== "unsupported") return rollup
