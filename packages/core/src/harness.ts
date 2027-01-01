@@ -2,6 +2,8 @@
 export type HarnessLaunch = {
   readonly executable: string
   readonly args: readonly string[]
+  /** Other names the same program ships under. They launch with the same arguments. */
+  readonly aliases?: readonly string[]
 }
 
 /**
@@ -15,6 +17,10 @@ export type HarnessDefinition = {
   readonly launch: HarnessLaunch
   /** Environment the harness starts with. The caller's own environment takes precedence. */
   readonly env?: Readonly<Record<string, string>>
+  /** The process is kept between turns of a session instead of started for each turn. */
+  readonly reusable?: boolean
+  /** A process can be started before the first turn arrives. */
+  readonly prewarm?: boolean
 }
 
 export class HarnessRegistry {
@@ -28,7 +34,10 @@ export class HarnessRegistry {
     // A copy, so later changes to the caller's object cannot change what launches.
     this.#harnesses.set(harness.id, Object.freeze({
       ...harness,
-      launch: Object.freeze({ executable: harness.launch.executable, args: Object.freeze([...harness.launch.args]) }),
+      launch: Object.freeze({
+        executable: harness.launch.executable, args: Object.freeze([...harness.launch.args]),
+        ...(harness.launch.aliases ? { aliases: Object.freeze([...harness.launch.aliases]) } : {}),
+      }),
       ...(harness.env ? { env: Object.freeze({ ...harness.env }) } : {}),
     }))
     return this
@@ -50,6 +59,9 @@ export type HarnessCatalogEntry = {
   readonly command: string
   readonly args: readonly string[]
   readonly defaults?: { readonly env?: Readonly<Record<string, string>> }
+  readonly commandAliases?: readonly string[]
+  readonly reusable?: boolean
+  readonly prewarm?: boolean
 }
 
 /**
@@ -59,8 +71,11 @@ export type HarnessCatalogEntry = {
  */
 export function builtinHarnesses(catalog: readonly HarnessCatalogEntry[]): HarnessRegistry {
   const registry = new HarnessRegistry()
-  for (const { id, command, args, defaults } of catalog) {
-    registry.register({ id, launch: { executable: command, args }, ...(defaults?.env ? { env: defaults.env } : {}) })
+  for (const { id, command, args, defaults, commandAliases, reusable, prewarm } of catalog) {
+    registry.register({
+      id, launch: { executable: command, args, ...(commandAliases?.length ? { aliases: commandAliases } : {}) },
+      ...(defaults?.env ? { env: defaults.env } : {}), ...(reusable ? { reusable } : {}), ...(prewarm ? { prewarm } : {}),
+    })
   }
   return registry
 }
