@@ -3,7 +3,12 @@ import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
-import { parseSandboxPluginYaml, type SandboxPluginManifest } from "@moyai/shared"
+import {
+  parseMoyaiPluginYaml,
+  parseSandboxPluginYaml,
+  type MoyaiPluginManifest,
+  type SandboxPluginManifest,
+} from "@moyai/shared"
 
 const execFileAsync = promisify(execFile)
 
@@ -21,11 +26,23 @@ export interface LoadedGitSandboxPlugin {
   readme: string | null
 }
 
+export interface LoadedGitMoyaiPlugin {
+  repoUrl: string
+  gitRef: string | null
+  subpath: string | null
+  commitSha: string
+  manifest: MoyaiPluginManifest
+  /** The kept checkout and the entry module inside it. Null unless the caller asked to keep the checkout. */
+  checkoutDir: string | null
+  entryPath: string | null
+}
+
 interface GitCheckout {
   repoUrl: string
   gitRef: string | null
   subpath: string | null
   commitSha: string
+  dir: string
   rootReal: string
   /** The plugin folder with links resolved, or null when the subpath is not in the repository. */
   pluginDir: string | null
@@ -118,7 +135,7 @@ export class GitPluginLoader {
   }
 
   async load(input: { repoUrl: string; gitRef?: string | null; subpath?: string | null }): Promise<LoadedGitSandboxPlugin> {
-    return this.withCheckout(input, async checkout => {
+    return this.withCheckout(input, "sandbox plugin", false, async checkout => {
       const { repoUrl, gitRef, subpath, commitSha, rootReal, pluginDir, where } = checkout
       const rawManifest = pluginDir && (
         await readBoundedText(rootReal, join(pluginDir, "sandbox.yaml"), MAX_MANIFEST_BYTES)
@@ -142,27 +159,67 @@ export class GitPluginLoader {
     })
   }
 
+  /**
+   * Reads `moyai-plugin.yaml` from a Git repository. With `keep`, the checkout stays on disk so
+   * the caller can import the entry module, and the caller removes `checkoutDir` when done.
+   */
+  async loadMoyaiPlugin(
+    input: { repoUrl: string; gitRef?: string | null; subpath?: string | null },
+    options: { keep?: boolean } = {},
+  ): Promise<LoadedGitMoyaiPlugin> {
+    const keep = options.keep === true
+    return this.withCheckout(input, "plugin", keep, async checkout => {
+      const { repoUrl, gitRef, subpath, commitSha, dir, rootReal, pluginDir, where } = checkout
+      const rawManifest = pluginDir && (
+        await readBoundedText(rootReal, join(pluginDir, "moyai-plugin.yaml"), MAX_MANIFEST_BYTES)
+        ?? await readBoundedText(rootReal, join(pluginDir, "moyai-plugin.yml"), MAX_MANIFEST_BYTES)
+      )
+      if (!pluginDir || !rawManifest) {
+        throw Object.assign(new Error(`No moyai-plugin.yaml found in ${where}.`), { statusCode: 400 })
+      }
+      const manifest = parseMoyaiPluginYaml(rawManifest)
+      const entryPath = await resolveInsideRoot(rootReal, join(pluginDir, manifest.entry))
+      if (!entryPath || !(await stat(entryPath)).isFile()) {
+        throw Object.assign(new Error(`Plugin entry ${manifest.entry} was not found in ${where}.`), { statusCode: 400 })
+      }
+      return {
+        repoUrl,
+        gitRef,
+        subpath,
+        commitSha,
+        manifest,
+        checkoutDir: keep ? dir : null,
+        entryPath: keep ? entryPath : null,
+      }
+    })
+  }
+
   private async withCheckout<T>(
     input: { repoUrl: string; gitRef?: string | null; subpath?: string | null },
+    what: "sandbox plugin" | "plugin",
+    keep: boolean,
     read: (checkout: GitCheckout) => Promise<T>,
   ): Promise<T> {
     const repoUrl = normalizeRepoUrl(input.repoUrl)
     const gitRef = input.gitRef?.trim() || null
     const subpath = normalizeSubpath(input.subpath)
-    const dir = await mkdtemp(join(tmpdir(), "moyai-sandbox-plugin-"))
+    const dir = await mkdtemp(join(tmpdir(), `moyai-${what.replace(" ", "-")}-`))
+    let done = false
     try {
-      await this.cloneRepo(repoUrl, gitRef, dir)
+      await this.cloneRepo(repoUrl, gitRef, dir, what)
       const commitSha = await this.headCommit(dir)
       const rootReal = await realpath(dir)
       const pluginDir = await resolveInsideRoot(rootReal, safeChildPath(dir, subpath))
       const where = subpath ? `${repoUrl} (${subpath})` : repoUrl
-      return await read({ repoUrl, gitRef, subpath, commitSha, rootReal, pluginDir, where })
+      const result = await read({ repoUrl, gitRef, subpath, commitSha, dir, rootReal, pluginDir, where })
+      done = true
+      return result
     } finally {
-      await rm(dir, { recursive: true, force: true }).catch(() => {})
+      if (!keep || !done) await rm(dir, { recursive: true, force: true }).catch(() => {})
     }
   }
 
-  private async cloneRepo(repoUrl: string, gitRef: string | null, dir: string): Promise<void> {
+  private async cloneRepo(repoUrl: string, gitRef: string | null, dir: string, what: string): Promise<void> {
     const args = ["clone", "--depth", "1", "--single-branch"]
     if (gitRef && !/^[0-9a-f]{40}$/i.test(gitRef)) {
       args.push("--branch", gitRef)
@@ -172,7 +229,7 @@ export class GitPluginLoader {
       await execFileAsync("git", args, { timeout: this.timeoutMs, env: this.env })
     } catch (error) {
       const detail = (error as { stderr?: string }).stderr?.trim() || (error as Error).message
-      throw Object.assign(new Error(`Failed to fetch sandbox plugin repo: ${detail}`), { statusCode: 400 })
+      throw Object.assign(new Error(`Failed to fetch ${what} repo: ${detail}`), { statusCode: 400 })
     }
     if (gitRef && /^[0-9a-f]{40}$/i.test(gitRef)) {
       await execFileAsync("git", ["-C", dir, "fetch", "--depth", "1", "origin", gitRef], {
