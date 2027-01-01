@@ -8,6 +8,8 @@ const chunkErrorMessages = [
   "Failed to fetch dynamically imported module",
   "Importing a module script failed",
   "error loading dynamically imported module",
+  // The build tool's own error for a chunk's stylesheet.
+  "Unable to preload CSS",
 ]
 
 export function isChunkLoadError(candidate: unknown): boolean {
@@ -56,8 +58,45 @@ export function reloadOnceOnChunkError(deps: ChunkReloadDeps): boolean {
   return true
 }
 
+let chunksAhead = 0
+const quietFailures = new WeakSet<object>()
+const isQuietFailure = (error: unknown) => typeof error === "object" && error !== null && quietFailures.has(error)
+
+/**
+ * Fetches a chunk before anyone opens the page that needs it. A failure stays quiet: reloading for code
+ * nobody asked for yet would throw away what the person is doing. Opening that page later asks again,
+ * and a failure then recovers the usual way.
+ */
+export function preloadChunk(load: () => Promise<unknown>): void {
+  chunksAhead++
+  void Promise.resolve().then(load).catch(error => {
+    if (typeof error === "object" && error !== null) quietFailures.add(error)
+  }).finally(() => { chunksAhead-- })
+}
+
+type IdleHost = {
+  requestIdleCallback?: (run: () => void, options?: { timeout: number }) => number
+  cancelIdleCallback?: (id: number) => void
+  setTimeout: (run: () => void, ms: number) => number
+  clearTimeout: (id: number) => void
+}
+
+/** Preloads a chunk once the page has nothing more urgent to do. Returns a cancel for an effect cleanup. */
+export function preloadChunkWhenIdle(load: () => Promise<unknown>, host: IdleHost = window): () => void {
+  const run = () => preloadChunk(load)
+  // Safari has no idle callback, so it waits a moment instead.
+  if (!host.requestIdleCallback || !host.cancelIdleCallback) {
+    const timer = host.setTimeout(run, 1500)
+    return () => host.clearTimeout(timer)
+  }
+  const idle = host.requestIdleCallback(run, { timeout: 5000 })
+  return () => host.cancelIdleCallback?.(idle)
+}
+
 type ChunkErrorEventLike = {
   preventDefault?: () => void
+  /** The error of a failed fetch, on the build tool's own event. */
+  payload?: unknown
   error?: unknown
   message?: unknown
   reason?: unknown
@@ -71,6 +110,14 @@ export function installChunkReloadHandlers(
   // dynamic import fails to load. preventDefault suppresses the rethrow, but
   // only when we actually reload — otherwise let React surface the error.
   target.addEventListener("vite:preloadError", (event) => {
+    // A chunk fetched ahead of need may fail quietly. This event does not say which fetch failed, but it carries
+    // the error the import then rejects with. So while an early fetch is pending, wait for preloadChunk to take
+    // that error as its own. If it does not, a fetch somebody asked for failed, and the page reloads as usual.
+    if (chunksAhead > 0) {
+      const error = event.payload
+      setTimeout(() => { if (!isQuietFailure(error)) reloadOnceOnChunkError(deps) }, 0)
+      return
+    }
     if (reloadOnceOnChunkError(deps)) event.preventDefault?.()
   })
   target.addEventListener("error", (event) => {

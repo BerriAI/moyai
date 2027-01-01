@@ -5,6 +5,7 @@ import assert from "node:assert/strict"
 import { createRequire, register } from "node:module"
 import test from "node:test"
 import { act, createElement } from "react"
+import type React from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionEventKindSchema, type Approval, type HarnessEntry, type Session, type SessionEvent, type SessionEventKind } from "@moyai/shared"
@@ -62,6 +63,40 @@ function draw(events: SessionEvent[], options: Options = {}) {
   const body = new JSDOM(html).window.document.querySelector(".transcript-body")
   assert.ok(body, "the transcript has a body")
   return body
+}
+/**
+ * What a page shows once the reader has opened every closed row in it, and the rows inside those. What is inside a
+ * row is drawn when the row is opened, so a test that reads a step's content opens the rows first.
+ */
+function opened(element: React.ReactElement) {
+  const { window } = new JSDOM("<main></main>", { url: "https://moyai.example/" })
+  const globals = globalThis as Record<string, unknown>
+  class Observer { observe() {} disconnect() {} }
+  const stubs = { window, document: window.document, location: window.location, IS_REACT_ACT_ENVIRONMENT: true, ResizeObserver: Observer, IntersectionObserver: Observer }
+  const previous = Object.keys(stubs).map(name => [name, Object.getOwnPropertyDescriptor(globals, name)] as const)
+  Object.assign(globals, stubs)
+  const container = window.document.querySelector("main")!
+  const root = createRoot(container)
+  try {
+    act(() => root.render(element))
+    for (let closed; (closed = container.querySelector<HTMLElement>("details:not([open]) > summary"));) act(() => closed.click())
+    return new JSDOM(container.innerHTML).window.document.body
+  } finally {
+    act(() => root.unmount())
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globals, name, descriptor)
+      else delete globals[name]
+    }
+    window.close()
+  }
+}
+/** The conversation made of these events with every row in it opened. */
+function drawOpened(events: SessionEvent[], options: Options = {}) {
+  return one(opened(createElement(Transcript, {
+    session, sessions: [session], timeline: createSessionTimeline(events).snapshot(), approvals: [], harnesses,
+    running: false, onSelectSession() {}, async onDecideApproval() {}, onOpenTab() {}, onOpenArtifact() {},
+    ...options,
+  })), ".transcript-body")
 }
 /** Text as a reader sees it: one space between pieces. */
 const words = (node: Element | null | undefined) => (node?.textContent ?? "").replace(/\s+/g, " ").trim()
@@ -234,13 +269,16 @@ test("when a turn stops without an answer, its last reply gets the copy button a
 })
 
 test("once a turn is answered, its progress and tools fold into one closed 'Worked for' row above the answer", () => {
-  const body = draw([ask(), started(1), event("assistant_segment", { text: "Looking." }, 2),
+  const events = [ask(), started(1), event("assistant_segment", { text: "Looking." }, 2),
     event("tool_call", { callId: "c1", name: "Read", details: { path: "/workspace/src/app.ts" } }, 3),
-    event("tool_result", { callId: "c1", isError: false }, 4), answer("Done.", 131)])
+    event("tool_result", { callId: "c1", isError: false }, 4), answer("Done.", 131)]
+  const body = draw(events)
   const work = one(body, "details.turn-work")
   assert.equal(work.hasAttribute("open"), false)
   assert.equal(words(one(work, ":scope > summary")), "Worked for 2m 10s")
-  const steps = one(work, ".turn-steps")
+  // The steps are drawn when the row is opened.
+  none(work, ".turn-steps")
+  const steps = one(drawOpened(events), "details.turn-work > .turn-steps")
   assert.equal(words(one(steps, "article.assistant-message .markdown")), "Looking.")
   assert.equal(words(one(steps, ".session-activity .tool-title")), "Read app.ts")
   // The answer stays outside the fold.
@@ -264,21 +302,23 @@ test("a running turn keeps its steps open under a clock, and a turn that is only
 kinds("thought_delta")
 test("model reasoning is drawn as a closed 'Reasoning' block, and as 'Thinking…' while it is the live step", () => {
   const thoughts = [started(), event("thought_delta", { text: "The test " }, 2), event("thought_delta", { text: "imports a stale path." }, 3)]
-  const done = one(draw([...thoughts, event("error", { message: "Stopped" }, 4)]), "details.session-activity")
+  const stopped = [...thoughts, event("error", { message: "Stopped" }, 4)]
+  const done = one(draw(stopped), "details.session-activity")
   assert.equal(done.hasAttribute("open"), false)
   assert.equal(words(one(done, "summary")), "Reasoning")
-  assert.equal(one(done, "pre.thought-body").textContent, "The test imports a stale path.")
-  assert.equal(one(done, "pre.thought-body").getAttribute("aria-label"), "Reasoning")
   none(done, ".spinning")
+  const thought = one(drawOpened(stopped), "details.session-activity pre.thought-body")
+  assert.equal(thought.textContent, "The test imports a stale path.")
+  assert.equal(thought.getAttribute("aria-label"), "Reasoning")
 
   const live = one(draw(thoughts, { running: true, activeRunId: "run-1" }), "details.session-activity")
   assert.equal(words(one(live, "summary [role=status]")), "Thinking…")
   one(live, "summary .spinning")
-  assert.equal(one(live, "pre.thought-body").textContent, "The test imports a stale path.")
+  assert.equal(one(drawOpened(thoughts, { running: true, activeRunId: "run-1" }), "pre.thought-body").textContent, "The test imports a stale path.")
 })
 
 test("reasoning tokens reported by the answer are listed on the turn's last activity, not on the answer", () => {
-  const body = draw([started(), event("thought_delta", { text: "Hmm." }, 2), answer("Done.", 9, { usage: { thoughtTokens: 355 } })])
+  const body = drawOpened([started(), event("thought_delta", { text: "Hmm." }, 2), answer("Done.", 9, { usage: { thoughtTokens: 355 } })])
   assert.equal(words(one(body, "details.session-activity .activity-body > p")), "355 reasoning tokens")
   none(body, ".response-reasoning")
 })
@@ -286,13 +326,12 @@ test("reasoning tokens reported by the answer are listed on the turn's last acti
 kinds("plan")
 test("a plan is drawn as a step count with each entry and its status, and a later plan replaces it", () => {
   const plan = (entries: unknown[], at: number) => event("plan", { entries }, at)
-  const body = draw([started(),
+  const events = [started(),
     plan([{ content: "Read the test", status: "in_progress" }, { content: "Fix the import", status: "pending" }], 2),
-    plan([{ content: "Read the test", status: "completed" }, { content: "Fix the import", status: "in_progress" }, { content: "Run tests", status: "pending" }], 3)],
-  { running: true, activeRunId: "run-1" })
-  const activity = one(body, "details.session-activity")
+    plan([{ content: "Read the test", status: "completed" }, { content: "Fix the import", status: "in_progress" }, { content: "Run tests", status: "pending" }], 3)]
+  const activity = one(draw(events, { running: true, activeRunId: "run-1" }), "details.session-activity")
   assert.equal(words(one(activity, "summary")), "Plan · 1/3 steps")
-  const list = one(activity, "ul.plan-list[aria-label=Plan]")
+  const list = one(drawOpened(events, { running: true, activeRunId: "run-1" }), "details.session-activity ul.plan-list[aria-label=Plan]")
   assert.deepEqual([...list.querySelectorAll("li")].map(item => [item.getAttribute("data-status"), words(item)]),
     [["completed", "Read the test"], ["in_progress", "Fix the import"], ["pending", "Run tests"]])
 })
@@ -323,13 +362,14 @@ test("a tool call is one line while it runs and after it finishes, and says when
 })
 
 test("a tool result fills in its call's card: command, exit code, output and standard error", () => {
-  const body = draw([started(),
+  const events = [started(),
     event("tool_call", { callId: "c1", name: "Bash", details: { command: "npm test\n--silent" } }, 2),
-    event("tool_result", { callId: "c1", isError: true, details: { exitCode: 1, output: "1 failing", stderr: "Missing dependency" } }, 3)])
-  const card = one(body, "details.session-activity")
-  assert.equal(card.hasAttribute("open"), false)
-  assert.equal(words(one(card, "summary .tool-title")), "Ran npm test")
-  assert.equal(words(one(card, "summary .tool-failure")), "Failed")
+    event("tool_result", { callId: "c1", isError: true, details: { exitCode: 1, output: "1 failing", stderr: "Missing dependency" } }, 3)]
+  const closed = one(draw(events), "details.session-activity")
+  assert.equal(closed.hasAttribute("open"), false)
+  assert.equal(words(one(closed, "summary .tool-title")), "Ran npm test")
+  assert.equal(words(one(closed, "summary .tool-failure")), "Failed")
+  const card = one(drawOpened(events), "details.session-activity")
   assert.equal(words(one(card, ".tool-caption")), "CommandExit code 1")
   assert.equal(one(card, "pre[aria-label=Command]").textContent, "npm test\n--silent")
   assert.equal(one(card, "pre[aria-label=Output]").textContent, "1 failing")
@@ -345,7 +385,7 @@ test("a tool result without a known call draws nothing", () => {
 test("consecutive tool calls share one activity that counts them by type and lists a card for each", () => {
   const call = (callId: string, name: string, details?: Record<string, unknown>, isError = false) => [
     event("tool_call", { callId, name, details }, 2), event("tool_result", { callId, isError }, 3)]
-  const body = draw([started(),
+  const body = drawOpened([started(),
     ...call("c1", "Read", { path: "/workspace/src/app.ts" }), ...call("c2", "Read", { path: "/workspace/src/b.ts" }),
     ...call("c3", "Search", { path: "/workspace/src" }), ...call("c4", "Search"),
     ...call("c5", "Bash", { command: "npm test" }, true), ...call("c6", "Edit", { edits: [{ path: "/workspace/src/app.ts", oldText: "a", newText: "b" }] }),
@@ -359,7 +399,7 @@ test("consecutive tool calls share one activity that counts them by type and lis
 test("an edit card shows the changed lines of each file with two lines of context", () => {
   const oldText = ["one", "two", "three", "four", "five", "six", "seven"].join("\n")
   const newText = ["one", "two", "three", "FOUR", "4.5", "five", "six", "seven"].join("\n")
-  const body = draw([started(),
+  const body = drawOpened([started(),
     event("tool_call", { callId: "c1", name: "Edit" }, 2),
     event("tool_result", { callId: "c1", isError: false, details: { edits: [{ path: "/workspace/src/app.ts", oldText, newText }] } }, 3)])
   const card = one(body, "details.session-activity")
@@ -588,7 +628,9 @@ test("a harness switch is drawn as a quiet note with its message, or a default o
 })
 
 const silent: SessionEventKind[] = ["conversation_changed", "approval_request", "approval_decision", "approval_expired",
-  "sandbox_allocated", "sandbox_checkpointed", "sandbox_checkpoint_failed", "sandbox_released", "sandbox_resumed"]
+  "sandbox_allocated", "sandbox_checkpointed", "sandbox_checkpoint_failed", "sandbox_released", "sandbox_resumed", "skill_loaded",
+  // Kept from a voice call. Nothing draws it yet.
+  "talk_turn"]
 kinds(...silent)
 test("approval, sandbox and conversation bookkeeping events draw nothing in the transcript", () => {
   for (const kind of silent) {
@@ -620,10 +662,7 @@ test("a pending approval is drawn as a request after the conversation and replac
 })
 
 test("a tool card says what it could not show: omitted calls, truncated edits, unchanged text and a bare exit code", () => {
-  const card = (props: Partial<Parameters<typeof SessionActivity>[0]>) => {
-    const html = renderToStaticMarkup(createElement(SessionActivity, { tools: [], omitted: 0, running: false, ...props }))
-    return new JSDOM(html).window.document.body
-  }
+  const card = (props: Partial<Parameters<typeof SessionActivity>[0]>) => opened(createElement(SessionActivity, { tools: [], omitted: 0, running: false, ...props }))
   const step = (details: ToolStep["details"], state: ToolStep["state"] = "done", name = "Tool"): ToolStep => ({ id: "s1", name, state, details })
 
   const trimmed = card({ tools: [step({ path: "/workspace/a.ts" }, "done", "Read")], omitted: 2 })
@@ -702,6 +741,9 @@ test("once mounted, the earlier rows follow, and each row's control calls back w
   await click("button.task-notice")
   await click("button.publication-chip")
   await click("a.publication-chip")
+  // The file link is inside the turn's row, then inside the step.
+  await click("details.turn-work > summary")
+  await click("details.session-activity > summary")
   await click("button.tool-file")
   await click("article.assistant-message .markdown a")
   await click("button.send-now-action")
