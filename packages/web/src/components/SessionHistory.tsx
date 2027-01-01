@@ -769,11 +769,13 @@ function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProp
 }
 
 /** One labeled group of the list. The Archive starts closed: long-inactive families are kept, not shown.
-    It can hold every session a person ever started, so its rows are drawn only once it is opened. */
+    It can hold every session a person ever started, so its rows are first drawn when it is opened.
+    They stay from then on, so closing a group keeps what the user opened inside it. */
 function DayGroup({ label, count, children }: { label: string; count: number; children(): React.ReactNode }) {
-  const [open, setOpen] = React.useState(label !== "Archive")
-  return <details className="session-day" data-group={label} open={open || undefined} onToggle={event => setOpen(event.currentTarget.open)}>
+  const [drawn, setDrawn] = React.useState(label !== "Archive")
+  return <details className="session-day" data-group={label} open={label !== "Archive" || undefined}
+    onToggle={event => { if (event.currentTarget.open) setDrawn(true) }}>
     <summary>{label}<small>{count}</small><ChevronDown size={12} aria-hidden /></summary>
-    {open && children()}
+    {drawn && children()}
   </details>
 }

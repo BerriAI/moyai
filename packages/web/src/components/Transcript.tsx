@@ -202,10 +202,11 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   }
 
   // Earlier history arriving above must not move what is being read, and not every browser holds the place itself.
-  const fromBottom = React.useRef(0)
+  // The place is where the view stood at the last draw or scroll, so a reply growing below in between does not count as history.
+  const place = React.useRef({ height: 0, top: 0 })
   React.useLayoutEffect(() => {
     const node = viewport.current
-    if (node && !follow.current) node.scrollTop = node.scrollHeight - fromBottom.current
+    if (node && !follow.current) node.scrollTop = place.current.top + node.scrollHeight - place.current.height
   }, [skipped])
 
   React.useLayoutEffect(() => {
@@ -213,6 +214,11 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     previousUserMessageId.current = lastUserMessageId
     if (follow.current || sent) jump()
   }, [items, lastUserMessageId, approvals, running, skipped])
+
+  React.useLayoutEffect(() => {
+    const node = viewport.current
+    if (node && skipped) place.current = { height: node.scrollHeight, top: node.scrollTop }
+  })
 
   // Modified clicks keep the browser's own behavior, such as opening a new tab.
   function followArtifact(event: React.MouseEvent<HTMLElement>) {
@@ -311,8 +317,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     <div className="transcript" role="region" aria-label="Conversation" tabIndex={0} ref={viewport}
       onScroll={event => {
         const node = event.currentTarget
-        fromBottom.current = node.scrollHeight - node.scrollTop
-        follow.current = fromBottom.current - node.clientHeight < 48
+        place.current = { height: node.scrollHeight, top: node.scrollTop }
+        follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
         setShowJump(!follow.current)
       }}>
       <div className={shared ? "transcript-body shared-transcript" : headings ? "transcript-body bot-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {

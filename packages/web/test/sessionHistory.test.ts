@@ -682,11 +682,13 @@ test("the Archive draws its rows once opened, and a long list draws every row af
     // History groups an automation's runs and starts them closed, here as in Recent.
     const group = archive.querySelector<HTMLButtonElement>("button[aria-expanded]")!
     assert.deepEqual([group.getAttribute("aria-expanded"), group.title, group.querySelector("small")!.textContent], ["false", "Nightly sweep", "2"])
+    // Closing it again keeps its rows, so a group the user opened inside is still open when they come back.
+    act(() => group.click())
     act(() => {
       archive.open = false
       archive.dispatchEvent(new dom.window.Event("toggle"))
     })
-    assert.equal(archive.querySelector("button"), null)
+    assert.equal(archive.querySelector("button[aria-expanded]")!.getAttribute("aria-expanded"), "true")
   } finally {
     act(() => root.unmount())
     globalThis.window = previousWindow
