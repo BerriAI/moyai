@@ -247,7 +247,12 @@ export function useTalk(options: TalkOptions) {
     if (current.frame) cancelAnimationFrame(current.frame)
     clearTimeout(current.slow)
     current.asking.abort()
-    if (current.mic) closeMicrophone(current.mic)
+    // The microphone comes off the line before it is given back, since the line can stay open a moment for the
+    // person's last words and the same microphone may be handed to the next call or to dictation meanwhile.
+    if (current.mic) {
+      for (const sender of current.peer.getSenders()) void sender.replaceTrack(null).catch(() => {})
+      closeMicrophone(current.mic)
+    }
     current.speaker.srcObject = null
     void current.meter?.close().catch(() => {})
     let timer: ReturnType<typeof setTimeout> | undefined

@@ -95,12 +95,15 @@ async function scene(t: TestContext, { media = true, replaceFails = false }: Opt
     ontrack: unknown = null
     onconnectionstatechange: unknown = null
     sender = {
-      replaceTrack: async (track: FakeTrack) => {
+      replaceTrack: async (track: FakeTrack | null) => {
         log.push("replaceTrack")
         if (replaceFails) throw new Error("The line is closed.")
-        this.replaced.push(track)
+        if (track) this.replaced.push(track)
+        else this.detached = true
       },
     }
+    detached = false
+    getSenders() { return [this.sender] }
     constructor() {
       log.push("peer")
       peers.push(this)
@@ -517,4 +520,14 @@ it("joins a microphone that arrives while the line is slow", async t => {
   await page.open(page.peers[0])
   assert.equal(page.word(), "Listening")
   assert.equal(page.phase(), "listening")
+})
+
+it("takes the microphone off the line when the call ends, so a line left open a moment cannot hear what comes next", async t => {
+  const page = await scene(t)
+  await page.tap()
+  const mic = new FakeStream()
+  await page.step(() => page.asked[0].give(mic))
+  assert.equal(page.peers[0].detached, false)
+  await page.end()
+  assert.equal(page.peers[0].detached, true)
 })
