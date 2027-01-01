@@ -132,6 +132,26 @@ test("a chunk fetched ahead of need can fail without reloading the page under th
   assert.equal(prevented, 1)
 })
 
+test("chunks fetched ahead together stay covered until the last one settles", async () => {
+  const { deps, calls } = fakeDeps()
+  const target = fakeTarget()
+  installChunkReloadHandlers(target, deps)
+  const failed = new TypeError("Failed to fetch dynamically imported module: /assets/Transcript-12345678.js")
+  let failSecond = (_error: Error) => {}
+  const ahead = loadAhead(() => Promise.reject(failed), () => new Promise((_resolve, reject) => { failSecond = reject }))
+  // The first chunk has failed and been reported. The second is still on its way.
+  target.dispatch("vite:preloadError", {})
+  await new Promise(resolve => setTimeout(resolve, 0))
+  target.dispatch("vite:preloadError", {})
+  failSecond(failed)
+  await ahead
+  assert.equal(calls.reloads, 0)
+  // A load that throws before it returns a promise is covered too.
+  await loadAhead(() => { throw failed })
+  target.dispatch("vite:preloadError", {})
+  assert.equal(calls.reloads, 1)
+})
+
 test("global error and unhandledrejection handlers only react to chunk failures", () => {
   const { deps, calls } = fakeDeps()
   const target = fakeTarget()

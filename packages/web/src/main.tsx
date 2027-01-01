@@ -152,7 +152,7 @@ function App({ account, onAccountChange }: {
   // Most visits open a session next, so Home fetches the transcript's code once it is idle instead of on the tap.
   // Safari has no idle callback.
   React.useEffect(() => {
-    const load = () => void loadAhead(() => Promise.all([import("./components/Transcript"), import("./components/Markdown")]))
+    const load = () => void loadAhead(() => import("./components/Transcript"), () => import("./components/Markdown"))
     if (!window.requestIdleCallback) {
       const timer = window.setTimeout(load, 2000)
       return () => window.clearTimeout(timer)

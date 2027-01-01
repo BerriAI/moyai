@@ -60,12 +60,14 @@ export function reloadOnceOnChunkError(deps: ChunkReloadDeps): boolean {
 // person is typing, so its failure is left to the load that needs the chunk.
 let loadsAhead = 0
 
-/** Runs a chunk load that nothing is waiting on. It never rejects and never reloads the page. */
-export async function loadAhead(load: () => Promise<unknown>): Promise<void> {
+/** Runs chunk loads that nothing is waiting on. It never rejects and never reloads the page, and it lasts until
+    every load has settled, so one that fails after another is still covered. */
+export async function loadAhead(...loads: (() => Promise<unknown>)[]): Promise<void> {
   loadsAhead++
   try {
-    await load()
-  } catch { /* The load that needs the chunk reports the failure. */ } finally {
+    // The load that needs a chunk reports its failure, so the outcomes are dropped here.
+    await Promise.allSettled(loads.map(async load => load()))
+  } finally {
     loadsAhead--
   }
 }
