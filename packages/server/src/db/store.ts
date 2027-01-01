@@ -212,6 +212,8 @@ export interface Store {
   /** Storage a feature owns. Inside a transaction, its calls run in that transaction. */
   slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
+  /** Runs the callback once this store's transaction commits, or at once outside one. A rolled-back transaction drops it. */
+  afterCommit(callback: () => void): void
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
   updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
@@ -312,7 +314,7 @@ export interface Store {
     options?: PreviewOptions,
   ): Promise<SessionEvent>
   listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
-  lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string): Promise<Record<string, unknown> | undefined>
+  lastPublication(sessionId: string, kind: "artifact_published" | "preview_published" | "talk_turn", id: string): Promise<Record<string, unknown> | undefined>
   /** The newest publication of each file and preview these sessions made, newest first. */
   listPublications(sessionIds: string[]): Promise<Pick<SessionEvent, "sessionId" | "kind" | "payload">[]>
   /**
@@ -467,6 +469,13 @@ async function bootstrapSchema(pool: pg.Pool): Promise<void> {
   }
 }
 
+// pg reports a connection the server ended while it sat idle (a failover, a restart, an
+// administrator terminating it) as "error" on the pool, after dropping that connection. With no
+// listener Node throws it as an uncaught exception and the server exits.
+function warnIdleConnectionError(error: Error): void {
+  console.warn("Database connection failed:", error.message)
+}
+
 export class PostgresStore implements Store {
   readonly attachments: PostgresAttachments
   readonly media: PostgresMedia
@@ -490,6 +499,7 @@ export class PostgresStore implements Store {
     private readonly commitCallbacks?: Array<() => void>,
   ) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
+    if (!this.pool.listeners("error").includes(warnIdleConnectionError)) this.pool.on("error", warnIdleConnectionError)
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
     this.attachments = new PostgresAttachments(this.pool, this.db)
@@ -1729,7 +1739,7 @@ export class PostgresStore implements Store {
     const id = `evt-${randomUUID()}`
     const message = sidebarMessage(kind, payload, options)
     const preview = message
-      ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now()), needs_you = NULL` : sql``
+      ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now()), needs_you = NULL, next_steps = NULL` : sql``
     const activity = eventUpdatesActivity(kind, payload) ? sql`last_active_at = now(),` : sql``
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
@@ -1773,7 +1783,7 @@ export class PostgresStore implements Store {
     }))
   }
 
-  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published" | "talk_turn", id: string) {
     const { rows: [event] } = await this.db.execute<{ payload: Record<string, unknown> }>(sql`
       SELECT payload FROM session_events WHERE session_id = ${sessionId} AND kind = ${kind}
         AND payload->>'id' = ${id} ORDER BY seq DESC LIMIT 1`)
@@ -2577,6 +2587,10 @@ function savedSliceFields(slice: MemorySlice, fields: Record<string, unknown>): 
 }
 
 export class MemoryStore implements Store {
+  afterCommit(callback: () => void): void {
+    callback()
+  }
+
   private readonly slices = new Map<{ memory(): MemorySlice }, MemorySlice>()
   // Restored fields of slices nothing has asked for yet. They are saved back unchanged.
   private detached: Record<string, unknown> = {}
@@ -2666,7 +2680,7 @@ export class MemoryStore implements Store {
   }
 
 
-  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published" | "talk_turn", id: string) {
     return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
   }
   async listPublications(sessionIds: string[]) {
@@ -3284,6 +3298,7 @@ export class MemoryStore implements Store {
     if (message) {
       this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
       session.needsYou = null
+      session.nextSteps = null
       this.notifyUserSessions(session.userId)
     }
     return evt

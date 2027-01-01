@@ -32,7 +32,7 @@ const SHIPPED: Record<PlatformFeatureId, Array<[name: string, access: "read" | "
   sessions: [
     ["create_session", "write"], ["list_sessions", "read"], ["get_session", "read"], ["send_message", "write"],
     ["read_session", "read"], ["read_attached_file", "read"], ["interrupt_session", "write"], ["delete_session", "write"],
-    ["set_session_title", "write"], ["set_needs_you", "write"],
+    ["set_session_title", "write"], ["set_needs_you", "write"], ["set_next_steps", "write"],
   ],
   bots: [["list_bots", "read"], ["delegate_to_bot", "write"]],
   outcomes: [
@@ -72,7 +72,7 @@ describe("platform tool catalog access table", () => {
     }
     const all = FEATURES.flatMap(feature => SHIPPED[feature].map(([name]) => name))
     assert.equal(new Set(all).size, all.length)
-    assert.equal(all.length, 33)
+    assert.equal(all.length, 34)
   })
 
   it("names the roles that may read and write each feature", () => {
