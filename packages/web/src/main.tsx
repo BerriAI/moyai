@@ -58,6 +58,7 @@ import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
+import { lazyChunk } from "./lazyChunk"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 import { Menu } from "lucide-react"
 import "./mobile.css"
@@ -71,7 +72,7 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
   return apps
 }
 
-const Settings = React.lazy(() => import("./components/Settings"))
+const Settings = lazyChunk(() => import("./components/Settings").then(module => module.default))
 const emptyTimeline = createSessionTimeline().snapshot()
 const NO_MODELS = "No models are available. Ask an admin to check the AI Gateway settings."
 /** Whether the composer of a chat offers skills and connectors. Other chats send a chosen skill to a new one. */
@@ -94,6 +95,9 @@ function App({ account, onAccountChange }: {
     navigate: navigateRoute,
   } = useAppRoute(workspaceApps)
   usePageUsage(route)
+  // Settings is one tap from every page, so its code is fetched while the page is idle instead of on that tap.
+  const signedIn = Boolean(account)
+  React.useEffect(() => { if (signedIn) return Settings.preloadWhenIdle() }, [signedIn])
   const routeRef = React.useRef(route)
   routeRef.current = route
   const activeTab = route.tab

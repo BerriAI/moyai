@@ -170,7 +170,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { show, window, container, form, render, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
+  return { show, window, container, server, form, render, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -2821,6 +2821,57 @@ test("Settings groups the same authorized sections in the sidebar and mobile pic
   assert.deepEqual(sidebarGroups(), expectedGroups.slice(0, 2))
   assert.deepEqual(pickerGroups(), expectedGroups.slice(0, 2))
   assert.equal(picker().value, "profile")
+})
+
+test("Settings leaves the Administration sections out of what Profile loads, and fetches them once the page is idle", async t => {
+  const { renderSettings, container, window, server } = await sessionView(t)
+  // Every section here draws its heading before its data, so a failed read is enough.
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Unavailable" }, { status: 503 }))
+  const idle: Array<(() => void) | undefined> = []
+  Object.assign(window, {
+    requestIdleCallback: (run: () => void) => idle.push(run) - 1,
+    cancelIdleCallback: (id: number) => { idle[id] = undefined },
+  })
+  const sections = ["HarnessSettings", "GatewayModelsCard", "WorkloadIdentitySettings"]
+  const loaded = async () => (await Promise.all(sections.map(async file =>
+    (await server.moduleGraph.getModuleByUrl(`/components/${file}.tsx`, true))?.ssrModule ? file : null))).filter(Boolean)
+  const shown = async (heading: string) => {
+    for (let tries = 0; tries < 200 && ![...container.querySelectorAll("h1, h2")].some(node => node.textContent === heading); tries++) {
+      await act(() => new Promise(resolve => setTimeout(resolve, 10)))
+    }
+    return [...container.querySelectorAll("h1, h2")].some(node => node.textContent === heading)
+  }
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "accounts" } as const
+  const props = { section: "profile" as const, onSelectSection: () => {} }
+
+  await renderSettings({ ...props, account })
+  assert.equal(container.querySelector("h1")?.textContent, "Profile")
+  assert.deepEqual(await loaded(), [], "Profile draws without the Administration code")
+  assert.equal(idle.length, 0, "a member can open none of those sections, so none is fetched ahead")
+
+  // A section opened before its code arrives keeps the page frame and says it is loading.
+  const admin = { ...account, role: "admin" } as const
+  await renderSettings({ ...props, account: admin, section: "security-privacy" })
+  assert.equal(container.querySelector('header [aria-current="page"]')?.textContent, "Security & privacy")
+  assert.equal(container.querySelector("h1")?.textContent, "Security & privacy")
+  assert.ok(await shown("Cloud access"))
+
+  await renderSettings({ ...props, account: admin })
+  assert.deepEqual(await loaded(), ["WorkloadIdentitySettings"], "only the section that was opened")
+  assert.equal(idle.filter(Boolean).length, 3, "an admin's other three sections wait for the page to be idle")
+  for (const run of idle) run?.()
+  for (let tries = 0; tries < 200 && (await loaded()).length < sections.length; tries++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(await loaded(), sections)
+
+  // Fetched ahead, a section opens in the same render. The loading line is never drawn, not even for a moment.
+  let loadingLines = 0
+  const watch = new window.MutationObserver(() => { if (/Loading settings/.test(container.textContent ?? "")) loadingLines++ })
+  watch.observe(container, { childList: true, subtree: true, characterData: true })
+  await renderSettings({ ...props, account: admin, section: "harnesses" })
+  await act(() => new Promise(resolve => setTimeout(resolve, 20)))
+  watch.disconnect()
+  assert.equal(container.querySelector("h1")?.textContent, "Coding harnesses")
+  assert.equal(loadingLines, 0)
 })
 
 test("clicking the current People & access sidebar item leaves the tab open", async t => {

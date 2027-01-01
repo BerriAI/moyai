@@ -41,7 +41,7 @@ import { draftAwaitingModels } from "../modelSelection"
 import { HomeBots } from "./BotsPanel"
 import { botExamples } from "./botExamples"
 import { returningFromSlack } from "./BotSlack"
-import { botSessions, personalSessions } from "./SessionHistory"
+import { botSessions } from "./SessionHistory"
 import { BotChatControls, BotChatSurface, useBotChatView } from "./BotChat"
 import { useApprovalTarget } from "./useApprovalTarget"
 import { BotAvatar } from "./BotAvatar"
@@ -554,7 +554,7 @@ export function SessionView({
       {talkButton}
       <div className="home-content">
         {talk?.on ? <TalkStage talk={talk} size="large" /> : incognito ? <IncognitoIntro mode={incognito} /> : <h1>What are we building?</h1>}
-        {phone && !incognito && <HomeActivity sessions={personalSessions(sessions)} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
+        {phone && !incognito && <HomeActivity sessions={sessions} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
         <div className="home-prompt">{composer}</div>
         <div>
           <div className="session-access">

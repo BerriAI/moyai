@@ -46,6 +46,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - The sidebar opens as a modal dialog on small screens.
 - On small screens the closed menu draws no session rows. Opening it draws the first screenful at once and the rest right after.
+- Home on a phone builds its session rows when the session list changes, not each time the app draws. It stays mounted behind Settings and Customizations, where each letter typed in a search box draws the app again.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
 
@@ -63,6 +64,13 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - SSO redirects and session-expiry bounces save the full in-app route and restore it after sign-in instead of landing on Home.
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.
+
+## Settings
+
+- Profile draws without the code for the Administration sections (Session execution, Harnesses, the AI Gateway model list, Cloud access). Each is its own chunk, fetched when its section is first opened.
+- Once the signed-in page is idle it fetches the Settings code, and open Settings fetches the Administration sections the account can open. A section whose code is already there draws in the same step as the tap, with no loading line.
+- A section whose code has not arrived says so inside the Settings frame: the section list and the page title stay.
+- Code fetched ahead of need never reloads the page when the fetch fails. Opening that page later reloads once, as for any missing chunk.
 
 ## Connecting an MCP client
 

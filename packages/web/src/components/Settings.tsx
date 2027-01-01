@@ -11,17 +11,13 @@ import { Initials } from "../brand"
 import { AccountAvatar } from "./AccountAvatar"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
-import { HarnessSettings } from "./HarnessSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
 import { OrganizationInstructions, PersonalResponsePreferences, TeamInstructions } from "./ResponsePreferences"
 import { ModelLogo } from "./ModelLogo"
 import { SearchSelect } from "./SearchSelect"
 import { SecretList } from "./SecretList"
-import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
-import { SessionExecutionSettings } from "./SessionExecutionSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
-import { GatewayModelsCard } from "./GatewayModelsCard"
 import { A2AGatewayCard } from "./A2AGatewayCard"
 import { SsoSettings } from "./SsoSettings"
 import { McpCallbackSettings } from "./McpCallbackSettings"
@@ -34,7 +30,19 @@ import { currentAppearance, setAppearance, subscribeAppearance, type Appearance 
 import { archiveAfterDays, setArchiveAfterDays, subscribeArchiveAfter, type ArchiveAfterDays } from "../archivePreference"
 import { desktop } from "../desktop"
 import { NotificationSettings } from "./NotificationSettings"
+import { lazyChunk } from "../lazyChunk"
 import "./settings.css"
+
+// The Administration sections are most of the Settings code and members never open them, so each is its own
+// chunk. Profile then needs only its own part.
+const SessionExecutionSettings = lazyChunk(() => import("./SessionExecutionSettings").then(module => module.SessionExecutionSettings))
+const HarnessSettings = lazyChunk(() => import("./HarnessSettings").then(module => module.HarnessSettings))
+const GatewayModelsCard = lazyChunk(() => import("./GatewayModelsCard").then(module => module.GatewayModelsCard))
+const WorkloadIdentitySettings = lazyChunk(() => import("./WorkloadIdentitySettings").then(module => module.WorkloadIdentitySettings))
+const sectionChunks: Partial<Record<SettingsSection, { preloadWhenIdle: () => () => void }>> = {
+  "session-execution": SessionExecutionSettings, harnesses: HarnessSettings, gateway: GatewayModelsCard, "security-privacy": WorkloadIdentitySettings,
+}
+const sectionLoading = <p role="status">Loading settings…</p>
 
 const BUILT_IN_ROLE_LABEL: Record<string, string> = { admin: "Admin", member: "Member" }
 
@@ -160,6 +168,13 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
     setUsersRoleFilter(roleId)
     onSelectSection("people-and-access", "users")
   }, [onSelectSection])
+  // Once Settings is open the next tap is likely another section, so the ones this account can open are
+  // fetched while the page is idle.
+  const ahead = items.map(([id]) => id).filter(id => sectionChunks[id]).join(" ")
+  React.useEffect(() => {
+    const cancels = ahead.split(" ").map(id => sectionChunks[id as SettingsSection]?.preloadWhenIdle())
+    return () => cancels.forEach(cancel => cancel?.())
+  }, [ahead])
   React.useLayoutEffect(() => {
     if (active !== section ||
       (active === "people-and-access" && peopleTab && selectedPeopleTab !== peopleTab)) onReplaceSection(active)
@@ -248,16 +263,18 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
               </section>}
           <SpeechSettings revision={gatewaySaves} onSaved={onSpeechChange} />
         </>}
-        {active === "harnesses" && <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
-          defaults={<>
-            {canDo("defaults.manage") && <SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />}
-            {admin && <OrganizationInstructions />}
-          </>} />}
-        {active === "session-execution" && admin && <SessionExecutionSettings />}
+        {active === "harnesses" && <React.Suspense fallback={sectionLoading}>
+          <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
+            defaults={<>
+              {canDo("defaults.manage") && <SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />}
+              {admin && <OrganizationInstructions />}
+            </>} />
+        </React.Suspense>}
+        {active === "session-execution" && admin && <React.Suspense fallback={sectionLoading}><SessionExecutionSettings /></React.Suspense>}
         {active === "connections" && connections}
         {active === "security-privacy" && <>
           <PanelHeader title="Security & privacy" description="Manage your organization’s cloud access and privacy settings." />
-          {canDo("cloud.manage") && <WorkloadIdentitySettings />}
+          {canDo("cloud.manage") && <React.Suspense fallback={sectionLoading}><WorkloadIdentitySettings /></React.Suspense>}
           {admin && directory && <TelemetrySettings />}
           {admin && <McpCallbackSettings />}
           {admin && <PostHogSettings />}
@@ -1031,7 +1048,9 @@ function GatewaySettings({ onSave, signedInWithSso, onModelsChange }: {
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {settings && <GatewaySettingsForm key={settings.updatedAt ?? "new"} settings={settings} signedInWithSso={signedInWithSso}
       saved={saved} onEdit={() => setSaved(false)} onSave={next => { setData(next); setSaved(true); onSave(next) }} />}
-    {settings?.url && <GatewayModelsCard key={"models:" + (settings.updatedAt ?? "new")} onChanged={onModelsChange} />}
+    {settings?.url && <React.Suspense fallback={sectionLoading}>
+      <GatewayModelsCard key={"models:" + (settings.updatedAt ?? "new")} onChanged={onModelsChange} />
+    </React.Suspense>}
     <GatewayOptionsCard showLoginRegistration={false} />
     <A2AGatewayCard />
   </section>
