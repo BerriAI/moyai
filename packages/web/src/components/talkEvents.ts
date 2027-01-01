@@ -172,14 +172,15 @@ export function talkLive({ items, runQueueStates }: Pick<SessionTimeline, "items
   // whole when they run long, since it is the one that changed the work.
   const mine = asked.filter(item => eventTurn(item.event) === turn).map(item => item.text)
   const request = mine.length > 1 ? `${clip(mine[0], REQUEST / 2)} Then they added: ${clip(mine.at(-1)!, REQUEST / 2)}` : clip(mine[0] ?? "", REQUEST)
-  let plan: string | undefined
+  // The newest plan is the only one that counts, even when none of its steps is under way.
+  let plan: string | null | undefined
   let tool: string | undefined
   let said: string | undefined
-  for (let at = items.length - 1; at >= 0 && !(plan && said); at--) {
+  for (let at = items.length - 1; at >= 0 && !(plan !== undefined && said); at--) {
     const item = items[at]
     if (item.kind === "activity" && item.runId === turn && !item.finished) {
       // The plan can sit on an earlier row than the newest tool, and it says more about where the work is.
-      plan ??= item.plan?.find(entry => entry.status === "in_progress")?.content
+      if (plan === undefined && item.plan) plan = item.plan.find(entry => entry.status === "in_progress")?.content ?? null
       const step = item.tools.filter(tool => tool.state === "pending").at(-1) ?? item.tools.at(-1)
       const detail = step?.details?.command ?? step?.details?.path
       tool ??= step && (detail ? `${step.name}: ${detail}` : step.name)

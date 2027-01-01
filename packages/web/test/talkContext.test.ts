@@ -93,6 +93,12 @@ it("shows the plan's current step ahead of the newest tool, and never the words 
     event("two", "assistant_delta", { text: "Reading it now." }), event("two", "tool_call", { name: "Read", callId: "b", details: { path: "src/retry.ts" } }),
   ]
   assert.equal(talkLive(timeline(earlier), true, false).step, "Fix the retry helper")
+  // A newer plan with nothing under way replaces the old one, so its finished step is not told as current.
+  const replanned = [
+    ...earlier, event("two", "plan", { entries: [{ content: "Fix the retry helper", status: "completed" }, { content: "Run the suite", status: "pending" }] }),
+    event("two", "tool_call", { name: "Bash", callId: "c", details: { kind: "execute", command: "npm test" } }),
+  ]
+  assert.equal(talkLive(timeline(replanned), true, false).step, "Run command: npm test")
   const writing = [...asked, event("two", "assistant_delta", { text: "I will start wi" })]
   assert.equal(talkLive(timeline(writing), true, false).said, undefined)
 })
