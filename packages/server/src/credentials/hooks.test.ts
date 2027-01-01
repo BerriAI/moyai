@@ -77,6 +77,11 @@ test("a built-in hook grants workspace access and its error reaches the caller a
   await assert.rejects(hooks.run(request, kept), error => error === revoked)
   // The other hook's secret is still redacted from whatever reports the failure.
   assert.deepEqual(kept, [vaultToken])
+  // A hook registered earlier that also fails does not hide the built-in error.
+  const first = new CredentialHooks()
+  first.register("broken", () => { throw new Error("down") })
+  first.register("slack", async () => { throw revoked }, { builtIn: true })
+  await assert.rejects(first.run(request, []), error => error === revoked)
 })
 
 test("a hook that throws or times out blocks the turn without showing its error", async () => {
