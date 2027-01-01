@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:cryp
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
 import type { ChatSurfaceId } from "../agentchat/types.js"
+import { chatSurface } from "../agentchat/surfaces.js"
 import { context, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
@@ -1519,7 +1520,7 @@ export class SessionOrchestrator {
     let queuedLoginRevision: string | undefined
     const principal = params.initiator ? params.initiator.userId : params.userId
     if (this.durable && this.gateway.login && params.interactive && principal) {
-      if (params.message?.source.kind !== "slack") {
+      if (!chatSurface(params.message?.source)?.senderLogin) {
         const { revision, queuedRevision } = await this.gateway.login.account(principal, params.loginRevision, "queue")
         params = { ...params, loginRevision: params.loginRevision ?? revision }
         queuedLoginRevision = queuedRevision
@@ -2306,9 +2307,8 @@ export class SessionOrchestrator {
     // the same connector access as the session that spawned them.
     const inheritedMcp = !taskMcp && !allowTools && delegateMcp
       && !session.taskKey && !!session.parentSessionId && !session.botId
-    const slackSource = source as { kind?: string; connectorId?: string } | undefined
-    const connectorId = run.initiatorSource === "connector" && !interactive && !session.botId && slackSource?.kind === "slack"
-      && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
+    const connectorId = run.initiatorSource === "connector" && !interactive && !session.botId && chatSurface(source)?.connectorWakes
+      && run.operationKey.startsWith(wakePrefix) ? (source as { connectorId?: string }).connectorId : undefined
     // Whose memory and preferences shape this turn. Agent-started turns have no human sender.
     const personalSender = agentStarted || session.unpersonalized ? null : userId
     const steeringKey = (source && !session.botId) || allowTools ? this.steeringKey(session, run.id) : undefined
