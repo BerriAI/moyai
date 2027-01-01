@@ -64,9 +64,12 @@ export function findingsIn(file: string, source: string): Finding[] {
     const text = `${property}: ${raw.trim()}`
     if (property === "font") {
       // The shorthand: an optional weight, then the size, then "/" and a line height.
-      const found = /(?:(?<![\w.-])([1-9]00|[1-9]\d0|[1-9]\d\d)\s+)?(\d*\.?\d+)px/.exec(value)
-      if (found?.[1] && !weight.allowed(Number(found[1]), "")) findings.push({ file, line, rule: weight.name, text, use: weight.use })
-      if (found && !size.allowed(Number(found[2]), "px")) findings.push({ file, line, rule: size.name, text, use: size.use })
+      // What follows the slash is a line height, which has no scale of its own here. A bare three-digit number is the weight.
+      const parts = value.replace(/\/\s*[\d.]+[a-z%]*/g, " ")
+      const heavy = /(?<![\w.-])([1-9]\d\d)(?![\w.%-])/.exec(parts)
+      const tall = /(?<![\w.-])(\d*\.?\d+)px/.exec(parts)
+      if (heavy && !weight.allowed(Number(heavy[1]), "")) findings.push({ file, line, rule: weight.name, text, use: weight.use })
+      if (tall && !size.allowed(Number(tall[1]), "px")) findings.push({ file, line, rule: size.name, text, use: size.use })
     }
     for (const rule of rules) {
       if (!rule.property.test(property)) continue
@@ -141,6 +144,8 @@ test("the scale check reads a stylesheet the way it is written", () => {
   assert.deepEqual(found(".a { font: 500 14px/1.5 var(--ui-font); }"), [])
   assert.deepEqual(found(".a { font: 640 15px/1.5 var(--ui-font); }"), ["font-weight", "font-size"])
   assert.deepEqual(found(".a { font: 12.5px var(--ui-font-mono); }"), ["font-size"])
+  assert.deepEqual(found(".a { font: 500 var(--ui-text-md)/21px var(--ui-font); } .b { font: var(--ui-text-md)/21px var(--ui-font); }"), [])
+  assert.deepEqual(found(".a { font: 550 var(--ui-text-md)/1.5 var(--ui-font); } .b { font: italic 15px/20px serif; }"), ["font-weight", "font-size"])
   assert.deepEqual(found(".a { animation: appear 140ms ease-out; }"), ["duration"])
   assert.deepEqual(found(".a { animation: appear 160ms var(--ui-ease-out); animation: spin 1s linear infinite; }"), [])
   assert.deepEqual(found(".a { animation: spin 1s linear infinite, appear 140ms ease-out; }"), ["duration"])
