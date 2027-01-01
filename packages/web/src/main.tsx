@@ -1244,6 +1244,10 @@ function App({ account, onAccountChange }: {
               models={models} modelsError={modelError} modelLoadFailed={modelLoadFailed}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
+              onOpenSession={(id) => {
+                navigateSession(id)
+                void refreshSessions().catch(() => {})
+              }}
               onModelsChange={async () => {
                 // A load still in flight holds the list from before this change, so it is ignored.
                 const reload = ++modelReloads.current
