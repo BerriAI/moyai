@@ -13,14 +13,20 @@ interface Call {
   mic?: MediaStream
   meter?: AudioContext
   frame?: number
-  /** Requests the voice sent since the agent last finished a turn. */
-  pending: number
+  /** Tool calls the model is still waiting on. It is not asked to speak until they are answered. */
+  open: number
+  /** The voice asked for the stop, so the stopped turn is not news. */
+  stopping: boolean
+  /** The browser would not play the voice. */
+  silent: boolean
   /** The newest finished turn already handed to the voice. */
   heard?: string
   /** The request said on Home that is starting a session. The call carries over into that session only. */
   starting?: string
   /** Those words, while the call waits to see that the session it moved into opens with them. */
   claim?: string
+  /** The approval now waiting on screen has been mentioned. */
+  asked: boolean
   /** The model is composing a reply. It refuses a second one until this one is done. */
   replying: boolean
   /** Something arrived mid-reply that still has to be spoken. */
@@ -34,13 +40,13 @@ interface TalkState {
   /** False when the browser gave no microphone. The voice still reads answers aloud. */
   mic: boolean
   muted: boolean
-  /** The agent is working on something that was said. */
-  working: boolean
+  /** Requests that were said and are on their way to the agent. */
+  sending: number
   caption: string
   error: string
 }
 
-const off: TalkState = { phase: "off", mic: true, muted: false, working: false, caption: "", error: "" }
+const off: TalkState = { phase: "off", mic: true, muted: false, sending: 0, caption: "", error: "" }
 
 interface TalkOptions {
   /** The session being spoken with. None on Home, where the first request starts one. */
@@ -48,6 +54,8 @@ interface TalkOptions {
   timeline: SessionTimeline
   /** This page can be spoken with. A call ends when the person moves to one that cannot. */
   allowed: boolean
+  /** The agent is working in this session. */
+  busy: boolean
   /** The agent is waiting for an approval on screen. */
   needsApproval: boolean
   onSend: (message: string) => Promise<void>
@@ -75,7 +83,7 @@ export function useTalk(options: TalkOptions) {
     if (current?.events.readyState !== "open") return
     for (const message of messages) {
       if (message.type === speak.type) {
-        if (current.replying) {
+        if (current.replying || current.open) {
           current.owed = true
           continue
         }
@@ -85,9 +93,18 @@ export function useTalk(options: TalkOptions) {
     }
   }
 
-  const pend = (current: Call, pending: number) => {
-    current.pending = pending
-    setState(now => now.working === pending > 0 ? now : { ...now, working: pending > 0 })
+  // Speaks what was held back, once the model is free to.
+  const flush = (current: Call) => {
+    if (!current.owed || current.replying || current.open) return
+    current.owed = false
+    tell([speak])
+  }
+  // Answers a tool call that took a while. `aloud` has the model say so.
+  const answer = (current: Call, callId: string, output: string, aloud = true) => {
+    current.open--
+    if (call.current !== current) return
+    tell(talkReplies([{ callId, output }], aloud))
+    flush(current)
   }
 
   // Hands over every turn that ended since the last one the voice heard, in order. Waits for the channel, so none
@@ -95,18 +112,28 @@ export function useTalk(options: TalkOptions) {
   const report = () => {
     const current = call.current
     if (current?.events.readyState !== "open" || current.claim !== undefined) return
-    const turns = unheardTurns(finishedTurns(latest.current.timeline.items), current.heard)
-    for (const turn of turns) {
+    for (const turn of unheardTurns(finishedTurns(latest.current.timeline.items), current.heard)) {
       current.heard = turn.id
-      // A stop was asked for, so the voice is told without saying it again.
-      tell(turn.stopped ? talkNote("The agent was stopped before it finished.") : talkAnswer(turn.text))
+      if (!turn.stopped) tell(talkAnswer(turn.text))
+      // A stop from the screen is news. One the voice asked for has been said already.
+      else tell(talkNote("The agent was stopped before it finished.", !current.stopping))
+      current.stopping = false
     }
-    if (turns.length) pend(current, 0)
+  }
+  // Mentions an approval that is waiting, once, and only to a call that belongs to this session.
+  const ask = () => {
+    const current = call.current
+    if (!current) return
+    if (!latest.current.needsApproval) current.asked = false
+    else if (!current.asked && current.claim === undefined && current.events.readyState === "open") {
+      current.asked = true
+      tell(approval)
+    }
   }
   // What a call needs to hear when it joins a session: what finished meanwhile, and an approval that is waiting.
   const brief = () => {
     report()
-    if (latest.current.needsApproval) tell(approval)
+    ask()
   }
 
   const end = React.useCallback((error = "") => {
@@ -154,38 +181,39 @@ export function useTalk(options: TalkOptions) {
     for (const action of talkActions(event)) {
       if (action.type === "phase") setState(now => ({ ...now, phase: action.phase }))
       // A new reply means the call recovered, so an earlier error from the model no longer covers the words.
-      else if (action.type === "caption") setState(now => action.reset ? { ...now, caption: action.text, error: "" } : { ...now, caption: now.caption + action.text })
+      else if (action.type === "caption") setState(now => action.reset ? { ...now, caption: action.text, error: current.silent ? now.error : "" } : { ...now, caption: now.caption + action.text })
       else if (action.type === "error") setState(now => ({ ...now, error: action.message }))
       else if (action.type === "reply") tell(talkReplies([action]))
       else if (action.type === "send") {
         if (!latest.current.sessionId) current.starting = action.message
-        pend(current, current.pending + 1)
+        current.open++
+        current.stopping = false
+        setState(now => ({ ...now, sending: now.sending + 1 }))
+        const sent = () => { if (call.current === current) setState(now => ({ ...now, sending: Math.max(0, now.sending - 1) })) }
         // The call is answered once the request is on its way. The agent's answer follows on its own, as every
         // finished turn does, so no answer has to be matched to the request that asked for it.
         latest.current.onSend(action.message).then(() => {
-          if (call.current === current) tell(talkReplies([{ callId: action.callId, output: "Sent. The agent's answer will follow." }], false))
+          sent()
+          answer(current, action.callId, "Sent. The agent's answer will follow.", false)
         }, error => {
           if (current.starting === action.message) current.starting = undefined
-          if (call.current !== current) return
-          pend(current, Math.max(0, current.pending - 1))
-          tell(talkReplies([{ callId: action.callId, output: `It was not sent: ${errorMessage(error)}` }]))
+          sent()
+          answer(current, action.callId, `It was not sent: ${errorMessage(error)}`)
         })
       } else {
+        current.open++
         // Say it stopped only once the server has accepted the stop.
         latest.current.onStop().then(() => {
-          if (call.current !== current) return
-          pend(current, 0)
-          tell(talkReplies([{ callId: action.callId, output: "Stopped." }]))
-        }, error => {
-          if (call.current === current) tell(talkReplies([{ callId: action.callId, output: `It was not stopped: ${errorMessage(error)}` }]))
-        })
+          current.stopping = true
+          answer(current, action.callId, "Stopped.")
+        }, error => answer(current, action.callId, `It was not stopped: ${errorMessage(error)}`))
       }
     }
     // News that arrived mid-reply is spoken now, after this reply's own tool calls are answered. A reply that
     // one of those answers just asked for covers it.
-    if (type === "response.done" && current.owed) {
-      current.owed = false
-      if (!current.replying) tell([speak])
+    if (type === "response.done") {
+      if (current.replying) current.owed = false
+      flush(current)
     }
   }
 
@@ -198,7 +226,7 @@ export function useTalk(options: TalkOptions) {
     // Made here, on the click, so the browser lets the orb's meter run.
     let meter: AudioContext | undefined
     try { meter = new AudioContext() } catch {}
-    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), pending: 0, replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id }
+    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, stopping: false, silent: false, asked: false, replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id }
     call.current = current
     setState({ ...off, phase: "connecting" })
     try {
@@ -211,7 +239,10 @@ export function useTalk(options: TalkOptions) {
         if (!voice || call.current !== current) return
         speaker.srcObject = voice
         void speaker.play().catch(() => {
-          if (call.current === current) setState(now => ({ ...now, error: "Your browser blocked the sound. End the call and start it again." }))
+          if (call.current !== current) return
+          // Kept on screen for the rest of the call, since a new reply would be just as silent.
+          current.silent = true
+          setState(now => ({ ...now, error: "Your browser blocked the sound. End the call and start it again." }))
         })
         try { follow(current, mic ? [voice, mic] : [voice]) } catch {}
       }
@@ -286,12 +317,11 @@ export function useTalk(options: TalkOptions) {
   const ended = finishedTurns(options.timeline.items).at(-1)?.id
   React.useEffect(report, [ended])
 
-  React.useEffect(() => {
-    if (options.needsApproval && call.current?.claim === undefined) tell(approval)
-  }, [options.needsApproval])
+  React.useEffect(ask, [options.needsApproval])
   React.useEffect(() => () => end(), [end])
 
-  return { ...state, on: state.phase !== "off", orb, start: () => void start(), end: () => end(), mute }
+  const { sending, ...shown } = state
+  return { ...shown, working: sending > 0 || options.busy, on: state.phase !== "off", orb, start: () => void start(), end: () => end(), mute }
 }
 
 /** The round button that starts and ends a call, at the top right of Home and of a session. */
