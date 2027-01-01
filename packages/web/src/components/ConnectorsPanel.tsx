@@ -2,7 +2,7 @@ import React from "react"
 import { ConnectorControls, ConnectorEditor, ConnectorReviews, ConnectorSetup } from "./ConnectorManagement"
 import { useGatewayActions } from "./gatewayActions"
 import { ExternalLink, Plus, RefreshCw } from "lucide-react"
-import type { CatalogConnector, GatewayMcpServer } from "@moyai/shared"
+import { catalogAudiences, inCatalogScope, type CatalogConnector, type CatalogScopeFilter, type GatewayMcpServer } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ConnectorIcon } from "./Mention"
@@ -12,6 +12,7 @@ import "./integrations.css"
 import { CatalogDetail, CatalogSection, authLabel, useCatalogInstall } from "./ConnectorCatalog"
 import { connectorKey } from "@moyai/shared"
 import { filterInstalled } from "../connectorCatalog"
+import { ScopeBadge, ScopeToolbar, useCatalogScopes } from "./CatalogScope"
 import { canSignInHere, connectorStartPath, useConnectorSignIn } from "./useConnectorSignIn"
 
 const MCP_DOCS = "https://docs.litellm.ai/docs/mcp"
@@ -109,9 +110,15 @@ export function ConnectorsPanel({
   const setUp = (server: GatewayMcpServer) => { setSelectedId(server.id); show("setup") }
   const [gatewayGuideOpen, setGatewayGuideOpen] = React.useState(false)
   const toolsRequest = React.useRef(0)
+  const scopes = useCatalogScopes()
+  const [filter, setFilter] = React.useState<CatalogScopeFilter>({ scope: "all" })
+  // Sharing can change on the gateway with the list, so every reload after the first reads both.
+  const refetchScopes = React.useRef(scopes.refetch)
+  refetchScopes.current = scopes.refetch
 
   const refreshTools = React.useCallback(async () => {
     const request = ++toolsRequest.current
+    if (request > 1) void refetchScopes.current()
     setToolsLoading(true)
     setToolsError("")
     try {
@@ -140,7 +147,12 @@ export function ConnectorsPanel({
   }, [mcps, refreshTools])
 
   const search = query.trim().toLowerCase()
-  const visibleServers = filterInstalled(mcps, search, endpointHost)
+  // After a failed read the last answer may be out of date, so nothing is labelled until a retry works.
+  const granted = scopes.isError ? undefined : scopes.data?.mcps
+  const shared = granted && scopes.data
+  const audiencesOf = (server: GatewayMcpServer) => shared
+    && catalogAudiences(shared, Object.hasOwn(granted, server.id) ? granted[server.id] : undefined)
+  const visibleServers = filterInstalled(mcps, search, endpointHost).filter(server => !shared || inCatalogScope(audiencesOf(server), filter))
   const catalogEntry = catalogName ? catalog?.find(entry => connectorKey(entry.name) === connectorKey(catalogName)) : undefined
   return <div className="management-panel">
     <div className="panel-content">
@@ -160,10 +172,10 @@ export function ConnectorsPanel({
         client={catalog?.find(entry => entry.name === selectedServer.needsOAuthClient)?.oauthClient} done={done}
         close={() => { show(undefined); setSelectedId(null) }} />}
       {toolsError && <ErrorNotice>{toolsError}<Button variant="ghost" onClick={() => void refreshTools()}>Retry</Button></ErrorNotice>}
-      <div className="management-toolbar">
+      <ScopeToolbar what="MCP servers" filter={shared ? filter : { scope: "all" }} onFilter={setFilter} ready={Boolean(shared)} partial={shared?.complete === false}
+        failed={scopes.isError || Boolean(scopes.data && !granted)} retry={() => void scopes.refetch()} hint="Type @ in chat to use one.">
         <SearchField value={query} onChange={onQueryChange} placeholder="Search MCP servers" />
-        <span className="management-muted">Type @ in chat</span>
-      </div>
+      </ScopeToolbar>
       {catalog && <h2 className="connector-heading">Your MCP servers <span className="management-muted">{visibleServers.length}</span></h2>}
       <section aria-label="MCP servers" className="integration-grid" style={catalog ? { marginTop: 0 } : undefined}>
         {visibleServers.map(server => <div key={server.id} className="integration-card">
@@ -171,6 +183,7 @@ export function ConnectorsPanel({
             <ConnectorIcon name={server.name} logoUrl={server.logoUrl} icon={server.icon} size={22} />
             <strong>{server.name}</strong>
             {server.description && <small>{server.description}</small>}
+            <ScopeBadge audiences={audiencesOf(server)} />
           </button>
           {server.needsOAuthClient ? canSetUp
             ? <button className="integration-connect" data-state="needed" onClick={() => setUp(server)}>Set up</button>
@@ -182,7 +195,7 @@ export function ConnectorsPanel({
             : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
         </div>)}
         {!visibleServers.length && !toolsError && <p className="management-muted" role="status">
-          {toolsLoading ? "Loading MCP servers…" : search ? "No matching MCP servers." : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
+          {toolsLoading ? "Loading MCP servers…" : search ? "No matching MCP servers." : mcps.length && filter.scope !== "all" ? (shared?.complete === false ? "No MCP servers are known to be shared this way." : "No MCP servers are shared this way yet.") : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
         </p>}
       </section>
       {catalog && <CatalogSection catalog={catalog} search={query} actions={actions} open={setCatalogName} installer={installer} done={installed} />}
