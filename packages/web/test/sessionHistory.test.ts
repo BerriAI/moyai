@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import test, { afterEach } from "node:test"
-import { act, createElement } from "react"
+import { act, createElement, Profiler } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema, type Session, type SessionFolder } from "@moyai/shared"
@@ -738,6 +738,53 @@ test("the Archive draws its rows once opened, and a long list draws every row af
       archive.dispatchEvent(new dom.window.Event("toggle"))
     })
     assert.equal(archive.querySelector("button[aria-expanded]")!.getAttribute("aria-expanded"), "true")
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
+})
+
+test("a change to one session in a long list draws once and touches only that session's row", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const root = createRoot(container)
+  const sessions = Array.from({ length: 300 }, (_, index) => ({ ...first, id: `recent-${index}`, title: `Recent ${index}` }))
+  const props = { selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {} }
+  let draws = 0
+  const draw = (list: Session[]) => act(() => root.render(createElement(Profiler, { id: "list", onRender() { draws++ } },
+    createElement(SessionHistory, { rows: historyRows(list, new Set()), ...props }))))
+  const drawn = () => [...container.querySelectorAll(".sidebar-session")]
+  try {
+    draw(sessions)
+    const before = drawn()
+    assert.equal(before.length, sessions.length)
+    const changes = new dom.window.MutationObserver(() => {})
+    changes.observe(container, { subtree: true, childList: true, characterData: true, attributes: true })
+    draws = 0
+    draw(sessions.map(session => session.id === "recent-7" ? { ...session, title: "Renamed" } : session))
+    const changed = changes.takeRecords()
+    assert.equal(draws, 1, "the list is drawn once for the change, with no second pass")
+    const after = drawn()
+    const row = after.find(item => item.querySelector(".session-title")!.textContent === "Renamed")
+    assert.ok(row, "the new title is on screen")
+    assert.ok(after.every((item, index) => item === before[index]), "every row is still the element it was, so none was built anew")
+    // Today the new title is 4 changes: its text, its tooltip, and the labels of the two buttons that name it.
+    // The limit leaves room for one more control on a row, never for a second row.
+    assert.ok(changed.length <= 6, `one new title changed the page ${changed.length} times`)
+    assert.ok(changed.every(change => row.contains(change.target)), "nothing outside the row changed")
   } finally {
     act(() => root.unmount())
     globalThis.window = previousWindow
