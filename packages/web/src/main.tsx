@@ -58,6 +58,7 @@ import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
+import { installPressFeedback } from "./press"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 import { Menu } from "lucide-react"
 import "./mobile.css"
@@ -1312,6 +1313,7 @@ const chunkReloadDeps: ChunkReloadDeps = {
   build: import.meta.url,
 }
 installChunkReloadHandlers(window, chunkReloadDeps)
+installPressFeedback(window)
 
 // Opening a Slack link over an existing home tab changes only the fragment.
 // Run the same session check as a new tab, including SSO for expired grants.

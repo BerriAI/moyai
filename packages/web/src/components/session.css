@@ -308,7 +308,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .composer-stop:disabled { opacity: .5; }
 .composer-send:enabled:hover { opacity: .86; }
 .composer-stop:enabled:hover { background: var(--ui-hover); }
-.composer-send:enabled:active, .composer-stop:enabled:active { transform: scale(.93); }
+:is(.composer-send, .composer-stop):enabled:is(:active, [data-pressed]) { transform: scale(.93); }
 .prompt-anchor { position: absolute; inset: 0 var(--inset); pointer-events: none; }
 .prompt-menu { width: min(480px, var(--radix-popover-trigger-width)); }
 .prompt-menu p { padding: 8px 10px; color: var(--ui-muted); font-size: 13px; }

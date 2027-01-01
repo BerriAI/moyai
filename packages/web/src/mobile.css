@@ -7,7 +7,10 @@
     .main { position: relative; }
     .mobile-menu { position: absolute; z-index: 30; top: 8px; left: 8px; padding: 0; }
     .mobile-menu button { position: relative; display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--ui-radius); }
-    .mobile-menu button:active { background: var(--ui-hover); }
+    /* A finger gets its pressed look from press.ts, on the frame after it lands. These are for a mouse in a narrow window. */
+    @media (hover: hover) {
+      .mobile-menu button:active, :is(.mobile-places, .mobile-sidebar-foot) button:active, .mobile-sidebar .sidebar-session:active, .home-activity button:active, .kanban-card:active { background: var(--ui-hover); }
+    }
     .mobile-menu-dot { position: absolute; top: 9px; right: 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--ui-warning); }
     /* A page still loading says so beside the menu button, where its title will be. */
     .main > p[role="status"] { margin: 0; padding: 19px 24px 0 60px; color: var(--ui-muted); font-size: 16px; line-height: 22px; }
@@ -38,7 +41,6 @@
     .mobile-places button { display: flex; align-items: center; gap: 14px; min-height: 48px; padding: 0 12px; border-radius: var(--ui-radius); font-size: 16px; text-align: left; }
     .mobile-places svg { color: var(--ui-muted); }
     .mobile-places [aria-current] { background: var(--ui-selection); }
-    :is(.mobile-places, .mobile-sidebar-foot) button:active, .mobile-sidebar .sidebar-session:active { background: var(--ui-hover); }
     .mobile-sidebar-foot .account-menu { width: 44px; height: 44px; flex: none; }
     .mobile-sidebar-foot .account-menu .initials { display: grid; flex: none; width: 32px; }
     .mobile-sidebar-foot { display: flex; align-items: center; flex: none; padding: 8px 16px calc(8px + env(safe-area-inset-bottom)); border-top: 1px solid var(--ui-border); }
@@ -87,7 +89,6 @@
     .home-activity { display: grid; margin: 0 -4px 24px; }
     .home-activity h2 { margin: 0 12px 4px; color: var(--ui-muted); font-size: 13px; line-height: 18px; font-weight: 500; letter-spacing: 0; }
     .home-activity button { padding: 10px 12px; border-radius: var(--ui-radius); text-align: left; }
-    .home-activity button:active { background: var(--ui-hover); }
     .home-ask > span { display: flex; align-items: baseline; gap: 14px; }
     .home-ask strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; line-height: 22px; font-weight: 500; }
     .home-ask time { color: var(--ui-muted); font-size: 13px; }
@@ -235,6 +236,9 @@
     .kanban-tabs button { position: relative; isolation: isolate; flex: none; min-height: 44px; padding: 0 9px; color: var(--ui-muted); font-size: 14px; font-weight: 500; }
     .kanban-tabs [aria-pressed="true"] { color: var(--ui-foreground); }
     .kanban-tabs [aria-pressed="true"]::before { content: ""; position: absolute; z-index: -1; inset: 6px 0; border-radius: 6px; background: var(--ui-selection); }
+    /* A finger on a tab gets the same inset shape as the chosen one. */
+    .kanban-tabs button[data-pressed] { background-image: none !important; }
+    .kanban-tabs [data-pressed][aria-pressed="false"]::before { content: ""; position: absolute; z-index: -1; inset: 6px 0; border-radius: 6px; background: var(--press-tint); }
     .kanban-tabs small { display: inline; margin-left: 5px; font-size: 13px; font-variant-numeric: tabular-nums; }
     .kanban-board-scroll { padding: 0; overflow: auto hidden; scroll-snap-type: x mandatory; scrollbar-width: none; }
     .kanban-columns { grid-auto-flow: column; grid-auto-columns: 100%; gap: 0; height: 100%; }
@@ -249,7 +253,6 @@
     .kanban-card:has(.kanban-card-footer .kanban-card-menu) { min-height: 92px; }
     .kanban-card-footer { min-height: 0; padding: 0; border: 0; }
     .kanban-card-footer > [aria-label^="Open "] { display: none; }
-    .kanban-card:active { background: var(--ui-hover); }
     .kanban-card-title { font-size: 16px; line-height: 22px; }
     .kanban-card-reason { font-size: 14px; line-height: 20px; }
     .kanban-card-meta, .kanban-status-tag, .kanban-pr, .kanban-card-time { font-size: 13px; }

@@ -47,6 +47,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - The sidebar opens as a modal dialog on small screens.
 - On small screens the closed menu draws no session rows. Opening it draws the first screenful at once and the rest right after.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
+- A button, link, summary, menu item or board card shows a pressed tint on the frame after a finger lands on it, without waiting for the finger to lift or for the result. Inside a list that can scroll it waits 40 ms, a touch that becomes a scroll in that time never shows it, and one that becomes a scroll later clears it at once. A quick tap keeps the tint for at least 100 ms. A mouse keeps hover.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
 
 ## Opening a session

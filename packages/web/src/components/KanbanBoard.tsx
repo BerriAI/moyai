@@ -186,6 +186,7 @@ function KanbanCard({
   return (
     <article
       className="kanban-card"
+      data-pressable=""
       draggable={dragArmed && !pending && task.column !== "archived"}
       data-dragging={dragging || undefined}
       onPointerDown={event => setDragArmed(
@@ -220,7 +221,7 @@ function KanbanCard({
       </div>
 
       <div className="kanban-card-content">
-        <button className="kanban-card-title" onClick={event => { if (!selectionClick(event)) onOpen(session.id) }} title={title}>
+        <button className="kanban-card-title" data-press-parent="" onClick={event => { if (!selectionClick(event)) onOpen(session.id) }} title={title}>
           <span>{title}</span><MutedBell kind="session" id={session.id} /><UnseenDot id={session.id} />
         </button>
         {note && <p className="kanban-card-reason">{note}</p>}
