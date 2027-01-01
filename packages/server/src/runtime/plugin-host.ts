@@ -25,10 +25,11 @@ export interface MoyaiPluginApiScope {
   commit?: () => void | Promise<void>
 }
 
-// A plugin can throw anything, including a value that cannot be turned into text.
+// A plugin can throw anything, including a value or an Error message that cannot be turned into text.
 function errorMessage(error: unknown): string {
   try {
-    return error instanceof Error ? error.message : String(error)
+    const text: unknown = error instanceof Error ? error.message : error
+    return typeof text === "string" ? text : String(text)
   } catch {
     return "The plugin threw a value that cannot be shown."
   }
@@ -37,6 +38,20 @@ function errorMessage(error: unknown): string {
 /** One repository can be written with or without a trailing slash or `.git`. */
 function repoKey(repoUrl: string): string {
   return repoUrl.replace(/\/+$/, "").replace(/\.git$/, "")
+}
+
+/**
+ * Git settings for fetching plugin code: a source that redirects is refused, not followed. The
+ * setting is added after any `GIT_CONFIG_*` entries the server already runs with, so those are kept.
+ */
+export function pluginGitEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const existing = Number.parseInt(env.GIT_CONFIG_COUNT ?? "", 10)
+  const index = Number.isInteger(existing) && existing > 0 ? existing : 0
+  return {
+    GIT_CONFIG_COUNT: String(index + 1),
+    [`GIT_CONFIG_KEY_${index}`]: "http.followRedirects",
+    [`GIT_CONFIG_VALUE_${index}`]: "false",
+  }
 }
 
 const InstalledPluginsSchema = z.object({ plugins: z.array(InstalledMoyaiPluginSchema) })
@@ -68,10 +83,12 @@ export class PluginHost {
   private readonly log: (message: string) => void
   private readonly reports = new Map<string, MoyaiPluginLoadReport>()
   private readonly checkouts: string[] = []
+  private loading: Promise<unknown> | undefined
 
   constructor(private readonly store: Store, options: PluginHostOptions = {}) {
     this.sdkVersion = options.sdkVersion ?? MOYAI_SDK_VERSION
-    this.loader = options.loader ?? new GitPluginLoader()
+    // An allowed source must not be able to hand the fetch on to another repository.
+    this.loader = options.loader ?? new GitPluginLoader({ env: pluginGitEnv() })
     this.allowSource = options.allowSource ?? (() => false)
     this.apiFor = options.apiFor ?? (() => ({ api: Object.freeze({}) }))
     this.setupTimeoutMs = options.setupTimeoutMs ?? SETUP_TIMEOUT_MS
@@ -96,7 +113,12 @@ export class PluginHost {
         { statusCode: 403 },
       )
     }
+    const before = await this.list()
     const loaded = await this.loader.loadMoyaiPlugin(input)
+    // The loader can rewrite the URL it was given. The one that is stored and fetched at start is checked too.
+    if (!this.allowSource(loaded.repoUrl)) {
+      throw Object.assign(new Error("This server does not allow plugins from that repository."), { statusCode: 403 })
+    }
     this.requireSdk(loaded)
     // The loader can only fetch a pin back by a 40-character commit ID, so a pin it could never load is refused here.
     if (!/^[0-9a-f]{40}$/.test(loaded.commitSha)) {
@@ -111,6 +133,11 @@ export class PluginHost {
           new Error(`Plugin '${existing.id}' is already installed from ${existing.repoUrl}. Remove it before installing another plugin with the same ID.`),
           { statusCode: 409 },
         )
+      }
+      // The fetch ran outside the lock. If this plugin was installed, moved or removed meanwhile, that change wins.
+      const seen = before.find(plugin => plugin.id === loaded.manifest.id)?.updatedAt ?? null
+      if ((existing?.updatedAt ?? null) !== seen) {
+        throw Object.assign(new Error(`Plugin '${loaded.manifest.id}' changed while it was being installed. Try again.`), { statusCode: 409 })
       }
       const now = new Date().toISOString()
       const plugin: InstalledMoyaiPlugin = {
@@ -148,7 +175,13 @@ export class PluginHost {
   }
 
   /** Loads every installed plugin once, at server start. Never throws. */
-  async loadAll(): Promise<MoyaiPluginLoadReport[]> {
+  loadAll(): Promise<MoyaiPluginLoadReport[]> {
+    const loading = this.load()
+    this.loading = loading
+    return loading
+  }
+
+  private async load(): Promise<MoyaiPluginLoadReport[]> {
     let installed: InstalledMoyaiPlugin[]
     try {
       installed = await this.list()
@@ -185,8 +218,9 @@ export class PluginHost {
     return reports
   }
 
-  /** Removes the checkouts loadAll kept on disk. */
+  /** Removes the checkouts loadAll kept on disk. Waits for a load that is still running, so none is left behind. */
   async close(): Promise<void> {
+    await this.loading
     await Promise.all(this.checkouts.splice(0).map(dir => rm(dir, { recursive: true, force: true }).catch(() => {})))
   }
 
@@ -200,8 +234,11 @@ export class PluginHost {
     this.requireSdk(loaded)
     const scope = this.apiFor(plugin)
     // One deadline covers the import and the setup call: an entry that waits forever at module scope is skipped too.
+    let expired = false
     const start = async (): Promise<void> => {
       const module = await import(pathToFileURL(loaded.entryPath!).href) as { default?: unknown }
+      // An import that finishes after the deadline belongs to a plugin already reported as skipped: its setup must not run.
+      if (expired) return
       const setup = module.default
       if (typeof setup !== "function") {
         throw new Error(`${loaded.manifest.entry} must default-export a setup function.`)
@@ -213,7 +250,10 @@ export class PluginHost {
       await Promise.race([
         start(),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Import and setup did not finish within ${this.setupTimeoutMs} ms.`)), this.setupTimeoutMs)
+          timer = setTimeout(() => {
+            expired = true
+            reject(new Error(`Import and setup did not finish within ${this.setupTimeoutMs} ms.`))
+          }, this.setupTimeoutMs)
         }),
       ])
     } finally {
