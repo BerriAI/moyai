@@ -51,6 +51,7 @@ import { desktop, readDesktopRequest, UnseenSessions, useDesktopApp } from "./de
 import { computeFollowUpRuns } from "./sessionQueue"
 import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, modelLabel, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
+import { useSpeech } from "./components/Speech"
 import { runStartupFetches } from "./startup"
 import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
@@ -858,6 +859,9 @@ function App({ account, onAccountChange }: {
     }
   }
 
+  // Asked again after an admin names a model or the gateway connection changes.
+  const [speechRevision, setSpeechRevision] = React.useState(0)
+  const speech = useSpeech(accountId, speechRevision)
   const listed = sessions.find(item => item.id === activeSession?.id)
   const syncedListedRef = React.useRef<Session | undefined>(undefined)
   React.useEffect(() => {
@@ -1024,6 +1028,9 @@ function App({ account, onAccountChange }: {
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
             yoloAllowed={yoloAllowed}
+            // The desktop app does not grant the microphone yet, so it offers no speech.
+            speech={desktop ? {} : speech}
+            canManageGateway={account?.permissions ? account.permissions.includes("gateway.manage") : account?.role === "admin"}
             followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
             runningRunId={interruptibleRunId(runs, activeSessionId)}
             compactionStartedAt={activeSessionId ? selectCompactionStartedAt(timeline, activeSessionId) : undefined}
@@ -1218,7 +1225,9 @@ function App({ account, onAccountChange }: {
                   if (reload === modelReloads.current) setModelsLoading(false)
                 }
               }}
+              onSpeechChange={() => setSpeechRevision(revision => revision + 1)}
               onGatewayChange={settings => {
+                setSpeechRevision(revision => revision + 1)
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
                   gatewaySignIn: Boolean(account?.subject && settings.method === "token-exchange"),

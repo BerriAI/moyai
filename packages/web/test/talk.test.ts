@@ -8,7 +8,7 @@ const call = (name: string, args: string, call_id = "call-1") =>
   ({ type: "response.done", response: { output: [{ type: "function_call", name, arguments: args, call_id }] } })
 
 /** A message as the model receives it. */
-const sent = (message: object) => JSON.parse(JSON.stringify(message)) as { item: { role: string; output: string } }
+const sent = (message: object) => JSON.parse(JSON.stringify(message)) as { item: { role: string; output: string; content: Array<{ text: string }> } }
 
 it("follows who is speaking and what is being said", () => {
   assert.deepEqual(talkActions({ type: "output_audio_buffer.started" }), [{ type: "phase", phase: "speaking" }])
@@ -33,17 +33,17 @@ it("answers a call it cannot act on instead of leaving the voice waiting", () =>
   assert.deepEqual(talkActions(call("delete_repo", "{}")), [{ type: "reply", callId: "call-1", output: "There is no such tool." }])
 })
 
-it("hands an answer back as the result of the request, or as news when it was typed", () => {
-  assert.deepEqual(talkAnswer("All 12 tests pass.", "call-1"), [
-    { type: "conversation.item.create", item: { type: "function_call_output", call_id: "call-1", output: "All 12 tests pass." } },
-    { type: "response.create" },
-  ])
+it("hands an answer back as news, and answers a call aloud or quietly", () => {
   const [note, speak] = talkAnswer("All 12 tests pass.")
   assert.equal(sent(note).item.role, "system")
+  assert.ok(sent(note).item.content[0].text.endsWith("All 12 tests pass."))
   assert.deepEqual(speak, { type: "response.create" })
-  const { output } = sent(talkAnswer("x".repeat(9000), "call-1")[0]).item
-  assert.ok(output.length < 6100 && output.endsWith("[The rest is on screen.]"))
+  const long = sent(talkAnswer("x".repeat(9000))[0]).item.content[0].text
+  assert.ok(long.length < 6200 && long.endsWith("[The rest is on screen.]"))
   assert.equal(talkNote("context").length, 1)
+  const output = { type: "conversation.item.create", item: { type: "function_call_output", call_id: "call-1", output: "Stopped." } }
+  assert.deepEqual(talkReplies([{ callId: "call-1", output: "Stopped." }]), [output, { type: "response.create" }])
+  assert.deepEqual(talkReplies([{ callId: "call-1", output: "Stopped." }], false), [output])
   assert.deepEqual(talkReplies([]), [])
 })
 

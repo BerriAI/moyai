@@ -1,0 +1,34 @@
+/* Dictation and the hint shown when a gateway has no speech model, in the same tokens as the rest of the interface. */
+.speech-missing button { margin-left: 8px; color: var(--ui-accent); font-weight: 500; }
+.speech-missing button:last-child { color: var(--ui-muted); }
+
+.composer-mic, .dictation-cancel, .dictation-stop {
+  flex: none; display: grid; place-items: center; width: 32px; height: 32px; margin-left: 6px; border-radius: 50%;
+  transition: transform 120ms, background 120ms;
+}
+:is(.composer-mic, .dictation-cancel, .dictation-stop):active { transform: scale(.93); }
+.composer-mic { color: var(--ui-muted); }
+.composer-mic:hover:enabled { background: var(--ui-hover); color: var(--ui-foreground); }
+.composer-mic:disabled { opacity: .5; }
+
+/* Dictation takes the composer's place: discard, the last few seconds of sound, stop, send. */
+.composer[data-dictating] > :not(.dictation) { display: none; }
+.dictation { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+.dictation > button { margin-left: 0; }
+.dictation-cancel, .dictation-stop { background: var(--ui-secondary); color: var(--ui-foreground); }
+:is(.dictation-cancel, .dictation-stop):hover:enabled { background: var(--ui-selection); }
+:is(.dictation-cancel, .dictation-stop):disabled { opacity: .5; }
+.dictation-wave { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 3px; height: 32px; overflow: hidden; }
+/* Silence is a muted dot. Sound is the accent, because it is live. */
+.dictation-wave span {
+  --level: 0;
+  flex: none; width: 3px; height: max(3px, calc(var(--level) * 28px)); border-radius: 2px;
+  background: color-mix(in srgb, var(--ui-accent) calc(var(--level) * 400%), color-mix(in srgb, var(--ui-muted) 45%, transparent));
+  transition: height 90ms ease-out;
+}
+.dictation:is([data-phase=writing], [data-phase=sending]) .dictation-wave { opacity: .4; }
+
+@media (max-width: 720px) {
+  .composer-mic, .dictation-cancel, .dictation-stop { width: 40px; height: 40px; }
+  .dictation { min-height: 48px; }
+}

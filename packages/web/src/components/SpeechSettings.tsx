@@ -4,9 +4,11 @@ import { api, type SpeechSettingsView } from "../v2-api"
 import { ErrorNotice, Field, PanelHeader, errorMessage } from "./ManagementUI"
 
 /** Which gateway models voice and dictation use. Blank means the one Moyai finds on the gateway, so most deployments never open this. */
-export function SpeechSettings({ revision }: {
+export function SpeechSettings({ revision, onSaved }: {
   /** Changes when the gateway connection is saved, since another gateway serves other models. */
   revision: number
+  /** The models were saved, so what the composer offers may have changed. */
+  onSaved?: () => void
 }) {
   const [data, setData] = React.useState<SpeechSettingsView>()
   const [error, setError] = React.useState("")
@@ -50,6 +52,7 @@ export function SpeechSettings({ revision }: {
     if (done) {
       setDraft({})
       setSaved(true)
+      onSaved?.()
     // A save that failed may have taken the place of a reload, so the card loads again.
     } else loaded.current = undefined
     setBusy(false)

@@ -80,7 +80,7 @@ function UsageSettings({ usageUrl, canManageGateway }: { usageUrl?: string; canM
 
 type SettingsNavItem = [SettingsSection, string, LucideIcon]
 
-export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onModelsChange }: {
+export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onModelsChange, onSpeechChange }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -97,6 +97,8 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   onRetryProfiles: () => void
   onCatalogChange: () => Promise<void>
   onModelsChange: () => Promise<void>
+  /** An admin named a voice or dictation model. */
+  onSpeechChange?: () => void
   collapsed: boolean
   section: SettingsSection
   peopleTab?: PeopleAccessTab
@@ -243,7 +245,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
                 <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
                 <A2AGatewayCard />
               </section>}
-          <SpeechSettings revision={gatewaySaves} />
+          <SpeechSettings revision={gatewaySaves} onSaved={onSpeechChange} />
         </>}
         {active === "harnesses" && <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
           defaults={<>

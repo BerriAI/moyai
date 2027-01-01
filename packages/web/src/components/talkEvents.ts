@@ -56,9 +56,9 @@ const speak = { type: "response.create" }
 const callOutput = (callId: string, output: string) =>
   ({ type: "conversation.item.create", item: { type: "function_call_output", call_id: callId, output } })
 
-/** Answers tool calls and has the model speak once. */
-export function talkReplies(replies: Array<{ callId: string; output: string }>) {
-  return replies.length ? [...replies.map(reply => callOutput(reply.callId, reply.output)), speak] : []
+/** Answers tool calls. With `aloud` the model speaks once about them. */
+export function talkReplies(replies: Array<{ callId: string; output: string }>, aloud = true) {
+  return replies.length ? [...replies.map(reply => callOutput(reply.callId, reply.output)), ...(aloud ? [speak] : [])] : []
 }
 
 /** Tells the model something it did not hear. With `aloud` it says so. */
@@ -73,11 +73,9 @@ export function talkNote(text: string, aloud = false) {
 const SPOKEN = 6000
 const spoken = (text: string) => text.length > SPOKEN ? text.slice(0, SPOKEN) + "\n[The rest is on screen.]" : text
 
-/** Hands the agent's finished answer to the model: as the result of the request it sent, or as news when the person typed. */
-export function talkAnswer(text: string, callId?: string) {
-  return callId
-    ? talkReplies([{ callId, output: spoken(text) }])
-    : talkNote(`The agent in this session just answered. Say what matters in a sentence or two.\n\n${spoken(text)}`, true)
+/** Hands the agent's finished answer to the model as news, whether the request was said or typed. */
+export function talkAnswer(text: string) {
+  return talkNote(`The agent in this session just answered. Say what matters in a sentence or two.\n\n${spoken(text)}`, true)
 }
 
 export interface FinishedTurn {

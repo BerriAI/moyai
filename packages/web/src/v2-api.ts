@@ -451,6 +451,9 @@ export const api = {
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
   speech: () => req<{ talk: boolean; dictation: boolean }>("/api/speech"),
+  /** Turns one recording into text. */
+  dictate: (recording: Blob) =>
+    req<{ text: string }>("/api/dictation", { method: "POST", body: recording, headers: { "content-type": recording.type || "audio/webm" } }),
   speechSettings: () => req<SpeechSettingsView>("/api/admin/settings/speech"),
   saveSpeechSettings: (body: { talkModel: string | null; dictationModel: string | null }) =>
     req<SpeechSettingsView>("/api/admin/settings/speech", { method: "PUT", body: JSON.stringify(body) }),
@@ -477,6 +480,9 @@ export const api = {
   },
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
+  /** Trades a WebRTC offer for the voice model's answer. Without a session the call starts one. */
+  talk: (id: string | undefined, sdp: string) =>
+    req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }) }),
   sendNow: async (sessionId: string, activeRunId: string, queuedRunId: string) => {
     const { ok } = await req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/send-now`, {
       method: "POST",
