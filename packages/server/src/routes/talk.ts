@@ -28,21 +28,23 @@ export function registerTalkRoutes(
     const value = (await store.getSetting(SPEECH_KEY))?.value
     return { talkModel: Model.safeParse(value?.talkModel).data ?? null, dictationModel: Model.safeParse(value?.dictationModel).data ?? null }
   }
-  const speechModel = async (userId: string, kind: "talk" | "dictation") => {
+  const speechModels = async (userId: string, ...kinds: Array<"talk" | "dictation">) => {
     // Nothing is offered while the gateway is off, whatever was saved before.
-    if (!gateway.enabled) return undefined
+    if (!gateway.enabled) return {}
     const saved = await chosen()
-    // A named model is used as it is, without waiting on the gateway's model list.
-    return (kind === "talk" ? saved.talkModel : saved.dictationModel) ?? (await gateway.speechModels(userId))[kind]
+    const named = { talk: saved.talkModel ?? undefined, dictation: saved.dictationModel ?? undefined }
+    // A named model is used as it is. The gateway's list is read once, and only for a kind left blank.
+    const found = kinds.every(kind => named[kind]) ? {} : await gateway.speechModels(userId)
+    return { talk: named.talk ?? found.talk, dictation: named.dictation ?? found.dictation }
   }
 
   // What the web app can offer this person.
   app.get("/api/speech", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
-    const [talk, dictation] = await Promise.all([speechModel(user.id, "talk"), speechModel(user.id, "dictation")])
+    const models = await speechModels(user.id, "talk", "dictation")
     reply.header("cache-control", "private, no-store")
-    return { talk: Boolean(talk), dictation: Boolean(dictation) }
+    return { talk: Boolean(models.talk), dictation: Boolean(models.dictation) }
   })
 
   const settingsPath = "/api/admin/settings/speech"
@@ -65,7 +67,7 @@ export function registerTalkRoutes(
   async function talk(request: FastifyRequest, reply: FastifyReply, sessionId?: string) {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
-    const model = await speechModel(user.id, "talk")
+    const model = (await speechModels(user.id, "talk")).talk
     if (!model) return reply.code(404).send({ error: "Your AI gateway has no realtime voice model. Ask an admin to add one." })
     const session = sessionId === undefined ? undefined : await store.getSession(sessionId)
     // A bot speaks for itself and a teammate's session belongs to its owner.
@@ -87,7 +89,7 @@ export function registerTalkRoutes(
     routes.post("/api/dictation", { bodyLimit: RECORDING_BYTES, ...limited }, async (request, reply) => {
       const user = getRequestUser(request, config)
       if (!user) return reply.code(401).send({ error: "Not authenticated" })
-      const model = await speechModel(user.id, "dictation")
+      const model = (await speechModels(user.id, "dictation")).dictation
       if (!model) return reply.code(404).send({ error: "Your AI gateway has no speech-to-text model. Ask an admin to add one." })
       const type = String(request.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase()
       if (!Buffer.isBuffer(request.body) || !request.body.length || !/^audio\/[a-z0-9.+-]+$/.test(type)) {
