@@ -319,9 +319,13 @@ for (const backend of backends) {
         let release!: () => void
         const gate = new Promise<void>(resolve => { release = resolve })
         const holding = store.withSession(held.id, () => gate)
+        // Bounded, so a store that shares one lock fails here and still releases the first callback.
+        let timer!: NodeJS.Timeout
+        const stalled = new Promise<string>(resolve => { timer = setTimeout(resolve, 5_000, "waited for the other session") })
         try {
-          assert.equal(await store.withSession(free.id, async () => "free"), "free")
+          assert.equal(await Promise.race([store.withSession(free.id, async () => "free"), stalled]), "free")
         } finally {
+          clearTimeout(timer)
           release()
           await holding
         }
@@ -1016,7 +1020,8 @@ for (const backend of backends) {
       it("formats the time of an event as ISO text wherever it is returned", async () => {
         const session = await newSession()
         const iso = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/
-        const postgresText = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?\+00$/
+        // Postgres writes the offset of the connection's time zone, which is not always +00.
+        const postgresText = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?[+-]\d\d(:\d\d){0,2}$/
         const appended = await append(session.id, null, "user_message", { text: "hello" })
         const [listed] = await store.listEvents(session.id)
         const [paged] = await store.conversationPage(session.id, undefined, 1, 100)
