@@ -12,9 +12,9 @@ export const canSignInHere = (server: Pick<GatewayMcpServer, "authStatus" | "nee
 
 /**
  * Signs in to a connector in a small window beside the page, so the person stays where they were.
- * `settled` runs when a sign-in window is gone or reports success. It does not say whether the sign-in
- * worked: the message can be missed (another origin in development, a window closed first), so callers
- * reload the real status.
+ * `settled` runs when a sign-in this page started reports success or its window is gone, possibly both.
+ * It does not say whether the sign-in worked: the message can be missed (another origin in development),
+ * so callers reload the real status.
  */
 export function useConnectorSignIn(settled: (serverId: string) => void) {
   const [pending, setPending] = React.useState<string>()
@@ -23,23 +23,38 @@ export function useConnectorSignIn(settled: (serverId: string) => void) {
   const latest = React.useRef(settled)
   latest.current = settled
 
+  // Sign-ins this page started and has not yet seen finish.
+  const started = React.useRef(new Set<string>())
+
+  // The callback page's message is the only proof a sign-in finished, so listen for as long as the page is up.
+  React.useEffect(() => {
+    const channel = new BroadcastChannel(CONNECTOR_CHANNEL)
+    channel.onmessage = event => {
+      const serverId: unknown = event.data?.serverId
+      if (typeof serverId !== "string" || !started.current.delete(serverId)) return
+      if (pendingId.current === serverId) {
+        popup.current?.close()
+        popup.current = null
+        pendingId.current = undefined
+        setPending(undefined)
+      }
+      latest.current(serverId)
+    }
+    return () => channel.close()
+  }, [])
+
+  // `closed` also reads true once a provider page cuts our handle to its window, so a closed window only ends
+  // the waiting state and prompts a status reload. A sign-in that finishes later still reports above.
   React.useEffect(() => {
     if (!pending) return
-    const finish = () => {
-      // A newer sign-in has taken over the window; this listener is about to be replaced.
-      if (pendingId.current !== pending) return
-      popup.current?.close()
+    const closed = window.setInterval(() => {
+      if (pendingId.current !== pending || !popup.current?.closed) return
       popup.current = null
       pendingId.current = undefined
       setPending(undefined)
       latest.current(pending)
-    }
-    const channel = new BroadcastChannel(CONNECTOR_CHANNEL)
-    // Only the sign-in this page is waiting on settles here. A window replaced by a later sign-in still
-    // finishes on its own, and its status shows on the next reload.
-    channel.onmessage = event => { if (event.data?.serverId === pending) finish() }
-    const closed = window.setInterval(() => { if (popup.current?.closed) finish() }, 400)
-    return () => { channel.close(); window.clearInterval(closed) }
+    }, 400)
+    return () => window.clearInterval(closed)
   }, [pending])
 
   // The window is deliberately left open when this page goes away. Effect cleanups also run when a view is
@@ -66,6 +81,7 @@ export function useConnectorSignIn(settled: (serverId: string) => void) {
     opened.location.href = connectorStartPath(serverId)
     popup.current = opened
     pendingId.current = serverId
+    started.current.add(serverId)
     setPending(serverId)
     return true
   }, [])
