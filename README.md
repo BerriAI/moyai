@@ -126,6 +126,7 @@ For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_E
 
 ```
 packages/
+  core/     # LiteLLM gateway client: calling the gateway, model listing, inference keys
   shared/   # Zod schemas, ACP/runner protocol, harness & blueprint catalogs
   runner/   # In-sandbox TypeScript ACP v1 runner, activity probe, workspace checkpointing
   server/   # Fastify API, Temporal session worker, Drizzle/Postgres, OpenSandbox SDK, LiteLLM, OTel

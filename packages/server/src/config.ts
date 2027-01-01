@@ -1,7 +1,7 @@
 import pg from "pg"
 import { z } from "zod"
 import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema, ephemeralStorageRequestExceedsLimit, memoryQuantityPattern, memoryRequestExceedsLimit } from "@moyai/shared"
-import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
+import { gatewayRoot, signInEndpoint } from "@moyai/core"
 import { parsePluginSources } from "./runtime/plugin-sources.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/

@@ -9,7 +9,7 @@ import {
 } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { DirectoryUser, Store } from "../db/store.js"
-import { stripTrailingSlashes } from "../gateway/url.js"
+import { stripTrailingSlashes } from "@moyai/core"
 import { SecretBox } from "../workspace/messages.js"
 import { usesDirectory } from "./auth.js"
 import { automationCreator, revokedDelegatedAutomation, turnGrantExpiry, unexpiredGrant } from "../credentials/grants.js"
