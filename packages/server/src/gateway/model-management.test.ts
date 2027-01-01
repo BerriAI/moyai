@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
-import { gatewayModelInput, gatewayProviderInput } from "@moyai/shared"
+import { gatewayModelInput, gatewayModelName, gatewayProviderInput } from "@moyai/shared"
 import {
   catalogModels, createModel, createProvider, createProviderRequest, deleteModelRequest, deleteProvider,
   deleteProviderRequest, listGatewayModels, listModelCatalog, ModelManagementError, modelTarget,
@@ -217,4 +217,17 @@ it("reads every page of models before deciding a key is unused", async () => {
   await assert.rejects(deleteProvider(paged.send, "spare", signal), detail(409, /1 model uses this key/))
   assert.equal(paged.calls.filter(call => call.path.startsWith("/v2/model/info")).length, 3)
   assert.ok(!paged.calls.some(call => call.method === "DELETE"))
+})
+
+it("never gives a new model a name that is already on the gateway", async () => {
+  const taken = new Set(["gpt-4o", "zeta"])
+  assert.equal(gatewayModelName("azure", "gpt-4.1", taken), "gpt-4.1")
+  // Taken by any model, same provider or not: the prefixed name keeps it a separate choice.
+  assert.equal(gatewayModelName("azure", "gpt-4o", taken), "azure/gpt-4o")
+  assert.equal(gatewayModelName("azure", "gpt-4o", new Set([...taken, "azure/gpt-4o"])), undefined)
+  assert.equal(gatewayModelName("azure", "*", taken), "azure/*")
+
+  const { send, calls } = gateway()
+  await assert.rejects(createModel(send, { name: "zeta", provider: "openai", model: "gpt-4.1" }, signal), detail(409, /already exists\. Pick another name/))
+  assert.ok(!calls.some(call => call.method === "POST"))
 })

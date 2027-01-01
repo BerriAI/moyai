@@ -20,7 +20,7 @@ A LiteLLM admin can add providers and models without opening the LiteLLM dashboa
 2. Pick the models to turn on from the gateway's own model list for that provider, or choose **All models** to serve every model from it. You can also type a model ID that is not in the list. The models are ready to pick in new sessions.
 3. To add models to a provider that is already on the gateway, choose **Add models** next to it. If the provider only comes from the LiteLLM config file, LiteLLM saves that provider's existing key as a credential for the new models. The key never reaches Moyai.
 
-A model name that another provider already uses gets the provider's prefix, for example `azure/gpt-4o`, so the two stay separate choices. A key can be removed once no model uses it.
+A model name that is already in use gets the provider's prefix, for example `azure/gpt-4o`, so the two stay separate choices. A key can be removed once no model uses it.
 
 Every change is made with your own gateway access, so you need the LiteLLM Proxy Admin role, and LiteLLM needs a database with `store_model_in_db: true`. It works when people sign in with a password and a personal virtual key, or with token exchange. Models defined in the LiteLLM config file are listed but can only be changed in that file.
 

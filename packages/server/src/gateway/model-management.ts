@@ -1,6 +1,6 @@
 import { z } from "zod"
 import {
-  DEFAULT_GATEWAY_PROVIDER_FIELDS, GATEWAY_PROVIDER_TYPES, safeManagementErrorDetail, type GatewayModelCatalogView,
+  DEFAULT_GATEWAY_PROVIDER_FIELDS, GATEWAY_PROVIDER_TYPES, gatewayModelTarget, safeManagementErrorDetail, type GatewayModelCatalogView,
   type GatewayModelInput, type GatewayModelsView, type GatewayModelView, type GatewayProviderField,
   type GatewayProviderInput, type GatewayProviderType, type GatewayProviderView,
 } from "@moyai/shared"
@@ -147,10 +147,7 @@ export function deleteProviderRequest(name: string): ManagementRequest {
   return { path: "/credentials/" + encodeURIComponent(name), method: "DELETE" }
 }
 
-/** The model id the gateway calls: the provider's id with its provider prefix, added once. */
-export function modelTarget(provider: string, model: string) {
-  return model.startsWith(provider + "/") ? model : provider + "/" + model
-}
+export const modelTarget = gatewayModelTarget
 
 export function createModelRequest(input: GatewayModelInput, credential: string): ManagementRequest {
   return jsonRequest("/model/new", "POST", {
@@ -271,6 +268,10 @@ export async function deleteProvider(send: Send, name: string, signal: AbortSign
 /** The saved key a new model should use, saving the provider's existing key first when it has none saved. */
 async function credentialFor(send: Send, input: GatewayModelInput, signal: AbortSignal) {
   const { models, credentials } = await gatewayState(send, signal)
+  // The gateway would quietly merge a second model with this name into the first and split requests between them.
+  if (models.some(model => model.name === input.name)) {
+    throw new ModelManagementError(409, "Name in use.", "A model with this name already exists. Pick another name, or remove the existing model first.")
+  }
   const saved = credentials.filter(entry => entry.type === input.provider)
   if (input.credential) {
     if (saved.some(entry => entry.name === input.credential)) return input.credential

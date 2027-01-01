@@ -91,6 +91,22 @@ export interface GatewayModelCatalogView {
   models: string[]
 }
 
+/** The model id the gateway calls: the provider's id with its provider prefix, added once. */
+export function gatewayModelTarget(provider: string, model: string) {
+  return model.startsWith(provider + "/") ? model : provider + "/" + model
+}
+
+/**
+ * The name a new model gets. The gateway treats two models with one name as one model and
+ * splits requests between them, so a name that is already taken gets the provider's prefix.
+ * Returns undefined when that is taken too, and the admin has to remove or rename one first.
+ */
+export function gatewayModelName(provider: string, model: string, taken: ReadonlySet<string>): string | undefined {
+  const prefixed = gatewayModelTarget(provider, model)
+  if (model !== "*" && !taken.has(model)) return model
+  return taken.has(prefixed) ? undefined : prefixed
+}
+
 /** Used when the gateway does not publish its provider list. Any LiteLLM provider id can be typed. */
 export const GATEWAY_PROVIDER_TYPES: ReadonlyArray<GatewayProviderType> = ([
   { id: "openai", label: "OpenAI" },

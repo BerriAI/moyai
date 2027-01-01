@@ -1,7 +1,7 @@
 import React from "react"
 import { Plus } from "lucide-react"
 import {
-  gatewayModelInput, gatewayProviderInput,
+  gatewayModelInput, gatewayModelName, gatewayModelTarget, gatewayProviderInput,
   type GatewayModelsView, type GatewayModelView, type GatewayProviderField, type GatewayProviderType,
   type GatewayProviderView,
 } from "@moyai/shared"
@@ -20,7 +20,7 @@ const FEATURED = [
   "openrouter", "together_ai", "fireworks_ai", "ollama", "cohere", "perplexity", "cerebras", "databricks",
   "nvidia_nim", "huggingface",
 ]
-const target = (type: string, model: string) => model.startsWith(type + "/") ? model : type + "/" + model
+const target = gatewayModelTarget
 const count = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`
 
 /**
@@ -207,23 +207,26 @@ function ModelsDialog({ provider, credential: preferred, existing, done, close }
   const known = catalog?.models ?? []
   const matches = known.filter(id => id.toLowerCase().includes(text.toLowerCase()))
   const custom = text && !text.includes("*") && !known.includes(text) ? text : ""
-  // The gateway treats two models with one name as one model and splits traffic between them.
-  // A name another provider already uses gets this provider's prefix so it stays a separate choice.
-  const usedElsewhere = React.useMemo(() => new Set(existing.filter(model => model.type !== type).map(model => model.name)), [existing, type])
-  const publicName = (id: string) => id === "*" || usedElsewhere.has(id) ? target(type, id) : id
+  // Every name on the gateway counts, whichever provider or target it belongs to.
+  const taken = React.useMemo(() => new Set(existing.map(model => model.name)), [existing])
+  const publicName = (id: string) => gatewayModelName(type, id, taken)
   const toggle = (id: string) => { clearError(); setPicked(current => current.includes(id) ? current.filter(entry => entry !== id) : [...current, id]) }
   const row = (id: string, title: React.ReactNode) => {
     const have = added.has(target(type, id))
+    // Both the plain and the prefixed name belong to other models, so adding this one would merge into them.
+    const blocked = !have && !publicName(id)
     return <label key={id} className="management-check">
-      <input type="checkbox" disabled={busy || have} checked={have || picked.includes(id)} onChange={() => toggle(id)} />
-      <span>{title}</span>{have && <small>Added</small>}
+      <input type="checkbox" disabled={busy || have || blocked} checked={have || picked.includes(id)} onChange={() => toggle(id)} />
+      <span>{title}</span>{have ? <small>Added</small> : blocked && <small>Name in use</small>}
     </label>
   }
   const submit = () => run(async () => {
     let saved = 0
     try {
       for (const id of picked) {
-        const input = gatewayModelInput.safeParse({ name: publicName(id), provider: type, model: id, ...(credential && { credential }) })
+        const name = publicName(id)
+        if (!name) throw new Error(`Another model is already named “${id}”. Remove it first.`)
+        const input = gatewayModelInput.safeParse({ name, provider: type, model: id, ...(credential && { credential }) })
         if (!input.success) throw new Error(`“${id}” isn’t a valid model ID.`)
         await api.addGatewayModel(input.data)
         saved++
@@ -261,7 +264,7 @@ function ModelsDialog({ provider, credential: preferred, existing, done, close }
       </div>
       {matches.length > SHOWN && <p className="management-muted">Showing {SHOWN} of {matches.length}. Search to narrow the list.</p>}
       {catalogError && <p className="management-muted">Couldn’t load the gateway’s model list. Type a model ID to add it.</p>}
-      {picked.length > 0 && <p className="management-muted">Selected: {picked.map(publicName).join(", ")}</p>}
+      {picked.length > 0 && <p className="management-muted">Selected: {picked.map(id => publicName(id) ?? id).join(", ")}</p>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </div>
   </ManagementDialog>
