@@ -390,12 +390,15 @@ test("a board column draws its first cards, then more as the reader nears the la
   const cards = () => [...column.querySelectorAll(".kanban-card")]
   assert.equal(cards().length, 16)
   assert.equal(column.querySelector(".kanban-column-count")?.textContent, "60", "the count is of every card, drawn or not")
-  assert.deepEqual(watching.map(item => item.target), [cards()[11]], "the card a few before the last one drawn is watched")
+  assert.equal(column.querySelector(".kanban-column-body .sr-only")?.textContent, "44 more below")
+  assert.equal(column.querySelector(".kanban-column-body")?.lastElementChild, column.querySelector(".kanban-column-body .sr-only"))
+  const more = () => column.querySelector(".kanban-column-body .sr-only")
+  assert.deepEqual(watching.map(item => item.target), [cards()[11], cards()[15]], "the card a few before the last one drawn is watched, and the last one")
   await act(async () => watching[0].notify([{ isIntersecting: false }]))
   assert.equal(cards().length, 16)
   await act(async () => watching[0].notify([{ isIntersecting: true }]))
   assert.equal(cards().length, 48)
-  assert.deepEqual(watching.map(item => item.target), [cards()[43]])
+  assert.deepEqual(watching.map(item => item.target), [cards()[43], cards()[47]])
 
   // An update that changes one session redraws that card and no other.
   const drawn = t.mock.method(Date.prototype, "toLocaleString")
@@ -409,18 +412,38 @@ test("a board column draws its first cards, then more as the reader nears the la
   await act(async () => watching[0].notify([{ isIntersecting: true }]))
   assert.equal(cards().length, 60)
   assert.equal(watching.length, 0, "nothing is left to draw")
+  assert.equal(more(), null)
+  // Other filters make another list, which starts from its first cards again.
+  await renderBoard({ harnesses, onAction, sessions: listed(3), search: "task" })
+  assert.equal(cards().length, 16)
+  await renderBoard({ harnesses, onAction, sessions: listed(3) })
 
-  const trigger = () => column.querySelector<HTMLButtonElement>('[aria-label="Actions for Task pr-0"]')!
-  assert.equal(trigger().getAttribute("aria-haspopup"), "menu")
-  assert.equal(trigger().getAttribute("aria-expanded"), "false")
-  assert.equal(trigger().hasAttribute("data-state"), false, "the menu behind the button is not built yet")
-  await act(async () => trigger().click())
-  assert.equal(trigger().getAttribute("aria-expanded"), "true")
-  const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
-  assert.deepEqual(items.map(item => item.textContent), ["Open session", "Mark done", "Rename session", "Move to project", "Sync with Slack", "Delete session"])
-  await act(async () => items[2].click())
+  const trigger = (id: number) => column.querySelector<HTMLButtonElement>(`[aria-label="Actions for Task pr-${id}"]`)!
+  const menuItems = () => [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
+  assert.equal(trigger(0).getAttribute("aria-haspopup"), "menu")
+  assert.equal(trigger(0).getAttribute("aria-expanded"), "false")
+  assert.equal(trigger(0).hasAttribute("data-state"), false, "the menu behind the button is not built yet")
+  await act(async () => trigger(0).dispatchEvent(new window.MouseEvent("click", { bubbles: true, detail: 1 })))
+  assert.equal(trigger(0).getAttribute("aria-expanded"), "true")
+  assert.deepEqual(menuItems().map(item => item.textContent), ["Open session", "Mark done", "Rename session", "Move to project", "Sync with Slack", "Delete session"])
+  await act(async () => menuItems()[2].click())
   assert.deepEqual(onAction.mock.calls.map(call => call.arguments[0].kind), ["Rename session"])
   assert.equal(document.querySelector('[role="menu"]'), null)
+
+  // Opened from the keyboard, a menu that was not built yet still starts on its first item, and Escape returns to its button.
+  for (const [id, open] of [
+    [1, () => trigger(1).dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }))],
+    [2, () => trigger(2).click()],
+  ] as const) {
+    trigger(id).focus()
+    await act(async () => { open() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    assert.equal(document.activeElement, menuItems()[0], "focus is on the first item")
+    assert.equal(document.activeElement?.textContent, "Open session")
+    await act(async () => { document.querySelector('[role="menu"]')!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+    assert.equal(document.querySelector('[role="menu"]'), null)
+    assert.equal(document.activeElement, trigger(id))
+  }
 })
 
 test("a board task waits for the personal profile and submits its harness and model", async t => {

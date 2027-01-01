@@ -103,18 +103,26 @@ function ColumnIcon({ id }: { id: KanbanTask["column"] }) {
 
 /** Every card has a menu and few are ever opened, so a card starts with only the button. The menu itself is built on first use. */
 function CardMenu({ title, items }: { title: string; items: () => React.ReactNode }) {
-  const [open, setOpen] = React.useState(false)
-  const [used, setUsed] = React.useState(false)
+  const [used, setUsed] = React.useState<"pointer" | "keyboard">()
+  const trigger = React.useRef<HTMLButtonElement>(null)
+  // The menu puts focus on its first item only when it saw the key that opened it, and it was not built yet to see
+  // this one. So a keyboard press builds it closed and is then handed to its own button.
+  React.useEffect(() => {
+    const button = trigger.current
+    if (used !== "keyboard" || !button) return
+    button.focus()
+    button.dispatchEvent(new button.ownerDocument.defaultView!.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }))
+  }, [used])
   if (!used) return <button type="button" className="kanban-card-menu" aria-haspopup="menu" aria-expanded={false} aria-label={`Actions for ${title}`}
-    onClick={() => { setUsed(true); setOpen(true) }}
+    // A click without a pointer comes from Enter, Space or assistive technology.
+    onClick={event => setUsed(event.detail ? "pointer" : "keyboard")}
     onKeyDown={event => {
       if (event.key !== "ArrowDown") return
       event.preventDefault()
-      setUsed(true)
-      setOpen(true)
+      setUsed("keyboard")
     }}><Ellipsis size={14} /></button>
-  return <DropdownMenu.Root open={open} onOpenChange={setOpen}>
-    <DropdownMenu.Trigger className="kanban-card-menu" aria-label={`Actions for ${title}`}>
+  return <DropdownMenu.Root defaultOpen={used === "pointer"}>
+    <DropdownMenu.Trigger ref={trigger} className="kanban-card-menu" aria-label={`Actions for ${title}`}>
       <Ellipsis size={14} />
     </DropdownMenu.Trigger>
     <DropdownMenu.Portal>
@@ -287,23 +295,33 @@ const KanbanCard = React.memo(function KanbanCard({
 
 /** A column can hold hundreds of cards and a phone shows about eight, so it draws the first of them and adds
     the rest as the reader scrolls toward the last one drawn. Without IntersectionObserver every card is drawn. */
-function ColumnCards({ tasks, renderTask }: {
+function ColumnCards({ tasks, filters, renderTask }: {
   tasks: KanbanTask[]
+  /** Names the filters in force. Other filters make another list, which starts from its first cards again. */
+  filters: string
   renderTask: (task: KanbanTask, ref?: React.Ref<HTMLElement>) => React.ReactNode
 }) {
-  const [drawn, setDrawn] = React.useState(FIRST_CARDS)
-  const count = typeof IntersectionObserver === "undefined" ? tasks.length : Math.min(drawn, tasks.length)
+  const [drawn, setDrawn] = React.useState({ filters, cards: FIRST_CARDS })
+  if (drawn.filters !== filters) setDrawn({ filters, cards: FIRST_CARDS })
+  const count = typeof IntersectionObserver === "undefined" ? tasks.length : Math.min(drawn.cards, tasks.length)
   const watched = count < tasks.length ? tasks[Math.max(0, count - 1 - CARDS_AHEAD)].session.id : null
   const watch = React.useRef<HTMLElement>(null)
+  const last = React.useRef<HTMLElement>(null)
   React.useEffect(() => {
-    if (!watched || !watch.current) return
+    if (!watched) return
     const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) setDrawn(count + MORE_CARDS)
+      if (entries.some(entry => entry.isIntersecting)) setDrawn({ filters, cards: count + MORE_CARDS })
     })
-    observer.observe(watch.current)
+    // The card a few before the last has more drawn before the reader runs out. The last one catches a jump
+    // straight to the bottom, and a list that grew or was cut back under a reader already there.
+    for (const target of [watch.current, last.current]) if (target) observer.observe(target)
     return () => observer.disconnect()
-  }, [watched, count])
-  return tasks.slice(0, count).map(task => renderTask(task, task.session.id === watched ? watch : undefined))
+  }, [watched, count, filters])
+  return <>
+    {tasks.slice(0, count).map((task, index) => renderTask(task, task.session.id === watched ? watch : watched && index === count - 1 ? last : undefined))}
+    {/* Nothing on screen says the column goes on, so a screen reader is told. */}
+    {count < tasks.length && <p className="sr-only">{tasks.length - count} more below</p>}
+  </>
 }
 
 function NewTaskDialog({
@@ -882,6 +900,7 @@ export function KanbanBoard({
                     <div className="kanban-column-empty">No sessions</div>
                   ) : (
                     <ColumnCards renderTask={renderTask}
+                      filters={JSON.stringify([resolvedScope, search, harnessFilter, showArchived, column.id === "done" && showFinished])}
                       tasks={column.id === "done" && !showFinished && !hasFilters ? column.tasks.slice(0, FINISHED_PREVIEW) : column.tasks} />
                   )}
                   {column.id === "done" && !hasFilters && column.tasks.length > FINISHED_PREVIEW && (
