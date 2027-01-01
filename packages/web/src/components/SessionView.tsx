@@ -30,6 +30,7 @@ import { useChatSharing } from "./ChatSurfaceAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
 import { SpeechMissing } from "./Speech"
+import { TalkButton, TalkControls, TalkStage, type Talk } from "./Talk"
 import { DictationBar, useDictation } from "./Dictation"
 import "./session.css"
 import "./markdown.css"
@@ -100,6 +101,8 @@ interface SessionViewProps {
   activeRunId?: string | null
   queuesFollowUps?: boolean
   yoloAllowed?: boolean
+  /** The voice call for this page, when this session can be spoken with. */
+  talk?: Talk
   /** Whether the gateway serves each kind of speech. Undefined until known, and then the control stays hidden. */
   speech?: { talk?: boolean; dictation?: boolean }
   /** This person may change the gateway's settings, including the speech models. */
@@ -167,7 +170,7 @@ export function SessionView({
   activeRunId = null,
   queuesFollowUps,
   yoloAllowed = true,
-  speech = {},
+  talk: call, speech = {},
   followUpRuns,
   runningRunId,
   compactionStartedAt,
@@ -414,8 +417,11 @@ export function SessionView({
     }
   }
 
-  // The control shows as soon as the gateway has answered. Without a model it says who can add one instead of starting.
+  // The controls show as soon as the gateway has answered. Without a model they say who can add one instead of starting.
+  // A call that is up keeps its controls even if a later availability check fails.
+  const talk = speech.talk === undefined && !call?.on ? undefined : call
   const [missing, setMissing] = React.useState<"talk" | "dictation" | null>(null)
+  const talkButton = talk && <TalkButton talk={talk} onUnavailable={speech.talk || talk.on ? undefined : () => setMissing("talk")} />
 
   // The words always go into the composer first, after whatever is there. Stop leaves them to edit. Send then sends
   // them, and a send that fails finds them still in the composer, as a typed one would.
@@ -443,6 +449,10 @@ export function SessionView({
       composerDraft.update(() => ({ submitting: false }))
     }
   })
+  // One microphone at a time: starting a call drops a recording.
+  React.useEffect(() => {
+    if (call?.on) dictation.cancel()
+  }, [call?.on])
 
   const label = session ? "Follow-up message" : "Message"
   const placeholder = !session ? "Describe a task or ask a question…"
@@ -483,6 +493,8 @@ export function SessionView({
     {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
     {dictation.error && <ErrorNotice>{dictation.error}</ErrorNotice>}
     {missing && !speech[missing] && <SpeechMissing kind={missing} admin={canManageGateway} onOpenSettings={onOpenGatewaySettings} onDismiss={() => setMissing(null)} />}
+    {/* In a session the orb sits above the composer. On Home it is the page, and only a failed call is told here. */}
+    {talk && (session || !talk.on) && <TalkStage talk={talk} size="small" />}
     {session?.goal && !shared && <SessionGoal key={session.id} goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
     {session && !running && !prompt && !shared && !uploads.hasFiles && onQueueSession && (session.nextSteps?.length ?? 0) > 0 &&
       <div className="next-steps" role="group" aria-label="Suggested next steps">
@@ -538,8 +550,9 @@ export function SessionView({
             onChangeModel={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }}
             onChangeEffort={onChangeEffort && (effort => perform(async () => onChangeEffort(effort)))} />
         </div>}
-        {speech.dictation !== undefined && !shared && <button type="button" className="composer-mic" aria-label="Dictate" title="Dictate"
-          disabled={submitting} onClick={speech.dictation ? dictation.start : () => setMissing("dictation")}><Mic size={17} /></button>}
+        {talk?.on ? <TalkControls talk={talk} />
+          : speech.dictation !== undefined && !shared && <button type="button" className="composer-mic" aria-label="Dictate" title="Dictate"
+              disabled={submitting} onClick={speech.dictation ? dictation.start : () => setMissing("dictation")}><Mic size={17} /></button>}
         {controls.stop.visible && !shared &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
             onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>}
@@ -560,8 +573,9 @@ export function SessionView({
   if (!session) return (
     <section className="home" {...uploads.dropZone}>
       {onChangeIncognito && <IncognitoControls mode={incognito} onChange={onChangeIncognito} />}
+      {talkButton}
       <div className="home-content">
-        {incognito ? <IncognitoIntro mode={incognito} /> : <h1>What are we building?</h1>}
+        {talk?.on ? <TalkStage talk={talk} size="large" /> : incognito ? <IncognitoIntro mode={incognito} /> : <h1>What are we building?</h1>}
         {phone && !incognito && <HomeActivity sessions={personalSessions(sessions)} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
         <div className="home-prompt">{composer}</div>
         <div>
@@ -664,6 +678,7 @@ export function SessionView({
           </Button>}
           {!phone && <SessionMediaButton prCount={otherPullRequests} media={media} open={mediaOpen}
             onToggle={() => selectPanel(mediaOpen ? null : "media")} />}
+          {talkButton}
           {detailRows && <SessionToggles phone={phone} rows={detailRows} details={showDetails} onDetails={toggleDetails}
             filesOpen={filesOpen} workspaceButton={workspaceButton} onWorkspace={toggleFiles}
             computer={computer} onComputer={toggleComputer} />}
