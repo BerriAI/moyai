@@ -94,13 +94,21 @@ it("puts narration on the audio track of a recording, and leaves an un-narrated 
   assert.ok(await length((await whole)[0]) >= (await later).at + (await later).seconds - 0.2, "both lines fit in the video")
   await assert.rejects(capture.voice(resumed, Promise.resolve(audio)), /No recording in progress/, "a line cannot join a finished recording")
 
-  // A line that fails takes no time, and a retry still waits for the last line that was spoken.
+  // A line that fails takes no time, and a retry still waits for the last line that was spoken,
+  // even when the failure comes back before that line does.
   await capture.start("agent")
-  const spoken = await say()
+  const slow = capture.voice(capture.mark(), new Promise<Buffer>(resolve => { arrive = resolve }))
   await assert.rejects(capture.voice(capture.mark(), Promise.reject(new Error("gateway down"))))
-  const retried = await say()
+  const retry = say()
+  arrive(audio)
+  const [spoken, retried] = await Promise.all([slow, retry])
   assert.ok(retried.at >= spoken.at + spoken.seconds, "a retry does not talk over the line before the failure")
-  await capture.stop()
+
+  // A line that comes back while the stop waits out an earlier one still gets its screen time.
+  const third = capture.voice(capture.mark(), new Promise<Buffer>(resolve => { arrive = resolve }))
+  const full = capture.stop(turn.signal)
+  setTimeout(() => arrive(audio), 300)
+  assert.ok(await length((await full)[0]) >= (await third).at + (await third).seconds - 0.2, "the screen runs as long as the narration")
 
   // A recording a person started stays silent.
   await capture.start("user")

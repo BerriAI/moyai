@@ -157,8 +157,12 @@ export class Capture {
       line.path = path
       return { at: line.at, seconds }
     })()
-    // A line that failed takes no time: the next one still waits for the last line that was spoken.
-    line.done = done.then(() => {}, () => { line.free = before?.free ?? 0 })
+    // A line that failed takes no time: the next one still waits for the last line that was spoken,
+    // which is only known once the line before this one has settled.
+    line.done = done.then(() => {}, async () => {
+      await before?.done
+      line.free = before?.free ?? 0
+    })
     return done
   }
 
@@ -241,8 +245,13 @@ export class Capture {
       // The whole stop runs on the desktop queue, so no other stop, start or line can slip in.
       const wait = (ms: number, ref = true) => sleep(ms, undefined, { signal: settle, ref }).catch(() => {})
       await Promise.race([Promise.all(clip.lines.map(line => line.done)), wait(PENDING_LINE_WAIT_MS, false)])
-      const left = (Math.max(0, ...clip.lines.map(line => line.free)) - this.elapsed()) * 1000
-      if (left > 0) await wait(Math.min(left, LAST_LINE_WAIT_MS))
+      // Check again after each wait: a line that came back meanwhile needs the screen for longer.
+      const giveUp = performance.now() + LAST_LINE_WAIT_MS
+      for (;;) {
+        const left = Math.min((Math.max(0, ...clip.lines.map(line => line.free)) - this.elapsed()) * 1000, giveUp - performance.now())
+        if (left <= 0 || settle.aborted) break
+        await wait(left)
+      }
     }
     await this.pause()
     // Only lines that were spoken by now. A line that comes back later is told the recording is over.
