@@ -96,7 +96,7 @@ import { learnsFromTurn, voicePrompt } from "./voice.js"
 import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
-import { afterTurn, type TurnHooks } from "./turn-hooks.js"
+import { afterTurn, beforeTurn, type TurnHooks } from "./turn-hooks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import {
   assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses, readHarnessPolicy,
@@ -537,7 +537,7 @@ export class SessionOrchestrator {
   readonly git: GitRouter
   /** Set by a chat surface to mark merged PRs in their session's conversation. */
   onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
-  /** Runs after("turn") hooks. Unset, turns behave as if no hook exists. */
+  /** Runs before("turn") and after("turn") hooks. Unset, turns behave as if no hook exists. */
   turnHooks?: TurnHooks
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
@@ -2365,6 +2365,7 @@ export class SessionOrchestrator {
     const nativeEnv = usesExistingHarness(this.config, run.harnessId) ? this.localHarnessEnv : undefined
     if (nativeEnv) for (const [key, value] of Object.entries(nativeEnv)) if (/KEY|TOKEN|SECRET|PASSWORD/.test(key)) secrets.push(value)
     const userId = await runPrincipal(this.store, run)
+    const hooked = await beforeTurn(this.turnHooks, run, secrets)
     const { teamId, interactive } = actor
     const { history, mentions, before, source, uploads, delegateMcp, agentStarted } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
@@ -2416,7 +2417,7 @@ export class SessionOrchestrator {
           connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : inheritedMcp || delegatedAutomation ? "inherited" : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
-        this.buildHarnessHandoff(session, run, before)),
+        this.buildHarnessHandoff(session, hooked.run, before)),
       !session.unpersonalized && (interactive || taskMcp || (policy && userId)) && (policy || !session.botId)
         ? withPreSubmitSpan("build_request.knowledge_access", () =>
           knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined))
@@ -2670,7 +2671,7 @@ export class SessionOrchestrator {
           ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them. Include a one-line description of the job whenever it changes. When they ask for something on a schedule, use create_automation, not schedule_task, so it shows on their Automations page."
           : undefined,
         await this.botOutcomePrompt(session, run, policy?.isPrivateChat === true && userId === session.userId),
-        accessHint, cloudAccessHint, handoffHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
+        accessHint, cloudAccessHint, handoffHint, pendingHint, connectorHint, session.workspaceRestartNotice, hooked.instructions, handoff.prompt,
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, harnessSettings: await harnessSettingsFor(this.store, harness.id),
@@ -2691,7 +2692,7 @@ export class SessionOrchestrator {
       ...(adminMcp && { adminMcp }), gatewayMcpScope, attribution, restoreUrl,
       workspaceFiles: { ...memories.files, ...handoff.workspaceFiles, ...bundle.workspaceFiles },
       env: {
-        ...blueprint.env,
+        ...hooked.env, ...blueprint.env,
         ...bundle.env,
         ...(!this.gateway.login && this.config.anthropicApiKey ? { ANTHROPIC_API_KEY: this.config.anthropicApiKey } : {}),
         ...testServices,
@@ -2766,8 +2767,7 @@ export class SessionOrchestrator {
         span.end()
       }
     }
-    if (store instanceof PostgresStore) store.afterCommit(record)
-    else record()
+    afterCommit(store, record)
   }
 
   private async finishRun(store: Store, ...[run, status, text, {
