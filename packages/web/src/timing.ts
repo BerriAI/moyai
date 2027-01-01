@@ -416,10 +416,8 @@ function afterPaint(done: (at: number) => void) {
     }
     const ahead = (globalThis as { scheduler?: { postTask?(task: () => void, options: { priority: "user-blocking" }): Promise<unknown> } }).scheduler
     if (ahead?.postTask) return void ahead.postTask(painted, urgent).catch(ignore)
-    // Closed once it has fired: an open port would keep a test process from exiting.
-    const channel = new MessageChannel()
-    channel.port1.onmessage = () => { channel.port1.close(); painted() }
-    channel.port2.postMessage(0)
+    // Without that, a timer: it runs behind work already queued, so the stamp can read late by that work.
+    setTimeout(painted, 0)
   })
 }
 
