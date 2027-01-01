@@ -469,6 +469,17 @@ test("a session missing from one list is stored again once a later list names it
   await save(store, "new", created)
   assert.deepEqual(seqs(await store.readTranscript("new")), [1, 2, 3, 4])
 
+  // A list that lacked the session is still being applied when the next one, which names it, arrives.
+  const racing = new DeviceSessions("owner", profile(indexedDB))
+  await racing.readList()
+  racing.keepOnly([session("old")])
+  const applying = racing.flush()
+  racing.keepOnly([session("old"), session("new")])
+  await applying
+  await racing.flush()
+  await save(racing, "new", created)
+  assert.deepEqual(seqs(await racing.readTranscript("new")), [1, 2, 3, 4])
+
   // Both lists can arrive before the database has opened. The later one still decides.
   const next = new DeviceSessions("owner", profile(indexedDB))
   next.keepOnly([session("old")])
@@ -560,4 +571,17 @@ test("a stored list that names a session the server no longer lists is removed, 
   await desktop.flush()
   assert.equal(await desktop.readList(), undefined)
   assert.deepEqual((await stored(indexedDB)).state, ["owner"])
+
+  // A list still waiting to be written when the window stopped being a phone's is not written afterwards.
+  const resized = new DeviceSessions("owner", profile(indexedDB))
+  resized.keepOnly([session("a"), session("b")], true)
+  resized.saveList([session("a"), session("b")], [])
+  resized.keepOnly([session("a"), session("b")], false)
+  await resized.flush()
+  assert.deepEqual((await stored(indexedDB)).state, ["owner"])
+  // Back at phone width the next list is kept again.
+  resized.keepOnly([session("a")], true)
+  resized.saveList([session("a")], [])
+  await resized.flush()
+  assert.deepEqual((await resized.readList())?.sessions.map(item => item.id), ["a"])
 })

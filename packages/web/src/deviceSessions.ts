@@ -242,6 +242,9 @@ export class DeviceSessions {
   private pendingList: { sessions: Session[]; folders: SessionFolder[]; slack: () => Iterable<string> } | undefined
   /** What the latest server list allows, until it has been applied to the database. */
   private listed: { ids: ReadonlySet<string>; keepsList: boolean } | undefined
+  /** The sessions the latest server list allows, and whether this page keeps a list at all. */
+  private latest: ReadonlySet<string> = new Set()
+  private keepsList = true
   private reconciled = false
   private cancelReconcile: (() => void) | undefined
   private cancelTranscriptWrite: (() => void) | undefined
@@ -511,6 +514,14 @@ export class DeviceSessions {
       // A session created a moment ago can be missing from a list requested before it. A later list restores it.
       this.unlisted.add(id)
     }
+    this.latest = listed
+    this.keepsList = keepsList
+    if (!keepsList) {
+      // A list saved a moment ago at phone width must not be written after this one removed it.
+      this.pendingList = undefined
+      this.cancelListWrite?.()
+      this.cancelListWrite = undefined
+    }
     this.listed = { ids: listed, keepsList }
     // Lists arrive in bursts. The first is applied at once and the rest shortly after the last of a burst.
     this.cancelReconcile ??= later(() => {
@@ -538,7 +549,8 @@ export class DeviceSessions {
     }).then(gone => {
       for (const id of gone ?? []) {
         this.unremember(id)
-        if (!this.skipped.has(id)) this.unlisted.add(id)
+        // A newer list may have arrived while this one was applied, and the newest decides what may be saved.
+        if (!this.skipped.has(id) && !this.latest.has(id)) this.unlisted.add(id)
       }
       if (this.hintStale && this.owner) this.writeHint()
     })
@@ -568,7 +580,7 @@ export class DeviceSessions {
 
   /** Keeps the session list for the next start. The write happens shortly after, and once for a burst. */
   saveList(sessions: readonly Session[], folders: readonly SessionFolder[], slack: () => Iterable<string> = () => []) {
-    if (!this.owner || this.listTooLarge) return
+    if (!this.owner || this.listTooLarge || !this.keepsList) return
     // Which sessions came from Slack is asked when the list is written: the page learns it after the list itself.
     this.pendingList = { sessions: sessions.filter(keptOnDevice), folders: [...folders], slack }
     this.cancelListWrite ??= later(() => {
