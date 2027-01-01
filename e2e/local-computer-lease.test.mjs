@@ -77,15 +77,25 @@ createServer((req, res) => {
     if (req.url === "/disconnect") process.disconnect()
     res.end("{}")
   }
-}).listen(process.env.PORT, "127.0.0.1")`)
+}).on("error", error => process.exit(error.code === "EADDRINUSE" ? 98 : 1)).listen(process.env.PORT, "127.0.0.1")`)
   const attach = t.mock.method(ComputerLease.prototype, "attach")
   const sandboxes = new LocalSandboxes(runner, home)
   t.after(async () => {
     await sandboxes.close()
     await rm(home, { recursive: true, force: true })
   })
-  const first = await sandboxes.allocate("first")
-  const second = await sandboxes.allocate("second")
+  // The launcher picks a free port and closes it before the runner listens, so another process can take it in
+  // between. The runner then exits 98 and the next start picks a new port.
+  const allocate = async (sessionId, tries = 5) => {
+    try {
+      return await sandboxes.allocate(sessionId)
+    } catch (error) {
+      if (tries <= 1 || error.message !== "Sandbox runner exited (98)") throw error
+      return allocate(sessionId, tries - 1)
+    }
+  }
+  const first = await allocate("first")
+  const second = await allocate("second")
   const claim = async target => (await (await fetch(target.endpoint + "/claim")).json()).granted
   assert.equal(await claim(first), true)
   assert.equal(await claim(second), false)
@@ -94,7 +104,7 @@ createServer((req, res) => {
   await fetch(first.endpoint + "/release")
   assert.equal(await claim(second), true)
   // The runner answers over HTTP before the launcher sees its channel close, so wait for the launcher's own event.
-  const disconnected = once(attach.mock.calls[1].arguments[0], "disconnect")
+  const disconnected = once(attach.mock.calls.at(-1).arguments[0], "disconnect")
   await fetch(second.endpoint + "/disconnect")
   await disconnected
   assert.equal(await claim(first), true)
