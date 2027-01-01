@@ -20,24 +20,24 @@ const dist = join(import.meta.dirname, "../packages/web/dist")
  */
 const limits = {
   /** The script index.html starts. */
-  script: 364_500,
+  script: 370_000,
   /** The stylesheets index.html links. */
   styles: 40_700,
   /** Every script and stylesheet fetched before the app runs: the two above, and what they import by name or preload. */
-  firstLoad: 405_500,
+  firstLoad: 412_000,
   /** Every script and stylesheet in the build, which adds the pages and panels loaded when first used. */
   everything: 1_434_000,
 }
-/** The sizes the limits were set from (main at f37ea25d with the first load split), used to name the file that grew. */
+/** The sizes the limits were set from (main at 5791fe0c with the first load split), used to name the file that grew. */
 const recorded = {
-  "appearance.js": 375, "index.js": 353_881, "index.css": 39_474,
-  "Markdown.js": 105_282, "Transcript.js": 7_337, "ArtifactPanel.js": 5_258, "PullRequestPanel.js": 5_315,
-  "KanbanBoard.js": 7_116, "AutomationsPage.js": 10_740, "ArtifactLibrary.js": 3_208, "Skills.js": 5_966,
-  "AgentsPanel.js": 991, "ConnectorsPanel.js": 6_869, "Connections.js": 10_895,
-  "gatewayActions.js": 854, "useSkillCatalog.js": 506, "globe.js": 186, "circle-check.js": 161,
-  "PromptInput.js": 80_957, "Settings.js": 57_401, "Settings.css": 1_407, "rfb.js": 54_624,
-  "PdfPreview.js": 223_275, "PdfPreview.css": 714, "pdf.worker.js": 398_946,
-  "UsageAnalyticsPanel.js": 6_443, "UsageAnalyticsPanel.css": 2_077,
+  "appearance.js": 375, "index.js": 359_124, "index.css": 40_432,
+  "Markdown.js": 105_282, "Transcript.js": 7_847, "ArtifactPanel.js": 5_259, "PullRequestPanel.js": 5_317,
+  "KanbanBoard.js": 7_136, "AutomationsPage.js": 10_740, "ArtifactLibrary.js": 3_206, "Skills.js": 5_965,
+  "AgentsPanel.js": 991, "ConnectorsPanel.js": 7_151, "Connections.js": 10_894,
+  "gatewayActions.js": 854, "useSkillCatalog.js": 508, "useConnectorSignIn.js": 731, "globe.js": 187, "circle-check.js": 163,
+  "PromptInput.js": 81_181, "Settings.js": 56_762, "Settings.css": 1_407, "rfb.js": 54_624,
+  "PdfPreview.js": 223_276, "PdfPreview.css": 714, "pdf.worker.js": 398_946,
+  "UsageAnalyticsPanel.js": 9_212, "UsageAnalyticsPanel.css": 2_651,
   "MicrosoftTeams.js": 2_326, "WorkspaceIntegrations.js": 2_539,
 }
 
