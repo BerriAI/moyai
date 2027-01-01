@@ -14,7 +14,7 @@ export function MenuTrigger({ asChild, children, ...props }: React.ComponentProp
 }
 
 /** Holds back the press the trigger hands down, and gives it to the trigger again when the tap arrives. */
-function OnRelease({ onPointerDown, onClick, ...props }: React.ComponentProps<typeof Slot.Root>) {
+function OnRelease({ onPointerDown, onPointerCancel, onClick, ...props }: React.ComponentProps<typeof Slot.Root>) {
   const waiting = React.useRef(false)
   return <Slot.Root {...props}
     onPointerDown={event => {
@@ -23,6 +23,11 @@ function OnRelease({ onPointerDown, onClick, ...props }: React.ComponentProps<ty
       const open = event.currentTarget.getAttribute("aria-expanded") === "true"
       waiting.current = event.pointerType !== "mouse" && !open
       if (!waiting.current) onPointerDown?.(event)
+    }}
+    // A press the browser took over for a scroll is over, so a later click that has no press of its own opens nothing.
+    onPointerCancel={event => {
+      waiting.current = false
+      onPointerCancel?.(event)
     }}
     onClick={event => {
       onClick?.(event)

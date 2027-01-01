@@ -68,13 +68,19 @@ test("a menu opens when a finger lifts, and on the press for a mouse and the key
   await send("pointerdown", { pointerType: "touch" })
   await send("pointercancel", { pointerType: "touch" })
   assert.equal(open(), false, "a touch that becomes a scroll opens nothing")
+  // The scroll is over. A click with no press of its own, as a script or assistive technology may send, opened nothing
+  // before and must not be taken for the end of that touch.
+  await send("click", {})
+  assert.equal(open(), false, "a click with no press after a cancelled touch opens nothing")
+  await send("keydown", { key: "Enter" })
+  assert.equal(open(), true, "and Enter still opens it")
   // A tap opens it once the finger has lifted.
   await mount("tap")
   await send("pointerdown", { pointerType: "touch" })
   assert.equal(open(), false, "a finger that has only landed opens nothing")
   await send("click", { pointerType: "touch" })
   assert.equal(open(), true, "the tap opens the menu")
-  assert.deepEqual(clicks, ["tap"], "the button's own click handler still runs")
+  assert.deepEqual(clicks, ["scroll", "tap"], "the button's own click handler still runs")
   await send("pointerdown", { pointerType: "touch" })
   assert.equal(open(), false, "a finger on an open menu's button closes it on the press, as before")
   await send("click", { pointerType: "touch" })
