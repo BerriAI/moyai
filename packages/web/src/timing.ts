@@ -109,6 +109,8 @@ export function createTiming(clock: Clock) {
   let drawnId: string | undefined
   let pendingMenu: number | undefined
   let pendingSend: number | undefined
+  /** When the message being waited for was accepted. The wait for it to show is bounded from here, not from its tap. */
+  let acceptedAt = 0
   /** When the composer took the message being sent now, counted from the tap or key that submitted it. */
   let submitAt: number | undefined
   let inputs = 0
@@ -142,7 +144,7 @@ export function createTiming(clock: Clock) {
     if (usableAt === undefined || start < usableAt) return "load"
     if (opening && opening.start <= end && (opening.asked || (!opening.again && (opening.loaded === undefined || start - opening.loaded < DRAW_WAIT_MS)))) return "session_open"
     if (pendingMenu !== undefined && pendingMenu <= end) return "menu_open"
-    if (pendingSend !== undefined && pendingSend <= end && start - pendingSend <= SEND_WAIT_MS) return "send"
+    if (pendingSend !== undefined && pendingSend <= end && start - acceptedAt <= SEND_WAIT_MS) return "send"
     for (let index = done.length - 1; index >= 0; index--) {
       const entry = done[index]
       if (entry.kind === "slow_input" || entry.kind === "long_task") continue
@@ -195,12 +197,14 @@ export function createTiming(clock: Clock) {
      * The composer took a message and is sending it, which starts with uploading its files. It counts from the tap
      * or the key that submitted it. `submitted` follows when that is over, sent or not.
      */
-    submitting() {
+    submitting(): number {
       const now = clock.now()
-      submitAt = lastInput && lastInput.at > 0 && lastInput.at <= now && now - lastInput.at <= 1000 ? lastInput.at : now
+      // The composer submits from inside the tap or key itself, which a busy page can deliver late.
+      return submitAt = lastInput && lastInput.at > 0 && lastInput.at <= now && now - lastInput.at <= INPUT_FRESH_MS ? lastInput.at : now
     },
 
-    submitted() { submitAt = undefined },
+    /** The submission that began at `began` is over. A later one, from another session's composer, is left alone. */
+    submitted(began: number) { if (submitAt === began) submitAt = undefined },
 
     /** How many inputs have been handled. None can be while the page is busy putting something on screen. */
     inputsSeen: () => inputs,
@@ -216,6 +220,7 @@ export function createTiming(clock: Clock) {
       // the messages of the one that is are not it.
       if (othersWrite || from < openedAt) return
       pendingSend = from
+      acceptedAt = clock.now()
     },
 
 
@@ -275,7 +280,7 @@ export function createTiming(clock: Clock) {
       if (opening) finishOpening(opening)
       // A message sent in one session must not be found in another the person went to. A session asked for with
       // nothing done since the send is the one that send created, and the message is about to show in it.
-      if (pendingSend !== undefined && lastInput && lastInput.at > pendingSend) pendingSend = undefined
+      if (pendingSend !== undefined && lastInput && lastInput.at > acceptedAt) pendingSend = undefined
       const now = clock.now()
       // The first session of a page opened from a link has no input behind it: it has been loading since the page did.
       const started = !opened && !lastInput && (usableAt === undefined || now - usableAt < 1000) ? { at: 0, from: "load" as const } : cause()
@@ -310,7 +315,7 @@ export function createTiming(clock: Clock) {
         // being drawn is none of these, and the opening is kept.
         // A remembered session is drawn at once, without waiting. Then the bound counts from the asking.
         const since = span.loaded ?? span.requested
-        const sent = pendingSend !== undefined && pendingSend >= since
+        const sent = pendingSend !== undefined && acceptedAt >= since
         if (!rows || sent || held || clock.now() - since > DRAW_WAIT_MS) { opening = undefined; return }
         span.ahead = span.loaded === undefined
         span.asked = "first"
@@ -341,8 +346,7 @@ export function createTiming(clock: Clock) {
     messageShown() {
       const start = pendingSend
       pendingSend = undefined
-      const waited = start === undefined ? -1 : clock.now() - start
-      if (start === undefined || waited > SEND_WAIT_MS) return
+      if (start === undefined || clock.now() - acceptedAt > SEND_WAIT_MS) return
       clock.afterPaint(at => {
         if (hiddenSince(start)) return
         keep({ kind: "send", at: whole(start), ms: whole(at - start) })

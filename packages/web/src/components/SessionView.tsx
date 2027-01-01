@@ -508,7 +508,7 @@ export function SessionView({
     composerDraft.update(() => ({ submitting: true }))
     setSubmissionError("")
     setRefusal(null)
-    timing.submitting()
+    const began = timing.submitting()
     try {
       if (local && uploads.hasFiles) throw new Error("Remove attachments before sending a command.")
       const batch = uploads.hasFiles ? await uploads.prepare() : undefined
@@ -520,7 +520,7 @@ export function SessionView({
       const message = error instanceof Error ? error.message : "Could not send your message. Please try again."
       composerDraft.update(() => ({ error: message }))
     } finally {
-      timing.submitted()
+      timing.submitted(began)
       composerDraft.update(() => ({ submitting: false }))
     }
   }
