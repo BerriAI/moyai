@@ -147,6 +147,8 @@ export function createTiming(clock: Clock) {
     if (opening && opening.start <= end && (opening.asked || (!opening.again && (opening.loaded === undefined || start - opening.loaded < DRAW_WAIT_MS)))) return "session_open"
     if (pendingMenu !== undefined && pendingMenu <= end) return "menu_open"
     if (pendingSend !== undefined && pendingSend <= end && start - acceptedAt <= SEND_WAIT_MS) return "send"
+    // A submission is sending from the tap, through the upload of its files.
+    if (submitAt !== undefined && submitAt <= end) return "send"
     for (let index = done.length - 1; index >= 0; index--) {
       const entry = done[index]
       if (entry.kind === "slow_input" || entry.kind === "long_task") continue
@@ -351,16 +353,20 @@ export function createTiming(clock: Clock) {
       if (opening?.id === id && opening.asked) finishOpening(opening)
     },
 
-    /** A new message from a person is on the page. Counted when this browser sent one just before. */
-    messageShown() {
+    /**
+     * A new message from a person is on the page. Counted when this browser sent one just before. `atTap` for one
+     * the conversation shows as it is submitted, before the server has it.
+     */
+    messageShown(atTap = false) {
       let start = pendingSend
       pendingSend = undefined
       if (start !== undefined) {
         if (clock.now() - acceptedAt > SEND_WAIT_MS) return
         // The server can be asked before the page has drawn the message it shows at the tap. That drawing is this.
         if (start === submitAt) submitShown = true
-      } else if (submitAt !== undefined && !submitShown && !othersWrite && submitAt >= openedAt) {
-        // A person's own session shows the message as it is submitted, ahead of the server.
+      } else if (atTap && submitAt !== undefined && !submitShown && !othersWrite && submitAt >= openedAt) {
+        // A person's own session shows the message as it is submitted, ahead of the server. Only that message is
+        // this submission's: the recorded copy of an earlier one can arrive while this one's files still upload.
         start = submitAt
         submitShown = true
       }
@@ -540,7 +546,8 @@ export function useTranscriptTiming(sessionId: string, rows: number, skipped: nu
   React.useLayoutEffect(() => {
     if (!lastUserMessageId || shown.current === lastUserMessageId) return
     shown.current = lastUserMessageId
-    timing.messageShown()
+    // `withPendingSends` gives a message still on its way to the server an id that starts this way.
+    timing.messageShown(lastUserMessageId.startsWith("pending-"))
   }, [lastUserMessageId])
 }
 
