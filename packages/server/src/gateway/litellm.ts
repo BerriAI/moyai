@@ -181,6 +181,28 @@ function policyFor(model?: ModelCapabilities, effort?: ReasoningEffort | null): 
   if (policy.maxOutputTokens || policy.reasoningEffort || policy.adaptiveThinking) return policy
 }
 
+export interface SpeechModels {
+  /** A realtime model that listens and speaks, for Talk. */
+  talk?: string
+  /** A speech-to-text model, for dictation. */
+  dictation?: string
+}
+
+const newest = (ids: string[]) => ids.sort((a, b) => b.localeCompare(a, "en", { numeric: true }))[0]
+
+/**
+ * Picks the speech models from what the gateway lists, so nobody configures them.
+ * Dated snapshots, previews and the small or special-purpose variants lose to the plain name.
+ */
+export function pickSpeechModels(ids: string[]): SpeechModels {
+  const named = (pattern: RegExp) => newest(ids.filter(id => pattern.test(id)))
+  return {
+    talk: named(/(?:^|\/)gpt-realtime(?:-\d+(?:\.\d+)?)?$/) ?? named(/(?:^|\/)gpt-realtime-\d{4}-\d{2}-\d{2}$/),
+    dictation: named(/(?:^|\/)gpt-4o-mini-transcribe$/) ?? named(/(?:^|\/)gpt-4o-transcribe$/)
+      ?? named(/(?:^|\/)gpt-transcribe$/) ?? named(/(?:^|\/)whisper-1$/),
+  }
+}
+
 export class LiteLLMGateway {
   botKnowledge?: import("./bot-knowledge.js").BotKnowledge
   readonly skills: SkillsHub
@@ -188,6 +210,7 @@ export class LiteLLMGateway {
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
   private readonly pendingMcpScopes = new Map<string, Promise<string | undefined>>()
+  private readonly speech = new Map<string, { until: number; models: Promise<SpeechModels> }>()
 
   constructor(
     private readonly config: AppConfig,
@@ -318,20 +341,9 @@ export class LiteLLMGateway {
     const unavailable = (status: number) => new AccountError(status === 401 || status === 403 || status === 404
       ? "The AI gateway refused the voice model. Check that it is deployed and that you can use it."
       : "Could not start a voice call through the AI gateway. Try again.", 502)
-    const connection = await this.settings?.current()
-    if (this.settings && !connection) throw new AccountError("An administrator has not configured the AI gateway.", 503)
-    const root = connection?.url ?? stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
-    const headers = new Headers(injectTraceHeaders(this.identityHeaders()))
-    headers.set("content-type", "application/json")
-    const init = { method: "POST", headers, body: JSON.stringify({ session }), signal: AbortSignal.timeout(15000) }
-    let minted: Response
-    if (this.login) {
-      if (!userId) throw new SignInRequired()
-      minted = await this.login.request(userId, "/v1/realtime/client_secrets", init)
-    } else {
-      if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
-      minted = await fetch(root + "/v1/realtime/client_secrets", { ...init, redirect: "error" })
-    }
+    const root = await this.speechRoot()
+    const minted = await this.speechRequest(userId, root, "/v1/realtime/client_secrets",
+      JSON.stringify({ session }), { "content-type": "application/json" })
     if (!minted.ok) {
       await minted.body?.cancel()
       throw unavailable(minted.status)
@@ -347,6 +359,73 @@ export class LiteLLMGateway {
       throw unavailable(answer.status)
     }
     return answer.text()
+  }
+
+  /** Turns a short recording into text with a speech-to-text model. */
+  async transcribe(userId: string | undefined, model: string, audio: Buffer, type: string): Promise<string> {
+    const form = new FormData()
+    form.set("model", model)
+    form.set("file", new Blob([new Uint8Array(audio)], { type }), `speech.${/mp4|m4a|aac/.test(type) ? "mp4" : /ogg/.test(type) ? "ogg" : /wav/.test(type) ? "wav" : /mpeg|mp3/.test(type) ? "mp3" : "webm"}`)
+    const response = await this.speechRequest(userId, await this.speechRoot(), "/v1/audio/transcriptions", form)
+    const result = response.ok ? z.object({ text: z.string() }).safeParse(await response.json().catch(() => null)) : undefined
+    if (!result?.success) {
+      if (!response.ok) await response.body?.cancel()
+      throw new AccountError([401, 403, 404].includes(response.status)
+        ? "The AI gateway refused the speech-to-text model. Check that it is deployed and that you can use it."
+        : "Could not turn the recording into text. Try again.", 502)
+    }
+    return result.data.text.trim()
+  }
+
+  /** The speech models this person's gateway offers. Empty when it has none or cannot be asked. */
+  speechModels(userId: string | undefined): Promise<SpeechModels> {
+    const key = userId ?? ""
+    const now = Date.now()
+    const saved = this.speech.get(key)
+    if (saved && saved.until > now) return saved.models
+    const models = (async (): Promise<SpeechModels> => {
+      const root = await this.speechRoot()
+      const headers = new Headers(injectTraceHeaders(this.identityHeaders()))
+      const init = { headers, signal: AbortSignal.timeout(8000) }
+      let response: Response
+      if (this.login) {
+        if (!userId) return {}
+        response = await this.login.request(userId, "/v1/models", init)
+      } else {
+        if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
+        response = await fetch(root + "/v1/models", { ...init, redirect: "error" })
+      }
+      if (!response.ok) {
+        await response.body?.cancel()
+        throw new Error("The gateway did not list its models.")
+      }
+      const list = z.object({ data: z.array(z.object({ id: z.string() })) }).parse(await response.json())
+      return pickSpeechModels(list.data.map(model => model.id))
+    })()
+    this.speech.set(key, { until: now + 10 * 60_000, models })
+    // A gateway that could not answer is asked again next time.
+    return models.catch(() => {
+      if (this.speech.get(key)?.models === models) this.speech.delete(key)
+      return {}
+    })
+  }
+
+  private async speechRoot() {
+    const connection = await this.settings?.current()
+    if (this.settings && !connection) throw new AccountError("An administrator has not configured the AI gateway.", 503)
+    return connection?.url ?? stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
+  }
+
+  /** A speech call made as the person, or with the deployment key where nobody signs in to the gateway. */
+  private speechRequest(userId: string | undefined, root: string, path: string, body: string | FormData, extra: Record<string, string> = {}) {
+    const headers = new Headers({ ...injectTraceHeaders(this.identityHeaders()), ...extra })
+    const init = { method: "POST", headers, body, signal: AbortSignal.timeout(30000) }
+    if (this.login) {
+      if (!userId) throw new SignInRequired()
+      return this.login.request(userId, path, init)
+    }
+    if (this.config.litellmApiKey) headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
+    return fetch(root + path, { ...init, redirect: "error" })
   }
 
   private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void, metadataTimeoutMs = 1000) {

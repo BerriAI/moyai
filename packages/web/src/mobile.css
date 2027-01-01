@@ -111,8 +111,8 @@
     .composer .composer-tools { margin-right: 0; }
     .composer .composer-tools button { min-width: 44px; justify-content: center; padding: 0; }
     .composer .setup-effort, .home .composer .search-select > .lucide-chevron-down { display: none; }
-    .composer :is(.composer-send, .composer-stop, .composer-talk) { position: relative; width: 34px; height: 34px; min-width: 34px; min-height: 34px; margin: 5px 5px 5px 7px; }
-    .composer :is(.composer-send, .composer-stop, .composer-talk)::after { content: ""; position: absolute; inset: -5px; }
+    .composer :is(.composer-send, .composer-stop) { position: relative; width: 34px; height: 34px; min-width: 34px; min-height: 34px; margin: 5px 5px 5px 7px; }
+    .composer :is(.composer-send, .composer-stop)::after { content: ""; position: absolute; inset: -5px; }
     .composer[data-rest] { display: flex; align-items: center; padding: 4px; }
     .composer[data-rest] > .composer-actions { display: contents; }
     .composer[data-rest] .composer-tools { order: -1; }

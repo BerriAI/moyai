@@ -1,31 +1,101 @@
-/* Talk: one line joined to the top of the composer while a voice call is up. */
-.talk-bar {
-  display: flex; align-items: center; gap: 8px; flex: none; margin-inline: 12px; min-width: 0; min-height: 38px; padding: 0 6px 0 12px;
-  border: 1px solid var(--ui-border); border-bottom: 0; border-radius: 12px 12px 0 0; background: var(--ui-secondary);
-  font-size: 13px; line-height: 1.5;
+/* Talk and dictation. The orb is the one place the interface uses a gradient: it is the voice, so it gets to be the
+   brightest thing on screen while a call is up. */
+
+/* The button that starts a call, top right of Home and of a session. */
+.talk-button {
+  flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%;
+  border: 1px solid var(--ui-border); background: var(--ui-background); color: var(--ui-foreground);
+  box-shadow: 0 1px 2px rgb(16 22 48 / .06), 0 6px 16px -8px rgb(16 22 48 / .18);
+  transition: transform 120ms, background 120ms, color 120ms;
 }
-.talk-bar + .session-goal { border-radius: 0; }
-/* The one accent, because the call is live. It swells with whoever is speaking. */
+.talk-button:hover { background: var(--ui-hover); }
+.talk-button:active { transform: scale(.94); }
+.talk-button[aria-pressed=true] { border-color: transparent; background: #2f6fed; color: #fff; }
+.home { position: relative; }
+.home > .talk-button { position: absolute; top: 12px; right: 16px; z-index: 1; }
+.home:has(> .talk-button) > .incognito-controls { right: 64px; }
+.header-controls > .talk-button { margin-left: 4px; }
+
+.talk-stage { display: flex; flex-direction: column; align-items: center; min-width: 0; text-align: center; }
+.talk-stage[data-size=large] { --orb: clamp(160px, 27dvh, 240px); gap: 12px; padding-bottom: 20px; animation: talk-arrive 420ms cubic-bezier(.2, .8, .2, 1); }
+.talk-stage[data-size=small] { --orb: 72px; gap: 6px; padding: 4px 0 14px; animation: talk-arrive 320ms cubic-bezier(.2, .8, .2, 1); }
+@keyframes talk-arrive { from { opacity: 0; transform: scale(.86); } }
+
+/* Sky over cloud. Two soft bands drift across it, and the whole orb swells with whoever is speaking. */
 .talk-orb {
   --talk-level: 0;
-  flex: none; width: 14px; height: 14px; border-radius: 50%; background: var(--ui-accent);
-  transform: scale(calc(.8 + var(--talk-level) * .6));
-  box-shadow: 0 0 0 calc(var(--talk-level) * 5px) color-mix(in srgb, var(--ui-accent) 22%, transparent);
-  transition: transform 90ms linear, box-shadow 90ms linear;
+  position: relative; flex: none; width: var(--orb); aspect-ratio: 1; border-radius: 50%; overflow: hidden; isolation: isolate;
+  background: linear-gradient(172deg, #3b78e7 0%, #5a93f1 36%, #8db6f7 54%, #d6e5fe 72%, #b4cffb 100%);
+  box-shadow: 0 calc(var(--orb) * .12) calc(var(--orb) * .3) calc(var(--orb) * -.12) rgb(47 111 237 / .55), inset 0 0 0 1px rgb(255 255 255 / .16);
+  transform: scale(calc(1 + var(--talk-level) * .08));
+  transition: transform 120ms ease-out, filter 400ms;
+  margin-bottom: calc(var(--orb) * .08);
 }
-.talk-bar[data-phase=connecting] .talk-orb { background: var(--ui-muted); animation: talk-wait 1.2s ease-in-out infinite; }
-@keyframes talk-wait { 50% { opacity: .35; } }
-.talk-state { flex: none; font-weight: 520; }
-/* Shows the newest words: a line too long for the bar runs off its left edge. */
-.talk-caption { flex: 1; min-width: 0; display: flex; justify-content: flex-end; overflow: hidden; color: var(--ui-muted); }
-.talk-caption > span { flex: none; margin-right: auto; white-space: nowrap; }
+.talk-orb::before, .talk-orb::after {
+  content: ""; position: absolute; left: -40%; right: -40%; height: 48%; border-radius: 50%;
+  background: radial-gradient(closest-side, rgb(255 255 255 / .96), rgb(255 255 255 / .6) 52%, transparent);
+  filter: blur(calc(var(--orb) * .055));
+  animation: talk-drift 12s ease-in-out infinite alternate;
+}
+.talk-orb::before { top: 42%; }
+.talk-orb::after { top: 60%; opacity: .85; animation-duration: 17s; animation-direction: alternate-reverse; }
+@keyframes talk-drift { from { translate: -10% -5%; rotate: -11deg; } to { translate: 10% 6%; rotate: 8deg; } }
+.talk-stage[data-phase=speaking] .talk-orb::before { animation-duration: 3.6s; }
+.talk-stage[data-phase=speaking] .talk-orb::after { animation-duration: 5s; }
+.talk-stage[data-working] .talk-orb::before, .talk-stage[data-working] .talk-orb::after { animation-duration: 6s; }
+.talk-stage[data-phase=connecting] .talk-orb { filter: saturate(.25) brightness(1.06); animation: talk-wait 1.6s ease-in-out infinite; }
+@keyframes talk-wait { 50% { opacity: .55; } }
+
+.talk-state { color: var(--ui-muted); font-size: 13px; font-weight: 480; letter-spacing: 0; }
+/* Shows the newest words: lines that do not fit leave from the top. */
+.talk-caption { display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; margin: 0; max-width: min(34rem, 100%); color: var(--ui-foreground); }
+.talk-caption > span { flex: none; margin-bottom: auto; }
+.talk-stage[data-size=large] .talk-caption { height: 4.2em; font-size: 20px; line-height: 1.4; letter-spacing: -.018em; font-weight: 450; }
+.talk-stage[data-size=small] .talk-caption { height: 3em; font-size: 14px; line-height: 1.5; }
+/* On Home the call is the page: the orb takes the heading's place and everything under the composer steps back. */
+.home:has(.talk-stage) .home-content > :not(.talk-stage, .home-prompt) { display: none; }
+.home:has(.talk-stage) .composer { --input-min: 44px; }
+.home-content > .talk-stage { align-self: end; }
 .talk-caption[data-error] { color: var(--ui-danger); }
-.talk-caption[data-error] > span { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
-.talk-bar button { flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; color: var(--ui-muted); }
-.talk-bar button:hover { color: var(--ui-foreground); background: var(--ui-hover); }
-.talk-bar button[aria-pressed=true] { color: var(--ui-foreground); background: var(--ui-selection); }
-.talk-bar button:focus-visible { outline-offset: -2px; }
+.talk-failed { margin: 0 0 12px; color: var(--ui-danger); font-size: 13px; text-align: center; }
+
+/* Mute and end sit where Send does. */
+.talk-mute, .talk-end, .composer-mic, .dictation-cancel, .dictation-stop {
+  flex: none; display: grid; place-items: center; width: 32px; height: 32px; margin-left: 6px; border-radius: 50%;
+  transition: transform 120ms, background 120ms;
+}
+:is(.talk-mute, .talk-end, .composer-mic, .dictation-cancel, .dictation-stop):active { transform: scale(.93); }
+.talk-mute { border: 1px solid var(--ui-border); color: var(--ui-foreground); }
+.talk-mute:hover { background: var(--ui-hover); }
+.talk-mute[aria-pressed=true] { color: var(--ui-danger); border-color: color-mix(in srgb, var(--ui-danger) 35%, var(--ui-border)); }
+.talk-end { background: var(--ui-foreground); color: var(--ui-canvas); }
+.talk-end:hover { opacity: .86; }
+.composer-mic { color: var(--ui-foreground); }
+.composer-mic:hover:enabled { background: var(--ui-hover); }
+.composer-mic:disabled { opacity: .5; }
+
+/* Dictation takes the composer's place: discard, the last few seconds of sound, stop, send. */
+.composer[data-dictating] > :not(.dictation) { display: none; }
+.dictation { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+.dictation > button { margin-left: 0; }
+.dictation-cancel, .dictation-stop { background: var(--ui-secondary); color: var(--ui-foreground); }
+:is(.dictation-cancel, .dictation-stop):hover:enabled { background: var(--ui-selection); }
+.dictation-stop:disabled { opacity: .5; }
+.dictation .composer-send { background: #2f6fed; }
+.dictation-wave { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 3px; height: 32px; overflow: hidden; }
+.dictation-wave span {
+  --level: 0;
+  flex: none; width: 3px; height: max(3px, calc(var(--level) * 28px)); border-radius: 2px;
+  background: color-mix(in srgb, var(--ui-muted) calc(45% + var(--level) * 55%), transparent);
+  transition: height 90ms ease-out;
+}
+.dictation[data-phase=writing] .dictation-wave { opacity: .4; }
+
 @media (max-width: 720px) {
-  .talk-bar { min-height: 48px; font-size: 14px; }
-  .talk-bar button { width: 44px; height: 44px; }
+  .talk-button { width: 44px; height: 44px; }
+  .home > .talk-button { top: 8px; right: 12px; }
+  .home:has(> .talk-button) > .incognito-controls { right: 64px; }
+  .talk-stage[data-size=large] { --orb: clamp(180px, 30dvh, 260px); }
+  .talk-mute, .talk-end, .composer-mic, .dictation-cancel, .dictation-stop { width: 40px; height: 40px; }
+  .dictation { min-height: 48px; }
 }

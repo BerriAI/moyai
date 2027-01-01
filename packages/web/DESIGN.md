@@ -69,7 +69,11 @@ The outcome opens beside the chat only when asked for, and takes the chat's plac
 
 Keep the prompt and response readable during long runs. Group tool outcomes in closed disclosures, and fold them into one "Worked for" row once the turn has an answer. Show the reasoning count only when reported. Keep arguments, raw results and token accounting out of the transcript. Put proposed changes and commands in the approval request so the user can review them before acting.
 
-Talk is a voice for the session, so it adds no second transcript. While a call is up, one line joined to the top of the composer shows the accent dot, a state word, the words being spoken, mute and end. What is said becomes an ordinary message, and the answer is read aloud and shown as usual.
+Talk is a voice for the session, so it adds no second transcript. A round button at the top right starts the call. On Home a large blue orb takes the heading's place, and in a session a small one sits above the composer so the transcript stays in view. The orb moves with whoever is speaking and the words appear under it. Mute and a black End button sit where Send does. What is said becomes an ordinary message, and the answer is read aloud and shown as usual.
+
+The composer microphone is dictation, not a call. While it records, the composer shows only four things: discard, the last few seconds of sound as dots and bars, stop and a blue send.
+
+Speech should feel like the one place Moyai is not a dense tool: one large element, round controls, plenty of space and slow motion.
 
 Use `/` for Skills and `@` for connectors. Opening a picker leaves the draft alone. Sending a message is always explicit, including after sign-in.
 

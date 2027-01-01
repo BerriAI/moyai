@@ -1,6 +1,6 @@
 import React from "react"
 import { useLocation } from "react-router"
-import { ArrowUp, AtSign, AudioLines, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Slack, Square, WifiOff } from "lucide-react"
+import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Mic, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
@@ -29,7 +29,8 @@ import { SlackAccess } from "./SlackAccount"
 import { useChatSharing } from "./ChatSurfaceAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
-import { TalkBar, useTalk } from "./Talk"
+import { TalkButton, TalkControls, TalkStage, type Talk } from "./Talk"
+import { DictationBar, useDictation } from "./Dictation"
 import "./session.css"
 import "./markdown.css"
 import "../home.css"
@@ -99,8 +100,10 @@ interface SessionViewProps {
   activeRunId?: string | null
   queuesFollowUps?: boolean
   yoloAllowed?: boolean
-  /** The deployment has a realtime speech model, so a session can be spoken with. */
-  talkEnabled?: boolean
+  /** The voice call for this page, when the gateway has a voice and this session can be spoken with. */
+  talk?: Talk
+  /** The gateway can turn a recording into text. */
+  dictationEnabled?: boolean
   followUpRuns?: Array<{ id: string }>
   runningRunId?: string
   compactionStartedAt?: string
@@ -162,7 +165,7 @@ export function SessionView({
   activeRunId = null,
   queuesFollowUps,
   yoloAllowed = true,
-  talkEnabled = false,
+  talk, dictationEnabled = false,
   followUpRuns,
   runningRunId,
   compactionStartedAt,
@@ -403,11 +406,16 @@ export function SessionView({
     }
   }
 
-  // A bot speaks for itself and a teammate's session belongs to its owner, so only a person's own session can be spoken with.
-  const canTalk = Boolean(talkEnabled && session && !shared && !session.botId)
-  const talk = useTalk({
-    sessionId: canTalk ? session?.id : undefined, timeline, needsApproval: session?.status === "waiting_approval",
-    onSend: message => onSubmitPrompt(message), onStop: onInterrupt,
+  // Stop leaves the words in the composer to edit. Send sends them, unless a draft is already being written.
+  const dictation = useDictation(async (text, send) => {
+    setSubmissionError("")
+    if (send && !prompt.trim() && !uploads.hasFiles) {
+      await onSubmitPrompt(text)
+      sent.current = { sessionId: session?.id, text }
+      return
+    }
+    composerDraft.setMessage({ text: prompt.trim() ? `${prompt.trimEnd()} ${text}` : text, mentions: draft.mentions })
+    requestAnimationFrame(() => (editor.current ?? promptRef.current)?.focus())
   })
 
   const label = session ? "Follow-up message" : "Message"
@@ -447,11 +455,14 @@ export function SessionView({
     {hint && <p className="composer-hint" role="status">{hint}</p>}
     {chatDestination && <p className="composer-hint">Your new messages here{(slackDestination ? slackReplies : sharedInTeams) ? " and Moyai’s replies" : ""} also appear in {chatDestination}.</p>}
     {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
-    <TalkBar talk={talk} />
+    {dictation.error && <ErrorNotice>{dictation.error}</ErrorNotice>}
+    {/* In a session the orb sits above the composer. On Home it is the page, and only a failed call is told here. */}
+    {talk && (session || !talk.on) && <TalkStage talk={talk} size="small" />}
     {session?.goal && !shared && <SessionGoal key={session.id} goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
-    <form className="composer" data-rest={phone && session && !composing && !prompt && !uploads.hasFiles || undefined}
+    <form className="composer" data-dictating={dictation.on || undefined} data-rest={phone && session && !composing && !prompt && !uploads.hasFiles || undefined}
       onFocusCapture={phone ? event => { if (event.target.matches("textarea, [contenteditable]")) setComposing(event.currentTarget) } : undefined}
       onSubmit={submit} onPasteCapture={shared ? undefined : uploads.paste}>
+      {dictation.on && <DictationBar dictation={dictation} />}
       {uploads.previews}
       {input}
       <div className="composer-actions">
@@ -488,9 +499,9 @@ export function SessionView({
             onChangeModel={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }}
             onChangeEffort={onChangeEffort && (effort => perform(async () => onChangeEffort(effort)))} />
         </div>}
-        {canTalk && talk.phase === "off" &&
-          <button type="button" className="composer-talk" aria-label="Talk to Moyai" title="Talk to Moyai"
-            onClick={talk.start}><AudioLines size={16} /></button>}
+        {talk?.on ? <TalkControls talk={talk} />
+          : dictationEnabled && !shared && <button type="button" className="composer-mic" aria-label="Dictate" title="Dictate"
+              disabled={submitting} onClick={dictation.start}><Mic size={17} /></button>}
         {controls.stop.visible && !shared &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
             onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>}
@@ -511,8 +522,9 @@ export function SessionView({
   if (!session) return (
     <section className="home" {...uploads.dropZone}>
       {onChangeIncognito && <IncognitoControls mode={incognito} onChange={onChangeIncognito} />}
+      {talk && <TalkButton talk={talk} />}
       <div className="home-content">
-        {incognito ? <IncognitoIntro mode={incognito} /> : <h1>What are we building?</h1>}
+        {talk?.on ? <TalkStage talk={talk} size="large" /> : incognito ? <IncognitoIntro mode={incognito} /> : <h1>What are we building?</h1>}
         {phone && !incognito && <HomeActivity sessions={personalSessions(sessions)} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
         <div className="home-prompt">{composer}</div>
         <div>
@@ -615,6 +627,7 @@ export function SessionView({
           </Button>}
           {!phone && <SessionMediaButton prCount={otherPullRequests} media={media} open={mediaOpen}
             onToggle={() => selectPanel(mediaOpen ? null : "media")} />}
+          {talk && <TalkButton talk={talk} />}
           {detailRows && <SessionToggles phone={phone} rows={detailRows} details={showDetails} onDetails={toggleDetails}
             filesOpen={filesOpen} workspaceButton={workspaceButton} onWorkspace={toggleFiles}
             computer={computer} onComputer={toggleComputer} />}

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { it } from "node:test"
 import { TALK_SEND, TALK_STOP, type SessionEvent } from "@moyai/shared"
 import { sessionTimeline } from "../src/components/sessionTimeline"
-import { latestAnswer, talkActions, talkAnswer, talkNote, talkReplies } from "../src/components/talkEvents"
+import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, unheardTurns } from "../src/components/talkEvents"
 
 const call = (name: string, args: string, call_id = "call-1") =>
   ({ type: "response.done", response: { output: [{ type: "function_call", name, arguments: args, call_id }] } })
@@ -59,4 +59,26 @@ it("reads out only finished answers and failures", () => {
   assert.equal(latestAnswer(sessionTimeline(done))?.text, "All 12 tests pass.")
   const failed = [...done, event(4, "user_message", "again"), event(5, "error", "The sandbox is gone.")]
   assert.equal(latestAnswer(sessionTimeline(failed))?.text, "The sandbox is gone.")
+})
+
+it("hands over every turn that ended since the last one heard, in order", () => {
+  const turns = [{ id: "a", text: "one" }, { id: "b", text: "", stopped: true }, { id: "c", text: "three" }]
+  assert.deepEqual(unheardTurns(turns), turns)
+  assert.deepEqual(unheardTurns(turns, "a").map(turn => turn.id), ["b", "c"])
+  assert.deepEqual(unheardTurns(turns, "c"), [])
+  // A cursor that is no longer listed must not replay the whole session.
+  assert.deepEqual(unheardTurns(turns, "gone").map(turn => turn.id), ["c"])
+  assert.deepEqual(unheardTurns([], "gone"), [])
+})
+
+it("counts a stopped turn as ended without reading it out", () => {
+  const event = (seq: number, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent => ({
+    id: `event-${seq}`, sessionId: "session", runId: "run", seq, kind, payload, createdAt: new Date(seq * 1000).toISOString(),
+  })
+  const items = sessionTimeline([
+    event(1, "user_message", { text: "run the tests" }), event(2, "assistant_message", { text: "All pass." }),
+    event(3, "user_message", { text: "write an essay" }), event(4, "status", { status: "interrupted", text: "Run interrupted by user" }),
+  ])
+  assert.deepEqual(finishedTurns(items).map(turn => [turn.id, Boolean(turn.stopped)]), [["event-2", false], ["event-4", true]])
+  assert.equal(latestAnswer(items)?.text, "All pass.")
 })

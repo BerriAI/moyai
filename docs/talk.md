@@ -4,11 +4,16 @@ Talk lets a person speak with a session instead of typing. A realtime speech mod
 
 This is a proof of concept. It is off until an administrator names a model.
 
-## Turn it on
+## Two ways to speak
 
-Set `MOYAI_TALK_MODEL` on the server to a realtime model your gateway serves, for example `openai/gpt-realtime`. The gateway needs LiteLLM's `/v1/realtime/client_secrets` and `/v1/realtime/calls` routes. A Talk button then appears in the composer of a person's own sessions. Bot chats and sessions shared by a teammate do not have it.
+- **Talk** is a live call. The round button at the top right of Home and of a session starts it. A blue orb takes the page on Home and sits above the composer in a session, moving with whoever is speaking, with the words under it. Started on Home, the first thing said starts the session and the call carries on inside it.
+- **Dictation** is speech to text. The microphone in the composer records, showing the last few seconds of sound. Stop puts the words in the composer to edit. Send sends them as they are.
 
-The browser asks for the microphone. Without one, Talk still connects and reads answers aloud.
+## Nothing to set up
+
+Moyai reads the gateway's own model list as the signed-in person and picks a realtime model for Talk (the newest `gpt-realtime`) and a speech-to-text model for dictation (`gpt-4o-mini-transcribe`, then `gpt-4o-transcribe`, `gpt-transcribe`, `whisper-1`). Each button shows only when its model is there. Talk needs LiteLLM's `/v1/realtime/client_secrets` and `/v1/realtime/calls` routes, and dictation needs `/v1/audio/transcriptions`.
+
+Bot chats and sessions shared by a teammate have dictation but no Talk. Without a microphone, Talk still connects and reads answers aloud.
 
 ## How it works
 
@@ -20,7 +25,7 @@ sequenceDiagram
     participant M as Realtime model
     participant H as Session harness
 
-    B->>S: POST /api/sessions/:id/talk (WebRTC offer)
+    B->>S: POST /api/sessions/:id/talk, or /api/talk from Home (WebRTC offer)
     S->>G: /v1/realtime/client_secrets as the person (voice, prompt, tools)
     G-->>S: one-call secret
     S->>G: /v1/realtime/calls with that secret and the offer
@@ -35,9 +40,10 @@ sequenceDiagram
     M-->>B: two spoken sentences
 ```
 
-- The server adds one route. It sets the voice, the prompt and the two tools, so the browser cannot change them. The person's gateway credential mints a secret that is good for one call, and neither reaches the browser.
+- The server adds the call route. It sets the voice, the prompt and the two tools, so the browser cannot change them. The person's gateway credential mints a secret that is good for one call, and neither reaches the browser.
 - Audio flows between the browser and the model provider, not through Moyai. LiteLLM records the call against the person who started it.
 - The model has two tools, `send_to_agent` and `stop_agent`. The browser carries them out with the same message and interrupt routes the composer uses, so approvals, queueing and permissions are unchanged. Spoken requests appear in the transcript as the person's messages.
+- Dictation is one more route, `POST /api/dictation`, which takes a recording and returns its text.
 - While a call is up, every answer that finishes is spoken, whether the request was said or typed. When the harness asks for an approval, the voice says so and the decision stays on screen.
 
 ## The voice
@@ -46,9 +52,9 @@ Moyai speaks with the `cedar` voice and a prompt that keeps it low, calm and unh
 
 ## Not in this version
 
-- Home has no Talk button, because a call needs a session to speak for. Starting a session by voice is the next step.
 - The person's own words are not captioned. That needs a transcription model beside the realtime one.
 - An answer is matched to the oldest spoken request still waiting. If a typed turn was already running when a request is said, its answer is read as the reply to that request.
-- A call ends when its session view is left. There is no call that follows the person across sessions, and no phone-style full-screen view.
+- A call ends when the person opens a different session. There is no call that follows them across sessions.
+- Dictation writes the words once, when the recording ends. They do not appear while speaking.
 - The voice cannot approve an action, switch models or open panels.
 - One voice for every deployment. Bots have no voice of their own.

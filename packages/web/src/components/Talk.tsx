@@ -1,9 +1,9 @@
 import React from "react"
-import { Mic, MicOff, X } from "lucide-react"
+import { AudioLines, Mic, MicOff, X } from "lucide-react"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
 import type { SessionTimeline } from "./sessionTimeline"
-import { latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, type TalkPhase } from "./talkEvents"
+import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, unheardTurns, type TalkPhase } from "./talkEvents"
 import "./talk.css"
 
 interface Call {
@@ -15,9 +15,15 @@ interface Call {
   frame?: number
   /** Requests the voice sent that the agent has not answered yet, oldest first. */
   waiting: string[]
-  /** The newest answer already handed to the voice. */
+  /** The newest finished turn already handed to the voice. */
   heard?: string
+  /** The model is composing a reply. It refuses a second one until this one is done. */
+  replying: boolean
+  /** Something arrived mid-reply that still has to be spoken. */
+  owed: boolean
 }
+
+const speak = { type: "response.create" }
 
 interface TalkState {
   phase: "off" | "connecting" | TalkPhase
@@ -33,6 +39,7 @@ interface TalkState {
 const off: TalkState = { phase: "off", mic: true, muted: false, working: false, caption: "", error: "" }
 
 interface TalkOptions {
+  /** The session being spoken with. None on Home, where the first request starts one. */
   sessionId?: string
   timeline: SessionTimeline
   /** The agent is waiting for an approval on screen. */
@@ -40,6 +47,8 @@ interface TalkOptions {
   onSend: (message: string) => Promise<void>
   onStop: () => Promise<void>
 }
+
+const approval = talkNote("The agent is waiting for the person to allow an action. The request is on their screen. Tell them.", true)
 
 export type Talk = ReturnType<typeof useTalk>
 
@@ -55,9 +64,33 @@ export function useTalk(options: TalkOptions) {
   const latest = React.useRef(options)
   latest.current = options
 
-  const tell = (messages: object[]) => {
-    const events = call.current?.events
-    if (events?.readyState === "open") for (const message of messages) events.send(JSON.stringify(message))
+  const tell = (messages: Array<{ type: string }>) => {
+    const current = call.current
+    if (current?.events.readyState !== "open") return
+    for (const message of messages) {
+      if (message.type === speak.type) {
+        if (current.replying) {
+          current.owed = true
+          continue
+        }
+        current.replying = true
+      }
+      current.events.send(JSON.stringify(message))
+    }
+  }
+
+  // Hands over every turn that ended since the last one the voice heard, in order. Waits for the channel, so none is lost.
+  const report = () => {
+    const current = call.current
+    if (current?.events.readyState !== "open") return
+    for (const turn of unheardTurns(finishedTurns(latest.current.timeline.items), current.heard)) {
+      current.heard = turn.id
+      const callId = current.waiting.shift()
+      // A stop is news only to a request that was waiting on the turn.
+      if (!turn.stopped) tell(talkAnswer(turn.text, callId))
+      else if (callId) tell(talkReplies([{ callId, output: "Stopped before it finished." }]))
+    }
+    setState(now => now.working === current.waiting.length > 0 ? now : { ...now, working: current.waiting.length > 0 })
   }
 
   const end = React.useCallback((error = "") => {
@@ -96,10 +129,19 @@ export function useTalk(options: TalkOptions) {
   }
 
   const hear = (current: Call, event: unknown) => {
-    const stopped: Array<{ callId: string; output: string }> = []
+    const type = (event as { type?: unknown } | null)?.type
+    if (type === "response.created") current.replying = true
+    if (type === "response.done") {
+      current.replying = false
+      if (current.owed) {
+        current.owed = false
+        tell([speak])
+      }
+    }
     for (const action of talkActions(event)) {
       if (action.type === "phase") setState(now => ({ ...now, phase: action.phase }))
-      else if (action.type === "caption") setState(now => ({ ...now, caption: action.reset ? action.text : now.caption + action.text }))
+      // A new reply means the call recovered, so an earlier error from the model no longer covers the words.
+      else if (action.type === "caption") setState(now => action.reset ? { ...now, caption: action.text, error: "" } : { ...now, caption: now.caption + action.text })
       else if (action.type === "error") setState(now => ({ ...now, error: action.message }))
       else if (action.type === "reply") tell(talkReplies([action]))
       else if (action.type === "send") {
@@ -111,23 +153,27 @@ export function useTalk(options: TalkOptions) {
           if (call.current === current) tell(talkReplies([{ callId: action.callId, output: `It was not sent: ${errorMessage(error)}` }]))
         })
       } else {
-        stopped.push(...current.waiting.map(callId => ({ callId, output: "Stopped before it finished." })),
-          { callId: action.callId, output: "Stopped." })
-        current.waiting = []
-        setState(now => ({ ...now, working: false }))
-        void latest.current.onStop().catch(() => {})
+        // Say it stopped only once the server has accepted the stop.
+        latest.current.onStop().then(() => {
+          if (call.current !== current) return
+          const waiting = current.waiting
+          current.waiting = []
+          setState(now => ({ ...now, working: false }))
+          tell(talkReplies([...waiting.map(callId => ({ callId, output: "Stopped before it finished." })), { callId: action.callId, output: "Stopped." }]))
+        }, error => {
+          if (call.current === current) tell(talkReplies([{ callId: action.callId, output: `It was not stopped: ${errorMessage(error)}` }]))
+        })
       }
     }
-    tell(talkReplies(stopped))
   }
 
   const start = async () => {
     const { sessionId, timeline } = latest.current
-    if (call.current || !sessionId) return
+    if (call.current) return
     const peer = new RTCPeerConnection()
     const speaker = new Audio()
     speaker.autoplay = true
-    const current: Call = { peer, speaker, events: peer.createDataChannel("oai-events"), waiting: [], heard: latestAnswer(timeline.items)?.id }
+    const current: Call = { peer, speaker, events: peer.createDataChannel("oai-events"), waiting: [], replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id }
     call.current = current
     setState({ ...off, phase: "connecting" })
     try {
@@ -152,9 +198,15 @@ export function useTalk(options: TalkOptions) {
         if (call.current !== current) return
         setState(now => ({ ...now, phase: "listening", mic: Boolean(mic) }))
         // Enough to answer "where were we?" without asking the agent again.
-        const last = latestAnswer(latest.current.timeline.items)
+        const last = latestAnswer(timeline.items)
         if (last) tell(talkNote(`The agent's latest answer in this session, for context. Do not read it out unless asked.\n\n${last.text.slice(0, 2000)}`))
-        tell([{ type: "response.create", response: { instructions: "Greet the person in three or four words so they know you can hear them." } }])
+        // Whatever happened while the call was connecting comes first. Otherwise a few words show it can hear.
+        report()
+        if (latest.current.needsApproval) tell(approval)
+        if (!current.replying) {
+          current.replying = true
+          current.events.send(JSON.stringify({ ...speak, response: { instructions: "Greet the person in three or four words so they know you can hear them." } }))
+        }
       }
       await peer.setLocalDescription(await peer.createOffer())
       const { sdp } = await api.talk(sessionId, peer.localDescription?.sdp ?? "")
@@ -171,42 +223,76 @@ export function useTalk(options: TalkOptions) {
   })
 
   // Every answer that finishes while the call is up is spoken, whether the request was said or typed.
-  const answer = latestAnswer(options.timeline.items)
-  React.useEffect(() => {
-    const current = call.current
-    if (!current || !answer || answer.id === current.heard) return
-    current.heard = answer.id
-    tell(talkAnswer(answer.text, current.waiting.shift()))
-    setState(now => ({ ...now, working: current.waiting.length > 0 }))
-  }, [answer?.id])
+  const ended = finishedTurns(options.timeline.items).at(-1)?.id
+  React.useEffect(report, [ended])
 
   React.useEffect(() => {
-    if (options.needsApproval) tell(talkNote("The agent is waiting for the person to allow an action. The request is on their screen. Tell them.", true))
+    if (options.needsApproval) tell(approval)
   }, [options.needsApproval])
 
-  React.useEffect(() => () => end(), [end, options.sessionId])
+  // A call belongs to one session. It carries over from Home into the session its first request starts.
+  const spokenWith = React.useRef(options.sessionId)
+  React.useEffect(() => {
+    if (spokenWith.current && spokenWith.current !== options.sessionId) end()
+    spokenWith.current = options.sessionId
+  }, [end, options.sessionId])
+  React.useEffect(() => () => end(), [end])
 
-  return { ...state, orb, start: () => void start(), end: () => end(), mute }
+  return { ...state, on: state.phase !== "off", orb, start: () => void start(), end: () => end(), mute }
 }
 
-export function TalkBar({ talk }: { talk: Talk }) {
-  if (talk.phase === "off") return null
-  const word = talk.phase === "connecting" ? "Connecting…" : talk.phase === "speaking" ? "Speaking"
-    : talk.working ? "Working" : !talk.mic ? "Microphone off" : talk.muted ? "Muted" : "Listening"
-  const hint = talk.error || talk.caption
+/** Whether this person's gateway has a voice to talk with and a model to take dictation. */
+export function useSpeech(accountId?: string) {
+  const [speech, setSpeech] = React.useState<{ talk?: boolean; dictation?: boolean }>({})
+  React.useEffect(() => {
+    let current = true
+    setSpeech({})
+    api.speech().then(found => { if (current) setSpeech(found) }, () => {})
+    return () => { current = false }
+  }, [accountId])
+  return speech
+}
+
+/** The round button that starts and ends a call, at the top right of Home and of a session. */
+export function TalkButton({ talk }: { talk: Talk }) {
+  return (
+    <button type="button" className="talk-button" aria-pressed={talk.on} aria-label={talk.on ? "End voice" : "Talk to Moyai"}
+      title={talk.on ? "End voice" : "Talk to Moyai"} onClick={talk.on ? talk.end : talk.start}>
+      <AudioLines size={18} />
+    </button>
+  )
+}
+
+const words = { connecting: "Connecting…", speaking: "Speaking", working: "Working on it", noMic: "Microphone is off", muted: "Muted", listening: "Listening" }
+
+/**
+ * The call itself: a blue orb that moves with whoever is speaking, and the words being said under it.
+ * Large on Home, where it is the page. Small above the composer in a session, where the transcript stays in view.
+ */
+export function TalkStage({ talk, size }: { talk: Talk; size: "large" | "small" }) {
+  if (!talk.on) return talk.error ? <p className="talk-failed" role="alert">{talk.error}</p> : null
+  const word = talk.phase === "connecting" ? words.connecting : talk.phase === "speaking" ? words.speaking
+    : talk.working ? words.working : !talk.mic ? words.noMic : talk.muted ? words.muted : words.listening
+  const line = talk.error || talk.caption
     || (talk.phase !== "connecting" && !talk.mic ? "Allow the microphone to speak. Answers are still read aloud." : "")
   return (
-    <div className="talk-bar" data-phase={talk.phase} role="group" aria-label="Talk to Moyai">
+    <div className="talk-stage" data-size={size} data-phase={talk.phase} data-working={talk.working || undefined} role="group" aria-label="Talking with Moyai">
       <span className="talk-orb" ref={talk.orb} aria-hidden="true" />
       <span className="talk-state" role="status">{word}</span>
       {/* The words are already spoken, so a screen reader does not repeat them. */}
-      <span className="talk-caption" data-error={talk.error ? "" : undefined} aria-hidden={talk.error ? undefined : true}><span>{hint}</span></span>
-      {talk.mic && talk.phase !== "connecting" &&
-        <button type="button" aria-label={talk.muted ? "Unmute microphone" : "Mute microphone"} aria-pressed={talk.muted}
-          title={talk.muted ? "Unmute microphone" : "Mute microphone"} onClick={talk.mute}>
-          {talk.muted ? <MicOff size={16} /> : <Mic size={16} />}
-        </button>}
-      <button type="button" aria-label="End Talk" title="End Talk" onClick={talk.end}><X size={16} /></button>
+      <p className="talk-caption" data-error={talk.error ? "" : undefined} aria-hidden={talk.error ? undefined : true}><span>{line}</span></p>
     </div>
   )
+}
+
+/** Mute and end, beside the composer while a call is up. */
+export function TalkControls({ talk }: { talk: Talk }) {
+  return <>
+    {talk.mic && talk.phase !== "connecting" &&
+      <button type="button" className="talk-mute" aria-label={talk.muted ? "Unmute microphone" : "Mute microphone"} aria-pressed={talk.muted}
+        title={talk.muted ? "Unmute microphone" : "Mute microphone"} onClick={talk.mute}>
+        {talk.muted ? <MicOff size={16} /> : <Mic size={16} />}
+      </button>}
+    <button type="button" className="talk-end" aria-label="End voice" title="End voice" onClick={talk.end}><X size={16} /></button>
+  </>
 }

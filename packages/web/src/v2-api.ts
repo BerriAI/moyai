@@ -363,7 +363,7 @@ export const api = {
     method: "PUT", body: JSON.stringify({ secret }),
   }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
-  harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean; talk?: boolean }>("/api/harnesses"),
+  harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean }>("/api/harnesses"),
   models: () => req<{ models: ModelItem[] }>("/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
 
@@ -441,9 +441,13 @@ export const api = {
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
-  /** Trades a WebRTC offer for the voice model's answer. */
-  talk: (id: string, sdp: string) =>
-    req<{ sdp: string }>(`/api/sessions/${encodeURIComponent(id)}/talk`, { method: "POST", body: JSON.stringify({ sdp }) }),
+  speech: () => req<{ talk: boolean; dictation: boolean }>("/api/speech"),
+  /** Trades a WebRTC offer for the voice model's answer. Without a session the call starts one. */
+  talk: (id: string | undefined, sdp: string) =>
+    req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }) }),
+  /** Turns one recording into text. */
+  dictate: (recording: Blob) =>
+    req<{ text: string }>("/api/dictation", { method: "POST", body: recording, headers: { "content-type": recording.type || "audio/webm" } }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setSessionPinned: (id: string, pinned: boolean) =>
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ pinned }) }),

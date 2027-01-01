@@ -8,7 +8,8 @@ import { TALK_SEND, TALK_STOP } from "@moyai/shared"
  */
 const VOICE = "cedar"
 
-const instructions = (title: string) => `You are Moyai, speaking aloud with the person you work for. You are the voice of a coding agent working in the session "${title}".
+const instructions = (title?: string) => `You are Moyai, speaking aloud with the person you work for. You are the voice of a coding agent ${title
+  ? `working in the session "${title}"` : "that starts a new session with the first request you send it"}.
 
 # Voice
 Low, calm and unhurried, like carved stone that has seen a lot and is in no rush. Warm underneath. Dry humour, rarely. Never chirpy, never salesy.
@@ -24,11 +25,11 @@ You cannot see the code or run anything yourself. The agent in this session can.
 If you did not catch something, ask. Speak the language the person speaks.`
 
 /** The realtime session the gateway is asked for. Set here so the browser cannot change the voice, prompt or tools. */
-export function talkSession(model: string, title: string) {
+export function talkSession(model: string, title?: string) {
   return {
     type: "realtime",
     model,
-    instructions: instructions(title.replace(/[\s"\x00-\x1f]+/g, " ").trim().slice(0, 120) || "Untitled"),
+    instructions: instructions(title === undefined ? undefined : title.replace(/[\s"\x00-\x1f]+/g, " ").trim().slice(0, 120) || "Untitled"),
     audio: {
       input: { turn_detection: { type: "semantic_vad" }, noise_reduction: { type: "near_field" } },
       output: { voice: VOICE },

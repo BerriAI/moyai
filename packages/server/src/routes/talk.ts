@@ -1,4 +1,4 @@
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -7,24 +7,60 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { talkSession } from "../runtime/talk.js"
 
 const Offer = z.object({ sdp: z.string().min(1).max(20000) }).strict()
+// About ten minutes of compressed speech.
+const RECORDING_BYTES = 12 * 1024 * 1024
 
 /**
- * Talk: the browser sends a WebRTC offer and gets the realtime model's answer.
- * Audio then flows between the browser and the model. Work still goes through
- * the session's own message route, so nothing here can start or steer a turn.
+ * Speech for the composer. Talk trades the browser's WebRTC offer for a realtime model's answer,
+ * and audio then flows between the browser and the model. Dictation turns one recording into text.
+ * Work still goes through the session's own message route, so nothing here can start or steer a turn.
  */
-export function registerTalkRoutes(app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession">, gateway: Pick<LiteLLMGateway, "realtimeCall">) {
-  app.post("/api/sessions/:id/talk", { bodyLimit: 32768, config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (request, reply) => {
-    const model = config.talkModel
-    if (!model) return reply.code(404).send({ error: "Talk is not set up on this deployment." })
+export function registerTalkRoutes(
+  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession">, gateway: Pick<LiteLLMGateway, "realtimeCall" | "transcribe" | "speechModels">,
+) {
+  const limited = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }
+  // What the web app can offer. Nothing is configured: the gateway's own model list decides.
+  app.get("/api/speech", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
-    const { id } = request.params as { id: string }
-    const session = await store.getSession(id)
+    const models = await gateway.speechModels(user.id)
+    reply.header("cache-control", "private, no-store")
+    return { talk: Boolean(models.talk), dictation: Boolean(models.dictation) }
+  })
+
+  async function talk(request: FastifyRequest, reply: FastifyReply, sessionId?: string) {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    const model = (await gateway.speechModels(user.id)).talk
+    if (!model) return reply.code(404).send({ error: "Your AI gateway has no realtime voice model." })
+    const session = sessionId === undefined ? undefined : await store.getSession(sessionId)
     // A bot speaks for itself and a teammate's session belongs to its owner.
-    if (!session || session.userId !== user.id || session.botId) return reply.code(404).send({ error: "Session not found" })
+    if (sessionId !== undefined && (!session || session.userId !== user.id || session.botId)) {
+      return reply.code(404).send({ error: "Session not found" })
+    }
     const { sdp } = Offer.parse(request.body)
     reply.header("cache-control", "private, no-store")
-    return { sdp: await gateway.realtimeCall(user.id, sdp, talkSession(model, session.title)) }
+    return { sdp: await gateway.realtimeCall(user.id, sdp, talkSession(model, session?.title)) }
+  }
+  // From Home the call has no session yet. The first spoken request starts one, as the first typed one does.
+  app.post("/api/talk", { bodyLimit: 32768, ...limited }, (request, reply) => talk(request, reply))
+  app.post<{ Params: { id: string } }>("/api/sessions/:id/talk", { bodyLimit: 32768, ...limited },
+    (request, reply) => talk(request, reply, request.params.id))
+
+  // Only this route reads an audio body.
+  void app.register(async routes => {
+    routes.addContentTypeParser(/^audio\//, { parseAs: "buffer" }, (_request, body, done) => done(null, body))
+    routes.post("/api/dictation", { bodyLimit: RECORDING_BYTES, ...limited }, async (request, reply) => {
+      const user = getRequestUser(request, config)
+      if (!user) return reply.code(401).send({ error: "Not authenticated" })
+      const model = (await gateway.speechModels(user.id)).dictation
+      if (!model) return reply.code(404).send({ error: "Your AI gateway has no speech-to-text model." })
+      const type = String(request.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase()
+      if (!Buffer.isBuffer(request.body) || !request.body.length || !/^audio\/[a-z0-9.+-]+$/.test(type)) {
+        return reply.code(400).send({ error: "Send one audio recording." })
+      }
+      reply.header("cache-control", "private, no-store")
+      return { text: await gateway.transcribe(user.id, model, request.body, type) }
+    })
   })
 }

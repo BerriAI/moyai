@@ -51,6 +51,7 @@ import { desktop, readDesktopRequest, UnseenSessions, useDesktopApp } from "./de
 import { computeFollowUpRuns } from "./sessionQueue"
 import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, modelLabel, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
+import { useSpeech, useTalk } from "./components/Talk"
 import { runStartupFetches } from "./startup"
 import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
@@ -797,6 +798,22 @@ function App({ account, onAccountChange }: {
       },
     )
 
+  const handleInterrupt = async () => {
+    const sessionId = activeSessionId
+    if (!sessionId) return
+    const res = await api.interruptSession(sessionId)
+    if (activeSessionIdRef.current === sessionId) {
+      const revision = ++sessionRefreshRef.current
+      const fresh = await api.getSession(sessionId, true).catch(() => null)
+      if (fresh && activeSessionIdRef.current === sessionId) {
+        applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh, revision))
+      }
+    }
+    if (!res.ok) {
+      throw new Error("Could not stop the active run. It may have already finished or the runner is unreachable.")
+    }
+  }
+
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => {
     // !flag sends feedback instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
@@ -856,6 +873,15 @@ function App({ account, onAccountChange }: {
     }
   }
 
+  // The call lives here, above the page, so it carries over from Home into the session its first request starts.
+  const speech = useSpeech(accountId)
+  const opened = activeSession?.id === activeSessionId ? activeSession : null
+  const talk = useTalk({
+    sessionId: activeSessionId ?? undefined, timeline, needsApproval: opened?.status === "waiting_approval",
+    onSend: prompt => handleSubmitPrompt(prompt), onStop: handleInterrupt,
+  })
+  // A bot speaks for itself and a teammate's session belongs to its owner, so only Home and a person's own session can be spoken with.
+  const canTalk = speech.talk === true && (activeSessionId ? Boolean(opened && !opened.sharedBy && !opened.botId) : true)
   const listed = sessions.find(item => item.id === activeSession?.id)
   const syncedListedRef = React.useRef<Session | undefined>(undefined)
   React.useEffect(() => {
@@ -1022,7 +1048,8 @@ function App({ account, onAccountChange }: {
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
             yoloAllowed={yoloAllowed}
-            talkEnabled={harnessCatalog?.talk === true}
+            talk={canTalk ? talk : undefined}
+            dictationEnabled={speech.dictation === true}
             followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
             runningRunId={interruptibleRunId(runs, activeSessionId)}
             compactionStartedAt={activeSessionId ? selectCompactionStartedAt(timeline, activeSessionId) : undefined}
@@ -1057,21 +1084,7 @@ function App({ account, onAccountChange }: {
               if (activeSessionId) await submitSessionMessage(activeSessionId, () =>
                 startBacklogTask(activeSessionId, draft, activeSession?.isBotChat ? undefined : selectedModel, pendingEffort))
             }}
-            onInterrupt={async () => {
-              const sessionId = activeSessionId
-              if (!sessionId) return
-              const res = await api.interruptSession(sessionId)
-              if (activeSessionIdRef.current === sessionId) {
-                const revision = ++sessionRefreshRef.current
-                const fresh = await api.getSession(sessionId, true).catch(() => null)
-                if (fresh && activeSessionIdRef.current === sessionId) {
-                  applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh, revision))
-                }
-              }
-              if (!res.ok) {
-                throw new Error("Could not stop the active run. It may have already finished or the runner is unreachable.")
-              }
-            }}
+            onInterrupt={handleInterrupt}
             onCheckpoint={async () => {
               if (!activeSessionId) return
               try {

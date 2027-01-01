@@ -79,12 +79,31 @@ export function talkAnswer(text: string, callId?: string) {
     : talkNote(`The agent in this session just answered. Say what matters in a sentence or two.\n\n${spoken(text)}`, true)
 }
 
+export interface FinishedTurn {
+  id: string
+  text: string
+  /** The turn was stopped, so there is nothing to read out. */
+  stopped?: boolean
+}
+
+/** Every turn in a session that has ended, oldest first: an answer, a failure or a stop. */
+export function finishedTurns(items: SessionTimeline["items"]): FinishedTurn[] {
+  return items.flatMap((item): FinishedTurn[] => {
+    if (item.kind !== "message") return []
+    const { id, kind, payload } = item.event
+    if (kind === "assistant_message" || kind === "error") return [{ id, text: item.text }]
+    return kind === "status" && payload.status === "interrupted" ? [{ id, text: item.text, stopped: true }] : []
+  })
+}
+
+/** The turns that ended after the one last handed to the voice. Only the newest when that one is no longer listed. */
+export function unheardTurns(turns: FinishedTurn[], heard?: string): FinishedTurn[] {
+  if (heard === undefined) return turns
+  const index = turns.findIndex(turn => turn.id === heard)
+  return index < 0 ? turns.slice(-1) : turns.slice(index + 1)
+}
+
 /** The newest finished answer or failure in a session, which is what Talk reads out. */
 export function latestAnswer(items: SessionTimeline["items"]): { id: string; text: string } | undefined {
-  for (let index = items.length - 1; index >= 0; index--) {
-    const item = items[index]
-    if (item.kind === "message" && (item.event.kind === "assistant_message" || item.event.kind === "error")) {
-      return { id: item.event.id, text: item.text }
-    }
-  }
+  return finishedTurns(items).filter(turn => !turn.stopped).at(-1)
 }
