@@ -198,6 +198,27 @@
     .management-filters button { font-size: 15px; }
     .management-empty { padding: 56px 12px; }
     .management-empty h3 { font-size: 16px; }
+    /* Usage: the top row already names the page. Filters fit a thumb, figures read at detail size, and the tabs stay on one row. */
+    .an-inner > .management-heading:first-child h1 { position: absolute; clip-path: inset(50%); }
+    .an-control-group { width: 100%; }
+    .an-segmented { flex: 1 1 100%; }
+    .an-segmented button { flex: 1; min-height: 40px; font-size: 14px; }
+    .an-select { flex: 1 1 140px; min-width: 0; height: 44px; font-size: 16px; }
+    .an-range-label, .an-hero-sub, .an-hero-stat-label, .an-hero-stat-sub, .an-size-legend, .an-table th { font-size: 13px; }
+    .an-hero-pr-kpis { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
+    .an-hero-stat { min-width: 0; }
+    .an-hero-stat:last-child:nth-child(odd) { grid-column: 1 / -1; }
+    .an-feature-legend { display: grid; gap: 0; font-size: 14px; }
+    .an-legend-item { min-height: 44px; font-size: 14px; }
+    .an-legend-val { margin-left: auto; }
+    .an-legend-merged { min-height: 32px; }
+    .an-chart-readout { font-size: 13px; }
+    .an-table-header { padding: 4px 8px; }
+    .an-tabs { flex-wrap: nowrap; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+    .an-tabs button { flex: none; min-height: 44px; font-size: 14px; }
+    .an-tabs button span { font-size: 13px; }
+    .an-table th { height: 44px; padding-block: 0; }
+    .an-table th button { min-height: 44px; }
 
     /* Customizations and Settings already name the page in their first row. */
     .customizations-nav { flex: none; gap: 4px; padding: 8px 14px 4px; border-bottom: 0; background: none; }
