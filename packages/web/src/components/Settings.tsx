@@ -51,6 +51,10 @@ const sectionPages: Partial<Record<SettingsSection, SectionChunk>> = {
 const sectionChunks: Partial<Record<SettingsSection, SectionChunk>> = {
   ...sectionPages, gateway: GatewayModelsCard, "security-privacy": WorkloadIdentitySettings,
 }
+// A plugin may name its section anything, so a name such as "constructor" must not find an inherited property.
+function ownChunk(chunks: Partial<Record<SettingsSection, SectionChunk>>, id: SettingsSection): SectionChunk | undefined {
+  return Object.hasOwn(chunks, id) ? chunks[id] : undefined
+}
 const sectionLoading = <p role="status">Loading settings…</p>
 
 const BUILT_IN_ROLE_LABEL: Record<string, string> = { admin: "Admin", member: "Member" }
@@ -144,13 +148,13 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   // already showing, and then draws once. It is the section this account may open, so nobody waits for code they
   // cannot use. Switching sections later never waits here: that section shows its own loading line in the frame.
   const [opened] = React.useState(active)
-  const openedPage = active === opened ? sectionPages[active] : undefined
+  const openedPage = active === opened ? ownChunk(sectionPages, active) : undefined
   openedPage?.suspend()
   // Once Settings is open the next tap is likely another section, so the ones this account can open are
   // fetched while the page is idle.
-  const ahead = items.map(({ id }) => id).filter(id => sectionChunks[id]).join(" ")
+  const ahead = items.map(({ id }) => id).filter(id => ownChunk(sectionChunks, id)).join(" ")
   React.useEffect(() => {
-    const cancels = ahead.split(" ").map(id => sectionChunks[id as SettingsSection]?.preloadWhenIdle())
+    const cancels = ahead.split(" ").map(id => ownChunk(sectionChunks, id)?.preloadWhenIdle())
     return () => cancels.forEach(cancel => cancel?.())
   }, [ahead])
   React.useLayoutEffect(() => {
