@@ -1,13 +1,15 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import test, { afterEach } from "node:test"
 import { act, createElement, Profiler } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
+import { DropdownMenu } from "radix-ui"
 import { SessionSchema, type Session, type SessionFolder } from "@moyai/shared"
 import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, shortTime, timeAgo } from "../src/components/SessionHistory"
 import { HomeActivity } from "../src/components/HomeActivity"
+import { MenuTrigger } from "../src/components/MenuTrigger"
 import { boardTasks } from "../src/components/kanbanState"
 import { UnseenSessions } from "../src/desktop"
 import { forgetSidebarOpen, setSidebarOpen } from "../src/sidebarOpenState"
@@ -1025,4 +1027,90 @@ test("a group closed around the open session stays closed on remount, and opens 
     reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     dom.window.close()
   }
+})
+
+// Regression for a scroll that started on a menu's button. The menu library opens on pointer down, so a swipe between
+// Board columns or down the session list that began on a card's or row's actions button opened that menu, stopped the
+// scroll and left the page out of reach until the next tap.
+test("a menu opens when a finger lifts, and on the press for a mouse and the keyboard", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const root = createRoot(container)
+  const clicks: string[] = []
+  const mount = (key: string) => act(() => root.render(createElement(DropdownMenu.Root, { key },
+    createElement(MenuTrigger, { "aria-label": "Actions", onClick: () => clicks.push(key) }, "…"))))
+  const button = () => container.querySelector<HTMLButtonElement>("button")!
+  const open = () => button().getAttribute("aria-expanded") === "true"
+  // jsdom's pointer events carry the pointer type where it has them, and a mouse event is given one where it does not.
+  const Pointer = (dom.window as { PointerEvent?: typeof MouseEvent }).PointerEvent ?? dom.window.MouseEvent
+  const send = (type: string, init: { pointerType?: string; ctrlKey?: boolean; key?: string }) => act(() => {
+    const event = init.key === undefined
+      ? new Pointer(type, { bubbles: true, cancelable: true, button: 0, ...init } as MouseEventInit)
+      : new dom.window.KeyboardEvent(type, { bubbles: true, cancelable: true, ...init })
+    if (init.pointerType && (event as PointerEvent).pointerType !== init.pointerType) Object.defineProperty(event, "pointerType", { value: init.pointerType })
+    button().dispatchEvent(event)
+  })
+  try {
+    // A finger lands and the list scrolls: no tap follows, so nothing opens.
+    mount("scroll")
+    send("pointerdown", { pointerType: "touch" })
+    send("pointercancel", { pointerType: "touch" })
+    assert.equal(open(), false, "a touch that becomes a scroll opens nothing")
+    // A tap opens it once the finger has lifted, and a second tap closes it.
+    mount("tap")
+    send("pointerdown", { pointerType: "touch" })
+    assert.equal(open(), false, "a finger that has only landed opens nothing")
+    send("click", { pointerType: "touch" })
+    assert.equal(open(), true, "the tap opens the menu")
+    assert.deepEqual(clicks, ["tap"], "the button's own click handler still runs")
+    send("pointerdown", { pointerType: "touch" })
+    send("click", { pointerType: "touch" })
+    assert.equal(open(), false, "a tap on an open menu's button closes it")
+    // A pen is a finger here: it scrolls too.
+    mount("pen")
+    send("pointerdown", { pointerType: "pen" })
+    assert.equal(open(), false)
+    send("click", { pointerType: "pen" })
+    assert.equal(open(), true)
+    // A mouse keeps opening on the press, and the click that follows does not close it again.
+    mount("mouse")
+    send("pointerdown", { pointerType: "mouse" })
+    assert.equal(open(), true, "a mouse opens the menu as its button goes down")
+    send("click", { pointerType: "mouse" })
+    assert.equal(open(), true, "the click after a mouse press leaves it open")
+    // The keyboard is untouched.
+    for (const key of ["Enter", " ", "ArrowDown"]) {
+      mount(`key ${key}`)
+      send("keydown", { key })
+      assert.equal(open(), true, `${JSON.stringify(key)} opens the menu`)
+    }
+    // A control click is a right click on a Mac, which never opened a menu.
+    mount("control")
+    send("pointerdown", { pointerType: "mouse", ctrlKey: true })
+    assert.equal(open(), false)
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
+})
+
+test("every dropdown menu uses the button that waits for a finger to lift", () => {
+  const components = new URL("../src/components/", import.meta.url)
+  const direct = readdirSync(components).filter(name => name.endsWith(".tsx") && name !== "MenuTrigger.tsx")
+    .filter(name => readFileSync(new URL(name, components), "utf8").includes("DropdownMenu.Trigger"))
+  // The composer's plus menu covers its own button, so it has its own way of opening on the finished tap.
+  assert.deepEqual(direct, ["ComposerMenu.tsx"])
 })

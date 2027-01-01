@@ -1,6 +1,7 @@
 import React from "react"
 import { Building2, Check, ChevronDown, Lock, UserRound, Users } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
+import { MenuTrigger } from "./MenuTrigger"
 import { useQuery } from "@tanstack/react-query"
 import type { SharingGroups } from "@moyai/shared"
 import { api } from "../v2-api"
@@ -67,8 +68,8 @@ export function ShareAudience({ value, onChange, onTeamsClosed, help, people, me
       <span className="share-icon" aria-hidden><Icon size={19} /></span>
       <div>
         <DropdownMenu.Root>
-          <DropdownMenu.Trigger className="share-level-trigger" aria-label={`Who can use it, ${label}`} disabled={disabled}>
-            <span>{label}</span><ChevronDown size={15} aria-hidden /></DropdownMenu.Trigger>
+          <MenuTrigger className="share-level-trigger" aria-label={`Who can use it, ${label}`} disabled={disabled}>
+            <span>{label}</span><ChevronDown size={15} aria-hidden /></MenuTrigger>
           <DropdownMenu.Portal><DropdownMenu.Content className="menu share-menu" align="start" sideOffset={34} collisionPadding={8}>
             <DropdownMenu.RadioGroup value={selected} onValueChange={key => {
               const next = options.find(option => option.key === key)
@@ -98,9 +99,9 @@ function TeamPicker({ ids, groups, loading, disabled, onChange, onClosed }: {
   const [kept] = React.useState(ids)
   const teams = [...groups?.teams ?? [], ...(groups ? kept.filter(id => !groups.teams.some(team => team.id === id)).map(id => ({ id, name: `${id} (not your team)` })) : [])]
   return <DropdownMenu.Root onOpenChange={open => { if (!open) onClosed?.() }}>
-    <DropdownMenu.Trigger className="search-select share-teams-trigger" aria-label={`Teams, ${ids.length ? teamNames(ids, groups) : "none chosen"}`} disabled={disabled}>
+    <MenuTrigger className="search-select share-teams-trigger" aria-label={`Teams, ${ids.length ? teamNames(ids, groups) : "none chosen"}`} disabled={disabled}>
       <span className="select-value" data-empty={!ids.length || undefined}>{ids.length ? teamNames(ids, groups) : "Choose teams"}</span><ChevronDown size={15} aria-hidden />
-    </DropdownMenu.Trigger>
+    </MenuTrigger>
     <DropdownMenu.Portal><DropdownMenu.Content className="menu share-teams" align="start" sideOffset={6} collisionPadding={8}>
       {teams.map(team => <DropdownMenu.CheckboxItem key={team.id} checked={ids.includes(team.id)} title={team.id}
         onSelect={event => event.preventDefault()}

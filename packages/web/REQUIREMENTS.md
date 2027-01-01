@@ -57,6 +57,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - A button, link, summary, menu item or board card shows a pressed tint on the frame after a finger lands on it, without waiting for the finger to lift or for the result. Inside a list that can scroll it waits 40 ms, a touch that becomes a scroll in that time never shows it, and one that becomes a scroll later clears it at once. A quick tap keeps the tint for at least 100 ms. A mouse keeps hover.
 - Opening or closing the details card over a long conversation changes only the card: the workspace around it keeps its own position, so the conversation under it is not painted again from scratch.
+- A touch or pen opens a menu when it lifts from the menu's button, not when it lands, so a scroll or a swipe between Board columns that starts on the button scrolls and opens nothing. A mouse still opens it on the press, and Enter, Space and the down arrow still open it from the keyboard.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
 
 ## Loading the app
