@@ -38,7 +38,7 @@ export function timingReport({ load, sessions, worstInput, slowInputs, longTasks
         + `${entry.full === undefined ? "left before all was drawn" : `all ${entry.full} ms`}${waited}`
         + [
           entry.kb !== undefined && `${entry.kb} KB (${entry.wireKb} KB sent)`,
-          entry.events !== undefined && `${entry.events} events`, entry.rows !== undefined && `${entry.rows} rows`,
+          entry.events !== undefined && `${entry.events} events loaded`, entry.rows !== undefined && `${entry.rows} rows`,
         ].filter(Boolean).map(part => `; ${part}`).join(""))
     } else if (entry.kind === "menu_open" || entry.kind === "send") lines.push(`${at} ${entry.kind === "send" ? "send" : "open menu"} ${entry.ms} ms`)
     else if (entry.kind === "slow_input") lines.push(`${at} slow input ${entry.ms} ms (${entry.event}) ${doingWords[entry.doing]}`)

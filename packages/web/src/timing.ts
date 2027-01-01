@@ -45,9 +45,12 @@ export type TimingEntry =
     draw?: number
     /** From the input until the latest messages were painted. */
     first: number
-    /** From the input until the whole conversation was painted. Missing when the person left first. */
+    /** From the input until everything the session opened with was painted. Missing when the person left first. */
     full?: number
-    kb?: number; wireKb?: number; events?: number; rows?: number
+    kb?: number; wireKb?: number
+    /** The events the session opened with. A long one opens on its latest and loads the rest afterwards. */
+    events?: number
+    rows?: number
   }
   | { kind: "menu_open"; at: number; ms: number }
   | { kind: "send"; at: number; ms: number }
@@ -382,10 +385,14 @@ export const timing = createTiming({
   afterPaint,
   request(path, after, before) {
     try {
-      const url = location.origin + path
+      // The address also says how much of the session is asked for, which is not this module's to know. A request
+      // is the one looked for when it is for the same session and, like it, for the details alone or not.
+      const [session, detailsOnly] = (location.origin + path).split("?")
       // The last one in the window is the one whose answer was used: an earlier one failed or was asked again.
-      const timed = (performance.getEntriesByName(url, "resource") as PerformanceResourceTiming[])
-        .filter(entry => entry.fetchStart >= after && entry.responseEnd <= before).at(-1)
+      const timed = (performance.getEntriesByType("resource") as PerformanceResourceTiming[]).filter(entry =>
+        (entry.name === session || entry.name.startsWith(session + "?"))
+        && entry.name.includes("metadataOnly") === Boolean(detailsOnly)
+        && entry.fetchStart >= after && entry.responseEnd <= before).at(-1)
       return timed && { start: timed.fetchStart, end: timed.responseEnd, bytes: timed.decodedBodySize, wireBytes: timed.transferSize }
     } catch { /* A browser that does not time requests still times the wait for the answer. */ }
   },
