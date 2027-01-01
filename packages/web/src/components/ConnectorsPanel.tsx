@@ -85,7 +85,8 @@ export function ConnectorsPanel({
   // itself, not on one reload: a focus change can start a newer reload that replaces it.
   const [signedIn, setSignedIn] = React.useState<string>()
   const signIn = useConnectorSignIn(serverId => {
-    setSelectedId(current => current === serverId ? null : current)
+    // Close that connector's details, but leave an open edit or setup form and its unsaved changes alone.
+    if (!dialog) setSelectedId(current => current === serverId ? null : current)
     setSignedIn(serverId)
     void refreshTools()
   })

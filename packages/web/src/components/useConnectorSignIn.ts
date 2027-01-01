@@ -26,6 +26,8 @@ export function useConnectorSignIn(settled: (serverId: string) => void) {
   React.useEffect(() => {
     if (!pending) return
     const finish = () => {
+      // A newer sign-in has taken over the window; this listener is about to be replaced.
+      if (pendingId.current !== pending) return
       popup.current?.close()
       popup.current = null
       pendingId.current = undefined
