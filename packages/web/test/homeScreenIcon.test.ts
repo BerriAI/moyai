@@ -22,18 +22,22 @@ test("the page gives iOS an opaque 180px PNG Home Screen icon and an app name", 
   assert.deepEqual(png(icon), { width: 180, height: 180, alpha: false })
   const meta = (name: string) => head.querySelector(`meta[name="${name}"]`)?.getAttribute("content")
   assert.equal(meta("apple-mobile-web-app-title"), "Moyai")
-  assert.equal(meta("apple-mobile-web-app-capable"), "yes")
-  assert.equal(meta("mobile-web-app-capable"), "yes")
 })
 
-test("the page links a manifest that installs Moyai as a standalone app", () => {
+// A standalone launch leaves the app to reach the identity provider, which can lose the login flow cookie on iOS.
+test("the Home Screen shortcut opens in the browser, where SSO sign-in keeps its cookies", () => {
+  assert.equal(head.querySelector('meta[name="apple-mobile-web-app-capable"]'), null)
+  assert.equal(head.querySelector('meta[name="mobile-web-app-capable"]'), null)
+  assert.equal(JSON.parse(readFileSync(publicFile("/manifest.webmanifest"), "utf8")).display, "browser")
+})
+
+test("the page links a manifest with the Moyai name, colors and icons", () => {
   const href = head.querySelector('link[rel="manifest"]')?.getAttribute("href")
   assert.equal(href, "/manifest.webmanifest")
   assert.ok(existsSync(publicFile(href)), "manifest is a public file")
   const manifest = JSON.parse(readFileSync(publicFile(href), "utf8"))
   assert.equal(manifest.name, "Moyai")
   assert.equal(manifest.short_name, "Moyai")
-  assert.equal(manifest.display, "standalone")
   assert.equal(manifest.start_url, "/")
   assert.equal(manifest.theme_color, head.querySelector('meta[name="theme-color"]')?.getAttribute("content"))
   assert.equal(manifest.background_color, manifest.theme_color)

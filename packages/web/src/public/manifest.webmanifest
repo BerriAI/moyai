@@ -2,7 +2,7 @@
   "name": "Moyai",
   "short_name": "Moyai",
   "start_url": "/",
-  "display": "standalone",
+  "display": "browser",
   "theme_color": "#191a1d",
   "background_color": "#191a1d",
   "icons": [
