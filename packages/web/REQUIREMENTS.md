@@ -16,6 +16,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A list update costs time in proportion to the number of sessions, not to its square, and a row's title and times are worked out again only for a session that changed. With no filter applied, the list regroups for a new list, minute, open session or unread update, not each time the page around it renders, such as while a reply streams or a key is typed on Home. A relative time ("4 days ago") is formatted only for a row that is drawn.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
+- The list follows the server live without downloading it again and again. The list stream names the rows that changed and only those are fetched; a session that appears or goes away, a project, goal or timer change, and every new connection load the whole list. An unchanged whole list comes back as a 304, a whole-list refresh the stream asks for goes out after one that is still out (so it costs a 304, not a second download beside the first), and a row refresh waits for it so it never lands under older rows. No request is waited for longer than 30 seconds. While the list stream is open, the events of a session the person owns do not reload the list; those of a session a teammate shared, and all of them without the stream, load the whole list.
 
 ## Pinned sessions
 
@@ -129,6 +130,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Switching from a session to another tab (such as Skills or Settings) keeps the active session mounted via `React.Activity` so drafts and undo history survive until the user opens a different session.
 - Moving between sessions and pages does not check the sign-in again.
 - SSO redirects and session-expiry bounces save the full in-app route and restore it after sign-in instead of landing on Home.
+- The account is read again on return to the tab, so a role, a team or a saved default changed elsewhere shows without a reload. The same answer draws nothing, an answer asked for before the person saved a change of their own is dropped, and a page with no account asks for none. A login that has ended is noticed then and by any request the server refuses. Signing out is not taken for one.
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.
 
