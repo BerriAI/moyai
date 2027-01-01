@@ -32,7 +32,7 @@ import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, sig
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import { invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
-import { harnessInvocation } from "./harness-launch.js"
+import { harnessForCommand, harnessInvocation } from "./harness-launch.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -45,7 +45,6 @@ function productSystemPromptField(capabilities: AgentCapabilities | undefined): 
   return capabilities?.sessionCapabilities?.systemPrompt ? { systemPrompt: PRODUCT_SYSTEM_PROMPT } : {}
 }
 
-const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
 const ACP_HEALTH_TIMEOUT_MS = 750
 
 const TRUNCATED = "\n[… truncated]"
@@ -1349,7 +1348,7 @@ type LiveProcess = {
 
 function canUsePrewarm(req: AcpTurn): boolean {
   return !req.localHarnessAuth && !Object.keys(req.personalSecrets ?? {}).length
-    && (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.harness.command === "hermes")
+    && harnessForCommand(req.harness.command)?.prewarm === true
 }
 
 const MAX_STDERR_BYTES = 8 * 1024
@@ -1726,7 +1725,7 @@ export class AcpBridge {
   }
 
   async prepareRestoredResume(req: RunnerTurnRequest, workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<void> {
-    if (req.localHarnessAuth || !req.nativeSessionId || !REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
+    if (req.localHarnessAuth || !req.nativeSessionId || !harnessForCommand(req.harness.command)?.reusable
       || !stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1")
       || this.closed || this.prepared.size || this.processes.size || this.disposingEntries.size) return
     const [cwd, available] = await Promise.all([repositoryCwd(resolve(workspaceDir)), isCommandAvailable(req.harness.command)])
@@ -2178,7 +2177,7 @@ export class AcpBridge {
     const cached = this.processes.get(key)
     if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
       const cwd = await repositoryCwd(workspaceRoot)
-      if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY) {
+      if (harnessForCommand(req.harness.command)?.reusable || req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret)
       } else {
         await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret, files), workspaceRoot)
@@ -2242,7 +2241,7 @@ export class AcpBridge {
       async (span) => {
         const personalEnv = Object.fromEntries(Object.entries(req.personalSecrets ?? {})
           .map(([name, value]) => [`MOYAI_SECRET_${name}`, value]))
-        const turnScoped = !REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || Object.keys(personalEnv).length > 0
+        const turnScoped = !harnessForCommand(req.harness.command)?.reusable || Object.keys(personalEnv).length > 0
         let cacheOutcome: CacheOutcome | undefined = turnScoped ? "turn_scoped" : undefined
         const reportCache = (outcome: CacheOutcome) => {
           if (cacheOutcome && outcome === "miss") return

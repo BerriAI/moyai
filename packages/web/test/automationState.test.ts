@@ -36,6 +36,24 @@ test("times are relative to the viewer's calendar day", () => {
   assert.equal(relativeTime("nope"), "Unavailable")
 })
 
+test("the rows of a list share their date formatters, and read the same as one built for each", t => {
+  const Real = Intl.DateTimeFormat
+  let built = 0
+  t.mock.method(Intl, "DateTimeFormat", function (...args: ConstructorParameters<typeof Intl.DateTimeFormat>) { built++; return new Real(...args) })
+  const now = new Date(2026, 11, 25, 23, 30)
+  const zone = new Real().resolvedOptions().timeZone
+  const dates = [[2026, 11, 25, 1], [2026, 11, 28, 9], [2027, 0, 1, 9], [2028, 5, 1, 9]].map(([year, month, day, hour]) => new Date(year, month, day, hour).toISOString())
+  for (let row = 0; row < 30; row++) {
+    assert.equal(scheduleZone(auto({ timezone: "Asia/Tokyo" }), "Europe/Paris", now), "GMT+9")
+    for (const date of dates) relativeTime(date, now, zone)
+  }
+  // Three for the schedule's zone, then the time and the three ways a day is written.
+  assert.ok(built <= 7, `30 rows built ${built} formatters`)
+  for (const date of dates) assert.equal(relativeTime(date, now, zone), relativeTime(date, now))
+  // Some devices name a zone that a formatter refuses. The time is still written, in the device's own zone.
+  assert.equal(relativeTime(dates[1], now, "Etc/Unknown"), relativeTime(dates[1], now))
+})
+
 test("the last run covers attempts that never started a session", () => {
   assert.equal(lastRun(auto(), []), null)
   for (const [lastRunStatus, state] of [
