@@ -5,6 +5,7 @@ import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
 
 // Shared by the goal and outcome characterization tests. Everything here goes
 // through the server's public surfaces: HTTP routes and the orchestration MCP
@@ -168,10 +169,10 @@ export const between = (from: string, to: string) => Date.parse(to) - Date.parse
 
 /** A feed post from before posts stopped being written; people can still read the ones they have. */
 export async function seedFeedPost({ store }: Pick<TestServer, "store">, post: OutcomePost) {
-  return store.addOutcomePost(post)
+  return outcomeStore(store).addOutcomePost(post)
 }
 
 /** Gives an outcome its own check-in automation, as outcomes created with a schedule used to have. */
 export async function seedOwnSchedule({ store }: Pick<TestServer, "store">, outcome: Outcome, automationId: string, cronExpression: string) {
-  return store.upsertOutcome({ ...outcome, automationId, cronExpression })
+  return outcomeStore(store).upsertOutcome({ ...outcome, automationId, cronExpression })
 }

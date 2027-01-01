@@ -30,6 +30,7 @@ import { findDirectoryUser, isActiveDirectoryUser } from "../auth/accounts.js"
 import { getActiveRecordingSpan } from "../telemetry.js"
 import { createAutomationInput, updateAutomationInput } from "./automation-inputs.js"
 import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
 
 const MAX_LIST_LIMIT = 50
 const DEFAULT_LIST_LIMIT = 20
@@ -1390,7 +1391,7 @@ export function registerOrchestration(
         }
         let outcome: Outcome
         try {
-          const target = id ? await store.getOutcome(id) : await service.forSession(caller)
+          const target = id ? await outcomeStore(store).getOutcome(id) : await service.forSession(caller)
           if (!target) return reject(id ? "orchestration.target_not_found" : "orchestration.no_session_outcome")
           if (id && (target.ownerId !== caller.userId || !seesBot(target.botId) || (await hiddenBots(store, caller)).has(target.botId))) {
             return reject("orchestration.target_access_denied")
@@ -1427,7 +1428,7 @@ export function registerOrchestration(
           before: z.string().optional().describe("Only posts created before this ISO timestamp, for paging."),
         },
       }, async ({ outcomeId: id, limit, before }) => readOutcome("read_feed", id, async outcome => ({
-        posts: await store.listOutcomePosts(outcome.id, limit ?? 20, before),
+        posts: await outcomeStore(store).listOutcomePosts(outcome.id, limit ?? 20, before),
       })))
 
       const metricKind = OutcomeMetricSchema.shape.kind.removeDefault()

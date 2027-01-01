@@ -3,7 +3,7 @@ import test from "node:test"
 import type { SessionEvent } from "@moyai/shared"
 import { createSessionTimeline } from "../src/components/sessionTimeline"
 import { slackTimeline } from "../src/components/slackTimeline"
-import { hasOtherSpeakers, stoppedReplies, transcriptRows } from "../src/components/transcriptRows"
+import { firstKeptRow, hasOtherSpeakers, stoppedReplies, transcriptRows } from "../src/components/transcriptRows"
 import { nextStep } from "../src/components/historySteps"
 
 let seq = 0
@@ -136,4 +136,22 @@ test("history steps double while the page keeps up, stop at a ceiling, and shrin
   assert.equal(nextStep(6, 500), 6)
   // A clock too coarse to time the step counts as keeping up.
   assert.equal(nextStep(12, 0), 24)
+})
+
+test("history that lands above keeps every row already drawn, also one that reads differently with its start loaded", () => {
+  // Four answered turns with steps. The conversation opened on the last two, cut inside the third turn's steps.
+  const turn = (n: number) => [prompt(n * 10, `r${n}`), running(n * 10 + 1, `r${n}`), tool(n * 10 + 2, `r${n}`), tool(n * 10 + 3, `r${n}`), answer(n * 10 + 4, `r${n}`)]
+  const all = [1, 2, 3, 4].flatMap(turn)
+  const whole = rows(all)
+  const latest = rows(all.slice(13))
+  const key = (row: (typeof whole)[number]) => row.kind === "message" ? row.event.id : `${row.kind} ${row.id}`
+  assert.deepEqual(shape(latest), [{ work: ["activity"] }, "assistant_message", "user_message", { work: ["activity"] }, "assistant_message"])
+  // The cut turn's steps are another row once its first tool call has loaded. That row is drawn in their place.
+  assert.notEqual(key(latest[0]), key(whole[7]))
+  assert.equal(firstKeptRow(latest, whole, key), 7)
+  assert.deepEqual(whole.slice(8).map(key), latest.slice(1).map(key))
+  // Rows that all stayed the same start at the first of them, and rows that are all gone say so.
+  assert.equal(firstKeptRow(latest.slice(1), whole, key), 8)
+  assert.equal(firstKeptRow(whole, whole, key), 0)
+  assert.equal(firstKeptRow([latest[0]], whole, key), -1)
 })
