@@ -80,7 +80,7 @@ import { GitHubAccess, GitHubAccessError, GitHubToolGuidanceError, localHandoffI
 import { findDirectoryUser } from "../auth/accounts.js"
 import { proxyTeamId } from "../auth/auth.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
-import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
+import { SecretBox, workspaceDirection, workspaceInputs, type AuthoredMessage } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, ownerTools, sessionKeepsAccess, wakeKeepsAccess, type SessionWake } from "./session-wakes.js"
 import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
@@ -123,12 +123,6 @@ interface NewSession extends HarnessSubject {
   acting?: boolean
   permissionMode?: Session["permissionMode"]
   conversation?: { key: string; loginRevision?: string; openingMessageId?: string }
-}
-
-export interface AuthoredMessage {
-  text: string
-  source: Record<string, string>
-  files?: { id: string; name?: string }[]
 }
 
 /** Shared sessions in one sidebar. Each one costs an access check. */
