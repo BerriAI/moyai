@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
@@ -141,16 +142,24 @@ async function sessionView(t: TestContext, initialPath = "/") {
     await act(() => root.render(React.createElement(MemoryRouter, null,
       React.createElement(Customizations, { section: "knowledge", hasAccount, children }))))
   }
-  const renderSidebar = async (props: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
-    & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "mobileOpen" | "mobileGroup" | "sessions" | "folders">>) => {
+  // The phone menu's state lives outside the Sidebar's props, as in the app, so these two set it before the render.
+  const renderSidebar = async ({ mobileOpen = false, mobileGroup, ...props }: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
+    & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "sessions" | "folders">>
+    & { mobileOpen?: boolean; mobileGroup?: string }) => {
     const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
     const { AccountQueries } = await server.ssrLoadModule("/queries.tsx") as typeof import("../src/queries")
-    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(AccountQueries, null, React.createElement(Sidebar, {
-      collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
-      folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop, onOpenBotSession: noop,
-      onDeleteSession: async () => {}, onTogglePinSession: async () => {}, onAcknowledgeSessions: async () => {},
-      onMoveSessionToFolder: async () => {}, ...props,
-    })))))
+    const menu = await server.ssrLoadModule("/mobileMenu.ts") as typeof import("../src/mobileMenu")
+    await act(() => {
+      if (mobileOpen) menu.openMobileMenu(mobileGroup)
+      else menu.closeMobileMenu()
+      root.render(React.createElement(MemoryRouter, null, React.createElement(AccountQueries, null, React.createElement(Sidebar, {
+        collapsed: true, onToggle: noop, onOpenSlackConnection: noop,
+        folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop, onOpenBotSession: noop,
+        onDeleteSession: async () => {}, onTogglePinSession: async () => {}, onAcknowledgeSessions: async () => {},
+        onMoveSessionToFolder: async () => {}, ...props,
+      }))))
+    })
+    return menu
   }
   const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "account" | "section" | "peopleTab" | "onSelectSection">) => {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
@@ -267,6 +276,33 @@ test("the mobile drawer offers every destination and does not raise the keyboard
   assert.notEqual(window.document.activeElement?.tagName, "INPUT")
   await act(() => drawer.querySelector<HTMLButtonElement>('.mobile-sidebar-foot [aria-label="Settings"]')!.click())
   assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments[0]), ["settings"])
+})
+
+test("opening and closing the phone menu leaves the page behind it alone", async t => {
+  const { window, renderSidebar } = await sessionView(t)
+  const menu = await renderSidebar({ activeTab: "sessions", onSelectTab() {} })
+  const page = window.document.querySelector<HTMLElement>("#root")!
+  const drawer = () => window.document.querySelector(".mobile-sidebar")
+  assert.equal(drawer(), null)
+  // The menu opens without its parent rendering again: the app above it holds none of this state.
+  await act(() => menu.openMobileMenu())
+  assert.ok(drawer())
+  // The dialog turns pointer events off on body, which everything inherits. The page is marked to keep its own value.
+  assert.equal(window.document.body.style.pointerEvents, "none")
+  assert.ok(page.classList.contains("behind-menu"))
+  // The mark must outlast body's change on the way out, or the whole page would be restyled once more.
+  const bodyWhenUnmarked: string[] = []
+  const remove = page.classList.remove.bind(page.classList)
+  page.classList.remove = (...names: string[]) => { bodyWhenUnmarked.push(window.document.body.style.pointerEvents); remove(...names) }
+  await act(() => menu.closeMobileMenu())
+  assert.equal(drawer(), null)
+  assert.deepEqual(bodyWhenUnmarked, [""])
+  assert.equal(page.classList.contains("behind-menu"), false)
+
+  const css = readFileSync(new URL("../src/components/sidebar.css", import.meta.url), "utf8")
+  assert.match(css, /#root\.behind-menu \{[^}]*pointer-events: auto;[^}]*isolation: isolate;/, "the marked page keeps its pointer events and stacks under the scrim")
+  assert.match(css, /\.sidebar-scrim \{[^}]*pointer-events: auto;/, "the scrim takes the taps the page would otherwise get")
+  assert.match(css, /\.mobile-sidebar \{[^}]*pointer-events: auto;/, "the menu does not inherit body's value either")
 })
 
 test("a Home link opens the menu on its group even after an unrelated search", async t => {

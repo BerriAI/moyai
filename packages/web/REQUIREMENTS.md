@@ -46,6 +46,8 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - The sidebar opens as a modal dialog on small screens.
 - On small screens the closed menu draws no session rows. Opening it draws the first screenful at once and the rest right after.
+- Opening or closing the menu on a small screen leaves the page behind it alone: the app around the menu does not render again and the page's elements are not restyled, however long the transcript is.
+- Nothing behind the open menu can be tapped, including alerts that float over the page. A tap outside the menu closes it.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
 
