@@ -337,14 +337,14 @@ for (const backend of backends) {
         let release!: () => void
         const lockTaken = new Promise<void>(resolve => { locked = resolve })
         const gate = new Promise<void>(resolve => { release = resolve })
-        // A store that shared one lock would wait here for ever, so a watchdog ends that wait and lets the first
-        // callback go. It only decides how a broken store fails. What passes is decided by `order`.
-        let watchdog!: NodeJS.Timeout
-        const stuck = new Promise<never>((_, reject) => {
-          watchdog = setTimeout(reject, 30_000, new Error("the second session never got its lock while the first was held"))
-        })
         const stableSchema = opened.withStableSchema ?? (<T>(fn: () => Promise<T>) => fn())
         await stableSchema(async () => {
+          // A store that shared one lock would wait here for ever, so a watchdog ends that wait and lets the first
+          // callback go. It only decides how a broken store fails. What passes is decided by `order`.
+          let watchdog!: NodeJS.Timeout
+          const stuck = new Promise<never>((_, reject) => {
+            watchdog = setTimeout(reject, 30_000, new Error("the second session never got its lock while the first was held"))
+          })
           const holding = store.withSession(held.id, async () => {
             order.push("first session locked")
             locked()
