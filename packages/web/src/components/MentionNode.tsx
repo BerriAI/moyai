@@ -38,8 +38,9 @@ export function $appendText(text: string) {
   $getRoot().selectEnd().insertRawText(held.trim() && !/\s$/.test(held) ? ` ${text}` : text)
 }
 
-/** Puts the caret, or a selection, where a plain box had it: at these places in the text $readDraft gives. */
-export function $selectDraft(start: number, end: number) {
+/** Puts the caret, or a selection, where a plain box had it: at these places in the text $readDraft gives. The
+    selection runs from `anchor` to `focus`, the end that moves when it is extended, so one made backward stays so. */
+export function $selectDraft(anchor: number, focus: number) {
   const blocks = $getRoot().getChildren()
   const point = (offset: number) => {
     let at = 0
@@ -58,11 +59,11 @@ export function $selectDraft(start: number, end: number) {
       if (offset <= at || index === blocks.length - 1) return { key: block.getKey(), offset: nodes.length, type: "element" as const }
     }
   }
-  const anchor = point(Math.min(start, end)), focus = point(Math.max(start, end))
-  if (!anchor || !focus) return void $getRoot().selectEnd()
+  const from = point(anchor), to = point(focus)
+  if (!from || !to) return void $getRoot().selectEnd()
   const selection = $createRangeSelection()
-  selection.anchor.set(anchor.key, anchor.offset, anchor.type)
-  selection.focus.set(focus.key, focus.offset, focus.type)
+  selection.anchor.set(from.key, from.offset, from.type)
+  selection.focus.set(to.key, to.offset, to.type)
   $setSelection(selection)
 }
 

@@ -50,7 +50,7 @@ function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
 
 export interface PromptEditor {
   /** Takes focus. Given the caret or selection a plain box held, it carries on there, as $readDraft counts the text. */
-  focus: (at?: { start: number; end: number }) => void
+  focus: (at?: { anchor: number; focus: number }) => void
   insertTrigger: (symbol: "/" | "@") => void
   /** Adds words after what is already written. The editor holds its own text once mounted, so they go in here. */
   append: (text: string) => void
@@ -89,7 +89,7 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   React.useImperativeHandle(ref, () => ({
     focus(at) {
       if (!at) return editor.focus()
-      editor.update(() => $selectDraft(at.start, at.end), { discrete: true })
+      editor.update(() => $selectDraft(at.anchor, at.focus), { discrete: true })
       // The words may end in / or @, written before the editor was here. That opens its picker, as typing it here does.
       editor.focus(() => {
         setActive(0)

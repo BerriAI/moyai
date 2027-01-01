@@ -5,7 +5,7 @@ import type { MessageDraft } from "../src/components/Mention"
 // Lexical's development build refuses nodes without JSON import, which the composer never uses.
 process.env.NODE_ENV = "production"
 const { createEditor } = await import("lexical")
-const { $getSelection } = await import("lexical")
+const { $getSelection, $isRangeSelection } = await import("lexical")
 const { $appendText, $readDraft, $selectDraft, $writeDraft, MentionNode } = await import("../src/components/MentionNode")
 
 const connector = { kind: "connector", name: "github" } as const
@@ -34,13 +34,15 @@ test("dictated words go after what is written, mentions kept", () => {
 
 test("a caret or selection from a plain box lands at the same place in the editor", () => {
   // What typing does next shows where the caret is: the words go in there, over any selection.
-  const typed = (draft: MessageDraft, start: number, end = start) => {
+  const select = (draft: MessageDraft, anchor: number, focus: number) => {
     const editor = createEditor({ nodes: [MentionNode], onError: error => { throw error } })
     editor.update(() => $writeDraft(draft), { discrete: true })
-    editor.update(() => {
-      $selectDraft(start, end)
-      $getSelection()!.insertText("|")
-    }, { discrete: true })
+    editor.update(() => $selectDraft(anchor, focus), { discrete: true })
+    return editor
+  }
+  const typed = (draft: MessageDraft, anchor: number, focus = anchor) => {
+    const editor = select(draft, anchor, focus)
+    editor.update(() => { $getSelection()!.insertText("|") }, { discrete: true })
     return editor.read($readDraft).text
   }
   const plain = { text: "first\n\n  third\tend", mentions: [] }
@@ -49,6 +51,12 @@ test("a caret or selection from a plain box lands at the same place in the edito
   }
   assert.equal(typed(plain, 2, 9), "fi|third\tend")
   assert.equal(typed(plain, 9, 2), "fi|third\tend")
+  // A selection made right to left keeps growing leftward, so the end that moves has to stay the same one.
+  const backward = (anchor: number, focus: number) => select(plain, anchor, focus).read(() => {
+    const selection = $getSelection()
+    return $isRangeSelection(selection) && selection.isBackward()
+  })
+  assert.deepEqual([backward(9, 2), backward(2, 9)], [true, false])
   assert.equal(typed({ text: "", mentions: [] }, 0), "|")
   // A mention is one unit, so a caret is only ever before it or after it.
   const mentioned = { text: "ask @github now", mentions: [{ ...connector, start: 4 }] }

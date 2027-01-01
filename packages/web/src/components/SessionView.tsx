@@ -384,7 +384,7 @@ export function SessionView({
   // carries on in it, at the caret or selection the box held. Both refs change in that one commit, so the claim is
   // dropped right after it: a box that only left the screen while focused, because its page was hidden, must not
   // move focus to an editor that arrives later.
-  const typing = React.useRef<{ start: number; end: number }>(undefined)
+  const typing = React.useRef<{ anchor: number; focus: number }>(undefined)
   // A composition in the plain box would be cut short if the editor took its place, so the editor waits for its end.
   const [composingText, setComposingText] = React.useState(false)
   const setEditor = React.useCallback((input: PromptEditor | null) => {
@@ -394,7 +394,8 @@ export function SessionView({
   }, [approvalTarget.active, botChat.view, focusComposer])
   const setPrompt = React.useCallback((input: HTMLTextAreaElement | null) => {
     if (!input && promptRef.current && promptRef.current === document.activeElement) {
-      typing.current = { start: promptRef.current.selectionStart, end: promptRef.current.selectionEnd }
+      const { selectionStart: start, selectionEnd: end, selectionDirection } = promptRef.current
+      typing.current = selectionDirection === "backward" ? { anchor: end, focus: start } : { anchor: start, focus: end }
       queueMicrotask(() => { typing.current = undefined })
     }
     promptRef.current = input
@@ -579,8 +580,6 @@ export function SessionView({
         composerDraft.setMessage({ text: e.currentTarget.value, mentions: [] })
         setComposingText(false)
       }}
-      // A composition ends when the box is left, and not every browser says so when the box was hidden.
-      onBlur={() => setComposingText(false)}
       onKeyDown={e => {
         if (e.nativeEvent.isComposing) return
         if (e.key === "Enter" && !e.shiftKey) {
