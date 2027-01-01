@@ -138,10 +138,21 @@ export function sessionListSync<T extends { id: string; updatedAt: string; share
   // Counts messages that asked for the list, so a request knows whether it began before or after the latest one.
   let asked = 0
   let wanted: string | undefined
-  // When each request still in flight began.
-  const requests = new Set<{ at: number }>()
-  // A request that began a while ago may never answer, so only a recent one is worth waiting for.
-  const awaited = () => [...requests].some(request => now() - request.at <= LIST_REQUEST_WAIT_MS)
+  // The requests in flight that may still answer, with when each began.
+  const requests = new Set<{ at: number; given?: true }>()
+  // A request that began a while ago may never answer. It is given up on, so that nothing waits for it or is kept for it.
+  const awaited = () => {
+    for (const request of requests) {
+      if (now() - request.at <= LIST_REQUEST_WAIT_MS) continue
+      requests.delete(request)
+      request.given = true
+    }
+    if (!requests.size) {
+      arrived = []
+      askedAt = 0
+    }
+    return requests.size > 0
+  }
   // Messages that arrived while a request was in flight. Its response may predate them.
   let arrived: SessionListFrame<T, F>[] = []
   // Where in `arrived` the messages after the latest one that asked for the list begin.
@@ -177,10 +188,10 @@ export function sessionListSync<T extends { id: string; updatedAt: string; share
       heard = now()
       open = true
       const changes = Array.isArray(frame.removed)
-      if (changes && requests.size) arrived.push(frame)
+      if (changes && awaited()) arrived.push(frame)
       if (changes && !frame.refetch && !unnamed) {
         stamp = following ? frame.stamp : undefined
-      } else if (changes && frame.refetch && frame.stamp !== undefined && frame.stamp === stamp && !requests.size) {
+      } else if (changes && frame.refetch && frame.stamp !== undefined && frame.stamp === stamp && !awaited()) {
         following = true
       } else {
         following = false
@@ -204,16 +215,26 @@ export function sessionListSync<T extends { id: string; updatedAt: string; share
     /** Starts a request for the whole list. `apply` gives back the response brought up to date with the messages
         that arrived since, and `done` must follow whether or not the response was used. */
     request() {
+      awaited()
       const began = asked
       const from = arrived.length
-      const request = { at: now() }
+      const request: { at: number; given?: true } = { at: now() }
       requests.add(request)
+      let stale = false
       return {
         apply(sessions: T[], folders: F[], responseStamp?: string) {
+          pending = []
+          // An answer that comes after it was given up on: the changes since were not kept for it, so the list is
+          // shown as it came and read again.
+          if (request.given) {
+            stamp = undefined
+            following = false
+            stale = true
+            return { sessions, folders }
+          }
           stamp = responseStamp
           unnamed = open && responseStamp === undefined
           // The response replaces the list, and the messages it may predate are put back below.
-          pending = []
           // A response that is the very list a message named already holds everything up to that message. What
           // arrived before it may be older than the response, from a connection since dropped, and is left out.
           const named = began !== asked && responseStamp !== undefined && responseStamp === wanted
@@ -229,12 +250,9 @@ export function sessionListSync<T extends { id: string; updatedAt: string; share
           return { sessions, folders }
         },
         done() {
-          if (!requests.delete(request)) return
-          if (!requests.size) {
-            arrived = []
-            askedAt = 0
-          }
-          if (open && !following && began !== asked) readUnlessAwaited()
+          if (!requests.delete(request) && !stale) return
+          stale = false
+          if (open && !following && (began !== asked || request.given)) readUnlessAwaited()
         },
       }
     },

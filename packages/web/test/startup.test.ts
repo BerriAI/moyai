@@ -740,7 +740,30 @@ test("a finished request does not wait on one that hangs", () => {
   recent.done()
   assert.equal(reads(), 1, "it did not, and the hung one is not worth waiting for")
   hung.done()
-  assert.equal(reads(), 2, "nothing was read in between, so the list is asked for again")
+  assert.equal(reads(), 1, "the hung one was given up on, so its end asks for nothing more")
+})
+
+test("a request given up on is not waited for, and an answer that comes after all is not trusted", () => {
+  const { sync, reads, wait } = followedList()
+  const hung = sync.request()
+  wait(11_000)
+  // The page follows the stream from a later request, as if the hung one were not there.
+  const request = sync.request()
+  sync.receive(frame({ stamp: "s1", refetch: true }))
+  request.apply([listed("a", "2027-01-02")], [], "s1")
+  request.done()
+  assert.equal(sync.following(), true)
+  sync.lost()
+  sync.receive(frame({ stamp: "s1", refetch: true }))
+  assert.equal(reads(), 0, "the stream came back to the list held, and nothing in flight is waited for")
+  assert.equal(sync.following(), true)
+  sync.receive(frame({ sessions: [listed("a", "2027-01-03")], stamp: "s2" }))
+  // The old request answers with a list from before all of that. The changes since were not kept for it.
+  assert.deepEqual(hung.apply([listed("a", "2027-01-01")], [], "s0").sessions, [listed("a", "2027-01-01")])
+  assert.equal(sync.following(), false)
+  hung.done()
+  hung.done()
+  assert.equal(reads(), 1, "so the list is read again")
 })
 
 test("of two requests in flight, the later one decides", () => {

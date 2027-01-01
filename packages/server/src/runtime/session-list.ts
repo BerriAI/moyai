@@ -17,6 +17,7 @@ export async function joinedSessionsState(store: Store, userId: string, limit: n
   const goals = (await store.listGoals(LIVE_GOAL_STATES))
     .filter(goal => goal.userId === userId || joinedIds.has(goal.sessionId))
     .map(goal => [goal.sessionId, goal.updatedAt])
-  const joined = sessions.map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt])
+  // A pull request that merges or closes changes what the row says without touching the session's `updatedAt`.
+  const joined = sessions.map(({ id, title, status, pinned, updatedAt, pullRequests }) => [id, title, status, pinned, updatedAt, pullRequests])
   return { goals, joined, shared: JSON.stringify([joined, goals.filter(([sessionId]) => joinedIds.has(sessionId))]) }
 }
