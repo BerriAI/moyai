@@ -126,12 +126,10 @@ For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_E
 
 ```mermaid
 flowchart TB
-  subgraph MOYAI["Moyai"]
-    direction TB
-    APPS["Web, Slack, CLI, desktop and plugins"]
-    DURABLE["@moyai/durable"]
-    CORE["@moyai/core"]
-    APPS --> DURABLE --> CORE
+  subgraph APPS["Moyai: Web, Slack, CLI, desktop and plugins"]
+    subgraph DURABLE["@moyai/durable"]
+      CORE["@moyai/core"]
+    end
   end
 ```
 
@@ -139,7 +137,7 @@ flowchart TB
 - **`@moyai/durable`** is the server side. It keeps sessions running in sandboxes and makes sure a turn is not lost.
 - **`@moyai/core`** runs one agent turn. It launches a harness and talks to the LiteLLM gateway.
 
-Each layer builds only on what is below it. The layout is part way there: [#2114](https://github.com/BerriAI/moyai/issues/2114) tracks the move, and the "Today" column says what is on `main` now.
+Each layer wraps the one inside it and builds only on what is inside it. The layout is part way there: [#2114](https://github.com/BerriAI/moyai/issues/2114) tracks the move, and the "Today" column says what is on `main` now.
 
 | Package | Description | Today |
 |---------|-------------|-------|
