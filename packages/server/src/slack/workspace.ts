@@ -346,12 +346,15 @@ const listedTtlMs = 60_000
 const unlistedTtlMs = 10_000
 const listedPassMs = 5_000
 const listedDeadlineMs = 2_000
+const profileTtlMs = 10 * 60_000
+const keptProfiles = 5_000
 const chunk = <T>(items: T[], size: number) =>
   Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size))
 
 export class SlackWorkspace extends AgentChatSurface {
   private readonly listed = new Map<string, { allowed: boolean; until: number }>()
   private readonly listing = new Map<string, Promise<void>>()
+  private readonly people = new Map<string, { found: ReturnType<typeof lookupSlackUser>; until: number }>()
   readonly managed: ManagedApps
   private readonly threads: SlackThreadEvents
   private readonly notices: SlackNotices
@@ -717,6 +720,26 @@ export class SlackWorkspace extends AgentChatSurface {
     }
   }
 
+  // A thread asks for the same people on every page and every time it is opened, and names
+  // and pictures rarely change. Each one is asked of Slack once and kept for a few minutes.
+  private person(installation: string, token: string, slackUserId: string) {
+    const key = `${installation}:${slackUserId}`
+    const kept = this.people.get(key)
+    if (kept && kept.until > Date.now()) return kept.found
+    const entry = { found: lookupSlackUser(token, slackUserId), until: Date.now() + profileTtlMs }
+    this.people.delete(key)
+    this.people.set(key, entry)
+    for (const oldest of this.people.keys()) {
+      if (this.people.size <= keptProfiles) break
+      this.people.delete(oldest)
+    }
+    // Slack may have been slow or limiting, so a lookup that found no name is asked again next time.
+    void entry.found.then(({ displayName }) => displayName, () => undefined).then(name => {
+      if (!name && this.people.get(key) === entry) this.people.delete(key)
+    })
+    return entry.found
+  }
+
   async readThread(
     session: Pick<Session, "id" | "userId" | "teamId" | "botId">, cursor?: string, oldest?: string, viewerId?: string,
   ): Promise<SlackThreadPage> {
@@ -734,21 +757,26 @@ export class SlackWorkspace extends AgentChatSurface {
     }
     const { installation, channel, threadTs, senderId } = thread
     const sharing = managedBotId ? undefined : await this.webSync(session)
-    let webMessages = Boolean(sharing)
+    // The room check only decides whether web messages are shared. It asks Slack twice in a row, so it
+    // runs beside the membership check and the read below, and is awaited where its answer is used.
+    let shares = Promise.resolve(Boolean(sharing))
     if (sharing?.startedInWorkspace && !sharing.sync.target.channel.startsWith("D")) {
       const { sync, startedInWorkspace } = sharing
-      webMessages = await this.botClient(sync.installation)
+      shares = this.botClient(sync.installation)
         .then(bot => canSyncTo(bot, startedInWorkspace, sync.target.senderId, sync.target.channel)).catch(() => true)
     }
     // A participant's web messages always go through the thread.
-    const base = {
-      channel, senderId, botUserId, ...(viewerId && { viewerId }),
-      ...((webMessages || viewerId) && { webMessages: true }),
-      ...((viewerId || (webMessages && sharing?.startedInWorkspace)) && { webAnswers: true }),
+    const base = async () => {
+      const webMessages = await shares
+      return {
+        channel, senderId, botUserId, ...(viewerId && { viewerId }),
+        ...((webMessages || viewerId) && { webMessages: true }),
+        ...((viewerId || (webMessages && sharing?.startedInWorkspace)) && { webAnswers: true }),
+      }
     }
     const readerId = viewerId ?? senderId
     // Never read the bot DM history. It can contain private linking codes.
-    if (!threadTs || channel.startsWith("D")) return { ...base, messages: [] }
+    if (!threadTs || channel.startsWith("D")) return { ...await base(), messages: [] }
     const token = managedBotId ? app?.botToken : await this.activeBotToken(installation)
     if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
     const client = slackClient(token)
@@ -765,7 +793,7 @@ export class SlackWorkspace extends AgentChatSurface {
     const profileToken = managedBotId ? await this.activeBotToken(installation).catch(() => null) : token
     const profiles = new Map<string, ReturnType<typeof lookupSlackUser>>()
     const resolve = (id: string) => {
-      if (!profiles.has(id)) profiles.set(id, profileToken ? lookupSlackUser(profileToken, id) : Promise.resolve({}))
+      if (!profiles.has(id)) profiles.set(id, profileToken ? this.person(installation, profileToken, id) : Promise.resolve({}))
       return profiles.get(id)!
     }
     for (const message of page.messages) {
@@ -790,13 +818,15 @@ export class SlackWorkspace extends AgentChatSurface {
     }
     // The thread is ready, so a slow name may hold it up only briefly.
     const name = channelName && await Promise.race([channelName, delay(750)])
+    // The room check is Slack I/O too, so its answer is in hand before the last access check.
+    const shared = await base()
     // A reconnect, unlink or team change during Slack I/O invalidates the result.
     const conversation = managedBotId ? managedConversation(managedBotId, channel, threadTs) : `${channel}:${threadTs}`
     if ((await this.current())?.installation !== installation ||
         !await this.messages.ownsConversation(installation, senderId, conversation, session)) {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
-    return { ...base, ...(name && { channelName: name }), threadTs, messages: page.messages, nextCursor: page.nextCursor,
+    return { ...shared, ...(name && { channelName: name }), threadTs, messages: page.messages, nextCursor: page.nextCursor,
       ...(Object.keys(users).length ? { users } : {}), ...(Object.keys(avatars).length ? { avatars } : {}) }
   }
 
@@ -819,7 +849,7 @@ export class SlackWorkspace extends AgentChatSurface {
     const { installation } = settings
     if (!await this.messages.storedLinkedSender(installation, { userId: viewer.id, teamId: viewer.teamId })) return undefined
     const token = await this.activeBotToken(installation)
-    return token ? (await lookupSlackUser(token, slackUserId)).displayName : undefined
+    return token ? (await this.person(installation, token, slackUserId)).displayName : undefined
   }
 
   /** The viewer's own Slack profile picture, when they have linked their Slack profile. */
@@ -830,7 +860,7 @@ export class SlackWorkspace extends AgentChatSurface {
     const sender = await this.messages.storedLinkedSender(installation, { userId: viewer.id, teamId: viewer.teamId })
     if (!sender) return undefined
     const token = await this.activeBotToken(installation)
-    return token ? (await lookupSlackUser(token, sender.senderId)).avatarUrl : undefined
+    return token ? (await this.person(installation, token, sender.senderId)).avatarUrl : undefined
   }
 
   async attachmentSource(viewer: Pick<AuthUser, "id" | "teamId">, sessionId: string, messageId: string, fileId: string) {

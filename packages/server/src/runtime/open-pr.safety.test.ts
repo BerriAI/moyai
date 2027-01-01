@@ -2,7 +2,7 @@
  * Characterization tests for opening a pull request from a session, written before the
  * core/durable refactor (#2114) moves this off SessionOrchestrator.
  *
- * They drive the public entry points (openPullRequest, openPullRequestFromRun,
+ * They drive the public entry points (git.pullRequests.open, git.pullRequests.openFromRun,
  * onPullRequestMerged) and observe only the boundaries: requests to the runner, requests
  * to GitHub, and what lands in the store. Nothing here opens a socket.
  */
@@ -180,7 +180,7 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
   it("pushes the selected commit, opens the pull request as the session owner and tracks it for the session", async t => {
     const { sessions, session, calls, pushes, creates, tracked, sessionEvents } = await world(t)
 
-    assert.deepEqual(await sessions.openPullRequest(session, prInput), { url: PR_URL })
+    assert.deepEqual(await sessions.git.pullRequests.open(session, prInput), { url: PR_URL })
 
     assert.equal(pushes.length, 1)
     const [push] = pushes
@@ -221,7 +221,7 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
     it(`rejects with 409 and leaves the branch and GitHub untouched when ${name}`, async t => {
       const { sessions, session, sent, pushes, tracked, store } = await world(t, { checkouts })
 
-      await assert.rejects(sessions.openPullRequest(session, prInput), {
+      await assert.rejects(sessions.git.pullRequests.open(session, prInput), {
         statusCode: 409, message: "The checkout changed or is not active. Refresh its Git status and try again.",
       })
 
@@ -239,7 +239,7 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
     it(`rejects with 409 without contacting the workspace or GitHub when the session ${name}`, async t => {
       const { sessions, session, calls } = await world(t, { session: patch })
 
-      await assert.rejects(sessions.openPullRequest(session, prInput), {
+      await assert.rejects(sessions.git.pullRequests.open(session, prInput), {
         statusCode: 409, message: "The session workspace is not ready. Try again shortly.",
       })
       assert.deepEqual(calls, [])
@@ -249,7 +249,7 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
   it("reports an unreachable workspace as 502 runner_unreachable", async t => {
     const { sessions, session, sent, tracked } = await world(t, { runnerDown: true })
 
-    await assert.rejects(sessions.openPullRequest(session, prInput), {
+    await assert.rejects(sessions.git.pullRequests.open(session, prInput), {
       statusCode: 502, reason: "runner_unreachable", message: "Could not reach the session workspace. Try again shortly.",
     })
     assert.deepEqual(sent("github"), [])
@@ -261,7 +261,7 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
       push: () => Response.json({ error: "The remote rejected the push." }, { status: 500 }),
     })
 
-    await assert.rejects(sessions.openPullRequest(session, prInput), { statusCode: 500, message: "The remote rejected the push." })
+    await assert.rejects(sessions.git.pullRequests.open(session, prInput), { statusCode: 500, message: "The remote rejected the push." })
 
     assert.equal(pushes.length, 1)
     assert.equal(creates.length, 0)
@@ -272,7 +272,7 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
     const { sessions, session, pushes, creates, tracked, store } = await world(t, { create: () => new Response(null, { status: 503 }) })
 
     // An upstream outage is reported as a gateway error, not with GitHub's own status.
-    await assert.rejects(sessions.openPullRequest(session, prInput), {
+    await assert.rejects(sessions.git.pullRequests.open(session, prInput), {
       statusCode: 502, reason: "github_api_error", message: "GitHub could not complete the pull request request. Try again shortly.",
     })
 
@@ -286,16 +286,16 @@ describe("opening a pull request from the session's Git panel (openPullRequest)"
     const { sessions, session, store, creates } = await world(t)
     t.mock.method(store, "upsertSessionPullRequest", async () => { throw new Error("database unavailable") })
 
-    assert.deepEqual(await sessions.openPullRequest(session, prInput), { url: PR_URL })
+    assert.deepEqual(await sessions.git.pullRequests.open(session, prInput), { url: PR_URL })
     assert.equal(creates.length, 1)
   })
 })
 
-describe("opening a pull request from a running turn (openPullRequestFromRun)", () => {
+describe("opening a pull request from a running turn (git.pullRequests.openFromRun)", () => {
   it("pushes with the run id, opens the pull request, tracks it and writes no session event", async t => {
     const { sessions, run, session, calls, pushes, creates, tracked, sessionEvents } = await world(t)
 
-    assert.deepEqual(await sessions.openPullRequestFromRun(run, prInput, [prInput.repository]), { url: PR_URL })
+    assert.deepEqual(await sessions.git.pullRequests.openFromRun(run, prInput, [prInput.repository]), { url: PR_URL })
 
     assert.equal(pushes.length, 1)
     assert.deepEqual([pushes[0]!.runId, pushes[0]!.commit, pushes[0]!.branch], [run.id, SHA, prInput.branch])
@@ -308,13 +308,13 @@ describe("opening a pull request from a running turn (openPullRequestFromRun)", 
 
   it("matches the repository grant without regard to case", async t => {
     const { sessions, run } = await world(t)
-    assert.deepEqual(await sessions.openPullRequestFromRun(run, prInput, ["example/PROJECT"]), { url: PR_URL })
+    assert.deepEqual(await sessions.git.pullRequests.openFromRun(run, prInput, ["example/PROJECT"]), { url: PR_URL })
   })
 
   it("pushes to the pull request already open for the branch instead of creating a second one, and tracks that one", async t => {
     const { sessions, run, pushes, creates, tracked } = await world(t, { existing: [{ number: 99, base: { ref: "main" } }] })
 
-    assert.deepEqual(await sessions.openPullRequestFromRun(run, prInput), { url: "https://github.com/Example/project/pull/99" })
+    assert.deepEqual(await sessions.git.pullRequests.openFromRun(run, prInput), { url: "https://github.com/Example/project/pull/99" })
 
     assert.equal(pushes.length, 1)
     assert.equal(creates.length, 0)
@@ -326,7 +326,7 @@ describe("opening a pull request from a running turn (openPullRequestFromRun)", 
     const { sessions, newRun, creates, store, session } = await world(t, { run: { status: "completed", finishedAt: new Date().toISOString() } })
     const participantRun = await newRun({ id: "run-participant", initiatorUserId: PARTICIPANT, initiatorSource: "slack" })
 
-    assert.deepEqual(await sessions.openPullRequestFromRun(participantRun, prInput, [prInput.repository]), { url: PR_URL })
+    assert.deepEqual(await sessions.git.pullRequests.openFromRun(participantRun, prInput, [prInput.repository]), { url: PR_URL })
 
     assert.equal(creates.length, 1)
     assert.equal(creates[0]!.as, "app")
@@ -397,7 +397,7 @@ describe("opening a pull request from a running turn (openPullRequestFromRun)", 
     it(`refuses with ${expected.statusCode} ${expected.reason} before any push or GitHub call when ${name}`, async t => {
       const { sessions, run, calls, store, sessionEvents } = await world(t, options)
 
-      await assert.rejects(sessions.openPullRequestFromRun(run, { ...prInput, ...input }, scope), expected)
+      await assert.rejects(sessions.git.pullRequests.openFromRun(run, { ...prInput, ...input }, scope), expected)
 
       assert.deepEqual(calls, [])
       assert.deepEqual(await store.listSessionPullRequests(), [])
@@ -416,7 +416,7 @@ describe("opening a pull request from a running turn (openPullRequestFromRun)", 
     finished.store = store
     finished.runId = run.id
 
-    await assert.rejects(sessions.openPullRequestFromRun(run, prInput), {
+    await assert.rejects(sessions.git.pullRequests.openFromRun(run, prInput), {
       statusCode: 403, reason: "turn_inactive", message: "This turn is no longer active.",
     })
 
@@ -430,7 +430,7 @@ describe("opening a pull request from a running turn (openPullRequestFromRun)", 
       push: () => Response.json({ error: "The remote rejected the push." }, { status: 500 }),
     })
 
-    await assert.rejects(sessions.openPullRequestFromRun(run, prInput), { statusCode: 500, message: "The remote rejected the push." })
+    await assert.rejects(sessions.git.pullRequests.openFromRun(run, prInput), { statusCode: 500, message: "The remote rejected the push." })
     assert.equal(creates.length, 0)
     assert.equal(await tracked(), null)
   })
@@ -439,7 +439,7 @@ describe("opening a pull request from a running turn (openPullRequestFromRun)", 
     const { sessions, run, store } = await world(t)
     t.mock.method(store, "upsertSessionPullRequest", async () => { throw new Error("database unavailable") })
 
-    assert.deepEqual(await sessions.openPullRequestFromRun(run, prInput), { url: PR_URL })
+    assert.deepEqual(await sessions.git.pullRequests.openFromRun(run, prInput), { url: PR_URL })
   })
 })
 
@@ -461,7 +461,7 @@ describe("handing a pull request to the original requester", () => {
   it("asks for approval with one status event and a notice, without pushing or calling GitHub", async t => {
     const { sessions, participantRun, session, notices, calls, sessionEvents, store } = await participantTurn(t)
 
-    const first = await sessions.openPullRequestFromRun(participantRun, handoffInput, [prInput.repository])
+    const first = await sessions.git.pullRequests.openFromRun(participantRun, handoffInput, [prInput.repository])
 
     assert.ok("actionId" in first)
     assert.deepEqual(first, { code: "credential_handoff_required", actionId: first.actionId })
@@ -474,7 +474,7 @@ describe("handing a pull request to the original requester", () => {
     ])
 
     // Asking again returns the same action, repeats the notice and does not repeat the event.
-    assert.deepEqual(await sessions.openPullRequestFromRun(participantRun, handoffInput, [prInput.repository]), first)
+    assert.deepEqual(await sessions.git.pullRequests.openFromRun(participantRun, handoffInput, [prInput.repository]), first)
     assert.equal(notices.length, 2)
     assert.equal((await sessionEvents()).length, 1)
 
@@ -485,7 +485,7 @@ describe("handing a pull request to the original requester", () => {
   it("requires an explicit base branch before asking for approval", async t => {
     const { sessions, participantRun, notices, calls, sessionEvents } = await participantTurn(t)
 
-    await assert.rejects(sessions.openPullRequestFromRun(participantRun, { ...prInput, asOriginalRequester: true }, [prInput.repository]), {
+    await assert.rejects(sessions.git.pullRequests.openFromRun(participantRun, { ...prInput, asOriginalRequester: true }, [prInput.repository]), {
       statusCode: 422, reason: "handoff_missing_base_branch", message: "Specify the exact base branch before requesting a handoff.",
     })
     assert.deepEqual([notices, calls, await sessionEvents()], [[], [], []])
@@ -495,14 +495,14 @@ describe("handing a pull request to the original requester", () => {
     const { sessions, run, creates, sessionEvents } = await world(t)
     sessions.notifyCredentialHandoff = async () => assert.fail("no handoff is needed")
 
-    assert.deepEqual(await sessions.openPullRequestFromRun(run, handoffInput, [prInput.repository]), { url: PR_URL })
+    assert.deepEqual(await sessions.git.pullRequests.openFromRun(run, handoffInput, [prInput.repository]), { url: PR_URL })
     assert.equal(creates.length, 1)
     assert.deepEqual(await sessionEvents(), [])
   })
 
   it("opens the approved request once, as the original requester, when they approve it in a fresh turn", async t => {
     const { sessions, store, session, participantRun, newRun, pushes, creates, tracked } = await participantTurn(t)
-    const pending = await sessions.openPullRequestFromRun(participantRun, handoffInput, [prInput.repository])
+    const pending = await sessions.git.pullRequests.openFromRun(participantRun, handoffInput, [prInput.repository])
     assert.ok("actionId" in pending)
     await store.updateRun(participantRun.id, { status: "completed", finishedAt: new Date().toISOString() })
 
@@ -510,7 +510,7 @@ describe("handing a pull request to the original requester", () => {
     await store.appendEvent(session.id, approvalRun.id, "user_message", { userId: OWNER, text: `approve pr ${pending.actionId}` })
     const approved = { ...prInput, baseBranch: "main", handoffId: pending.actionId }
 
-    assert.deepEqual(await sessions.openPullRequestFromRun(approvalRun, approved, [prInput.repository]), { url: PR_URL })
+    assert.deepEqual(await sessions.git.pullRequests.openFromRun(approvalRun, approved, [prInput.repository]), { url: PR_URL })
 
     assert.equal(pushes.length, 1)
     assert.equal(pushes[0]!.runId, approvalRun.id)
@@ -519,7 +519,7 @@ describe("handing a pull request to the original requester", () => {
     assert.equal((await tracked())?.sessionId, session.id)
 
     // The approval is single use.
-    await assert.rejects(sessions.openPullRequestFromRun(approvalRun, approved, [prInput.repository]), {
+    await assert.rejects(sessions.git.pullRequests.openFromRun(approvalRun, approved, [prInput.repository]), {
       statusCode: 403, reason: "handoff_invalid", message: "This handoff is invalid, expired, or already used.",
     })
     assert.equal(creates.length, 1)
@@ -535,7 +535,7 @@ describe("the merged pull request callback (onPullRequestMerged)", () => {
 
   async function opened(t: TestContext) {
     const created = await world(t)
-    await created.sessions.openPullRequest(created.session, prInput)
+    await created.sessions.git.pullRequests.open(created.session, prInput)
     const merges: SessionPullRequest[] = []
     created.sessions.onPullRequestMerged = async pr => { merges.push(pr) }
     return { ...created, merges, deliver: (payload: Record<string, unknown>, id: string) => created.sessions.pullRequestEvents.handleWebhook("pull_request", payload, id) }
