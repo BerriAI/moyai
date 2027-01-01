@@ -119,6 +119,13 @@ export interface ModelItem {
   isAutoRouter?: boolean
 }
 
+export interface SpeechSettingsView {
+  talkModel: string | null
+  dictationModel: string | null
+  /** The models used while a field is blank. Null when the gateway lists none. */
+  found: { talk: string | null; dictation: string | null }
+}
+
 export interface TelemetrySettingsView {
   enabled: boolean
   /** False when this server can't run the daily heartbeat (no DATABASE_URL). */
@@ -442,6 +449,10 @@ export const api = {
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
+  speech: () => req<{ talk: boolean; dictation: boolean }>("/api/speech"),
+  speechSettings: () => req<SpeechSettingsView>("/api/admin/settings/speech"),
+  saveSpeechSettings: (body: { talkModel: string | null; dictationModel: string | null }) =>
+    req<SpeechSettingsView>("/api/admin/settings/speech", { method: "PUT", body: JSON.stringify(body) }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setSessionPinned: (id: string, pinned: boolean) =>
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ pinned }) }),

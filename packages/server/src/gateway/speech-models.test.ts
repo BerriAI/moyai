@@ -40,7 +40,7 @@ async function gateway(t: TestContext, { models = 200, mint = 200 } = {}) {
     MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", LITELLM_API_KEY: "deployment-key",
     LITELLM_API_BASE: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
   })
-  return { litellm: new LiteLLMGateway(config), seen }
+  return { litellm: new LiteLLMGateway(config), seen, config }
 }
 
 it("finds the speech models once and asks again after a failure", async t => {
@@ -54,6 +54,18 @@ it("finds the speech models once and asks again after a failure", async t => {
   assert.equal(failing.seen.length, 1)
   await failing.litellm.speechModels("user")
   assert.equal(failing.seen.length, 2)
+})
+
+it("asks again when the gateway key is replaced, which keeps the connection's revision", async t => {
+  const { config, seen } = await gateway(t)
+  const connection = { url: config.litellmApiUrl, token: "deployment-key", revision: "1" }
+  const litellm = new LiteLLMGateway(config, undefined, { current: async () => connection } as unknown as ConstructorParameters<typeof LiteLLMGateway>[2])
+  await litellm.speechModels("user")
+  await litellm.speechModels("user")
+  assert.equal(seen.length, 1)
+  connection.token = "another-key"
+  await litellm.speechModels("user")
+  assert.equal(seen.length, 2)
 })
 
 it("opens a call with a secret minted by the deployment key, and only that secret", async t => {
