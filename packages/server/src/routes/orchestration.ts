@@ -923,8 +923,9 @@ export function registerOrchestration(
         prompt: z.string().trim().min(1).describe("Message or steering direction to send."),
         steerIfRunning: z.boolean().optional().describe("Attempt live mid-turn steering when running (default true)."),
         operationKey: z.string().trim().min(1).max(200).optional().describe("Optional idempotency key."),
+        allowWithoutOwnerAccess: z.boolean().optional().describe("Start the turn even when it would run without the owner's access. Set it only after send_message refused for that reason and the work needs none of the owner's tools."),
       },
-    }, async ({ sessionId, prompt, steerIfRunning = true, operationKey }) => {
+    }, async ({ sessionId, prompt, steerIfRunning = true, operationKey, allowWithoutOwnerAccess = false }) => {
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot send a message to the calling session itself." }, "orchestration.invalid_target")
       }
@@ -974,6 +975,19 @@ export function registerOrchestration(
               run: { id: steered.activeRun.id, status: steered.activeRun.status },
             })
           }
+        }
+        // The owner's own turn can do this work itself or send it by a route
+        // that keeps the owner's access, so a turn that would start without
+        // it is refused here, before anything is queued. The boundary stays:
+        // automation runs, tasks and other sessions' children get no access.
+        if (reportToParent.ownerTurn === true && !inSubtree && !ownerMessage && !target.botId && !allowWithoutOwnerAccess) {
+          return textResult({
+            error: `Not started. A turn in this session would run without the owner's access, so it would have no ${ownerTools(target)}${target.unpersonalized ? "" : ", and no connectors"}. `
+              + `Access passes only to the owner's own chats and to sessions created under this one, and this session is ${target.automationId ? "an automation run" : target.parentSessionId ? "a child of another session" : "a task session"}.`,
+            message: "If the work needs those tools, "
+              + (target.parentSessionId ? `send the request to its parent session ${target.parentSessionId}, which can pass the owner's access on to it, or ` : "")
+              + "ask the owner to message that session directly. To send work that needs none of them, call send_message again with allowWithoutOwnerAccess: true.",
+          }, "orchestration.scope_denied")
         }
         const started = await orchestrator.startWebTurn({
           sessionId: target.id,
