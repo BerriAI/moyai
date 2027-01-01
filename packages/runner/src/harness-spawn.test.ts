@@ -34,8 +34,21 @@ it("adds only a harness's own variables to the environment every harness gets", 
   assert.deepEqual(JSON.parse(spawned("codex-acp", { moyaiGateway: true, model: "anthropic/claude-fable-5" }).CODEX_CONFIG!), {
     model_context_window: 200_000, model_auto_compact_token_limit: 170_000,
   })
-  assert.equal(JSON.parse(spawned("opencode").OPENCODE_CONFIG_CONTENT!).model, "moyai/gpt-5.4")
-  assert.deepEqual(spawned("opencode", { overrides: { OPENCODE_CONFIG_CONTENT: "{}" } }), { BASE: "1" })
+})
+
+it("gives OpenCode a generated config unless the turn or the runner supplies one", () => {
+  // A config in the developer's own environment counts as supplied, so it is set aside here.
+  const own = process.env.OPENCODE_CONFIG_CONTENT
+  delete process.env.OPENCODE_CONFIG_CONTENT
+  try {
+    assert.equal(JSON.parse(spawned("opencode").OPENCODE_CONFIG_CONTENT!).model, "moyai/gpt-5.4")
+    assert.deepEqual(spawned("opencode", { overrides: { OPENCODE_CONFIG_CONTENT: "{}" } }), { BASE: "1" })
+    process.env.OPENCODE_CONFIG_CONTENT = "{}"
+    assert.deepEqual(spawned("opencode"), { BASE: "1" })
+  } finally {
+    if (own === undefined) delete process.env.OPENCODE_CONFIG_CONTENT
+    else process.env.OPENCODE_CONFIG_CONTENT = own
+  }
 })
 
 it("leaves a command that is not a harness exactly as it was given", () => {
