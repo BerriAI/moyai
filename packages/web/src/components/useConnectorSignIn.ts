@@ -6,6 +6,9 @@ export const CONNECTOR_CHANNEL = "moyai-connector"
 
 export const connectorStartPath = (id: string) => `/api/integrations/connectors/${encodeURIComponent(id)}/oauth/start`
 
+/** The start path for the sign-in window, marked so the result page knows it may close that window. */
+const signInWindowPath = (id: string) => `${connectorStartPath(id)}?popup=1`
+
 /** Servers this person can sign in to from Moyai itself, without opening the gateway. */
 export const canSignInHere = (server: Pick<GatewayMcpServer, "authStatus" | "needsOAuthClient" | "byok">) =>
   Boolean(server.authStatus && server.authStatus !== "connected" && !server.needsOAuthClient && !server.byok)
@@ -67,6 +70,9 @@ export function useConnectorSignIn(settled: (serverId: string, waiting: boolean)
   const start = React.useCallback((serverId: string) => {
     if (popup.current && !popup.current.closed) {
       if (pendingId.current === serverId) {
+        // Start over in the same window. It may be sitting on an error page that says to retry from here;
+        // on the provider's origin the browser refuses the navigation and the window is only brought forward.
+        try { popup.current.location.href = signInWindowPath(serverId) } catch { /* not ours to navigate */ }
         popup.current.focus()
         return true
       }
@@ -80,7 +86,7 @@ export function useConnectorSignIn(settled: (serverId: string, waiting: boolean)
     if (!opened) return false
     // The provider's pages must not be able to navigate this tab. We keep our handle to close the window.
     opened.opener = null
-    opened.location.href = connectorStartPath(serverId)
+    opened.location.href = signInWindowPath(serverId)
     popup.current = opened
     pendingId.current = serverId
     started.current.add(serverId)

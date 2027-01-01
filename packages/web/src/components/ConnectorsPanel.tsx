@@ -84,9 +84,10 @@ export function ConnectorsPanel({
   // The reloaded status says whether it worked; the window's own report can be missed. Wait on the list
   // itself, not on one reload: a focus change can start a newer reload that replaces it.
   const [signedIn, setSignedIn] = React.useState<string[]>([])
-  const signIn = useConnectorSignIn(serverId => {
+  const signIn = useConnectorSignIn((serverId, waiting) => {
     // Close that connector's details, but leave an open edit or setup form and its unsaved changes alone.
-    if (!dialog) setSelectedId(current => current === serverId ? null : current)
+    // A late report finds the person somewhere else, so it closes nothing.
+    if (waiting && !dialog) setSelectedId(current => current === serverId ? null : current)
     setSignedIn(ids => ids.includes(serverId) ? ids : [...ids, serverId])
     void refreshTools()
   })
