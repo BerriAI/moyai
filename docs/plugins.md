@@ -99,4 +99,6 @@ At start the server loads each installed plugin in install order. A plugin is **
 
 A loaded plugin shows `"status": "loaded"`. `"load": null` means this commit of the plugin was installed after this server started and has not been loaded yet. That includes a plugin whose pin was moved by installing it again.
 
+The server fetches a plugin by its pinned commit ID. GitHub and GitLab serve any reachable commit that way. On a Git host that does not, a plugin is skipped once its branch has moved past the pinned commit; install it again to pin the new commit.
+
 If a plugin enforces a rule you depend on, check its load status after every restart and upgrade. A skipped plugin means the server is running without that rule.
