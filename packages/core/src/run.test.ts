@@ -1,6 +1,8 @@
 import { it } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, readFileSync, realpathSync } from "node:fs"
+import { spawn } from "node:child_process"
+import { once } from "node:events"
+import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -168,6 +170,50 @@ it("reports a harness that died even when a worker it left behind holds its pipe
   await assert.rejects(collect(moyai.run({ harness: "crashed", model: "m", prompt: "p", workspace }).events), /Harness 'crashed' exited with code 3/)
 
   await waitForExit(JSON.parse(readFileSync(pids, "utf8")) as number)
+})
+
+it("finishes a turn whose harness exited while a slow reader was still behind", async () => {
+  // Writes the whole turn and exits at once. It all fits in the pipe and the queue, so the process is gone before the reader catches up.
+  const quick = `
+    const send = message => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n")
+    require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+      const { id, method } = JSON.parse(line)
+      if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: {} } })
+      else if (method === "session/new") send({ id, result: { sessionId: "s" } })
+      else if (method !== "session/prompt") send({ id, error: { code: -32601, message: "Method not found" } })
+      else {
+        for (let index = 0; index < 1800; index++) send({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "chunk-" + index } } } })
+        send({ id, result: { stopReason: "end_turn" } })
+        process.stdout.end(() => process.exit(0))
+      }
+    })`
+  const moyai = new Moyai(gateway).harness({ id: "quick", launch: { executable: process.execPath, args: ["-e", quick] } })
+
+  let count = 0
+  for await (const event of moyai.run({ harness: "quick", model: "m", prompt: "p", workspace }).events) {
+    if (count++ === 0) await delay(2500)
+    if (event.type === "done") assert.equal(count, 1801)
+  }
+  assert.equal(count, 1801)
+})
+
+it("stops the harness when the process running the turn is interrupted", async () => {
+  const pidFile = join(workspace, "interrupted.pid")
+  const hanging = `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`
+  const script = `
+    const { Moyai } = await import(${JSON.stringify(new URL("./index.ts", import.meta.url).href)})
+    const moyai = new Moyai({ gateway: "http://gateway.test", apiKey: "k" }).harness({ id: "hanging", launch: { executable: process.execPath, args: ["-e", ${JSON.stringify(hanging)}] } })
+    for await (const event of moyai.run({ harness: "hanging", model: "m", prompt: "p", workspace: ${JSON.stringify(workspace)} }).events) {}`
+  const runner = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", script], { stdio: "ignore" })
+  for (let attempt = 0; !existsSync(pidFile) || readFileSync(pidFile, "utf8") === ""; attempt++) {
+    assert.ok(attempt < 400, "the harness never started")
+    await delay(25)
+  }
+
+  runner.kill("SIGINT")
+
+  assert.deepEqual((await once(runner, "exit")).slice(0, 2), [null, "SIGINT"])
+  await waitForExit(Number(readFileSync(pidFile, "utf8")))
 })
 
 it("throws for a harness that was never added, and for an instance that points at a server", () => {

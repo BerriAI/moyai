@@ -90,3 +90,32 @@ it("removes its temporary files on close", () => {
   assert.equal(existsSync(dir), false)
   assert.deepEqual(fake.requests(), [])
 })
+
+it("restores a session in a new process and plays the next turn there", async () => {
+  const fake = fakeHarness({ turns: [{ steps: ["first"] }, { steps: ["second"] }] })
+  await prompt(fake, "one")
+
+  const child = spawn(fake.launch.executable, fake.launch.args, { stdio: ["pipe", "pipe", "inherit"] })
+  const updates: SessionUpdate[] = []
+  const connection = client({ name: "test" })
+    .onNotification(methods.client.session.update, ({ params }) => { updates.push(params.update) })
+    .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
+  try {
+    const { agentCapabilities } = await connection.agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} })
+    assert.equal(agentCapabilities?.loadSession, true)
+    await connection.agent.request(methods.agent.session.load, { sessionId: "fake-session", cwd: process.cwd(), mcpServers: [] })
+    await connection.agent.request(methods.agent.session.prompt, { sessionId: "fake-session", prompt: [{ type: "text", text: "two" }] })
+  } finally {
+    connection.close()
+    child.kill()
+  }
+
+  assert.deepEqual(updates, [text("second")])
+  assert.equal(fake.requests().some(request => request.method === "session/load"), true)
+})
+
+it("keeps one exit listener however many fakes are opened and closed", () => {
+  const before = process.listenerCount("exit")
+  for (let count = 0; count < 20; count++) fakeHarness({ turns: [] }).close()
+  assert.ok(process.listenerCount("exit") <= before + 1)
+})
