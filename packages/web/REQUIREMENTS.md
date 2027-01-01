@@ -8,6 +8,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Sessions group by day (Today, Yesterday, then dates), newest first within a group.
 - A row's time is the last user message time, falling back to creation time; background activity must not reorder history.
 - Child sessions nest under their listed parent; orphaned children stay top-level. Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
+- A child group starts collapsed behind a toggle that counts its sessions and says how many are working, need the user or are blocked. It opens when the user toggles it or opens a session inside it, and never on its own because work inside changed state.
 - Within each section and project, two or more runs of one automation collect in a group headed by the automation's name, placed where its newest run sits. Groups start closed in Recent, Archive and projects, and open under Pinned, Needs you and Working; opening one of its sessions opens the group. Search results are not grouped.
 - The Archive group starts closed and shows its count. Its rows are drawn only once it is opened.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.

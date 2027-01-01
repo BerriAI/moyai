@@ -574,14 +574,13 @@ export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, i
 /** The rows a list draws before the rest: more than a screen shows. */
 const FIRST_ROWS = 20
 
-/** Small families stay expanded; larger ones start collapsed unless the open session is inside. */
-const AUTO_OPEN_CHILDREN = 3
 /** Long child lists render in pages so hundreds of children don't flood the sidebar. */
 const CHILD_PAGE = 20
 
-/** Whether a family shows its rows: an explicit user choice wins; blocked work always surfaces, however big the family. */
-export function familyOpen(choice: boolean | undefined, active: boolean, working: number, blocked: number, size: number) {
-  return choice ?? (active || blocked > 0 || (working > 0 && size <= AUTO_OPEN_CHILDREN))
+/** Whether a family shows its rows: an explicit user choice wins; otherwise it stays collapsed unless the open
+    session is inside. Live and blocked work shows in the toggle summary and the family's group, not by unfolding. */
+export function familyOpen(choice: boolean | undefined, active: boolean) {
+  return choice ?? active
 }
 
 function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: Actions & {
@@ -589,21 +588,22 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
   /** User toggle choices, held by the list so they survive the family moving between groups. */
   openChoices?: React.MutableRefObject<Map<string, boolean>>
 }) {
-  const now = useMinuteClock() // The toggle summary and auto-expansion follow each row's live state.
+  const now = useMinuteClock() // The toggle summary follows each row's live state.
   const [, rerender] = React.useReducer((n: number) => n + 1, 0)
   const localChoices = React.useRef(new Map<string, boolean>())
   const choices = openChoices ?? localChoices
   const unseen = React.useContext(UnseenSessions)
   const active = rows.some(row => row.session.id === rowProps.selected)
-  // Finished and idle families tuck away so a big fan-out doesn't flood the list;
-  // a small family with live or blocked work stays visible, expanding when the work turns live later.
+  // Families start tucked away so a fan-out doesn't flood the list; the toggle says what is inside.
   const tones = rows.map(row => rowState(row.session, row.sent, now).tone)
   const working = tones.filter(tone => tone === "working").length
   const blocked = tones.filter(tone => tone === "attention" || tone === "failed").length
   const asking = rows.filter(row => needsYou(row.session)).length
-  const open = familyOpen(choices.current.get(parent.session.id), active, working, blocked, rows.length)
+  // Approvals, failures and blocked goals are stuck without counting as "needs you", so the summary names them apart.
+  const stuck = rows.filter((row, index) => (tones[index] === "attention" || tones[index] === "failed") && !needsYou(row.session)).length
+  const open = familyOpen(choices.current.get(parent.session.id), active)
   React.useEffect(() => {
-    // Auto-expansion sticks: a family never collapses itself when its work goes quiet, only on the user's toggle.
+    // Auto-expansion sticks: a family never collapses itself when the user opens another session, only on their toggle.
     if (open && choices.current.get(parent.session.id) === undefined) choices.current.set(parent.session.id, true)
   }, [open, parent.session.id])
   // Blocked rows lead so the one child that is stuck is never buried pages deep in a big fan-out.
@@ -625,6 +625,7 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
   const label = `${rows.length} ${kind} session${rows.length === 1 ? "" : "s"}`
     + (kind === "related" ? " · linked PRs" : "")
     + (working ? ` · ${working} working` : "") + (asking ? ` · ${asking} need${asking === 1 ? "s" : ""} you` : "")
+    + (stuck ? ` · ${stuck} blocked` : "")
   return <div className="session-children" role="group" aria-label={`${kind === "related" ? "Related" : "Child"} sessions of ${parent.session.title}`}>
     <button className="session-children-toggle" aria-expanded={open}
       onClick={() => { choices.current.set(parent.session.id, !open); rerender() }}>
