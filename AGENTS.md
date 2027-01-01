@@ -7,3 +7,7 @@ Always read [VISION.md](VISION.md) before designing or reviewing a change. If a 
 - Install dev dependencies with `npm ci --include=dev` from the repository root.
 - Run `npm run typecheck` at the root, or `npm run typecheck -w @moyai/<workspace>` for a single workspace. Use these scripts rather than raw `tsc --noEmit`: consumers resolve workspace packages through their generated `dist` declarations.
 - Put tests that launch a built app in `e2e/` and run them with `npm run test:e2e`. Keep `npm test` working without a build of the app.
+
+# Product surfaces to keep
+
+- **Settings → Usage** is Moyai's own usage analytics dashboard (`UsageAnalyticsPanel`, `/api/analytics/usage`). Do not remove it or swap it for a link to the gateway. It was removed once in #1813 and restored at the owner's request. Add to it instead.

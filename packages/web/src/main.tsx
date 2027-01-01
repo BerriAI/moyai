@@ -1236,6 +1236,10 @@ function App({ account, onAccountChange }: {
               models={models} modelsError={modelError} modelLoadFailed={modelLoadFailed}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
+              onOpenSession={(id) => {
+                navigateSession(id)
+                void refreshSessions().catch(() => {})
+              }}
               onSpeechChange={() => setSpeechRevision(revision => revision + 1)}
               onGatewayChange={settings => {
                 setSpeechRevision(revision => revision + 1)
