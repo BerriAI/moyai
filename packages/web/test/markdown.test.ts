@@ -218,6 +218,7 @@ test("the parts of a streaming reply lay out as one block list", () => {
   assert.match(css, /\.markdown-stream \{ display: flow-root; white-space: normal; \}/)
   // Each part's first block would otherwise lose the space above it, as the reply's first block does.
   assert.match(css, /\.markdown-stream > \.markdown ~ \.markdown > :first-child \{ margin-top: \.8em; \}/)
+})
 
 test("the parser warms up one short sample per idle step, and not while the reader is interacting", () => {
   const waiting: Array<() => void> = []
