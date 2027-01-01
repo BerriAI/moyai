@@ -494,7 +494,7 @@ interface EventWatchState {
 interface SessionListWatcher {
   closed: boolean
   lastSentJson: string | null
-  receive: (sessions: Session[]) => void
+  receive: (sessions: Session[], rest: string) => void
   onError: (error: unknown) => void
 }
 
@@ -679,7 +679,7 @@ export class SessionOrchestrator {
   // same user share one watcher and one DB read per notification burst.
   watchSessions(
     userId: string,
-    receive: (sessions: Session[]) => void,
+    receive: (sessions: Session[], rest: string) => void,
     onError: (error: unknown) => void,
   ): () => void {
     const state = this.getSessionWatch(userId)
@@ -793,11 +793,12 @@ export class SessionOrchestrator {
         // The list keeps streaming if they cannot be read.
         const wakes = (await Promise.resolve().then(() => this.store.sessionWakes({ userId: state.userId })).catch(() => []))
           .map(wake => [wake.id, wake.dueAt])
-        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals,
-          joined.map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt]), wakes])
+        const joinedRows = joined.map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt])
+        const rest = JSON.stringify([await this.store.listFolders(state.userId), goals, joinedRows, wakes])
+        const json = JSON.stringify(sessions) + rest
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
-          this.deliverSessionsToWatcher(state, watcher, sessions, json)
+          this.deliverSessionsToWatcher(state, watcher, sessions, json, rest)
         }
       }
     } catch (error) {
@@ -817,11 +818,10 @@ export class SessionOrchestrator {
   private deliverSessionsToWatcher(
     state: SessionListWatchState,
     watcher: SessionListWatcher,
-    sessions: Session[],
-    json: string,
+    sessions: Session[], json: string, rest: string,
   ): void {
     try {
-      watcher.receive(sessions)
+      watcher.receive(sessions, rest)
       watcher.lastSentJson = json
     } catch (error) {
       this.failSessionWatcher(state, watcher, error)
