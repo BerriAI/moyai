@@ -310,6 +310,8 @@ test("interactive web follow-up injects into a running turn without a source che
 
 test("a follow-up that a before hook blocks or changes is not steered into the running turn", async t => {
   const { store, run, send } = await webFixture()
+  // The running turn came from a schedule; the follow-up is typed in the web app.
+  await store.updateRun(run.id, { initiatorSource: "automation" })
   const sent: string[] = []
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     sent.push(JSON.parse(String(init.body)).text)
@@ -322,6 +324,7 @@ test("a follow-up that a before hook blocks or changes is not steered into the r
     if (payload.prompt.includes("secret")) throw new Error("prompts may not mention secrets")
     if (payload.prompt.includes("prod")) return { ...payload, prompt: payload.prompt.replace("prod", "staging") }
     if (payload.prompt.includes("friday")) return { ...payload, instructions: ["Deploys are frozen on Fridays."] }
+    if (payload.source !== "web") throw new Error("only people may deploy")
   })
   const steerWith = (prompt: string) => send({ turnHooks, prompt, message: { text: prompt }, operationKey: prompt })
 

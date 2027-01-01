@@ -93,6 +93,21 @@ test("a before hook that throws, times out or leaves no prompt fails the turn be
   assert.equal(turns.length, 1)
 })
 
+test("a turn with hooks set takes no direct steering from another session's agent", async t => {
+  const { sessions, session, store, turns } = await fixture(t)
+  const start = async (prompt: string) => {
+    const { run } = await sessions.startTurn({
+      sessionId: session.id, userId: session.userId, teamId: session.teamId, prompt, initiator: { source: "web", userId: session.userId },
+    })
+    for (let i = 0; i < 200 && !(await store.getRun(run.id))?.finishedAt; i++) await delay(5)
+  }
+  await start("without hooks")
+  sessions.turnHooks = new HookRunner()
+  await start("with hooks")
+  // That steering goes from sandbox to sandbox, where no before hook can see it, so the runner is given no token to accept it.
+  assert.deepEqual(turns.map(turn => typeof turn.acpPeerToken), ["string", "undefined"])
+})
+
 test("an after hook logs how each turn ended: completed, failed or interrupted", async t => {
   // Later prompts carry notes about earlier turns, so the runner answers by turn order.
   const replies = [{ type: "complete", text: "done" }, { type: "error", message: "harness crashed" }, { type: "interrupted" }]

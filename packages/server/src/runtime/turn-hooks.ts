@@ -66,11 +66,21 @@ async function contribute(hooks: TurnHooks, run: Run): Promise<TurnContribution>
  * Whether before("turn") hooks let this text join a running turn as it is. A steered message skips the request
  * build, so one that a hook blocks or changes is queued as a turn of its own, where the hooks apply in full.
  */
-export async function steerable(hooks: TurnHooks | undefined, run: Run, prompt: string): Promise<boolean> {
+export async function steerable(
+  hooks: TurnHooks | undefined, run: Run, followup: { prompt: string; source: string; userId: string },
+): Promise<boolean> {
   if (!hooks) return true
-  const result = await hooks.runBefore("turn", turnPayload({ ...run, prompt }))
+  const { prompt } = followup
+  // The hooks judge the follow-up as the turn it would be if queued: its own sender and source, not the running turn's.
+  const result = await hooks.runBefore("turn", { ...turnPayload(run), ...followup })
   return !result.blocked && result.payload?.prompt === prompt && !result.payload.instructions?.some(Boolean)
 }
+
+/**
+ * Whether another session's agent may steer this turn through the runner's ACP endpoint. That message goes from
+ * sandbox to sandbox and never reaches the server, so no before("turn") hook can see it. With hooks set it is off.
+ */
+export const peerSteeringAllowed = (hooks: TurnHooks | undefined) => !hooks
 
 /** Runs after("turn") hooks once the turn's end is saved. Fails open: the turn's outcome never depends on them. */
 export function afterTurn(hooks: TurnHooks | undefined, store: Store, run: Run, status: NonNullable<TurnPayload["result"]>["status"], text: string) {

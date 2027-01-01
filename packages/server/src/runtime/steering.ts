@@ -83,7 +83,8 @@ export async function steer(
     return undefined
   })
   if (!target) return previous ? "uncertain" : "pending"
-  if (!await steerable(input.turnHooks, active, prompt)) return previous ? "uncertain" : "pending"
+  const followup = { prompt, source: input.webFollowup ? "web" : message.source?.kind ?? "system", userId: input.initiatorUserId }
+  if (!await steerable(input.turnHooks, active, followup)) return previous ? "uncertain" : "pending"
   const inputFiles = message.source ? workspaceInputs(message.source, box) : undefined
   const attempt = { runId: active.id, digest: hash(inputFiles ? JSON.stringify([prompt, inputFiles]) : prompt) }
   let admitted = false
