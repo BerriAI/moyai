@@ -1,0 +1,59 @@
+import type { FastifyInstance } from "fastify"
+import { InstallMoyaiPluginInputSchema, type InstalledMoyaiPlugin } from "@moyai/shared"
+import type { AppConfig } from "../config.js"
+import { getRequestUser } from "../auth/auth.js"
+import type { PluginRegistry } from "../runtime/plugin-registry.js"
+
+function requireAdmin(user: ReturnType<typeof getRequestUser>): { ok: true; id: string } | { ok: false; status: number; error: string } {
+  if (!user) return { ok: false, status: 401, error: "Not authenticated" }
+  if (user.role !== "admin") return { ok: false, status: 403, error: "Only admins can manage Moyai plugins." }
+  return { ok: true, id: user.id }
+}
+
+// The server runs Fastify without a request logger, so these go to the process log like the other server events.
+function logChange(message: string, actor: string, plugin: InstalledMoyaiPlugin): void {
+  console.log(JSON.stringify({ message, actor, plugin: plugin.id, repoUrl: plugin.repoUrl, commitSha: plugin.commitSha }))
+}
+
+/** Admin-only: a Moyai plugin runs as server code, so only admins may see or change the list. */
+export function registerPluginRoutes(
+  app: FastifyInstance,
+  config: AppConfig,
+  plugins: PluginRegistry,
+  /** The installed records this process loaded from: the same ones its load reports describe. */
+  loadedAtStart: () => readonly InstalledMoyaiPlugin[],
+): void {
+  app.get("/api/admin/plugins", async (request, reply) => {
+    const auth = requireAdmin(getRequestUser(request, config))
+    if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
+    const installed = await plugins.list()
+    // `load` is null until the server restarts with this record installed. A report describes the
+    // repository, folder and commit that were loaded at start, so it is shown only for that same record.
+    const loaded = loadedAtStart()
+    return {
+      plugins: installed.map(plugin => {
+        const running = loaded.some(was =>
+          was.id === plugin.id && was.repoUrl === plugin.repoUrl && was.subpath === plugin.subpath && was.commitSha === plugin.commitSha)
+        return { ...plugin, load: running ? plugins.report(plugin.id) : null }
+      }),
+    }
+  })
+
+  app.post("/api/admin/plugins/install", async (request, reply) => {
+    const auth = requireAdmin(getRequestUser(request, config))
+    if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
+    const input = InstallMoyaiPluginInputSchema.parse(request.body ?? {})
+    const plugin = await plugins.install(input, auth.id)
+    logChange("Moyai plugin installed", auth.id, plugin)
+    return reply.status(201).send({ plugin, restartRequired: true })
+  })
+
+  app.delete<{ Params: { id: string } }>("/api/admin/plugins/:id", async (request, reply) => {
+    const auth = requireAdmin(getRequestUser(request, config))
+    if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
+    const removed = await plugins.remove(request.params.id)
+    if (removed) logChange("Moyai plugin removed", auth.id, removed)
+    const ok = removed !== null
+    return reply.status(ok ? 200 : 404).send({ ok, restartRequired: ok })
+  })
+}

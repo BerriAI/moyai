@@ -64,19 +64,20 @@ import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, m
 import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
-import { afterStartupList, runStartupFetches } from "./startup"
+import { afterStartupList, holdSessionList, runStartupFetches } from "./startup"
 import { followSessionList, keepPendingSessions, keepUnchanged, listRequestSettled, ownSessionIds, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, preloadChunk, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
-import { loadMarkdown } from "./components/LazyMarkdown"
+import { loadMarkdown, warmMarkdownIn } from "./components/LazyMarkdown"
 import { lazyChunk } from "./lazyChunk"
 import { installPressFeedback } from "./press"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 import { useLatestHandlers, withLatestHandlers } from "./latestHandlers"
 import { keepSame } from "./sameData"
 import { Menu } from "lucide-react"
-import { closeMobileMenu, openMobileMenu, useMobileMenu } from "./mobileMenu"
+import { closeMobileMenu, openMobileMenu, useMobileMenu, whenMobileMenuOpens } from "./mobileMenu"
+import { usePhone } from "./phone"
 import "./mobile.css"
 
 /** The workspace apps this account may configure: every app for Admin, otherwise those its role grants. */
@@ -184,6 +185,14 @@ function App({ account, onAccountChange }: {
   } | null>(null)
   const [approvalTarget, setApprovalTarget] = React.useState<{ sessionId: string | null; id: string }>()
   const activeSessionId = route.tab === "sessions" ? route.sessionId : retainedSessionId
+  // A phone that opens a session link shows the session, not the list, so the list waits for the session.
+  const phone = usePhone()
+  const [linkedSessionId] = React.useState(activeSessionId)
+  const [listHold] = React.useState(() => holdSessionList(phone && Boolean(linkedSessionId)))
+  React.useEffect(() => {
+    if (!phone || activeSessionId !== linkedSessionId || route.tab !== "sessions") listHold.release()
+  }, [phone, activeSessionId, linkedSessionId, route.tab, listHold])
+  React.useEffect(() => whenMobileMenuOpens(() => { listHold.release() }), [listHold])
   // Most visits open a session next, so Home fetches the transcript's code once it is idle instead of on the tap.
   React.useEffect(() => preloadTranscriptWhenIdle(), [])
   // A chosen session needs that code at once: it is requested alongside the session's events, not after they arrive.
@@ -265,6 +274,11 @@ function App({ account, onAccountChange }: {
   const [approvals, setApprovals] = React.useState<Approval[]>([])
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
+  // Requests for earlier history that wait until the session's loaded conversation is drawn.
+  const transcriptWaits = React.useRef(new Set<{ sessionId: string; run: () => void }>())
+  const transcriptDrawn = React.useCallback((sessionId: string) => {
+    for (const waiting of [...transcriptWaits.current]) if (waiting.sessionId === sessionId) waiting.run()
+  }, [])
   const slackSessions = useSlackSessions(sessions, activeSessionId)
   const slackSessionsRef = React.useRef(slackSessions)
   slackSessionsRef.current = slackSessions
@@ -572,7 +586,10 @@ function App({ account, onAccountChange }: {
         if (accountId && !sorted.length) setModelError(NO_MODELS)
       }),
     ])
-    const startupList = refreshSessions(() => !cancelled)
+    // Nothing is held once the first list has been asked for, so a later run of this effect asks at once.
+    const listAsked = listHold.released
+    // A page that went away while the list was held asks for nothing.
+    const startupList = listAsked.then(() => cancelled ? undefined : refreshSessions(() => !cancelled))
     void runStartupFetches(
       catalog,
       startupList,
@@ -625,18 +642,24 @@ function App({ account, onAccountChange }: {
       // A whole-list request that is still out goes first, so this one names its answer and costs a 304
       // unless the list changed, instead of a second download beside it. The next change waits for this one.
       refreshAll: async () => {
+        // A list still held for the session is asked for first, so this waits for that request like any other.
+        await listAsked
         await listRequestSettled(sessionListOut)
         syncSessionsFromStream()
         return sessionListOut.current
       },
-      refreshRows: (ids, wanted) => refreshSessionRows(api.listSessionRows, ids, {
+      refreshRows: (ids, wanted, also) => refreshSessionRows(api.listSessionRows, ids, {
         issued: recentSessionsGeneration, applied: lastAppliedSessionsGeneration, out: sessionListOut,
         has: id => ownSessions.current.has(id),
-      }, () => !cancelled && wanted(), rows => setSessions(previous => replaceSessionRows(previous, rows))),
+      }, () => !cancelled && wanted(), (rows, placed) => {
+        // A new session joins the rows the stream speaks for, and a removed one leaves them.
+        ownSessions.current = new Set([...ownSessions.current, ...placed.added].filter(id => !placed.removed.includes(id)))
+        setSessions(previous => replaceSessionRows(previous, rows, placed))
+      }, also),
     })
     const unsubscribeSessions = typeof EventSource === "undefined"
       ? undefined
-      : subscribeSessions(ids => void listChanged(ids), state => { sessionListLive.current = state === "open" })
+      : subscribeSessions((ids, also) => void listChanged(ids, also), state => { sessionListLive.current = state === "open" })
     return () => {
       cancelled = true
       onSessionsAppliedRef.current = null
@@ -644,7 +667,7 @@ function App({ account, onAccountChange }: {
       clearRetry()
       unsubscribeSessions?.()
     }
-  }, [refreshSessions, refreshHarnessCatalog, markHarnessCatalogFailed, accountId, gatewayRevision])
+  }, [refreshSessions, refreshHarnessCatalog, markHarnessCatalogFailed, accountId, gatewayRevision, listHold])
 
   React.useEffect(() => {
     appliedSessionRevision.current = ++sessionRefreshRef.current
@@ -714,7 +737,9 @@ function App({ account, onAccountChange }: {
       },
       // The list stream reports this person's own rows. A shared session's changes wake its owner's stream,
       // not this one, so for those, and without the stream, the whole list is loaded as before.
-      () => sessionListLive.current && ownSessions.current.has(activeSessionId) ? Promise.resolve() : refreshSessions().catch(() => {}),
+      // A list still held for the session is asked for as soon as the session is drawn, so not here as well.
+      () => listHold.holding() || (sessionListLive.current && ownSessions.current.has(activeSessionId))
+        ? Promise.resolve() : refreshSessions().catch(() => {}),
     ), () => cancelled)
 
     const initial = newSession.current
@@ -734,6 +759,15 @@ function App({ account, onAccountChange }: {
           await painted
           return detail
         })
+      },
+      getHistory: api.getSessionHistory,
+      whenDrawn: (callback) => {
+        // The transcript says when what is loaded is on screen. A session that shows none still gets its history, later.
+        const waiting = { sessionId: activeSessionId, run: () => { cancel(); callback() } }
+        const timer = setTimeout(waiting.run, 10_000)
+        const cancel = () => { clearTimeout(timer); transcriptWaits.current.delete(waiting) }
+        transcriptWaits.current.add(waiting)
+        return cancel
       },
       subscribe: subscribeSessionEvents,
       requestFrame: frames.request,
@@ -768,7 +802,12 @@ function App({ account, onAccountChange }: {
         })
       },
       onMissingRuns: () => { void syncSession() },
-      onTimeline: setTimeline,
+      onTimeline: (next) => {
+        listHold.release()
+        setTimeline(next)
+      },
+      // Rows above the ones on screen can wait for a keystroke or a touch.
+      onHistory: (next) => React.startTransition(() => setTimeline(next)),
       onEvent: (evt) => {
         changed(evt)
         if ((evt.kind === "approval_decision" || evt.kind === "approval_expired") && typeof evt.payload.approvalId === "string") {
@@ -821,6 +860,8 @@ function App({ account, onAccountChange }: {
       },
       onReconnect: () => { wasReconnecting = true },
       onError: (error) => {
+        // Letting a held list go asks for it, so it is not asked for a second time below.
+        const listAsked = listHold.release()
         if (error instanceof ApiError && (error.status === 403 || error.status === 404 || error.status === 410)) {
           setSessionError(error.message)
           navigateSession(null, { replace: true, pendingSkill: pendingSkillRef.current })
@@ -829,7 +870,7 @@ function App({ account, onAccountChange }: {
           // The error and its Retry take the place of a session shown early, as they do on a first visit.
           if (shownEarly) setActiveSession(current => current?.id === activeSessionId ? null : current)
         }
-        void refreshSessions().catch(() => {})
+        if (!listAsked) void refreshSessions().catch(() => {})
       },
     })
     transcriptRef.current = transcript
@@ -842,7 +883,7 @@ function App({ account, onAccountChange }: {
       if (activeSessionIdRef.current) transcriptCache.keep(activeSessionIdRef.current)
       transcript.close()
     }
-  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, sessionPrefetch, changed, accountId])
+  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, sessionPrefetch, changed, accountId, listHold])
 
   React.useEffect(() => {
     transcriptRef.current?.present(project)
@@ -1379,6 +1420,7 @@ function App({ account, onAccountChange }: {
               dismissApproval(approvalId)
             }}
             onGoalChange={goal => activeSessionId && handleGoalChange(activeSessionId, goal ?? null)}
+            onTranscriptDrawn={transcriptDrawn}
             onSendNow={queuesFollowUps && !activeSession?.sharedBy ? async (activeRunId, queuedRunId) => {
               if (!activeSessionId) return
               try {
@@ -1570,6 +1612,7 @@ const chunkReloadDeps: ChunkReloadDeps = {
   build: import.meta.url,
 }
 installChunkReloadHandlers(window, chunkReloadDeps)
+warmMarkdownIn(window)
 installPressFeedback(window)
 
 // Opening a Slack link over an existing home tab changes only the fragment.

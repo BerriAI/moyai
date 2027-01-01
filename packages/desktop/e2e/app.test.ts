@@ -111,7 +111,10 @@ test("signs in through the browser when an access proxy blocks the app", async t
 
   // The proxy session later expires under a page that is already open.
   await app.evaluate(({ session }, url) => session.defaultSession.cookies.remove(url, "CF_Authorization"), server.origin)
-  await page.evaluate(() => { void fetch("/api/sessions").catch(() => {}) })
+  // The request sends the window to the sign-in screen, which can end this call before it has answered.
+  await page.evaluate(() => { void fetch("/api/sessions").catch(() => {}) }).catch(error => {
+    if (!/Execution context was destroyed|navigat/i.test(String(error))) throw error
+  })
   await page.waitForSelector("text=Continue in browser")
 })
 

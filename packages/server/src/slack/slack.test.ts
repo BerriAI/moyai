@@ -27,6 +27,7 @@ import { slackCommandHelp, type SlackEffortCatalog, type SlackModelCatalog, type
 import { deliverSlackReply, formatSlackReply, respondToInteraction, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
 import { watchTurn } from "./turn-watch.js"
 import { SlackThreadEvents, threadMessage } from "./thread.js"
+import { goalStore } from "../plugins/goals/store.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -5999,6 +6000,12 @@ test("a channel participant can read the transcript but not the owner's local ha
     if (!path) assert.ok(view.events.some((event: { payload: { text?: string } }) => event.payload.text === text))
     assert.equal(Object.hasOwn(view, "localHandoffs"), false)
   }
+  // A participant reads a long conversation the way its owner does: the latest events, then the earlier ones.
+  const latest = (await guest("GET", "?tail=1")).json()
+  assert.deepEqual(latest.events.map((event: { payload: { text?: string } }) => event.payload.text), [text])
+  const earlier = await guest("GET", `/history?before=${latest.eventsAfter + 1}`)
+  assert.equal(earlier.statusCode, 200)
+  assert.deepEqual([...earlier.json().events, ...latest.events], (await owner("GET")).json().events)
   assert.equal((await guest("GET", downloadPath)).statusCode, 404)
 })
 
@@ -6013,6 +6020,7 @@ for (const [reason, change] of [
     await change(ctx)
     assert.equal((await ctx.guest("GET")).statusCode, 404)
     assert.equal((await ctx.guest("GET", "/events")).statusCode, 404)
+    assert.equal((await ctx.guest("GET", "/history?before=2")).statusCode, 404)
     assert.equal((await ctx.guest("POST", "/messages", { content: "hi" })).statusCode, 404)
     assert.equal(ctx.posts.length, 0)
   })
@@ -6508,7 +6516,7 @@ test("a slow Slack holds up neither this person's own sessions nor the finished 
   await settle()
   const before = received.length
   const shared = complete.sessions.find(session => session.sharedBy)!
-  t.mock.method(store, "listGoals", async () => [{ sessionId: shared.id, userId: user.id, updatedAt: "2026-12-22T00:00:00Z" }] as never)
+  t.mock.method(goalStore(store), "listGoals", async () => [{ sessionId: shared.id, userId: user.id, updatedAt: "2026-12-22T00:00:00Z" }] as never)
   store["notifyUserSessions"](teammate.id)
   await settle()
   assert.equal(received.length, before + 1)

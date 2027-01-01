@@ -157,8 +157,7 @@ it("gives the hook what earlier updates said about a tool call when the request 
     ],
   }])
   const seen: unknown[] = []
-  // Editing the input in place must not change what the second request shows.
-  moyai.before("tool", tool => { seen.push(structuredClone(tool)); (tool.input as { path: string }).path = "/" })
+  moyai.before("tool", tool => { seen.push(tool) })
 
   await collect(run("clean up"))
 
@@ -180,4 +179,50 @@ it("tells after hooks what was asked even when a before hook edits the turn in p
     harness: "fake", model: "test-model", workspace, prompt: "original",
     result: { status: "interrupted", text: "stopping" },
   }])
+})
+
+it("allows nothing once the turn is stopped, and tells a hook that is still deciding to give up", async () => {
+  const { fake, moyai, run } = setup([{ steps: ["working", asksPermission.steps![0]!, "unreachable"] }])
+  let deciding = () => {}
+  const started = new Promise<void>(resolve => { deciding = resolve })
+  let toldToStop = false
+  // Never answers by itself: it would allow the call, but only after the turn has gone.
+  moyai.before("tool", (_tool, { signal }) => new Promise<void>(resolve => {
+    signal.addEventListener("abort", () => { toldToStop = true; resolve() })
+    deciding()
+  }))
+
+  const began = Date.now()
+  for await (const event of run("go")) {
+    assert.equal(event.type, "update")
+    await started
+    break
+  }
+
+  assert.equal(toldToStop, true)
+  // Well inside the hook's 30 second timeout: the turn did not wait for it.
+  assert.ok(Date.now() - began < 10_000)
+  assert.deepEqual(answers(fake), [])
+})
+
+it("refuses a tool call a hook changed, because the harness would still run the original", async () => {
+  const { fake, moyai, run } = setup([asksPermission, asksPermission, asksPermission])
+  const seen: unknown[] = []
+  // First run: a new payload. Second: an edit in place. Third: no change.
+  let change: "replace" | "edit" | "none" = "replace"
+  moyai.before("tool", tool => {
+    if (change === "replace") return { ...tool, input: { command: "npm test -- --safe" } }
+    if (change === "edit") (tool.input as { command: string }).command = "npm test -- --safe"
+  })
+  moyai.before("tool", tool => { seen.push(structuredClone(tool.input)) })
+
+  await collect(run("one"))
+  change = "edit"
+  await collect(run("two"))
+  change = "none"
+  await collect(run("three"))
+
+  // The second hook checked the narrowed command twice, but that is not what would have run.
+  assert.deepEqual(seen, [{ command: "npm test -- --safe" }, { command: "npm test -- --safe" }, { command: "npm test" }])
+  assert.deepEqual(answers(fake), ["no", "no", "yes"])
 })

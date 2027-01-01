@@ -140,7 +140,7 @@ export declare class HookRunner<P extends HookPayloads = HookPayloads> {
     constructor(options?: HookRunnerOptions);
     before<K extends HookPoint>(point: K, fn: BeforeHook<P[K]>, options?: HookOptions): () => void;
     after<K extends HookPoint>(point: K, fn: AfterHook<P[K]>, options?: HookOptions): () => void;
-    runBefore<K extends HookPoint>(point: K, payload: P[K]): Promise<BeforeResult<P[K]>>;
+    runBefore<K extends HookPoint>(point: K, payload: P[K], signal?: AbortSignal): Promise<BeforeResult<P[K]>>;
     runAfter<K extends HookPoint>(point: K, payload: P[K]): Promise<void>;
 }
 

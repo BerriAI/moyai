@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process"
 import { Readable, Writable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
+import { isDeepStrictEqual } from "node:util"
 import {
   client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError,
   type RequestPermissionResponse, type SessionUpdate, type StopReason,
@@ -76,7 +77,13 @@ export async function* runTurn(
     if (instructions !== undefined && !(Array.isArray(instructions) && instructions.every(line => typeof line === "string"))) {
       throw new Error("Turn blocked by its hooks: instructions must be a list of strings")
     }
-    const allowTool = async (tool: ToolPayload) => hasToolPolicy() && !(await hooks.runBefore("tool", tool)).blocked
+    // Core cannot send a changed tool call back to the harness, so a hook that changes one has not
+    // approved what will run. That call is refused.
+    const allowTool = async (tool: ToolPayload, stop: AbortSignal) => {
+      if (!hasToolPolicy()) return false
+      const verdict = await hooks.runBefore("tool", structuredClone(tool), stop)
+      return !verdict.blocked && isDeepStrictEqual(verdict.payload, tool)
+    }
     const turn = { ...options, prompt: [...(instructions ?? []), prompt].filter(Boolean).join("\n\n") }
     for await (const event of harnessTurn(harness, turn, gateway, allowTool)) {
       if (event.type === "done") status = event.stopReason === "cancelled" ? "interrupted" : "completed"
@@ -111,7 +118,7 @@ function describe(error: unknown): Error {
  * `gateway` holds the variables that point the harness at the model gateway.
  */
 async function* harnessTurn(
-  harness: HarnessDefinition, options: RunOptions, gateway: Record<string, string>, allowTool: (tool: ToolPayload) => Promise<boolean>,
+  harness: HarnessDefinition, options: RunOptions, gateway: Record<string, string>, allowTool: (tool: ToolPayload, stop: AbortSignal) => Promise<boolean>,
 ): AsyncGenerator<RunEvent> {
   const child = spawn(harness.launch.executable, harness.launch.args, {
     cwd: options.workspace,
@@ -152,6 +159,8 @@ async function* harnessTurn(
   const queue: RunEvent[] = []
   let failure: Error | undefined
   let stopped = false
+  // Aborts when the turn stops, so a hook still deciding on a tool call is told to give up.
+  const stop = new AbortController()
   let wake = () => {}
   let drained = () => {}
   let held = false
@@ -207,7 +216,7 @@ async function* harnessTurn(
     .onRequest(methods.client.session.requestPermission, async ({ params }): Promise<RequestPermissionResponse> => {
       // The request may carry only the id of a call an earlier update described, so the hook gets both.
       // A turn that was stopped while the hooks were deciding allows nothing.
-      const allowed = await allowTool(describeTool(params.toolCall)) && !stopped
+      const allowed = await allowTool(describeTool(params.toolCall), stop.signal) && !stopped
       // One-time answers only: a remembered "always" would let later calls skip the hooks. Without one the request is cancelled.
       const option = params.options.find(candidate => candidate.kind === (allowed ? "allow_once" : "reject_once"))
       return { outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" } }
@@ -256,6 +265,7 @@ async function* harnessTurn(
     }
   } finally {
     stopped = true
+    stop.abort(new Error("The turn stopped"))
     drained()
     connection.close()
     try {

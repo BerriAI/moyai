@@ -252,6 +252,9 @@ export function startBacklogTask(sessionId: string, draft: NonNullable<Session["
   return api.sendMessage(sessionId, draft.content, modelId, draft.mentions, undefined, `board-start-${sessionId}`, reasoningEffort)
 }
 
+/** The events a conversation opens with. The earlier ones load after its latest messages are drawn. */
+const LATEST_EVENTS = 100
+
 export const api = {
   knowledge: (params: URLSearchParams, signal: AbortSignal) =>
     req<KnowledgeResult>("/api/knowledge?" + params, { signal }),
@@ -452,10 +455,14 @@ export const api = {
     sessionRowsServed = rows.partial === true
     return rows
   },
+  // A conversation opens on its latest events, enough to fill a few screens. `eventsAfter` is the cursor they
+  // start after: above 0 there is earlier history, which getSessionHistory reads a page at a time.
   getSession: (id: string, metadataOnly = false, signal?: AbortSignal) =>
-    req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
-      `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`, { signal },
+    req<{ session: Session; events: SessionEvent[]; eventsAfter?: number; runs: Run[]; approvals: Approval[] }>(
+      `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : `?tail=${LATEST_EVENTS}`}`, { signal },
     ),
+  getSessionHistory: (id: string, before: number, limit: number, signal?: AbortSignal) =>
+    req<{ events: SessionEvent[]; eventsAfter: number }>(`/api/sessions/${encodeURIComponent(id)}/history?before=${before}&limit=${limit}`, { signal }),
   sessionGit: async (id: string, signal?: AbortSignal) => {
     const load = async () => {
       const asked = ++checkoutReads
@@ -766,45 +773,153 @@ export const api = {
 
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed"
 
+// The server sends a heartbeat this often. Two missed in a row mean the connection is dead.
+const STREAM_HEARTBEAT_MS = 15_000
+const STREAM_SILENCE_MS = 2 * STREAM_HEARTBEAT_MS + 5_000
+// A page that was put aside is handed the frames it missed a moment after it returns, so silence is judged after that.
+const STREAM_SETTLE_MS = 1_500
+// A connection attempt still unanswered after this long is on a network that is not answering.
+const STREAM_CONNECT_MS = 10_000
+
+/**
+ * An EventSource that comes back as soon as the device can reach the server again. Left alone, the browser
+ * waits out its own three second timer after a drop and never retries a stream the server refused, so a phone
+ * that returns from the background or changes network shows stale work for seconds, or until a reload.
+ * `url` is read on every connection, so a stream with a cursor resumes after the last event it received.
+ */
+function followStream(
+  url: () => string,
+  onData: (data: string) => void,
+  onStateChange?: (state: StreamState) => void,
+): () => void {
+  let closedByCaller = false
+  let openedOnce = false
+  let dropped = false
+  let startedAt = 0
+  // When the server last proved the connection alive. Only a server that sends heartbeats can go quiet:
+  // `pings` says the server has sent one on some connection, `pinged` that it has on this one.
+  let heardAt = 0
+  let pings = false
+  let pinged = false
+  let watch: ReturnType<typeof setTimeout> | undefined
+  let settle: ReturnType<typeof setTimeout> | undefined
+  let es: EventSource
+  const connect = () => {
+    if (closedByCaller) return
+    const source = new EventSource(url())
+    es = source
+    dropped = false
+    pinged = false
+    startedAt = heardAt = Date.now()
+    source.onopen = () => {
+      if (closedByCaller || source !== es) return
+      openedOnce = true
+      dropped = false
+      heardAt = Date.now()
+      onStateChange?.("open")
+    }
+    source.addEventListener("ping", () => {
+      if (closedByCaller || source !== es) return
+      pings = pinged = true
+      heardAt = Date.now()
+      // Armed by the first heartbeat, so a server that sends none is never taken for a dead connection.
+      watchSilence()
+    })
+    source.onerror = () => {
+      if (closedByCaller || source !== es) return
+      dropped = true
+      if (source.readyState === EventSource.CLOSED) {
+        onStateChange?.("closed")
+      } else if (openedOnce || source.readyState === EventSource.CONNECTING) {
+        onStateChange?.("reconnecting")
+      }
+    }
+    source.onmessage = (msg) => {
+      if (closedByCaller || source !== es) return
+      heardAt = Date.now()
+      onData(msg.data)
+    }
+  }
+  const page = typeof window !== "undefined" && typeof window.addEventListener === "function" && window.document ? window : undefined
+  const hidden = () => page?.document.visibilityState === "hidden"
+  // A connection can die without an error, as when a phone changes network: the server then goes quiet.
+  const silent = () => pings && es.readyState === EventSource.OPEN && Date.now() - heardAt > STREAM_SILENCE_MS
+  const replace = () => {
+    clearTimeout(settle)
+    settle = undefined
+    es.close()
+    onStateChange?.("reconnecting")
+    connect()
+  }
+  // Silence alone is judged a moment later: the frames a page missed while it was put aside arrive first,
+  // and a connection they arrive on is alive.
+  const suspect = () => {
+    if (closedByCaller || hidden() || !silent() || settle !== undefined) return
+    settle = setTimeout(() => {
+      settle = undefined
+      if (closedByCaller || hidden() || !silent()) return
+      // A connection that never sent a heartbeat may be to a server that sends none. It is replaced this
+      // once, and the next one is not judged until it has sent one.
+      if (!pinged) pings = false
+      replace()
+    }, STREAM_SETTLE_MS)
+  }
+  // Looks again at the moment the silence would be too long, not on a fixed beat, so a dead connection is
+  // replaced as soon as it can be known to be dead. Past that moment it looks again a heartbeat later.
+  const watchSilence = () => {
+    if (watch !== undefined || closedByCaller) return
+    const left = heardAt + STREAM_SILENCE_MS - Date.now()
+    watch = setTimeout(() => {
+      watch = undefined
+      suspect()
+      watchSilence()
+    }, left >= 0 ? left + 1 : STREAM_HEARTBEAT_MS)
+  }
+  // The page is in front again or the network is back: a stream that dropped, was refused, was closed by the
+  // browser without an error, or is still trying to connect long after it should have, reconnects now.
+  const wake = () => {
+    if (closedByCaller || hidden()) return
+    const connecting = es.readyState === EventSource.CONNECTING && Date.now() - startedAt > STREAM_CONNECT_MS
+    if (dropped || connecting || es.readyState === EventSource.CLOSED) replace()
+    else suspect()
+  }
+  onStateChange?.("connecting")
+  connect()
+  page?.addEventListener("online", wake)
+  page?.addEventListener("pageshow", wake)
+  page?.document.addEventListener("visibilitychange", wake)
+  return () => {
+    closedByCaller = true
+    clearTimeout(watch)
+    clearTimeout(settle)
+    page?.removeEventListener("online", wake)
+    page?.removeEventListener("pageshow", wake)
+    page?.document.removeEventListener("visibilitychange", wake)
+    es.close()
+  }
+}
+
 /**
  * Follows the session list. Each change names the rows that changed, or null when the whole list has to
  * be loaded again. A server that predates signals sends the whole list in every frame, which reads as null.
  */
 export function subscribeSessions(
-  onChanged: (ids: string[] | null) => void,
+  /** The rows that changed, with the new and the removed ones beside them, or null for the whole list. */
+  onChanged: (ids: string[] | null, also?: { added: string[]; removed: string[] }) => void,
   onStateChange?: (state: StreamState) => void,
 ): () => void {
-  let closedByCaller = false
-  let openedOnce = false
-  onStateChange?.("connecting")
-  const es = new EventSource("/api/sessions/stream?signal=1")
-  es.onopen = () => {
-    if (closedByCaller) return
-    openedOnce = true
-    onStateChange?.("open")
-  }
-  es.onerror = () => {
-    if (closedByCaller) return
-    if (es.readyState === EventSource.CLOSED) {
-      onStateChange?.("closed")
-    } else if (openedOnce || es.readyState === EventSource.CONNECTING) {
-      onStateChange?.("reconnecting")
-    }
-  }
-  es.onmessage = (msg) => {
-    if (closedByCaller) return
+  // `rows=1` says this page can place a new row and drop a removed one, so those are named too.
+  // A server that predates it sends the whole-list signal for them, as before.
+  return followStream(() => "/api/sessions/stream?signal=1&ping=1&rows=1", (text) => {
     try {
-      const data = JSON.parse(msg.data) as { sessions?: unknown; changed?: unknown }
-      if (Array.isArray(data?.changed) && data.changed.every(id => typeof id === "string")) onChanged(data.changed)
+      const data = JSON.parse(text) as { sessions?: unknown; changed?: unknown; added?: unknown; removed?: unknown }
+      const ids = (value: unknown): value is string[] => Array.isArray(value) && value.every(id => typeof id === "string")
+      if (ids(data?.changed)) onChanged(data.changed, { added: ids(data.added) ? data.added : [], removed: ids(data.removed) ? data.removed : [] })
       else if (data?.changed === "all" || Array.isArray(data?.sessions)) onChanged(null)
     } catch {
       // ignore malformed frames
     }
-  }
-  return () => {
-    closedByCaller = true
-    es.close()
-  }
+  }, onStateChange)
 }
 
 export function subscribeSessionEvents(
@@ -813,33 +928,15 @@ export function subscribeSessionEvents(
   onEvent: (evt: SessionEvent) => void,
   onStateChange?: (state: StreamState) => void,
 ): () => void {
-  let closedByCaller = false
-  let openedOnce = false
-  onStateChange?.("connecting")
-  const es = new EventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events?afterSeq=${afterSeq}`)
-  es.onopen = () => {
-    if (closedByCaller) return
-    openedOnce = true
-    onStateChange?.("open")
-  }
-  es.onerror = () => {
-    if (closedByCaller) return
-    if (es.readyState === EventSource.CLOSED) {
-      onStateChange?.("closed")
-    } else if (openedOnce || es.readyState === EventSource.CONNECTING) {
-      onStateChange?.("reconnecting")
-    }
-  }
-  es.onmessage = (msg) => {
-    if (closedByCaller) return
+  // A connection opened here starts after the last event this one delivered, so nothing is replayed or skipped.
+  let cursor = afterSeq
+  return followStream(() => `/api/sessions/${encodeURIComponent(sessionId)}/events?afterSeq=${cursor}&ping=1`, (text) => {
     try {
-      onEvent(JSON.parse(msg.data) as SessionEvent)
+      const evt = JSON.parse(text) as SessionEvent
+      if (typeof evt.seq === "number" && evt.seq > cursor) cursor = evt.seq
+      onEvent(evt)
     } catch {
       // ignore
     }
-  }
-  return () => {
-    closedByCaller = true
-    es.close()
-  }
+  }, onStateChange)
 }

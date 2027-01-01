@@ -866,6 +866,53 @@ describe("gateway MCP metadata cache", () => {
     assert.equal(await gateway.connectedMcpScope("user-3", "rev-1", "docs"), "docs")
   })
 
+  it("stops a caller with a wait limit from waiting on a stalled connector visibility lookup", { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+    let release!: () => void
+    const stalled = new Promise<void>(done => { release = done })
+    let lookups = 0
+    const login = {
+      connectorRequest: async (_userId: string, path: string) => {
+        if (path === "/v1/mcp/server") {
+          lookups++
+          // Credential work ahead of the request takes no abort signal.
+          if (lookups === 1) await stalled
+          return Response.json([{ server_id: "docs", alias: "docs" }])
+        }
+        if (path === "/v1/mcp/user-env-vars/status") return Response.json([])
+        return new Response("not found", { status: 404 })
+      },
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    const settled: string[] = []
+    const watch = (name: string, scope: Promise<string | undefined>) => scope.then(
+      value => { settled.push(`${name}: ${value}`) },
+      error => { settled.push(`${name}: ${error instanceof Error ? error.message : error}`) })
+
+    const patient = watch("patient", gateway.connectedMcpScope("user-1", "rev-1", "docs"))
+    const first = watch("first", gateway.connectedMcpScope("user-1", "rev-1", "docs", 10_000))
+    await setImmediate()
+    t.mock.timers.tick(4_000)
+    const joined = watch("joined", gateway.connectedMcpScope("user-1", "rev-1", "docs", 10_000))
+    t.mock.timers.tick(5_999)
+    await setImmediate()
+    assert.deepEqual(settled, [], "nobody is cut off before the limit")
+    t.mock.timers.tick(1)
+    await Promise.all([first, joined])
+    assert.deepEqual(settled, ["first: AI gateway MCP registry timed out", "joined: AI gateway MCP registry timed out"],
+      "the limit counts from when the shared lookup began, so a later caller does not wait a full one")
+
+    await watch("late", gateway.connectedMcpScope("user-1", "rev-1", "docs", 10_000))
+    assert.equal(settled.at(-1), "late: AI gateway MCP registry timed out", "a caller after the limit does not wait at all")
+    assert.equal(lookups, 1, "a stalled lookup is never repeated while it is still running")
+
+    release()
+    await patient
+    assert.equal(settled.at(-1), "patient: docs", "a caller without a limit still gets the slow answer")
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs", 10_000), "docs")
+    assert.equal(lookups, 2, "once the stalled lookup settles, the next caller starts a new one")
+  })
+
   it("keeps connectors whose access token expired, which the gateway renews on use", async () => {
     const oauth = { auth_type: "oauth2", oauth2_flow: "authorization_code" }
     const login = {
