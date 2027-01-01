@@ -433,6 +433,23 @@ test("a draw that cost little is followed by the next frame, and a costly one by
   assert.equal(draws, 6)
 })
 
+test("a draw asked for before the last one's cost is known still waits out the pause", () => {
+  const main = pacingClock()
+  const frames = pacedFrames(main.clock)
+  let draws = 0
+  // More text is already waiting when the draw runs, so the next draw is asked for before this one is timed.
+  frames.request(() => { draws++; frames.request(() => { draws++ }) })
+  main.frame(60)
+  assert.equal(draws, 1)
+  main.frame(30)
+  assert.equal(draws, 1, "its frame came, and the pause sent it back to wait")
+  main.idle(89)
+  assert.equal(main.waitingFrames(), 0)
+  main.idle(1)
+  main.frame()
+  assert.equal(draws, 2)
+})
+
 test("one slow draw holds the next back a quarter of a second at most, and a cancelled draw never runs", () => {
   const main = pacingClock()
   const frames = pacedFrames(main.clock)

@@ -69,6 +69,8 @@ export function pacedFrames(clock: PacingClock = browser) {
           return
         }
         const frame = clock.requestFrame(() => {
+          // A draw asked for before the last one's cost was known only learns of its pause here.
+          if (free > clock.now()) return begin()
           waiting.delete(handle)
           const started = clock.now()
           callback()

@@ -1,6 +1,7 @@
 export * from "./catalog.js"
 export * from "./connectors.js"
 export * from "./sandbox-plugins.js"
+export * from "./moyai-plugins.js"
 export * from "./feedback.js"
 export * from "./sessions.js"
 export * from "./test-password.js"

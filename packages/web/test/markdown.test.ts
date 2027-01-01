@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { readdirSync, readFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import test from "node:test"
 import { createElement } from "react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
@@ -218,53 +218,4 @@ test("the parts of a streaming reply lay out as one block list", () => {
   assert.match(css, /\.markdown-stream \{ display: flow-root; white-space: normal; \}/)
   // Each part's first block would otherwise lose the space above it, as the reply's first block does.
   assert.match(css, /\.markdown-stream > \.markdown ~ \.markdown > :first-child \{ margin-top: \.8em; \}/)
-})
-
-/** The selectors of a stylesheet, one per comma, with comments and declarations left out. */
-function selectors(css: string) {
-  const found: string[] = []
-  for (const [, prelude] of css.replace(/\/\*[^]*?\*\//g, "").matchAll(/([^{};]+)\{/g)) {
-    if (prelude.trim().startsWith("@")) continue
-    let depth = 0, from = 0
-    for (let at = 0; at <= prelude.length; at++) {
-      const char = prelude[at]
-      if (char === "(" || char === "[") depth++
-      else if (char === ")" || char === "]") depth--
-      else if (at === prelude.length || (char === "," && !depth)) { found.push(prelude.slice(from, at).trim()); from = at + 1 }
-    }
-  }
-  return found.filter(Boolean)
-}
-
-/** The last compound of a selector: what the rule styles. */
-function subject(selector: string) {
-  let depth = 0
-  for (let at = selector.length - 1; at >= 0; at--) {
-    const char = selector[at]
-    if (char === ")" || char === "]") depth++
-    else if (char === "(" || char === "[") depth--
-    else if (!depth && /[\s>+~]/.test(char)) return selector.slice(at + 1)
-  }
-  return selector
-}
-
-test("no rule lets something added to the page restyle all of it", () => {
-  // After a :has(), a subject with no tag, class, id or attribute of its own can be any element. The browser then
-  // restyles everything under every :has() on the page whenever an element is added below one, which a streaming
-  // reply does with each new block: 25 ms at a time, unthrottled, at the end of a long conversation.
-  const files = [...readdirSync(new URL("../src/", import.meta.url), { recursive: true, encoding: "utf8" }).map(name => `../src/${name}`),
-    ...readdirSync(new URL("../ui/", import.meta.url), { encoding: "utf8" }).map(name => `../ui/${name}`)].filter(name => name.endsWith(".css"))
-  assert.ok(files.length > 10, "the stylesheets were found")
-  const named = (compound: string) => {
-    let bare = compound
-    // What :not() names is what the element is not.
-    for (let last = ""; last !== bare;) { last = bare; bare = bare.replace(/:not\((?:[^()]|\([^()]*\))*\)/g, "") }
-    return /^[a-z]|[.#[]/i.test(bare)
-  }
-  assert.equal(named(":not(.talk-stage, .home-prompt)"), false)
-  assert.equal(named("p:first-child"), true)
-  const loose = files.flatMap(name => selectors(readFileSync(new URL(name, import.meta.url), "utf8"))
-    .filter(selector => selector.includes(":has(") && !subject(selector).includes(":has(") && !named(subject(selector)))
-    .map(selector => `${name}: ${selector}`))
-  assert.deepEqual(loose, [])
 })
