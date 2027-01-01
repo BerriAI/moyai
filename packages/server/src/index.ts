@@ -24,6 +24,9 @@ import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoin
 import { createSandboxProvider, waitForSandboxController, type SandboxProvider } from "./runtime/opensandbox.js"
 import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
+import { GitPluginLoader } from "./runtime/git-plugin-loader.js"
+import { PluginHost } from "./runtime/plugin-host.js"
+import { PLUGIN_GIT_ENV, pluginSourceAllowed } from "./runtime/plugin-sources.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
@@ -61,6 +64,7 @@ import { PostHogFeedback } from "./posthog-feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerSandboxRoutes } from "./routes/sandboxes.js"
+import { registerPluginRoutes } from "./routes/plugins.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
 import { createMcpOAuth, registerManagementMcp, mcpCallbacks } from "./routes/management-mcp.js"
@@ -108,6 +112,8 @@ export interface ServerDeps {
   /** Original provider environment, delegated only to explicitly selected local existing agents. */
   localHarnessEnv?: Record<string, string>
   sandboxes?: SandboxProvider
+  /** Tests pass a host that allows local repositories. */
+  plugins?: PluginHost
   storage?: CheckpointStorage
   github?: GitHubAccess
 }
@@ -118,6 +124,7 @@ export interface MoyaiServer {
   config: AppConfig
   store: Store
   sandboxes: SandboxProvider
+  plugins: PluginHost
   orchestrator: SessionOrchestrator
   scheduler: AutomationScheduler
   close(): Promise<void>
@@ -204,6 +211,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots, runtimeSettings, () => readSandboxPoolsConfig(store))
   const sandboxRegistry = new SandboxRegistry(store)
   await sandboxRegistry.load().catch(() => {})
+  // Off unless the operator set MOYAI_PLUGIN_SOURCES and an admin installed a plugin. A broken plugin is skipped, never fatal.
+  const plugins = deps.plugins ?? new PluginHost(store, {
+    allowSource: repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl),
+    loader: new GitPluginLoader({ env: PLUGIN_GIT_ENV }),
+  })
+  await plugins.loadAll()
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings, gatewayOptions)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const workloadIdentity = createWorkloadIdentity(config, store)
@@ -391,6 +404,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerTalkRoutes(app, config, store, gateway)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
+  registerPluginRoutes(app, config, plugins)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
   if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
     gateway.botKnowledge = new BotKnowledge(store, botSettings, gatewayLogin)
@@ -549,6 +563,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }
     await stopWorker?.()
     await sandboxes.close()
+    await plugins.close()
     await store.close()
     await shutdownTelemetry()
   }
@@ -559,6 +574,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     config,
     store,
     sandboxes,
+    plugins,
     orchestrator,
     scheduler,
     close() {

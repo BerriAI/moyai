@@ -1,0 +1,107 @@
+import assert from "node:assert/strict"
+import { afterEach, describe, it } from "node:test"
+import { signSessionToken } from "../auth/auth.js"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import { createServer } from "../index.js"
+import { GOOD_ENTRY, makePluginRepo, pluginManifest, removeTempDirs } from "../runtime/moyai-plugin-repo.fixture.js"
+import type { SandboxProvider } from "../runtime/opensandbox.js"
+import { PluginHost } from "../runtime/plugin-host.js"
+import type { CheckpointStorage } from "../runtime/storage.js"
+
+afterEach(removeTempDirs)
+
+const sandboxes: SandboxProvider = {
+  async allocate() {
+    throw new Error("not used")
+  },
+  async release() {},
+  async checkActivity() {
+    return { writerEpoch: 1, sessionId: null, activeTurns: 0, backgroundProcesses: 0, canRelease: true, canStartTurn: true }
+  },
+  async status() {
+    return { provider: "opensandbox", profile: "portable", warmAvailable: 0, boundActive: 0, totalCapacity: 10 }
+  },
+  async close() {},
+}
+
+const storage: CheckpointStorage = {
+  async getUploadUrl() {
+    return "http://127.0.0.1/upload"
+  },
+  async getDownloadUrl() {
+    return "http://127.0.0.1/download"
+  },
+}
+
+describe("plugin routes", () => {
+  it("starts with no plugins and loads nothing", async t => {
+    const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
+    const server = await createServer({ config, store: new MemoryStore(), sandboxes, storage })
+    t.after(() => server.close())
+    assert.deepEqual((await server.app.inject({ url: "/api/admin/plugins" })).json(), { plugins: [] })
+    // With no MOYAI_PLUGIN_SOURCES, even an admin cannot install.
+    const refused = await server.app.inject({ method: "POST", url: "/api/admin/plugins/install", payload: { repoUrl: "https://github.com/acme/tool" } })
+    assert.equal(refused.statusCode, 403, refused.body)
+    assert.match(refused.json().error, /does not allow plugins from that repository/)
+    assert.deepEqual((await server.app.inject({ url: "/api/admin/plugins" })).json(), { plugins: [] })
+  })
+
+  it("starts the server with a broken plugin installed and reports both plugins to admins only", async t => {
+    const store = new MemoryStore()
+    const installer = new PluginHost(store, { allowSource: () => true })
+    const good = makePluginRepo({
+      "moyai-plugin.yaml": pluginManifest("good"),
+      "index.mjs": "export default () => { globalThis.__moyaiRouteTestRuns = (globalThis.__moyaiRouteTestRuns ?? 0) + 1 }\n",
+    })
+    await installer.install({ repoUrl: good.url }, "admin-1")
+    const broken = await installer.install(
+      { repoUrl: makePluginRepo({ "moyai-plugin.yaml": pluginManifest("broken"), "index.mjs": "throw new Error('boom')\n" }).url },
+      "admin-1",
+    )
+
+    const warnings: string[] = []
+    const warn = console.warn
+    console.warn = (...args: unknown[]) => warnings.push(args.join(" "))
+    t.after(() => { console.warn = warn })
+    const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
+    const server = await createServer({ config, store, sandboxes, storage, plugins: new PluginHost(store, { allowSource: () => true }) })
+    t.after(() => server.close())
+    assert.ok(warnings.includes("Moyai plugin 'broken' was skipped: boom"), warnings.join("\n"))
+    assert.equal((globalThis as { __moyaiRouteTestRuns?: number }).__moyaiRouteTestRuns, 1)
+    assert.equal((await server.app.inject({ url: "/api/health" })).statusCode, 200)
+
+    const url = "/api/admin/plugins"
+    const listed = await server.app.inject({ url })
+    assert.equal(listed.statusCode, 200, listed.body)
+    assert.deepEqual(
+      listed.json().plugins.map((plugin: { id: string; load: unknown }) => [plugin.id, plugin.load]),
+      [
+        ["good", { id: "good", status: "loaded", commitSha: good.sha }],
+        ["broken", { id: "broken", status: "failed", commitSha: broken.commitSha, error: "boom" }],
+      ],
+    )
+
+    const token = signSessionToken({ id: "member", email: "member@example.test", name: "Member", role: "member", teamId: null }, config.sessionSecret)
+    const headers = { authorization: `Bearer ${token}` }
+    const added = makePluginRepo({ "moyai-plugin.yaml": pluginManifest("added"), "index.mjs": GOOD_ENTRY })
+    assert.equal((await server.app.inject({ url, headers })).statusCode, 403)
+    assert.equal((await server.app.inject({ method: "POST", url: `${url}/install`, headers, payload: { repoUrl: added.url } })).statusCode, 403)
+    assert.equal((await server.app.inject({ method: "DELETE", url: `${url}/good`, headers })).statusCode, 403)
+    assert.equal((await installer.list()).length, 2)
+
+    const rejected = await server.app.inject({ method: "POST", url: `${url}/install`, payload: { repoUrl: added.url, trusted: true } })
+    assert.equal(rejected.statusCode, 400, rejected.body)
+    const install = await server.app.inject({ method: "POST", url: `${url}/install`, payload: { repoUrl: added.url } })
+    assert.equal(install.statusCode, 201, install.body)
+    assert.equal(install.json().plugin.commitSha, added.sha)
+    assert.equal(install.json().restartRequired, true)
+    // Installed while running: recorded, but not loaded into this process.
+    const after = (await server.app.inject({ url })).json().plugins
+    assert.equal(after.find((plugin: { id: string }) => plugin.id === "added").load, null)
+    assert.equal(server.plugins.report("added"), null)
+
+    assert.deepEqual((await server.app.inject({ method: "DELETE", url: `${url}/added` })).json(), { ok: true, restartRequired: true })
+    assert.equal((await server.app.inject({ method: "DELETE", url: `${url}/added` })).statusCode, 404)
+  })
+})

@@ -1,0 +1,95 @@
+# Moyai plugins
+
+A Moyai plugin is a Git repository with a **`moyai-plugin.yaml`** manifest and a JavaScript entry module. The server fetches it at start, imports the entry, and calls its setup function. It uses the same Git model as [sandbox plugins](sandbox-plugins.md): a repository URL, an optional branch, tag or commit, and an optional subpath.
+
+Plugins are off by default. The operator has to allow a Git source, and then an admin has to install a plugin from it. Until both happen the server fetches nothing and imports nothing. The full standard is in the [plugin security model](plugin-security.md).
+
+## Who may install a plugin
+
+**A plugin is trusted server code.** Its entry module runs inside the Moyai server process with everything the server has: the database, stored credentials, every session, and the network. Moyai does not sandbox it and does not review it.
+
+- The **operator** of the deployment decides where plugins may come from, with the `MOYAI_PLUGIN_SOURCES` environment variable. It is a comma separated list of `https://host/owner` or `https://host/owner/repo` entries, such as `https://github.com/your-org`. It is empty by default, and then nobody can install a plugin. An admin of the app cannot change it.
+- Inside those sources, only a Moyai **admin** can list, install or remove plugins. Members get `403`.
+- Every install and removal is written to the server log with the admin, the repository and the commit.
+- Treat an install like a deploy of your own server code. Install only a repository you own or have read, and have the same people approve it who approve changes to the server.
+- Someone who can push to the installed repository still cannot change what runs. The install pins one commit, and the server runs that commit until an admin installs again.
+
+## Write a plugin
+
+```text
+my-plugin/
+├── moyai-plugin.yaml    # Required manifest
+└── index.mjs            # Entry module named in the manifest
+```
+
+```yaml
+apiVersion: moyai.ai/v1
+kind: MoyaiPlugin
+id: prompt-check
+name: Prompt check
+description: Logs a line when the server loads it.
+version: 1.0.0
+sdk: ^2.0.0
+entry: index.mjs
+```
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `apiVersion` | yes | Always `moyai.ai/v1`. |
+| `kind` | yes | Always `MoyaiPlugin`. |
+| `id` | yes | 2 to 63 lowercase letters, numbers or hyphens. One plugin per ID. |
+| `name` | yes | Display name, up to 80 characters. |
+| `description` | no | Up to 400 characters. |
+| `version` | yes | The plugin's own version. |
+| `sdk` | yes | The Moyai versions the plugin supports, as an npm-style range: `2.0.0`, `2.x`, `^2.0.0`, `~2.1.0`, `>=2.1.0 <3.0.0`, or several joined with `\|\|`. |
+| `entry` | yes | A `.js`, `.mjs` or `.cjs` file inside the plugin folder. |
+
+The manifest is checked strictly. A missing field, an unknown field, a wrong type, or an entry path that leaves the plugin folder refuses the plugin.
+
+The entry module default-exports a setup function. Moyai calls it once at server start:
+
+```js
+// index.mjs
+export default async function setup(moyai) {
+  console.log("prompt-check loaded")
+}
+```
+
+- `moyai` is the plugin API. It is an empty object today. The hook calls (`moyai.before` and `moyai.after`) arrive with the turn hooks in [#2114](https://github.com/BerriAI/moyai/issues/2114), so a plugin cannot change a turn yet.
+- Setup may be `async` and has 10 seconds to finish.
+- Moyai does not run `npm install`. Ship an entry that needs no packages, or commit a bundled file.
+- Use `.mjs`, or `.js` with `"type": "module"` in the repository's `package.json`.
+
+## Install, list and remove
+
+```bash
+# Install, or move an installed plugin to the repository's current commit (admin only)
+curl -s -X POST http://localhost:4000/api/admin/plugins/install \
+  -H "content-type: application/json" \
+  -d '{ "repoUrl": "https://github.com/your-org/moyai-prompt-check", "gitRef": "main" }'
+
+# List installed plugins and what happened when this server loaded each one
+curl -s http://localhost:4000/api/admin/plugins
+
+# Remove
+curl -s -X DELETE http://localhost:4000/api/admin/plugins/prompt-check
+```
+
+`repoUrl` is a full `https://` URL at or under one of the allowed sources. `gitRef` (a branch, tag or commit) and `subpath` are optional. A repository outside the allowed sources gets `403`, and a source that redirects is refused.
+
+Install checks the manifest, the `sdk` range against the server's version, and that the entry file exists. It does not run the plugin. It records the repository and the exact commit.
+
+**Installs and removals take effect when the server restarts.** Every replica then loads the same pinned commit, so replicas never disagree about which plugins are running. Restart all replicas after a change.
+
+## When a plugin is broken
+
+At start the server loads each installed plugin in install order. A plugin is **skipped** when its source is no longer allowed, its repository cannot be fetched, the pinned commit is gone, the manifest is invalid, the `sdk` range no longer matches the server, the entry fails to import, or setup throws or does not finish in time. A skipped plugin:
+
+- does not stop the server or the other plugins,
+- registers nothing through the plugin API, even if it got partway through setup,
+- is written to the server log as `Moyai plugin '<id>' was skipped: <reason>`,
+- shows `"load": { "status": "failed", "error": "<reason>" }` in `GET /api/admin/plugins`.
+
+A loaded plugin shows `"status": "loaded"`. `"load": null` means the plugin was installed after this server started and has not been loaded yet.
+
+If a plugin enforces a rule you depend on, check its load status after every restart and upgrade. A skipped plugin means the server is running without that rule.
