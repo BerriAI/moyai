@@ -86,6 +86,10 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
 - A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.
 
+## Scrolling a conversation
+
+- Scrolling up from the latest message stops the view following new output at once and shows a "Jump to latest message" button, so a reply that is still arriving does not pull the reader back. Following resumes, and the button goes, when the reader reaches the end again, taps the button or sends a message.
+
 ## A reply that is streaming
 
 - Only the unfinished end of a reply is parsed when more of it arrives. Blocks that are complete keep their drawn form.
