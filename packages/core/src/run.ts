@@ -179,15 +179,29 @@ async function* harnessTurn(
     })
   })
 
+  // What the harness has said about each tool call so far.
+  const tools = new Map<string, ToolPayload>()
+  const describeTool = ({ toolCallId, title, kind, rawInput }: { toolCallId: string; title?: string | null; kind?: string | null; rawInput?: unknown }) => {
+    const tool: ToolPayload = {
+      ...tools.get(toolCallId), toolCallId,
+      ...(title && { title }), ...(kind && { kind }), ...(rawInput !== undefined && { input: rawInput }),
+    }
+    tools.set(toolCallId, tool)
+    return { ...tool }
+  }
+
   const connection = client({ name: "moyai-core" })
-    .onNotification(methods.client.session.update, ({ params }) => push({ type: "update", update: params.update }))
+    .onNotification(methods.client.session.update, ({ params }) => {
+      const { update } = params
+      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") describeTool(update)
+      push({ type: "update", update })
+    })
     // Core has no sandbox, so nothing is allowed unless a before("tool") hook is there to decide.
     .onRequest(methods.client.session.requestPermission, async ({ params }): Promise<RequestPermissionResponse> => {
-      const { toolCallId, title, kind, rawInput } = params.toolCall
-      const allowed = await allowTool({ toolCallId, ...(title && { title }), ...(kind && { kind }), ...(rawInput !== undefined && { input: rawInput }) })
-      // Never "allow always": it would let later calls skip the hooks. Without a one-time option the request is cancelled.
-      const wanted = allowed ? ["allow_once"] : ["reject_once", "reject_always"]
-      const option = wanted.map(kind => params.options.find(candidate => candidate.kind === kind)).find(Boolean)
+      // The request may carry only the id of a call an earlier update described, so the hook gets both.
+      const allowed = await allowTool(describeTool(params.toolCall))
+      // One-time answers only: a remembered "always" would let later calls skip the hooks. Without one the request is cancelled.
+      const option = params.options.find(candidate => candidate.kind === (allowed ? "allow_once" : "reject_once"))
       return { outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" } }
     })
     .connect(ndJsonStream(Writable.toWeb(child.stdin), (Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>).pipeThrough(paced)))
