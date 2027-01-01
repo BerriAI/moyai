@@ -9,6 +9,7 @@ import { sql } from "drizzle-orm"
 import { SessionWakes } from "../runtime/session-wakes.js"
 import { Accounts, hashPassword } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
@@ -449,39 +450,39 @@ for (const backend of ["memory", "postgres"]) {
       id, ownerId, botId: "bot-1", statement: "Grow downloads", state: "active" as const, automationId: "auto-1",
       cronExpression: "0 9 * * *", timezone: "UTC", createdAt: created, updatedAt: created,
     }
-    await store.upsertOutcome(outcome)
-    await store.upsertOutcome({ ...outcome, state: "paused", createdAt: "2030-01-01T00:00:00.000Z", updatedAt: "2026-11-21T09:00:00.000Z" })
-    const saved = await store.getOutcome(id)
+    await outcomeStore(store).upsertOutcome(outcome)
+    await outcomeStore(store).upsertOutcome({ ...outcome, state: "paused", createdAt: "2030-01-01T00:00:00.000Z", updatedAt: "2026-11-21T09:00:00.000Z" })
+    const saved = await outcomeStore(store).getOutcome(id)
     assert.equal(saved?.state, "paused")
     assert.equal(saved?.createdAt, created)
-    assert.deepEqual((await store.listOutcomes(ownerId)).map(o => o.id), [id])
-    assert.deepEqual(await store.getOutcomeData(id), { metrics: [], dashboards: [] })
+    assert.deepEqual((await outcomeStore(store).listOutcomes(ownerId)).map(o => o.id), [id])
+    assert.deepEqual(await outcomeStore(store).getOutcomeData(id), { metrics: [], dashboards: [] })
 
     const metric = { id: "m1", name: "Downloads", unit: "count", howComputed: "pypistats", kind: "level" as const, target: null, isPrimary: true, points: [{ date: "2026-11-20", value: 5 }], updatedAt: created }
-    await Promise.all([1, 2, 3].map(n => store.updateOutcomeData(id, data => ({ ...data, metrics: [...data.metrics, { ...metric, id: `m${n}` }] }))))
-    assert.deepEqual((await store.getOutcomeData(id))?.metrics.map(m => m.id).sort(), ["m1", "m2", "m3"])
-    assert.equal(await store.updateOutcomeData(`missing-${randomUUID()}`, data => data), null)
+    await Promise.all([1, 2, 3].map(n => outcomeStore(store).updateOutcomeData(id, data => ({ ...data, metrics: [...data.metrics, { ...metric, id: `m${n}` }] }))))
+    assert.deepEqual((await outcomeStore(store).getOutcomeData(id))?.metrics.map(m => m.id).sort(), ["m1", "m2", "m3"])
+    assert.equal(await outcomeStore(store).updateOutcomeData(`missing-${randomUUID()}`, data => data), null)
     const seen: boolean[] = []
-    const claim = (key: string) => store.updateOutcomeData(id, (data, fresh) => { seen.push(fresh); return data }, () => key)
+    const claim = (key: string) => outcomeStore(store).updateOutcomeData(id, (data, fresh) => { seen.push(fresh); return data }, () => key)
     await Promise.all([claim("pr-1"), claim("pr-1"), claim("pr-2")])
     assert.deepEqual(seen.sort(), [false, true, true], "each piece of work is new once")
-    await assert.rejects(store.updateOutcomeData(id, () => { throw new Error("no") }, () => "pr-3"))
+    await assert.rejects(outcomeStore(store).updateOutcomeData(id, () => { throw new Error("no") }, () => "pr-3"))
     seen.length = 0
     await claim("pr-3")
     assert.deepEqual(seen, [true], "a failed change does not use the name up")
 
     for (let n = 0; n < 5; n++) {
-      await store.addOutcomePost({ id: `${id}-p${n}`, outcomeId: id, kind: "update", text: `post ${n}`, metricId: n ? null : "m1", sessionId: null, createdAt: `2026-11-2${n}T09:00:00.000Z` })
+      await outcomeStore(store).addOutcomePost({ id: `${id}-p${n}`, outcomeId: id, kind: "update", text: `post ${n}`, metricId: n ? null : "m1", sessionId: null, createdAt: `2026-11-2${n}T09:00:00.000Z` })
     }
-    const page = await store.listOutcomePosts(id, 2)
+    const page = await outcomeStore(store).listOutcomePosts(id, 2)
     assert.deepEqual(page.map(p => p.text), ["post 4", "post 3"])
-    assert.deepEqual((await store.listOutcomePosts(id, 10, page[1].createdAt)).map(p => p.text), ["post 2", "post 1", "post 0"])
-    assert.equal((await store.listOutcomePosts(id, 10)).at(-1)?.metricId, "m1")
+    assert.deepEqual((await outcomeStore(store).listOutcomePosts(id, 10, page[1].createdAt)).map(p => p.text), ["post 2", "post 1", "post 0"])
+    assert.equal((await outcomeStore(store).listOutcomePosts(id, 10)).at(-1)?.metricId, "m1")
 
-    assert.equal(await store.deleteOutcome(id), true)
-    assert.equal(await store.getOutcome(id), null)
-    assert.deepEqual(await store.listOutcomePosts(id, 10), [])
-    assert.equal(await store.deleteOutcome(id), false)
+    assert.equal(await outcomeStore(store).deleteOutcome(id), true)
+    assert.equal(await outcomeStore(store).getOutcome(id), null)
+    assert.deepEqual(await outcomeStore(store).listOutcomePosts(id, 10), [])
+    assert.equal(await outcomeStore(store).deleteOutcome(id), false)
   })
 }
 
@@ -703,4 +704,22 @@ it("runs a slice's calls in the store's transaction", { skip: !databaseUrl }, as
   assert.equal((await store.getSession(id))?.title, "Before")
   await store.withSession(id, tx => tx.slice(titles).rename(id, "After"))
   assert.equal((await store.getSession(id))?.title, "After")
+})
+
+it("keeps serving after Postgres ends one of the pool's idle connections", { skip: !databaseUrl }, async t => {
+  const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 })
+  const store = new PostgresStore(pool)
+  const admin = new pg.Client(databaseUrl)
+  await admin.connect()
+  t.after(async () => {
+    await admin.end()
+    await store.close()
+  })
+  const warn = t.mock.method(console, "warn", () => {})
+  const { rows: [{ pid }] } = await pool.query("SELECT pg_backend_pid() AS pid")
+  await admin.query("SELECT pg_terminate_backend($1)", [pid])
+  for (let attempt = 0; attempt < 100 && pool.totalCount; attempt++) await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(pool.totalCount, 0)
+  assert.equal(warn.mock.callCount(), 1)
+  assert.equal((await pool.query("SELECT 1 AS ok")).rows[0].ok, 1)
 })

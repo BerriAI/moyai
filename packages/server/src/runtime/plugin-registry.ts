@@ -37,7 +37,12 @@ function errorMessage(error: unknown): string {
 
 /** One repository can be written with or without a trailing slash or `.git`. */
 function repoKey(repoUrl: string): string {
-  return repoUrl.replace(/\/+$/, "").replace(/\.git$/, "")
+  // Walked by hand, not with a pattern: `/\/+$/` backtracks on a long run of slashes that is not at the end, and
+  // the URL comes from an admin's request.
+  let end = repoUrl.length
+  while (end > 0 && repoUrl[end - 1] === "/") end--
+  const trimmed = repoUrl.slice(0, end)
+  return trimmed.endsWith(".git") ? trimmed.slice(0, -".git".length) : trimmed
 }
 
 /**
@@ -58,7 +63,7 @@ export function pluginGitEnv(env: NodeJS.ProcessEnv = process.env): Record<strin
 // while an install was fetching is always seen, including an install that was removed again.
 const InstalledPluginsSchema = z.object({ plugins: z.array(InstalledMoyaiPluginSchema), revision: z.number().int().nonnegative().default(0) })
 
-export interface PluginHostOptions {
+export interface PluginRegistryOptions {
   sdkVersion?: string
   loader?: GitPluginLoader
   /**
@@ -73,10 +78,14 @@ export interface PluginHostOptions {
 }
 
 /**
- * Keeps the list of Moyai plugins an admin installed and loads them. Nothing is fetched or
- * imported until one is installed. A plugin that fails at any step is skipped and reported.
+ * The record of Moyai plugins an admin installed from Git, and the loader for them. Nothing is
+ * fetched or imported until one is installed. A plugin that fails at any step is skipped and reported.
+ *
+ * The registry does not run plugins. It fetches each one, checks it, and calls its setup with the
+ * API that `apiFor` returns; the server points that at the plugin host (`plugins/host.ts`), which
+ * is the one place plugins register and run.
  */
-export class PluginHost {
+export class PluginRegistry {
   private readonly sdkVersion: string
   private readonly loader: GitPluginLoader
   private readonly allowSource: (repoUrl: string) => boolean
@@ -85,9 +94,10 @@ export class PluginHost {
   private readonly log: (message: string) => void
   private readonly reports = new Map<string, MoyaiPluginLoadReport>()
   private readonly checkouts: string[] = []
+  private records: readonly InstalledMoyaiPlugin[] = []
   private loading: Promise<unknown> | undefined
 
-  constructor(private readonly store: Store, options: PluginHostOptions = {}) {
+  constructor(private readonly store: Store, options: PluginRegistryOptions = {}) {
     this.sdkVersion = options.sdkVersion ?? MOYAI_SDK_VERSION
     // An allowed source must not be able to hand the fetch on to another repository.
     this.loader = options.loader ?? new GitPluginLoader({ env: pluginGitEnv() })
@@ -100,6 +110,11 @@ export class PluginHost {
   /** What happened when this process loaded the plugin, or null if it has not tried. */
   report(id: string): MoyaiPluginLoadReport | null {
     return this.reports.get(id) ?? null
+  }
+
+  /** The installed records this process loaded from, so a report is matched to the record it describes. */
+  loaded(): readonly InstalledMoyaiPlugin[] {
+    return this.records
   }
 
   async list(): Promise<InstalledMoyaiPlugin[]> {
@@ -190,6 +205,7 @@ export class PluginHost {
       this.log(`Could not read installed Moyai plugins, so none were loaded: ${errorMessage(error)}`)
       return []
     }
+    this.records = installed
     const fetched = await Promise.all(installed.map(plugin =>
       // A source the operator has since removed is not fetched again.
       !this.allowSource(plugin.repoUrl)

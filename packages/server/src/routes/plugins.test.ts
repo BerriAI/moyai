@@ -6,7 +6,7 @@ import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { commitFiles, GOOD_ENTRY, makePluginRepo, pluginManifest, removeTempDirs } from "../runtime/moyai-plugin-repo.fixture.js"
 import type { SandboxProvider } from "../runtime/opensandbox.js"
-import { PluginHost } from "../runtime/plugin-host.js"
+import { PluginRegistry } from "../runtime/plugin-registry.js"
 import type { CheckpointStorage } from "../runtime/storage.js"
 
 afterEach(removeTempDirs)
@@ -49,11 +49,12 @@ describe("plugin routes", () => {
 
   it("starts the server with a broken plugin installed and reports both plugins to admins only", async t => {
     const store = new MemoryStore()
-    const installer = new PluginHost(store, { allowSource: () => true })
+    const installer = new PluginRegistry(store, { allowSource: () => true })
     const good = makePluginRepo({
       "moyai-plugin.yaml": pluginManifest("good"),
       "index.mjs": `export default moyai => {
         globalThis.__moyaiRouteTestRuns = (globalThis.__moyaiRouteTestRuns ?? 0) + 1
+        moyai.after("turn", () => {})
         moyai.trigger({
           id: "good-ping",
           routes: app => { app.get("/api/plugins/good/ping", async () => ({ pong: true })) },
@@ -94,6 +95,8 @@ describe("plugin routes", () => {
     assert.ok(warnings.includes("Moyai plugin 'broken' was skipped: boom"), warnings.join("\n"))
     assert.equal((globalThis as { __moyaiRouteTestRuns?: number }).__moyaiRouteTestRuns, 1)
     assert.equal((await server.app.inject({ url: "/api/health" })).statusCode, 200)
+    // The good plugin registered a turn hook, so the turn loop has the hook runner.
+    assert.ok(server.orchestrator.turnHooks)
     // The installed plugin registered through the same host as the built-in automations plugin.
     assert.deepEqual((await server.app.inject({ url: "/api/plugins/good/ping" })).json(), { pong: true })
     assert.equal((await server.app.inject({ url: "/api/plugins/broken/ping" })).statusCode, 404)
@@ -137,7 +140,7 @@ describe("plugin routes", () => {
     // Installed while running: recorded, but not loaded into this process.
     const after = (await server.app.inject({ url })).json().plugins
     assert.equal(after.find((plugin: { id: string }) => plugin.id === "added").load, null)
-    assert.equal(server.installedPlugins.report("added"), null)
+    assert.equal(server.pluginRegistry.report("added"), null)
 
     // Moving the pin of a loaded plugin: its old load report no longer describes what is installed.
     const moved = commitFiles(good.dir, { "README.md": "next\n" })
@@ -152,7 +155,7 @@ describe("plugin routes", () => {
       "other/moyai-plugin.yaml": pluginManifest("folders"), "other/index.mjs": GOOD_ENTRY,
     })
     const store2 = new MemoryStore()
-    await new PluginHost(store2, { allowSource: () => true }).install({ repoUrl: twoFolders.url }, "admin-1")
+    await new PluginRegistry(store2, { allowSource: () => true }).install({ repoUrl: twoFolders.url }, "admin-1")
     const second = await createServer({ config, store: store2, sandboxes, storage, allowPluginSource: () => true })
     t.after(() => second.close())
     assert.equal((await second.app.inject({ url })).json().plugins[0].load.status, "loaded")
@@ -162,6 +165,15 @@ describe("plugin routes", () => {
 
     assert.deepEqual((await server.app.inject({ method: "DELETE", url: `${url}/added` })).json(), { ok: true, restartRequired: true })
     assert.equal((await server.app.inject({ method: "DELETE", url: `${url}/added` })).statusCode, 404)
+    // Removing the plugin that has a hook drops the hook in this process at once.
+    assert.ok(server.orchestrator.turnHooks)
+    assert.equal((await server.app.inject({ method: "DELETE", url: `${url}/good` })).statusCode, 200)
+    assert.equal(server.orchestrator.turnHooks, undefined)
+    // Installing the very same record again does not bring the hook back, so it must not read as loaded.
+    const again = await server.app.inject({ method: "POST", url: `${url}/install`, payload: { repoUrl: good.url } })
+    assert.equal(again.statusCode, 201, again.body)
+    assert.equal((await server.app.inject({ url })).json().plugins.find((plugin: { id: string }) => plugin.id === "good").load, null)
+    assert.equal(server.orchestrator.turnHooks, undefined)
     console.log = log
     // The admin, the repository and the commit are written to the process log for both changes, and a miss logs nothing.
     const change = { actor: "user-dev", plugin: "added", repoUrl: added.url, commitSha: added.sha }

@@ -182,6 +182,50 @@ describe("plugin host", () => {
     ])
   })
 
+  it("stops a scoped trigger again when its start finishes after the host stopped", async () => {
+    const seen: string[] = []
+    let finishStart = () => {}
+    const host = createPluginHost(Fastify(), { startTimeoutMs: 20, log: () => {} })
+    const scope = host.scope("slow")
+    scope.api.trigger({
+      id: "late",
+      start: () => new Promise<void>(resolve => { finishStart = () => { seen.push("started"); resolve() } }),
+      stop: () => { seen.push("stop") },
+    })
+    scope.commit()
+    await host.start()
+    host.stop()
+    assert.deepEqual(seen, ["stop"])
+    finishStart()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(seen, ["stop", "started", "stop"])
+  })
+
+  it("stops what a stop overlapped and starts nothing after it", async () => {
+    const seen: string[] = []
+    let finishStart = () => {}
+    const host = createPluginHost(Fastify(), { log: () => {} })
+    const scope = host.scope("overlap")
+    scope.api.trigger({
+      id: "first",
+      start: () => new Promise<void>(resolve => { finishStart = () => { seen.push("first started"); resolve() } }),
+      stop: () => { seen.push("first stop") },
+    })
+    scope.api.trigger({ id: "second", start: () => { seen.push("second started") }, stop: () => { seen.push("second stop") } })
+    scope.commit()
+    const starting = host.start()
+    await new Promise(resolve => setImmediate(resolve))
+    host.stop()
+    finishStart()
+    await starting
+    assert.deepEqual(seen, ["first stop", "second stop", "first started", "first stop"])
+  })
+
+  it("refuses a scope whose id could not be a plugin's path prefix", () => {
+    const host = createPluginHost(Fastify())
+    for (const id of ["a/b", "../admin", "", "Upper", "a"]) assert.throws(() => host.scope(id), /is not a valid plugin id/, id)
+  })
+
   it("still lets a first-party trigger's start failure stop the server from starting", async () => {
     const host = createPluginHost(Fastify())
     host.load({ id: "builtin", register: moyai => moyai.trigger({ id: "cron", start: () => { throw new Error("cron is broken") } }) })

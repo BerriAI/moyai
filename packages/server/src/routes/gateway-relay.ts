@@ -48,6 +48,10 @@ interface RunAccess extends LoginRef {
 // and every request is fully authorized before the cache is consulted.
 const MCP_TOOL_LIST_FRESH_MS = 60_000
 const MCP_TOOL_LIST_CACHE_LIMIT = 256
+// Harnesses give up on tool discovery after 30 seconds and do not ask again.
+// A scope lookup slower than this falls back to the gateway's own discovery,
+// which leaves time for the listing itself.
+const MCP_TOOL_LIST_SCOPE_WAIT_MS = 10_000
 
 function mcpHttpErrorCode(status: number) {
   if (status === 504 || status === 408) return "upstream_timeout"
@@ -749,7 +753,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const revision = access.runRevision ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
           if (revision === null) return refuseInactive("grant")
           try {
-            servers = await gateway.connectedMcpScope(access.userId, revision, servers)
+            servers = await gateway.connectedMcpScope(access.userId, revision, servers, MCP_TOOL_LIST_SCOPE_WAIT_MS)
           } catch {
             if (!await login.hasActiveGrant(access.userId, revision)) return refuseInactive("grant")
           }

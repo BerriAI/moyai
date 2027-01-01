@@ -50,6 +50,13 @@
 .management-status.active { color: var(--ui-success); }
 
 .management-overlay { position: fixed; inset: 0; z-index: 1000; background: var(--ui-overlay); }
+/* The page keeps its own pointer events while a dialog, a menu or the phone menu is open, so it is not restyled. An overlay
+   or scrim lies over it and takes every press. Alerts are the one part of the page stacked above those, so they are
+   turned off by name and still show. */
+#root.behind-modal { pointer-events: auto; }
+#root.behind-modal :is(.app-alerts, .action-toast) { pointer-events: none; }
+/* A menu has no overlay of its own, so this clear sheet sits between it and everything else while it is open. */
+.page-scrim { position: fixed; inset: 0; z-index: 1005; pointer-events: auto; }
 .management-dialog {
   --inset: 26px;
   position: fixed; z-index: 1001; top: 50%; left: 50%; transform: translate(-50%, -50%);

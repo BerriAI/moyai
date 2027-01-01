@@ -1,5 +1,4 @@
 .skills-panel .skill-back { align-self: flex-start; margin-left: -12px; color: var(--ui-muted); }
-.skill-saved { color: var(--ui-muted); animation: appear 140ms ease-out; }
 .skill-composer { display: flex; flex-direction: column; gap: 12px; }
 .skill-composer-page { position: relative; padding: 4px 2px 16px; }
 .skill-composer [contenteditable] { outline: none; }

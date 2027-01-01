@@ -43,6 +43,9 @@ export default defineConfig({
     outDir: "../dist",
     emptyOutDir: true,
     rollupOptions: {
+      // The shared package imports yaml to read sandbox manifests, which the browser never does. Without this the
+      // whole parser ships in the entry chunk, because yaml does not declare itself free of side effects.
+      treeshake: { moduleSideEffects: id => !/\/node_modules\/yaml\//.test(id) },
       onwarn(warning, warn) {
         if (warning.code !== "MODULE_LEVEL_DIRECTIVE") warn(warning)
       },

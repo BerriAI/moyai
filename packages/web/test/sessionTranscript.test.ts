@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { pacedFrames, type PacingClock } from "../src/streamPacing"
 import type { Run, SessionEvent } from "@moyai/shared"
 import {
-  appendSessionEvent, interruptedRunSettlement, recordInterruptedRun, SessionTranscriptCache,
+  afterPaint, appendSessionEvent, interruptedRunSettlement, recordInterruptedRun, SessionDetailPrefetch, SessionTranscriptCache,
   sessionStatusSettled, settleFinishedRun, settleSessionSnapshot, settleSessionStatus, transcriptCursor,
   type FinishedRunSettlement,
 } from "../src/sessionTranscript"
@@ -359,7 +360,274 @@ test("inactive transcripts are bounded without keeping a partial history", () =>
   cache.remember("recent", [event(1)])
   assert.equal(cache.take("oldest"), undefined)
   assert.deepEqual(cache.take("previous"), [event(1)])
-  cache.remember("oversized", [event(1), { ...event(2), payload: { text: "x".repeat(1_000_000) } }])
+  // A long agent session of a few megabytes is kept, so going back to it does not fetch it again.
+  const long = [event(1), { ...event(2), payload: { text: "x".repeat(4_000_000) } }]
+  cache.remember("recent", long)
+  assert.equal(cache.take("recent"), long)
+  cache.remember("recent", [event(1)])
+  cache.remember("oversized", [event(1), { ...event(2), payload: { text: "x".repeat(8_000_000) } }])
   assert.equal(cache.take("oversized"), undefined)
   assert.deepEqual(cache.take("recent"), [event(1)])
+})
+
+test("a kept transcript about to open is not the one pushed out by closing the session on screen", () => {
+  const cache = new SessionTranscriptCache()
+  cache.remember("a", [event(1)])
+  cache.remember("b", [event(1)])
+  assert.equal(cache.keep("unknown"), false)
+  // The person is on c and presses a, the oldest kept transcript. Closing c then pushes out b, not a.
+  assert.equal(cache.keep("a"), true)
+  cache.remember("c", [event(1)])
+  assert.deepEqual(cache.take("a"), [event(1)])
+  assert.equal(cache.take("b"), undefined)
+  assert.equal(cache.keep("a"), false, "a taken transcript is no longer kept")
+})
+
+test("a transcript is measured by walking it, tool output included, without writing it out", () => {
+  const cache = new SessionTranscriptCache()
+  // Output nested inside a tool result counts toward the bound like a reply's text does.
+  const output = (chars: number) => ({ ...event(2), payload: { callId: "c", details: { command: "rg" }, results: [{ output: "x".repeat(chars) }] } })
+  cache.remember("fits", [event(1), output(4_000_000)])
+  assert.equal(cache.take("fits")?.length, 2)
+  cache.remember("oversized", [event(1), output(8_000_000)])
+  assert.equal(cache.take("oversized"), undefined)
+  // Measuring never serializes an event, which is what made leaving a long session slow.
+  const watched = event(3)
+  Object.defineProperty(watched, "toJSON", { enumerable: false, value: () => { throw new Error("serialized") } })
+  cache.remember("walked", [watched])
+  assert.equal(cache.take("walked")?.length, 1)
+})
+
+test("an answer that is already here waits for the tap's frame to be drawn, or briefly when no frame comes", async () => {
+  const frames: (() => void)[] = []
+  const timers: { run: () => void; delay: number }[] = []
+  const wait = () => {
+    let done = false
+    void afterPaint(callback => frames.push(callback), (run, delay) => timers.push({ run, delay })).then(() => { done = true })
+    return async () => { await tick(); return done }
+  }
+  // The frame's callback runs before the frame is drawn, so only the task it queues ends the wait.
+  const drawn = wait()
+  assert.deepEqual(timers.map(timer => timer.delay), [100])
+  frames.shift()!()
+  assert.equal(await drawn(), false)
+  assert.deepEqual(timers.map(timer => timer.delay), [100, 0])
+  timers.pop()!.run()
+  assert.equal(await drawn(), true)
+
+  // A hidden tab draws no frames. The wait still ends, so the session still opens.
+  timers.length = 0
+  const hidden = wait()
+  assert.equal(await hidden(), false)
+  timers.shift()!.run()
+  assert.equal(await hidden(), true)
+})
+
+// Each request stays open until the test answers it, and records whether it was aborted.
+function detailRequests() {
+  const made: { id: string; signal: AbortSignal; answer: (detail: string) => void; fail: (error: Error) => void }[] = []
+  const load = (id: string, signal: AbortSignal) => new Promise<string>((answer, fail) => {
+    made.push({ id, signal, answer, fail })
+    signal.addEventListener("abort", () => fail(new Error("aborted")))
+  })
+  return { made, load }
+}
+const tick = (ms = 0) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+test("a press requests the session once and the click that follows takes that request", async () => {
+  const { made, load } = detailRequests()
+  const prefetch = new SessionDetailPrefetch(load)
+  prefetch.start("a")
+  prefetch.start("a")
+  assert.deepEqual(made.map(request => request.id), ["a"])
+  assert.equal(prefetch.take("other"), undefined)
+  const taken = prefetch.take("a")
+  assert.ok(taken)
+  assert.equal(prefetch.take("a"), undefined, "a request opens one view")
+  // Once taken it belongs to the view: neither a cancel nor a press elsewhere aborts it.
+  prefetch.cancel("a")
+  prefetch.start("b")
+  assert.equal(made[0].signal.aborted, false)
+  made[0].answer("detail-a")
+  assert.equal(await taken, "detail-a")
+  prefetch.cancel("b")
+})
+
+test("a press that becomes a scroll, or moves to another row, aborts its request", async () => {
+  const { made, load } = detailRequests()
+  const prefetch = new SessionDetailPrefetch(load)
+  prefetch.start("a")
+  prefetch.cancel("b")
+  assert.equal(made[0].signal.aborted, false, "only the pressed row's own cancel counts")
+  prefetch.cancel("a")
+  assert.equal(made[0].signal.aborted, true)
+  assert.equal(prefetch.take("a"), undefined)
+
+  prefetch.start("a")
+  prefetch.start("b")
+  assert.deepEqual(made.map(request => request.signal.aborted), [true, true, false])
+  assert.equal(prefetch.take("a"), undefined)
+  assert.ok(prefetch.take("b"))
+
+  // A press on a row that needs no request of its own names no session, and still ends the one left running.
+  prefetch.start("c")
+  prefetch.cancel()
+  assert.equal(made.at(-1)!.signal.aborted, true)
+  assert.equal(prefetch.take("c"), undefined)
+  await tick()
+})
+
+test("a press no click follows stops its request, and a taken one outlives the wait", async () => {
+  const { made, load } = detailRequests()
+  const prefetch = new SessionDetailPrefetch(load, 10)
+  prefetch.start("a")
+  await tick(30)
+  assert.equal(made[0].signal.aborted, true)
+  assert.equal(prefetch.take("a"), undefined)
+
+  prefetch.start("a")
+  const taken = prefetch.take("a")
+  // A second press on the same row must not be cancelled by the first press's wait.
+  prefetch.start("a")
+  const second = prefetch.take("a")
+  await tick(30)
+  assert.deepEqual(made.map(request => request.signal.aborted), [true, false, false])
+  made[1].answer("first")
+  made[2].answer("second")
+  assert.deepEqual([await taken, await second], ["first", "second"])
+})
+
+test("a press whose request failed leaves opening to ask again", async () => {
+  const { made, load } = detailRequests()
+  const prefetch = new SessionDetailPrefetch(load)
+  prefetch.start("a")
+  made[0].fail(new Error("offline"))
+  await tick()
+  assert.equal(prefetch.take("a"), undefined)
+  prefetch.start("a")
+  assert.equal(made.length, 2)
+  prefetch.cancel("a")
+  await tick()
+})
+
+/** A main thread whose time only moves when the test says so. */
+function pacingClock() {
+  let now = 0
+  let ids = 0
+  const frames = new Map<number, () => void>()
+  const timers = new Map<number, { at: number; run: () => void }>()
+  let work: (() => void)[] = []
+  const clock: PacingClock = {
+    now: () => now,
+    requestFrame: callback => { frames.set(++ids, callback); return ids },
+    cancelFrame: handle => { frames.delete(handle) },
+    setTimeout: (run, delay) => { timers.set(++ids, { at: now + delay, run }); return ids },
+    clearTimeout: handle => { timers.delete(handle) },
+    afterWork: callback => { work.push(callback) },
+  }
+  return {
+    clock,
+    /** Runs the frame that is due, then the work it left behind, which takes `busy` milliseconds. */
+    frame(busy = 0) {
+      const due = [...frames.values()]
+      frames.clear()
+      for (const run of due) run()
+      now += busy
+      const after = work
+      work = []
+      for (const run of after) run()
+    },
+    /** Lets time pass with nothing to do, firing the timers that come due. */
+    idle(ms: number) {
+      now += ms
+      for (const [id, timer] of timers) if (timer.at <= now) { timers.delete(id); timer.run() }
+    },
+    waitingFrames: () => frames.size,
+  }
+}
+
+test("a draw that cost little is followed by the next frame, and a costly one by as long a pause as its work took", () => {
+  const main = pacingClock()
+  const frames = pacedFrames(main.clock)
+  let draws = 0
+  const draw = () => { draws++ }
+
+  // Half a millisecond of work each: a draw in every frame, as without pacing.
+  for (let frame = 1; frame <= 4; frame++) {
+    frames.request(draw)
+    main.idle(16)
+    main.frame(0.5)
+    assert.equal(draws, frame)
+  }
+  main.idle(16)
+  main.frame()
+
+  // Sixty milliseconds to render, ten idle, thirty to paint: ninety of work, so ninety of rest before the next draw.
+  frames.request(draw)
+  main.frame(60)
+  assert.equal(draws, 5)
+  frames.request(draw)
+  main.idle(10)
+  main.frame(30)
+  assert.equal(draws, 5, "the next draw waits while the last one is painted")
+  main.idle(89)
+  assert.equal(main.waitingFrames(), 0, "the pause is not over")
+  main.idle(1)
+  assert.equal(main.waitingFrames(), 1)
+  main.frame()
+  assert.equal(draws, 6)
+})
+
+test("a draw asked for before the last one's cost is known still waits out the pause", () => {
+  const main = pacingClock()
+  const frames = pacedFrames(main.clock)
+  let draws = 0
+  // More text is already waiting when the draw runs, so the next draw is asked for before this one is timed.
+  frames.request(() => { draws++; frames.request(() => { draws++ }) })
+  main.frame(60)
+  assert.equal(draws, 1)
+  main.frame(30)
+  assert.equal(draws, 1, "its frame came, and the pause sent it back to wait")
+  main.idle(89)
+  assert.equal(main.waitingFrames(), 0)
+  main.idle(1)
+  main.frame()
+  assert.equal(draws, 2)
+})
+
+test("one slow draw holds the next back a quarter of a second at most, and a cancelled draw never runs", () => {
+  const main = pacingClock()
+  const frames = pacedFrames(main.clock)
+  let draws = 0
+  const draw = () => { draws++ }
+  frames.request(draw)
+  main.frame(4000)
+  main.frame(1000)
+  frames.request(draw)
+  main.idle(249)
+  assert.equal(main.waitingFrames(), 0)
+  main.idle(1)
+  main.frame()
+  assert.equal(draws, 2)
+  main.frame()
+  main.idle(1000)
+
+  // Cancelled while it waits out the pause, and while it waits for its frame.
+  frames.request(draw)
+  main.frame(100)
+  assert.equal(draws, 3)
+  const paused = frames.request(draw)
+  frames.cancel(paused)
+  main.frame(100)
+  main.idle(1000)
+  const due = frames.request(draw)
+  frames.cancel(due)
+  main.frame()
+  main.idle(1000)
+  main.frame()
+  assert.equal(draws, 3)
+  // The pacing carries on afterwards.
+  frames.request(draw)
+  main.frame()
+  assert.equal(draws, 4)
 })

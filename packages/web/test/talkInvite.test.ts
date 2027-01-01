@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import test, { after, type TestContext } from "node:test"
 import React, { act } from "react"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import type { Speech } from "../src/components/Speech"
 import type { Talk } from "../src/components/Talk"
 
@@ -36,8 +36,8 @@ async function tab(t: TestContext) {
   }
   const { createRoot } = await import("react-dom/client")
   const start = t.mock.fn()
-  /** The call as the page sees it. Nothing but `on`, `phase` and `start` matters to the invite. */
-  const talk = (phase: Talk["phase"] = "off") => ({ on: phase !== "off", phase, start, end() {}, mute() {} }) as unknown as Talk
+  /** The call as the page sees it. Nothing but `on`, `up` and `start` matters to the invite. A call is live from the tap, and `up` once its line is open. */
+  const talk = (phase: Talk["phase"] = "off", up = phase !== "off" && phase !== "connecting") => ({ on: phase !== "off", phase, up, start, end() {}, mute() {} }) as unknown as Talk
   const mounted: (() => Promise<void>)[] = []
   cleanup.push(async () => { for (const unmount of mounted) await unmount() })
   // What the page remembers outside the browser's storage lives in the module, so a reload is a new copy of it.
@@ -161,6 +161,9 @@ test("the invite comes back when a call fails to start", async t => {
   const { mount, reload, talk, start, window } = await tab(t)
   const { render, shown, click } = await mount()
   await click("start")
+  // The call looks live from the tap, before its line is open.
+  await render(talk("listening", false))
+  assert.equal(shown(), false)
   await render(talk("connecting"))
   assert.equal(shown(), false)
   // No microphone, no network, a gateway that refused: the call never came up.
