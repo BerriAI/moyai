@@ -1,5 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
+import { PageBehind } from "./PageBehind"
 import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Play, Slack, Star, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { UnseenSessions } from "../desktop"
@@ -348,6 +349,7 @@ function ActionsMenu({ name, children, open: chosen, onOpenChange }: {
     <DropdownMenu.Portal>
       <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
         {children}
+        <PageBehind scrim />
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
   </DropdownMenu.Root>
