@@ -241,7 +241,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
                 <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
                 <A2AGatewayCard />
               </section>}
-          <SpeechSettings key={gatewaySaves} />
+          <SpeechSettings revision={gatewaySaves} />
         </>}
         {active === "harnesses" && <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
           defaults={<>

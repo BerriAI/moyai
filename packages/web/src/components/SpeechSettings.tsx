@@ -1,15 +1,33 @@
 import React from "react"
 import { Button } from "@/components/ui/button"
-import { api } from "../v2-api"
-import { ErrorNotice, Field, PanelHeader, errorMessage, useLoad } from "./ManagementUI"
+import { api, type SpeechSettingsView } from "../v2-api"
+import { ErrorNotice, Field, PanelHeader, errorMessage } from "./ManagementUI"
 
 /** Which gateway models voice and dictation use. Blank means the one Moyai finds on the gateway, so most deployments never open this. */
-export function SpeechSettings() {
-  const { data, setData, error } = useLoad(api.speechSettings)
+export function SpeechSettings({ revision }: {
+  /** Changes when the gateway connection is saved, since another gateway serves other models. */
+  revision: number
+}) {
+  const [data, setData] = React.useState<SpeechSettingsView>()
+  const [error, setError] = React.useState("")
   const [draft, setDraft] = React.useState<{ talkModel?: string; dictationModel?: string }>({})
   const [busy, setBusy] = React.useState(false)
   const [saveError, setSaveError] = React.useState("")
   const [saved, setSaved] = React.useState(false)
+  // The newest request decides what the card shows, so a slow reload cannot undo a save.
+  const newest = React.useRef(0)
+  const show = async (request: Promise<SpeechSettingsView>) => {
+    const id = ++newest.current
+    const next = await request
+    if (id === newest.current) setData(next)
+  }
+  // Loads the card, and loads it again after a gateway save. What is being typed stays, and a save in flight goes first.
+  const loaded = React.useRef<number>(undefined)
+  React.useEffect(() => {
+    if (busy || loaded.current === revision) return
+    loaded.current = revision
+    show(api.speechSettings()).then(() => setError(""), err => setError(errorMessage(err)))
+  }, [busy, revision])
 
   async function save(event: React.FormEvent) {
     event.preventDefault()
@@ -18,7 +36,7 @@ export function SpeechSettings() {
     setSaveError("")
     setSaved(false)
     try {
-      setData(await api.saveSpeechSettings({
+      await show(api.saveSpeechSettings({
         talkModel: (draft.talkModel ?? data.talkModel ?? "").trim() || null,
         dictationModel: (draft.dictationModel ?? data.dictationModel ?? "").trim() || null,
       }))
