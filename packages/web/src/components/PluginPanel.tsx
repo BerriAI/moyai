@@ -55,7 +55,7 @@ export function PluginPanel({ panel, session, expanded, onExpand, onClose }:
   return (
     <aside className="workspace-panel plugin-panel" aria-label={panel.title}>
       <div className="workspace-toolbar plugin-panel-toolbar">
-        <strong>{panel.title}</strong>
+        <span className="plugin-panel-title">{panel.title}</span>
         <span className="plugin-panel-sandboxed" title={`${panel.plugin} runs in a sandboxed frame. ${accessSummary(permissions)}`}>
           <ShieldCheck size={13} aria-hidden /> Sandboxed
         </span>

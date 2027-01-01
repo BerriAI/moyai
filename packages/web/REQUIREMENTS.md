@@ -61,13 +61,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - A button, link, summary, menu item or board card shows a pressed tint on the frame after a finger lands on it, without waiting for the finger to lift or for the result. Inside a list that can scroll it waits 40 ms, a touch that becomes a scroll in that time never shows it, and one that becomes a scroll later clears it at once. A quick tap keeps the tint for at least 100 ms. A mouse keeps hover.
 - Opening or closing the details card over a long conversation changes only the card: the workspace around it keeps its own position, so the conversation under it is not painted again from scratch.
+- A touch or pen opens a menu when it lifts from the menu's button, not when it lands, so a scroll or a swipe between Board columns that starts on the button scrolls and opens nothing. A mouse still opens it on the press, and Enter, Space and the down arrow still open it from the keyboard.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
 
 ## Loading the app
 
 - The page shows the loading screen as soon as its stylesheet arrives, before the app's script has downloaded. It is the same screen the app shows while it checks the account.
 - The sign-in settings and the account are requested while the app's script downloads. Once that script has downloaded, so that they never slow it, Home requests the session list and a session link requests its session. A link with a fragment and every other page request neither early.
-- An answer fetched this early is used once, only if it succeeded and was requested under 30 seconds ago. A refusal or failure is asked again by the app, so sign-in, SSO redirects and session expiry behave as they do for a request made late. Showing the sign-in, setup or error screen, or leaving the page, discards the rest.
+- An answer fetched this early is used once, only if it succeeded and was requested under 30 seconds ago. A refusal or failure is asked again by the app, so sign-in, SSO redirects and session expiry behave as they do for a request made late. Showing the sign-in, setup or error screen, or leaving the page, discards the rest. An answer that is discarded, refused or too old has its download cancelled, so it does not keep a connection. The address `/sessions/stream` is not a session and opens Home.
 - A session link opened on a phone asks for the session list only once that session has arrived or failed, the menu is opened, the reader goes elsewhere, the screen becomes wide, or 30 seconds have passed. The menu is closed until then, and the list would otherwise share the connection with the session.
 - The first session list to arrive is shown. A refresh the session stream asks for while that list is still loading runs after it, not alongside it, or after 10 seconds if the list has not arrived.
 
@@ -79,7 +80,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 ## Opening a session
 
-- The composer can be written in as soon as it is drawn. Where skills are on, the mention editor is fetched while the session loads. If it is still on its way, a plain box of the same height takes the words, and the editor takes them over when it arrives, with the caret at their end if the box was being typed in. Drawing a long history does not hold the editor back.
+- The composer can be written in as soon as it is drawn. Where skills are on, the mention editor is fetched while the session loads. If it is still on its way, a plain box of the same height takes the words, and the editor takes them over when it arrives. If the box was being typed in, typing carries on at the same caret or selection, a `/` or `@` just written opens its picker, and an IME composition in progress is finished in the box first. Drawing a long history does not hold the editor back.
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
 - Those steps start small and double while the page lays each one out in time, up to 24 rows, and shrink after a slow one, so a long conversation is not drawn again once for every six rows. History that lands above what is drawn while the conversation is open, such as a Slack thread once it is read, arrives in the same steps.
 - Opening a conversation downloads only its latest events. The earlier ones follow in pages once those are drawn, newest first, and join the same steps. Until they have all arrived, changed files and pages list only what has loaded.
@@ -92,7 +93,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A running turn keeps its steps in view, its current step says what it is doing, and an opened step follows its live output.
 - A finished reply or Slack message is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer ones have taken its place.
 - Once the Markdown renderer has arrived after a page load, its parser is warmed up with short samples while the page is idle, so the first conversation opened does not wait for it. No sample is parsed within a second of a touch, a key or a scroll.
-- Going back to one of a person's own conversations that is still remembered draws it at once, from the transcript kept and the state its menu row shows, and the server's answer then corrects it. A session waiting on an approval, a Slack conversation, a bot chat and a session someone else shared wait for that answer.
+- Going back to one of a person's own conversations that is still remembered draws it at once, from the transcript kept and the state its menu row shows, and the server's answer then corrects it. A session waiting on an approval or opened from a link to one, a Slack conversation, a bot chat and a session someone else shared wait for that answer. A harness, model or profile picked before the answer stands, and until then a message or a saved task that is started names no model the person did not pick.
 - A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
 - A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.
 
@@ -196,7 +197,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 [docs/plugin-security.md](../../docs/plugin-security.md) is the standard. These are the parts the web app holds.
 
-- A third-party panel registers on the `session.sidePanel` slot with a title and gets a header button with that title. It is drawn in a frame whose `sandbox` is exactly `allow-scripts`.
+- A third-party panel registers on the `session.sidePanel` slot with a title and gets a row with that title in the session details card, on desktop and phone. The top bar gains no button. It is drawn in a frame whose `sandbox` is exactly `allow-scripts`.
 - The frame loads the panel's page from the plugin's own origin. A page on Moyai's origin is not framed and the panel says so. HTTPS is required, except for a local plugin host at `http://localhost` or `http://127.0.0.1`. Nothing about the session or the person is in the address.
 - The frame cannot read Moyai's page, cookies or storage, and the plugin origin's policy lets it load only its own files and refuses fetch, XHR, WebSocket, beacons and forms. It cannot block WebRTC, so the data an admin approved is the real boundary. `e2e/plugin-frame.test.mjs` tries each of these in a real browser.
 - A plugin receives data only for a permission its manifest asks for and an admin approved. `session.read.meta` gives the open session's ID, title, status, harness and model. A permission Moyai does not define grants nothing, and each permission copies named fields, so nothing else on the session can reach a plugin.

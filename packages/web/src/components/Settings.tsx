@@ -1,5 +1,6 @@
 import React from "react"
 import { DropdownMenu, Tabs } from "radix-ui"
+import { MenuTrigger } from "./MenuTrigger"
 import { PageBehind } from "./PageBehind"
 import { BarChart3, Check, Minus, MoreHorizontal, Plus, ShieldCheck, Tag, Users, UsersRound } from "lucide-react"
 import { BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS, PERMISSIONS, PERMISSION_GROUPS, isBuiltInRole, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type Permission, type RoleView, type SessionProfiles, type SsoSettingsView, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
@@ -487,7 +488,7 @@ function RolesSettings({ canManage, canSeeUsers, held, onOpenUsersForRole, onPer
               <span className="settings-role-head">
                 <span className="settings-role-name">{role.name}</span>
                 {canManage && <DropdownMenu.Root>
-                  <DropdownMenu.Trigger asChild><Button variant="ghost" size="icon" aria-label={`Actions for ${role.name}`}><MoreHorizontal size={14} /></Button></DropdownMenu.Trigger>
+                  <MenuTrigger asChild><Button variant="ghost" size="icon" aria-label={`Actions for ${role.name}`}><MoreHorizontal size={14} /></Button></MenuTrigger>
                   <DropdownMenu.Portal>
                     <DropdownMenu.Content className="menu settings-menu" align="end" sideOffset={4}>
                       {!role.builtIn && <DropdownMenu.Item className="settings-menu-item" onSelect={() => setDialog({ kind: "edit", role })}>Edit role</DropdownMenu.Item>}
@@ -736,7 +737,7 @@ function UsersSettings({ currentUserId, passwordAccounts, canManageUsers, canMan
           <td className="settings-muted-cell">{user.disabled ? <span className="settings-tag settings-tag-danger">Disabled</span> : lastActive(user)}</td>
           <td className="settings-actions-cell">
             {canManageUsers && manageable && <DropdownMenu.Root>
-              <DropdownMenu.Trigger asChild><Button variant="ghost" size="icon" aria-label={`Actions for ${user.name}`}><MoreHorizontal size={16} /></Button></DropdownMenu.Trigger>
+              <MenuTrigger asChild><Button variant="ghost" size="icon" aria-label={`Actions for ${user.name}`}><MoreHorizontal size={16} /></Button></MenuTrigger>
               <DropdownMenu.Portal>
                 <DropdownMenu.Content className="menu settings-menu" align="end" sideOffset={4}>
                   <DropdownMenu.Item className="settings-menu-item" onSelect={() => setDialog({ kind: "edit", user })}>Edit details</DropdownMenu.Item>

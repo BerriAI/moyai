@@ -6,6 +6,7 @@ import type { AppConfig } from "./config.js"
 import type { Store } from "./db/store.js"
 import { GitHubAccessError, type GitHubAccess } from "./github.js"
 import type { SessionOrchestrator } from "./runtime/lifecycle.js"
+import { botStore } from "./plugins/bots/store.js"
 
 const id = z.number().int().positive().safe()
 const actions = z.enum(["opened", "reopened", "edited", "labeled", "unlabeled", "assigned", "unassigned", "closed"])
@@ -45,7 +46,7 @@ export async function dispatchIssue(
   const { repository, installation, issue, action } = parsed.data
   const name = repository.full_name.toLowerCase()
   const owners = new Map<string, Bot[]>()
-  for (const bot of await store.listBots()) {
+  for (const bot of await botStore(store).listBots()) {
     if (!bot.enabled || bot.maxChildSessions === 0 || !matches(bot.systemPrompt, parsed.data)) continue
     const bots = owners.get(bot.ownerId)
     if (bots) bots.push(bot)

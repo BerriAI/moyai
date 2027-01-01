@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
 import React, { act } from "react"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
@@ -54,7 +54,7 @@ async function mount(t: TestContext, panel = notes) {
 test("a third-party panel renders in a sandboxed frame with Moyai's own chrome around it", { timeout: 20000 }, async t => {
   const { container, slot, closed } = await mount(t)
   assert.equal(slot.id, "plugin:acme-notes:notes")
-  assert.equal(slot.title, "Notes", "the session view names its header button after the panel")
+  assert.equal(slot.title, "Notes", "the details card names its row after the panel")
   assert.equal(slot.available({ canShowFiles: false, hasSessionItems: false, pullRequests: [] }), true)
 
   const frame = container.querySelector("iframe")!
@@ -77,4 +77,35 @@ test("a panel on the app's own origin is never framed", { timeout: 20000 }, asyn
   assert.equal(container.querySelector("iframe"), null)
   assert.match(container.querySelector("[role=alert]")!.textContent ?? "", /not served from a plugin address/)
   assert.match(container.querySelector(".plugin-panel-sandboxed")!.getAttribute("title") ?? "", /It cannot read anything from this session\.$/)
+})
+
+test("the details card has a row for each titled panel, and the row opens it", { timeout: 20000 }, async t => {
+  const { window } = new JSDOM('<div id="root"></div>', { url: "https://moyai.example/sessions/s1" })
+  const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
+  t.after(async () => { for (const close of cleanup.reverse()) await close() })
+  for (const [key, value] of Object.entries({ window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+    cleanup.push(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key))
+  }
+  const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true, hmr: false }, appType: "custom" })
+  cleanup.push(() => server.close())
+  const { SessionDetails } = await server.ssrLoadModule("/components/SessionDetails.tsx") as typeof import("../src/components/SessionDetails")
+  const { createRoot } = await import("react-dom/client")
+  const container = document.querySelector("#root")!
+  const root = createRoot(container)
+  cleanup.push(() => act(async () => root.unmount()))
+  const opened: string[] = []
+  const details = (panels?: { id: string; title: string; onOpen: () => void }[]) => React.createElement(SessionDetails, {
+    session, rows: { children: [], desktop: false, workspace: false, workspaceReady: false, pause: false, changes: false },
+    computer: { open: false }, files: [], busy: false, desktopBusy: false, panels,
+    onComputer() {}, onWorkspace() {}, onCheckpoint() {}, onSelectSession() {},
+  } as never)
+  await act(async () => { root.render(details()) })
+  assert.equal(container.querySelector('section[aria-label="Plugins"]'), null, "no section when no plugin has a panel")
+  await act(async () => { root.render(details([{ id: "plugin:acme-notes:notes", title: "Notes", onOpen: () => opened.push("notes") }])) })
+  const row = container.querySelector<HTMLButtonElement>('section[aria-label="Plugins"] button.details-row')!
+  assert.equal(row.textContent, "Notes")
+  await act(async () => row.click())
+  assert.deepEqual(opened, ["notes"])
 })

@@ -21,6 +21,7 @@ import { resolveSessionDefaults } from "../session-defaults.js"
 import { readHarnessPolicy } from "../harness-policy.js"
 import { Email } from "./auth.js"
 import { SecretChange } from "./credentials.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const GeneralSettings = BotSchema.pick({
   name: true,
@@ -176,7 +177,7 @@ export function registerBotRoutes(
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const bots = (await store.listBots()).filter(bot => !bot.incognito || !actingUser(request))
+    const bots = (await botStore(store).listBots()).filter(bot => !bot.incognito || !actingUser(request))
     if ((request.query as { scope?: string }).scope === "mine") return { bots: bots.filter(bot => bot.ownerId === user.id) }
     let account: ReturnType<typeof findDirectoryUser> | undefined
     const viewer = () => account ??= findDirectoryUser(store, user.id)
@@ -189,7 +190,7 @@ export function registerBotRoutes(
   app.get<{ Params: { id: string } }>("/api/bots/:id", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const bot = await store.getBot(request.params.id)
+    const bot = await botStore(store).getBot(request.params.id)
     if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
     return { bot: visibleBot(bot, user.id) }
   })
@@ -197,7 +198,7 @@ export function registerBotRoutes(
   app.get<{ Params: { id: string } }>("/api/bots/:id/activity", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const bot = await store.getBot(request.params.id)
+    const bot = await botStore(store).getBot(request.params.id)
     if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
     const query = z.object({
       offset: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
@@ -261,7 +262,7 @@ export function registerBotRoutes(
     } catch {
       return reply.status(400).send({ error: `Unknown sandbox '${bot.blueprintId}'.` })
     }
-    await store.upsertBot(bot)
+    await botStore(store).upsertBot(bot)
     syncBots?.()
     return reply.status(201).send({ bot })
   })
@@ -283,7 +284,7 @@ export function registerBotRoutes(
     // Asks the gateway if needed, before the locks below: checks inside them use the saved answer.
     await groupIdsOf(store, user.id, user.teamId)
     const bot = await store.withTaskLock(id, null, async tx => {
-      const existing = await tx.getBot(id)
+      const existing = await botStore(tx).getBot(id)
       if (!existing || !canEditBot(existing, user.id) || !await canUseBot(tx, existing, user.id, user.teamId)) return null
       const { expectedUpdatedAt, expectedWorkspaceEdit, chatAccess, ...patch } = parsed.data
       const owner = existing.ownerId === user.id
@@ -325,7 +326,7 @@ export function registerBotRoutes(
         chatGuests = guests
       }
       const updatedAt = new Date(Math.max(Date.now(), Date.parse(seen) + 1)).toISOString()
-      return tx.upsertBot(BotSchema.parse({ ...applyEdit(existing, patch, owner, updatedAt), chatGuests }))
+      return botStore(tx).upsertBot(BotSchema.parse({ ...applyEdit(existing, patch, owner, updatedAt), chatGuests }))
     })
     if (!bot) return reply.status(404).send({ error: "Bot not found" })
     syncBots?.()
@@ -339,19 +340,19 @@ export function registerBotRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     reply.header("cache-control", "no-store")
     const { id } = request.params
-    if ((await store.getBot(id))?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found" })
+    if ((await botStore(store).getBot(id))?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found" })
     return { names: Object.keys(await orchestrator.credentials.botSecrets.read(id)).sort() }
   })
   app.put<{ Params: { id: string } }>(secretsPath, { bodyLimit: 32_768 }, async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params
-    if ((await store.getBot(id))?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found" })
+    if ((await botStore(store).getBot(id))?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found" })
     const parsed = SecretChange.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: "Invalid secret name or value." })
     // Under the lock that deletes the bot, so a late save cannot leave its secrets behind.
     const saved = await store.withTaskLock(id, null, async tx => {
-      if (!await tx.getBot(id)) return false
+      if (!await botStore(tx).getBot(id)) return false
       await orchestrator.credentials.botSecrets.change(id, parsed.data.name, parsed.data.value, tx)
       return true
     })
@@ -362,7 +363,7 @@ export function registerBotRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    const bot = await store.getBot(id)
+    const bot = await botStore(store).getBot(id)
     if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
     const settings = chatSettings(bot.ownerId === user.id ? bot : sharedBot(bot))
@@ -376,7 +377,7 @@ export function registerBotRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    const bot = await store.getBot(id)
+    const bot = await botStore(store).getBot(id)
     if (bot?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found" })
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
     const parsed = DelegationSchema.safeParse(request.body ?? {})
@@ -398,10 +399,10 @@ export function registerBotRoutes(
     // Use the same bot lock as chat, task and schedule creation. Check all
     // owners' dependencies without exposing another user's work.
     const result = await store.withTaskLock(id, null, async tx => {
-      if ((await tx.getBot(id))?.ownerId !== user.id) return "missing"
-      if (await tx.botInUse(id)) return "in-use"
+      if ((await botStore(tx).getBot(id))?.ownerId !== user.id) return "missing"
+      if (await botStore(tx).botInUse(id)) return "in-use"
       await tx.updateGatewayGrant(botSecretsKey(id), async () => null)
-      return await tx.deleteBot(id) ? "deleted" : "missing"
+      return await botStore(tx).deleteBot(id) ? "deleted" : "missing"
     })
     if (result === "missing") return reply.status(404).send({ error: "Bot not found" })
     if (result === "in-use") {

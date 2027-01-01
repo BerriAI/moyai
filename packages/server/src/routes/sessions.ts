@@ -47,6 +47,7 @@ import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
 import { keepTalkTurns } from "./talk.js"
 import { goalStore } from "../plugins/goals/store.js"
+import { botStore } from "../plugins/bots/store.js"
 import { sessionThumbnail } from "./session-thumbnail.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
@@ -204,7 +205,7 @@ export function registerSessionRoutes(
       return reply.status(404).send({ error: "Session not found" })
     }
     if (request.method === "POST" && path === "/api/sessions/:id/messages" && session.botId) {
-      const bot = await store.getBot(session.botId)
+      const bot = await botStore(store).getBot(session.botId)
       if (!bot || (session.taskKey && bot.ownerId !== user.id) || !await canUseBot(store, bot, user.id, user.teamId)) {
         return reply.status(404).send({ error: "Bot not found" })
       }
@@ -454,7 +455,7 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
-    if (input.botId && (await store.getBot(input.botId))?.ownerId !== user.id) {
+    if (input.botId && (await botStore(store).getBot(input.botId))?.ownerId !== user.id) {
       return reply.code(404).send({ error: "Bot not found" })
     }
     const parent = input.parentSessionId ? await store.getSession(input.parentSessionId) : undefined

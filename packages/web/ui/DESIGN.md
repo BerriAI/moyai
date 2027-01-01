@@ -150,13 +150,16 @@ Sections, each with 6px padding and a hairline between them:
 
 1. **Sandbox**: Computer (chevron), Files (chevron), Pause sandbox.
 2. **Git**: `repo / branch` (repo muted, branch foreground, ellipsis) with a muted trailing state like `Dirty · ↑2`; Open PR (or Update PR) in accent, the only blue in the card; Changes with a trailing file count.
-3. **Child sessions**: an 11px label with a running count, then one row per child: harness logo with an 8px status dot on its corner, title, and a muted trailing status word.
+3. **Plugins**: one row per third-party panel an admin approved: a puzzle icon, the panel's title, and a chevron. The row opens the panel as a docked panel. The section is absent when there is none.
+4. **Child sessions**: an 11px label with a running count, then one row per child: harness logo with an 8px status dot on its corner, title, and a muted trailing status word.
 
 Rows are 32px: 16px muted icon, 10px gap, label, trailing value in 12px muted tabular numbers. Hover `--ui-hover`. The card hides whenever a docked panel opens.
 
 ### Docked panels: Files/diff and Computer
 
 Canvas background with a 1px hairline left border; no card, no radius. A 44px toolbar holds small tabs (26px high, 12px medium, 6px radius, selected on `--ui-selection`) and 28px muted icon buttons (expand, close, refresh) on the right. Expanding a panel removes the border and takes the full workspace.
+
+A third-party plugin's panel is a docked panel too. Its toolbar is Moyai's: the panel's title in medium weight, a 12px muted Sandboxed label with a shield icon whose tooltip says what the plugin can read, then expand and close. A hairline under the toolbar separates it from the frame, and everything below that line is the plugin's.
 
 **Files and diff**: a 28px context line (repo and branch in 12px, foreground repo name, refresh on the right). File rows are 32px and sticky while scrolling their hunks: chevron, a status letter chip (`M` warning, `A` success, `D` danger, tinted at low alpha), the path in mono, and `+n −n` counts in 11px mono on the right. Hover adds a 3px inset edge on the left. Diff blocks sit on a faint well (canvas mixed 3% toward foreground), 8px radius, 12/20 mono. Hunk headers are a slightly stronger tint, 11px. Added and removed lines get a 16% tint of success or danger plus a 2px inset edge in the full color; gutter signs take the same color.
 

@@ -184,6 +184,8 @@ function App({ account, onAccountChange }: {
     skill: SkillRef
   } | null>(null)
   const [approvalTarget, setApprovalTarget] = React.useState<{ sessionId: string | null; id: string }>()
+  const approvalTargetRef = React.useRef(approvalTarget)
+  approvalTargetRef.current = approvalTarget
   const activeSessionId = route.tab === "sessions" ? route.sessionId : retainedSessionId
   // A phone that opens a session link shows the session, not the list, so the list waits for the session.
   const phone = usePhone()
@@ -403,7 +405,7 @@ function App({ account, onAccountChange }: {
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const openSession = activeSession?.id === activeSessionId ? activeSession : null
   const setSelectedHarness = (harness: string) => {
-    keepSessionChoice(initializedSessionSelection, openSession)
+    keepSessionChoice(initializedSessionSelection, openSession, true)
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
     else setDraftChoice(selectDraftHarness(models, harness, draft))
   }
@@ -779,7 +781,8 @@ function App({ account, onAccountChange }: {
       onRemembered: (events) => {
         // A session that is already on screen keeps what it shows until its metadata arrives.
         const row = activeSessionRef.current?.id === activeSessionId ? undefined : rememberedSessionRow(
-          sessionsRef.current, activeSessionId, accountId, slackSessionsRef.current.has(activeSessionId) || fromSlack(events))
+          sessionsRef.current, activeSessionId, accountId, slackSessionsRef.current.has(activeSessionId) || fromSlack(events),
+          approvalTargetRef.current?.sessionId === activeSessionId)
         if (!row) return false
         shownEarly = true
         setActiveSession(row)
@@ -1405,7 +1408,8 @@ function App({ account, onAccountChange }: {
             hasRuns={runs.some(run => run.sessionId === activeSessionId)}
             onStartBacklog={async draft => {
               if (activeSessionId) await submitSessionMessage(activeSessionId, () =>
-                startBacklogTask(activeSessionId, draft, activeSession?.isBotChat ? undefined : selectedModel, pendingEffort))
+                // As for a message: a session shown before its metadata names no model the person did not pick.
+                startBacklogTask(activeSessionId, draft, messageModel(initializedSessionSelection, activeSession?.isBotChat, selectedModel), pendingEffort))
             }}
             onInterrupt={handleInterrupt}
             onCheckpoint={async () => {
