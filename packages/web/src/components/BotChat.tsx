@@ -31,24 +31,35 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
   // A list still being read may be about to name this bot. Its read time draws again when that read ends, even with the same list.
   const settled = list.dataUpdatedAt > 0 && queryClient.getQueryState(botsKey)?.fetchStatus !== "fetching"
   // A list read before this chat opened, or already on its way then, may be older than its bot. The chat calls its bot gone
-  // only on the word of a read it started itself, and a read that failed is nobody's word.
+  // only when the list on screen is one it read itself, and a read that failed is nobody's word.
   const missing = Boolean(botId) && settled && !bot
-  const [read, setRead] = React.useState<string>()
-  const confirmed = missing && read === botId
+  const [own, setOwn] = React.useState<{ botId: string; at: number }>()
+  const confirmed = missing && own !== undefined && own.botId === botId && own.at === list.dataUpdatedAt
   const botError = !botId ? "" : list.error ? errorMessage(list.error) : confirmed ? "Bot not found." : ""
   const { refetch } = list
+  // What the chat's own reads are doing, for the effect below, which can run before their answer is drawn.
+  const reading = React.useRef<{ busy: number; at?: number; asked?: string }>({ busy: 0 })
   const loadBot = React.useCallback(async () => {
     if (!botId) return
-    // Starting a read drops one already on its way, so this is the list as it is now.
-    if ((await refetch()).isSuccess) setRead(botId)
+    reading.current.busy++
+    try {
+      // Starting a read drops one already on its way, so this is the list as it is now.
+      const result = await refetch()
+      if (!result.isSuccess) return
+      reading.current.at = result.dataUpdatedAt
+      setOwn({ botId, at: result.dataUpdatedAt })
+    } finally { reading.current.busy-- }
   }, [botId, refetch])
-  const asked = React.useRef<string>(undefined)
+  const listedAt = list.dataUpdatedAt
   React.useEffect(() => {
-    // Once for each bot: after a failed read, Retry and opening the bot's settings read again.
-    if (!missing || confirmed || asked.current === botId) return
-    asked.current = botId
+    const state = reading.current
+    if (!missing || confirmed || state.busy || state.at === listedAt) return
+    // Once for each list that leaves the bot out: after a failed read, Retry and opening the bot's settings read again.
+    const key = `${botId} ${listedAt}`
+    if (state.asked === key) return
+    state.asked = key
     void loadBot()
-  }, [missing, confirmed, botId, loadBot])
+  }, [missing, confirmed, botId, listedAt, loadBot])
   const setBot = React.useCallback((saved: Bot) => {
     queryClient.setQueryData<Awaited<ReturnType<typeof api.listBots>>>(botsKey, current => current && { ...current, bots: current.bots.map(item => item.id === saved.id ? saved : item) })
   }, [queryClient])

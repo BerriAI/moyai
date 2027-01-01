@@ -3403,10 +3403,12 @@ test("Bots stops opening a bot once its old chat has itself read a list that has
   let reads = 0
   let failing = false
   let held: Promise<void> | undefined
+  // Answers for the coming reads, ahead of `bots`.
+  const queued: object[][] = []
   t.mock.method(globalThis, "fetch", async (path: string) => {
     if (path !== "/api/bots") return Response.json({ outcomes: [], available: false })
     reads++
-    const answer = failing ? Response.json({ error: "List unavailable" }, { status: 500 }) : Response.json({ bots })
+    const answer = failing ? Response.json({ error: "List unavailable" }, { status: 500 }) : Response.json({ bots: queued.shift() ?? bots })
     await held
     return answer
   })
@@ -3463,6 +3465,16 @@ test("Bots stops opening a bot once its old chat has itself read a list that has
   arrive()
   await settle()
   assert.match(container.textContent, /What should Scout do\?/)
+  assert.equal(stored(), "scout")
+
+  // Having read the list itself earlier, for the bot's settings, does not make a later list the chat's own.
+  await clickButton(container, "Settings")
+  await settle()
+  queued.push([])
+  reads = 0
+  await act(async () => { window.dispatchEvent(new window.Event("moyai:bots-updated")) })
+  await settle()
+  assert.equal(reads, 2, "the list that left the bot out, then the chat's own")
   assert.equal(stored(), "scout")
 })
 
