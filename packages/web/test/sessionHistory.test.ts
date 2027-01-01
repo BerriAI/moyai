@@ -10,7 +10,7 @@ import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, go
 import { HomeActivity } from "../src/components/HomeActivity"
 import { boardTasks } from "../src/components/kanbanState"
 import { UnseenSessions } from "../src/desktop"
-import { forgetSidebarOpen } from "../src/sidebarOpenState"
+import { forgetSidebarOpen, setSidebarOpen } from "../src/sidebarOpenState"
 
 // Open and closed choices are remembered across mounts, so each test starts without any.
 afterEach(forgetSidebarOpen)
@@ -715,6 +715,15 @@ test("the Archive draws its rows once opened, and a long list draws every row af
     // History groups an automation's runs and starts them closed, here as in Recent.
     const group = archive.querySelector<HTMLButtonElement>("button[aria-expanded]")!
     assert.deepEqual([group.getAttribute("aria-expanded"), group.title, group.querySelector("small")!.textContent], ["false", "Nightly sweep", "2"])
+    // A section closed by hand takes no share of the first screenful, so the next open one still draws its rows at once.
+    const working = Array.from({ length: 30 }, (_, index) => ({ ...first, id: `working-${index}`, title: `Working ${index}`, status: "running" as const }))
+    const mixed = historyRows([...working, ...recent], new Set())
+    const drawnIn = (label: string) => (renderToStaticMarkup(createElement(SessionHistory, { rows: mixed, ...props }))
+      .split("<details").find(part => part.includes(`data-group="${label}"`))?.match(/class="session-title"/g) ?? []).length
+    assert.deepEqual([drawnIn("Working"), drawnIn("Recent")], [20, 0], "an open Working section fills the first screenful")
+    setSidebarOpen("group:Working", false)
+    assert.deepEqual([drawnIn("Working"), drawnIn("Recent")], [0, 20])
+    setSidebarOpen("group:Working", true)
     // Closing it takes its rows away again. The group the user opened inside is still open on the way back.
     act(() => group.click())
     act(() => {

@@ -790,8 +790,9 @@ function DayGroups({ rows, flat, unlabeled, scope, matches, automationNames, ...
   }
   if (unlabeled) return <>{list([...pinned, ...recent], take([...pinned, ...recent]))}</>
   return <>{groups.map(([label, items]) => {
-    // The Archive draws nothing until it is opened, and then all of it, so it takes no share of the first screenful.
-    const drawn = label === "Archive" ? items.length : take(items)
+    // A closed section draws nothing until it is opened, and then all of it, so it takes no share of the first screenful.
+    const open = sidebarOpen(`group:${flat ? "Search" : label}`) ?? label !== "Archive"
+    const drawn = open ? take(items) : items.length
     return <Section key={label} label={label} count={items.length} flat={flat}>
       {/* Repeated runs only tuck away once they are history: what needs the user, is running or was pinned stays in view. */}
       {() => list(items, drawn, label, label !== "Recent" && label !== "Archive")}
