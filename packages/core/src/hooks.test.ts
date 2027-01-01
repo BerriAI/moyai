@@ -145,6 +145,20 @@ test("a synchronous hook that overruns its timeout blocks", async () => {
   assert.equal(signal?.aborted, true);
 });
 
+test("a synchronous hook that overruns its timeout and then throws is a timeout", async () => {
+  const { runner } = collect();
+  let signal: AbortSignal | undefined;
+  runner.before("turn", (_p, ctx) => {
+    signal = ctx.signal;
+    const until = performance.now() + 30;
+    while (performance.now() < until);
+    throw new Error("late");
+  }, { timeoutMs: 5 });
+  const result = await runner.runBefore("turn", { prompt: "hi" });
+  assert.equal(result.blocked && result.reason, "timeout");
+  assert.equal(signal?.aborted, true);
+});
+
 test("a hook that rejects after its timeout leaves no unhandled rejection", async () => {
   const { runner } = collect();
   const unhandled: unknown[] = [];
