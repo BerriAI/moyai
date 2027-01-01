@@ -3,7 +3,8 @@ import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { it, type TestContext } from "node:test"
 import { loadConfig } from "../config.js"
-import { LiteLLMGateway, pickSpeechModels } from "./litellm.js"
+import { pickSpeechModels } from "@moyai/core"
+import { LiteLLMGateway } from "./litellm.js"
 
 const listed = ["anthropic/claude-haiku-5-5", "openai/gpt-realtime", "openai/gpt-realtime-2.1", "openai/gpt-realtime-2.1-mini",
   "openai/gpt-realtime-2025-08-28", "openai/gpt-realtime-translate", "openai/whisper-1", "openai/gpt-4o-mini-transcribe"]

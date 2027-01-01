@@ -28,7 +28,7 @@ import { GatewayConnect } from "./components/CustomizationsGateway"
 import { SkillsPanel } from "./components/Skills"
 import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
-import { SessionView } from "./components/SessionView"
+import { preloadPromptInput, SessionView } from "./components/SessionView"
 import type { IncognitoMode } from "./components/Incognito"
 import { useComposerDrafts } from "./components/composerDraft"
 import { activeOrQueuedRunId } from "./components/composerState"
@@ -38,6 +38,7 @@ import {
   ConnectorsPanel,
   OutcomeDetailPanel,
 } from "./components/Panels"
+import { pacedFrames } from "./streamPacing"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
@@ -60,6 +61,7 @@ import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
+import { lazyChunk } from "./lazyChunk"
 import { installPressFeedback } from "./press"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 import { Menu } from "lucide-react"
@@ -75,7 +77,7 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
   return apps
 }
 
-const Settings = React.lazy(() => import("./components/Settings"))
+const Settings = lazyChunk(() => import("./components/Settings").then(module => module.default))
 const emptyTimeline = createSessionTimeline().snapshot()
 const NO_MODELS = "No models are available. Ask an admin to check the AI Gateway settings."
 /** Whether the composer of a chat offers skills and connectors. Other chats send a chosen skill to a new one. */
@@ -97,6 +99,11 @@ function App({ account, onAccountChange }: {
 }) {
   const workspaceApps = React.useMemo(() => workspaceAppsFor(account?.role, account?.permissions),
     [account?.role, account?.permissions])
+  // The mention editor is a chunk of its own. Fetched while the session loads, it is in the composer's first draw.
+  const writesMentions = account?.skillsEnabled
+  React.useEffect(() => {
+    if (writesMentions) void preloadPromptInput()
+  }, [writesMentions])
   const {
     route,
     githubReturn,
@@ -107,6 +114,9 @@ function App({ account, onAccountChange }: {
     navigate: navigateRoute,
   } = useAppRoute(workspaceApps)
   usePageUsage(route)
+  // Settings is one tap from every page, so its code is fetched while the page is idle instead of on that tap.
+  const signedIn = Boolean(account)
+  React.useEffect(() => { if (signedIn) return Settings.preloadWhenIdle() }, [signedIn])
   const routeRef = React.useRef(route)
   routeRef.current = route
   const activeTab = route.tab
@@ -613,6 +623,7 @@ function App({ account, onAccountChange }: {
 
     const initial = newSession.current
     newSession.current = null
+    const frames = pacedFrames()
     const transcript = openSessionTranscript({
       id: activeSessionId,
       cache: transcriptCache,
@@ -620,8 +631,8 @@ function App({ account, onAccountChange }: {
       revision: { issued: sessionRefreshRef, applied: appliedSessionRevision },
       getSession: api.getSession,
       subscribe: subscribeSessionEvents,
-      requestFrame: (callback) => requestAnimationFrame(callback),
-      cancelFrame: (handle) => cancelAnimationFrame(handle),
+      requestFrame: frames.request,
+      cancelFrame: frames.cancel,
       onLoaded: (detail) => {
         setSessionLoadError("")
         applySessionState(detail)
@@ -953,6 +964,15 @@ function App({ account, onAccountChange }: {
     },
   })
   const listed = sessions.find(item => item.id === activeSession?.id)
+  // One object until one of its sources changes, so what is drawn from the session is not drawn again on every render.
+  const shownSession = React.useMemo(() => activeSession && listed ? {
+    ...activeSession,
+    // Only the sidebar response includes pull request summaries, and it is also the
+    // live source for titles: agent renames update it without setting titleEdited.
+    pullRequests: listed.pullRequests,
+    title: listed.title,
+    titleEdited: listed.titleEdited,
+  } : activeSession, [activeSession, listed])
   const syncedListedRef = React.useRef<Session | undefined>(undefined)
   React.useEffect(() => {
     if (!activeSession || !listed || syncedListedRef.current === listed) return
@@ -1083,14 +1103,7 @@ function App({ account, onAccountChange }: {
             slackChannelName={channelName}
             slackDestination={slackDestination}
             slackReplies={repliesShared}
-            session={activeSession && listed ? {
-              ...activeSession,
-              // Only the sidebar response includes pull request summaries, and it is also the
-              // live source for titles: agent renames update it without setting titleEdited.
-              pullRequests: listed.pullRequests,
-              title: listed.title,
-              titleEdited: listed.titleEdited,
-            } : activeSession}
+            session={shownSession}
             sessions={sessions}
             timeline={timeline}
             approvals={approvals}
