@@ -45,6 +45,7 @@ import { pullRequestApprovalId } from "../credentials/github.js"
 import { GitHubAccessError } from "../github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
+import { keepTalkTurns } from "./talk.js"
 import { goalStore } from "../plugins/goals/store.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
@@ -143,7 +144,7 @@ export function registerSessionRoutes(
   async function sharedFields(session: Session): Promise<Partial<Session>> {
     const owner = await findDirectoryUser(store, session.userId)
     return { sharedBy: owner?.name || owner?.email || "a teammate",
-      folderId: null, boardStage: null, needsYou: null, backlogDraft: null }
+      folderId: null, boardStage: null, needsYou: null, nextSteps: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
   async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: string[] }> {
@@ -423,6 +424,11 @@ export function registerSessionRoutes(
     const unpersonalized = input.unpersonalized || (!input.botId && parent?.unpersonalized)
     if (unpersonalized && input.mentions?.length) return reply.code(400).send({ error: unpersonalizedMentions })
     const backlog = input.boardStage === "backlog"
+    // A call on Home has no session to keep its words in until now. Only a person's own chat can be spoken with.
+    // A create that can find an earlier chat again by its key takes no turns, so they only ever open a chat made here.
+    const talk = input.botId || backlog || uploads || fromMcp ? [] : input.talk ?? []
+    // A call that asked for no work is named for the first thing the person said.
+    const spoken = talk.find(turn => turn.role === "user")?.text
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
       // Reuse the existing conversation binding if a sender retries a lost response.
@@ -432,7 +438,7 @@ export function registerSessionRoutes(
       userId: user.id,
       teamId: user.teamId,
       isAdmin: user.role === "admin",
-      title: input.title ?? (input.prompt === undefined ? undefined : readableTitle(input.prompt)),
+      title: input.title ?? (input.prompt?.trim() ? readableTitle(input.prompt) : spoken ? readableTitle(spoken) : input.prompt === undefined ? undefined : readableTitle(input.prompt)),
       titleEdited: input.title !== undefined,
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
@@ -448,6 +454,17 @@ export function registerSessionRoutes(
       acting: Boolean(actingUser(request)),
     })
 
+    // A chat that could not be opened as asked, by its spoken turns or its first message, is not left behind. With
+    // turns the chat is always one this request made. Without them this removes only a chat that is still empty.
+    const discard = () => store.withSession(session.id, async (tx, current) => {
+      if (current.latestEventSeq <= talk.length) await tx.deleteSession(session.id)
+    }).catch(() => {})
+    try {
+      await keepTalkTurns(store, orchestrator, session.id, talk)
+    } catch (error) {
+      await discard()
+      throw error
+    }
     const started = !backlog && input.prompt?.trim()
       ? await orchestrator.startTurn({
           interactive: true, uploads,
@@ -461,7 +478,7 @@ export function registerSessionRoutes(
           teamId: user.teamId,
         }).catch(async error => {
           // A refused first message leaves no empty chat behind.
-          await store.withSession(session.id, async (tx, current) => { if (!current.latestEventSeq) await tx.deleteSession(session.id) }).catch(() => {})
+          await discard()
           throw error
         })
       : null
