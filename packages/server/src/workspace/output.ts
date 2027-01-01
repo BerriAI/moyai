@@ -6,8 +6,8 @@ export function workspaceOutput(events: SessionEvent[], streaming: boolean) {
   const messages = events.filter(event => event.kind === "assistant_segment")
   const terminal = events.find(event => event.kind === "assistant_message")
   // The turn ended on an intentionally blank (invisible-only) reply. The
-  // runner drops that segment, and with personal secrets its deltas are not
-  // stored either, so without the mark the previous visible segment — a
+  // runner drops that segment, and an older runner with personal secrets stores
+  // no deltas either, so without the mark the previous visible segment — a
   // private progress update — would read as the final answer.
   const blankFinal = terminal?.payload.blankFinal === true
   if (streaming || messages.length) {

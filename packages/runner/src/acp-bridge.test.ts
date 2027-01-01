@@ -1065,7 +1065,7 @@ describe("ACP process reuse", () => {
     }
   })
 
-  it("does not report tool progress after sending a complete personal-secret message", async t => {
+  it("streams narration as it is written on a personal-secret turn", async t => {
     const app = createRunnerApp({ workspaceDir: root })
     t.after(() => app.close())
     const response = await app.inject({ method: "POST", url: "/turns", payload: {
@@ -1074,10 +1074,32 @@ describe("ACP process reuse", () => {
     } })
     assert.equal(response.statusCode, 200)
     const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
-    const narration = events.findIndex(event => event.type === "message" && event.text === "Running tests.")
+    const narration = events.findIndex(event => event.type === "delta" && event.text === "Running tests.")
     assert.ok(narration >= 0 && narration < events.findIndex(event => event.type === "tool_call"))
-    assert.ok(!events.some(event => event.type === "delta"))
+    assert.deepEqual(events.flatMap(event => event.type === "delta" ? [event.text] : []), ["Running tests.", "Ren", "amed the file."])
+    // The deltas are the transcript, so a whole message on top would repeat the text.
+    assert.ok(!events.some(event => event.type === "message"))
     assert.ok(!events.some(event => event.type === "status" && event.code === "long_wait"))
+    assert.equal(events.at(-1)?.type, "complete")
+  })
+
+  it("redacts a personal secret that is split across streamed deltas", async t => {
+    const app = createRunnerApp({ workspaceDir: root })
+    t.after(() => app.close())
+    const secret = `sk-${randomUUID()}`
+    const response = await app.inject({ method: "POST", url: "/turns", payload: {
+      ...request(), streamMessages: false, personalSecrets: { EXAMPLE: secret },
+      prompt: "chunks:" + JSON.stringify([
+        ["The key is " + secret.slice(0, 9), "answer"], [secret.slice(9, 20), "answer"], [secret.slice(20) + ", done.", "answer"],
+      ]),
+    } })
+    assert.equal(response.statusCode, 200)
+    assert.ok(!response.body.includes(secret))
+    const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+    const deltas = events.flatMap(event => event.type === "delta" ? [event.text] : [])
+    // The text before the secret streams at once. Only the possible secret is held back.
+    assert.equal(deltas[0], "The key is ")
+    assert.equal(deltas.join(""), "The key is [REDACTED], done.")
     assert.equal(events.at(-1)?.type, "complete")
   })
 
@@ -1100,7 +1122,7 @@ describe("ACP process reuse", () => {
     }
   })
 
-  it("reports a long wait when narration deltas are withheld on a personal-secret turn", async t => {
+  it("streams narration between tool calls on a personal-secret turn", async t => {
     const app = createRunnerApp({ workspaceDir: root })
     t.after(() => app.close())
     await app.listen({ host: "localhost", port: 0 })
@@ -1110,14 +1132,13 @@ describe("ACP process reuse", () => {
     } })
     assert.equal(response.statusCode, 200)
     const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
-    assert.ok(!events.some(event => event.type === "delta"))
-    // Complete messages still reach the transcript, in order with the tool calls.
-    const narration = events.findIndex(event => event.type === "message" && event.text.includes("task is running"))
+    const narration = events.findIndex(event => event.type === "delta" && event.text.includes("task is running"))
     assert.ok(narration >= 0)
     const calls = (id: string) => events.findIndex(event => event.type === "tool_call" && event.callId === id)
     assert.ok(calls("start") < narration && narration < calls("wait"))
-    const status = events.findIndex(event => event.type === "status" && event.code === "long_wait")
-    assert.ok(status >= 0 && status < events.length - 1)
+    // The narration is visible, so the wait needs no notice, as on any other turn.
+    assert.ok(!events.some(event => event.type === "message"))
+    assert.ok(!events.some(event => event.type === "status" && event.code === "long_wait"))
     assert.equal(events.at(-1)?.type, "complete")
   })
 

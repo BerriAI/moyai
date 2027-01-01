@@ -58,7 +58,9 @@ async function fixture(t: TestContext, mode: Mode) {
   }
   await store.init()
   const durable = mode === "durably"
-  const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: String(durable), MOYAI_CHECKPOINT_STORAGE: "local" })
+  const config = loadConfig({
+    MOYAI_TEMPORAL_ENABLED: String(durable), MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_SESSION_SECRET: "lifecycle-test-session-secret-0123456789",
+  })
   const hooks: {
     allocate?: () => Promise<void>
     respond?: (request: RunnerTurnRequest) => Response | undefined
@@ -559,6 +561,23 @@ for (const mode of modes) {
     assert.deepEqual(await f.store.listEvents(session.id), [])
     assert.equal((await f.session(session.id)).status, "idle")
     assert.deepEqual([f.allocations, f.submitted], [[], []])
+  })
+
+  test("a turn that holds a personal secret records the reply as it streams", async (_t, f) => {
+    await f.sessions.credentials.personalSecrets.change(owner, "API_KEY", "made-up-personal-value")
+    const session = await f.sessions.createSession({ userId: owner })
+    const turn = (await f.start(session.id, "hello")).run
+    f.pickUp(turn)
+    const onRunner = await f.onRunner(turn)
+    assert.deepEqual(onRunner.request.personalSecrets, { API_KEY: "made-up-personal-value" })
+    // The runner sends these deltas already redacted across their boundaries.
+    onRunner.end({ type: "delta", text: "Hi" }, { type: "thought_delta", text: "thinking" }, { type: "delta", text: " there" },
+      { type: "complete", text: "Hi there" })
+    await f.finished(turn)
+    const kinds = (await f.store.listEvents(session.id)).filter(event => event.runId === turn.id).map(event => [event.kind, event.payload.text])
+    assert.deepEqual(kinds.filter(([kind]) => String(kind).startsWith("assistant_") || kind === "thought_delta"), [
+      ["assistant_delta", "Hi"], ["assistant_delta", " there"], ["assistant_message", "Hi there"],
+    ])
   })
 
   test("a viewer watching the session receives every lifecycle event once, in order, with the run already finished at the last", async (t, f) => {
