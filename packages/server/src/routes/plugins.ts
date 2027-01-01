@@ -21,8 +21,14 @@ export function registerPluginRoutes(app: FastifyInstance, config: AppConfig, pl
     const auth = requireAdmin(getRequestUser(request, config))
     if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
     const installed = await plugins.list()
-    // `load` is null until the server restarts with the plugin installed.
-    return { plugins: installed.map(plugin => ({ ...plugin, load: plugins.report(plugin.id) })) }
+    // `load` is null until the server restarts with this commit installed. A report for an older pin of
+    // the same plugin does not describe the record shown, so it is left out.
+    return {
+      plugins: installed.map(plugin => {
+        const report = plugins.report(plugin.id)
+        return { ...plugin, load: report?.commitSha === plugin.commitSha ? report : null }
+      }),
+    }
   })
 
   app.post("/api/admin/plugins/install", async (request, reply) => {

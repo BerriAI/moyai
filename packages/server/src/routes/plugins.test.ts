@@ -4,7 +4,7 @@ import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
-import { GOOD_ENTRY, makePluginRepo, pluginManifest, removeTempDirs } from "../runtime/moyai-plugin-repo.fixture.js"
+import { commitFiles, GOOD_ENTRY, makePluginRepo, pluginManifest, removeTempDirs } from "../runtime/moyai-plugin-repo.fixture.js"
 import type { SandboxProvider } from "../runtime/opensandbox.js"
 import { PluginHost } from "../runtime/plugin-host.js"
 import type { CheckpointStorage } from "../runtime/storage.js"
@@ -105,12 +105,20 @@ describe("plugin routes", () => {
     assert.equal(after.find((plugin: { id: string }) => plugin.id === "added").load, null)
     assert.equal(server.plugins.report("added"), null)
 
+    // Moving the pin of a loaded plugin: its old load report no longer describes what is installed.
+    const moved = commitFiles(good.dir, { "README.md": "next\n" })
+    const reinstall = await server.app.inject({ method: "POST", url: `${url}/install`, payload: { repoUrl: good.url } })
+    assert.equal(reinstall.json().plugin.commitSha, moved, reinstall.body)
+    const relisted = (await server.app.inject({ url })).json().plugins
+    assert.equal(relisted.find((plugin: { id: string }) => plugin.id === "good").load, null)
+    assert.equal(relisted.find((plugin: { id: string }) => plugin.id === "broken").load.status, "failed")
+
     assert.deepEqual((await server.app.inject({ method: "DELETE", url: `${url}/added` })).json(), { ok: true, restartRequired: true })
     assert.equal((await server.app.inject({ method: "DELETE", url: `${url}/added` })).statusCode, 404)
     console.log = log
     // The admin, the repository and the commit are written to the process log for both changes, and a miss logs nothing.
     const change = { actor: "user-dev", plugin: "added", repoUrl: added.url, commitSha: added.sha }
-    const changes = logged.filter(line => line.includes("Moyai plugin")).map(line => JSON.parse(line))
+    const changes = logged.filter(line => line.includes("Moyai plugin")).map(line => JSON.parse(line)).filter(line => line.plugin === "added")
     assert.deepEqual(changes, [{ message: "Moyai plugin installed", ...change }, { message: "Moyai plugin removed", ...change }])
   })
 })

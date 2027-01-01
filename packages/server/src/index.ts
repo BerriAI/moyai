@@ -24,9 +24,8 @@ import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoin
 import { createSandboxProvider, waitForSandboxController, type SandboxProvider } from "./runtime/opensandbox.js"
 import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
-import { GitPluginLoader } from "./runtime/git-plugin-loader.js"
 import { PluginHost } from "./runtime/plugin-host.js"
-import { pluginGitEnv, pluginSourceAllowed } from "./runtime/plugin-sources.js"
+import { pluginSourceAllowed } from "./runtime/plugin-sources.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
@@ -214,7 +213,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   // Off unless the operator set MOYAI_PLUGIN_SOURCES and an admin installed a plugin. A broken plugin is skipped, never fatal.
   const plugins = deps.plugins ?? new PluginHost(store, {
     allowSource: repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl),
-    loader: new GitPluginLoader({ env: pluginGitEnv() }),
   })
   await plugins.loadAll()
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings, gatewayOptions)

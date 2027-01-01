@@ -90,6 +90,6 @@ At start the server loads each installed plugin in install order. A plugin is **
 - is written to the server log as `Moyai plugin '<id>' was skipped: <reason>`,
 - shows `"load": { "status": "failed", "error": "<reason>" }` in `GET /api/admin/plugins`.
 
-A loaded plugin shows `"status": "loaded"`. `"load": null` means the plugin was installed after this server started and has not been loaded yet.
+A loaded plugin shows `"status": "loaded"`. `"load": null` means this commit of the plugin was installed after this server started and has not been loaded yet. That includes a plugin whose pin was moved by installing it again.
 
 If a plugin enforces a rule you depend on, check its load status after every restart and upgrade. A skipped plugin means the server is running without that rule.
