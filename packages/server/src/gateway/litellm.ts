@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js"
@@ -187,6 +186,8 @@ export class LiteLLMGateway {
   readonly skills: SkillsHub
   private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
   private readonly imageEligibility = new Map<string, { until: number; eligible: boolean }>()
+  private readonly credentialIds = new Map<string, number>()
+  private nextCredentialId = 0
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
   private readonly pendingMcpScopes = new Map<string, Promise<string | undefined>>()
@@ -354,8 +355,13 @@ export class LiteLLMGateway {
     userId: string | null | undefined, revision: string | undefined, chat?: string,
   ) {
     const credential = connection?.token ?? this.config.litellmApiKey
-    const fingerprint = credential ? createHash("sha256").update(credential).digest("hex") : undefined
-    return JSON.stringify([connection?.url, connection?.revision, fingerprint, userId, revision, chat])
+    let credentialId = credential ? this.credentialIds.get(credential) : undefined
+    if (credential && credentialId === undefined) {
+      if (this.credentialIds.size >= 64) this.credentialIds.delete(this.credentialIds.keys().next().value!)
+      credentialId = ++this.nextCredentialId
+      this.credentialIds.set(credential, credentialId)
+    }
+    return JSON.stringify([connection?.url, connection?.revision, credentialId, userId, revision, chat])
   }
 
   private async modelMetadata(userId?: string | null, revision?: string, waitForMetadata = true) {
