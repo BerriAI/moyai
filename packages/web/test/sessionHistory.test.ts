@@ -52,7 +52,7 @@ test("nests child sessions under their parent; orphans stay top-level", () => {
     status: "running" as const, lastUserMessage: { at: later, text: "Write the API layer" } }
   const orphan = { ...first, id: "orphan", title: "Stray child", parentSessionId: "missing" }
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
-    rows: historyRows([parent, child, orphan], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+    rows: historyRows([parent, child, orphan], new Set()), selected: "child", onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
   }))
   // Nesting communicates the relationship without a source label on either row.
   assert.match(markup, /aria-label="Child sessions of Build the dashboard"/)
@@ -214,15 +214,20 @@ test("large child families collapse behind a toggle and page when expanded", () 
   assert.ok((active.match(/class="sidebar-session"/g) ?? []).length < 200)
 })
 
-test("a blocked child opens its family and leads the first page, however big the fan-out", () => {
+test("a blocked child stays behind the collapsed toggle, and leads the first page once its family is open", () => {
   const parent = { ...first, id: "parent", title: "Fan out" }
   const kids = Array.from({ length: 60 }, (_, i) => ({ ...first, id: `kid-${i}`, title: `Kid ${i}`, parentSessionId: "parent" }))
   const blocked = { ...first, id: "kid-blocked", title: "Stuck kid", parentSessionId: "parent", needsYou: "Pick a region" }
-  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+  const render = (selected: string | null) => renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([parent, ...kids.slice(0, 30), blocked, ...kids.slice(30)], new Set()),
-    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+    selected, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
   }))
-  // The family auto-expands despite its size, and the blocked child renders before every idle sibling.
+  // The family stays collapsed; the toggle alone says a child is waiting.
+  const collapsed = render(null)
+  assert.match(collapsed, /aria-expanded="false"[^>]*>.*61 child sessions · 1 needs you/s)
+  assert.doesNotMatch(collapsed, /Stuck kid|Kid \d/)
+  // Once open, the blocked child renders before every idle sibling.
+  const markup = render("kid-59")
   assert.match(markup, /aria-expanded="true"[^>]*>.*61 child sessions · 1 needs you/s)
   const stuck = markup.indexOf("Stuck kid")
   assert.ok(stuck !== -1 && stuck < markup.indexOf("Kid "), "blocked child should lead the page")
@@ -302,16 +307,20 @@ test("the list answers what needs you, what is working, and what happened, in th
   assert.doesNotMatch(flat, /<summary>(Needs you|Working)/)
 })
 
-test("quiet families collapse; small families with live work stay visible and the toggle says what is inside", () => {
+test("families collapse by default, live or blocked work included, and the toggle says what is inside", () => {
   const parent = { ...first, id: "parent", title: "Fan out" }
   const runningKid = { ...first, id: "kid-run", title: "Live kid", parentSessionId: "parent", status: "running" as const }
   const blockedKid = { ...first, id: "kid-block", title: "Blocked kid", parentSessionId: "parent", needsYou: "Pick a region" }
-  const markup = renderToStaticMarkup(createElement(SessionHistory, {
-    rows: historyRows([parent, runningKid, blockedKid], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  const failedKid = { ...first, id: "kid-fail", title: "Failed kid", parentSessionId: "parent", status: "failed" as const }
+  const render = (selected: string | null) => renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, runningKid, blockedKid, failedKid], new Set()), selected, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
   }))
-  // Live work auto-expands and the toggle summarizes it.
-  assert.match(markup, /aria-expanded="true"[^>]*>.*2 child sessions · 1 working · 1 needs you/s)
-  assert.match(markup, /Live kid/)
+  // Nothing unfolds on its own; the toggle summarizes the live, waiting and failed work inside.
+  const markup = render(null)
+  assert.match(markup, /aria-expanded="false"[^>]*>.*3 child sessions · 1 working · 1 needs you · 1 blocked/s)
+  assert.doesNotMatch(markup, /Live kid|Blocked kid|Failed kid/)
+  // Opening a session inside reveals its family.
+  assert.match(render("kid-run"), /aria-expanded="true"[^>]*>.*Live kid/s)
 })
 
 test("sessions on the same pull request cluster under the most recent one", () => {
@@ -452,7 +461,7 @@ test("while a filter is active, a related pull-request session stands on its own
   assert.doesNotMatch(markup, /Fix the retry loop|session-children/)
 })
 
-test("a quiet family opens on its own when nested work turns live, and the user's collapse sticks", () => {
+test("a family stays collapsed when nested work turns live, and the user's toggle sticks", () => {
   const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
     JSDOM: new (html: string) => { window: Window & typeof globalThis }
   }
@@ -475,13 +484,16 @@ test("a quiet family opens on its own when nested work turns live, and the user'
   try {
     render([parent, kid])
     assert.equal(toggle().getAttribute("aria-expanded"), "false")
-    // The child starts running: the family opens without waiting for a remount.
+    // The child starts running: the family moves to Working but does not unfold.
     render([parent, { ...kid, status: "running" as const }])
-    assert.equal(toggle().getAttribute("aria-expanded"), "true")
-    // The user tucks it away; their choice outlives the family moving between groups.
-    act(() => toggle().click())
     assert.equal(toggle().getAttribute("aria-expanded"), "false")
+    // The user opens it; their choice outlives the family moving between groups.
+    act(() => toggle().click())
+    assert.equal(toggle().getAttribute("aria-expanded"), "true")
     render([parent, { ...kid, status: "waiting_approval" as const }])
+    assert.equal(toggle().getAttribute("aria-expanded"), "true")
+    act(() => toggle().click())
+    render([parent, { ...kid, status: "running" as const }])
     assert.equal(toggle().getAttribute("aria-expanded"), "false")
   } finally {
     act(() => root.unmount())
@@ -602,7 +614,8 @@ test("a checkmark acknowledges anything in Needs you, whatever its state, and a 
     .map(button => button.getAttribute("aria-label")!.replace("Acknowledge: ", "")).sort()
   const groups = () => [...container.querySelectorAll(".session-day > summary")].map(summary => summary.textContent)
   await render()
-  assert.deepEqual(checks(), ["Asked", "Asked and waiting", "Asked then failed", "Kid A", "Kid B", "Pinned ask", "Quiet parent"])
+  // The kids' own checkmarks sit behind the collapsed toggle; their parent's acknowledges the whole family.
+  assert.deepEqual(checks(), ["Asked", "Asked and waiting", "Asked then failed", "Pinned ask", "Quiet parent"])
   assert.deepEqual(groups(), ["Needs you5", "Recent2"])
   for (const title of ["Quiet parent", "Asked", "Asked then failed", "Asked and waiting", "Pinned ask"]) {
     await act(async () => container.querySelector<HTMLButtonElement>(`[aria-label="Acknowledge: ${title}"]`)!.click())
