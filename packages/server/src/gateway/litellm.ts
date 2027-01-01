@@ -9,12 +9,11 @@ import type { AttributionHeaders, CatalogEntry, GatewayMcpServer, ModelPolicy, R
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { SkillsHub } from "./skills.js"
-import { stripTrailingSlashes } from "./url.js"
+import { gatewayIdentityHeaders, isDirectProvider, pickSpeechModels, stripTrailingSlashes, type SpeechModels } from "@moyai/core"
 import type { GatewaySettings } from "./settings.js"
 import type { AppConfig } from "../config.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
-import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
 import type { GatewayAppOptions } from "./app-options.js"
 
 export interface ModelEntry {
@@ -179,31 +178,6 @@ function policyFor(model?: ModelCapabilities, effort?: ReasoningEffort | null): 
     return { ...policy, reasoningEffort: effort, reasoningEffortPinned: true }
   }
   if (policy.maxOutputTokens || policy.reasoningEffort || policy.adaptiveThinking) return policy
-}
-
-export interface SpeechModels {
-  /** A realtime model that listens and speaks, for Talk. */
-  talk?: string
-  /** A speech-to-text model, for dictation. */
-  dictation?: string
-}
-
-// The version is in the model's own name, so a provider prefix must not decide which one is newest.
-const bare = (id: string) => id.slice(id.lastIndexOf("/") + 1)
-const newest = (ids: string[]) => [...ids].sort((a, b) =>
-  bare(b).localeCompare(bare(a), "en", { numeric: true }) || b.localeCompare(a, "en", { numeric: true }))[0]
-
-/**
- * Picks the speech models from what the gateway lists, so nobody configures them.
- * Dated snapshots, previews and the small or special-purpose variants lose to the plain name.
- */
-export function pickSpeechModels(ids: string[]): SpeechModels {
-  const named = (pattern: RegExp) => newest(ids.filter(id => pattern.test(id)))
-  return {
-    talk: named(/(?:^|\/)gpt-realtime(?:-\d+(?:\.\d+)?)?$/) ?? named(/(?:^|\/)gpt-realtime-\d{4}-\d{2}-\d{2}$/),
-    dictation: named(/(?:^|\/)gpt-4o-mini-transcribe$/) ?? named(/(?:^|\/)gpt-4o-transcribe$/)
-      ?? named(/(?:^|\/)gpt-transcribe$/) ?? named(/(?:^|\/)whisper-1$/),
-  }
 }
 
 export class LiteLLMGateway {
