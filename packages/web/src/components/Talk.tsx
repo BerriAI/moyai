@@ -17,10 +17,10 @@ interface Call {
   open: number
   /** The newest finished turn already handed to the voice. */
   heard?: string
-  /** The request said on Home that is starting a session. The call carries over into that session only. */
-  starting?: string
+  /** Requests said on Home that were not refused. The call carries over only into a session one of them starts. */
+  starting: Array<{ callId: string; message: string }>
   /** Those words, while the call waits to see that the session it moved into opens with them. */
-  claim?: string
+  claim?: string[]
   /** The approval now waiting on screen has been mentioned. */
   asked: boolean
   /** The model is composing a reply. It refuses a second one until this one is done. */
@@ -188,7 +188,7 @@ export function useTalk(options: TalkOptions) {
       else if (action.type === "error") setState(now => ({ ...now, error: action.message }))
       else if (action.type === "reply") tell(talkReplies([action]))
       else if (action.type === "send") {
-        if (!latest.current.sessionId) current.starting = action.message
+        if (!latest.current.sessionId) current.starting.push({ callId: action.callId, message: action.message })
         setState(now => ({ ...now, sending: now.sending + 1 }))
         const settled = () => { if (call.current === current) setState(now => ({ ...now, sending: Math.max(0, now.sending - 1) })) }
         // The call is answered once the request is on its way. The agent's answer follows on its own, as every
@@ -197,7 +197,7 @@ export function useTalk(options: TalkOptions) {
           settled()
           answer(current, action.callId, "Sent. The agent's answer will follow.", false)
         }, error => {
-          if (current.starting === action.message) current.starting = undefined
+          current.starting = current.starting.filter(said => said.callId !== action.callId)
           settled()
           answer(current, action.callId, `It was not sent: ${errorMessage(error)}`)
         })
@@ -219,7 +219,7 @@ export function useTalk(options: TalkOptions) {
     // Made here, on the click, so the browser lets the orb's meter run.
     let meter: AudioContext | undefined
     try { meter = new AudioContext() } catch {}
-    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, asked: false, replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id }
+    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, starting: [], asked: false, replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id }
     call.current = current
     setState({ ...off, phase: "connecting" })
     try {
@@ -283,9 +283,9 @@ export function useTalk(options: TalkOptions) {
     if (!current || previous === options.sessionId) return
     // From Home the call may follow into the session its own words started. That is settled below, once the
     // session's first message can be read.
-    const said = current.starting
-    current.starting = undefined
-    if (!previous && said !== undefined) current.claim = said
+    const said = current.starting.map(request => request.message)
+    current.starting = []
+    if (!previous && said.length) current.claim = said
     else end()
   }, [end, options.sessionId])
   // The session this call started opens with the very words that were said. Its transcript can arrive after the
@@ -294,7 +294,7 @@ export function useTalk(options: TalkOptions) {
   React.useEffect(() => {
     const current = call.current
     if (!current || current.claim === undefined || !opening) return
-    const started = opening.kind === "message" && opening.text === current.claim
+    const started = opening.kind === "message" && current.claim.includes(opening.text)
     current.claim = undefined
     if (started) brief()
     else end()
