@@ -907,6 +907,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             sessionId: session.id,
             runId: run.id,
             harnessId: run.harnessId,
+            automationId: session.automationId,
+            botId: session.botId,
             traceparent: propagated.traceparent ?? access.traceparent,
             tracestate: propagated.tracestate,
           }))

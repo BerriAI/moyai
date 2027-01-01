@@ -890,3 +890,11 @@ describe("gateway MCP metadata cache", () => {
     assert.deepEqual(terminated, discovered.map((_, index) => `discovery-${index}`))
   })
 })
+
+it("tags model attribution with the automation and bot that started the session", () => {
+  const gateway = new LiteLLMGateway(config)
+  const base = { userId: "user", sessionId: "s1", runId: "r1", harnessId: "codex" }
+  assert.equal(gateway.buildAttributionHeaders(base)["x-litellm-tags"], "moyai,moyai-harness:codex,moyai-session:s1")
+  assert.equal(gateway.buildAttributionHeaders({ ...base, automationId: "auto-1", botId: "bot-1" })["x-litellm-tags"],
+    "moyai,moyai-harness:codex,moyai-session:s1,moyai-automation:auto-1,moyai-bot:bot-1")
+})

@@ -2454,7 +2454,8 @@ export class SessionOrchestrator {
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId: userId ?? "moyai-system", teamId: this.gateway.login ? access.teamId : teamId,
-      sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
+      sessionId, runId: run.id, harnessId: harness.id, automationId: session.automationId, botId: session.botId,
+      traceparent, tracestate: currentTracestate(),
     })
     if (workspace?.slackToken) secrets.push(workspace.slackToken)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
