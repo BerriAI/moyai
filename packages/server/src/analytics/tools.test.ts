@@ -149,6 +149,23 @@ describe("UsageAnalyticsService MCP and skill rankings", () => {
     assert.deepEqual(report.skills.map(row => [row.id, row.callsCount]), [["botloop", 1], ["ydrive", 1]])
   })
 
+  it("leaves incognito sessions out for everyone but their owner, and for an agent acting as the owner", async () => {
+    const store = await seed()
+    await store.createSession(makeSession({ id: "s-private", userId: "user-dev", teamId: "team-infra", incognito: true, createdAt: "2026-04-14T09:00:00.000Z" }))
+    await store.appendEvent("s-private", null, "tool_call", { callId: "private-1", name: "mcp__litellm__stripe-list_invoices", input: {} })
+    await store.appendEvent("s-private", null, "skill_loaded", { name: "private-skill" })
+    const service = new UsageAnalyticsService(store, noSpend, () => NOW, undefined, servers)
+    const query = { days: 7 as const, scope: "all" as const, refresh: false }
+    const ids = (report: Awaited<ReturnType<typeof service.getUsage>>) =>
+      [report.mcps.some(row => row.id === "stripe"), report.skills.some(row => row.id === "private-skill")]
+
+    const others = await service.getUsage(admin, query)
+    assert.deepEqual(ids(others), [false, false])
+    assert.deepEqual(others.mcps.find(row => row.id === "linear")?.callsCount, 3)
+    assert.deepEqual(ids(await service.getUsage(member, query)), [true, true])
+    assert.deepEqual(ids(await service.getUsage(member, query, true)), [false, false])
+  })
+
   it("still ranks when the gateway's connector list is unavailable", async () => {
     const service = new UsageAnalyticsService(await seed(), noSpend, () => NOW, undefined, async () => { throw new Error("gateway down") })
     const report = await service.getUsage(admin, { days: 7, scope: "all", refresh: false })
