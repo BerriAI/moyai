@@ -30,8 +30,12 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
   const bot = botId ? list.data?.bots.find(item => item.id === botId) : undefined
   // A list still being read may be about to name this bot. Its read time draws again when that read ends, even with the same list.
   const settled = list.dataUpdatedAt > 0 && queryClient.getQueryState(botsKey)?.fetchStatus !== "fetching"
-  const botError = !botId ? "" : list.error ? errorMessage(list.error) : settled && !bot ? "Bot not found." : ""
+  // A list read before this chat opened may be older than its bot, so one that leaves the bot out is read again before its word is taken.
+  const missing = Boolean(botId) && settled && !bot
+  const confirmed = missing && list.isFetchedAfterMount
+  const botError = !botId ? "" : list.error ? errorMessage(list.error) : confirmed ? "Bot not found." : ""
   const { refetch } = list
+  React.useEffect(() => { if (missing && !confirmed) void refetch() }, [missing, confirmed, refetch])
   const loadBot = React.useCallback(async () => { if (botId) await refetch() }, [botId, refetch])
   const setBot = React.useCallback((saved: Bot) => {
     queryClient.setQueryData<Awaited<ReturnType<typeof api.listBots>>>(botsKey, current => current && { ...current, bots: current.bots.map(item => item.id === saved.id ? saved : item) })
@@ -48,12 +52,21 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
     void queryClient.invalidateQueries({ queryKey: outcomesKey })
   }, [botId, queryClient, running])
   // Bots opens the last bot talked to. An archived or removed one still shows its old chat, but is not where Bots goes next.
-  const state = bot ? bot.enabled ? "usable" : "gone" : settled ? "gone" : "unread"
+  const state = bot ? bot.enabled ? "usable" : "gone" : confirmed ? "gone" : "unread"
   React.useEffect(() => {
     if (!botId || state === "unread") return
     if (state === "usable") rememberBot(botId)
     else forgetBot(botId)
   }, [botId, state])
+  // A person's chat with a bot carries the bot's name, and asking for the chat is what writes it. Opening a chat the session
+  // list holds does not ask, so a chat whose bot was renamed since asks here, once for each name.
+  const stale = bot?.enabled && session && !session.sharedBy && !session.titleEdited && session.title !== bot.name ? `${session.id} ${bot.name}` : undefined
+  const renamed = React.useRef<string>(undefined)
+  React.useEffect(() => {
+    if (!botId || !stale || renamed.current === stale) return
+    renamed.current = stale
+    void api.openBotChat(botId).catch(() => {})
+  }, [botId, stale])
   const mine = outcomes?.filter(item => item.botId === botId) ?? []
   const outcome = currentOutcome(mine) ?? mine[0]
   return { bot, setBot, owner, toolsEnabled, view, select: setView, loadBot, botError,

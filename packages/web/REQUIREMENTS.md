@@ -65,11 +65,13 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 ## Bots and automations
 
-- Bots opens the last bot talked to. When the session list already holds that chat it opens at once: it does not wait for the bot list, ask for the chat or read the session list again. A chat the list does not hold is still asked for, and so is one whose bot was renamed since, once the bot list has been read.
+- Bots opens the last bot talked to. When the session list already holds that chat it opens at once: it does not wait for the bot list, ask for the chat or read the session list again. A chat the list does not hold is still asked for.
+- A person's chat with a bot carries the bot's name. A chat opened without asking for it asks once it knows its bot was renamed, unless its title was edited by hand.
 - A bot that was archived or removed stops being where Bots opens once its old chat has shown that.
 - Choosing a bot in the left bar opens a chat the session list holds the same way.
 - The Bots page, the left bar and an open bot chat share one read of the bot list, and each shows what was last read while it reads again. A list read in the last ten seconds is not read again only because another of them came on screen. Changing a bot, a turn ending and opening a bot's settings read it at once.
-- An outcome's page shows what was last read, by itself or by the outcome beside the chat, while it reads again.
+- An outcome's page shows what was last read, by itself or by the outcome beside the chat, while it reads again. A deleted outcome is not shown again from what was read before.
+- A bot chat takes a bot list's word that its bot is gone only from a list read after the chat opened.
 - The Automations list writes its times in the viewer's time zone, read once for the page, and its rows share their date formatters.
 
 ## Navigation

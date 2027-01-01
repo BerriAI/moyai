@@ -311,6 +311,8 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
             // The bot's chat must not offer it from the list it last read.
             queryClient.setQueryData<{ outcomes: OutcomeSummary[] }>(outcomesKey, list => list && { outcomes: list.outcomes.filter(item => item.id !== outcome.id) })
             onBack()
+            // Going back in the browser must not show its numbers and buttons again from what was read before.
+            queryClient.removeQueries({ queryKey: ["outcome", outcome.id] })
           } catch (err) { setError(errorMessage(err)); setBusy(""); setConfirmDelete(false) }
         })()}>
           {busy === "delete" ? "Deleting…" : "Delete outcome"}

@@ -48,11 +48,9 @@ function useBotChat(onOpenSession: OpenSession, sessions: Session[] = []) {
     if (opening) return
     const known = botChat(bot.id, sessions)
     if (known) {
-      // The session list already holds this chat, so it opens without asking for it.
+      // The session list already holds this chat, so it opens without asking for it. The open chat asks if its bot was renamed.
       setError("")
       onOpenSession(known.id, draft)
-      // Asking also gives the chat the bot's current name, which is all that is left to do here.
-      if (!known.titleEdited && known.title !== bot.name) void api.openBotChat(bot.id).catch(() => {})
       return
     }
     setOpening(bot.id)

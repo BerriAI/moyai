@@ -3329,16 +3329,12 @@ test("Bots opens a chat the session list holds at once, before the bot list arri
   assert.deepEqual(opened, [["first-chat", { replace: true }]])
   assert.deepEqual(requests, ["GET /api/bots"], "read moments ago, so not read again")
 
-  // A chat the list does not hold is still asked for, and so is one whose bot was renamed since.
+  // A chat the list does not hold is still asked for.
   await renderBotSidebar({ sessions })
   opened.length = 0
   await renderBots({ sessions: [sessions[1]], onOpenSession })
   assert.deepEqual(opened, [["made-scout", { replace: true }]])
-  await renderBotSidebar({ sessions })
-  opened.length = 0
-  await renderBots({ sessions: [{ ...sessions[0], title: "An older name" }], onOpenSession })
-  assert.deepEqual(opened, [["first-chat", { replace: true }]])
-  assert.deepEqual(requests.slice(1), ["POST /api/bots/scout/chat", "POST /api/bots/scout/chat"])
+  assert.deepEqual(requests.slice(1), ["POST /api/bots/scout/chat"])
 
   // A chat that could not be opened is tried again on Retry, though the list it reads again is the same one.
   await renderBotSidebar({ sessions })
@@ -3374,13 +3370,43 @@ test("the left bar opens a listed chat without a request, and one list serves th
   await render(false, chat("alex"))
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   assert.deepEqual(requests.filter(request => request === "GET /api/bots" || request === "GET /api/outcomes"), ["GET /api/bots", "GET /api/outcomes"])
+  assert.deepEqual(requests.filter(request => request.startsWith("POST")), [], "its title is its bot's name, so there is nothing to ask for")
 })
 
-test("Bots stops opening a bot that was archived or removed once its old chat shows that", async t => {
+test("a chat opened without asking for it asks once when its bot was renamed, and never for a title edited by hand", async t => {
+  const { bot, chat } = botChat()
+  const requests: string[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (init?.method) requests.push(`${init.method} ${path}`)
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path.endsWith("/chat")) return Response.json({ session: chat("alex") })
+    return Response.json({ outcomes: [], available: false })
+  })
+  const { render } = await sessionView(t)
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  await render(false, { ...chat("alex"), title: "An older name", titleEdited: true })
+  await settle()
+  assert.deepEqual(requests, [])
+  await render(false, { ...chat("sam"), title: "An older name", sharedBy: "alex" })
+  await settle()
+  assert.deepEqual(requests, [], "someone else's chat is not this person's to rename")
+  await render(false, { ...chat("alex"), title: "An older name" })
+  await settle()
+  await render(false, { ...chat("alex"), title: "An older name", status: "running" })
+  await settle()
+  assert.deepEqual(requests, ["POST /api/bots/scout/chat"])
+})
+
+test("Bots stops opening a bot once its old chat shows a list, read since the chat opened, that has it archived or gone", async t => {
   const { bot, chat } = botChat()
   let bots: object[] = [{ ...bot, enabled: false }]
-  t.mock.method(globalThis, "fetch", async (path: string) => path === "/api/bots" ? Response.json({ bots }) : Response.json({ outcomes: [], available: false }))
-  const { window, render } = await sessionView(t)
+  let reads = 0
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path !== "/api/bots") return Response.json({ outcomes: [], available: false })
+    reads++
+    return Response.json({ bots })
+  })
+  const { window, container, render, renderBotSidebar } = await sessionView(t)
   window.localStorage.setItem("moyai.last-bot", "scout")
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: window.localStorage })
   t.after(() => { Reflect.deleteProperty(globalThis, "localStorage") })
@@ -3393,27 +3419,56 @@ test("Bots stops opening a bot that was archived or removed once its old chat sh
   bots = []
   await act(async () => { window.dispatchEvent(new window.Event("moyai:bots-updated")) })
   assert.equal(window.localStorage.getItem("moyai.last-bot"), null)
+
+  // A list read before the chat opened may be older than its bot: here the bot comes back moments after the left bar's read.
+  await renderBotSidebar()
+  window.localStorage.setItem("moyai.last-bot", "scout")
+  bots = [bot]
+  reads = 0
+  await render(false, chat("alex"))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.equal(reads, 1, "read again before the chat calls its bot gone")
+  assert.match(container.textContent, /What should Scout do\?/)
+  assert.equal(window.localStorage.getItem("moyai.last-bot"), "scout")
 })
 
-test("an outcome's page shows what was last read while it reads again", async t => {
+test("an outcome's page shows what was last read while it reads again, but never a deleted outcome", async t => {
   const { bot } = botChat()
   let held: Promise<void> | undefined
   let reads = 0
-  t.mock.method(globalThis, "fetch", async () => {
+  let deleted = false
+  t.mock.method(globalThis, "fetch", async (_path: string, init?: RequestInit) => {
+    if (init?.method === "DELETE") { deleted = true; return Response.json({ ok: true }) }
     reads++
     await held
-    return Response.json({ outcome: outcomeOf(bot), botName: bot.name, sessions: [], nextRunAt: null, feed: [], data: { dashboards: [], metrics: [] } })
+    return deleted ? Response.json({ error: "Outcome not found" }, { status: 404 })
+      : Response.json({ outcome: outcomeOf(bot), botName: bot.name, sessions: [], nextRunAt: null, feed: [], data: { dashboards: [], metrics: [] } })
   })
   const { container, renderOutcomePage } = await sessionView(t)
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   await renderOutcomePage("goal")
   assert.match(container.textContent, /Support questions answered per day/)
   await renderOutcomePage()
   assert.equal(container.textContent, "")
-  held = new Promise(() => {})
+  let arrive!: () => void
+  held = new Promise(resolve => { arrive = resolve })
   await renderOutcomePage("goal")
   assert.match(container.textContent, /Support questions answered per day/)
   assert.doesNotMatch(container.textContent, /Loading outcome/)
   assert.equal(reads, 2)
+  held = undefined
+  arrive()
+  await settle()
+
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Delete outcome"]')!.click())
+  await clickButton(document.querySelector('[role="dialog"]')!, "Delete outcome")
+  assert.equal(deleted, true)
+  await renderOutcomePage()
+  // The browser's Back button returns to the page of the outcome that is gone.
+  await renderOutcomePage("goal")
+  await settle()
+  assert.doesNotMatch(container.textContent, /Support questions answered per day/)
+  assert.match(container.textContent, /Outcome not found/)
 })
 
 test("a new bot shared with specific people adds each one, and trying again doesn't make a second bot", async t => {
