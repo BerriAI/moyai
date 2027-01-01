@@ -32,6 +32,7 @@ import type { AgentChatReceipt, AgentChatReply, ConversationRef } from "../agent
 import { slackDefinition } from "./definition.js"
 import { signInBlocks, slackBlocks } from "./cards.js"
 import { postWithTables, slackTableBlocks } from "./tables.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
@@ -1781,7 +1782,7 @@ export class SlackWorkspace extends AgentChatSurface {
     if (request.managedBotId) {
       const { installation, workspaceId } = settings
       const id = request.managedBotId
-      const bot = await this.store.getBot(id)
+      const bot = await botStore(this.store).getBot(id)
       const app = await this.managed.get(installation, id)
       if (!bot?.enabled || bot.incognito || !workspaceId || !app?.botToken || !app.botUserId || (!direct && !threadTs)) {
         return slackDecision(event, "ignored", "managed_app_unavailable")

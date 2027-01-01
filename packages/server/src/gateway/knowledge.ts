@@ -4,6 +4,7 @@ import { AccountError } from "../auth/accounts.js"
 import { canUseBot } from "../runtime/bot-access.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "./litellm.js"
+import { botStore } from "../plugins/bots/store.js"
 
 type Request = (path: string, init: RequestInit) => Promise<Response>
 type Scope = KnowledgeSpace["scope"]
@@ -49,7 +50,7 @@ export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId
   const account = await login.account(userId, revision, revision ? "task" : undefined)
   const user: Request = (path, init) => login.connectorRequest!(userId, path, init, account.revision)
   if (!botId) return new Knowledge(user, undefined, account.user.teamId ?? undefined, incognito, skips)
-  const bot = await store.getBot(botId)
+  const bot = await botStore(store).getBot(botId)
   if (!bot?.enabled || !await canUseBot(store, bot, userId, account.user.teamId) || !gateway.botKnowledge) throw forbidden()
   const agent = await gateway.botKnowledge.forBot(bot.id)
   return new Knowledge(user, { ...agent, name: bot.name }, undefined, false, skips, botOnly)

@@ -6,6 +6,7 @@ import type { Store } from "../db/store.js"
 import type { A2AGatewayOptions } from "./a2a-gateway.js"
 import type { GatewaySettings } from "./settings.js"
 import { isDirectProvider, stripTrailingSlashes } from "@moyai/core"
+import { botStore } from "../plugins/bots/store.js"
 
 export const A2A_PROTOCOL_VERSION = "0.3.0"
 
@@ -71,7 +72,7 @@ export async function syncBotAgents(config: AppConfig, store: Store, settings: G
   if (!policy && !previous.length && !unfinished.length) return
   const ids = new Set(previous.map(row => row.key.slice(prefix.length)))
   for (const row of unfinished) ids.add(row.key.slice(intents.length))
-  if (policy) for (const bot of await store.listBots()) if (bot.enabled && !bot.incognito) ids.add(bot.id)
+  if (policy) for (const bot of await botStore(store).listBots()) if (bot.enabled && !bot.incognito) ids.add(bot.id)
   const base = stripTrailingSlashes(config.a2aAdvertisedBaseUrl ?? config.publicUrl)
   const send = (method: string, path: string, body?: object) => settings.request(connection, path, {
     method, headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
@@ -86,7 +87,7 @@ export async function syncBotAgents(config: AppConfig, store: Store, settings: G
       // rollback, only recover an exact match for our nonce, name and callback.
       await store.updateGatewayGrant(key, async (saved, tx) => {
         if (saved) return saved
-        const bot = await tx.getBot(id)
+        const bot = await botStore(tx).getBot(id)
         const current = await options.current(tx)
         if (!current || !bot?.enabled || bot.incognito || !config.a2aSecret) return null
         await tx.updateGatewayGrant(intentKey, async existing => existing ?? JSON.stringify({
@@ -115,7 +116,7 @@ export async function syncBotAgents(config: AppConfig, store: Store, settings: G
         const clearIntent = async () => {
           if (intent) await tx.updateGatewayGrant(intentKey, async () => null)
         }
-        const bot = await tx.getBot(id)
+        const bot = await botStore(tx).getBot(id)
         const current = await options.current(tx)
         if (!current || !bot?.enabled || bot.incognito || !config.a2aSecret) {
           if (prior) {

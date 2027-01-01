@@ -3,6 +3,7 @@ import { findDirectoryUser } from "../auth/accounts.js"
 import { PostgresStore, type Store } from "../db/store.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
+import { botStore } from "../plugins/bots/store.js"
 
 export type CredentialGrant = {
   runId: string
@@ -107,7 +108,7 @@ export async function githubPrincipal(store: Store, run: Run) {
   if (principal || run.initiatorSource !== "automation" || !run.initiatorUserId) return principal
   const session = await store.getSession(run.sessionId)
   if (!session?.botId || !await automationCreator(store, run, session)) return null
-  const [bot, start] = await Promise.all([store.getBot(session.botId), store.turnStart(session.id, run.id)])
+  const [bot, start] = await Promise.all([botStore(store).getBot(session.botId), store.turnStart(session.id, run.id)])
   return bot?.enabled && bot.ownerId === run.initiatorUserId && bot.githubIdentity !== "app" && start?.ownerSchedule === true && !start.othersWork
     ? run.initiatorUserId : null
 }

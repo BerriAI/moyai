@@ -13,6 +13,7 @@ import { taskError, type TaskRequest } from "../runtime/tasks.js"
 import { AutomationService } from "../runtime/automation-service.js"
 import { readHarnessPolicy } from "../harness-policy.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { botStore } from "../plugins/bots/store.js"
 
 // While a run's ask stands, a schedule starts one run per window instead of one per occurrence.
 export const OWNER_WAIT_MS = 6 * 60 * 60 * 1000
@@ -73,7 +74,7 @@ export class AutomationScheduler {
     // Allocate before async admission so late failures cannot win by
     // finishing last. The sequence is shared by all server replicas.
     const attempt = await this.store.nextAutomationAttempt()
-    const bot = auto.botId ? await this.store.getBot(auto.botId) : null
+    const bot = auto.botId ? await botStore(this.store).getBot(auto.botId) : null
     const recordFailure = async (status: "failed" | "auth_required", message: string) => {
       await this.store.withTaskLock(auto.botId ?? null, auto.id, async store => {
         if (webhookDelivery && await store.hasWebhookDelivery(webhookDelivery.key)) {
@@ -84,7 +85,7 @@ export class AutomationScheduler {
         if (!current || current.updatedAt !== auto.updatedAt || current.botId !== auto.botId
           || (background && !current.enabled)) return
         if (auto.botId && (!bot?.enabled || bot.ownerId !== auto.ownerId)) {
-          const currentBot = await store.getBot(auto.botId)
+          const currentBot = await botStore(store).getBot(auto.botId)
           if (currentBot?.enabled && currentBot.ownerId === auto.ownerId) return
         }
         // Preserve an active session's completion link. Show the newer
