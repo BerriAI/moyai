@@ -778,12 +778,15 @@ it("mutes the microphone itself while it is being kept", async t => {
   await page.mute()
   // The hold is fed by the microphone, so a muted one keeps nothing.
   assert.equal(mic.tracks[0].enabled, false)
+  // Nor does it send what it had already kept.
+  assert.equal(kept.enabled, false)
   assert.equal(page.muteButton()?.getAttribute("aria-pressed"), "true")
   assert.equal(page.word(), "Muted")
   assert.deepEqual(peer.replaced, [kept])
 
   await page.mute()
   assert.equal(mic.tracks[0].enabled, true)
+  assert.equal(kept.enabled, true)
   assert.equal(page.word(), "Listening")
   await page.mute()
 

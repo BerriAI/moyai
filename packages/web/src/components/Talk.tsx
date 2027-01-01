@@ -254,6 +254,9 @@ export function useTalk(options: TalkOptions) {
       // The line is offered with room for the microphone before there is one, so neither the browser's question nor
       // a slow microphone holds up the call. It joins the line when it arrives.
       const line = peer.addTransceiver("audio", { direction: "sendrecv" })
+      // One track after another, so the one asked for last is the one the line ends up sending.
+      let sent: Promise<unknown> = Promise.resolve()
+      const send = (track: MediaStreamTrack) => (sent = sent.catch(() => {}).then(() => line.sender.replaceTrack(track)))
       void Promise.resolve(navigator.mediaDevices?.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })).catch(() => undefined).then(async mic => {
         if (call.current !== current) return mic?.getTracks().forEach(track => track.stop())
         current.mic = mic
@@ -267,7 +270,11 @@ export function useTalk(options: TalkOptions) {
         // The line came up meanwhile, so there is nothing to keep.
         if (current.events.readyState === "open") hold?.close()
         else current.hold = hold
-        await line.sender.replaceTrack(current.hold?.track ?? track)
+        // A hold that is muted sends nothing it has kept either.
+        if (hold) hold.track.enabled = !current.muted
+        // A hold that has already let go, because the line came up just now, leaves the microphone's own track.
+        if (current.hold) await send(current.hold.track).catch(() => send(track))
+        else await send(track)
         if (call.current !== current) return
         setState(now => ({ ...now, mic: true, kept: Boolean(current.hold) }))
         // Some browsers only play a voice that arrived before the microphone once there is one.
@@ -319,7 +326,7 @@ export function useTalk(options: TalkOptions) {
         // The microphone's own track takes over once everything kept has been sent.
         void hold.live.then(() => {
           const [track] = current.mic?.getAudioTracks() ?? []
-          if (call.current === current && track) void line.sender.replaceTrack(track).catch(() => {})
+          if (call.current === current && track) void send(track).catch(() => {})
           try { hold.close() } catch {}
           current.hold = undefined
         })
@@ -337,6 +344,7 @@ export function useTalk(options: TalkOptions) {
   const mute = () => setState(now => {
     const muted = !now.muted
     if (call.current) call.current.muted = muted
+    if (call.current?.hold) call.current.hold.track.enabled = !muted
     for (const track of call.current?.mic?.getAudioTracks() ?? []) track.enabled = !muted
     return { ...now, muted }
   })
