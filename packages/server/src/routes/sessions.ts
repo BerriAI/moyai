@@ -430,6 +430,10 @@ export function registerSessionRoutes(
     const unpersonalized = input.unpersonalized || (!input.botId && parent?.unpersonalized)
     if (unpersonalized && input.mentions?.length) return reply.code(400).send({ error: unpersonalizedMentions })
     const backlog = input.boardStage === "backlog"
+    // A call on Home has no session to keep its words in until now. Only a person's own chat can be spoken with.
+    const talk = input.botId || backlog ? [] : input.talk ?? []
+    // A call that asked for no work is named for the first thing the person said.
+    const spoken = talk.find(turn => turn.role === "user")?.text
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
       // Reuse the existing conversation binding if a sender retries a lost response.
@@ -439,7 +443,7 @@ export function registerSessionRoutes(
       userId: user.id,
       teamId: user.teamId,
       isAdmin: user.role === "admin",
-      title: input.title ?? (input.prompt === undefined ? undefined : readableTitle(input.prompt)),
+      title: input.title ?? (input.prompt === undefined ? spoken && readableTitle(spoken) : readableTitle(input.prompt)),
       titleEdited: input.title !== undefined,
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
@@ -455,6 +459,7 @@ export function registerSessionRoutes(
       acting: Boolean(actingUser(request)),
     })
 
+    for (const turn of talk) await store.appendEvent(session.id, null, "talk_turn", turn)
     const started = !backlog && input.prompt?.trim()
       ? await orchestrator.startTurn({
           interactive: true, uploads,
@@ -468,7 +473,7 @@ export function registerSessionRoutes(
           teamId: user.teamId,
         }).catch(async error => {
           // A refused first message leaves no empty chat behind.
-          await store.withSession(session.id, async (tx, current) => { if (!current.latestEventSeq) await tx.deleteSession(session.id) }).catch(() => {})
+          await store.withSession(session.id, async (tx, current) => { if (current.latestEventSeq <= talk.length) await tx.deleteSession(session.id) }).catch(() => {})
           throw error
         })
       : null

@@ -7,6 +7,8 @@ import { TALK_SEND, TALK_STOP } from "@moyai/shared"
  * harness as an ordinary message, and the answer comes back to be spoken.
  */
 const VOICE = "cedar"
+// Writes down what the person says, so the call can be read back afterwards. The voice model hears the audio itself.
+const TRANSCRIBER = "gpt-4o-mini-transcribe"
 
 const instructions = (title?: string) => `You are Moyai, speaking aloud with the person you work for. You are the voice of a coding agent ${title
   ? `working in the session "${title}"` : "that starts a new session with the first request you send it"}.
@@ -31,7 +33,7 @@ export function talkSession(model: string, title?: string) {
     model,
     instructions: instructions(title === undefined ? undefined : title.replace(/[\s"\x00-\x1f]+/g, " ").trim().slice(0, 120) || "Untitled"),
     audio: {
-      input: { turn_detection: { type: "semantic_vad" }, noise_reduction: { type: "near_field" } },
+      input: { turn_detection: { type: "semantic_vad" }, noise_reduction: { type: "near_field" }, transcription: { model: TRANSCRIBER } },
       output: { voice: VOICE },
     },
     tool_choice: "auto",

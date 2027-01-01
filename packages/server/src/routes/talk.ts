@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
+import { TalkTurnsInputSchema } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
 import { allowsAdminRoute } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
@@ -18,9 +19,10 @@ const RECORDING_BYTES = 12 * 1024 * 1024
  * Speech for the composer. Talk trades the browser's WebRTC offer for a realtime model's answer,
  * and audio then flows between the browser and the model. Dictation turns one recording into text.
  * Work still goes through the session's own message route, so nothing here can start or steer a turn.
+ * What was said is kept in the session as `talk_turn` events, which are only ever shown.
  */
 export function registerTalkRoutes(
-  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
+  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting" | "appendEvent">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
 ) {
   const limited = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }
   // An admin's choice wins. Left blank, the gateway's own model list decides, so nothing has to be set.
@@ -82,6 +84,18 @@ export function registerTalkRoutes(
   app.post("/api/talk", { bodyLimit: 32768, ...limited }, (request, reply) => talk(request, reply))
   app.post<{ Params: { id: string } }>("/api/sessions/:id/talk", { bodyLimit: 32768, ...limited },
     (request, reply) => talk(request, reply, request.params.id))
+
+  // What was said in a call, in the order it was said. The session keeps it with the rest of its transcript.
+  app.post<{ Params: { id: string } }>("/api/sessions/:id/talk/turns",
+    { bodyLimit: 524288, config: { rateLimit: { max: 120, timeWindow: "1 minute" } } }, async (request, reply) => {
+      const user = getRequestUser(request, config)
+      if (!user) return reply.code(401).send({ error: "Not authenticated" })
+      const session = await store.getSession(request.params.id)
+      if (!session || session.userId !== user.id || session.botId) return reply.code(404).send({ error: "Session not found" })
+      const { turns } = TalkTurnsInputSchema.parse(request.body)
+      for (const turn of turns) await store.appendEvent(session.id, null, "talk_turn", turn)
+      return reply.code(201).send({ ok: true })
+    })
 
   // Only this route reads an audio body.
   void app.register(async routes => {

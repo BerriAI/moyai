@@ -56,10 +56,15 @@ async function setup(t: TestContext, { models = listed, mint = 200, env = {}, ch
   // As the server registers it: off unless a route asks for a limit.
   await app.register(rateLimit, { global: false, max: 600, timeWindow: "1 minute" })
   const saved = new Map<string, Record<string, unknown> | null>(chosen ? [["speech_models", chosen]] : [])
+  const kept: Array<{ sessionId: string; runId: string | null; kind: string; payload: Record<string, unknown> }> = []
   registerTalkRoutes(app, config, {
     getSession: async id => (sessions[id] as Session | undefined) ?? null,
     getSetting: async key => saved.get(key) ? { value: saved.get(key)!, updatedAt: "" } : null,
     putSetting: async (key, value) => { saved.set(key, value) },
+    appendEvent: async (sessionId, runId, kind, payload) => {
+      kept.push({ sessionId, runId, kind, payload })
+      return { id: `evt-${kept.length}`, sessionId, runId, seq: kept.length, kind, payload, createdAt: "" }
+    },
   }, new LiteLLMGateway(config))
   const talk = (id?: string, payload: object = { sdp: "v=0 offer" }) =>
     app.inject({ method: "POST", url: id ? `/api/sessions/${id}/talk` : "/api/talk", payload })
@@ -68,7 +73,9 @@ async function setup(t: TestContext, { models = listed, mint = 200, env = {}, ch
   // Someone other than the admin that development mode signs in.
   const as = (permissions?: Permission[]) => ({ authorization: `Bearer ${signSessionToken(
     { id: "user-2", email: "sam@moyai.local", name: "Sam", role: "member", teamId: "team-default", ...(permissions && { permissions }) }, config.sessionSecret)}` })
-  return { app, talk, dictate, seen, as, saved, listings: () => listings }
+  const said = (id: string, payload: object, headers?: Record<string, string>) =>
+    app.inject({ method: "POST", url: `/api/sessions/${id}/talk/turns`, payload, headers })
+  return { app, talk, dictate, said, kept, seen, as, saved, listings: () => listings }
 }
 
 it("offers speech only when the gateway has the models, with nothing configured", async t => {
@@ -89,6 +96,8 @@ it("answers an offer with a secret the browser never sees and a session it canno
   const { session } = JSON.parse(seen[0].body.toString())
   assert.equal(session.model, "openai/gpt-realtime-2.1")
   assert.equal(session.audio.output.voice, "cedar")
+  // The person's words are written down, so the call can be read back once it is over.
+  assert.deepEqual(session.audio.input.transcription, { model: "gpt-4o-mini-transcribe" })
   assert.deepEqual(session.tools.map((tool: { name: string }) => tool.name), [TALK_SEND, TALK_STOP])
   // The title is quoted in the prompt, so it cannot close the quote or add lines.
   assert.match(session.instructions, /in the session "Fix the auth test"\./)
@@ -107,6 +116,30 @@ it("refuses a teammate's session, a bot's session and anything but an offer", as
   // The app's error handler answers a rejected body with 400. Bare Fastify reports 500.
   assert.notEqual((await talk("mine", { sdp: "v=0", voice: "alloy" })).statusCode, 200)
   assert.equal(seen.length, 0)
+})
+
+it("keeps what was said in the session, in the order it was said", async t => {
+  const { said, kept } = await setup(t)
+  const turns = [{ id: "item-1", role: "user", text: " What can you do? " }, { id: "item-2", role: "assistant", text: "I pass your requests to the agent." }]
+  assert.equal((await said("mine", { turns })).statusCode, 201)
+  // A spoken turn belongs to no run, so nothing that follows a run's messages mistakes it for work.
+  assert.deepEqual(kept, [
+    { sessionId: "mine", runId: null, kind: "talk_turn", payload: { id: "item-1", role: "user", text: "What can you do?" } },
+    { sessionId: "mine", runId: null, kind: "talk_turn", payload: turns[1] },
+  ])
+})
+
+it("keeps nothing for a session that cannot be spoken with, or for words it cannot read", async t => {
+  const { said, kept, as } = await setup(t)
+  const turns = [{ id: "item-1", role: "user", text: "Hello" }]
+  for (const id of ["theirs", "bot", "missing"]) assert.equal((await said(id, { turns })).statusCode, 404)
+  assert.equal((await said("mine", { turns }, as())).statusCode, 404)
+  for (const bad of [{}, { turns: [] }, { turns: [{ id: "item-1", role: "system", text: "Hello" }] }, { turns: [{ id: "item-1", role: "user", text: "  " }] },
+    { turns: [{ role: "user", text: "Hello" }] }, { turns: [{ id: "item-1", role: "user", text: "Hello", runId: "run-1" }] },
+    { turns: Array.from({ length: 51 }, (_, index) => ({ id: `item-${index}`, role: "user", text: "Hello" })) }]) {
+    assert.notEqual((await said("mine", bad)).statusCode, 201)
+  }
+  assert.equal(kept.length, 0)
 })
 
 it("says so when the gateway has no voice model or refuses it", async t => {
