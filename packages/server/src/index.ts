@@ -25,6 +25,7 @@ import { createSandboxProvider, waitForSandboxController, type SandboxProvider }
 import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
 import { PluginRegistry } from "./runtime/plugin-registry.js"
+import type { TurnHooks } from "./runtime/turn-hooks.js"
 import { pluginSourceAllowed } from "./runtime/plugin-sources.js"
 import { PARTICIPATED_LIMIT, SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
@@ -37,7 +38,7 @@ import { LiteLLMGateway } from "./gateway/litellm.js"
 import { syncBotAgents } from "./gateway/agents.js"
 import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
-import { stripTrailingSlashes } from "@moyai/core"
+import { HookRunner, stripTrailingSlashes } from "@moyai/core"
 import { GatewaySpendClient } from "./gateway/spend.js"
 import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
@@ -446,7 +447,13 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerA2ARoutes(app, config, store, orchestrator, authenticate)
   registerIntegrationRoutes(app, config, store, gateway, connectorFlow, a2aGateway)
   // Features register through the plugin host. Automations ship with the server and load by default.
-  const plugins = createPluginHost(app)
+  // Plugins register turn hooks on this runner. The turn loop is only told about it while a plugin has a hook, so
+  // a server whose plugins register none behaves exactly as one with no hooks.
+  const turnHooks: TurnHooks = new HookRunner()
+  const plugins = createPluginHost(app, {
+    hooks: turnHooks,
+    onHooksChanged: count => { orchestrator.turnHooks = count > 0 ? turnHooks : undefined },
+  })
   plugins.load(automations)
   registerSlackRoutes(app, config, slack, store)
   if (slack) {
@@ -556,7 +563,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     apiFor: plugin => plugins.scope(plugin.id),
   })
   const loadedPlugins = await pluginRegistry.list().catch(() => [])
-  registerPluginRoutes(app, config, pluginRegistry, () => loadedPlugins)
+  registerPluginRoutes(app, config, pluginRegistry, () => loadedPlugins, id => plugins.removeHooks(id))
   await pluginRegistry.loadAll()
 
   let closing: Promise<void> | undefined

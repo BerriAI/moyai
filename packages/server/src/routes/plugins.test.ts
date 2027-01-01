@@ -54,6 +54,7 @@ describe("plugin routes", () => {
       "moyai-plugin.yaml": pluginManifest("good"),
       "index.mjs": `export default moyai => {
         globalThis.__moyaiRouteTestRuns = (globalThis.__moyaiRouteTestRuns ?? 0) + 1
+        moyai.after("turn", () => {})
         moyai.trigger({
           id: "good-ping",
           routes: app => { app.get("/api/plugins/good/ping", async () => ({ pong: true })) },
@@ -94,6 +95,8 @@ describe("plugin routes", () => {
     assert.ok(warnings.includes("Moyai plugin 'broken' was skipped: boom"), warnings.join("\n"))
     assert.equal((globalThis as { __moyaiRouteTestRuns?: number }).__moyaiRouteTestRuns, 1)
     assert.equal((await server.app.inject({ url: "/api/health" })).statusCode, 200)
+    // The good plugin registered a turn hook, so the turn loop has the hook runner.
+    assert.ok(server.orchestrator.turnHooks)
     // The installed plugin registered through the same host as the built-in automations plugin.
     assert.deepEqual((await server.app.inject({ url: "/api/plugins/good/ping" })).json(), { pong: true })
     assert.equal((await server.app.inject({ url: "/api/plugins/broken/ping" })).statusCode, 404)
@@ -162,6 +165,10 @@ describe("plugin routes", () => {
 
     assert.deepEqual((await server.app.inject({ method: "DELETE", url: `${url}/added` })).json(), { ok: true, restartRequired: true })
     assert.equal((await server.app.inject({ method: "DELETE", url: `${url}/added` })).statusCode, 404)
+    // Removing the plugin that has a hook drops the hook in this process at once.
+    assert.ok(server.orchestrator.turnHooks)
+    assert.equal((await server.app.inject({ method: "DELETE", url: `${url}/good` })).statusCode, 200)
+    assert.equal(server.orchestrator.turnHooks, undefined)
     console.log = log
     // The admin, the repository and the commit are written to the process log for both changes, and a miss logs nothing.
     const change = { actor: "user-dev", plugin: "added", repoUrl: added.url, commitSha: added.sha }

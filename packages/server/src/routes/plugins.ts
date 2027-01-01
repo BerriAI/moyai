@@ -22,6 +22,8 @@ export function registerPluginRoutes(
   plugins: PluginRegistry,
   /** The installed records as they were when this process loaded them. */
   loadedAtStart: () => readonly InstalledMoyaiPlugin[],
+  /** Drops what the removed plugin has running in this process that can be dropped at once: its hooks. */
+  onRemoved: (id: string) => void = () => {},
 ): void {
   app.get("/api/admin/plugins", async (request, reply) => {
     const auth = requireAdmin(getRequestUser(request, config))
@@ -52,7 +54,10 @@ export function registerPluginRoutes(
     const auth = requireAdmin(getRequestUser(request, config))
     if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
     const removed = await plugins.remove(request.params.id)
-    if (removed) logChange("Moyai plugin removed", auth.id, removed)
+    if (removed) {
+      logChange("Moyai plugin removed", auth.id, removed)
+      onRemoved(removed.id)
+    }
     const ok = removed !== null
     return reply.status(ok ? 200 : 404).send({ ok, restartRequired: ok })
   })
