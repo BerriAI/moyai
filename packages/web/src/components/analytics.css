@@ -296,7 +296,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-.an-legend-cumulative {
+.an-legend-merged {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -338,14 +338,14 @@
   fill: var(--ui-foreground);
 }
 
-.an-cumulative-line {
+.an-merged-line {
   stroke: var(--ui-foreground);
   stroke-width: 1.75;
   stroke-linejoin: round;
   stroke-linecap: round;
 }
 
-.an-cumulative-dot {
+.an-merged-dot {
   fill: var(--ui-foreground);
 }
 
