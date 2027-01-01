@@ -2452,6 +2452,49 @@ test("opening an unstarted backlog task shows its full draft and starts it only 
   assert.equal(banner(), null)
 })
 
+test("a suggested next step sends in this session or starts a new one with one click", async t => {
+  const now = "2026-12-17T10:00:00Z"
+  const session = SessionSchema.parse({
+    id: "next-session", userId: "alex", title: "Add a retry budget", harnessId: "claude-code",
+    modelId: "test-model", blueprintId: "portable-default", createdAt: now, updatedAt: now, lastActiveAt: now,
+    nextSteps: ["Add tests", "Write the docs"],
+  })
+  const { container, render, submit } = await sessionView(t)
+  const queue = t.mock.fn(async (_prompt: string, _from: Session) => {})
+  const steps = () => container.querySelector('[aria-label="Suggested next steps"]')
+  const step = (label: string) => [...steps()!.querySelectorAll("button")].find(button => (button.getAttribute("aria-label") ?? button.textContent) === label)!
+  // Without a way to start a session, or with none suggested, nothing is offered.
+  await render(false, session)
+  assert.equal(steps(), null)
+  await render(false, { ...session, nextSteps: null }, [], undefined, [], { onQueueSession: queue })
+  assert.equal(steps(), null)
+  await render(false, session, [], undefined, [], { onQueueSession: queue })
+  assert.deepEqual([...steps()!.querySelectorAll(".next-step")].map(chip => chip.textContent), ["Add tests", "Write the docs"])
+
+  await act(async () => step('Start "Write the docs" as a new session').click())
+  assert.deepEqual(queue.mock.calls.map(call => [call.arguments[0], call.arguments[1].id]), [["Write the docs", "next-session"]])
+  assert.equal(submit.mock.callCount(), 0)
+  assert.match(steps()!.textContent!, /Write the docsStarted as a new session/)
+
+  await act(async () => step("Add tests").click())
+  assert.deepEqual(submit.mock.calls.map(call => call.arguments.slice(0, 2)), [["Add tests", []]])
+  assert.equal(queue.mock.callCount(), 1)
+  // A refresh hands over a new array with the same steps, and the started one stays started.
+  await render(false, { ...session, nextSteps: [...session.nextSteps!] }, [], undefined, [], { onQueueSession: queue })
+  assert.match(steps()!.textContent!, /Write the docsStarted as a new session/)
+  // A session that asks before tools, or runs as a bot, only sends here: a new session would do neither.
+  for (const extra of [{ permissionMode: "ask" as const }, { botId: "scout" }]) {
+    await render(false, { ...session, id: `next-${Object.keys(extra)[0]}`, ...extra }, [], undefined, [], { onQueueSession: queue })
+    assert.deepEqual([...steps()!.querySelectorAll("button")].map(button => button.textContent), ["Add tests", "Write the docs"])
+  }
+  // A checkpoint in progress refuses a send, from a chip as from the composer.
+  await render(false, { ...session, id: "next-saving", status: "checkpointing" }, [], undefined, [], { onQueueSession: queue })
+  assert.equal(step("Add tests").disabled, true)
+  // While the agent works, the suggestions step aside.
+  await render(false, { ...session, status: "running" }, [], undefined, [], { onQueueSession: queue })
+  assert.equal(steps(), null)
+})
+
 function computerHarness(id: string): HarnessEntry {
   return HarnessEntrySchema.parse({ id, slug: id, name: id, version: "1", command: id, capabilities: { supportsComputerUse: true } })
 }
