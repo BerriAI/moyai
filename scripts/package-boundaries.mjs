@@ -52,6 +52,10 @@ function importProblem(name, allowed, packageDir, file, specifier) {
     return segment ? `imports app code (${segment})` : undefined
   }
   if (isBuiltin(specifier)) return undefined
+  // A file:, data: or https: URL or a "#name" alias from package.json "imports"
+  // can resolve to any module, so neither says what it loads.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(specifier)) return "URL imports cannot be checked; import a package or a relative file"
+  if (specifier.startsWith("#")) return 'package.json "imports" aliases cannot be checked; import the module by name'
   const dependency = packageName(specifier)
   if (dependency === `@moyai/${name}`) return undefined
   if (dependency.startsWith("@moyai/")) {
@@ -80,22 +84,34 @@ function dependencyProblem(name, allowed, packageDir, manifestPath, dependency, 
   return fromRegistry ? undefined : `"${spec}" is not a registry version; depend on a package by name and version`
 }
 
-// import() and require() calls whose target is built at run time, such as
-// import(new URL("../../server/src/routes/x.js", import.meta.url)). The check
-// cannot read where they point, so guarded packages may not use them.
-function computedImports(file, text) {
+// Module loads that ts.preProcessFile does not list. "hidden" are loads whose
+// target the check cannot read: a target built at run time, such as
+// import(new URL("../../server/src/routes/x.js", import.meta.url)), or a
+// require made by createRequire. "fixed" are x.require("name") calls.
+function otherLoads(file, text) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, /\.[cm]?[jt]sx$/.test(file) ? ts.ScriptKind.TSX : undefined)
-  const found = []
+  const hidden = []
+  const fixed = []
+  const shown = (node) => node.getText(source).replace(/\s+/g, " ").slice(0, 80)
   const visit = (node) => {
+    if (ts.isIdentifier(node) && node.text === "createRequire") {
+      hidden.push(`${shown(node.parent)}: createRequire hides what it loads; use import`)
+    }
     if (ts.isCallExpression(node)) {
-      const loads = node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require")
+      const callee = node.expression
+      const member = ts.isPropertyAccessExpression(callee) && callee.name.text === "require"
+      const loads = callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === "require") || member
       const target = node.arguments[0]
-      if (loads && target && !ts.isStringLiteralLike(target)) found.push(node.getText(source).replace(/\s+/g, " ").slice(0, 80))
+      if (loads && target && !ts.isStringLiteralLike(target)) {
+        hidden.push(`${shown(node)}: the import target is computed, so it cannot be checked; import a fixed module name`)
+      } else if (member && target) {
+        fixed.push(target.text)
+      }
     }
     ts.forEachChild(node, visit)
   }
   visit(source)
-  return found
+  return { hidden, fixed }
 }
 
 /** Returns one line per forbidden import under `<root>/packages/{core,durable}`. */
@@ -108,6 +124,7 @@ export function findBoundaryViolations(root) {
     const manifestPath = join(packageDir, "package.json")
     if (existsSync(manifestPath)) {
       const manifest = JSON.parse(readFileSync(manifestPath, "utf8"))
+      if (manifest.imports) report(manifestPath, '"imports" aliases cannot be checked; import modules by name')
       for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
         for (const [dependency, spec] of Object.entries(manifest[field] ?? {})) {
           const problem = dependencyProblem(name, allowed, packageDir, manifestPath, dependency, String(spec))
@@ -119,16 +136,23 @@ export function findBoundaryViolations(root) {
     for (const file of sourceFiles(packageDir)) {
       const segment = appSegment(relative(packageDir, file))
       if (segment) report(file, `app code (${segment}) may not live in @moyai/${name}`)
-      // preProcessFile lists static imports, re-exports, type imports, dynamic
-      // import() and require() without needing the program to typecheck.
+      // preProcessFile lists static imports, re-exports, type imports and fixed
+      // import() and require() targets without needing the program to typecheck.
       const text = readFileSync(file, "utf8")
-      for (const call of computedImports(file, text)) {
-        report(file, `${call}: the import target is computed, so it cannot be checked; import a fixed module name`)
-      }
-      const { importedFiles } = ts.preProcessFile(text, true, true)
-      for (const { fileName } of importedFiles) {
-        const problem = importProblem(name, allowed, packageDir, file, fileName)
-        if (problem) report(file, `import "${fileName}": ${problem}`)
+      const { hidden, fixed } = otherLoads(file, text)
+      for (const detail of hidden) report(file, detail)
+      // Triple-slash directives load code too: path references name a file next
+      // to this one, type references name a package.
+      const { importedFiles, referencedFiles, typeReferenceDirectives } = ts.preProcessFile(text, true, true)
+      const specifiers = new Set([
+        ...importedFiles.map((entry) => entry.fileName),
+        ...fixed,
+        ...referencedFiles.map((entry) => (/^[./]/.test(entry.fileName) ? entry.fileName : `./${entry.fileName}`)),
+        ...typeReferenceDirectives.map((entry) => entry.fileName)
+      ])
+      for (const specifier of specifiers) {
+        const problem = importProblem(name, allowed, packageDir, file, specifier)
+        if (problem) report(file, `import "${specifier}": ${problem}`)
       }
     }
   }

@@ -29,6 +29,7 @@ test("imports that point down are allowed", () => {
   assert.deepEqual(
     violationsFor({
       "packages/core/src/index.ts": 'import { readFile } from "node:fs/promises"\nimport { z } from "zod"\nimport type { Run } from "@moyai/shared"\nexport * from "./run.js"\nexport const fs = await import("node:fs")\nexport const load = () => import(`./run.js`)\n',
+      "packages/core/src/types.ts": '/// <reference path="run.ts" />\n/// <reference types="node" />\nexport {}\n',
       "packages/core/src/run.ts": "export {}\n",
       "packages/durable/package.json": JSON.stringify({ dependencies: { "@moyai/core": "*", pg: "^8.0.0", zod3: "npm:zod@^3.24.2", ws: "8.23.2", yaml: "~2.9.1", undici: ">=7.30.1 <8", tsx: "latest" } }),
       "packages/durable/src/index.ts": 'import "@moyai/core"\nimport "@moyai/shared/mcp-http"\nimport "@moyai/runner"\nimport "./sessions/team-aliases.js"\n'
@@ -65,6 +66,16 @@ const forbidden = {
   "a dynamic import of a template": ["packages/core/src/run.tsx", 'export const load = (app: string) => import(`@moyai/${app}`)\n'],
   "a require of a computed path": ["packages/durable/src/index.cjs", 'module.exports = require(["..", "..", "server"].join("/"))\n'],
   "a fixed template import of app code": ["packages/core/src/index.ts", 'await import(`@moyai/server`)\n'],
+  "a file URL import": ["packages/durable/src/index.ts", 'import "file:///app/packages/server/src/slack/index.js"\n'],
+  "a data URL import": ["packages/core/src/index.ts", 'await import("data:text/javascript,import \'@slack/web-api\'")\n'],
+  "an https URL import": ["packages/core/src/index.ts", 'import sdk from "https://esm.sh/@slack/web-api"\n'],
+  "a package.json imports alias in source": ["packages/durable/src/index.ts", 'import { WebClient } from "#chat"\n'],
+  "a package.json imports field": ["packages/core/package.json", JSON.stringify({ imports: { "#chat": "@slack/web-api" } })],
+  "a createRequire load": ["packages/durable/src/index.ts", 'import { createRequire } from "node:module"\n'],
+  "a module.require of app code": ["packages/durable/src/index.cjs", 'exports.sdk = module.require("@slack/web-api")\n'],
+  "a computed module.require": ["packages/durable/src/index.cjs", 'exports.load = (name) => module.require(name)\n'],
+  "a triple-slash path reference to app code": ["packages/core/src/index.ts", '/// <reference path="../../server/src/routes/sessions.ts" />\nexport {}\n'],
+  "a triple-slash types reference to an app package": ["packages/core/src/index.ts", '/// <reference types="@moyai/server" />\nexport {}\n'],
   "a git dependency": ["packages/core/package.json", JSON.stringify({ dependencies: { sdk: "github:slackapi/node-slack-sdk" } })],
   "a URL dependency": ["packages/core/package.json", JSON.stringify({ dependencies: { sdk: "https://example.com/sdk.tgz" } })],
   "durable listed as a core dependency": ["packages/core/package.json", JSON.stringify({ dependencies: { "@moyai/durable": "*" } })]
