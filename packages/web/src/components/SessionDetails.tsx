@@ -1,7 +1,8 @@
 import React from "react"
-import { ChevronRight, Circle, FileDiff, FolderGit2, Monitor, PanelRight, PauseCircle, SquareMenu } from "lucide-react"
+import { Check, ChevronRight, Circle, FileDiff, FolderGit2, GitPullRequest, Monitor, PanelRight, PauseCircle, SquareMenu } from "lucide-react"
 import { canUseSessionGit, type PullRequestRef, type Session } from "@moyai/shared"
 import { HarnessLogo } from "./HarnessLogo"
+import { changeNumber, shippedVerdict } from "./pullRequestState"
 import { SessionGit } from "./SessionGit"
 import { sessionStatus } from "./SessionStatus"
 import type { useComputer } from "./useComputer"
@@ -19,14 +20,16 @@ export function sessionDetailRows(session: Session, sessions: Session[], compute
   const workspaceReady = workspace && canUseSessionGit(session.status)
   const pause = Boolean(session.sandboxId) && session.status === "idle"
   const changes = showWorkspace && files.length > 0
-  if (!desktop && !workspace && !pause && !changes && !children.length) return null
-  return { children, desktop, workspace, workspaceReady, pause, changes }
+  // A paused session has no sandbox rows left, and whether its pull requests merged is the thing to come back for.
+  const shipped = shippedVerdict(session.pullRequests)
+  if (!desktop && !workspace && !pause && !changes && !children.length && !shipped) return null
+  return { children, desktop, workspace, workspaceReady, pause, changes, shipped }
 }
 
 type DetailRows = NonNullable<ReturnType<typeof sessionDetailRows>>
 
 /** A phone reaches artifacts and pull requests through the card, so it can open with none of its usual rows. */
-export const noDetailRows: DetailRows = { children: [], desktop: undefined, workspace: false, workspaceReady: false, pause: false, changes: false }
+export const noDetailRows: DetailRows = { children: [], desktop: undefined, workspace: false, workspaceReady: false, pause: false, changes: false, shipped: undefined }
 
 export function DetailsLink({ icon, label, value, onClick }: { icon: React.ReactNode; label: string; value?: React.ReactNode; onClick: () => void }) {
   return <button type="button" className="details-row" onClick={onClick}>
@@ -73,7 +76,7 @@ export function SessionToggles({ rows, details, onDetails, filesOpen, workspaceB
 }
 
 export function SessionDetails({ session, rows, computer, files, filesTruncated, completedTurn, busy, desktopBusy,
-  onComputer, onWorkspace, onCheckpoint, onSelectSession, onOpenPullRequest, links }: {
+  onComputer, onWorkspace, onCheckpoint, onSelectSession, onOpenPullRequest, onOpenPullRequests, links }: {
   session: Session
   rows: DetailRows
   computer: Computer
@@ -87,10 +90,13 @@ export function SessionDetails({ session, rows, computer, files, filesTruncated,
   onCheckpoint: () => void
   onSelectSession: (id: string) => void
   onOpenPullRequest?: (pr: PullRequestRef) => void
+  /** Opens the pull request panel from the verdict row. Without it the row only reports. */
+  onOpenPullRequests?: () => void
   /** Panels that have their own top bar button when there is room for one. */
   links?: React.ReactNode
 }) {
-  const { children, desktop, workspace, workspaceReady, pause, changes } = rows
+  const { children, desktop, workspace, workspaceReady, pause, changes, shipped } = rows
+  const only = session.pullRequests?.length === 1 ? session.pullRequests[0] : undefined
   const running = children.filter(child => child.status === "running" || child.status === "waiting_approval").length
   return <aside className="session-details" aria-label="Session details">
     {links && <section>{links}</section>}
@@ -110,9 +116,15 @@ export function SessionDetails({ session, rows, computer, files, filesTruncated,
         <PauseCircle size={16} aria-hidden /><span>Pause sandbox</span>
       </button>}
     </section>}
-    {(workspace || changes) && <section>
-      <SessionGit session={session} completedTurn={completedTurn} busy={busy || desktopBusy}
-        onOpenPullRequest={onOpenPullRequest} />
+    {(workspace || changes || shipped) && <section>
+      {(workspace || changes) && <SessionGit session={session} completedTurn={completedTurn} busy={busy || desktopBusy}
+        onOpenPullRequest={onOpenPullRequest} />}
+      {shipped && <button type="button" className="details-row" data-shipped={shipped.shipped || undefined} disabled={!onOpenPullRequests}
+        title={`${shipped.merged} of ${shipped.total} pull requests merged`} onClick={onOpenPullRequests}>
+        {shipped.shipped ? <Check size={16} aria-hidden /> : <GitPullRequest size={16} aria-hidden />}
+        <span>{only ? `Pull request ${changeNumber(only.repository, only.prNumber)}` : "Pull requests"}</span>
+        <span className="details-value">{shipped.words}</span>
+      </button>}
       {changes && <button type="button" className="details-row" onClick={onWorkspace}>
         <FileDiff size={16} aria-hidden /><span>Changes</span>
         <span className="details-value">{files.length}{filesTruncated && "+"} {files.length === 1 && !filesTruncated ? "file" : "files"}</span>

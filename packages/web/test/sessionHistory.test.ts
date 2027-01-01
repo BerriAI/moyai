@@ -276,7 +276,7 @@ test("pull requests show as a count and history is one recent list", () => {
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([withPrs, older], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
   }))
-  assert.match(markup, /data-state="open" aria-label="2 pull requests, open"/)
+  assert.match(markup, /data-state="open" aria-label="1 of 2 pull requests merged"[^>]*data-count="2"/)
   assert.equal(markup.match(/<summary>/g)?.length, 1)
   assert.match(markup, /<summary>Recent<small>2<\/small>/)
 })
@@ -293,6 +293,35 @@ test("the pull request badge takes GitHub's state: open, then merged, then close
   assert.equal(badge([]), undefined)
 })
 
+test("a row spells out how many pull requests merged, and reads as shipped only when all did", () => {
+  const badge = (statuses: string[]) => renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([{ ...first, pullRequests: statuses.map((status, index) =>
+      ({ repository: "o/r", prNumber: index + 1, branch: `b${index}`, status })) }], new Set()),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  })).match(/<span class="session-prs"[^]*?<\/span><\/span>|<span class="session-prs"[^]*?<\/span>/)?.[0] ?? ""
+  const shipped = badge(["merged", "merged", "merged"])
+  assert.match(shipped, /data-state="shipped" aria-label="All 3 pull requests merged"/)
+  assert.match(shipped, /lucide-check\b.*<span class="session-prs-words">Shipped · 3 PRs<\/span><span class="session-prs-short">3<\/span>/s)
+  assert.match(badge(["merged"]), /data-state="shipped".*Shipped · 1 PR</s)
+  const partial = badge(["merged", "open", "open"])
+  assert.match(partial, /data-state="open" aria-label="1 of 3 pull requests merged"/)
+  assert.match(partial, /<span class="session-prs-words">1 of 3 merged<\/span><span class="session-prs-short">1\/3<\/span>/)
+  // One closed without merging, or one still open, keeps the row from reading as shipped.
+  for (const rest of ["closed", "open"]) {
+    const markup = badge(["merged", "merged", rest])
+    assert.doesNotMatch(markup, /Shipped|lucide-check\b|data-state="shipped"/, rest)
+    assert.match(markup, />2 of 3 merged</, rest)
+  }
+  assert.match(badge(["closed", "closed"]), /data-state="closed".*>0 of 2 merged</s)
+  // A lone unmerged pull request keeps its icon and count, as before.
+  assert.match(badge(["open"]), /data-state="open" aria-label="PR #1 open".*<\/svg>1<\/span>/s)
+  assert.match(badge(["open", "open"]), /aria-label="2 pull requests, open".*>0 of 2 merged</s)
+  // The words cost a phone row its one line, so the stylesheet swaps them for the short form.
+  const css = readFileSync(new URL("../src/mobile.css", import.meta.url), "utf8")
+  assert.match(css, /\.mobile-sidebar \.session-prs-words \{ display: none; \}/)
+  assert.match(css, /\.mobile-sidebar \.session-prs-short \{ display: inline; \}/)
+})
+
 // The phone sidebar keeps one line per session and hid everything in the byline but the state,
 // which left no sign of a pull request there.
 test("the phone sidebar keeps the pull request badge, named by its number and state", () => {
@@ -300,9 +329,10 @@ test("the phone sidebar keeps the pull request badge, named by its number and st
     rows: historyRows([{ ...first, pullRequests: [{ repository: "o/r", prNumber: 123, branch: "b", status }] }], new Set()),
     selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
   })).match(/<span class="session-prs"[^]*?<\/span>/)?.[0] ?? ""
-  for (const [status, icon] of [["open", "lucide-git-pull-request"], ["merged", "lucide-git-merge"], ["closed", "lucide-git-pull-request-closed"]]) {
+  // A lone merged pull request is the whole session shipped, so it takes the check.
+  for (const [status, icon, state = status] of [["open", "lucide-git-pull-request"], ["merged", "lucide-check", "shipped"], ["closed", "lucide-git-pull-request-closed"]]) {
     const markup = badge(status)
-    assert.match(markup, new RegExp(`data-state="${status}"`))
+    assert.match(markup, new RegExp(`data-state="${state}"`))
     assert.match(markup, new RegExp(`(aria-label|title)="PR #123 ${status}"[^>]*(aria-label|title)="PR #123 ${status}"`))
     assert.match(markup, new RegExp(`class="[^"]*\\b${icon}\\b(?!-)`))
   }

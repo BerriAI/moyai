@@ -10,7 +10,7 @@ import { revealSidebarOpen, setSidebarOpen, sidebarOpen, subscribeSidebarOpen } 
 import { sessionStatus } from "./SessionStatus"
 import { IncognitoIcon } from "./Incognito"
 import { MuteAction, MutedBell } from "./Notifications"
-import { changeNoun, changeNumber } from "./pullRequestState"
+import { changeNoun, changeNumber, shippedVerdict } from "./pullRequestState"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" })
@@ -359,12 +359,18 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
   const { tone, label } = rowState(session, sent, now)
   const prs = session.pullRequests?.length ?? 0
   const prState = pullRequestState(session.pullRequests)
-  const PrIcon = prState ? prStates[prState].Icon : GitPullRequest
   // One pull request is named by its number, so the icon alone says which it is and where it stands.
   const [onlyPr] = session.pullRequests ?? []
+  const verdict = shippedVerdict(session.pullRequests)
+  // Every pull request merged reads as done, with a check. Anything less keeps GitHub's icon for where it stands.
+  const PrIcon = verdict?.shipped ? Check : prState ? prStates[prState].Icon : GitPullRequest
   const prLabel = prState && (prs === 1 && onlyPr
     ? `${changeNoun(onlyPr.repository)} ${changeNumber(onlyPr.repository, onlyPr.prNumber)} ${prStates[prState].label}`
+    : verdict?.shipped ? `All ${prs} pull requests merged`
+    : verdict?.merged ? `${verdict.merged} of ${prs} pull requests merged`
     : `${prs} pull requests, ${prStates[prState].label}`)
+  // The tally is spelled out once something merged or there is more than one to follow. A phone keeps the short form.
+  const tally = verdict && (verdict.merged > 0 || prs > 1) ? verdict : undefined
   const linked = session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />
   const phone = usePhone()
   const [menuOpen, setMenuOpen] = React.useState(false)
@@ -383,8 +389,9 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
         <time className="session-state" data-tone={tone} data-short={shortTime(sent, now)} dateTime={session.lastUserMessage?.at ?? session.createdAt}
           aria-label={`${label}. ${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{label}</time>
         {session.sharedBy && <span className="session-owner" title={`Started by ${session.sharedBy}`}>Started by {session.sharedBy}</span>}
-        {prState && <span className="session-prs" data-state={prState} aria-label={prLabel} title={prLabel} role="img" data-count={prs}>
-          <PrIcon size={12} aria-hidden />{prs}</span>}
+        {prState && <span className="session-prs" data-state={verdict?.shipped ? "shipped" : prState} aria-label={prLabel} title={prLabel} role="img" data-count={prs}>
+          <PrIcon size={12} aria-hidden />
+          {tally ? <><span className="session-prs-words">{tally.words}</span><span className="session-prs-short">{tally.shipped ? prs : `${tally.merged}/${prs}`}</span></> : prs}</span>}
         {session.incognito && !child && <span className="session-source"><IncognitoIcon size={12} aria-label="Incognito" /></span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
       </span>

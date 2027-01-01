@@ -4,7 +4,7 @@ import { createRequire } from "node:module"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { GitHubHtml } from "../src/components/Markdown"
-import { changeNumber, checksFact, descriptionImages, hostName, filesByFolder, isViewed, mergeStatus, pullRequestUrl, reviewablePullRequests, reviewFact, reviewStatus, trackedPullRequest, viewMark } from "../src/components/pullRequestState"
+import { changeNumber, checksFact, descriptionImages, hostName, filesByFolder, isViewed, mergeStatus, pullRequestUrl, reviewablePullRequests, reviewFact, reviewStatus, shippedThisWeek, shippedVerdict, startOfWeek, trackedPullRequest, viewMark } from "../src/components/pullRequestState"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom")
 const file = (path: string, sha = "1") => ({ path, status: "modified" as const, additions: 1, deletions: 0, sha })
@@ -117,4 +117,46 @@ test("a GitLab repository on a single-label host is still GitLab", () => {
   assert.equal(hostName("localhost/group/project"), "GitLab")
   assert.equal(changeNumber("localhost/group/project", 4), "!4")
   assert.equal(pullRequestUrl({ repository: "localhost/group/project", number: 4 }), "https://localhost/group/project/-/merge_requests/4")
+})
+
+const prs = (...statuses: string[]) => statuses.map((status, index) => ({ repository: "o/r", prNumber: index + 1, branch: `b${index}`, status }))
+
+test("a session reads as shipped only when every pull request merged", () => {
+  assert.equal(shippedVerdict([]), undefined)
+  assert.equal(shippedVerdict(undefined), undefined)
+  assert.deepEqual(shippedVerdict(prs("merged", "merged", "merged")), { shipped: true, merged: 3, total: 3, words: "Shipped · 3 PRs" })
+  assert.equal(shippedVerdict(prs("merged"))?.words, "Shipped · 1 PR")
+  assert.deepEqual(shippedVerdict(prs("merged", "open", "open")), { shipped: false, merged: 1, total: 3, words: "1 of 3 merged" })
+  // Closed without merging, still open (which is where a failing one sits) or a state this build does not know: none is shipped.
+  for (const rest of ["closed", "open", "clean", "draft"]) {
+    const verdict = shippedVerdict(prs("merged", "merged", rest))
+    assert.equal(verdict?.shipped, false, rest)
+    assert.equal(verdict?.words, "2 of 3 merged", rest)
+  }
+  assert.equal(shippedVerdict(prs("closed", "closed"))?.words, "0 of 2 merged")
+  assert.equal(shippedVerdict(prs("open"))?.words, "Open")
+  assert.equal(shippedVerdict(prs("closed"))?.words, "Closed, not merged")
+  assert.equal(shippedVerdict([{ repository: "gitlab.example/g/p", prNumber: 4, branch: "b", status: "merged" }])?.words, "Shipped · 1 MR")
+})
+
+test("the weekly total counts each merged pull request once, from this person's sessions started since Monday", () => {
+  const now = new Date(2026, 10, 26, 15) // A Thursday.
+  const monday = startOfWeek(now)
+  assert.deepEqual([monday.getDay(), monday.getHours(), monday.getDate()], [1, 0, 23])
+  assert.equal(startOfWeek(monday).getTime(), monday.getTime())
+  assert.equal(startOfWeek(new Date(2026, 10, 29, 23)).getTime(), monday.getTime(), "Sunday still belongs to the week that began on Monday")
+  const at = (day: number) => new Date(2026, 10, day, 9).toISOString()
+  const sessions = [
+    { createdAt: at(24), pullRequests: prs("merged", "open", "closed") },
+    // A follow-up session on the same pull request adds nothing.
+    { createdAt: at(25), pullRequests: prs("merged") },
+    { createdAt: at(25), pullRequests: [{ repository: "O/R", prNumber: 9, branch: "b", status: "merged" }] },
+    // Started last week, so it is left out even though it merged.
+    { createdAt: at(20), pullRequests: [{ repository: "o/r", prNumber: 20, branch: "b", status: "merged" }] },
+    // A teammate's shared session is theirs to count.
+    { createdAt: at(25), sharedBy: "Olivia Owner", pullRequests: [{ repository: "o/r", prNumber: 30, branch: "b", status: "merged" }] },
+    { createdAt: at(25) },
+  ]
+  assert.equal(shippedThisWeek(sessions, now), 2)
+  assert.equal(shippedThisWeek([], now), 0)
 })

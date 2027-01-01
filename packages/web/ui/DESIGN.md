@@ -100,6 +100,8 @@ Each session row:
 1. The title, 14/20 medium, one line with ellipsis, and the time right-aligned in 11px muted. Every row starts with this line so titles align regardless of source.
 2. A 12px muted byline below: the source first when there is one (Slack mark, bot, repo), then the status as a 6px dot plus the word (`Running` in accent, `Needs approval` in warning, `Failed` in danger). A sleeping session with a timer set is not finished: it says `Checks back in 10 minutes`, or the clock time or day when that is further off, in accent like working. Omit the line when there is no source and the session is simply ready.
 
+A session with pull requests ends its byline with their tally: `1 of 3 merged` in muted text beside GitHub's icon for where they stand, or a check and `Shipped · 3 PRs` in success once every one has merged. Only merged counts, so a closed or still-open pull request never reads as shipped. One 12px muted line above the list, `Shipped this week · 12 PRs`, counts the merged pull requests from the reader's own sessions started since Monday; it is absent at zero and steps aside for a search.
+
 The full last message stays in the row tooltip rather than a preview line, so row heights stay uniform.
 
 Child sessions indent under their parent with a hairline guide on the left. Hover is `--ui-hover`. The current row is `--ui-selection` in dark; in light it is white with a 1px `--ui-border` ring, so it reads as lifted off the pane.
@@ -131,7 +133,7 @@ Floating, 280px, 14px radius, `--ui-background` at 92% with a 12px backdrop blur
 Sections, each with 6px padding and a hairline between them:
 
 1. **Sandbox**: Computer (chevron), Files (chevron), Pause sandbox.
-2. **Git**: `repo / branch` (repo muted, branch foreground, ellipsis) with a muted trailing state like `Dirty · ↑2`; Open PR (or Update PR) in accent, the only blue in the card; Changes with a trailing file count.
+2. **Git**: `repo / branch` (repo muted, branch foreground, ellipsis) with a muted trailing state like `Dirty · ↑2`; Open PR (or Update PR) in accent, the only blue in the card; Changes with a trailing file count. A session with pull requests adds a Pull requests row whose trailing value is the same verdict as its sidebar row, and it stays when a paused session has no other rows.
 3. **Child sessions**: an 11px label with a running count, then one row per child: harness logo with an 8px status dot on its corner, title, and a muted trailing status word.
 
 Rows are 32px: 16px muted icon, 10px gap, label, trailing value in 12px muted tabular numbers. Hover `--ui-hover`. The card hides whenever a docked panel opens.

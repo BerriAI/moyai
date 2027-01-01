@@ -800,11 +800,9 @@ export function SessionView({
         {phone && showDetails && <button type="button" className="details-shade" aria-label="Close session details" onClick={toggleDetails} />}
         {detailRows && <React.Activity mode={showDetails ? "visible" : "hidden"}>
           <SessionDetails session={session} rows={detailRows}
-            links={phone && (latest || pullRequests.length > 0 || media.length > 0 || otherPullRequests > 0) && <>
+            links={phone && (latest || media.length > 0 || otherPullRequests > 0) && <>
               {latest && <DetailsLink icon={<FileText size={16} aria-hidden />} label="Artifacts" value={timeline.artifacts.length}
                 onClick={() => { selectPanel(null); setArtifact(latest[0]) }} />}
-              {pullRequests.length > 0 && <DetailsLink icon={<GitPullRequest size={16} aria-hidden />} label={pullRequests.length === 1 ? "Pull request" : "Pull requests"}
-                value={pullRequests.length === 1 ? `#${pullRequests[0].number}` : pullRequests.length} onClick={() => openPullRequest(pullRequest)} />}
               {(media.length > 0 || otherPullRequests > 0) && <DetailsLink icon={<Images size={16} aria-hidden />} label={media.length ? "Media" : "Other pull requests"}
                 value={media.length || otherPullRequests} onClick={() => selectPanel("media")} />}
             </>} computer={computer}
@@ -812,7 +810,8 @@ export function SessionView({
             busy={busy} desktopBusy={Boolean(desktopBusy)}
             onComputer={toggleComputer} onWorkspace={toggleFiles}
             onCheckpoint={() => void perform(onCheckpoint)} onSelectSession={onSelectSession}
-            onOpenPullRequest={shared ? undefined : openPullRequest} />
+            onOpenPullRequest={shared ? undefined : openPullRequest}
+            onOpenPullRequests={pullRequests.length ? () => openPullRequest(pullRequest) : undefined} />
         </React.Activity>}
         {computer.open && <ComputerPanel key={`${session.id}:${session.writerEpoch}`} computer={computer} session={session} />}
         {sessionSidePanel.list().map(({ id, keepMounted, Panel }) => (openPanel === id || keepMounted) &&

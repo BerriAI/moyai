@@ -144,6 +144,14 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 html[data-theme="dark"] .session-prs[data-state="open"] { color: #3fb950; }
 html[data-theme="dark"] .session-prs[data-state="merged"] { color: #a371f7; }
 html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
+/* Every pull request merged is the one state that reads as done, so it takes the finished green and its words. */
+.session-prs[data-state="shipped"] { color: var(--ui-success); }
+/* A partial tally stays muted beside its icon: nothing about it is finished yet. */
+.session-prs:not([data-state="shipped"]) .session-prs-words { color: var(--ui-muted); }
+.session-prs-short { display: none; }
+/* One slim line above the list: what this person's sessions merged since Monday. */
+.sidebar-shipped { display: flex; align-items: center; gap: 6px; margin: 0; padding: 2px 10px 6px; color: var(--ui-muted); font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; }
+.sidebar-shipped > svg { flex: none; color: var(--ui-success); }
 .session-spinner { color: var(--ui-accent) !important; animation: session-spin 1s linear infinite; }
 @keyframes session-spin { to { rotate: 360deg; } }
 @media (prefers-reduced-motion: reduce) { .session-spinner { animation: none; } }

@@ -2,7 +2,7 @@ import React from "react"
 import { useQuery } from "@tanstack/react-query"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, CalendarClock, Columns3, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  Bot, CalendarClock, Check, Columns3, FolderPlus, House, LogOut, Maximize2, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -14,7 +14,8 @@ import { currentAppearance, setAppearance, subscribeAppearance } from "../appear
 import { Field, ManagementDialog } from "./ManagementUI"
 import { setSidebarOpen } from "../sidebarOpenState"
 import { useSidebarScroll } from "../sidebarScrollState"
-import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, personalSessions, PHONE_FIRST_ROWS, SessionHistory, sessionBotId, workingFamilies, type OrganizationAction } from "./SessionHistory"
+import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, personalSessions, PHONE_FIRST_ROWS, SessionHistory, sessionBotId, useMinuteClock, workingFamilies, type OrganizationAction } from "./SessionHistory"
+import { shippedThisWeek } from "./pullRequestState"
 import { useSessionFilter } from "./SessionFilter"
 import { usePhone } from "../phone"
 import { closeMobileMenu, useMobileMenu } from "../mobileMenu"
@@ -241,6 +242,8 @@ export function Sidebar({
     .some(id => botState(id, sessions) === "Needs you"), [sessions])
   const [allBotSessions, setAllBotSessions] = React.useState(false)
   const rows = React.useMemo(() => historyRows(personal, slack), [personal, slack])
+  // The minute clock rolls the week over on Monday without a reload.
+  const shipped = shippedThisWeek(personal, new Date(useMinuteClock()))
   const results = filterHistoryRows(rows, term)
   // Shares the Automations page's cache, so a rename there shows here.
   const automations = useQuery({
@@ -341,6 +344,9 @@ export function Sidebar({
   </div>
   const sessionList = <>
     {folderError && <p role="alert">{folderError}</p>}
+    {/* A quiet running total, drawn from the sessions already listed. It steps aside for a search or the running-only list. */}
+    {!phone && !term && !running && shipped > 0 && <p className="sidebar-shipped" title="Merged pull requests from sessions you started since Monday">
+      <Check size={12} aria-hidden />Shipped this week · {shipped} {shipped === 1 ? "PR" : "PRs"}</p>}
     <SessionList scrollKey={phone || term ? undefined : "sessions"}>
       {running && <p role="status">{running.length ? "Showing running sessions." : "Nothing is running now."}{" "}
         <button className="session-filter-clear" onClick={() => setOnlyWorking(false)}>Show all</button></p>}

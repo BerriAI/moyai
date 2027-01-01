@@ -27,6 +27,43 @@ export function trackedPullRequest(session: Pick<Session, "pullRequests">, opene
     .find(pr => pullRequestKey(pr) === pullRequestKey({ repository: opened.repository, number }))
 }
 
+/** Did everything this session opened merge? `words` is the one line the sidebar row and the details card both show. */
+export function shippedVerdict(pullRequests: SessionPullRequestSummary[] = []) {
+  const total = pullRequests.length
+  if (!total) return undefined
+  const merged = pullRequests.filter(pr => pr.status === "merged").length
+  // Only merged counts: an open, failing or closed pull request keeps the session from reading as shipped.
+  const shipped = merged === total
+  const noun = pullRequests.every(pr => changeNoun(pr.repository) === "MR") ? "MR" : "PR"
+  const words = shipped ? `Shipped · ${total} ${noun}${total === 1 ? "" : "s"}`
+    : total === 1 ? (pullRequests[0].status === "closed" ? "Closed, not merged" : "Open")
+    : `${merged} of ${total} merged`
+  return { shipped, merged, total, words }
+}
+
+/** Monday 00:00 in the reader's own time zone. */
+export function startOfWeek(now: Date) {
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  start.setDate(start.getDate() - (start.getDay() + 6) % 7)
+  return start
+}
+
+/**
+ * Merged pull requests from sessions this person started this week, each counted once however many sessions touched it.
+ * A summary carries no merge time, so a session started earlier whose pull request merged this week is left out: the count never overstates.
+ */
+export function shippedThisWeek(sessions: Pick<Session, "createdAt" | "pullRequests" | "sharedBy">[], now: Date) {
+  const since = startOfWeek(now).getTime()
+  const merged = new Set<string>()
+  for (const session of sessions) {
+    if (session.sharedBy || Date.parse(session.createdAt) < since) continue
+    for (const pr of session.pullRequests ?? []) {
+      if (pr.status === "merged") merged.add(pullRequestKey({ repository: pr.repository, number: pr.prNumber }))
+    }
+  }
+  return merged.size
+}
+
 type Tone = "success" | "danger" | "warning" | "muted"
 export interface Fact { value: string; detail: string; tone: Tone }
 

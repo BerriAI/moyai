@@ -66,6 +66,9 @@
     .mobile-sidebar .session-prs svg { width: 15px; height: 15px; }
     /* A lone pull request is just its icon. Two or more keep the count. */
     .mobile-sidebar .session-prs[data-count="1"] { gap: 0; font-size: 0; }
+    /* One line per session has no room for the words, so the tally shortens to "1/3". */
+    .mobile-sidebar .session-prs-words { display: none; }
+    .mobile-sidebar .session-prs-short { display: inline; }
     .mobile-sidebar .session-state { font-size: 13px; }
     .mobile-sidebar .session-state[data-tone="quiet"] { font-size: 0; }
     .mobile-sidebar .session-state[data-tone="quiet"]::after { content: attr(data-short); font-size: 13px; }

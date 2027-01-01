@@ -43,6 +43,8 @@ html[data-theme="light"] .session-details { box-shadow: var(--ui-shadow); border
 .details-row > span:first-of-type:not(.details-harness), .details-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .details-trail { margin-left: auto; }
 .details-value { flex: none; margin-left: auto; font-size: 12px; font-weight: 400; color: var(--ui-muted); font-variant-numeric: tabular-nums; }
+/* Every pull request merged: the check and its words take the finished green. Nothing less does. */
+.details-row[data-shipped] > svg, .details-row[data-shipped] .details-value { color: var(--ui-success); }
 .details-repo { color: var(--ui-muted); font-weight: 400; }
 .details-repo::after { content: " / "; }
 /* Primary git action carries the one accent in the card. */

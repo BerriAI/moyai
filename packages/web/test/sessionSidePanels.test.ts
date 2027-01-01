@@ -521,6 +521,24 @@ test("a teammate's session keeps Files, lists its pull requests as links to the 
   assert.equal(panels().includes("Pull requests"), false)
 })
 
+test("the details card says whether the session's pull requests merged, even once the sandbox is gone", async t => {
+  const { render, panel, panels, click } = await view(t)
+  const merged = (number: number) => ({ ...pr(number), status: "merged" })
+  const row = () => [...panel("Session details")?.querySelectorAll(".details-row") ?? []].find(item => /^Pull request/.test(item.textContent ?? ""))
+  // A paused session has no sandbox rows; the card still opens for the verdict.
+  await render(sessionWith({ sandboxId: null, pullRequests: [merged(1), merged(2)] }))
+  if (!panel("Session details")) await click("Session details")
+  assert.equal(row()?.textContent, "Pull requestsShipped · 2 PRs")
+  assert.equal(row()?.hasAttribute("data-shipped"), true)
+  assert.ok(row()?.querySelector(".lucide-check"))
+  await render(sessionWith({ sandboxId: null, pullRequests: [merged(1), { ...pr(2), status: "closed" }] }))
+  assert.equal(row()?.textContent, "Pull requests1 of 2 merged")
+  assert.equal(row()?.hasAttribute("data-shipped"), false)
+  assert.equal(row()?.querySelector(".lucide-check"), null)
+  await click(/^Pull requests1 of 2 merged$/, panel("Session details"))
+  assert.deepEqual(panels(), ["Pull request"])
+})
+
 test("on a phone the header keeps only the details toggle, and the details card opens artifacts, the pull request and media", async t => {
   const { backend, render, panels, panel, has, click, all } = await view(t, { phone: true })
   backend.computer.media = [screenshot]
@@ -528,7 +546,7 @@ test("on a phone the header keeps only the details toggle, and the details card 
   const header = () => all("header.topbar button, [role=group][aria-label='Session panels'] button").map(item => item.getAttribute("aria-label") ?? item.textContent.trim())
   assert.deepEqual(header(), ["Session details"])
 
-  for (const [link, name, close] of [[/^Artifacts1$/, "Artifact preview", "Close artifact"], [/^Pull request#1$/, "Pull request", "Close pull request panel"],
+  for (const [link, name, close] of [[/^Artifacts1$/, "Artifact preview", "Close artifact"], [/^Pull request #1Open$/, "Pull request", "Close pull request panel"],
     [/^Media1$/, "Session media", "Close session media"]] as const) {
     if (!panel("Session details")) await click("Session details")
     assert.ok(has(link, panel("Session details")), `the details card links to ${link}`)
