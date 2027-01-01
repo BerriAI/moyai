@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { SessionActivity } from "../src/components/SessionActivity"
 import { workspaceRelativePath } from "../src/components/artifactTabs"
 import { createSessionTimeline, selectLiveActivity, type ToolStep } from "../src/components/sessionTimeline"
+import { transcriptTool } from "../src/components/transcriptTool"
 
 const command: ToolStep = { id: "a", name: "Run command", state: "pending", details: { command: "npm test", output: "Running specs" } }
 const read: ToolStep = { id: "b", name: "Read", state: "done", details: { path: "src/app.ts" } }
@@ -77,4 +78,21 @@ test("tool paths resolve to workspace files only", () => {
   for (const path of ["/workspace", "/workspace/", "/workspace/../etc/passwd", "/tmp/a.png", "../a.png", "src/app.ts", "./src/app.ts", ""]) {
     assert.equal(workspaceRelativePath(path), undefined, path)
   }
+})
+
+test("every built-in tool card is registered, and a renderer added later draws the calls it matches", t => {
+  assert.deepEqual(transcriptTool.list().map(slot => slot.id), ["tool", "search", "read", "edit", "command"])
+  const deploy: ToolStep = { id: "d", name: "Deploy", state: "done", details: { output: "3 pods" } }
+  const render = () => renderToStaticMarkup(createElement(SessionActivity, { tools: [deploy, read], omitted: 0, running: false }))
+  assert.match(render(), /1 tool, 1 read/)
+  t.after(transcriptTool.register({
+    id: "deploy", noun: ["deploy", "deploys"], match: step => step.name === "Deploy",
+    title: () => ({ label: "Deployed", subject: "web" }),
+    component: ({ step }) => createElement("p", null, `Rolled out ${step.details?.output}`),
+  }))
+  const html = render()
+  assert.match(html, /1 deploy, 1 read/)
+  assert.match(html, /Deployed <code>web<\/code>/)
+  assert.match(html, /<p>Rolled out 3 pods<\/p>/)
+  assert.match(html, /Read <code>app.ts/)
 })
