@@ -2,6 +2,7 @@ import React from "react"
 import { AudioLines, Mic, MicOff, X } from "lucide-react"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
+import { closeMicrophone, openMicrophone } from "./microphone"
 import type { SessionTimeline } from "./sessionTimeline"
 import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, unheardTurns, type TalkPhase } from "./talkEvents"
 import "./talk.css"
@@ -141,7 +142,7 @@ export function useTalk(options: TalkOptions) {
     if (!current) return
     call.current = null
     if (current.frame) cancelAnimationFrame(current.frame)
-    for (const track of current.mic?.getTracks() ?? []) track.stop()
+    if (current.mic) closeMicrophone(current.mic)
     current.speaker.srcObject = null
     current.events.close()
     current.peer.close()
@@ -223,8 +224,8 @@ export function useTalk(options: TalkOptions) {
     call.current = current
     setState({ ...off, phase: "connecting" })
     try {
-      const mic = await navigator.mediaDevices?.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }).catch(() => undefined)
-      if (call.current !== current) return mic?.getTracks().forEach(track => track.stop())
+      const mic = await openMicrophone().catch(() => undefined)
+      if (call.current !== current) return mic && closeMicrophone(mic)
       current.mic = mic
       if (mic) for (const track of mic.getAudioTracks()) peer.addTrack(track, mic)
       else peer.addTransceiver("audio", { direction: "recvonly" })
