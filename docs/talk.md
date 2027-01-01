@@ -19,6 +19,8 @@ An admin can name either model under Settings, AI Gateway, Voice and dictation, 
 
 Bot chats and sessions shared by a teammate have dictation but no Talk. Without a microphone, Talk still connects and reads answers aloud.
 
+Safari, and every browser on an iPhone, keeps a microphone grant only for the page that is open and drops it a few minutes after the microphone is released, then asks again. So there Moyai keeps the microphone between one call or recording and the next, silenced and feeding nothing, and releases it when the page is hidden. The browser's microphone indicator stays on meanwhile. A reload, or coming back after a while away, still asks once. To never be asked, set the microphone to Allow for the site in Safari's website settings.
+
 ## How it works
 
 ```mermaid
