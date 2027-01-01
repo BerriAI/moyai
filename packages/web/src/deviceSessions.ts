@@ -178,16 +178,36 @@ async function transact<T>(db: IDBDatabase, mode: IDBTransactionMode, run: (tx: 
 }
 
 /**
- * Sessions whose stored copy was removed for good (deleted here, refused, or no longer allowed on the device),
- * kept in the database so a tab that has not heard yet cannot write the copy back. Only a session that had a
- * copy is named. A session that is merely missing from one list is not: it may have been created a moment
- * ago, and each tab's own list decides for it.
+ * Sessions removed from the device for good (deleted here, refused, or no longer allowed on the device), kept
+ * in the database so a tab that has not heard yet cannot write a copy, whether or not one existed before.
+ * A session is not named: it is recorded as a number made from its id and this sign-in, so an incognito chat
+ * leaves nothing here that says which chat it was. A session that is merely missing from one list is not
+ * recorded at all, since it may have been created a moment ago, and each tab's own list decides for it.
  */
 const FORGOTTEN = "forgotten"
 const MAX_FORGOTTEN = 200
 
-async function forgotten(tx: IDBTransaction): Promise<string[]> {
-  return (await request(tx.objectStore(STATE).get(FORGOTTEN)) as string[] | undefined) ?? []
+async function forgotten(tx: IDBTransaction): Promise<number[]> {
+  return (await request(tx.objectStore(STATE).get(FORGOTTEN)) as number[] | undefined) ?? []
+}
+
+function forget(tx: IDBTransaction, before: readonly number[], marks: readonly number[]) {
+  const added = marks.filter(mark => !before.includes(mark))
+  if (added.length) tx.objectStore(STATE).put([...before, ...added].slice(-MAX_FORGOTTEN), FORGOTTEN)
+}
+
+/** A 53-bit hash (cyrb53). Two sessions sharing one would only cost the second its copy. */
+function markOf(signIn: string | undefined, id: string): number {
+  let high = 0xdeadbeef
+  let low = 0x41c6ce57
+  for (const char of `${signIn}:${id}`) {
+    const code = char.codePointAt(0)!
+    high = Math.imul(high ^ code, 2654435761)
+    low = Math.imul(low ^ code, 1597334677)
+  }
+  high = Math.imul(high ^ (high >>> 16), 2246822507) ^ Math.imul(low ^ (low >>> 13), 3266489909)
+  low = Math.imul(low ^ (low >>> 16), 2246822507) ^ Math.imul(high ^ (high >>> 13), 3266489909)
+  return 4294967296 * (2097151 & low) + (high >>> 0)
 }
 
 const eventsOf = (id: string) => IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER])
@@ -266,8 +286,11 @@ export class DeviceSessions {
   /** Sessions not written again from this page: deleted, not allowed, too large, or a write failed. */
   private readonly skipped = new Set<string>()
   private readonly pending = new Map<string, readonly SessionEvent[]>()
-  /** What the latest server list allows and what it names but bars, until it has been applied to the database. */
-  private listed: { ids: ReadonlySet<string>; barred: ReadonlySet<string> } | undefined
+  /**
+   * What the latest server list allows, what it names but bars, and which sessions this tab saw go from allowed
+   * to barred, until it has been applied to the database.
+   */
+  private listed: { ids: ReadonlySet<string>; barred: ReadonlySet<string>; turned: Set<string> } | undefined
   /**
    * The sessions the latest server list allows. Once a list has arrived nothing else is written: a session
    * created a moment ago can be missing from a list requested before it, and is written once a later list names it.
@@ -362,6 +385,8 @@ export class DeviceSessions {
   private async claim(factory: IDBFactory, owner: string): Promise<IDBDatabase> {
     const db = await openDatabase(factory)
     await transact(db, "readwrite", async tx => {
+      // The page gave this store up while it was opening. Someone else may own it by now, so nothing is touched.
+      if (!this.owner) return
       const state = tx.objectStore(STATE)
       const record = await request(state.get("owner")) as OwnerRecord | undefined
       // A store is only taken over as it is when the note says it is this page's own sign-in. A sign-out
@@ -484,7 +509,7 @@ export class DeviceSessions {
       // The list may have changed while this write waited its turn.
       if (!this.allowed(id)) return []
       // Another tab may know what this one has not heard yet: the session was deleted or may no longer be kept.
-      if ((await forgotten(tx)).includes(id)) return undefined
+      if ((await forgotten(tx)).includes(markOf(this.signIn, id))) return undefined
       const records = tx.objectStore(TRANSCRIPTS)
       const chunks = tx.objectStore(EVENTS)
       let record = await request(records.get(id)) as TranscriptRecord | undefined
@@ -560,9 +585,12 @@ export class DeviceSessions {
       // An older answer for this session may still be on its way, and must not store it again.
       this.skipped.add(session.id)
     }
+    // Lists still waiting to be applied hand on what they saw turn.
+    const turned = this.listed?.turned ?? new Set<string>()
+    for (const id of barred) if (this.latest?.has(id)) turned.add(id)
     this.latest = listed
     for (const id of [...this.pending.keys()]) if (!listed.has(id)) this.pending.delete(id)
-    this.listed = { ids: listed, barred }
+    this.listed = { ids: listed, barred, turned }
     // Lists arrive in bursts. The first is applied at once and the rest shortly after the last of a burst.
     this.cancelReconcile ??= later(() => {
       this.cancelReconcile = undefined
@@ -579,12 +607,10 @@ export class DeviceSessions {
       // The database is asked, not this tab's memory: another tab or an earlier visit may have stored these.
       const gone = (await request(tx.objectStore(TRANSCRIPTS).getAllKeys()) as string[]).filter(id => !listed.ids.has(id))
       for (const id of gone) dropTranscript(tx, id)
-      // A session the server still lists but no longer allows here stays removed for tabs with an older list.
-      const barred = gone.filter(id => listed.barred.has(id))
-      if (barred.length) {
-        const before = await forgotten(tx)
-        tx.objectStore(STATE).put([...before.filter(id => !barred.includes(id)), ...barred].slice(-MAX_FORGOTTEN), FORGOTTEN)
-      }
+      // A session the server still lists but no longer allows here stays removed for tabs with an older list:
+      // one whose copy was just found, and one this tab saw turn, whose copy another tab may be about to write.
+      const barred = [...new Set([...gone.filter(id => listed.barred.has(id)), ...listed.turned])]
+      if (barred.length) forget(tx, await forgotten(tx), barred.map(id => markOf(this.signIn, id)))
       return gone
     }).then(gone => {
       for (const id of gone ?? []) this.unremember(id)
@@ -608,11 +634,9 @@ export class DeviceSessions {
     this.pending.delete(id)
     this.unremember(id)
     return this.run("readwrite", async tx => {
-      // A session that never had a copy leaves no trace here either, not even its name.
-      if (!await request(tx.objectStore(TRANSCRIPTS).getKey(id))) return
       dropTranscript(tx, id)
-      const before = await forgotten(tx)
-      if (!before.includes(id)) tx.objectStore(STATE).put([...before, id].slice(-MAX_FORGOTTEN), FORGOTTEN)
+      // Recorded whether or not a copy existed: another tab may hold one it has not written yet.
+      forget(tx, await forgotten(tx), [markOf(this.signIn, id)])
     }).then(() => {})
   }
 

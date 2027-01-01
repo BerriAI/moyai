@@ -38,12 +38,12 @@ function note(indexedDB: IDBFactory) {
   return { owner, ids }
 }
 
-const held: { forgotten?: string[] } = {}
+const held: { forgotten?: number[] } = {}
 /** The sessions the database names as removed for good. */
-async function forgottenIn(factory: IDBFactory) {
+async function forgottenIn(factory: IDBFactory): Promise<number[] | undefined> {
   held.forgotten = undefined
   await stored(factory)
-  return held.forgotten
+  return (held as { forgotten?: number[] }).forgotten
 }
 
 /** Everything the database holds, read without going through the class under test. */
@@ -62,7 +62,7 @@ async function stored(factory: IDBFactory) {
       request.onerror = () => reject(request.error)
     })
     const [state, transcripts, chunks] = await Promise.all([all("state"), all("transcripts"), all("events")])
-    held.forgotten = (state as unknown[]).find(record => Array.isArray(record)) as string[] | undefined
+    held.forgotten = (state as unknown[]).find(record => Array.isArray(record)) as number[] | undefined
     return {
       // The owner record. `forgottenIn` reads the other thing the state store holds.
       state: (state as { owner?: string }[]).flatMap(record => record.owner ?? []),
@@ -628,43 +628,70 @@ test("a page still opening its store when the account signed out and in again do
   assert.deepEqual((await stored(indexedDB)).transcripts, ["b", "c"])
 })
 
-test("a tab that has not heard a copy was removed for good cannot write it back", async () => {
+test("a tab that has not heard a session was removed for good cannot write it back", async () => {
   const indexedDB = new IDBFactory()
   const first = new DeviceSessions("owner", profile(indexedDB))
   await save(first, "bot", events("bot", 1, 3))
   await save(first, "deleted", events("deleted", 1, 3))
-  // This tab still holds an older list, and has more of both sessions to write.
+  first.keepOnly([session("bot"), session("deleted"), session("turning"), session("refused")])
+  await first.flush()
+  // This tab still holds an older list. It has more of two stored sessions to write, and the first events of
+  // two it opened a moment ago, which have no copy yet.
   const behind = new DeviceSessions("owner", profile(indexedDB))
   await opened(behind)
-  behind.keepOnly([session("bot"), session("deleted")])
+  behind.keepOnly([session("bot"), session("deleted"), session("turning"), session("refused")])
   await behind.flush()
-  behind.saveTranscript("bot", events("bot", 1, 4))
-  behind.saveTranscript("deleted", events("deleted", 1, 4))
+  for (const id of ["bot", "deleted", "turning", "refused"]) behind.saveTranscript(id, events(id, 1, 4))
 
-  // The first tab learns the bot went incognito, and deletes the other session.
-  first.keepOnly([session("bot", { incognito: true }), session("deleted")])
+  // The first tab learns two bots went incognito, deletes a session, and is refused another.
+  first.keepOnly([session("bot", { incognito: true }), session("deleted"), session("turning", { incognito: true }), session("refused")])
   await first.forgetTranscript("deleted")
+  await first.forgetTranscript("refused")
   await first.flush()
   assert.deepEqual((await stored(indexedDB)).transcripts, [])
 
   await behind.flush()
   const after = await stored(indexedDB)
-  assert.deepEqual(after.transcripts, [], "the older tab's pending events do not bring either copy back")
+  assert.deepEqual(after.transcripts, [], "the older tab's pending events bring no copy back, and start none")
   assert.deepEqual(after.events, [])
   // Its later events are dropped too, without asking the database again.
   await save(behind, "bot", events("bot", 1, 5))
   assert.deepEqual((await stored(indexedDB)).transcripts, [])
-
-  // A session that never had a copy leaves no trace when it is forgotten, not even its name.
-  await first.forgetTranscript("secret-incognito-chat")
-  assert.doesNotMatch(JSON.stringify((await forgottenIn(indexedDB))), /secret/)
-  assert.deepEqual([...await forgottenIn(indexedDB) ?? []].sort(), ["bot", "deleted"])
-
   // A later visit is told the same by the database before its own list arrives.
   const later = new DeviceSessions("owner", profile(indexedDB))
-  await save(later, "bot", events("bot", 1, 6))
-  await save(later, "deleted", events("deleted", 1, 6))
+  for (const id of ["bot", "deleted", "turning", "refused"]) await save(later, id, events(id, 1, 6))
   assert.deepEqual((await stored(indexedDB)).transcripts, [])
+
+  // What is recorded names no session: an incognito chat leaves nothing that says which chat it was.
+  await first.forgetTranscript("secret-incognito-chat")
+  const marks = await forgottenIn(indexedDB)
+  assert.equal(marks?.length, 5)
+  assert.ok(marks?.every(mark => typeof mark === "number"))
+  const everything = JSON.stringify([await stored(indexedDB), marks, [...profile(indexedDB).local]])
+  assert.doesNotMatch(everything, /secret|turning|refused|deleted/)
+
+  // Another sign-in's marks mean nothing here: the same session is stored again after signing out and in.
+  await clear(indexedDB)
+  const again = new DeviceSessions("owner", profile(indexedDB))
+  await save(again, "deleted", events("deleted", 1, 2))
+  assert.deepEqual((await stored(indexedDB)).transcripts, ["deleted"])
+})
+
+test("a page that gave up on a slow store does not empty it when the store opens at last", async () => {
+  const indexedDB = new IDBFactory()
+  const { factory, release } = delayedOpen(indexedDB)
+  // This account's page gives the store up while it is still opening.
+  const abandoned = new DeviceSessions("owner", { indexedDB: factory, hints: profile(indexedDB).hints, giveUpMs: 10 })
+  await pause(30)
+  // Someone else signs in and stores a session before that open finishes.
+  const other = new DeviceSessions("someone else", profile(indexedDB))
+  await save(other, "b", events("b", 1, 2))
+  release()
+  await pause(30)
+  await abandoned.flush()
+  assert.deepEqual(await stored(indexedDB), { state: ["someone else"], transcripts: ["b"], events: [JSON.stringify(events("b", 1, 2))] })
+  assert.deepEqual(seqs(await other.readTranscript("b")), [1, 2])
+  assert.deepEqual(note(indexedDB), { owner: "someone else", ids: ["b"] })
 })
 
 /** A signed-in tab with a transcript on the device. */
