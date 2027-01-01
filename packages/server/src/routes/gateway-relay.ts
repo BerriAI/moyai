@@ -155,7 +155,7 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
     : status !== undefined ? mcpToolHttpErrorCode(status)
     : fields?.code === -32602 && matches(/\bTool [\w.-]{1,128} not found\b/i) ? "tool_unavailable"
     : fields?.code === -32602 || parseError ||
-      matches(/^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|failed validation|unexpected additional propert(?:y|ies))\b/im) ? "invalid_arguments"
+      matches(/^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|failed validation|unexpected additional propert(?:y|ies))\b|^(?:Error:\s*)?validating "arguments": validating \S/im) ? "invalid_arguments"
     : matches(/\bresponse(?: body)? exceeds (?:the )?maximum size\b/i) ? "response_too_large"
     : matches(/\b(?:requires authori[sz]ation|protected by organization SAML enforcement)\b/i) ? "upstream_auth"
     : matches(/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden|not allowed to (?:use|access|call|perform))\b/i) ? "permission_denied"
@@ -186,9 +186,22 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
 // Invalid attribute for issue property number", names what to change. It is
 // kept only when every link is safe on its own, so a quoted body never leaks,
 // and never when the line labels a credential such as "password: ...".
+// A rule about a flag, such as "max_messages requires include_messages=true",
+// is kept with the flag's literal value, and only when true or false is the
+// whole value. A schema rejection keeps its "validating ..." path and the rule
+// that failed ("validating /properties/body_format: enum"). What follows is
+// the value the caller sent, so it stays out of telemetry.
+const mcpSchemaRule = /^(enum|const|type|required|format|pattern|(?:min|max)(?:imum|Length|Items|Properties)|exclusiveM(?:in|ax)imum|multipleOf|uniqueItems|additionalProperties|(?:one|any|all)Of|not): /
 function invalidArgumentsDetail(signal: string) {
-  const line = signal.split(/[\r\n\u2028\u2029]/, 1)[0].replace(/^failed to [a-z ]{1,60}:\s*/i, "")
-  if (mcpCredentialMarker.test(line)) return
+  const first = signal.split(/[\r\n\u2028\u2029]/, 1)[0].replace(/^failed to [a-z ]{1,60}:\s*/i, "")
+  if (mcpCredentialMarker.test(first)) return
+  // A later "validating /...: " can be text the caller sent, so only the first pointer is the validator's own.
+  // The list of unexpected property names is the one remainder the chain below reads, and only in that exact shape.
+  const path = /^(?:Error:\s*)?(validating "arguments": validating root: (?:validating \/[\w\/.~$-]{1,80}: )?)(.*)$/.exec(first)
+  const schema = path && !/^unexpected additional propert(?:y|ies) \[[^\[\]]{0,400}\]$/.test(path[2]) ? path : undefined
+  const line = schema ? (schema[1] + (mcpSchemaRule.exec(schema[2])?.[1] ?? "")).replace(/:\s*$/, "")
+    : first.replace(/\b([A-Za-z_]\w{0,63})=(true|false)(?=[.,;)]?(?:\s|$))/g, "$1 $2")
+  if (line !== first && !line.includes(": ")) return safeMcpErrorDetail(line)
   const names = line
     .replace(/\[("[A-Za-z_]\w{0,63}"(?:(?:,\s*|\s+)"[A-Za-z_]\w{0,63}"){0,4})(?:,\s*)?\]/g,
       (_list, quoted: string) => Array.from(quoted.matchAll(/"(\w+)"/g), ([, name]) => name).join(", "))
