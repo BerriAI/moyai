@@ -1,5 +1,5 @@
 import React from "react"
-import { ChevronRight, Circle, FileDiff, FolderGit2, Monitor, PanelRight, PauseCircle, SquareMenu } from "lucide-react"
+import { ChevronRight, Circle, Ellipsis, FileDiff, FolderGit2, Monitor, PanelRight, PauseCircle, SquareMenu } from "lucide-react"
 import { canUseSessionGit, type PullRequestRef, type Session } from "@moyai/shared"
 import { HarnessLogo } from "./HarnessLogo"
 import { SessionGit } from "./SessionGit"
@@ -55,7 +55,7 @@ export function SessionToggles({ rows, details, onDetails, filesOpen, workspaceB
   const computerLabel = ["Computer", request && "action needed", recordingStatus].filter(Boolean).join(", ")
   return <div className="session-toggles" role="group" aria-label="Session panels">
     <button type="button" aria-label="Session details" title="Session details" aria-pressed={details} onClick={onDetails}>
-      <SquareMenu size={phone ? 20 : 16} />
+      {phone ? <Ellipsis size={20} /> : <SquareMenu size={16} />}
       {phone && request && <span className="toggle-dot" aria-hidden />}
     </button>
     {!phone && (rows.workspace || rows.changes) && <button ref={workspaceButton} type="button" aria-label={filesLabel} title={filesDisabled ? "The workspace is not ready" : filesLabel}

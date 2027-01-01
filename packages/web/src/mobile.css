@@ -106,8 +106,8 @@
     .home .session-access { margin-left: -9px; }
     .session-access button { font-size: 14px; }
 
-    /* Composer. On Home it is always open; in a session it rests on one line until tapped. */
-    .composer, .home .composer { --input-size: 16px; --inset: 8px; border-radius: 16px; }
+    /* Composer: the message on top and its controls in a row underneath, on Home and in a session alike. */
+    .composer, .home .composer { --input-size: 16px; --inset: 8px; border-radius: var(--ui-radius-xl); }
     .home .composer { --input-min: clamp(56px, calc(40dvh - 200px), 120px); }
     .composer .skill-editor, .composer textarea, .composer .skill-editor-placeholder { padding: 8px 10px; line-height: 24px; }
     .composer .composer-actions { flex-wrap: nowrap; margin-top: 4px; gap: 0; }
@@ -121,30 +121,46 @@
     .composer .setup-effort, .home .composer .search-select > .lucide-chevron-down { display: none; }
     .composer :is(.composer-send, .composer-stop) { position: relative; width: 34px; height: 34px; min-width: 34px; min-height: 34px; margin: 5px 5px 5px 7px; }
     .composer :is(.composer-send, .composer-stop)::after { content: ""; position: absolute; inset: -5px; }
-    .composer[data-rest] { display: flex; align-items: center; padding: 4px; }
-    .composer[data-rest] > .composer-actions { display: contents; }
-    .composer[data-rest] .composer-tools { order: -1; }
-    .composer[data-rest] > :is(.editor-input, textarea) { flex: 1; min-width: 0; min-height: 0; padding-left: 0; }
-    .composer[data-rest] :is(.skill-editor, textarea) { min-height: 40px; }
-    .composer[data-rest] :is(.skill-editor, textarea, .skill-editor-placeholder) { padding: 8px 4px; white-space: nowrap; overflow: hidden; }
-    .composer[data-rest] .composer-selects, .composer[data-rest] .composer-send { display: none; }
-    .composer[data-rest]:not(:has(.composer-tools button)) { padding-inline: 12px; }
     .chat .composer-wrap { width: calc(100% - 32px); padding: 8px 0 max(16px, env(safe-area-inset-bottom)); }
     .composer-hint { font-size: 14px; }
     .session-goal { font-size: 14px; }
 
-    /* Session: the title keeps the row, and every panel opens from the details card. */
-    .conversation .topbar { flex-wrap: nowrap; min-height: 60px; padding: 8px 12px 8px 60px; }
-    .session-heading { flex-wrap: wrap; gap: 0 8px; }
-    .session-heading h1 { flex: 1 0 100%; font-size: 16px; line-height: 22px; }
-    .session-heading > :not(h1) { order: 1; font-size: 13px; line-height: 18px; }
+    /* Session: the transcript runs to the top edge and the top row floats over it in three pieces:
+       the way back to the list, the title with its setup underneath, and the session's own buttons. */
+    .mobile-menu[data-session] button, .conversation .session-heading, .conversation .header-controls {
+      border: 1px solid var(--ui-border); background: color-mix(in srgb, var(--ui-background) 86%, transparent);
+      backdrop-filter: blur(12px);
+    }
+    .mobile-menu[data-session] button { border-radius: 50%; }
+    .conversation { --top-row: 60px; }
+    .conversation .topbar { position: relative; z-index: 22; flex-wrap: nowrap; gap: var(--ui-space-4); min-height: var(--top-row); padding: var(--ui-space-4) var(--ui-space-4) var(--ui-space-4) var(--top-row); pointer-events: none; }
+    .conversation .topbar > * { pointer-events: auto; }
+    .conversation .workspace > .chat { margin-top: calc(-1 * var(--top-row)); }
+    .chat > :first-child:not(.transcript-wrap) { margin-top: calc(var(--top-row) + var(--ui-space-4)); }
+    /* A notice above the transcript already clears the top row, so the transcript does not clear it twice. */
+    .chat > :first-child:not(.transcript-wrap) ~ .transcript-wrap .transcript { padding-top: var(--ui-space-5); }
+    /* The title piece is always 44px and clips what it cannot fit: the title on top, then one line that never wraps.
+       On that line the state gives way last, after the crumb and the setup have shortened. */
+    .session-heading { position: relative; flex: 1 1 0; flex-wrap: nowrap; align-items: flex-end; gap: var(--ui-space-4); height: 44px; overflow: hidden; padding: 0 var(--ui-space-6) var(--ui-space-2); border-radius: var(--ui-radius-full); }
+    .session-heading h1 { position: absolute; top: var(--title-top, 3px); right: var(--ui-space-6); left: var(--ui-space-6); font-size: var(--ui-text-lg); line-height: 20px; }
+    .session-heading:not(:has(> :not(h1, [data-status=idle], .crumb-separator))) { --title-top: 11px; }
+    .session-heading > :not(h1) { font-size: var(--ui-text-xs); line-height: 16px; }
+    .session-heading > :not(h1, .stream-status), .session-setup > span { flex: 0 100 auto; min-width: 0; max-width: none; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .session-heading > .session-status { flex-shrink: 1; }
+    .session-heading > .session-setup { display: flex; align-items: center; gap: var(--ui-space-2); order: 1; color: var(--ui-muted); }
+    .session-setup > :first-child { flex: none; }
     .session-heading > .crumb-separator { display: none; }
-    .parent-crumb, .session-channel { max-width: 60%; margin: 0; }
-    .session-heading > .bot-owner { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .header-controls { flex: none; flex-wrap: nowrap; }
+    /* A lost connection takes the whole second line, Reconnect first. The whole title piece is its target, so it is
+       44px tall and stays easy to hit even where a crowded row cuts the label short. */
+    .session-heading:has(> .stream-status) > [class]:not(.stream-status) { display: none; }
+    .session-heading > .stream-status button { position: relative; order: -1; flex: none; padding: 0 var(--ui-space-4); line-height: 14px; }
+    .session-heading > .stream-status button::after { content: ""; position: absolute; inset: -44px -100vw; }
+    .header-controls { flex: none; flex-wrap: nowrap; gap: 0; height: 44px; border-radius: var(--ui-radius-full); }
+    .header-controls:empty { display: none; }
+    .header-controls .session-toggles { margin: 0; }
+    .header-controls :is(.session-toggles button, .talk-button) { border-radius: 50%; }
     .bot-chat-controls { flex-wrap: nowrap; gap: 0; }
-    .session-opening .topbar { padding-left: 60px; }
-    .transcript { padding: 12px 24px 20px; }
+    .transcript { padding: calc(var(--top-row) + var(--ui-space-6)) var(--ui-space-8) var(--ui-space-7); scroll-padding-top: calc(var(--top-row) + var(--ui-space-6)); }
     .transcript-body { gap: 24px; }
     .message { font-size: 16px; line-height: 1.6; }
     .user-message { max-width: 85%; padding: 11px 16px; line-height: 1.5; }
@@ -163,7 +179,9 @@
     .workspace.details-open .session-details {
       position: absolute; z-index: 21; top: 0; right: 16px; left: 16px; width: auto; max-width: none; max-height: min(70dvh, 100%); margin: 0; font-size: 15px;
     }
-    .details-shade { position: absolute; z-index: 20; inset: 0; }
+    /* The shade reaches up over the strip of transcript under the floating top row, so a tap there closes the card too.
+       The top row sits above it, so its buttons still take their own taps. */
+    .details-shade { position: absolute; z-index: 20; inset: calc(-1 * var(--top-row)) 0 0; }
     .session-details section { padding: 8px; }
     .details-row { min-height: 48px; padding: 0 12px; gap: 14px; }
     .details-row > svg:first-child { width: 20px; height: 20px; }

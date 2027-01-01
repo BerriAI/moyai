@@ -73,7 +73,7 @@ import { installPressFeedback } from "./press"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 import { useLatestHandlers, withLatestHandlers } from "./latestHandlers"
 import { keepSame } from "./sameData"
-import { Menu } from "lucide-react"
+import { ChevronLeft, Menu } from "lucide-react"
 import { closeMobileMenu, openMobileMenu, useMobileMenu } from "./mobileMenu"
 import "./mobile.css"
 
@@ -114,10 +114,11 @@ const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-f
 const defaultBoardScope: BoardScope = { kind: "all" }
 
 /* Reads the menu's state itself, so a tap on it renders this button and the menu, not the whole app. */
-function MenuButton({ attention }: { attention: boolean }) {
+function MenuButton({ attention, back }: { attention: boolean; back: boolean }) {
   const { open } = useMobileMenu()
   return <button type="button" aria-label="Open menu" aria-expanded={open} onClick={() => openMobileMenu()}>
-    <Menu size={20} aria-hidden />
+    {/* In a session the menu is the way back to the list. */}
+    {back ? <ChevronLeft size={22} aria-hidden /> : <Menu size={20} aria-hidden />}
     {attention && <span className="mobile-menu-dot" role="img" aria-label="A session needs you" />}
   </button>
 }
@@ -1253,8 +1254,8 @@ function App({ account, onAccountChange }: {
         }}
       />
       <main className="main">
-        <div className="mobile-menu">
-          <MenuButton attention={sessions.some(needsYou)} />
+        <div className="mobile-menu" data-session={activeTab === "sessions" && activeSessionId ? "" : undefined}>
+          <MenuButton attention={sessions.some(needsYou)} back={Boolean(activeTab === "sessions" && activeSessionId)} />
         </div>
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">

@@ -38,7 +38,8 @@ import "./markdown.css"
 import "../home.css"
 import type { ModelItem, StreamState } from "../v2-api"
 import { acceptsSubmission, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalVisible, type QueueRefusal } from "./composerState"
-import { draftAwaitingModels } from "../modelSelection"
+import { draftAwaitingModels, modelDisplay } from "../modelSelection"
+import { HarnessLogo } from "./HarnessLogo"
 import { HomeBots } from "./BotsPanel"
 import { botExamples } from "./botExamples"
 import { returningFromSlack } from "./BotSlack"
@@ -96,22 +97,6 @@ export const preloadTranscriptWhenIdle = () => Transcript.preloadWhenIdle()
 // These panels draw Markdown too and open on request.
 const ArtifactPanel = lazyChunk(() => import("./ArtifactPanel").then(module => module.ArtifactPanel))
 const PullRequestPanel = lazyChunk(() => import("./PullRequestPanel").then(module => module.PullRequestPanel))
-
-/** The form being written in. A phone composer rests on one line until it is tapped, and again after a tap elsewhere.
-    Focus alone can't decide: iOS moves it away as soon as a button in the composer is tapped. */
-function useComposing() {
-  const [form, setForm] = React.useState<HTMLFormElement | null>(null)
-  React.useEffect(() => {
-    if (!form) return
-    const leave = (event: PointerEvent) => {
-      if (event.target instanceof Element && !form.contains(event.target)
-        && !event.target.closest("[data-radix-popper-content-wrapper], [role=dialog]")) setForm(null)
-    }
-    document.addEventListener("pointerdown", leave)
-    return () => document.removeEventListener("pointerdown", leave)
-  }, [form])
-  return [form, setForm] as const
-}
 
 // Typing or opening a panel redraws this view. The conversation is most of the page, so it redraws only when its own data changes.
 const Conversation = withLatestHandlers(Transcript)
@@ -356,7 +341,6 @@ export function SessionView({
   const [detailsOpen, setDetailsOpen] = React.useState(() =>
     !session?.isBotChat && (window.matchMedia?.("(min-width: 1180px)").matches ?? true))
   const phone = usePhone()
-  const [composing, setComposing] = useComposing()
   const { message: draft, submitting, error: sendError } = React.useSyncExternalStore(composerDraft.subscribe, composerDraft.get)
   const prompt = draft.text
   // A failed send is kept with its draft. Other errors describe an action in this view and leave with it.
@@ -523,8 +507,16 @@ export function SessionView({
   // A call that is up keeps its controls even if a later availability check fails.
   const talk = speech.talk === undefined && !call?.on ? undefined : call
   const [missing, setMissing] = React.useState<"talk" | "dictation" | null>(null)
-  const talkButton = talk && <TalkButton talk={talk} onUnavailable={speech.talk || talk.on ? undefined : () => setMissing("talk")} />
+  const talkUnavailable = speech.talk || talk?.on ? undefined : () => setMissing("talk")
+  // On a phone the call starts from the composer. The top row shows the button only while a call is up,
+  // so it can be ended from a panel that covers the composer.
+  const talkButton = talk && (!phone || talk.on) && <TalkButton talk={talk} onUnavailable={talkUnavailable} />
   const talkInvite = useTalkInvite(talk, speech, accountId)
+  // Starting a call on a phone removes the button that was pressed. The keyboard follows to the call's own control.
+  const talkOn = talk?.on
+  React.useEffect(() => {
+    if (phone && talkOn && document.activeElement === document.body) document.querySelector<HTMLElement>(".talk-end")?.focus()
+  }, [phone, talkOn])
 
   // The words always go into the composer first, after whatever is there. Stop leaves them to edit. Send then sends
   // them, and a send that fails finds them still in the composer, as a typed one would.
@@ -591,6 +583,10 @@ export function SessionView({
     && (item.event.payload.source as { kind?: string } | undefined)?.kind === "teams")
   const sharedInTeams = useChatSharing("teams", startedInTeams && !slackDestination ? session?.id : undefined)
   const chatDestination = slackDestination ?? (sharedInTeams ? "the Teams conversation" : undefined)
+  // With nothing to send, the phone composer offers a call where Send sits. Typing or attaching brings Send back,
+  // unless Send is not offered at all, as while a turn runs on a server that cannot queue.
+  const talkTakesSend = phone && !shared && talk && !talk.on && !dictation.on && !submitting && !awaitingModels
+    && (!controls.send.visible || (!prompt.trim() && !uploads.hasFiles))
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}
@@ -615,9 +611,7 @@ export function SessionView({
                 onClick={() => void perform(async () => { await onQueueSession(step, session); setStartedSteps(steps => [...steps, step]) })}><SquarePen size={13} aria-hidden /></button>}
           </span>)}
       </div>}
-    <form className="composer" data-dictating={dictation.on || undefined} data-rest={phone && session && !composing && !prompt && !uploads.hasFiles && !dictation.on || undefined}
-      onFocusCapture={phone ? event => { if (event.target.matches("textarea, [contenteditable]")) setComposing(event.currentTarget) } : undefined}
-      onSubmit={submit} onPasteCapture={shared ? undefined : uploads.paste}>
+    <form className="composer" data-dictating={dictation.on || undefined} onSubmit={submit} onPasteCapture={shared ? undefined : uploads.paste}>
       {dictation.on && <DictationBar dictation={dictation} />}
       {uploads.previews}
       {input}
@@ -661,7 +655,8 @@ export function SessionView({
         {controls.stop.visible && !shared &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
             onClick={() => void perform(onInterrupt)}><Square size={15} fill="currentColor" /></button>}
-        {controls.send.visible &&
+        {talkTakesSend ? <TalkButton talk={talk} onUnavailable={talkUnavailable} filled />
+          : controls.send.visible &&
           <button type="submit" className="composer-send"
             aria-label={awaitingModels ? "Loading models…" : submitting ? "Sending…" : "Send message"}
             title={awaitingModels ? "Loading models…" : "Send message (Enter)"}
@@ -746,6 +741,9 @@ export function SessionView({
           {slackChannelName && <span className="session-channel" title={`#${slackChannelName}`}>#{slackChannelName}</span>}
           {botChat.bot && !botChat.owner && <span className="bot-owner">Shared with you</span>}
           {session.sharedBy && <span className="bot-owner">Started by {session.sharedBy}</span>}
+          {phone && !session.isBotChat && <span className="session-setup">
+            <HarnessLogo harnessId={session.harnessId} size={14} /><span>{modelDisplay(session.modelId).name}</span>
+          </span>}
           {(phone || !running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
             <SessionStatus status={isQueued ? "queued" : session.status} />}
           {streamState === "reconnecting" && (
