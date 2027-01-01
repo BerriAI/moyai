@@ -188,8 +188,11 @@ export function GatewaySignIn({ children }: {
       if (!me || signal.aborted) return
       setAccount(known => {
         if (!known) return known
+        const answer = accountFrom(me, mode)
+        // Someone else signed in from another tab: nothing the app changed for the last person carries over.
+        if (answer.id !== known.id) return answer
         const kept = Object.fromEntries([...changed].map(field => [field, known[field as keyof GatewayAccount]]))
-        return keepSame(known, { ...accountFrom(me, mode), ...kept })
+        return keepSame(known, { ...answer, ...kept })
       })
     }
     document.addEventListener("visibilitychange", refresh)

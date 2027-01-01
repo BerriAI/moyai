@@ -32,7 +32,7 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
   const location = Object.assign(new URL(window.location.href), {
     replace: (url: string) => navigations.push(url), assign: (url: string) => navigations.push(url),
   })
-  const state = { failStart, authenticated, role: "member", teamId: null as string | null, hold: undefined as Promise<void> | undefined }
+  const state = { failStart, authenticated, id: "local-user", role: "member", teamId: null as string | null, hold: undefined as Promise<void> | undefined }
   const globals = {
     window, document: window.document, location, Event: window.Event, Element: window.Element,
     HTMLElement: window.HTMLElement, Node: window.Node, MutationObserver: window.MutationObserver,
@@ -42,7 +42,7 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
       if (input === "/api/auth/config") return Response.json({ mode, localWorkspace, setupRequired: false, passwordSignIn: false, ssoSignIn: mode === "litellm" })
       // The answer is made when the request arrives, and a test can hold it back on its way to the page.
       if (input === "/api/me") return held(state.hold, state.authenticated
-        ? Response.json({ user: { id: "local-user", email: "user@example.test", name: "Local user", role: state.role, teamId: state.teamId } })
+        ? Response.json({ user: { id: state.id, email: "user@example.test", name: "Local user", role: state.role, teamId: state.teamId } })
         : Response.json({}, { status: 401 }))
       if (input === "/api/auth/logout") return Response.json({})
       if (input === "/api/auth/litellm/start") return state.failStart
@@ -278,4 +278,20 @@ test("a page with no account asks for none on return to the tab", async t => {
   })
   assert.deepEqual(open.calls, ["/api/auth/config", "/api/me"])
   assert.match(open.container.textContent!, /Signed in as undefined/)
+})
+
+test("an answer for someone else who signed in meanwhile is taken whole", async t => {
+  const app = signedInApp()
+  const page = await signIn(t, { localWorkspace: false, authenticated: true, children: app.children })
+  Object.defineProperty(page.window.document, "visibilityState", { configurable: true, get: () => "visible" })
+  let arrive = () => {}
+  page.state.hold = new Promise<void>(resolve => { arrive = resolve })
+  // Another tab signed a different person in, a member of another team.
+  page.state.id = "other-user"
+  page.state.teamId = "team-b"
+  await act(async () => { page.window.document.dispatchEvent(new page.window.Event("visibilitychange")) })
+  await act(async () => app.update({ role: "admin" }))
+  await act(async () => { arrive(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.equal(app.drawn.at(-1)?.id, "other-user")
+  assert.match(page.container.textContent!, /Signed in as member in team-b/)
 })

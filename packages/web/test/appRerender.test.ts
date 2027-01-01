@@ -145,7 +145,10 @@ async function openApp(t: TestContext) {
     IS_REACT_ACT_ENVIRONMENT: true }
   // They stay for the life of this file's process: the app is mounted once and never unmounted.
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
-  const vite = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
+  // Only server-side loading is used here. The browser dependency scan is left off: it can still be running
+  // when the test ends, and closing the server then waits on it.
+  const vite = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom",
+    optimizeDeps: { noDiscovery: true, include: [] } })
   t.after(() => vite.close())
   const { timeoutManager } = await import("@tanstack/react-query")
   // A cached query is dropped by a five-minute timer, which must end with the page too.
