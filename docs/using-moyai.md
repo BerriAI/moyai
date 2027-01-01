@@ -2,7 +2,9 @@
 
 Everyday features for people working in Moyai sessions: watching the sandbox desktop, skills and connectors, session search, bot chats and automations, and calling other models from scripts.
 
-Start local Moyai in your terminal with `npm run moyai`. The CLI stays open while `/ui` opens the web app in your browser. Both use the same workspace and chats.
+Start local Moyai in your terminal with `npm run moyai` from a checkout, or with `moyai` after [installing a release](../README.md#run-locally). The CLI stays open while `/ui` opens the web app in your browser. Both use the same workspace and chats.
+
+An installed release upgrades itself. Once a day it builds the newest release in the background, and the next launch runs it. Each release gets its own folder under `~/.moyai/upgrade/versions`, so a Moyai that is already running is not touched. The newest two are kept, at close to 1 GB each. Run `moyai --upgrade` to build the latest release now, or set `MOYAI_AUTO_UPGRADE=false` to run the release you installed. The build log is `~/.moyai/upgrade/upgrade.log`.
 
 Chats, history, preferences, and valid gateway sign-ins survive restarts in `~/.moyai` (or your `MOYAI_HOME`). A turn interrupted by shutdown stays interrupted; send a message to continue it.
 
@@ -33,7 +35,7 @@ OpenSandbox sets `MOYAI_PUBLIC_URL` on new runners automatically. For a static r
 
 ## Session lookup
 
-In an interactive chat, ACP harnesses that advertise HTTP MCP get a `sessions` MCP server with two read-only tools: `search_sessions` (title and conversation text search, with an optional `activeSince` window and `offset` paging) and `read_session` (paged transcript reads). Both are scoped to the session owner: the harness can see exactly the sessions its user can already see, nothing more. Access is granted per turn with a run-scoped token that expires when the turn finishes, and bot turns never receive it. Ask the harness things like “find my session about the Helm migration and summarize what we decided.”
+In an interactive chat, ACP harnesses that advertise HTTP MCP get a `sessions` MCP server with two read-only tools: `search_sessions` (title and conversation text search, with an optional `activeSince` window and `offset` paging) and `read_session` (paged transcript reads). Both are scoped to the session owner: the harness can see exactly the sessions its user can already see, nothing more. Access is granted per turn with a run-scoped token that expires when the turn finishes, and bot turns never receive it. Ask the harness things like “find my session about the Helm migration and summarize what we decided.” To start and manage sessions from Claude Code or Claude Desktop on your own computer, see [Use Moyai from Claude](mcp.md).
 
 ## Incognito chats and bots
 
@@ -56,14 +58,19 @@ To make a whole bot incognito, set **Privacy** to **Incognito** when you create 
 A bot is a teammate with one job. **Bots** opens the last one you talked to, with your bots on the left and the selected bot's sessions under them. Moyai keeps one chat per user and bot. The ACP harness owns the conversation and resumes its native session.
 
 - To make one, pick a name, an avatar, who can use it and its tools. Then tell it what you want. It writes its own job from your messages, which you can read and change in **Settings**.
+- A new bot has no connectors until you choose their tools, and its automations use GitHub as the Moyai GitHub App, which can't clone private repositories or open pull requests. For a schedule that does, set **GitHub for automations** to **Your GitHub account**. Connectors run on your sign-in, so the bot acts as you in each one. Bots you already have keep their settings.
+- **Settings → Secrets** gives a bot its own secrets, separate from yours. Its automations and your own chats with it get them as `MOYAI_SECRET_<NAME>`. Other people's chats with a shared bot don't. Only you can add, replace or remove them, and saved values can't be viewed in **Settings**. Anyone who can edit an automation that runs this bot can make it use or show them. Archiving a bot keeps them, and deleting it deletes them.
 - A bot has one **outcome**: what it is for, tracked as one number over time. The number is either a count of finished work per day, such as questions answered, or a reading, such as failing tests. The bot sets it from what you tell it. Choose **Outcome** at the top of its chat to see it, or tell the bot to track something else. A target is optional.
 - A bot can work on a schedule, when an event arrives, or whenever someone asks. Anything on a schedule is listed under **Automations**.
+- **Share** sets who can use a bot: only you, specific people, certain teams, or one of your organizations. Turn on **can edit it too** and they can also change its name, avatar and job, and pause or resume its scheduled runs. Their text applies to their own chats at once. Your chats, Slack replies and automations keep your version until you accept theirs in **Settings**. A bot shared with **Everyone** or **My team** before these choices existed stays that way until you change it.
 - The three dots beside a bot rename it, change its avatar or job, share it, pause its scheduled runs or archive it. While paused, recurring runs are skipped, not saved up. Chats, events, one-time timers and **Run now** still work.
 - Work the bot starts runs in its own session and reports back to the chat. ACP adapters that advertise HTTP MCP can call `delegate_task` for this. The runner must be able to reach `MOYAI_PUBLIC_URL`.
 
 ## Automations
 
 - Select a bot under **Automations** to deliver results to the automation owner’s chat. The bot’s concurrent task limit covers manual, delegated and automated tasks. Set it to zero for chat only. Automations also enforce their own concurrency limit. An occurrence at capacity is skipped. When a scheduled run ends by asking you for something, later occurrences are skipped until you reply in that run, with one new run every 6 hours in case things changed elsewhere. Running it by hand always starts a run.
+- **Share** in an automation's three-dot menu opens it to **Certain teams** or one of your organizations. They can see its prompt, and edit, pause, resume and run it. The person it runs as can also change who it is shared with, or remove it. So can whoever last chose who it is shared with, while they are still in that team or organization. It stays with those teams or that organization when people move. See [who is in a team or organization](users-and-teams.md#sharing-with-teams-and-organizations).
+- A shared automation runs with one person's access, shown as **Runs use**. If someone else changes what a run does, such as the prompt, trigger or model, later runs use that person's access. Changing the name or schedule, or pausing, does not. An automation that runs a bot can stay with it: see [Lending a bot](automation-credentials.md#lending-a-bot). See [Automation credentials](automation-credentials.md#shared-automations).
 - An automation without a bot can pick its own **harness** and **model**. The harness starts as the workspace default. Leave the model on **Workspace default** to follow the admin’s setting, read when each run starts. A bot brings its own harness and model, so these are not offered while one is selected.
 - An automation can set a **condition script**: a bash script that runs in the run’s sandbox before the agent starts. Exit 0 starts the agent; any other exit (or a script that cannot run) ends the run as *condition not met* without a model call. The script runs in the workspace with the sandbox’s non-secret environment, so it can poll HTTP endpoints or inspect checked-out files, but turn credentials are withheld. It needs `MOYAI_RUNNER_BIND_PRIVATE_KEY`, like workspace preparation.
 

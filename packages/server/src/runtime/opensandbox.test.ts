@@ -78,6 +78,9 @@ describe("OpenSandbox ready timeout configuration", () => {
       MOYAI_S3_BUCKET: "moyai-test-checkpoints",
       MOYAI_S3_REGION: "us-west-2",
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector.example.internal:4318",
+      MOYAI_VOICE_MODEL: "openai/tts-1-hd",
+      MOYAI_VOICE: " sage ",
+      MOYAI_VOICE_STYLE: " ",
     })
     const provider = new OpenSandboxProvider(config)
     await provider.allocate("sess-1", DEFAULT_BLUEPRINTS[0])
@@ -97,6 +100,9 @@ describe("OpenSandbox ready timeout configuration", () => {
     assert.equal(Object.values(capturedCreateOptions!.env!).includes(privateKey), false)
     assert.equal(capturedCreateOptions?.env?.OTEL_EXPORTER_OTLP_ENDPOINT, config.otelEndpoint)
     assert.equal(capturedCreateOptions?.env?.OTEL_METRICS_EXPORTER, "none")
+    assert.equal(capturedCreateOptions?.env?.MOYAI_VOICE_MODEL, "openai/tts-1-hd")
+    assert.equal(capturedCreateOptions?.env?.MOYAI_VOICE, "sage")
+    assert.equal("MOYAI_VOICE_STYLE" in capturedCreateOptions!.env!, false, "an unset voice setting keeps the runner default")
 
   })
 

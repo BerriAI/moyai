@@ -4,7 +4,7 @@ Computer works with **Codex** and **Claude Code**. Local Moyai on macOS controls
 
 ## Use your Mac
 
-When you start Moyai with `npm run moyai` or `npx @berriai/moyai` on macOS 14 or later, computer tools are available in supported chats in both the browser and terminal interfaces. The bundled **Open Computer Use** helper operates your actual apps, including the Safari or Chrome windows you already use. It does not need a browser extension, a debugging port, or a separate browser profile.
+When you start Moyai with `npm run moyai` or an installed `moyai` on macOS 14 or later, computer tools are available in supported chats in both the browser and terminal interfaces. The bundled **Open Computer Use** helper operates your actual apps, including the Safari or Chrome windows you already use. It does not need a browser extension, a debugging port, or a separate browser profile.
 
 Before the first computer task:
 
@@ -12,13 +12,13 @@ Before the first computer task:
 2. Follow the native setup to grant **Open Computer Use** both **Accessibility** and **Screen Recording** permission in **System Settings → Privacy & Security**.
 3. Return to Moyai and choose **Check access**, then ask it to use an app. For example: “Inspect my open Google Chrome window and tell me which page is active.”
 
-In the terminal, run `npm run moyai -- --computer-setup` from a checkout, or `npx @berriai/moyai --computer-setup`. This opens the same native setup before model configuration; no API key is needed. Retry your task after granting access. You can also open the web app with `/browser` to check access there.
+In the terminal, run `npm run moyai -- --computer-setup` from a checkout, or `moyai --computer-setup` when [installed](../README.md#run-locally). This opens the same native setup before model configuration; no API key is needed. Retry your task after granting access. You can also open the web app with `/browser` to check access there.
 
 Ordinary chat and tool discovery do not open native permission prompts. If access is missing, Moyai reports which setup step is needed. macOS requires you to approve the permission switches yourself.
 
 Computer actions happen on your visible desktop. One local session can use it at a time; **Stop task** cancels the active turn. The Computer panel shows access status and saved captures instead of streaming a copy of your own screen. Sign in or enter private credentials directly in the app when needed, then tell Moyai to continue. Ending a turn or closing Moyai leaves your applications and browser tabs open.
 
-To disable local computer tools, start Moyai with `MOYAI_COMPUTER_ENABLED=false npm run moyai` (or set the same environment variable before `npx @berriai/moyai`). Native local computer control currently supports macOS; the Linux sandbox features below remain separate.
+To disable local computer tools, start Moyai with `MOYAI_COMPUTER_ENABLED=false npm run moyai` (or set the same environment variable before `moyai`). Native local computer control currently supports macOS; the Linux sandbox features below remain separate.
 
 ## Use a sandbox desktop
 
@@ -36,7 +36,7 @@ Ask for a video in the same message as the task. For example, with your app runn
 
 > Open my app, record a short demo of adding a task and marking it complete, and save the video for me.
 
-Watch the steps in **Computer**. When the harness finishes, open the recording below the desktop to play it or choose **Download** to save the MP4. The video contains the visible sandbox screen without audio. **Stop task** saves the portion recorded so far. If you started the recording yourself, use **Stop recording** to finish it.
+Watch the steps in **Computer**. When the harness finishes, open the recording below the desktop to play it or choose **Download** to save the MP4. The video shows the visible sandbox screen, with the harness's spoken narration in the [Moyai voice](spoken-voice.md) on its audio track. If the gateway has no speech model the video is silent, and the harness says so. **Stop task** saves the portion recorded so far. If you started the recording yourself, use **Stop recording** to finish it. A recording you start yourself has no narration.
 
 ## Try a handoff
 

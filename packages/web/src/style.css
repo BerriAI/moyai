@@ -13,6 +13,8 @@
     font: 400 14px/1.5 var(--ui-font);
     letter-spacing: -.008em;
     -webkit-font-smoothing: antialiased;
+    /* A menu or dialog sets this while it is open. Starting at the value it gets here keeps that from restyling the whole page. */
+    --removed-body-scroll-bar-size: 0px;
   }
   button, input, textarea { font: inherit; letter-spacing: inherit; color: inherit; }
   button { appearance: none; background: transparent; padding: 0; }

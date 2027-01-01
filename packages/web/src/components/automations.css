@@ -64,3 +64,4 @@
   .automation-runs button { grid-template-columns: minmax(0, 1fr) auto 14px; gap: 2px 12px; padding-block: 10px; }
   .automation-run-title { grid-column: 1 / -1; grid-row: 1; }
 }
+.share-explainer { margin-top: 12px; font-size: 13px; }

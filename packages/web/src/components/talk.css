@@ -1,0 +1,77 @@
+/* Talk, in the same tokens as the rest of the interface. The orb is built from the LiteLLM blues only
+   (brand, primary and accent), so it reads as this product's voice and follows light and dark. */
+
+/* Starts a call. It is one more top bar toggle: bare, muted, 28px. While a call is up it is the accent, because it is live. */
+.talk-button {
+  flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: var(--ui-radius); color: var(--ui-muted);
+}
+.talk-button:hover { background: var(--ui-hover); color: var(--ui-foreground); }
+.talk-button[aria-pressed=true] { background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: var(--ui-accent); }
+.home { position: relative; }
+/* On Home it sits with the incognito control and matches its size. */
+.home > .talk-button { position: absolute; top: 12px; right: 16px; z-index: 1; width: 36px; height: 36px; }
+.home:has(> .talk-button) > .incognito-controls { right: 56px; }
+
+.talk-stage { display: flex; flex-direction: column; align-items: center; min-width: 0; text-align: center; }
+.talk-stage[data-size=large] { --orb: clamp(160px, 27dvh, 240px); gap: 12px; padding-bottom: 20px; animation: talk-arrive 420ms cubic-bezier(.2, .8, .2, 1); }
+.talk-stage[data-size=small] { --orb: 72px; gap: 6px; padding: 4px 0 14px; animation: talk-arrive 320ms cubic-bezier(.2, .8, .2, 1); }
+@keyframes talk-arrive { from { opacity: 0; transform: scale(.86); } }
+
+/* Deep brand blue rising into the lighter accent. Two soft bands of light drift across it, and the whole orb swells
+   with whoever is speaking. */
+.talk-orb {
+  --talk-level: 0;
+  --orb-deep: var(--ui-brand, #0117be);
+  --orb-mid: #3a4cff;
+  --orb-light: #8794ff;
+  position: relative; flex: none; width: var(--orb); aspect-ratio: 1; border-radius: 50%; overflow: hidden; isolation: isolate;
+  background: linear-gradient(168deg, var(--orb-deep) 4%, var(--orb-mid) 44%, var(--orb-light) 78%, color-mix(in srgb, var(--orb-light) 55%, #fff) 100%);
+  box-shadow: 0 calc(var(--orb) * .12) calc(var(--orb) * .3) calc(var(--orb) * -.12) color-mix(in srgb, var(--orb-mid) 60%, transparent), inset 0 0 0 1px rgb(255 255 255 / .14);
+  transform: scale(calc(1 + var(--talk-level) * .08));
+  transition: transform 120ms ease-out, filter 400ms;
+  margin-bottom: calc(var(--orb) * .08);
+}
+.talk-orb::before, .talk-orb::after {
+  content: ""; position: absolute; left: -40%; right: -40%; height: 46%; border-radius: 50%;
+  background: radial-gradient(closest-side, rgb(255 255 255 / .7), color-mix(in srgb, var(--orb-light) 70%, transparent) 55%, transparent);
+  filter: blur(calc(var(--orb) * .07));
+  animation: talk-drift 12s ease-in-out infinite alternate;
+}
+.talk-orb::before { top: 46%; }
+.talk-orb::after { top: 64%; opacity: .7; animation-duration: 17s; animation-direction: alternate-reverse; }
+@keyframes talk-drift { from { translate: -10% -5%; rotate: -11deg; } to { translate: 10% 6%; rotate: 8deg; } }
+.talk-stage[data-phase=speaking] .talk-orb::before { animation-duration: 3.6s; }
+.talk-stage[data-phase=speaking] .talk-orb::after { animation-duration: 5s; }
+.talk-stage[data-working] .talk-orb::before, .talk-stage[data-working] .talk-orb::after { animation-duration: 6s; }
+.talk-stage[data-phase=connecting] .talk-orb { filter: saturate(.25) brightness(1.06); animation: talk-wait 1.6s ease-in-out infinite; }
+@keyframes talk-wait { 50% { opacity: .55; } }
+
+.talk-state { color: var(--ui-muted); font-size: 13px; font-weight: 480; letter-spacing: 0; }
+/* Shows the newest words: lines that do not fit leave from the top. */
+.talk-caption { display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; margin: 0; max-width: min(34rem, 100%); color: var(--ui-foreground); }
+.talk-caption > span { flex: none; margin-bottom: auto; }
+.talk-stage[data-size=large] .talk-caption { height: 4.2em; font-size: 20px; line-height: 1.4; letter-spacing: -.018em; font-weight: 450; }
+.talk-stage[data-size=small] .talk-caption { height: 3em; font-size: 14px; line-height: 1.5; }
+/* On Home the call is the page: the orb takes the heading's place and everything under the composer steps back. */
+.home:has(.talk-stage) .home-content > :not(.talk-stage, .home-prompt) { display: none; }
+.home:has(.talk-stage) .composer { --input-min: 44px; }
+.home-content > .talk-stage { align-self: end; }
+.talk-caption[data-error] { color: var(--ui-danger); }
+.talk-failed { margin: 0 0 12px; color: var(--ui-danger); font-size: 13px; text-align: center; }
+
+/* Mute and end sit where Send does and look like Stop: bordered 32px circles. */
+.talk-mute, .talk-end {
+  flex: none; display: grid; place-items: center; width: 32px; height: 32px; margin-left: 6px; border-radius: 50%;
+  border: 1px solid var(--ui-border); color: var(--ui-foreground); transition: transform 120ms, background 120ms;
+}
+:is(.talk-mute, .talk-end):hover { background: var(--ui-hover); }
+:is(.talk-mute, .talk-end):active { transform: scale(.93); }
+.talk-mute[aria-pressed=true] { color: var(--ui-danger); border-color: color-mix(in srgb, var(--ui-danger) 35%, var(--ui-border)); }
+
+@media (max-width: 720px) {
+  .talk-button, .home > .talk-button { width: 44px; height: 44px; }
+  .home > .talk-button { top: 4px; right: 8px; }
+  .home:has(> .talk-button) > .incognito-controls { right: 56px; }
+  .talk-stage[data-size=large] { --orb: clamp(180px, 30dvh, 260px); }
+  .talk-mute, .talk-end { width: 40px; height: 40px; }
+}

@@ -11,6 +11,8 @@ import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./compon
 import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { DesktopSignIn } from "./components/DesktopSignIn"
+import { McpConsentPage } from "./components/McpConsent"
+import { readMcpRequest } from "./mcpRequest"
 import { Sidebar } from "./components/Sidebar"
 import { botSession, personalSessions } from "./components/SessionHistory"
 import { KanbanBoard } from "./components/KanbanBoard"
@@ -49,6 +51,8 @@ import { desktop, readDesktopRequest, UnseenSessions, useDesktopApp } from "./de
 import { computeFollowUpRuns } from "./sessionQueue"
 import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, modelLabel, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
+import { useSpeech } from "./components/Speech"
+import { useTalk } from "./components/Talk"
 import { runStartupFetches } from "./startup"
 import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
@@ -69,6 +73,7 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
 
 const Settings = React.lazy(() => import("./components/Settings"))
 const emptyTimeline = createSessionTimeline().snapshot()
+const NO_MODELS = "No models are available. Ask an admin to check the AI Gateway settings."
 /** Whether the composer of a chat offers skills and connectors. Other chats send a chosen skill to a new one. */
 const takesSkills = (session: Session) => !session.unpersonalized && (!session.botId || Boolean(session.botPersonalTools))
 const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
@@ -277,6 +282,7 @@ function App({ account, onAccountChange }: {
   const [modelError, setModelError] = React.useState("")
   const [modelLoadFailed, setModelLoadFailed] = React.useState(false)
   const [modelsLoading, setModelsLoading] = React.useState(true)
+  const modelReloads = React.useRef(0)
   const awaitingPersonalProfile = account?.sessionPreference?.kind === "profile" && !profiles && !profileError
   const personalDefaultStatus = draftPreferenceCatalogStatus(account?.sessionPreference, undefined, defaults, harnessCatalogFailed, awaitingPersonalProfile)
   const preferenceCatalogStatus = draftChoice ? undefined : personalDefaultStatus
@@ -412,6 +418,8 @@ function App({ account, onAccountChange }: {
 
   React.useEffect(() => {
     let cancelled = false
+    // One counter orders every model load, so whichever started last is the only one applied.
+    const reloads = ++modelReloads.current
     setModelError("")
     setModelLoadFailed(false)
     setModelsLoading(true)
@@ -424,20 +432,18 @@ function App({ account, onAccountChange }: {
         failed(error)
       }),
       api.models().then((r) => {
-        if (cancelled) return
+        if (cancelled || reloads !== modelReloads.current) return
         setModelsLoading(false)
         const sorted = sortModels(r.models)
         setModels(sorted)
-        if (accountId && !sorted.length) {
-          setModelError("No models are available. Ask an admin to check the AI Gateway settings.")
-        }
+        if (accountId && !sorted.length) setModelError(NO_MODELS)
       }),
     ])
     void runStartupFetches(
       catalog,
       refreshSessions(() => !cancelled),
       (error) => {
-        if (cancelled) return
+        if (cancelled || reloads !== modelReloads.current) return
         setModelLoadFailed(true)
         setModelsLoading(false)
         setModels([])
@@ -795,6 +801,22 @@ function App({ account, onAccountChange }: {
       },
     )
 
+  const handleInterrupt = async () => {
+    const sessionId = activeSessionId
+    if (!sessionId) return
+    const res = await api.interruptSession(sessionId)
+    if (activeSessionIdRef.current === sessionId) {
+      const revision = ++sessionRefreshRef.current
+      const fresh = await api.getSession(sessionId, true).catch(() => null)
+      if (fresh && activeSessionIdRef.current === sessionId) {
+        applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh, revision))
+      }
+    }
+    if (!res.ok) {
+      throw new Error("Could not stop the active run. It may have already finished or the runner is unreachable.")
+    }
+  }
+
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => {
     // !flag sends feedback instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
@@ -854,6 +876,36 @@ function App({ account, onAccountChange }: {
     }
   }
 
+  // Asked again after an admin names a model or the gateway connection changes.
+  const [speechRevision, setSpeechRevision] = React.useState(0)
+  const speech = useSpeech(accountId, speechRevision)
+  // The call lives here, above the page, so it carries over from Home into the session its first request starts.
+  const opened = activeSession?.id === activeSessionId ? activeSession : null
+  // A bot speaks for itself and a teammate's session belongs to its owner, so only Home and a person's own session can be spoken with.
+  const canTalk = activeSessionId ? Boolean(opened && !opened.sharedBy && !opened.botId) : true
+  const talk = useTalk({
+    sessionId: activeSessionId ?? undefined, timeline, needsApproval: opened?.status === "waiting_approval",
+    busy: Boolean(activeOrQueuedRunId(runs, activeSessionId)),
+    // The call ends when the person leaves for another page, so the microphone is never open without its controls
+    // in view. An opened session that is still loading is not refused yet.
+    allowed: activeTab === "sessions" && (!activeSessionId || !opened || canTalk),
+    onSend: async prompt => {
+      // A spoken request holds the composer's own send lock, so a typed one cannot start a second session beside it.
+      const draft = composerDrafts.open(activeSessionId)
+      if (draft.get().submitting) throw new Error("Another message is being sent. Say it again in a moment.")
+      draft.update(() => ({ submitting: true }))
+      try {
+        await handleSubmitPrompt(prompt)
+      } finally {
+        draft.update(() => ({ submitting: false }))
+      }
+    },
+    onStop: async () => {
+      // On Home nothing is running, and the voice must not say that it stopped something.
+      if (!activeSessionId) throw new Error("Nothing is running.")
+      await handleInterrupt()
+    },
+  })
   const listed = sessions.find(item => item.id === activeSession?.id)
   const syncedListedRef = React.useRef<Session | undefined>(undefined)
   React.useEffect(() => {
@@ -956,7 +1008,7 @@ function App({ account, onAccountChange }: {
           await refreshSessions().catch(() => {})
         }}
       />
-      <main className="main" inert={mobileOpen}>
+      <main className="main">
         <div className="mobile-menu">
           <button type="button" aria-label="Open menu" aria-expanded={mobileOpen} onClick={() => openMobileSidebar()}>
             <Menu size={20} aria-hidden />
@@ -1020,6 +1072,10 @@ function App({ account, onAccountChange }: {
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
             yoloAllowed={yoloAllowed}
+            // The desktop app does not grant the microphone yet, so it offers no speech.
+            talk={canTalk && !desktop ? talk : undefined}
+            speech={desktop ? {} : speech}
+            canManageGateway={account?.permissions ? account.permissions.includes("gateway.manage") : account?.role === "admin"}
             followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
             runningRunId={interruptibleRunId(runs, activeSessionId)}
             compactionStartedAt={activeSessionId ? selectCompactionStartedAt(timeline, activeSessionId) : undefined}
@@ -1054,21 +1110,7 @@ function App({ account, onAccountChange }: {
               if (activeSessionId) await submitSessionMessage(activeSessionId, () =>
                 startBacklogTask(activeSessionId, draft, activeSession?.isBotChat ? undefined : selectedModel, pendingEffort))
             }}
-            onInterrupt={async () => {
-              const sessionId = activeSessionId
-              if (!sessionId) return
-              const res = await api.interruptSession(sessionId)
-              if (activeSessionIdRef.current === sessionId) {
-                const revision = ++sessionRefreshRef.current
-                const fresh = await api.getSession(sessionId, true).catch(() => null)
-                if (fresh && activeSessionIdRef.current === sessionId) {
-                  applySessionRevision(revision, appliedSessionRevision, () => applySessionState(fresh, revision))
-                }
-              }
-              if (!res.ok) {
-                throw new Error("Could not stop the active run. It may have already finished or the runner is unreachable.")
-              }
-            }}
+            onInterrupt={handleInterrupt}
             onCheckpoint={async () => {
               if (!activeSessionId) return
               try {
@@ -1139,7 +1181,7 @@ function App({ account, onAccountChange }: {
           />
         )}
         {route.tab === "automations" && <AutomationsPage route={route} navigate={navigate} sessions={sessions}
-          harnesses={harnesses} models={models} defaults={defaults} ownerName={account?.name}
+          harnesses={harnesses} models={models} defaults={defaults} accountId={account?.id} ownerName={account?.name}
           onOpenSession={id => {
             navigateSession(id)
             void refreshSessions().catch(() => {})
@@ -1196,7 +1238,31 @@ function App({ account, onAccountChange }: {
               models={models} modelsError={modelError} modelLoadFailed={modelLoadFailed}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
+              onOpenSession={(id) => {
+                navigateSession(id)
+                void refreshSessions().catch(() => {})
+              }}
+              onModelsChange={async () => {
+                // A load still in flight holds the list from before this change, so it is ignored.
+                const reload = ++modelReloads.current
+                try {
+                  const sorted = sortModels((await api.models(true)).models)
+                  if (reload !== modelReloads.current) return
+                  setModels(sorted)
+                  setModelLoadFailed(false)
+                  setModelError(accountId && !sorted.length ? NO_MODELS : "")
+                } catch (error) {
+                  // The startup load was set aside above, so this reload has to settle the state itself.
+                  if (reload !== modelReloads.current) return
+                  setModelLoadFailed(true)
+                  setModelError(error instanceof Error ? error.message : String(error))
+                } finally {
+                  if (reload === modelReloads.current) setModelsLoading(false)
+                }
+              }}
+              onSpeechChange={() => setSpeechRevision(revision => revision + 1)}
               onGatewayChange={settings => {
+                setSpeechRevision(revision => revision + 1)
                 setGatewayRevision(settings.updatedAt)
                 onAccountChange({
                   gatewaySignIn: Boolean(account?.subject && settings.method === "token-exchange"),
@@ -1214,13 +1280,16 @@ function App({ account, onAccountChange }: {
   )
 }
 
-function Root({ initialSlack, initialDesktop }: {
+function Root({ initialSlack, initialDesktop, initialMcp }: {
+  initialMcp: ReturnType<typeof readMcpRequest>
   initialSlack: ReturnType<typeof readSlackReturn>; initialDesktop: ReturnType<typeof readDesktopRequest>
 }) {
   React.useLayoutEffect(initializeAppearance, [])
   const [slack, setSlack] = React.useState(initialSlack)
   const [desktopRequest, setDesktopRequest] = React.useState(initialDesktop)
+  const [mcpRequest, setMcpRequest] = React.useState(initialMcp)
   return <GatewaySignIn>{(account, update) => {
+    if (mcpRequest) return <McpConsentPage {...mcpRequest} account={account?.email || account?.name} onDone={() => setMcpRequest(null)} />
     if (desktopRequest) return <DesktopSignIn {...desktopRequest} account={account?.email || account?.name} onDone={() => setDesktopRequest(null)} />
     if (!slack) return <AccountQueries><App account={account} onAccountChange={update} /></AccountQueries>
     const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
@@ -1256,6 +1325,7 @@ const slackReturn = readSlackReturn(slackFragment)
 if (parseSlackReturn(slackFragment)) history.replaceState(history.state, "", location.pathname + location.search)
 
 const desktopRequest = readDesktopRequest(location)
+const mcpRequest = readMcpRequest(location)
 if (location.pathname === DESKTOP_SIGN_IN_PATH) history.replaceState(history.state, "", "/")
 if (desktop) document.documentElement.dataset.desktop = desktop.platform
 
@@ -1263,7 +1333,7 @@ createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={error => chunkReloadPending || (isChunkLoadError(error) && reloadOnceOnChunkError(chunkReloadDeps))}>
     {/* Search fields live in the URL. A deferred route update would drop letters typed before it renders. */}
     <BrowserRouter useTransitions={false}>
-      <Root initialSlack={slackReturn} initialDesktop={desktopRequest} />
+      <Root initialSlack={slackReturn} initialDesktop={desktopRequest} initialMcp={mcpRequest} />
     </BrowserRouter>
   </ErrorBoundary>,
 )

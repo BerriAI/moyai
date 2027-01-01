@@ -317,10 +317,21 @@ it("opens a store that kept file bytes inline", async t => {
   const old = new MemoryStore()
   await old.createSession(session())
   await old.saveImage("chat", "image.png", Buffer.from("image bytes"))
-  const body = serialize(old.snapshot())
+  const { runSlackChannelDenials: _denials, ...snapshot } = old.snapshot()
+  const body = serialize(snapshot)
   await writeFile(f.path, Buffer.concat([Buffer.from("moyai-local-store-v1\n"), createHash("sha256").update(body).digest(), body]))
   await f.restart()
   await f.restart()
   assert.equal((await f.store.getImage("chat", "image.png"))?.toString(), "image bytes")
   assert.equal((await readdir(f.path + ".files")).length, 1)
+})
+
+it("persists Slack channel denials with the run", async t => {
+  const f = await fixture(t)
+  await f.store.createRun(RunSchema.parse({ id: "run", sessionId: "chat", operationKey: "operation", status: "running",
+    prompt: "read Slack", harnessId: "codex", modelId: "model", writerEpoch: 1, startedAt: now }))
+  assert.deepEqual(await f.store.slackChannelDenials("run"), {})
+  await f.store.recordSlackChannelDenial("run", "C1", "not_in_channel")
+  await f.restart()
+  assert.deepEqual(await f.store.slackChannelDenials("run"), { C1: "not_in_channel" })
 })

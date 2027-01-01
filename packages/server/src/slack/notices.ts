@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { WebAPIRateLimitedError } from "@slack/web-api"
 import { watchTurn } from "./turn-watch.js"
+import { platformFailure } from "../runtime/lifecycle.js"
 import { approvalReference, profileModelPattern, TEST_PASSWORD_TOOL, type Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox, TurnNotice, WorkspaceReply } from "../workspace/messages.js"
@@ -19,7 +20,7 @@ interface Watch extends Destination {
 const leaseMs = 60_000
 
 const messages = {
-  failed: "The task failed. Open the session in Moyai for details.",
+  failed: "Open the session in Moyai for details.",
   interrupted: "The task was interrupted.",
   reply_unavailable: "I couldn’t confirm delivery of every message. Open the session in Moyai for the full reply.",
 }
@@ -36,6 +37,12 @@ function failedModelNotice(run: Run, botSession: boolean): string | undefined {
   const recover = botSession ? "Ask the bot owner to choose another model."
     : "The session owner can switch with `!model`, then resend the request."
   return `${model} can’t be called: ${reason}. ${recover}`
+}
+
+/** Says which turn failed and, when Moyai worded the cause, why. A thread can hold many turns, some scheduled. */
+function failedNotice(run: Run): string {
+  const started = new Date(run.startedAt).toISOString().slice(11, 16)
+  return `The task that started at ${started} UTC failed. ${platformFailure(run.error) ?? messages.failed}`
 }
 
 // Whether a password is fake can only be judged by reading it, and it stays out of Slack.
@@ -201,7 +208,8 @@ export class SlackNotices {
         ],
       }, approval.id)
     } else {
-      return notify((notice === "failed" && failedModelNotice(run, Boolean(session.botId))) || messages[notice])
+      if (notice !== "failed") return notify(messages[notice])
+      return notify(failedModelNotice(run, Boolean(session.botId)) ?? failedNotice(run))
     }
   }
 

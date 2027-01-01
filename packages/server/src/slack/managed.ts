@@ -36,6 +36,8 @@ interface ManagedApp {
   messagesEnabled?: boolean
   // Set once the app requests every scope file sharing needs.
   filesEnabled?: boolean
+  // Set once the app requests the directory and reaction scopes (users:read, reactions:write).
+  directoryEnabled?: boolean
   hasJoined?: boolean
   access?: BotSlackAccess
   manifestUrl?: string
@@ -54,7 +56,9 @@ export function managedConversation(botId: string, channel: string, threadTs?: s
 }
 
 // Permissions are added only when the owner approves an update.
-const upgraded = (app: ManagedApp) => !!app.messagesEnabled && !!app.filesEnabled
+const upgraded = (app: ManagedApp) => !!app.messagesEnabled && !!app.filesEnabled && !!app.directoryEnabled
+// File sharing needs only its own scopes, not every later permission update.
+const sharesFiles = (app?: ManagedApp | null) => !!app?.botToken && !!app.messagesEnabled && !!app.filesEnabled && !app.reinstall
 
 function botManifest(name: string, requestUrl: string): AppsManifestCreateArguments["manifest"] {
   return {
@@ -94,7 +98,17 @@ export class ManagedApps {
     // Some owners limited a bot to themselves in Slack alone. That still holds.
     if (!settings.workspaceId || app.access?.audience === "owner") return false
     if (!app.access?.members.includes(senderId) && !await canUseBot(this.store, bot, user.userId, user.teamId)) return false
-    return localTeammate(await this.workspace.botClient(settings.installation), settings.workspaceId, senderId)
+    // The bot's own app checks its own audience. An install predating
+    // users:read, or one whose reinstall lags the flag, asks the workspace app
+    // the same question instead.
+    const own = !!(app.directoryEnabled && app.botToken)
+    try {
+      const reader = own ? slackClient(app.botToken!) : await this.workspace.botClient(settings.installation)
+      return await localTeammate(reader, settings.workspaceId, senderId)
+    } catch (error) {
+      if (!own || !(error instanceof WebAPIPlatformError) || error.data.error !== "missing_scope") throw error
+      return localTeammate(await this.workspace.botClient(settings.installation), settings.workspaceId, senderId)
+    }
   }
 
   private async read(installation: string, botId: string) {
@@ -145,6 +159,10 @@ export class ManagedApps {
     // An in-flight migration may not add scopes. Wait it out, then run our own
     // upgrade; install() returns without touching Slack when nothing is needed.
     await this.migrations.get(key)?.then(() => {}, () => {})
+    // An app that already shares files is left alone. Its other missing
+    // permissions wait for the owner's update and must not fail an upload.
+    const installed = await this.get(installation, botId)
+    if (installed && sharesFiles(installed) && !this.needsMigration(installed, botId)) return true
     let repair = this.migrations.get(key)
     if (!repair) {
       repair = this.install({ settings, bot, managerKey }, grant.token, { upgrade: true, waitForMigration: true })
@@ -153,8 +171,7 @@ export class ManagedApps {
     }
     const result = await repair.catch(() => null)
     if (!result || "url" in result) return false
-    const app = await this.get(installation, botId)
-    return !!app?.botToken && upgraded(app) && !app.reinstall
+    return sharesFiles(await this.get(installation, botId))
   }
 
   async avatar(botId: string, signature: unknown) {
@@ -453,7 +470,7 @@ export class ManagedApps {
         if (!created.app_id || !created.credentials?.signing_secret) throw new Error()
         pending.app = {
           appId: created.app_id, signingSecret: created.credentials.signing_secret, name: displayName,
-          customName: !!name, manifestUrl: url, messagesEnabled: true, filesEnabled: true,
+          customName: !!name, manifestUrl: url, messagesEnabled: true, filesEnabled: true, directoryEnabled: true,
         }
         await save(false)
       } else if (pending.app.manifestUrl !== url || (upgrade && !upgraded(pending.app)) || (name && name !== pending.app.name)) {
@@ -493,6 +510,7 @@ export class ManagedApps {
           if (upgrade) {
             pending.app.messagesEnabled = true
             pending.app.filesEnabled = true
+            pending.app.directoryEnabled = true
           }
           if (name) {
             pending.app.name = name

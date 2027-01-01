@@ -71,7 +71,8 @@ export const slackBotScopes = [...messageScopes, "users:read"]
 // Existing installations can still handle mentions without membership or file access.
 export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:read", "files:write", "reactions:write", slackCustomizeScope]
 export const slackManagedBotScopes = [
-  ...messageScopes, ...channelScopes, "channels:join", "files:read", "files:write", slackCustomizeScope,
+  ...messageScopes, ...channelScopes, "channels:join", "files:read", "files:write", "users:read", "reactions:write",
+  slackCustomizeScope,
 ] as const
 export const slackManagedBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"] as const
 // Slack shows its stop button only while a subscribed app has a thread status. Managed bots set none.

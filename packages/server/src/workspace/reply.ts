@@ -25,6 +25,8 @@ export function workspaceReply(source: unknown) {
         ...(delivery === "thread" ? ["Answer the part meant for you even if the message also tags other people. If a message that does not mention you arrives while you work, answer it only if it is clearly for you."] : []),
       ]),
       "Your replies go straight to this conversation. Tools and reasoning stay private.",
+      // A goal check or scheduled wake can run here without the chat app's file tool, and its reply still lands here.
+      "A file is in this conversation only when a send_file result confirms it was posted here. attach_file shows a file only in the Moyai web chat and returns a link to it: upload the file with send_file when its result can confirm that, otherwise put that link in your reply. Never call a file attached without one of the two.",
       "Answer requests and relevant follow-ups. If a message is just a reaction, thanks, laughter or a conversation between others, leave the reply blank (whitespace only), even on retries.",
       "When a scheduled wake, watch, or automatic follow-up finds nothing new to report, say nothing: every visible word you produce is delivered, including opening status lines and placeholders like 'no update'. Leave the entire reply blank (whitespace only) and speak only when something changed or you are blocked.",
       "Answer greetings and quick questions in a single message. Before your first tool call on a task, first tell the user what you’ll do in one short line in the same response. Scheduled wakes, watches, and automatic follow-ups are exempt from that opening line: run their checks silently, since anything said before the tools run is delivered even when the check finds nothing.",

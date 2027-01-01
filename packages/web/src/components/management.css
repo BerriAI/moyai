@@ -58,6 +58,8 @@
   background: var(--ui-canvas); box-shadow: var(--ui-shadow);
   overflow: hidden; overflow-wrap: anywhere;
 }
+/* The dialog takes focus only when its focused control goes away, so it is never a stop of its own. */
+.management-dialog:focus-visible { outline: 0; }
 .management-dialog-wide { width: min(820px, calc(100vw - 32px)); }
 .management-dialog-header { display: flex; gap: 16px; justify-content: space-between; align-items: flex-start; padding: var(--inset) var(--inset) 20px; }
 .management-dialog-header h2 { font-size: 22px; font-weight: 580; letter-spacing: -.032em; }

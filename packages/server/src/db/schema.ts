@@ -1,5 +1,5 @@
 import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { BoardStage, Bot, PermissionMode, Run, Session, UserRole } from "@moyai/shared"
+import type { Automation, BoardStage, Bot, PermissionMode, Run, Session, UserRole } from "@moyai/shared"
 
 // IANA zone names are plain identifiers, so they can be inlined into the
 // bootstrap SQL below; anything unexpected falls back to UTC.
@@ -76,6 +76,7 @@ export const runsTable = pgTable(
     finishedAt: timestamp("finished_at", { withTimezone: true }),
     ttfrObservations: jsonb("ttfr_observations").$type<string[]>().notNull().default([]),
     githubPermissionDenials: jsonb("github_permission_denials").$type<Record<string, string>>().notNull().default({}),
+    slackChannelDenials: jsonb("slack_channel_denials").$type<Record<string, string>>().notNull().default({}),
     moyaiApiDenials: jsonb("moyai_api_denials").notNull().default({}),
   },
   (t) => [uniqueIndex("runs_session_op_idx").on(t.sessionId, t.operationKey)],
@@ -119,6 +120,8 @@ export const botsTable = pgTable("bots", {
   ownerId: text("owner_id").notNull(),
   visibility: text("visibility").$type<NonNullable<Bot["visibility"]>>().notNull().default("private"),
   chatGuests: jsonb("chat_guests").$type<NonNullable<Bot["chatGuests"]>>().notNull().default([]),
+  sharedTeamIds: text("shared_team_ids").array().notNull().default([]),
+  sharedOrganizationId: text("shared_organization_id"),
   workspaceEdit: jsonb("workspace_edit").$type<NonNullable<Bot["workspaceEdit"]>>(),
   incognito: boolean("incognito").notNull().default(false),
   mcpAccess: jsonb("mcp_access").$type<NonNullable<Bot["mcpAccess"]>>().notNull().default("all"),
@@ -138,6 +141,11 @@ export const automationsTable = pgTable("automations", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
   ownerId: text("owner_id").notNull(),
+  visibility: text("visibility").$type<Automation["visibility"]>().notNull().default("private"),
+  teamIds: text("team_ids").array().notNull().default([]),
+  organizationId: text("organization_id"),
+  sharedBy: text("shared_by"),
+  editedBy: text("edited_by"),
   botId: text("bot_id"),
   triggerType: text("trigger_type").notNull(),
   cronExpression: text("cron_expression"),
@@ -475,6 +483,7 @@ UPDATE sessions SET incognito = TRUE, pinned = pinned OR id LIKE 'sess-dot-%' WH
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS ttfr_observations JSONB NOT NULL DEFAULT '[]'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS github_permission_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS slack_channel_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS moyai_api_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS executing_at TIMESTAMPTZ`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
@@ -615,6 +624,8 @@ WHERE kind IN ('artifact_published', 'preview_published')`,
 `ALTER TABLE bots ALTER COLUMN model_id SET DEFAULT 'anthropic/claude-fable-5'`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS github_identity TEXT NOT NULL DEFAULT 'owner'`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS schedule_paused BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS shared_team_ids TEXT[] NOT NULL DEFAULT '{}'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS shared_organization_id TEXT`,
 `CREATE TABLE IF NOT EXISTS automations (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -654,6 +665,11 @@ END $tz$`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS webhook_token TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS condition_script TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS model_id TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS team_ids TEXT[] NOT NULL DEFAULT '{}'`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS organization_id TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS shared_by TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS edited_by TEXT`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,

@@ -1,5 +1,5 @@
 import React from "react"
-import { BookOpenText, ChartLine, Settings, Wrench } from "lucide-react"
+import { BookOpenText, ChartLine, KeyRound, Settings, Wrench } from "lucide-react"
 import { canEditBot, currentOutcome, type Bot, type Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
@@ -10,19 +10,19 @@ import { BotOutcome } from "./BotOutcome"
 import { rememberBot } from "./BotsPanel"
 import { BotSlackButton } from "./BotSlack"
 import { BotTools } from "./BotTools"
+import { SecretList } from "./SecretList"
 import { KnowledgePanel } from "./KnowledgeSettings"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { useOutcomes } from "./OutcomesPanel"
 
 type BotView = "outcome" | "settings"
-const settingsTabs = ["General", "Tools", "Knowledge"] as const
-const settingsIcons = { General: Settings, Knowledge: BookOpenText, Tools: Wrench }
+const settingsTabs = ["General", "Tools", "Secrets", "Knowledge"] as const
+const settingsIcons = { General: Settings, Knowledge: BookOpenText, Tools: Wrench, Secrets: KeyRound }
 
 /** `running` matters because a turn is when the bot sets itself up: read its name, job and outcome again as one ends. */
 export function useBotChatView(session: Session | null, running: boolean, toolsEnabled: boolean) {
   const botId = session?.isBotChat ? session.botId ?? undefined : undefined
   const [bot, setBot] = React.useState<Bot>()
-  const [canShareWithTeam, setCanShareWithTeam] = React.useState(false)
   const [botError, setBotError] = React.useState("")
   const [view, setView] = React.useState<BotView | null>(null)
   const request = React.useRef(0)
@@ -37,7 +37,6 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
       if (!found) throw new Error("Bot not found.")
       setBot(found)
       loaded.current = botId
-      setCanShareWithTeam(result.canShareWithTeam === true)
       setBotError("")
     } catch (cause) {
       if (request.current === id) setBotError(errorMessage(cause))
@@ -61,7 +60,7 @@ export function useBotChatView(session: Session | null, running: boolean, toolsE
   React.useEffect(() => { if (botId) rememberBot(botId) }, [botId])
   const mine = outcomes?.filter(item => item.botId === botId) ?? []
   const outcome = currentOutcome(mine) ?? mine[0]
-  return { bot, setBot, owner, canShareWithTeam, toolsEnabled, view, select: setView, loadBot, botError,
+  return { bot, setBot, owner, toolsEnabled, view, select: setView, loadBot, botError,
     outcome, earlier: mine.filter(item => item !== outcome) }
 }
 
@@ -106,6 +105,15 @@ function Version({ summary, settings }: { summary: string; settings: General }) 
   </details>
 }
 
+function BotSecrets({ botId }: { botId: string }) {
+  const load = React.useCallback(() => api.botSecretNames(botId), [botId])
+  const change = React.useCallback((name: string, value: string | null) => api.changeBotSecret(botId, name, value), [botId])
+  return <div className="bot-general">
+    <p className="management-muted">Its automations and your own chats with it get these as MOYAI_SECRET_&lt;NAME&gt;. Other people’s chats with it don’t. Only you can change them, and saved values can’t be viewed here. Anyone who can edit an automation that runs this bot can make it use or show them.</p>
+    <SecretList load={load} change={change} />
+  </div>
+}
+
 function BotSettings({ model, session, isAdmin, onOpenGatewaySettings }: {
   model: BotChatView; session: Session; isAdmin?: boolean; onOpenGatewaySettings?: () => void
 }) {
@@ -123,7 +131,7 @@ function BotSettings({ model, session, isAdmin, onOpenGatewaySettings }: {
   React.useEffect(() => { void loadBot() }, [loadBot])
   const editable = bot && canEditBot(bot, session.userId)
   const theirs = owner && bot?.workspaceEdit
-  const visibleTabs = settingsTabs.filter(label => label === "General" || (label === "Knowledge" ? bot?.enabled : owner && model.toolsEnabled))
+  const visibleTabs = settingsTabs.filter(label => label === "General" || (label === "Knowledge" ? bot?.enabled : owner && (label === "Secrets" || model.toolsEnabled)))
   const activeTab = visibleTabs.includes(tab) ? tab : "General"
   const general = draft ?? (bot && generalOf(bot))
   const changed = Boolean(bot && draft && !same(draft, base ?? bot))
@@ -161,7 +169,7 @@ function BotSettings({ model, session, isAdmin, onOpenGatewaySettings }: {
   const saving = activeTab === "Tools" ? toolDraft !== undefined : changed
   return <>
     <ManagementDialog open wide title={bot?.name ?? session.title} icon={bot && <BotAvatar bot={bot} />}
-      onOpenChange={open => { if (!open && !busy) select(null) }} footer={saving && activeTab !== "Knowledge" ? <>
+      onOpenChange={open => { if (!open && !busy) select(null) }} footer={saving && (activeTab === "General" || activeTab === "Tools") ? <>
         <Button variant="ghost" disabled={busy} onClick={() => { setDraft(undefined); setBase(undefined); setConflict(false); setToolDraft(undefined); setError("") }}>Discard</Button>
         <Button disabled={busy || (activeTab === "General" && !draft?.name.trim())} onClick={() => void (activeTab === "Tools"
           ? update({ mcpAccess: toolDraft }).then(ok => { if (ok) setToolDraft(undefined) }) : saveGeneral())}>{busy ? "Saving…" : "Save"}</Button>
@@ -176,6 +184,7 @@ function BotSettings({ model, session, isAdmin, onOpenGatewaySettings }: {
         : <p className="management-muted" role="status">Loading settings…</p>
         : activeTab === "Knowledge" ? <KnowledgePanel key={bot.id} scopedBot={{ id: bot.id, name: bot.name }} isAdmin={isAdmin}
           onOpenGatewaySettings={onOpenGatewaySettings ? () => { select(null); onOpenGatewaySettings() } : undefined} />
+        : activeTab === "Secrets" ? <BotSecrets key={bot.id} botId={bot.id} />
         : activeTab === "Tools" ? <div className="bot-general">
           <BotTools value={toolDraft ?? bot.mcpAccess ?? "all"} onChange={setToolDraft} disabled={busy} />
           {error && <ErrorNotice>{error}</ErrorNotice>}
@@ -200,7 +209,7 @@ function BotSettings({ model, session, isAdmin, onOpenGatewaySettings }: {
             <Field label="One-line summary"><input maxLength={240} disabled={busy || !!theirs} value={general.description} onChange={event => edit({ description: event.target.value })} /></Field>
           </> : <p className="management-muted">{bot.description || "You can chat with this bot. Only its owner can change it."}</p>}
           {owner && <>
-            <BotAccessSettings bot={bot} canShareWithTeam={model.canShareWithTeam} busy={busy} update={update} refresh={() => void loadBot()} />
+            <BotAccessSettings bot={bot} busy={busy} update={update} refresh={() => void loadBot()} />
             <BotGitHubIdentity bot={bot} busy={busy} update={update} />
             {bot.enabled ? <div><Button variant="outline" size="sm" disabled={busy} onClick={() => setArchiving(true)}>Archive bot</Button></div>
               : <div className="management-actions"><span className="management-muted">This bot is archived.</span>
@@ -211,7 +220,7 @@ function BotSettings({ model, session, isAdmin, onOpenGatewaySettings }: {
     {archiving && <ManagementDialog open title="Archive bot?" onOpenChange={open => { if (!open && !busy) setArchiving(false) }}
       footer={<><Button variant="ghost" disabled={busy} onClick={() => setArchiving(false)}>Cancel</Button>
         <Button variant="destructive" disabled={busy} onClick={() => void update({ enabled: false }).then(ok => { if (ok) setArchiving(false) })}>{busy ? "Archiving…" : "Archive bot"}</Button></>}>
-      <p>This stops new work. Its sessions and its Slack app stay in place, and you can restore it from the bots list.</p>{error && <ErrorNotice>{error}</ErrorNotice>}
+      <p>This stops new work. Its sessions, secrets and Slack app stay in place, and you can restore it from the bots list.</p>{error && <ErrorNotice>{error}</ErrorNotice>}
     </ManagementDialog>}
   </>
 }

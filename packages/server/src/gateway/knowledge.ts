@@ -43,7 +43,7 @@ async function send(request: Request, path: string, method = "GET", input?: obje
 }
 
 export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId: string, botId?: string, revision?: string,
-  incognito = false, skips = noSkips) {
+  incognito = false, skips = noSkips, botOnly = false) {
   const login = gateway.login
   if (!login?.connectorRequest) throw forbidden()
   const account = await login.account(userId, revision, revision ? "task" : undefined)
@@ -52,7 +52,7 @@ export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId
   const bot = await store.getBot(botId)
   if (!bot?.enabled || !await canUseBot(store, bot, userId, account.user.teamId) || !gateway.botKnowledge) throw forbidden()
   const agent = await gateway.botKnowledge.forBot(bot.id)
-  return new Knowledge(user, { ...agent, name: bot.name }, undefined, false, skips)
+  return new Knowledge(user, { ...agent, name: bot.name }, undefined, false, skips, botOnly)
 }
 
 export class Knowledge {
@@ -60,7 +60,9 @@ export class Knowledge {
     /** An incognito chat never saves to a shared space unless asked. */
     readonly personalOnly = false,
     /** With team skipped, team entries need an explicit scope. Single skipped entries never reach a session. */
-    readonly skips = noSkips) {}
+    readonly skips = noSkips,
+    /** Other spaces go through the bot owner's sign-in, which work someone else wrote must not use. */
+    private readonly botOnly = false) {}
 
   get defaultScope(): "agent" | "personal" { return this.bot ? "agent" : "personal" }
 
@@ -77,7 +79,7 @@ export class Knowledge {
       if (!this.bot || (id && id !== this.bot.id)) throw forbidden()
       return { request: this.bot.request, scope, scope_id: this.bot.id }
     }
-    if (this.bot && scope === "personal") throw forbidden()
+    if (this.bot && (this.botOnly || scope === "personal")) throw forbidden()
     return { request: this.user, scope, scope_id: id }
   }
 
@@ -110,7 +112,7 @@ export class Knowledge {
 
   private async searchSpaces(filters: Filters): Promise<KnowledgeResult> {
     const { page = 1, page_size = 50 } = filters
-    const scopes: Scope[] = [this.defaultScope, ...(this.skips.team ? [] : ["team" as const]), "org"]
+    const scopes: Scope[] = this.botOnly ? [this.defaultScope] : [this.defaultScope, ...(this.skips.team ? [] : ["team" as const]), "org"]
     const pages: KnowledgePage[] = []
     const results = await Promise.all(scopes.map(part => this.search({ ...filters, scope: part, page: 1 })))
     for (const result of results) {

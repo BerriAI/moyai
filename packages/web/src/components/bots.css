@@ -33,6 +33,7 @@
 .bot-sidebar-copy { display: grid; min-width: 0; text-align: left; }
 .bot-sidebar-copy small { color: var(--ui-muted); font-size: 12px; }
 .bot-general { display: grid; gap: 12px; margin-top: 18px; }
+.bot-general:first-child { margin-top: 0; }
 .bot-general p { margin: 0; }
 .bot-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px 16px; margin: 0; }
 .bot-details dt { color: var(--ui-muted); }

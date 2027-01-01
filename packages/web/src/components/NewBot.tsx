@@ -2,7 +2,8 @@ import React from "react"
 import type { Bot, WorkspacePerson } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { accessVisibility, BotAccess, type Access } from "./BotAccess"
+import { audienceSettings, BotAccess } from "./BotAccess"
+import type { Audience } from "./ShareAudience"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotPrivacy } from "./BotChoice"
 import { BotTools } from "./BotTools"
@@ -10,31 +11,32 @@ import type { BotExample } from "./botExamples"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 
 /** Only the choices a person has to make. The bot works out its job from the first message. */
-export function NewBot({ example, toolsEnabled, canShareWithTeam, onClose, onCreated }: {
-  example?: BotExample; toolsEnabled?: boolean; canShareWithTeam?: boolean
+export function NewBot({ example, toolsEnabled, onClose, onCreated }: {
+  example?: BotExample; toolsEnabled?: boolean
   onClose: () => void; onCreated: (bot: Bot) => Promise<void> | void
 }) {
   const [draft, setDraft] = React.useState<Pick<Bot, "name" | "avatarIcon" | "avatarColor">>(
     { name: example?.name ?? "", avatarIcon: example?.avatarIcon ?? "moyai", avatarColor: "original" })
-  const [access, setAccess] = React.useState<Access>("me")
+  const [access, setAccess] = React.useState<Audience>({ kind: "me" })
   const [people, setPeople] = React.useState<WorkspacePerson[]>([])
-  const [mcpAccess, setMcpAccess] = React.useState<NonNullable<Bot["mcpAccess"]>>("all")
+  const [mcpAccess, setMcpAccess] = React.useState<NonNullable<Bot["mcpAccess"]>>([])
   const [incognito, setIncognito] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   // Kept when adding someone fails, so trying again finishes this bot instead of making a second one.
   const created = React.useRef<Bot>(undefined)
+  const ready = Boolean(draft.name.trim()) && (incognito || access.kind !== "teams" || access.teamIds.length > 0)
   async function start(event: React.FormEvent) {
     event.preventDefault()
-    if (busy || !draft.name.trim()) return
+    if (busy || !ready) return
     setBusy(true)
     setError("")
     try {
-      const settings = { ...draft, name: draft.name.trim(), mcpAccess, incognito, visibility: incognito ? "private" as const : accessVisibility[access] }
+      const settings = { ...draft, name: draft.name.trim(), mcpAccess, incognito, ...audienceSettings(incognito ? { kind: "me" } : access) }
       let bot = created.current ? (await api.updateBot(created.current, settings)).bot : (await api.createBot(settings)).bot
       created.current = bot
       // A retry can follow changes to the list, so the saved bot ends up with exactly the people shown.
-      const chosen = !incognito && access === "people" ? people : []
+      const chosen = !incognito && access.kind === "people" ? people : []
       for (const guest of bot.chatGuests ?? []) {
         if (chosen.some(person => person.email === guest.email)) continue
         bot = (await api.updateBot(bot, { chatAccess: { removeUserId: guest.userId } })).bot
@@ -54,7 +56,7 @@ export function NewBot({ example, toolsEnabled, canShareWithTeam, onClose, onCre
     finally { setBusy(false) }
   }
   return <ManagementDialog open title="New bot" onOpenChange={open => { if (!open && !busy) onClose() }}
-    footer={<Button type="submit" form="new-bot" disabled={busy || !draft.name.trim()}>{busy ? "Starting…" : "Start"}</Button>}>
+    footer={<Button type="submit" form="new-bot" disabled={busy || !ready}>{busy ? "Starting…" : "Start"}</Button>}>
     <form id="new-bot" className="management-form" onSubmit={start}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <div className="bot-identity">
@@ -63,7 +65,7 @@ export function NewBot({ example, toolsEnabled, canShareWithTeam, onClose, onCre
           onChange={event => setDraft({ ...draft, name: event.target.value })} /></Field>
       </div>
       <BotAvatarPicker bot={draft} onChange={appearance => setDraft({ ...draft, ...appearance })} />
-      {!incognito && <BotAccess value={access} onChange={setAccess} canShareWithTeam={canShareWithTeam} disabled={busy} people={people}
+      {!incognito && <BotAccess value={access} onChange={setAccess} disabled={busy} people={people}
         onAdd={person => setPeople([...people, person])} onRemove={person => setPeople(people.filter(item => item.email !== person.email))} />}
       {toolsEnabled && <BotTools compact value={mcpAccess} disabled={busy} onChange={setMcpAccess} />}
       <BotPrivacy incognito={incognito} disabled={busy} onChange={setIncognito} />

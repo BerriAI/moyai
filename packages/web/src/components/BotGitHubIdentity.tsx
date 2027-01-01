@@ -16,7 +16,7 @@ export function BotGitHubIdentity({ bot, busy, update }: {
       </Select>
     </Field>
     <p className="management-muted">{value === "app"
-      ? "Automations use GitHub as the Moyai GitHub App, only on repositories you can see. Changes also need your own write access."
+      ? "Automations use GitHub as the Moyai GitHub App, only on repositories you can see. Changes also need your own write access. They can’t clone private repositories or open pull requests. For a schedule that does, choose your GitHub account."
       : "Schedules use your GitHub account, so they can open pull requests as you. Runs started by a webhook or GitHub event get no GitHub access, because other people can write that text."}</p>
   </section>
 }

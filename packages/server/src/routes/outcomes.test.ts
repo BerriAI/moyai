@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import { outcomeWakePrompt, type Automation, type Bot, type Outcome, type OutcomeDetail } from "@moyai/shared"
+import { groupsKey } from "../auth/saved-groups.js"
 import { loadConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { createServer } from "../index.js"
@@ -88,6 +89,13 @@ describe("outcomes", () => {
 
     const list = (await app.inject({ method: "GET", url: "/api/outcomes" })).json()
     assert.deepEqual(list.outcomes.map((o: { id: string; botName: string }) => [o.id, o.botName]), [[outcome.id, "oss-growth"]])
+
+    // The outcome rewrites these instructions, so nobody else may run or edit them.
+    const url = `/api/automations/${outcome.automationId}`
+    await store.putSetting(groupsKey((await store.getAutomation(outcome.automationId))!.ownerId), { teams: [], organizationIds: ["acme"], checkedAt: Date.now() })
+    const share = await app.inject({ method: "PATCH", url, payload: { visibility: "organization", organizationId: "acme" } })
+    assert.equal(share.statusCode, 400)
+    assert.match(share.json().error, /outcome/)
 
     const paused = await app.inject({ method: "PATCH", url: `/api/outcomes/${outcome.id}`, payload: { state: "paused" } })
     assert.equal(paused.statusCode, 200, paused.body)

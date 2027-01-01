@@ -8,7 +8,11 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Sessions group by day (Today, Yesterday, then dates), newest first within a group.
 - A row's time is the last user message time, falling back to creation time; background activity must not reorder history.
 - Child sessions nest under their listed parent; orphaned children stay top-level. Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
+- A child group starts collapsed behind a toggle that counts its sessions and says how many are working, need the user or are blocked. It opens when the user toggles it or opens a session inside it, and never on its own because work inside changed state.
 - Within each section and project, two or more runs of one automation collect in a group headed by the automation's name, placed where its newest run sits. Groups start closed in Recent, Archive and projects, and open under Pinned, Needs you and Working; opening one of its sessions opens the group. Search results are not grouped.
+- A closed section shows its count and draws none of its rows. The Archive starts closed, so its rows are first drawn when it is opened.
+- Opening or closing a section (Pinned, Needs you, Working, Recent, Archive), a project, a child or related group, or an automation group by hand is remembered per browser: it holds when the sidebar closes and reopens, when the list remounts, after a reload, and in other tabs. Only choices made by hand are saved, the most recent 300 of them; anything never toggled keeps its default.
+- Opening a session inside a closed project or group reveals it, and a project chosen by the filter reveals its section, for as long as the page stays open. One closed by hand around the open session stays closed until a different session opens inside it. Search results keep their own choice, so a closed Recent cannot hide them.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
 - Slack markup (`Slack · `, `*name* [time]`) stays out of titles; an automatic title is not repeated as the preview.
 
@@ -41,8 +45,15 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 ## Mobile and accessibility
 
 - The sidebar opens as a modal dialog on small screens.
+- On small screens the closed menu draws no session rows. Opening it draws the first screenful at once and the rest right after.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
+
+## Opening a session
+
+- A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
+- History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
+- A finished reply is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer replies have taken its place.
 
 ## Navigation
 
@@ -52,3 +63,25 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - SSO redirects and session-expiry bounces save the full in-app route and restore it after sign-in instead of landing on Home.
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.
+
+## Connecting an MCP client
+
+- `/connect/mcp` shows the app's name and the address it returns to, and nothing is granted until the person chooses Allow access. Cancel returns to the app with a refusal.
+- The request survives a sign-in redirect in the same tab for ten minutes, then the page opens Moyai as usual.
+- The page refuses to work inside a frame, and an incomplete link says so instead of opening Moyai.
+- Admins list the HTTPS callbacks of hosted MCP apps under Settings → Security & privacy, one per line. Apps on a person’s own computer and the AI gateway need no entry.
+- Settings → Connections lists Connected apps only when there is one or when loading them failed. Disconnect asks for confirmation and names the app. A paused approval says so in place of its date, and can still be disconnected.
+
+## Talk and dictation
+
+- Nothing has to be configured: the models come from the gateway's own list. An admin can name either one under Settings, AI Gateway, and clearing the field goes back to the one found.
+- When the gateway has no model for a control, pressing it starts nothing and says a model is needed. Members are told to ask an admin. Admins get a link to the setting.
+- One microphone at a time: starting a call discards a recording, and the composer microphone is replaced by Mute and End during a call.
+- Discard drops a recording at any point, including while its words are being written, but not once they are being sent. A dictated Send that the composer would refuse, or that fails, leaves the words in the composer. A recording that ends by itself, from an unplugged microphone or at its length limit, still becomes words.
+- The Talk button sits at the top right of Home and of a person's own session. Bot chats and shared sessions have none. The desktop app has no speech controls until it grants the microphone.
+- A call started on Home continues only in the session its own first request starts. Opening any other session, or leaving for another page such as Settings, ends it and releases the microphone.
+- While a call is up the orb shows Connecting, Listening, Speaking, Working on it, Muted or Microphone is off, with the words being spoken under it. Mute and End take the microphone's place in the composer.
+- A spoken request is sent as the person's message through the usual route and shows in the transcript. "Stop" interrupts the running turn, and the voice says it stopped when the stopped turn arrives, never on its own guess.
+- Every turn that ends during a call is spoken once and in order, whether it was asked aloud or typed, including one that ends while the call is connecting. Turns from before the call are not read out.
+- A refused microphone does not end a call: answers are still read aloud. A call that fails to start or drops says why where the orb was.
+- The composer microphone records with a moving waveform. Discard drops the recording, Stop puts the words in the composer after any draft, and Send sends them unless a draft is already there.

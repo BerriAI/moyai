@@ -1,6 +1,6 @@
 import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema, memoryQuantityPattern, memoryRequestExceedsLimit } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema, ephemeralStorageRequestExceedsLimit, memoryQuantityPattern, memoryRequestExceedsLimit } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
@@ -20,7 +20,11 @@ export const MemoryLimit = z.string()
   .regex(memoryQuantityPattern, "Include a memory unit, e.g. 512Mi or 32Gi")
   .refine(value => parseFloat(value) > 0, "Memory must be positive")
 
-export { memoryRequestExceedsLimit }
+export const EphemeralStorageQuantity = z.string()
+  .regex(memoryQuantityPattern, "Include a storage unit, e.g. 512Mi or 20Gi")
+  .refine(value => parseFloat(value) > 0, "Ephemeral storage must be positive")
+
+export { ephemeralStorageRequestExceedsLimit, memoryRequestExceedsLimit }
 
 const BlueprintResourcesSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
@@ -29,6 +33,8 @@ const BlueprintResourcesSchema = z.record(
     cpuRequest: CpuQuantity.optional(),
     memory: MemoryLimit.optional(),
     memoryRequest: MemoryLimit.optional(),
+    ephemeralStorageRequest: EphemeralStorageQuantity.optional(),
+    ephemeralStorageLimit: EphemeralStorageQuantity.optional(),
   }).strict(),
 ).superRefine((overrides, ctx) => {
   for (const blueprint of DEFAULT_BLUEPRINTS) {
@@ -192,6 +198,8 @@ const ConfigSchema = z.object({
   }, "MOYAI_A2A_ADVERTISED_BASE_URL must be an HTTP or HTTPS URL without credentials, query or fragment.")
     .optional(),
 
+  /** OAuth callbacks MCP clients may use, besides loopback addresses and the AI gateway's own. */
+
   // Durable object storage (S3-compatible)
   s3Bucket: z.string().optional(),
   s3Region: z.string().default("us-west-1"),
@@ -223,6 +231,9 @@ const ConfigSchema = z.object({
 
   // Workload identity: per-session OIDC tokens for cloud federation (AWS STS, GCP WIF, Vault).
   workloadIdentity: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
+
+  // The spoken Moyai voice, handed to every runner. See docs/spoken-voice.md.
+  voiceEnv: z.record(z.string()).default({}),
 
   // OpenTelemetry
   otelEndpoint: z.string().optional(),
@@ -346,6 +357,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     sessionSecret: env.MOYAI_SESSION_SECRET,
     ssoSeed: env.MOYAI_AUTH_MODE === "accounts" ? ssoSeed(env) : undefined,
     workloadIdentity: env.MOYAI_WORKLOAD_IDENTITY?.trim().toLowerCase() || undefined,
+    voiceEnv: Object.fromEntries(["MOYAI_VOICE_MODEL", "MOYAI_VOICE", "MOYAI_VOICE_STYLE"]
+      .flatMap(name => env[name]?.trim() ? [[name, env[name].trim()]] : [])),
     otelEndpoint: env.OTEL_EXPORTER_OTLP_ENDPOINT,
     otelServiceName: env.OTEL_SERVICE_NAME,
     staticDir: env.MOYAI_STATIC_DIR,

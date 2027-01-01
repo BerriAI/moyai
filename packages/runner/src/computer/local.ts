@@ -14,7 +14,7 @@ import { LauncherComputerLease, MacComputer, type ComputerLease, type NativeComp
 
 const permissionHelp = "Allow Open Computer Use in macOS System Settings → Privacy & Security → Accessibility and Screen Recording. " +
   "Open Moyai’s Computer panel and choose Set up computer access, then Check access. " +
-  "In a terminal, run npm run moyai -- --computer-setup from your checkout, or npx @berriai/moyai --computer-setup if installed from npm."
+  "In a terminal, run npm run moyai -- --computer-setup from your checkout, or moyai --computer-setup if you installed it."
 const text = (message: string): CallToolResult => ({ content: [{ type: "text", text: message }] })
 const failure = (message: string): CallToolResult => ({ ...text(message), isError: true })
 

@@ -11,6 +11,7 @@ import type { Store } from "../db/store.js"
 import { imageType } from "../image-type.js"
 import { validPublicationAccess } from "../runtime/delegation-access.js"
 import { getRequestUser } from "../auth/auth.js"
+import { stripTrailingSlashes } from "../gateway/url.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 
 const maxEncodedBytes = 4 * Math.ceil(MAX_ARTIFACT_BYTES / 3)
@@ -111,7 +112,10 @@ export function registerPublications(app: FastifyInstance, config: AppConfig, st
     file.body.destroy()
     if (!await stillLive(session)) return reply.code(409).send()
     await orchestrator.publishWorkspaceItem(run, "artifact_published", artifact)
-    return reply.code(201).send({ id })
+    // The link the agent hands to a reader who is not looking at the side panel, such as one in Slack.
+    // It opens the session with this file's tab, and the session routes check who may open it.
+    const url = `${stripTrailingSlashes(config.publicUrl)}/sessions/${encodeURIComponent(session.id)}#${new URLSearchParams({ panel: `artifact:${id}` })}`
+    return reply.code(201).send({ id, url })
   })
 
   // send_file streams a JSON prefix, then the raw file bytes: no base64, and nothing buffered whole.

@@ -45,6 +45,11 @@
 .connection-row > svg { flex-shrink: 0; }
 .connection-copy { display: grid; flex: 1; min-width: 0; }
 .connection-copy strong { font-size: 15px; font-weight: 550; }
+.mcp-connection-details { margin-top: 6px; font-size: 13px; }
+.mcp-connection-details summary { width: fit-content; cursor: pointer; }
+.mcp-connection-details dl { margin: 8px 0 0; }
+.mcp-connection-details dt { margin-top: 8px; color: var(--ui-muted); }
+.mcp-connection-details dd { margin: 2px 0 0; overflow-wrap: anywhere; user-select: all; }
 .connection-action { display: flex; align-items: center; gap: 4px; color: var(--ui-muted); font-size: 13px; }
 .onepassword-connection { display: grid; gap: 28px; max-width: 680px; }
 .onepassword-hero { display: flex; align-items: flex-start; gap: 16px; }
@@ -137,6 +142,8 @@
   display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
   background: var(--ui-secondary); color: var(--ui-muted); font-size: 12px; font-weight: 500;
 }
+/* Beats the shared row paragraph size, as the inline style it replaces did. */
+.management-row-copy p.execution-facts { font-size: 12px; }
 .execution-badge-override {
   background: color-mix(in srgb, var(--ui-accent) 14%, transparent);
   color: var(--ui-accent);

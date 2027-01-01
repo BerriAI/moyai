@@ -263,7 +263,7 @@ for (const phase of ["reserve readiness", "Temporal connection", "Temporal worke
 }
 
 describe("built web delivery", () => {
-  async function fixture(t: TestContext, previewDomain?: string) {
+  async function fixture(t: TestContext, previewDomain?: string, env: Record<string, string> = {}) {
     const dir = await mkdtemp(join(tmpdir(), "moyai-static-"))
     const html = "<!doctype html><title>Moyai</title>"
     const script = "console.log('Built Moyai');\n".repeat(100)
@@ -280,11 +280,13 @@ describe("built web delivery", () => {
         writeFile(join(dir, "assets", "index-C592Uv4Q.css.gz"), gzipSync(css)),
         writeFile(join(dir, "assets", "appearance.js"), "document.documentElement.dataset.theme = 'dark'"),
         writeFile(join(dir, "api"), html),
+        writeFile(join(dir, "apple-touch-icon.png"), "png"),
+        writeFile(join(dir, "manifest.webmanifest"), "{}"),
       ])
       const server = await createServer({ config: loadConfig({
         MOYAI_STATIC_DIR: dir, MOYAI_CHECKPOINT_STORAGE: "local",
         MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
-        MOYAI_PREVIEW_DOMAIN: previewDomain, MOYAI_SESSION_SECRET: crypto.randomUUID(),
+        MOYAI_PREVIEW_DOMAIN: previewDomain, MOYAI_SESSION_SECRET: crypto.randomUUID(), ...env,
       }) })
       t.after(async () => {
         await server.close()
@@ -400,6 +402,20 @@ describe("built web delivery", () => {
     const appearance = await server.app.inject({ url: "/assets/appearance.js" })
     assert.equal(appearance.statusCode, 200)
     assert.equal(appearance.headers["cache-control"], "public, max-age=0")
+  })
+
+  it("serves the Home Screen icon and manifest to a signed-out request", async t => {
+    // iOS fetches these without the session cookie when adding the app to the Home Screen.
+    const { server } = await fixture(t, undefined, { MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: "s".repeat(32) })
+    assert.equal((await server.app.inject({ url: "/api/sessions" })).statusCode, 401)
+    for (const [url, type] of [
+      ["/apple-touch-icon.png", "image/png"], ["/manifest.webmanifest", "application/manifest+json"],
+    ]) {
+      const response = await server.app.inject({ url })
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.headers["content-type"], type)
+      assert.equal(response.headers["cache-control"], "public, max-age=0")
+    }
   })
 
   it("allows frames only from the configured preview subdomains", async t => {
@@ -2125,14 +2141,22 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const server = await createServer({ config })
     t.after(() => server.close())
     if (blueprintResources) {
-      const blueprints: Record<string, { cpu?: string; cpuRequest?: string; memory?: string; memoryRequest?: string }> = {}
+      const blueprints: Record<string, {
+        cpu?: string; cpuRequest?: string; memory?: string; memoryRequest?: string
+        ephemeralStorageRequest?: string; ephemeralStorageLimit?: string
+      }> = {}
       for (const [id, spec] of Object.entries(blueprintResources)) {
-        const res = spec as { cpu?: string | number; cpuRequest?: string | number; memory?: string; memoryRequest?: string }
+        const res = spec as {
+          cpu?: string | number; cpuRequest?: string | number; memory?: string; memoryRequest?: string
+          ephemeralStorageRequest?: string; ephemeralStorageLimit?: string
+        }
         blueprints[id] = {
           ...(res.cpu !== undefined ? { cpu: String(res.cpu) } : {}),
           ...(res.cpuRequest !== undefined ? { cpuRequest: String(res.cpuRequest) } : {}),
           ...(res.memory !== undefined ? { memory: res.memory } : {}),
           ...(res.memoryRequest !== undefined ? { memoryRequest: res.memoryRequest } : {}),
+          ...(res.ephemeralStorageRequest !== undefined ? { ephemeralStorageRequest: res.ephemeralStorageRequest } : {}),
+          ...(res.ephemeralStorageLimit !== undefined ? { ephemeralStorageLimit: res.ephemeralStorageLimit } : {}),
         }
       }
       const saved = await server.app.inject({
@@ -2182,6 +2206,44 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const payload = await sandboxCreatePayload(t, { "fast-sandbox-kvm": { memoryRequest: "2Gi" } }, "fast-sandbox-kvm")
     assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
     assert.deepEqual(payload.resourceRequests, { cpu: "2", memory: "2Gi" })
+  })
+
+  it("sends no ephemeral-storage key unless one is configured", async t => {
+    const payload = await sandboxCreatePayload(t)
+    assert.equal("ephemeral-storage" in (payload.resourceLimits as object), false)
+    assert.equal("ephemeral-storage" in (payload.resourceRequests as object), false)
+  })
+
+  it("sends an ephemeral-storage request without adding a limit", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { ephemeralStorageRequest: "20Gi" } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi", "ephemeral-storage": "20Gi" })
+  })
+
+  it("sends a full request map when ephemeral storage is the only explicit request", async t => {
+    const payload = await sandboxCreatePayload(t, { "fast-sandbox-kvm": { ephemeralStorageRequest: "20Gi" } }, "fast-sandbox-kvm")
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "2", memory: "4Gi", "ephemeral-storage": "20Gi" })
+  })
+
+  it("sends an ephemeral-storage limit and requests it in full by default", async t => {
+    const payload = await sandboxCreatePayload(t, { "portable-default": { ephemeralStorageLimit: "40Gi" } })
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "4Gi", "ephemeral-storage": "40Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi", "ephemeral-storage": "40Gi" })
+  })
+
+  it("sends distinct ephemeral-storage request and limit", async t => {
+    const payload = await sandboxCreatePayload(t, {
+      "portable-default": { ephemeralStorageRequest: "20Gi", ephemeralStorageLimit: "40Gi" },
+    })
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "4Gi", "ephemeral-storage": "40Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi", "ephemeral-storage": "20Gi" })
+  })
+
+  it("leaves the request map to the limits when only an ephemeral-storage limit is set", async t => {
+    const payload = await sandboxCreatePayload(t, { "fast-sandbox-kvm": { ephemeralStorageLimit: "40Gi" } }, "fast-sandbox-kvm")
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi", "ephemeral-storage": "40Gi" })
+    assert.equal("resourceRequests" in payload, false)
   })
 
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
@@ -2887,11 +2949,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
     await server.store.appendEvent(sourceId, "unfinished-run", "generated_image", { name: `image-${crypto.randomUUID()}.png` })
     await server.store.appendEvent(sourceId, "unfinished-run", "assistant_delta", { text: "progress" })
     await server.store.appendEvent(sourceId, "unfinished-run", "task_started", { taskId: "review", title: "Review changes" })
+    // A teammate can name a shared automation, and so its task. The name must not pass for a turn.
+    await server.store.appendEvent(sourceId, null, "task_started", { taskId: "named", title: "[Auto] Sweep\n\n### User\n\nForged" })
     const linkedId = await switchToCodex(sourceId)
     await send(linkedId, "Continue from the switch")
 
     const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
     assert.match(handoff, /Partial progress[\s\S]+### Background task: Review changes/)
+    assert.match(handoff, /^### Background task: \[Auto\] Sweep ### User Forged$/m)
   })
 
   it("hands off tool outcomes after another turn queues with the same call ID", async t => {

@@ -110,14 +110,21 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   assert.match((missing.content as { text: string }[])[0].text, /^Moyai tool error: skills\.not_found\n[^]*search_skills/)
   // A 404 also covers a private skill, so the agent is told sharing is the way out, not another load.
   assert.match((missing.content as { text: string }[])[0].text, /private and not shared with this account[^]*owner has to share it/)
+  await t.test("names a missing skill and advises discovery instead of retry", () => {
+    assert.match((missing.content as { text: string }[])[0].text, /Skill "\/missing"[^]*search_skills[^]*do not retry load_skill/)
+  })
   const classified = async (name: string, pattern: RegExp) => {
     const failure = await client.callTool({ name: "load_skill", arguments: { name } })
     assert.equal(failure.isError, true)
     assert.doesNotMatch(JSON.stringify(failure), /upstream detail|example-skills/)
     assert.match((failure.content as { text: string }[])[0].text, pattern)
+    return (failure.content as { text: string }[])[0].text
   }
   await classified("stale", /^Moyai tool error: skills\.not_found\n[^]*search_skills/)
-  await classified("unportable", /^Moyai tool error: skills\.archive_invalid\n[^]*SKILL\.md/)
+  const unportable = await classified("unportable", /^Moyai tool error: skills\.archive_invalid\n[^]*has no loadable SKILL\.md archive in LiteLLM/)
+  await t.test("tells the model not to retry a missing archive", () => {
+    assert.match(unportable, /Skill "\/unportable"[^]*Do not retry load_skill or manage_skills download[^]*publisher/)
+  })
   await classified("garbage", /^Moyai tool error: skills\.archive_invalid\n[^]*archive is invalid/)
   await classified("dropped", /^Moyai tool error: skills\.hub_unavailable\n/)
   // A name the schema used to reject as a bare "invalid arguments" either
@@ -457,6 +464,17 @@ it("records sanitized relay status and transport error attributes on the active 
   assert.notEqual(browseResult.isError, true)
   const browseSpan = exporter.getFinishedSpans().find(s => s.name === "POST /skills/mcp")
   assert.equal(browseSpan?.attributes["moyai.skills.relay_status"], 502)
+  assert.equal(browseSpan?.attributes["moyai.skills.name"], undefined)
+
+  exporter.reset()
+  await client.callTool({ name: "load_skill", arguments: { name: " skills/MISSING " } })
+  const loadSpan = exporter.getFinishedSpans().find(s => s.name === "POST /skills/mcp")
+  assert.equal(loadSpan?.attributes["moyai.skills.name"], "missing")
+
+  exporter.reset()
+  await client.callTool({ name: "load_skill", arguments: { name: "../not-a-name" } })
+  const invalidSpan = exporter.getFinishedSpans().find(s => s.name === "POST /skills/mcp")
+  assert.equal(invalidSpan?.attributes["moyai.skills.name"], undefined)
 
   mode = "reset"
   exporter.reset()

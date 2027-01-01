@@ -6,13 +6,17 @@ import {
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { Initials, MoyaiBrand, SidebarLogo } from "../brand"
+import { MoyaiBrand, SidebarLogo } from "../brand"
 import { api } from "../v2-api"
+import { AccountAvatar } from "./AccountAvatar"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
+import { setSidebarOpen } from "../sidebarOpenState"
+import { useSidebarScroll } from "../sidebarScrollState"
 import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, personalSessions, SessionHistory, sessionBotId, workingFamilies, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
+import { usePhone } from "../phone"
 import { BotSidebar } from "./BotsPanel"
 import { botState } from "./botWorkState"
 import { SlackSessions } from "./SlackThread"
@@ -22,10 +26,10 @@ import "./sidebar.css"
 
 /* Holds the shared minute clock while the pointer is over the list, so rows don't relabel or regroup mid-click.
    The hold lives with the list itself: swapping the list out (bot pane, collapse) releases it even without a leave event. */
-function SessionList({ children }: { children: React.ReactNode }) {
+function SessionList({ scrollKey, children }: { scrollKey?: string; children: React.ReactNode }) {
   const release = React.useRef<(() => void) | null>(null)
   React.useEffect(() => () => { release.current?.(); release.current = null }, [])
-  return <div className="session-list"
+  return <div className="session-list" ref={useSidebarScroll(scrollKey)}
     onPointerEnter={() => { release.current ??= holdClock() }}
     onPointerLeave={() => { release.current?.(); release.current = null }}>
     {children}
@@ -94,7 +98,7 @@ function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onO
     {failed && <p role="alert">Couldn’t sign out. Try again.</p>}
     <DropdownMenu.Root>
       <DropdownMenu.Trigger className="account-menu" aria-label={`Account, ${account.name}`}>
-        <Initials name={account.name} />
+        <AccountAvatar name={account.name} />
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content className="menu account-actions" side="top" sideOffset={6} align="start" collisionPadding={10}>
@@ -211,6 +215,7 @@ export function Sidebar({
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
   const mobileScroll = React.useRef<HTMLDivElement>(null)
+  const phone = usePhone()
   const [paneWidth, setPaneWidth] = React.useState(savedPaneWidth)
   const slack = React.useContext(SlackSessions)
   const [action, setAction] = React.useState<OrganizationAction>()
@@ -240,12 +245,21 @@ export function Sidebar({
   const [wasOpen, setWasOpen] = React.useState(mobileOpen)
   // Running work can be pinned or in a closed project, so its link lists just those sessions.
   const [onlyWorking, setOnlyWorking] = React.useState(false)
+  // An opening that asks for a group goes to that group and not to the place the menu was left at.
+  const [atGroup, setAtGroup] = React.useState(false)
   if (mobileOpen !== wasOpen) {
     setWasOpen(mobileOpen)
+    setAtGroup(mobileOpen && Boolean(mobileGroup))
     setOnlyWorking(mobileOpen && mobileGroup === "Working")
     if (mobileOpen && mobileGroup) { setSearch(""); filter?.onClear() }
   }
   const running = onlyWorking && !term ? workingFamilies(rows).flat() : undefined
+  // A Home link asks for a group by name, so it opens even if it was closed by hand earlier.
+  // The working link lists running work that is pinned under Pinned, so that opens with it.
+  React.useEffect(() => {
+    if (!mobileOpen || !mobileGroup) return
+    for (const label of mobileGroup === "Working" ? ["Working", "Pinned"] : [mobileGroup]) setSidebarOpen(`group:${label}`, true)
+  }, [mobileOpen, mobileGroup])
 
   function open(id: string | null) {
     setSearch("")
@@ -281,6 +295,18 @@ export function Sidebar({
 
   const selected = sessions.find(item => item.id === activeSessionId)
   const botChat = activeTab === "sessions" ? botSession(selected, personal) : null
+  // On a phone the whole menu scrolls as one. It comes back where it was left, unless this opening asks for a group.
+  // Search results (sessions or bots) and the running-only list are other lists, so they neither move that place nor start from it.
+  const [botSearching, setBotSearching] = React.useState(false)
+  // The group has been shown by the time a search starts, so clearing that search returns to where the menu was before it.
+  // The running-only list never had a place of its own, so a search over it leaves Show all where it is.
+  if (atGroup && !onlyWorking && (term || botSearching)) setAtGroup(false)
+  const rememberMobileScroll = useSidebarScroll(term || onlyWorking || botSearching ? undefined : botChat ? "menu:bots" : "menu", !atGroup)
+  const mobileScrollRef = React.useCallback((node: HTMLDivElement | null) => {
+    mobileScroll.current = node
+    const forget = rememberMobileScroll(node)
+    return () => { mobileScroll.current = null; forget?.() }
+  }, [rememberMobileScroll])
   const botId = botChat ? sessionBotId(botChat, sessions) : undefined
   const botRows = historyRows(botSessions(botId, sessions), slack).map(row => ({ ...row, title: row.title.replace(/^\[Auto\] /, "") })).sort((a, b) => b.session.lastActiveAt.localeCompare(a.session.lastActiveAt))
   const openRow = botRows.findIndex(row => row.session.id === activeSessionId)
@@ -306,7 +332,7 @@ export function Sidebar({
   </div>
   const sessionList = <>
     {folderError && <p role="alert">{folderError}</p>}
-    <SessionList>
+    <SessionList scrollKey={phone || term ? undefined : "sessions"}>
       {running && <p role="status">{running.length ? "Showing running sessions." : "Nothing is running now."}{" "}
         <button className="session-filter-clear" onClick={() => setOnlyWorking(false)}>Show all</button></p>}
       {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
@@ -329,15 +355,16 @@ export function Sidebar({
   </>
   const shownBotRows = allBotSessions ? botRows : botRows.slice(0, Math.max(botSessionsShown, openRow + 1))
   const botPane = botChat && <BotSidebar botId={botId} inChat={botChat.isBotChat === true} sessions={sessions} accountId={account?.id}
-    toolsEnabled={account?.skillsEnabled} onOpenSession={onOpenBotSession}>
-    {!botRows.length ? <p role="status">None yet. Work this bot starts shows up here.</p> : <SessionList>
+    toolsEnabled={account?.skillsEnabled} onOpenSession={onOpenBotSession} onSearching={setBotSearching}>
+    {!botRows.length ? <p role="status">None yet. Work this bot starts shows up here.</p> : <SessionList scrollKey={phone ? undefined : `bot:${botId}`}>
       <SessionHistory flat unlabeled folders={folders} rows={shownBotRows} selected={activeSessionId} onAction={setAction} onOpen={open} onDelete={setDeleting}
         onTogglePin={session => void onTogglePinSession(session)} onAcknowledge={sessions => void onAcknowledgeSessions(sessions)}
         onToggleDefault={folder => void toggleDefaultFolder(folder)} />
       {shownBotRows.length < botRows.length && <button className="session-filter-clear" onClick={() => setAllBotSessions(true)}>Show all {botRows.length}</button>}
     </SessionList>}
   </BotSidebar>
-  const dialogs = <>
+  // Keyed, so a dialog that is open keeps what was typed in it when the window crosses between phone and desktop width.
+  const dialogs = <React.Fragment key="dialogs">
     {activeAction?.kind === "Sync with Slack"
       ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
         onSetup={workspace => { clearAction(); onOpenSlackConnection(workspace) }} />
@@ -350,7 +377,7 @@ export function Sidebar({
       </>}>
       <p>“{activeDeleting?.title}” will be removed from your sessions.</p>
     </ManagementDialog>
-  </>
+  </React.Fragment>
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
       <div className="sidebar-rail">
@@ -398,6 +425,8 @@ export function Sidebar({
     {dialogs}
   </>
 
+  // The closed menu shows nothing on a phone, so it must not keep every session drawn behind the page.
+  if (phone && !mobileOpen) return <aside className="sidebar" aria-label="Sidebar"><>{dialogs}</></aside>
   if (mobileOpen) return <Dialog.Root open onOpenChange={open => { if (!open) onCloseMobile() }}>
     <Dialog.Portal>
       <Dialog.Overlay className="sidebar-scrim" />
@@ -413,7 +442,7 @@ export function Sidebar({
         onEscapeKeyDown={event => { if (search) { event.preventDefault(); setSearch("") } }}>
         <Dialog.Title className="sr-only">Navigation</Dialog.Title>
         <div className="mobile-sidebar-head"><SidebarLogo expanded onToggle={onCloseMobile} /></div>
-        <div className="mobile-sidebar-scroll" tabIndex={-1} ref={mobileScroll}>
+        <div className="mobile-sidebar-scroll" tabIndex={-1} ref={mobileScrollRef}>
           {!botChat && searchRow}
           {!term && <nav aria-label="Main navigation" className="mobile-places">
             {place("New session", SquarePen, activeTab === "sessions" && !activeSessionId, () => open(null))}

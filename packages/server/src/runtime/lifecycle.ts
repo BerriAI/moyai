@@ -8,7 +8,6 @@ import { Agent } from "undici"
 import { adminMcpSession } from "../credentials/gateway.js"
 import { CredentialBroker } from "../credentials/broker.js"
 import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
-import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
 import {
   CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED,
   CHECKPOINT_UPLOAD_MARGIN_MS,
@@ -63,7 +62,7 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import { gatewayDefaultModel, localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
-import { memoryRequestExceedsLimit, type AppConfig } from "../config.js"
+import { ephemeralStorageRequestExceedsLimit, memoryRequestExceedsLimit, type AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -80,16 +79,18 @@ import { GitHubAccess, GitHubAccessError, GitHubToolGuidanceError, localHandoffI
 import { findDirectoryUser } from "../auth/accounts.js"
 import { proxyTeamId } from "../auth/auth.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
-import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
+import { SecretBox, workspaceDirection, workspaceInputs, type AuthoredMessage } from "../workspace/messages.js"
+import { workspaceReply } from "../workspace/reply.js"
+import type { TurnActor, WorkspaceTools } from "../workspace/tools.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, ownerTools, sessionKeepsAccess, wakeKeepsAccess, type SessionWake } from "./session-wakes.js"
 import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
 import { configuredProviders } from "../git-providers/index.js"
 import { GitRouter } from "../git-providers/router.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
-import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, runReportsToParent, sameChildSettings, taskError, ownerFollowupKey, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, runReportsToParent, sameChildSettings, taskError, ownerFollowupKey, taskFollowupPrefix, taskKey, titleLine, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
-import { knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt } from "../routes/knowledge.js"
+import { knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt, knowledgeUnavailablePrompt } from "../routes/knowledge.js"
 import { readKnowledgeSkips, responsePreferencePrompt } from "../response-preferences.js"
 import { learnsFromTurn, voicePrompt } from "./voice.js"
 import { BotPolicy } from "./bot-policy.js"
@@ -125,12 +126,6 @@ interface NewSession extends HarnessSubject {
   conversation?: { key: string; loginRevision?: string; openingMessageId?: string }
 }
 
-export interface AuthoredMessage {
-  text: string
-  source: Record<string, string>
-  files?: { id: string; name?: string }[]
-}
-
 /** Shared sessions in one sidebar. Each one costs an access check. */
 export const PARTICIPATED_LIMIT = 50
 
@@ -144,6 +139,8 @@ interface TurnInput {
   taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean; agentStarted?: boolean; automationId?: string }
   /** Started by a schedule its owner set, never by a webhook or event (githubPrincipal). */
   ownerSchedule?: boolean
+  /** Whether someone other than its owner wrote the automation's work (BotPolicy.lentOut). */
+  othersWork?: boolean
   /** A turn a parent session started in its plain child reports its result back to that parent. */
   reportToParent?: { parentRunId: string | null; ownerTurn?: boolean }
   followup?: boolean
@@ -254,6 +251,24 @@ function classifyTerminalFailure(text: string): TerminalFailureReason {
   if (text.startsWith("The sandbox restarted")) return "sandbox_restarted"
   if (acpSetupTimeoutAdapter(text)) return "acp_setup_timeout"
   return "unknown"
+}
+
+const turnTimedOut = "The turn activity timed out. Review the workspace and any external actions before retrying."
+const restartedWithCheckpoint = "The sandbox restarted. Workspace changes since the last checkpoint were lost; the workspace will be restored from that checkpoint."
+const restartedWithoutCheckpoint = "The sandbox restarted before a checkpoint was saved. The workspace was lost."
+const platformFailures = new Set([
+  unavailable, sandboxReclaimed, admissionUnavailable, turnTimedOut, restartedWithCheckpoint, restartedWithoutCheckpoint,
+])
+// The memory limit is the only variable part of a message Moyai words, and it is a Kubernetes quantity.
+const outOfMemory = /^Sandbox ran out of memory(?: \((?:[\w.]+ limit|configured limit: [\w.]+)\))?; the process was killed\.$/
+
+/**
+ * A run's failure text when Moyai worded all of it. Harness and provider errors can quote private
+ * request detail and can start like a platform message, so only a complete match is safe to
+ * repeat outside the session.
+ */
+export function platformFailure(text: string | null | undefined): string | undefined {
+  return text && (platformFailures.has(text) || outOfMemory.test(text)) ? text : undefined
 }
 
 function isDeletedSandbox(error: unknown): boolean {
@@ -519,7 +534,7 @@ export class SessionOrchestrator {
   readonly pullRequestEvents: PullRequestEvents
   /** Repository-keyed git provider calls (GitHub, plus any other configured provider). */
   readonly git: GitRouter
-  /** Set by the Slack integration to mark merged PRs in their session's thread. */
+  /** Set by a chat surface to mark merged PRs in their session's conversation. */
   onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
@@ -563,6 +578,8 @@ export class SessionOrchestrator {
       const resources = config.blueprintResources?.[blueprint.id]
       const memoryLimit = resources?.memory ?? blueprint.memoryLimit
       const memoryRequest = resources?.memoryRequest ?? blueprint.memoryRequest
+      const ephemeralStorageLimit = resources?.ephemeralStorageLimit ?? blueprint.ephemeralStorageLimit
+      const ephemeralStorageRequest = resources?.ephemeralStorageRequest ?? blueprint.ephemeralStorageRequest
       this.blueprints.set(blueprint.id, {
         ...blueprint,
         cpuLimit: resources?.cpu ?? blueprint.cpuLimit,
@@ -572,6 +589,11 @@ export class SessionOrchestrator {
         memoryRequest: memoryRequest !== undefined && memoryRequestExceedsLimit(memoryRequest, memoryLimit)
           ? memoryLimit
           : memoryRequest,
+        ephemeralStorageLimit,
+        ephemeralStorageRequest: ephemeralStorageRequest !== undefined && ephemeralStorageLimit !== undefined
+          && ephemeralStorageRequestExceedsLimit(ephemeralStorageRequest, ephemeralStorageLimit)
+          ? ephemeralStorageLimit
+          : ephemeralStorageRequest,
       })
     }
     this.bus.setMaxListeners(500)
@@ -597,7 +619,7 @@ export class SessionOrchestrator {
 
   getHarness(id: string): HarnessEntry {
     const h = this.harnesses.get(id)
-    if (!h) throw new Error(`Unknown harness '${id}'`)
+    if (!h) throw Object.assign(new Error(`Unknown harness '${id}'`), { statusCode: 400 })
     return h
   }
 
@@ -1247,7 +1269,7 @@ export class SessionOrchestrator {
       const sessionDraft = previous ?? {
         ...this.newSession(await this.resolveNewSession({
           userId, teamId, parentSessionId, botId: bot?.id, automationId: automation?.id,
-          title: automation ? `[Auto] ${automation.name}` : `${bot?.name}: ${summary}`,
+          title: automation ? `[Auto] ${titleLine(automation.name)}` : `${bot?.name}: ${summary}`,
           // Standalone work follows the bot's setting now, not the chat its result goes to.
           ...(!input.parentSessionId && bot && { incognito: bot.incognito ?? false }),
           harnessId: bot?.harnessId ?? automation?.harnessId,
@@ -1285,6 +1307,7 @@ export class SessionOrchestrator {
         interactive, background, loginRevision: interactive || delegateMcp ? account?.revision : undefined,
         initiator,
         ownerSchedule: automation?.triggerType === "cron",
+        othersWork: automation ? !!automation.editedBy : await BotPolicy.beganWithOthersWork(store, session) || undefined,
         mentions: input.mentions,
         ...(input.parentSessionId && { taskOrigin: {
           ...(delegateMcp && { delegateMcp: true }),
@@ -1416,6 +1439,7 @@ export class SessionOrchestrator {
         ...(params.followup && interactive && { interactive: true }),
         ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
         ...(params.ownerSchedule && { ownerSchedule: true }),
+        ...(params.othersWork !== undefined && { othersWork: params.othersWork }),
         ...(params.reportToParent && { reportToParent: params.reportToParent }),
         ...(params.mentions && { mentions: params.mentions }),
         ...(uploads && { uploads }),
@@ -1636,8 +1660,8 @@ export class SessionOrchestrator {
         await tx.updateSession(session.id, lostWorkspace(currentSession, timedOut ? undefined : sandboxReleasedMessage(currentSession)))
         await this.record(tx, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
       }
-      const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
-      await finish(current, timedOut ? "failed" : "interrupted", `${reason}. Review the workspace and any external actions before retrying.`,
+      await finish(current, timedOut ? "failed" : "interrupted",
+        timedOut ? turnTimedOut : "The turn activity was cancelled. Review the workspace and any external actions before retrying.",
         { submitted, ...(timedOut && { failureReason: "turn_timeout" as const }) })
     })
   }
@@ -1849,8 +1873,9 @@ export class SessionOrchestrator {
     const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown; checkoutMismatch?: unknown } | null
     if (response.ok) return body
     const message = typeof body?.error === "string" ? body.error : "Could not read the session workspace."
-    if (path === "/git/push" && response.status === 413 && body?.reason === "request_body_limit") {
-      throw new GitHubAccessError(message, 413, body.reason)
+    if (path === "/git/push" && ((response.status === 413 && body?.reason === "request_body_limit")
+      || (response.status === 422 && body?.reason === "missing_objects"))) {
+      throw new GitHubAccessError(message, response.status, body.reason)
     }
     if (onPushConflict && (path === "/git/push" || path === "/git/rebase") && response.status === 409) {
       const reason = RunnerGitPushConflictReason.safeParse(body?.reason)
@@ -2312,9 +2337,8 @@ export class SessionOrchestrator {
     return this.runtime().blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
   }
 
-  // Early tool-first progress belongs to turns a person is watching: the web
-  // composer, or a chat conversation that streams messages (Slack and other
-  // agentchat DMs and threads). Wakes and task follow-ups stay silent.
+  // Early tool-first progress belongs to turns a person is watching: the web composer, or a chat
+  // conversation that streams messages (agentchat DMs and threads). Wakes and task follow-ups stay silent.
   private turnProgressDeadline(run: Run, reply: { streamMessages?: boolean } | undefined) {
     return (run.initiatorSource === "web" || reply?.streamMessages)
       && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
@@ -2376,7 +2400,7 @@ export class SessionOrchestrator {
     // turnContext completes; run them concurrently to cut wall-clock time.
     // Workspace turns carry a revocable identity. A private chat has its own
     // authenticated actor and can always continue without an optional connector.
-    const [workspace, granted, handoff, knowledge, preferences, memories] = await Promise.all([
+    const [workspace, granted, handoff, knowledgeLookup, preferences, memories] = await Promise.all([
       withPreSubmitSpan("build_request.slack_auth", () =>
         withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () =>
           session.unpersonalized ? undefined : this.credentials.slack.forTurn(session, run, actor, source))),
@@ -2403,6 +2427,7 @@ export class SessionOrchestrator {
       withPreSubmitSpan("build_request.knowledge_files", () =>
         knowledgeFiles(this.store, this.gateway, session, personalSender, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined)),
     ])
+    const knowledge = knowledgeLookup && "token" in knowledgeLookup ? knowledgeLookup : undefined
     const usable = policy ? policy.withholdUnusable(granted) : granted
     const access = session.unpersonalized ? { ...usable, gatewayMcpToken: undefined, skills: undefined } : usable
     const manual = Array.isArray(policy?.mcpSelection) ? policy.mcpSelection : undefined
@@ -2441,11 +2466,11 @@ export class SessionOrchestrator {
       ? (tools.length <= 2048 ? `The bot's current LiteLLM MCP tools are ${tools}. ` : "")
         + "For connector requests, look up the selected tool with ToolSearch when available."
       : undefined
-    const reply = this.credentials.slack.reply(source)
+    const reply = workspaceReply(source)
     const progressDeadline = this.turnProgressDeadline(run, reply)
     const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
-    // The automation's owner-authored condition gates only the admitted task
+    // The automation's condition gates only the admitted task
     // turn: a later wake or follow-up must not re-run it.
     let conditionScript: string | undefined
     if (automation && session.automationId && session.taskKey === run.operationKey) {
@@ -2453,6 +2478,14 @@ export class SessionOrchestrator {
       // Deleted while its task waited for a sandbox: its condition is gone, so
       // the run must not start ungated.
       if (!current) throw new Error("Automation is unavailable")
+      // It changed hands while this run waited. The condition may now be the new
+      // person's script, which must not run in the workspace of the previous one.
+      if (current.ownerId !== run.initiatorUserId) throw new Error("This automation now runs as someone else, so this run was stopped.")
+      // Nor may someone else's script run in the workspace of the owner's own work, or
+      // the script they removed stop holding it back.
+      if (current.editedBy && (await this.store.turnStart(sessionId, run.id))?.othersWork !== true) {
+        throw new Error("Someone else changed this automation while the run waited, so it was stopped.")
+      }
       conditionScript = current.conditionScript ?? undefined
     }
     let admissionScope = admission.scope
@@ -2574,6 +2607,8 @@ export class SessionOrchestrator {
       ? `This turn started automatically, without the owner's access. It has no ${ownerTools(session)}`
         + (gatewayMcpToken || session.unpersonalized ? "" : ", and no LiteLLM connectors") + ". They are withheld on purpose. This is not an outage, so don't search for them or retry. "
         + "Do what you can without them. If the task needs one, report that even on a quiet check: say once what you could not do, and that a message from the owner in this session restores access."
+      : policy?.lentOut && !automation && run.initiatorUserId === session.userId
+      ? "Someone else last changed the automation behind this session, so messages here run without the owner's own access: no personal secrets, GitHub account or tools. That is on purpose, not an outage, so don't retry. Suggest a new chat for work that needs them."
       : undefined
     const handoffHint = delegationPayload && handoffOnly
       ? "This turn is handoff-only for GitHub pull requests and cannot push or open a PR directly. To request approval from the original requester, call open_pull_request with asOriginalRequester: true and an explicit baseBranch."
@@ -2623,6 +2658,7 @@ export class SessionOrchestrator {
           : userId && (await readKnowledgeSkips(this.store, userId)).team
             ? "This person turned team knowledge off, so saves stay personal by default. Save to a team or organization-wide only when asked."
           : "Saves go to the person's team by default, or stay personal when they have none. Save personal or organization-wide only when asked.") : undefined,
+        knowledgeLookup && "unavailable" in knowledgeLookup ? knowledgeUnavailablePrompt : undefined,
         // Learn style and feedback only from messages a person typed.
         knowledge ? voicePrompt(Boolean(bot), (Boolean(bot) || !session.incognito) && learnsFromTurn(userId, session.taskKey, run.operationKey, agentStarted)) : undefined,
         // Only on owner-authored turns: follow-up and wake turns don't get the tool.
@@ -2871,8 +2907,7 @@ export class SessionOrchestrator {
       let firstDeltaAt: number | undefined
       // An entity still arriving may turn out blank, so it does not count as visible yet.
       const settled = (text: string) => text.replace(/&#?\w*$/, "")
-      const recoveredPrincipal = recovery?.submitted ? await runPrincipal(this.store, run) : null
-      const secrets: string[] = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.read(recoveredPrincipal)) : []
+      const secrets = recovery?.submitted ? await this.credentials.submittedSecrets(run) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
       let hasPersonalSecrets = false
       let progressDeadline: number | undefined
@@ -3130,7 +3165,7 @@ export class SessionOrchestrator {
           // dropped secret-bearing deltas, so replayed ones are recorded.
           resumedWithSecrets = secrets.length > 0
           const prompt = await this.store.turnStart(sessionId, run.id)
-          progressDeadline = this.turnProgressDeadline(run, this.credentials.slack.reply(prompt?.source ?? undefined))
+          progressDeadline = this.turnProgressDeadline(run, workspaceReply(prompt?.source ?? undefined))
         }
         return { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody }
       }
@@ -4168,6 +4203,10 @@ export class SessionOrchestrator {
   }
 
   private async enqueueWake(tx: Store, session: Session, wake: SessionWake) {
+    if (wake.goalId) {
+      const timeBox = await this.goals.timeBox(tx, session.id)
+      if (timeBox) wake = { ...wake, prompt: `${wake.prompt}\n\n${timeBox}` }
+    }
     const personal = await this.keepsOwnerAccess(tx, session)
     const scheduled = await wakeKeepsAccess(tx, session, wake)
     const continuation = wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, wake.prompt) : undefined
@@ -4314,6 +4353,10 @@ export class SessionOrchestrator {
     await this.sandboxRegistry.refreshIfStale()
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
+    // The linked session has no bot, so it would carry this work and workspace into the owner's full access.
+    if (await BotPolicy.beganWithOthersWork(this.store, source)) {
+      throw taskError(409, "Someone else wrote the work in this session, so it can’t continue with another agent. Start a new chat instead.")
+    }
     if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
       throw new SessionBusy()
     }
@@ -4547,7 +4590,7 @@ export class SessionOrchestrator {
         case "task_started":
         case "task_result":
           if (kind === "task_started" && finishedTasks.has(payload.taskId)) break
-          entries.push(`### Background task: ${String(payload.title ?? "")}\n\n${text || String(payload.status ?? "Started")}\n`)
+          entries.push(`### Background task: ${titleLine(String(payload.title ?? ""))}\n\n${text || String(payload.status ?? "Started")}\n`)
           break
         case "status":
         case "error":
@@ -4884,9 +4927,7 @@ function hasRunnerRestarted(previousBootId: Session["sandboxBootId"], activity: 
 }
 
 function sandboxRestartMessage(session: Session): string {
-  return session.latestCheckpointKey
-    ? "The sandbox restarted. Workspace changes since the last checkpoint were lost; the workspace will be restored from that checkpoint."
-    : "The sandbox restarted before a checkpoint was saved. The workspace was lost."
+  return session.latestCheckpointKey ? restartedWithCheckpoint : restartedWithoutCheckpoint
 }
 
 const failedTurnPrefix = "The previous turn stopped before it finished:"

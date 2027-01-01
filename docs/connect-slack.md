@@ -23,7 +23,7 @@ Their web messages are posted in the Slack thread under their name and handled l
 1. Open a bot you own and choose **Add to Slack**, beside **Settings**. Slack asks you to approve once, then brings you back to the chat. Your other bots in this workspace reuse that approval.
 2. Tag the bot in a channel, or DM it. To add it to a public channel without leaving Moyai, choose **In Slack → Add a channel**. To take it out of a channel, remove it in Slack.
 
-**Who can use it** in the bot's settings covers Moyai and Slack: only you, specific people, your team, or everyone in the workspace. Each person links their own Moyai account. People added in Slack before this was one setting keep their access there until you remove them, and a bot limited to **Only me** in Slack stays that way until you choose **Use this setting in Slack**.
+**Who can use it** in the bot's settings covers Moyai and Slack: only you, specific people, certain teams, or one of your organizations. Each person links their own Moyai account. People added in Slack before this was one setting keep their access there until you remove them, and a bot limited to **Only me** in Slack stays that way until you choose **Use this setting in Slack**.
 
 A person with access can DM the bot or @mention it in a channel. Replies in the same channel thread continue that member’s conversation. Other channel members can see answers posted in the thread.
 
@@ -73,6 +73,8 @@ Moyai uses the workspace app's user OAuth grant for these app configuration oper
 - `channels:join` — Join public channels the owner allows.
 - `files:read` — Confirm that a file this bot shared reached its conversation.
 - `files:write` — Share files as this bot.
+- `users:read` — Check its own audience and answer `find_user` as this bot.
+- `reactions:write` — Mark a merged pull request on the message that started its session.
 
 ### Workspace bot events
 

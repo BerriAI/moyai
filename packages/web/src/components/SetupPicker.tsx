@@ -7,6 +7,7 @@ import { matchingProfile, modelDisplay, modelsForHarness, suggestProfileName } f
 import { effortLabel, useEffort } from "./EffortSelect"
 import { HarnessLogo } from "./HarnessLogo"
 import { errorMessage } from "./ManagementUI"
+import { ModelLogo } from "./ModelLogo"
 import { ChoiceBadge, SearchOptions } from "./SearchSelect"
 import "./setup-picker.css"
 
@@ -54,7 +55,7 @@ export function SetupPicker({
   const options = React.useMemo(() => modelsForHarness(models, harnessId).map(model => {
     const { name, provider } = modelDisplay(model.id)
     return {
-      value: model.id, label: name, hint: provider, title: model.id, searchFirst: name.endsWith(" Latest"),
+      value: model.id, label: name, hint: provider, title: model.id, icon: <ModelLogo modelId={model.id} size={16} />, searchFirst: name.endsWith(" Latest"),
       badge: model.isAutoRouter ? { label: "Auto router", icon: <Route size={12} aria-hidden /> } : undefined,
     }
   }), [models, harnessId])

@@ -1,3 +1,5 @@
+import { groupsKey } from "../auth/saved-groups.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import { wakePrefix } from "../runtime/tasks.js"
 import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import assert from "node:assert/strict"
@@ -56,6 +58,11 @@ async function activeRun(store: Store, sessionId: string, id: string, initiatorS
     startedAt: new Date().toISOString(),
     finishedAt: null,
   })
+}
+
+function person(store: Store, id: string) {
+  return store.ensureUser({ id, email: `${id}@example.test`, name: id, role: "member", teamId: null, passwordHash: null,
+    disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null })
 }
 
 type ToolResult = { isError?: boolean; content: Array<{ type: string; text: string }> }
@@ -201,6 +208,7 @@ describe("control plane orchestration MCP", () => {
         assert.equal((await app.inject({ method: "POST", url: "/api/auth/setup", headers })).statusCode, 200)
         assert.equal((await app.inject({ method: "PUT", url: webhookSettings, headers, payload: { secret } })).statusCode, 200)
       }
+      await person(store, "alex")
       const session = await orchestrator.createSession({ userId: "alex" })
       const runId = "run-tool-list"
       await activeRun(store, session.id, runId)
@@ -252,7 +260,34 @@ describe("control plane orchestration MCP", () => {
     assert.equal((await app.inject({ method: "GET", url: "/api/sessions" })).statusCode, 401)
     assert.equal((await call("run-auth", "wrong", "list_sessions")).statusCode, 401)
     assert.equal((await call("run-missing", undefined, "list_sessions")).statusCode, 403)
+    // The run outlives the account, and stops acting for it.
+    assert.equal((await call("run-auth", undefined, "list_sessions")).statusCode, 403)
+    await person(store, "alex")
     assert.equal((await call("run-auth", undefined, "list_sessions")).statusCode, 200)
+    await store.updateUser("alex", { disabled: true })
+    assert.equal((await call("run-auth", undefined, "list_automations")).statusCode, 403)
+    // A scheduled run goes on without its person's credentials.
+    const scheduled = await orchestrator.createSession({ userId: "alex" })
+    await activeRun(store, scheduled.id, "run-scheduled", "automation")
+    assert.equal((await call("run-scheduled", undefined, "list_sessions")).statusCode, 200)
+    // It no longer sees what others shared with them, whether they were disabled or removed.
+    const auto = AutomationSchema.parse({ id: "auto-shared", name: "Shared", ownerId: "ana", visibility: "team", teamIds: ["alpha"], triggerType: "cron", cronExpression: "0 9 * * *",
+      prompt: "work", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() })
+    await store.upsertAutomation(auto)
+    await store.upsertAutomation({ ...auto, id: "auto-unshared", visibility: "private", sharedBy: "alex" })
+    await store.upsertAutomation({ ...auto, id: "auto-own", ownerId: "alex", visibility: "private", teamIds: [] })
+    await store.updateSession(scheduled.id, { teamId: "alpha" })
+    await store.updateUser("alex", { teamId: "alpha", disabled: false })
+    const listed = async () => parseJson((await call("run-scheduled", undefined, "list_automations")).result).automations.map((item: { id: string }) => item.id).sort()
+    await store.appendEvent(scheduled.id, "run-scheduled", "user_message", { text: "go", background: true })
+    assert.deepEqual(await listed(), ["auto-own", "auto-shared", "auto-unshared"])
+    await store.updateUser("alex", { disabled: true })
+    assert.deepEqual(await listed(), ["auto-own"])
+    const account = (await store.getUser("alex"))!
+    await store.deleteUser("alex")
+    assert.deepEqual(await listed(), ["auto-own"])
+    await store.createUser(account)
+    await store.updateUser("alex", { disabled: false })
 
     // moyai_api acts as the owner's directory account, with that account's role.
     const now = new Date().toISOString()
@@ -277,6 +312,7 @@ describe("control plane orchestration MCP", () => {
     const save = (secret: string | null) => app.inject({ method: "PUT", url: settings, headers: admin, payload: { secret } })
     const secret = randomBytes(32).toString("hex")
     const session = await orchestrator.createSession({ userId: "alex" })
+    await person(store, "alex")
     const runId = "run-dynamic-watch"
     await activeRun(store, session.id, runId)
     const run = (await store.getRun(runId))!
@@ -451,6 +487,16 @@ describe("control plane orchestration MCP", () => {
     const woken = parseJson((await call("run-parent", undefined, "read_session", { sessionId: childId })).result)
     assert.equal(woken.messages[1].automatic, undefined)
     assert.equal(woken.messages[3].automatic, true)
+    // A failed turn shows as an error row, so a parent can tell a dead child turn from a quiet one.
+    await store.appendEvent(childId, null, "user_message", { text: "Do task B" })
+    await store.appendEvent(childId, null, "error", { message: "Credit balance is too low", status: "failed" })
+    const failedTurn = parseJson((await call("run-parent", undefined, "read_session", { sessionId: childId, limit: 1 })).result)
+    assert.deepEqual(failedTurn.messages.map((m: { role: string; text: string }) => [m.role, m.text]), [["error", "Credit balance is too low"]])
+    // An error with no text is not a row, so it must not use up the page and hide the messages before it.
+    await store.appendEvent(childId, null, "error", { status: "failed" })
+    const pastEmptyError = parseJson((await call("run-parent", undefined, "read_session", { sessionId: childId, limit: 1 })).result)
+    assert.deepEqual(pastEmptyError.messages.map((m: { role: string; text: string }) => [m.role, m.text]), [["error", "Credit balance is too low"]])
+    assert.equal(pastEmptyError.hasMore, true)
 
     // Self-targeting rejected
     const selfMsg = await call("run-parent", undefined, "send_message", { sessionId: parent.id, prompt: "hello" })
@@ -1988,6 +2034,32 @@ describe("platform tools catalog and conversational automations", () => {
     assert.equal(missing?.isError, true)
     assert.equal(missing!.content[0]!.text, "Moyai tool error: orchestration.not_found_or_inaccessible\nAutomation not found")
 
+    // Bob's agent can pause what Alice shared, but only she can remove it.
+    const saved = (await store.getAutomation(created.automation.id))!
+    await store.upsertAutomation({ ...saved, visibility: "organization", organizationId: "acme", sharedBy: saved.ownerId })
+    const bob = (await store.getSession((await store.getRun("run-bob"))!.sessionId))!.userId
+    await store.putSetting(groupsKey(bob), { teams: [], organizationIds: ["acme"], checkedAt: Date.now() })
+    assert.equal(parseJson((await call("run-bob", undefined, "update_automation", { id: saved.id, enabled: false })).result).automation.ownerId, saved.ownerId)
+    const refused = (await call("run-bob", undefined, "delete_automation", { id: saved.id })).result
+    assert.match(refused!.content[0]!.text!, /^Moyai tool error: orchestration.scope_denied/)
+    assert.equal(parseJson(refused).retryable, false)
+    await store.upsertAutomation(saved)
+
+    // An old chat keeps the team it was started in. After a move it must not reach that team's automations.
+    await store.withSession(bobSession.id, async tx => tx.updateSession(bobSession.id, { teamId: "alpha" }))
+    const now = new Date().toISOString()
+    await store.createUser({ id: "bob", email: "bob@example.test", name: "Bob", role: "member", teamId: "alpha", passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null })
+    await store.upsertAutomation({ ...saved, visibility: "team", teamIds: ["alpha"], sharedBy: saved.ownerId })
+    await store.putSetting(groupsKey("bob"), null)
+    const seen = async () => parseJson((await call("run-bob", undefined, "list_automations")).result).automations.length
+    assert.equal(await seen(), 1)
+    await store.updateUser("bob", { teamId: "beta" })
+    assert.equal(await seen(), 0)
+    for (const tool of ["update_automation", "run_automation"]) {
+      assert.match((await call("run-bob", undefined, tool, { id: saved.id })).result!.content[0]!.text!, /not_found_or_inaccessible/)
+    }
+    await store.upsertAutomation(saved)
+
     const listedAlice = parseJson((await call("run-alice", undefined, "list_automations")).result)
     assert.equal(listedAlice.automations.length, 1)
     assert.equal(listedAlice.automations[0].id, created.automation.id)
@@ -2500,8 +2572,8 @@ describe("platform tools catalog and conversational automations", () => {
 
     for (const [method, path] of [
       ["POST", "/api/internal/orchestration/run-alice"], ["POST", "/api/../api/internal/uploads"],
-      ["POST", "/api/approvals/a1/decide"], ["GET", "/api/sessions/stream"], ["POST", "/api/auth/logout"],
-      ["PUT", "/api/integrations/mcps/m1/credential"], ["PUT", "/api/integrations/mcps/m1/oauth-client"], ["GET", "https://example.com/api/bots"], ["PUT", "/api/settings/gateway-key"], ["POST", "/api/management"], ["POST", "/api/usage/page"], ["GET", "/api/x%2f..%2finternal"],
+      ["POST", "/api/approvals/a1/decide"], ["GET", "/api/sessions/stream"], ["PUT", "/api/bots/b1/secrets"], ["PUT", "/api/bots/b1/%73ecrets"], ["PUT", "/api/bots/b1/%53ecrets"], ["POST", "/api/auth/logout"],
+      ["PUT", "/api/integrations/mcps/m1/credential"], ["PUT", "/api/integrations/mcps/m1/oauth-client"], ["GET", "https://example.com/api/bots"], ["PUT", "/api/settings/gateway-key"], ["POST", "/api/management"], ["POST", "/api/integrations/gateway-providers"], ["GET", "/api/integrations/gateway-models"], ["GET", "/api/integrations/gateway-model-catalog"], ["POST", "/api/usage/page"], ["GET", "/api/x%2f..%2finternal"],
     ] as const) {
       const denied = await call("run-alice", undefined, "moyai_api", { method, path })
       assert.equal(denied.result?.isError, true, path)
@@ -2678,6 +2750,40 @@ describe("platform tools catalog and conversational automations", () => {
       })
     })
   }
+
+  it("shows a run whose work someone else wrote only its own bot", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("dev")
+    t.after(close)
+    const now = new Date().toISOString()
+    for (const id of ["lent", "other"]) await store.upsertBot(BotSchema.parse({ id, name: id, ownerId: "alex", createdAt: now, updatedAt: now }))
+    const automation = AutomationSchema.parse({ id: "auto-lent", name: "Lent work", ownerId: "alex", botId: "lent", triggerType: "cron", cronExpression: "0 9 * * *", prompt: "work", createdAt: now, updatedAt: now })
+    await store.upsertAutomation(automation)
+    await store.upsertAutomation({ ...automation, id: "auto-private", name: "Private work", botId: null })
+    for (const botId of ["lent", "other"]) await store.upsertOutcome({ id: `outcome-${botId}`, botId, ownerId: "alex", statement: `About ${botId}`, state: "active", automationId: null, cronExpression: "0 0 * * *", timezone: "UTC", createdAt: now, updatedAt: now })
+    const base = await orchestrator.createSession({ userId: "alex", title: "Run", botId: "lent" })
+    const session = await store.createSession({ ...base, id: "sess-lent-run", automationId: automation.id, taskKey: "op-run-lent" })
+    await activeRun(store, session.id, "run-lent", "automation")
+    await store.appendEvent(session.id, "run-lent", "user_message", { text: "work", background: true, othersWork: true })
+    const own = await store.createSession({ ...base, id: "sess-own-run", automationId: automation.id, taskKey: "op-run-own" })
+    await activeRun(store, own.id, "run-own", "automation")
+    await store.appendEvent(own.id, "run-own", "user_message", { text: "work", background: true })
+    const call = toolCaller(app, config, store)
+    const seen = async (id: string) => ({
+      bots: parseJson((await call(id, undefined, "list_bots")).result).bots.map((bot: { id: string }) => bot.id).sort(),
+      automations: parseJson((await call(id, undefined, "list_automations")).result).automations.map((auto: { id: string }) => auto.id).sort(),
+      outcomes: parseJson((await call(id, undefined, "list_outcomes")).result).outcomes.map((outcome: { id: string }) => outcome.id).sort(),
+      other: (await call(id, undefined, "outcome_state", { outcomeId: "outcome-other" })).result?.isError === true,
+    })
+    assert.deepEqual(await seen("run-own"), { bots: ["lent", "other"], automations: ["auto-lent", "auto-private"], outcomes: ["outcome-lent", "outcome-other"], other: false })
+    assert.deepEqual(await seen("run-lent"), { bots: ["lent"], automations: ["auto-lent"], outcomes: ["outcome-lent"], other: true })
+    const delegated = (await call("run-lent", undefined, "delegate_to_bot", { botId: "other", prompt: "Use what you have" })).result
+    assert.equal(delegated?.isError, true)
+    assert.match(delegated.content.at(-1)!.text, /cannot delegate to another bot/)
+    assert.equal((await store.listSessions("alex")).some(item => item.botId === "other"), false)
+    // Archiving the bot leaves the run going, with no more in sight than before.
+    await store.upsertBot({ ...(await store.getBot("lent"))!, enabled: false })
+    assert.deepEqual(await seen("run-lent"), { bots: [], automations: ["auto-lent"], outcomes: ["outcome-lent"], other: true })
+  })
 
   it("lists and calls an external agent with the live turn grant, without creating a local child", async t => {
     const { app, config, store, orchestrator, close } = await fixture()
@@ -2900,6 +3006,47 @@ describe("platform tools catalog and conversational automations", () => {
     assert.ok(delegated.runId)
     assert.equal(gatewayHits, 0)
     assert.equal((await store.getSession(delegated.sessionId))?.parentSessionId, session.id)
+  })
+
+  it("lets a run whose work someone else wrote hand a task to its own bot through an A2A gateway", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+    t.after(close)
+    mockCallerGateway(t, orchestrator)
+    await app.inject({ method: "PUT", url: "/api/admin/settings/a2a-gateway", payload: { enabled: true } })
+    const [lent, other] = await Promise.all(["Lent", "Other"].map(async name => (await app.inject({ method: "POST", url: "/api/bots",
+      payload: { name, systemPrompt: "Work.", harnessId: "codex", maxChildSessions: 2 } })).json().bot))
+    const now = new Date().toISOString()
+    await store.createUser({ id: "user-dev", email: "dev@example.test", name: "Dev", role: "member", teamId: "team-default",
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null })
+    const automation = AutomationSchema.parse({ id: "auto-lent-a2a", name: "Lent work", ownerId: "user-dev", editedBy: "ben", botId: lent.id,
+      triggerType: "cron", cronExpression: "0 9 * * *", prompt: "work", createdAt: now, updatedAt: now })
+    await store.upsertAutomation(automation)
+    const turns: RunnerTurnRequest[] = []
+    const pending = new Map<string, () => void>()
+    t.after(() => { for (const finish of pending.values()) finish() })
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      const target = String(url)
+      if (target.startsWith("https://litellm.example.test/a2a/")) {
+        const forwarded = await app.inject({ method: "POST", url: `/a2a/bots/${target.split("/moyai-")[1]}`, payload: JSON.parse(String(init.body)) })
+        return new Response(forwarded.body, { status: forwarded.statusCode, headers: { "content-type": "application/json" } })
+      }
+      if (!target.endsWith("/turns")) return Response.json({ ok: true })
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      turns.push(turn)
+      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
+    })
+    const started = (await orchestrator.startTask({ userId: "user-dev", teamId: "team-default", bot: lent, automation, prompt: "work" }))!
+    for (let i = 0; i < 250 && !pending.has(started.run.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
+    const call = (botId: string) => toolCaller(app, config, store)(started.run.id, turns[0].orchestration?.token, "delegate_to_bot", { botId, prompt: "Help" })
+    const own = (await call(lent.id)).result
+    assert.ok(!own?.isError, JSON.stringify(own))
+    const task = parseJson(own)
+    assert.equal(task.via, "a2a-gateway")
+    const child = (await store.getSession(task.sessionId))!
+    assert.equal(child.botId, lent.id)
+    assert.equal(await BotPolicy.beganWithOthersWork(store, child), true)
+    assert.equal((await call(other.id)).result?.isError, true)
   })
 
   it("keeps an incognito bot's self-delegation in-process when an A2A gateway is configured", async t => {

@@ -113,9 +113,10 @@ export function BotTools({ value, onChange, disabled, compact }: {
       <p className="management-muted" role="status">{!manual
         ? "It can use all your MCPs, including any you connect later."
         : count ? `${count} ${count === 1 ? "tool" : "tools"} selected.`
-          : "No MCP tools selected. Choose a connector to add tools."}</p>
+          : "No connectors selected yet. The bot can’t use any until you choose their tools."}</p>
       {count > 0 && <Button type="button" size="sm" variant="ghost" onClick={() => onChange([])}>Clear all</Button>}
     </div>
+    <p className="management-muted">Connectors run on your sign-in, so the bot acts as you in each one it can use.</p>
     {(manual || !compact) && <Connectors value={value} onChange={onChange} />}
   </fieldset>
 }

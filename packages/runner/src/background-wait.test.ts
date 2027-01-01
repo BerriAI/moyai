@@ -20,6 +20,7 @@ import {
   registerBackgroundWait,
   watchRejectionRule,
 } from "./background-wait.js"
+import { TurnSteering } from "./steering.js"
 
 it("reports a wait before polling, but not when the status is already present", { timeout: 5000 }, async t => {
   const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-start-"))
@@ -56,6 +57,62 @@ it("reports a wait before polling, but not when the status is already present", 
   await writeFile(statusFile, "0")
   assert.notEqual((await pending).isError, true)
   assert.equal(reports, 1)
+})
+
+it("returns a resumable result when the user steers during or just before a wait", { timeout: 10_000 }, async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-steer-"))
+  const runner = Fastify()
+  const wait = registerBackgroundWait(runner, workspace)
+  const client = new Client({ name: "wait-steer-test", version: "1" })
+  t.after(async () => {
+    wait.end()
+    await client.close()
+    await runner.close()
+    await rm(workspace, { recursive: true, force: true })
+  })
+  await runner.listen({ port: 0, host: "localhost" })
+  let reportWait!: () => void
+  const waiting = new Promise<void>(resolve => { reportWait = resolve })
+  const server = wait.begin(new AbortController().signal, reportWait)!
+  await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+    requestInit: { headers: { authorization: "Bearer " + server.token } },
+  }))
+  const call = async (status_file: string, watch_id?: string) => {
+    const result = await client.callTool({ name: "wait_for_task", arguments: { status_file, timeout_seconds: 60, watch_id } })
+    assert.notEqual(result.isError, true)
+    return JSON.parse((result.content as Array<{ text: string }>)[0].text)
+  }
+  const steering = new TurnSteering({ runId: "run", sessionId: "session", writerEpoch: 1 }, undefined, wait.steered)
+  steering.connect(async text => ({ outcome: text === "idle" ? "promptRequired" : "injected" }))
+
+  // Messages sent close together free every wait in progress, once.
+  const pending = Promise.all([call("one.status"), call("two.status")])
+  await waiting
+  assert.equal(await steering.submit("1", "update"), "injected")
+  await delay(100)
+  assert.equal(await steering.submit("1b", "and this"), "injected")
+  const [one, two] = await pending
+  for (const result of [one, two]) {
+    assert.equal(result.outcome, "pending")
+    assert.match(result.interrupted, /new user message/)
+  }
+
+  // The same watch resumes and is not interrupted twice, nor by input the harness did not take.
+  assert.equal(await steering.submit("2", "idle"), "promptRequired")
+  let resumed = false
+  const finished = call("one.status", one.watch_id).then(result => { resumed = true; return result })
+  await delay(600)
+  assert.equal(resumed, false)
+  await writeFile(join(workspace, "one.status"), "0")
+  const result = await finished
+  assert.equal(result.outcome, "exited")
+  assert.equal(result.interrupted, undefined)
+  assert.equal(result.watchRestarted, undefined)
+
+  // A message that lands while the model is still writing its wait call frees that wait too.
+  assert.equal(await steering.submit("3", "another"), "injected")
+  await delay(400)
+  assert.match((await call("two.status", two.watch_id)).interrupted, /new user message/)
 })
 
 it("returns a resumable result before a relayed wait hits the client's HTTP deadline", { timeout: 12_000 }, async t => {

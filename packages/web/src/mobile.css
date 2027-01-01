@@ -29,6 +29,8 @@
     .mobile-sidebar .bot-sidebar { display: flex; flex-direction: column; gap: 4px; }
     .mobile-sidebar :is(.bot-sidebar-list h3, .bot-sidebar-sessions > h3) { font-size: 13px; }
     .mobile-sidebar :is(.bot-sidebar-list, .session-list) { overflow: visible; margin: 0; }
+    /* Renaming a bot: 16px keeps iOS from zooming in, and the field is as tall as the row's other targets. */
+    .bot-rename { height: 44px; font-size: 16px; }
     .mobile-sidebar .sidebar-search-row { background: var(--ui-secondary); border-radius: 10px; }
     .mobile-sidebar .sidebar-search { min-height: 44px; padding: 0 12px; background: none; }
     .mobile-sidebar .session-filter-label { font-size: 13px; }
@@ -48,12 +50,20 @@
     .mobile-sidebar .session-day + .session-day { margin-top: 20px; }
     .mobile-sidebar .session-day summary { min-height: 40px; padding: 0 12px; font-size: 13px; }
     .mobile-sidebar .session-day summary small { font-size: 13px; }
+    .mobile-sidebar .automation-heading small { font-size: 13px; }
     .mobile-sidebar .sidebar-session + .sidebar-session { margin-top: 0; }
     .mobile-sidebar .sidebar-session-link { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 12px; font-size: 16px; line-height: 22px; -webkit-touch-callout: none; user-select: none; }
     .mobile-sidebar .sidebar-session-heading { flex: 1; min-width: 0; }
     .mobile-sidebar .sidebar-session .session-title { font-weight: 450; color: var(--ui-foreground); }
     .mobile-sidebar .session-byline { flex: none; max-width: 40%; }
-    .mobile-sidebar .session-byline > :not(.session-state) { display: none; }
+    .mobile-sidebar .session-byline > :not(.session-state, .session-prs) { display: none; }
+    /* The pull request icon sits before the state, so times stay in one column down the right edge. */
+    .mobile-sidebar .session-byline { gap: 8px; }
+    .mobile-sidebar .session-prs { order: -1; font-size: 13px; }
+    .mobile-sidebar .session-prs::before { content: none; }
+    .mobile-sidebar .session-prs svg { width: 15px; height: 15px; }
+    /* A lone pull request is just its icon. Two or more keep the count. */
+    .mobile-sidebar .session-prs[data-count="1"] { gap: 0; font-size: 0; }
     .mobile-sidebar .session-state { font-size: 13px; }
     .mobile-sidebar .session-state[data-tone="quiet"] { font-size: 0; }
     .mobile-sidebar .session-state[data-tone="quiet"]::after { content: attr(data-short); font-size: 13px; }
@@ -175,6 +185,8 @@
     .automation-when, .automation-last, .automation-last .run-state { font-size: 14px; }
     .automation-list small, .automation-facts dt, .automation-runs time, .automation-error-note { font-size: 13px; }
     .knowledge-toolbar nav button { flex: 0 1 44px; min-width: max-content; padding: 11px 0; font-size: 14px; }
+    /* The whole "In my sessions" line is the target, not just its 16px box. */
+    .knowledge-row label.use { min-height: 44px; font-size: 14px; }
     .panel-content > :is(.automation-back, .skill-back, .outcome-back):first-child, .panel-content > div:first-child:has(> [data-slot="button"]:only-child) { align-self: flex-start; min-height: 44px; margin-left: 36px; }
     .panel-content h2 { font-size: 17px; }
     .management-row-copy :is(strong, h2, button), .bot-row strong { font-size: 16px; }
@@ -200,7 +212,13 @@
     .settings-mobile-header .management-select > svg { right: 8px; }
     :is(.customizations-layout, .settings-layout) .panel-content > .management-heading:first-child h1 { padding: 0; }
     .customizations-layout .panel-content > .management-heading:first-child h1:not(:only-child) { display: none; }
+    /* A lone icon action stays beside the description instead of taking a row of its own. */
+    .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) { flex-wrap: nowrap; align-items: flex-start; }
+    .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) p { margin-top: 0; padding-block: 11px; }
+    .customizations-layout .panel-content > .management-heading:first-child:has(p) > .management-heading-actions > [data-size="icon"]:only-child { width: 44px; height: 44px; }
     .settings-content { gap: 28px; }
+    /* Blueprint and pool details read at the phone detail size, image names included. */
+    .execution-badge, .management-row-copy p.execution-facts, .execution-facts code { font-size: 13px; }
     :is(.settings-location + .management-heading, .settings-location + * > .management-heading:first-child) h1 { position: absolute; clip-path: inset(50%); }
     :is(.settings-location + .management-heading, .settings-location + * > .management-heading:first-child):not(:has(p, .management-heading-actions)) { display: contents; }
 

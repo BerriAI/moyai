@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
-import test from "node:test"
+import test, { afterEach } from "node:test"
 import { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -9,6 +10,10 @@ import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, go
 import { HomeActivity } from "../src/components/HomeActivity"
 import { boardTasks } from "../src/components/kanbanState"
 import { UnseenSessions } from "../src/desktop"
+import { forgetSidebarOpen, setSidebarOpen } from "../src/sidebarOpenState"
+
+// Open and closed choices are remembered across mounts, so each test starts without any.
+afterEach(forgetSidebarOpen)
 
 const original = "2026-11-22T12:00:00Z"
 const later = "2026-11-24T12:00:00Z"
@@ -48,7 +53,7 @@ test("nests child sessions under their parent; orphans stay top-level", () => {
     status: "running" as const, lastUserMessage: { at: later, text: "Write the API layer" } }
   const orphan = { ...first, id: "orphan", title: "Stray child", parentSessionId: "missing" }
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
-    rows: historyRows([parent, child, orphan], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+    rows: historyRows([parent, child, orphan], new Set()), selected: "child", onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
   }))
   // Nesting communicates the relationship without a source label on either row.
   assert.match(markup, /aria-label="Child sessions of Build the dashboard"/)
@@ -210,15 +215,20 @@ test("large child families collapse behind a toggle and page when expanded", () 
   assert.ok((active.match(/class="sidebar-session"/g) ?? []).length < 200)
 })
 
-test("a blocked child opens its family and leads the first page, however big the fan-out", () => {
+test("a blocked child stays behind the collapsed toggle, and leads the first page once its family is open", () => {
   const parent = { ...first, id: "parent", title: "Fan out" }
   const kids = Array.from({ length: 60 }, (_, i) => ({ ...first, id: `kid-${i}`, title: `Kid ${i}`, parentSessionId: "parent" }))
   const blocked = { ...first, id: "kid-blocked", title: "Stuck kid", parentSessionId: "parent", needsYou: "Pick a region" }
-  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+  const render = (selected: string | null) => renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([parent, ...kids.slice(0, 30), blocked, ...kids.slice(30)], new Set()),
-    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+    selected, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
   }))
-  // The family auto-expands despite its size, and the blocked child renders before every idle sibling.
+  // The family stays collapsed; the toggle alone says a child is waiting.
+  const collapsed = render(null)
+  assert.match(collapsed, /aria-expanded="false"[^>]*>.*61 child sessions · 1 needs you/s)
+  assert.doesNotMatch(collapsed, /Stuck kid|Kid \d/)
+  // Once open, the blocked child renders before every idle sibling.
+  const markup = render("kid-59")
   assert.match(markup, /aria-expanded="true"[^>]*>.*61 child sessions · 1 needs you/s)
   const stuck = markup.indexOf("Stuck kid")
   assert.ok(stuck !== -1 && stuck < markup.indexOf("Kid "), "blocked child should lead the page")
@@ -283,6 +293,34 @@ test("the pull request badge takes GitHub's state: open, then merged, then close
   assert.equal(badge([]), undefined)
 })
 
+// The phone sidebar keeps one line per session and hid everything in the byline but the state,
+// which left no sign of a pull request there.
+test("the phone sidebar keeps the pull request badge, named by its number and state", () => {
+  const badge = (status: string) => renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([{ ...first, pullRequests: [{ repository: "o/r", prNumber: 123, branch: "b", status }] }], new Set()),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  })).match(/<span class="session-prs"[^]*?<\/span>/)?.[0] ?? ""
+  for (const [status, icon] of [["open", "lucide-git-pull-request"], ["merged", "lucide-git-merge"], ["closed", "lucide-git-pull-request-closed"]]) {
+    const markup = badge(status)
+    assert.match(markup, new RegExp(`data-state="${status}"`))
+    assert.match(markup, new RegExp(`(aria-label|title)="PR #123 ${status}"[^>]*(aria-label|title)="PR #123 ${status}"`))
+    assert.match(markup, new RegExp(`class="[^"]*\\b${icon}\\b(?!-)`))
+  }
+  const css = readFileSync(new URL("../src/mobile.css", import.meta.url), "utf8")
+  const hidden = [...css.matchAll(/\.mobile-sidebar \.session-byline > ([^{]+)\{[^}]*display: none/g)].map(match => match[1])
+  assert.ok(hidden.length, "mobile.css trims the byline to one line")
+  for (const selector of hidden) assert.match(selector, /:not\([^)]*\.session-prs/, "the pull request badge stays on a phone")
+  // A lone pull request is just its icon on a phone, which the stylesheet decides from the count on the badge.
+  assert.match(badge("open"), /data-count="1"/)
+  const two = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([{ ...first, pullRequests: [1, 2].map(prNumber => ({ repository: "o/r", prNumber, branch: `b${prNumber}`, status: "open" })) }], new Set()),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  }))
+  assert.match(two, /class="session-prs"[^>]*data-count="2"/)
+  const iconOnly = [...css.matchAll(/\.mobile-sidebar \.session-prs(\[[^\]]*\])? \{[^}]*font-size: 0/g)].map(match => match[1])
+  assert.deepEqual(iconOnly, ['[data-count="1"]'], "only a lone pull request drops its count")
+})
+
 test("the list answers what needs you, what is working, and what happened, in that order", () => {
   const blocked = { ...first, id: "blocked", title: "Blocked on a choice", needsYou: "Pick a region" }
   const running = { ...first, id: "running", title: "Running task", status: "running" as const }
@@ -298,16 +336,20 @@ test("the list answers what needs you, what is working, and what happened, in th
   assert.doesNotMatch(flat, /<summary>(Needs you|Working)/)
 })
 
-test("quiet families collapse; small families with live work stay visible and the toggle says what is inside", () => {
+test("families collapse by default, live or blocked work included, and the toggle says what is inside", () => {
   const parent = { ...first, id: "parent", title: "Fan out" }
   const runningKid = { ...first, id: "kid-run", title: "Live kid", parentSessionId: "parent", status: "running" as const }
   const blockedKid = { ...first, id: "kid-block", title: "Blocked kid", parentSessionId: "parent", needsYou: "Pick a region" }
-  const markup = renderToStaticMarkup(createElement(SessionHistory, {
-    rows: historyRows([parent, runningKid, blockedKid], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  const failedKid = { ...first, id: "kid-fail", title: "Failed kid", parentSessionId: "parent", status: "failed" as const }
+  const render = (selected: string | null) => renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([parent, runningKid, blockedKid, failedKid], new Set()), selected, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
   }))
-  // Live work auto-expands and the toggle summarizes it.
-  assert.match(markup, /aria-expanded="true"[^>]*>.*2 child sessions · 1 working · 1 needs you/s)
-  assert.match(markup, /Live kid/)
+  // Nothing unfolds on its own; the toggle summarizes the live, waiting and failed work inside.
+  const markup = render(null)
+  assert.match(markup, /aria-expanded="false"[^>]*>.*3 child sessions · 1 working · 1 needs you · 1 blocked/s)
+  assert.doesNotMatch(markup, /Live kid|Blocked kid|Failed kid/)
+  // Opening a session inside reveals its family.
+  assert.match(render("kid-run"), /aria-expanded="true"[^>]*>.*Live kid/s)
 })
 
 test("sessions on the same pull request cluster under the most recent one", () => {
@@ -448,7 +490,7 @@ test("while a filter is active, a related pull-request session stands on its own
   assert.doesNotMatch(markup, /Fix the retry loop|session-children/)
 })
 
-test("a quiet family opens on its own when nested work turns live, and the user's collapse sticks", () => {
+test("a family stays collapsed when nested work turns live, and the user's toggle sticks", () => {
   const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
     JSDOM: new (html: string) => { window: Window & typeof globalThis }
   }
@@ -471,13 +513,16 @@ test("a quiet family opens on its own when nested work turns live, and the user'
   try {
     render([parent, kid])
     assert.equal(toggle().getAttribute("aria-expanded"), "false")
-    // The child starts running: the family opens without waiting for a remount.
+    // The child starts running: the family moves to Working but does not unfold.
     render([parent, { ...kid, status: "running" as const }])
-    assert.equal(toggle().getAttribute("aria-expanded"), "true")
-    // The user tucks it away; their choice outlives the family moving between groups.
-    act(() => toggle().click())
     assert.equal(toggle().getAttribute("aria-expanded"), "false")
+    // The user opens it; their choice outlives the family moving between groups.
+    act(() => toggle().click())
+    assert.equal(toggle().getAttribute("aria-expanded"), "true")
     render([parent, { ...kid, status: "waiting_approval" as const }])
+    assert.equal(toggle().getAttribute("aria-expanded"), "true")
+    act(() => toggle().click())
+    render([parent, { ...kid, status: "running" as const }])
     assert.equal(toggle().getAttribute("aria-expanded"), "false")
   } finally {
     act(() => root.unmount())
@@ -498,7 +543,9 @@ test("a family quiet past the archive window (default 2 days) archives itself, c
   }))
   // The stale family leaves Recent for an Archive that renders closed; the fresh session stays in Recent.
   assert.match(markup, /<summary>Recent<small>1<.*Fresh question/s)
-  assert.match(markup, /<details class="session-day"(?![^>]*open)[^>]*><summary>Archive<small>1<.*Old fan out/s)
+  assert.match(markup, /<details class="session-day"(?![^>]*open)[^>]*><summary>Archive<small>1</)
+  // A closed Archive counts its families without drawing them: it can hold every session a person ever started.
+  assert.doesNotMatch(markup, /Old fan out/)
   // One recently active child keeps the whole family out of the Archive.
   const liveKid = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([parent, { ...kid, lastActiveAt: first.lastActiveAt }, fresh], new Set()),
@@ -598,7 +645,8 @@ test("a checkmark acknowledges anything in Needs you, whatever its state, and a 
     .map(button => button.getAttribute("aria-label")!.replace("Acknowledge: ", "")).sort()
   const groups = () => [...container.querySelectorAll(".session-day > summary")].map(summary => summary.textContent)
   await render()
-  assert.deepEqual(checks(), ["Asked", "Asked and waiting", "Asked then failed", "Kid A", "Kid B", "Pinned ask", "Quiet parent"])
+  // The kids' own checkmarks sit behind the collapsed toggle; their parent's acknowledges the whole family.
+  assert.deepEqual(checks(), ["Asked", "Asked and waiting", "Asked then failed", "Pinned ask", "Quiet parent"])
   assert.deepEqual(groups(), ["Needs you5", "Recent2"])
   for (const title of ["Quiet parent", "Asked", "Asked then failed", "Asked and waiting", "Pinned ask"]) {
     await act(async () => container.querySelector<HTMLButtonElement>(`[aria-label="Acknowledge: ${title}"]`)!.click())
@@ -633,6 +681,70 @@ test("Home on a phone leads with two asks, links to the rest and counts running 
   assert.equal(render([first]), "", "nothing to say means no empty heading")
 })
 
+test("the Archive draws its rows once opened, and a long list draws every row after its first screenful", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const root = createRoot(container)
+  const stale = new Date(Date.now() - 9 * 24 * 3600_000).toISOString()
+  const run = { ...first, id: "run", title: "[Auto] Nightly sweep", automationId: "sweep", lastActiveAt: stale }
+  const recent = Array.from({ length: 45 }, (_, index) => ({ ...first, id: `recent-${index}`, title: `Recent ${index}` }))
+  const props = { selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {} }
+  const titles = () => [...container.querySelectorAll(".session-title")].map(node => node.textContent)
+  try {
+    const rows = historyRows([...recent, run, { ...run, id: "run-2" }], new Set())
+    // Only what fits the first screenful is there before anything else can happen.
+    assert.ok((renderToStaticMarkup(createElement(SessionHistory, { rows, ...props })).match(/class="session-title"/g) ?? []).length < recent.length)
+    act(() => root.render(createElement(SessionHistory, { rows, ...props })))
+    assert.equal(titles().length, recent.length, "every recent row follows, and no archived one")
+    const archive = container.querySelector<HTMLDetailsElement>('[data-group="Archive"]')!
+    assert.equal(archive.querySelector("summary small")!.textContent, "2")
+    act(() => {
+      archive.open = true
+      archive.dispatchEvent(new dom.window.Event("toggle"))
+    })
+    // History groups an automation's runs and starts them closed, here as in Recent.
+    const group = archive.querySelector<HTMLButtonElement>("button[aria-expanded]")!
+    assert.deepEqual([group.getAttribute("aria-expanded"), group.title, group.querySelector("small")!.textContent], ["false", "Nightly sweep", "2"])
+    // A section closed by hand takes no share of the first screenful, so the next open one still draws its rows at once.
+    const working = Array.from({ length: 30 }, (_, index) => ({ ...first, id: `working-${index}`, title: `Working ${index}`, status: "running" as const }))
+    const mixed = historyRows([...working, ...recent], new Set())
+    const drawnIn = (label: string) => (renderToStaticMarkup(createElement(SessionHistory, { rows: mixed, ...props }))
+      .split("<details").find(part => part.includes(`data-group="${label}"`))?.match(/class="session-title"/g) ?? []).length
+    assert.deepEqual([drawnIn("Working"), drawnIn("Recent")], [20, 0], "an open Working section fills the first screenful")
+    setSidebarOpen("group:Working", false)
+    assert.deepEqual([drawnIn("Working"), drawnIn("Recent")], [0, 20])
+    setSidebarOpen("group:Working", true)
+    // Closing it takes its rows away again. The group the user opened inside is still open on the way back.
+    act(() => group.click())
+    act(() => {
+      archive.open = false
+      archive.dispatchEvent(new dom.window.Event("toggle"))
+    })
+    assert.equal(archive.querySelector("button"), null)
+    act(() => {
+      archive.open = true
+      archive.dispatchEvent(new dom.window.Event("toggle"))
+    })
+    assert.equal(archive.querySelector("button[aria-expanded]")!.getAttribute("aria-expanded"), "true")
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
+})
+
 test("each section groups an automation's repeated runs under its name", () => {
   const run = { ...first, id: "run", title: "[Auto] Nightly sweep", automationId: "sweep" }
   const run2 = { ...run, id: "run-2" }
@@ -661,7 +773,6 @@ test("each section groups an automation's repeated runs under its name", () => {
   assert.deepEqual(heading(section(render(both({ needsYou: "Pick" })), "Needs you")), ["true Nightly sweep 2"])
   assert.deepEqual(heading(section(render(both({ status: "running" })), "Working")), ["true Nightly sweep 2"])
   assert.deepEqual(heading(section(render(both({ pinned: true })), "Pinned")), ["true Nightly sweep 2"])
-  assert.deepEqual(heading(section(render(both({ status: "archived" })), "Archive")), ["false Nightly sweep 2"])
   const mixed = render([run, run2, ...both({ status: "running" }).map(session => ({ ...session, id: `${session.id}-live` }))])
   assert.deepEqual([section(mixed, "Working"), section(mixed, "Recent")].map(heading), [["true Nightly sweep 2"], ["false Nightly sweep 2"]])
   const folder: SessionFolder = { id: "folder", name: "Upkeep" }
@@ -694,4 +805,132 @@ test("bots and their work stay off the personal list and open beside their bot i
   assert.deepEqual(botSessions("bot", sessions).map(session => session.id), ["task", "follow-up", "thread", "orphan"])
   assert.equal(botChat("bot", [task, { ...chat, id: "theirs", sharedBy: "Olivia Owner" }, chat])?.id, "chat")
   assert.equal(botChat("other", sessions), undefined)
+})
+
+test("sections, projects, child groups and automation groups keep the user's open or closed choice when the list remounts", async () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const sessions = [
+    { ...first, id: "asking", title: "Pick a region", needsYou: "Pick a region" },
+    { ...first, id: "fan-out", title: "Fan out" },
+    { ...first, id: "fan-kid", title: "The kid", parentSessionId: "fan-out" },
+    { ...first, id: "filed", title: "Filed away", folderId: "work" },
+    { ...first, id: "nightly-1", title: "[Auto] Nightly sweep", automationId: "sweep" },
+    { ...first, id: "nightly-2", title: "[Auto] Nightly sweep", automationId: "sweep" },
+  ]
+  // The phone sidebar unmounts on close, so each open is a fresh mount of the same list.
+  const mount = () => {
+    const root = createRoot(container)
+    act(() => root.render(createElement(SessionHistory, {
+      rows: historyRows(sessions, new Set()), folders: [{ id: "work", name: "Work" }],
+      selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+    })))
+    return root
+  }
+  const section = (label: string) => container.querySelector<HTMLDetailsElement>(`details[data-group="${label}"]`)!
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+    .find(item => item.textContent?.includes(text))!
+  const state = () => ({
+    needsYou: section("Needs you").open, recent: section("Recent").open,
+    project: button("Work").getAttribute("aria-expanded"), family: button("1 child session").getAttribute("aria-expanded"),
+    automation: button("Nightly sweep").getAttribute("aria-expanded"),
+  })
+  // The browser reports a section's toggle after the click, as an event of its own.
+  const toggleSection = async (label: string) => {
+    act(() => section(label).querySelector("summary")!.click())
+    await act(() => new Promise<void>(resolve => setTimeout(resolve)))
+  }
+  let root = mount()
+  try {
+    assert.deepEqual(state(), { needsYou: true, recent: true, project: "false", family: "false", automation: "false" })
+    // Every kind of collapsible leaves its default.
+    await toggleSection("Needs you")
+    for (const text of ["Work", "1 child session", "Nightly sweep"]) act(() => button(text).click())
+    const chosen = { needsYou: false, recent: true, project: "true", family: "true", automation: "true" }
+    assert.deepEqual(state(), chosen)
+    act(() => root.unmount())
+    root = mount()
+    assert.deepEqual(state(), chosen)
+    // Putting one back is remembered just the same.
+    await toggleSection("Needs you")
+    act(() => button("Work").click())
+    act(() => root.unmount())
+    root = mount()
+    assert.deepEqual(state(), { ...chosen, needsYou: true, project: "false" })
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
+})
+
+test("a group closed around the open session stays closed on remount, and opens for another session inside", () => {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string) => { window: Window & typeof globalThis }
+  }
+  const dom = new JSDOM("<div id='root'></div>")
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const reactGlobals = globalThis as Record<string, unknown>
+  const previousActEnvironment = reactGlobals.IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  reactGlobals.IS_REACT_ACT_ENVIRONMENT = true
+  const container = document.getElementById("root")!
+  const sessions = [
+    { ...first, id: "fan-out", title: "Fan out", folderId: "work" },
+    { ...first, id: "kid", title: "The kid", parentSessionId: "fan-out", folderId: "work" },
+    { ...first, id: "other-kid", title: "The other kid", parentSessionId: "fan-out", folderId: "work" },
+  ]
+  const mount = (selected: string | null) => {
+    const root = createRoot(container)
+    act(() => root.render(createElement(SessionHistory, {
+      rows: historyRows(sessions, new Set()), folders: [{ id: "work", name: "Work" }],
+      selected, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+    })))
+    return root
+  }
+  const expanded = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+    .find(item => item.textContent?.includes(text))?.getAttribute("aria-expanded")
+  const click = (text: string) => act(() => [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+    .find(item => item.textContent?.includes(text))!.click())
+  let root = mount("kid")
+  try {
+    // The open session reveals its project and its family.
+    assert.deepEqual([expanded("Work"), expanded("2 child sessions")], ["true", "true"])
+    click("2 child sessions")
+    act(() => root.unmount())
+    root = mount("kid")
+    assert.deepEqual([expanded("Work"), expanded("2 child sessions")], ["true", "false"])
+    click("Work")
+    act(() => root.unmount())
+    root = mount("kid")
+    assert.equal(expanded("Work"), "false")
+    // Opening a different session inside reveals both again.
+    act(() => root.unmount())
+    root = mount("other-kid")
+    assert.deepEqual([expanded("Work"), expanded("2 child sessions")], ["true", "true"])
+    // Revealed groups stay open once the open session is elsewhere.
+    act(() => root.unmount())
+    root = mount(null)
+    assert.deepEqual([expanded("Work"), expanded("2 child sessions")], ["true", "true"])
+  } finally {
+    act(() => root.unmount())
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+    reactGlobals.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    dom.window.close()
+  }
 })

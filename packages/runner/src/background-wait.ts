@@ -71,6 +71,9 @@ const MAX_WAIT_SECONDS = 600
 const MAX_WAIT_CALL_MS = 240_000
 const WATCH_GRACE_MS = 30_000
 const MAX_WATCHES = 32
+// Adapters acknowledge a steer when they queue it. Give the harness time to read
+// it before the tool result, or its next request would leave the message out.
+const STEER_SETTLE_MS = 250
 export const BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS = (MAX_WAIT_SECONDS + 60) * 1000
 
 const WaitInput = {
@@ -193,12 +196,31 @@ async function watchTask(
   }
 }
 
+const STEERED = "A new user message arrived. Respond to it first. The background task is still running, " +
+  "so resume this wait afterwards only if it is still needed."
+
+// Harnesses deliver a steer when a tool call returns, so a wait must return for
+// the message to be seen. One that lands between waits ends the next wait.
+class Steers {
+  private current = new AbortController()
+  private settling?: NodeJS.Timeout
+  get signal() { return this.current.signal }
+  // Messages sent close together share one release, once the last has settled.
+  arrived() {
+    clearTimeout(this.settling)
+    this.settling = setTimeout(() => this.current.abort(), STEER_SETTLE_MS).unref()
+  }
+  delivered(signal: AbortSignal) {
+    if (signal.aborted && signal === this.signal) this.current = new AbortController()
+  }
+}
+
 function waitResult(result: Record<string, unknown>, restarted: boolean) {
   const text = JSON.stringify({ ...result, ...(restarted && { watchRestarted: true }) })
   return { content: [{ type: "text" as const, text }] }
 }
 
-function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: number, watchGraceMs: number, onWait: () => void) {
+function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: number, watchGraceMs: number, onWait: () => void, steers: Steers) {
   const invalidFiles = (error: unknown) => "Watch regular, non-hidden files inside the workspace. " +
     (error instanceof WatchFileRejected ? error.message + " " : "") + waitFileLocation(workspace) +
     " If the task is already running with files elsewhere, monitor it using the launching shell tool; do not relaunch it."
@@ -223,7 +245,8 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
     requestSignal: AbortSignal,
   ) {
     const active = AbortSignal.any([signal, requestSignal])
-    const budget = AbortSignal.timeout(callBudgetMs)
+    const steered = steers.signal
+    const pause = AbortSignal.any([AbortSignal.timeout(callBudgetMs), steered])
     let id = watch_id
     let watch = id === undefined ? undefined : watches.get(id)
     const restarted = watch_id !== undefined && !watch
@@ -261,8 +284,8 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
 
     try {
       if (!watch.result) {
-        await once(watch.done, "done", { signal: AbortSignal.any([active, budget]) }).catch(error => {
-          if (!budget.aborted || active.aborted) throw error
+        await once(watch.done, "done", { signal: AbortSignal.any([active, pause]) }).catch(error => {
+          if (!pause.aborted || active.aborted) throw error
         })
       }
       active.throwIfAborted()
@@ -275,6 +298,7 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
           return waitResult({
             outcome: "pending", watch_id: id, remainingSeconds: Math.max(1, Math.ceil((watch.deadline - now) / 1000)),
             waitedMs: Math.floor(now - watch.started), ...(logTail !== undefined && { logTail }),
+            ...(steered.aborted && { interrupted: STEERED }),
           }, restarted)
         }
       }
@@ -286,6 +310,7 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
     } catch (error) {
       return active.aborted ? failedTool("wait.watch_cancelled", WAIT_ENDED) : failedTool("wait.watch_file_rejected", invalidFiles(error))
     } finally {
+      steers.delivered(steered)
       if (cancel && !watch.exposed && id !== undefined) {
         cancel.abort()
         removeWatch(id)
@@ -316,14 +341,18 @@ export function registerBackgroundWait(
   app: FastifyInstance, workspace: string, { callBudgetMs = MAX_WAIT_CALL_MS, watchGraceMs = WATCH_GRACE_MS } = {},
 ) {
   const mcp = registerTurnMcp(app, "/background-wait/mcp")
+  let steers: Steers | undefined
   return {
     begin(abort: AbortSignal, onWait: () => void = () => {}) {
       let waitForTask: ReturnType<typeof watchSession> | undefined
+      const current = steers = new Steers()
       return mcp.begin(abort, signal => {
-        waitForTask ??= watchSession(workspace, signal, callBudgetMs, watchGraceMs, onWait)
+        waitForTask ??= watchSession(workspace, signal, callBudgetMs, watchGraceMs, onWait, current)
         return waitMcp(workspace, waitForTask)
       })
     },
+    /** Ends the turn's waits early so the harness can take in a message the user just sent. */
+    steered: () => steers?.arrived(),
     end: mcp.end,
   }
 }

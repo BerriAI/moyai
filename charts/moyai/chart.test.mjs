@@ -37,6 +37,14 @@ it("renders the advertised A2A base URL only when configured", () => {
     /name: MOYAI_A2A_ADVERTISED_BASE_URL\n\s+value: "http:\/\/moyai\.internal:8787"/)
 })
 
+it("sets the spoken Moyai voice only when configured", () => {
+  assert.doesNotMatch(renderDeployment([]), /MOYAI_VOICE/)
+  const deployment = renderDeployment(["voice.model=openai/tts-1-hd", "voice.name=sage"])
+  assert.match(deployment, /name: MOYAI_VOICE\n\s+value: "sage"/)
+  assert.match(deployment, /name: MOYAI_VOICE_MODEL\n\s+value: "openai\/tts-1-hd"/)
+  assert.doesNotMatch(deployment, /MOYAI_VOICE_STYLE/)
+})
+
 it("keeps app-level settings out of the Deployment env so the admin UI owns them", () => {
   const deployment = renderDeployment(["auth.mode=accounts"])
   for (const name of [

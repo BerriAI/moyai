@@ -36,6 +36,9 @@ import { syncBotAgents } from "./gateway/agents.js"
 import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
 import { stripTrailingSlashes } from "./gateway/url.js"
+import { GatewaySpendClient } from "./gateway/spend.js"
+import { UsageAnalyticsService } from "./analytics/usage.js"
+import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerPageUsageRoutes } from "./routes/page-usage.js"
 import { registerSessionDefaultsRoutes, registerSettingsRoutes } from "./routes/settings.js"
@@ -49,6 +52,7 @@ import { ProfileStore } from "./profiles.js"
 import { registerProfileRoutes } from "./routes/profiles.js"
 import { SecretBox, WorkspaceAccessRevoked } from "./workspace/messages.js"
 import { registerComputerRoutes } from "./routes/computer.js"
+import { registerTalkRoutes } from "./routes/talk.js"
 import { registerUploads } from "./routes/uploads.js"
 import { registerPublications } from "./routes/publications.js"
 import { createPreviewServer, registerPreviewLink } from "./routes/preview.js"
@@ -59,6 +63,7 @@ import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerSandboxRoutes } from "./routes/sandboxes.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
+import { createMcpOAuth, registerManagementMcp, mcpCallbacks } from "./routes/management-mcp.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
 import { registerIncognitoGuard } from "./runtime/incognito.js"
@@ -68,6 +73,7 @@ import { AutomationScheduler, registerAutomationRoutes } from "./routes/automati
 import { registerA2ARoutes } from "./routes/a2a.js"
 import { AutomationService } from "./runtime/automation-service.js"
 import { registerPlatformToolCatalogRoutes } from "./runtime/platform-tools.js"
+import { gatewayGroupSource, useGroupSource } from "./runtime/sharing-groups.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
@@ -378,7 +384,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPublications(app, config, store, orchestrator)
   registerPreviewLink(app, config, store)
   const previews = await createPreviewServer(config, store, orchestrator)
+  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin, gatewayOptions), undefined,
+    slack ? async (viewer, sessions) => new Set((await slack.participating(viewer, sessions)).sessions.map(session => session.id)) : undefined)
+  registerAnalyticsRoutes(app, config, analytics)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
+  registerTalkRoutes(app, config, store, gateway)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
@@ -387,7 +397,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   const syncBots = () => {
     syncAgents()
-    void gateway.botKnowledge?.sync().catch(() => app.log.warn("Bot knowledge registration failed. Will retry."))
+    // The app logger is off, so app.log would drop this.
+    void gateway.botKnowledge?.sync().catch(() => console.warn("Bot knowledge registration failed. Will retry."))
   }
   if (gateway.botKnowledge) {
     let timer: NodeJS.Timeout
@@ -397,6 +408,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
     app.addHook("onClose", async () => clearInterval(timer))
   }
+  const groupSource = gatewayGroupSource(config, store, gateway)
+  if (groupSource) useGroupSource(store, groupSource)
   registerIncognitoGuard(app, store)
   registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
   const automationService = new AutomationService(config, store, scheduler)
@@ -407,6 +420,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     a2aGateway)
   registerOutcomeRoutes(app, config, store, outcomeService)
   registerSessionLookup(app, config, store)
+  registerManagementMcp(app, config, store, createMcpOAuth(config, store, async () => {
+    const gateway = (await botSettings.botConnection())?.url ?? config.litellmApiBase
+    return [...await mcpCallbacks(store), `${stripTrailingSlashes(gateway).replace(/\/v1$/, "")}/callback`]
+  }, gatewayLogin))
   registerAutomationRoutes(app, config, store, scheduler, automationService)
   registerPlatformToolCatalogRoutes(app, config, orchestrator.git)
   registerA2ARoutes(app, config, store, orchestrator, authenticate)

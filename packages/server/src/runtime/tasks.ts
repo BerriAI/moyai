@@ -45,6 +45,8 @@ export async function firstTaskMessageKey(store: Store, run: Run) {
 }
 
 export const wakePrefix = "session-wake:"
+/** Keys of sessions started by a person's MCP client, kept apart from the web app's. */
+export const mcpCreatePrefix = "mcp-create:"
 export const taskFollowupPrefix = "delegation-result:"
 /** Automatic turns that can keep the owner's access: a timer the owner set, or the result of a child their turn started. */
 export const ownerFollowupKey = (operationKey: string) => operationKey.startsWith(wakePrefix) || operationKey.startsWith(taskFollowupPrefix)
@@ -52,6 +54,9 @@ export const ownerFollowupKey = (operationKey: string) => operationKey.startsWit
 export function taskError(statusCode: number, message: string) {
   return Object.assign(new Error(message), { statusCode })
 }
+
+/** A title on one bounded line. Others can name what the owner's runs and chats show, and a line break could pass for a new turn. */
+export const titleLine = (title: string) => Array.from(title.replace(/[\s\p{Cc}]+/gu, " ").trim()).slice(0, 160).join("")
 
 export function chatSettings(bot: Bot) {
   return { title: bot.name, botId: bot.id, harnessId: bot.harnessId, blueprintId: bot.blueprintId, modelId: bot.modelId, isBotChat: true }

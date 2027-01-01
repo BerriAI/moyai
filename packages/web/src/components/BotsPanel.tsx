@@ -2,6 +2,8 @@ import React from "react"
 import { ArrowUpRight, ChevronRight, LoaderCircle, Plus, Search } from "lucide-react"
 import type { Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
+import { usePhone } from "../phone"
+import { useSidebarScroll } from "../sidebarScrollState"
 import { api } from "../v2-api"
 import { BotAvatar } from "./BotAvatar"
 import { BotRow } from "./BotMenu"
@@ -40,15 +42,15 @@ function useBotChat(onOpenSession: OpenSession) {
 }
 
 function useBots() {
-  const [data, setData] = React.useState<{ bots: Bot[]; canShareWithTeam: boolean }>()
+  const [data, setData] = React.useState<{ bots: Bot[] }>()
   const [error, setError] = React.useState("")
   const revision = React.useRef(0)
   const load = React.useCallback(async () => {
     const request = ++revision.current
     try {
-      const { bots, canShareWithTeam } = await api.listBots()
+      const { bots } = await api.listBots()
       if (request !== revision.current) return
-      setData({ bots, canShareWithTeam: canShareWithTeam === true })
+      setData({ bots })
       setError("")
     } catch (cause) { if (request === revision.current) setError(errorMessage(cause)) }
   }, [])
@@ -90,7 +92,7 @@ export function BotsHome({ accountId, sessions, toolsEnabled, onOpenSession }: {
   accountId: string | undefined; sessions: Session[]; toolsEnabled?: boolean
   onOpenSession: (id: string, options?: { draft?: string; replace?: boolean }) => void
 }) {
-  const { bots, canShareWithTeam, error, load } = useBots()
+  const { bots, error, load } = useBots()
   const [creating, setCreating] = React.useState<{ example?: BotExample }>()
   const redirect = useBotChat(id => onOpenSession(id, { replace: true }))
   const created = useBotChat((id, draft) => onOpenSession(id, { draft }))
@@ -122,7 +124,7 @@ export function BotsHome({ accountId, sessions, toolsEnabled, onOpenSession }: {
       <ArchivedBots bots={bots.filter(bot => !bot.enabled)} sessions={sessions} onOpenSession={id => onOpenSession(id)} />
     </div>
   </div>
-    {creating && <NewBot example={creating.example} toolsEnabled={toolsEnabled} canShareWithTeam={canShareWithTeam}
+    {creating && <NewBot example={creating.example} toolsEnabled={toolsEnabled}
       onClose={() => setCreating(undefined)} onCreated={bot => { tried.current = bot.id; return created.open(bot, creating.example?.message) }} />}
   </section>
 }
@@ -172,24 +174,35 @@ export function HomeBots({ sessions, onCreate, onOpenSession }: { sessions: Sess
 }
 
 /** Bots on top, and the selected bot's sessions under them. */
-export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, toolsEnabled, children }: {
+export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, onSearching, toolsEnabled, children }: {
   botId: string | undefined; inChat: boolean; sessions: Session[]; accountId?: string
   onOpenSession: OpenSession; toolsEnabled?: boolean
+  /** Told while a search narrows the bots, for the phone menu, which scrolls this pane as part of itself. */
+  onSearching?: (searching: boolean) => void
   /** The selected bot's sessions. */
   children: React.ReactNode
 }) {
-  const { bots, canShareWithTeam, error, load } = useBots()
+  const { bots, error, load } = useBots()
   const [actionError, setActionError] = React.useState("")
   const [creating, setCreating] = React.useState(false)
   const [search, setSearch] = React.useState<string>()
   const chat = useBotChat(onOpenSession)
   const term = search?.trim().toLowerCase() ?? ""
+  const phone = usePhone()
+  // On a phone the menu scrolls as a whole and keeps its own place. A search is another list.
+  const botsScroll = useSidebarScroll(phone || term ? undefined : "bots")
+  const searching = Boolean(term)
+  // Before the browser paints and reports the shorter list's scroll, so the menu is no longer following by then.
+  React.useLayoutEffect(() => {
+    onSearching?.(searching)
+    return () => onSearching?.(false)
+  }, [searching, onSearching])
   const found = bots?.filter(bot => bot.enabled && `${bot.name} ${bot.description}`.toLowerCase().includes(term)) ?? []
   const mine = found.filter(bot => !accountId || bot.ownerId === accountId)
   const shared = found.filter(bot => accountId && bot.ownerId !== accountId)
   const row = (bot: Bot) => {
     return <BotRow key={bot.id} bot={bot} accountId={accountId} state={botState(bot.id, sessions)}
-      current={inChat && botId === bot.id} disabled={Boolean(chat.opening)} canShareWithTeam={canShareWithTeam === true} onOpen={() => void chat.open(bot)}
+      current={inChat && botId === bot.id} disabled={Boolean(chat.opening)} onOpen={() => void chat.open(bot)}
       onRefresh={load} onError={setActionError} />
   }
   return <>
@@ -203,7 +216,7 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
       <input type="search" autoFocus aria-label="Search bots" placeholder="Search bots" value={search} onChange={event => setSearch(event.target.value)}
         onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setSearch(undefined) } }} /></label>}
     {(actionError || error || chat.error) && <ErrorNotice>{actionError || error || chat.error}</ErrorNotice>}
-    <div className="bot-sidebar-list">
+    <div className="bot-sidebar-list" ref={botsScroll}>
       {mine.map(row)}
       {shared.length > 0 && <><h3>Shared with me</h3>{shared.map(row)}</>}
       {term && !found.length && <p role="status">No matching bots</p>}
@@ -213,6 +226,6 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
       <h3>Sessions from {bots?.find(bot => bot.id === botId)?.name ?? "this bot"}</h3>
       {children}
     </div>
-    {creating && <NewBot toolsEnabled={toolsEnabled} canShareWithTeam={canShareWithTeam} onClose={() => setCreating(false)} onCreated={bot => chat.open(bot)} />}
+    {creating && <NewBot toolsEnabled={toolsEnabled} onClose={() => setCreating(false)} onCreated={bot => chat.open(bot)} />}
   </>
 }

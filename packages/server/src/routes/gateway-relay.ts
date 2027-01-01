@@ -5,7 +5,7 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
-import { botMcpServers, hasInlineMcp, jsonRpcReply, mcpRequest, selectedToolList } from "./bot-mcp.js"
+import { botMcpServers, hasInlineMcp, isManagementTool, reachesManagementServer, jsonRpcReply, mcpRequest, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { createParser } from "eventsource-parser"
@@ -155,7 +155,7 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
     : status !== undefined ? mcpToolHttpErrorCode(status)
     : fields?.code === -32602 && matches(/\bTool [\w.-]{1,128} not found\b/i) ? "tool_unavailable"
     : fields?.code === -32602 || parseError ||
-      matches(/^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|failed validation|unexpected additional propert(?:y|ies))\b/im) ? "invalid_arguments"
+      matches(/^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|failed validation|unexpected additional propert(?:y|ies))\b|^(?:Error:\s*)?validating "arguments": validating \S/im) ? "invalid_arguments"
     : matches(/\bresponse(?: body)? exceeds (?:the )?maximum size\b/i) ? "response_too_large"
     : matches(/\b(?:requires authori[sz]ation|protected by organization SAML enforcement)\b/i) ? "upstream_auth"
     : matches(/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden|not allowed to (?:use|access|call|perform))\b/i) ? "permission_denied"
@@ -186,11 +186,25 @@ function classifyMcpToolError(error: unknown, blocks: string[] = []) {
 // Invalid attribute for issue property number", names what to change. It is
 // kept only when every link is safe on its own, so a quoted body never leaks,
 // and never when the line labels a credential such as "password: ...".
+// A rule about a flag, such as "max_messages requires include_messages=true",
+// is kept with the flag's literal value, and only when true or false is the
+// whole value. A schema rejection keeps its "validating ..." path and the rule
+// that failed ("validating /properties/body_format: enum"). What follows is
+// the value the caller sent, so it stays out of telemetry.
+const mcpSchemaRule = /^(enum|const|type|required|format|pattern|(?:min|max)(?:imum|Length|Items|Properties)|exclusiveM(?:in|ax)imum|multipleOf|uniqueItems|additionalProperties|(?:one|any|all)Of|not): /
 function invalidArgumentsDetail(signal: string) {
-  const line = signal.split(/[\r\n\u2028\u2029]/, 1)[0].replace(/^failed to [a-z ]{1,60}:\s*/i, "")
-  if (mcpCredentialMarker.test(line)) return
+  const first = signal.split(/[\r\n\u2028\u2029]/, 1)[0].replace(/^failed to [a-z ]{1,60}:\s*/i, "")
+  if (mcpCredentialMarker.test(first)) return
+  // A later "validating /...: " can be text the caller sent, so only the first pointer is the validator's own.
+  // The list of unexpected property names is the one remainder the chain below reads, and only in that exact shape.
+  const path = /^(?:Error:\s*)?(validating "arguments": validating root: (?:validating \/[\w\/.~$-]{1,80}: )?)(.*)$/.exec(first)
+  const schema = path && !/^unexpected additional propert(?:y|ies) \[[^\[\]]{0,400}\]$/.test(path[2]) ? path : undefined
+  const line = schema ? (schema[1] + (mcpSchemaRule.exec(schema[2])?.[1] ?? "")).replace(/:\s*$/, "")
+    : first.replace(/\b([A-Za-z_]\w{0,63})=(true|false)(?=[.,;)]?(?:\s|$))/g, "$1 $2")
+  if (line !== first && !line.includes(": ")) return safeMcpErrorDetail(line)
   const names = line
-    .replace(/\[((?:"[A-Za-z_]\w{0,63}"(?:,\s*)?){1,5})\]/g, (_list, names: string) => names.replace(/"/g, ""))
+    .replace(/\[("[A-Za-z_]\w{0,63}"(?:(?:,\s*|\s+)"[A-Za-z_]\w{0,63}"){0,4})(?:,\s*)?\]/g,
+      (_list, quoted: string) => Array.from(quoted.matchAll(/"(\w+)"/g), ([, name]) => name).join(", "))
   const links = names.split(/:\s+/, 5).map(link => safeMcpErrorDetail(link))
   if (links.length < 2 || links.some(link => !link)) return
   return safeMcpErrorDetail(links.join(". "))
@@ -399,16 +413,23 @@ function relayPurpose(path: string) {
   return path === "/mcp" || path === adminMcpPath ? "run-mcp" : "run"
 }
 
+// A turn with secrets calls this relay without the runner's own relay in between. Claude Code
+// then sends its run credential as x-api-key, next to a placeholder bearer token.
+function openRunAccess(request: FastifyRequest, login: DelegatedGatewayLogin, path: string) {
+  const { authorization, "x-api-key": key } = request.headers
+  for (const token of [authorization?.startsWith("Bearer ") && authorization.slice(7), key]) {
+    const access = typeof token === "string" && login.open<RunAccess>(relayPurpose(path), token)
+    if (access) return access
+  }
+}
+
 export function extractGatewayRelayTraceparent(
   request: FastifyRequest,
   login: DelegatedGatewayLogin,
 ): string | undefined {
   const path = request.url.split("?")[0]
   if (!path.startsWith("/api/internal/gateway/")) return undefined
-  const authorization = request.headers.authorization
-  const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
-  if (typeof token !== "string") return undefined
-  const access = login.open<RunAccess>(relayPurpose(path.slice("/api/internal/gateway".length)), token)
+  const access = openRunAccess(request, login, path.slice("/api/internal/gateway".length))
   if (!access || access.expires <= Date.now()) return undefined
   return access.traceparent || undefined
 }
@@ -559,9 +580,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         if (gemini && !/^[\w./-]+:streamGenerateContent$/.test((request.params as { modelOperation: string }).modelOperation)) {
           return reply.code(404).send({ error: "Unknown Gemini operation." })
         }
-        const authorization = request.headers.authorization
-        const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
-        const access = typeof token === "string" && login.open<RunAccess>(relayPurpose(route), token)
+        const access = openRunAccess(request, login, route)
         if (!access) return reply.code(401).send({ error: "Invalid run credential" })
         const activityExpiry = typeof access.runId === "string" && store instanceof PostgresStore
           ? await store.getTurnRelayExpiry(access.runId) : 0
@@ -603,6 +622,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const inlineMcp = modelRelay && hasInlineMcp(request.body)
         if ((access.service || run.initiatorSource === "connector") && inlineMcp) return refuseInactive("service_inline_mcp")
         if (session.unpersonalized && inlineMcp) return reply.code(403).send({ error: "Connectors are off in this unpersonalized chat." })
+        if (inlineMcp && reachesManagementServer(request.body)) {
+          return reply.code(403).send({ error: "Use this session's own Moyai tools instead." })
+        }
         // Every creator credential an automation holds is rechecked against the
         // stored automation, creator and team on each request.
         if (automation && !access.service) {
@@ -710,6 +732,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const rpc = mcp ? mcpRequest.safeParse(request.body).data : undefined
         if (rpc?.method === "tools/call" && (rpc.params?.arguments as { litellm_tool_target?: string } | undefined)?.litellm_tool_target === "litellm_memory") {
           return reply.code(403).send({ error: "Use the knowledge tools for this session." })
+        }
+        if (rpc?.method === "tools/call" && isManagementTool(rpc.params?.name)) {
+          return reply.code(403).send({ error: "Use this session's own Moyai tools instead." })
         }
         const selection = policy?.mcpSelection
         const manual = usesMcp && Array.isArray(selection) ? selection : undefined

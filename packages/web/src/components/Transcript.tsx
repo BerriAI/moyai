@@ -36,23 +36,30 @@ function CopyResponse({ text }: { text: string }) {
   </button>
 }
 
+// Built once: a long conversation stamps every message, and making a formatter costs far more than using one.
+const clock: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" }
+const timeToday = new Intl.DateTimeFormat([], clock)
+const timeThisYear = new Intl.DateTimeFormat([], { month: "short", day: "numeric", ...clock })
+const timeEarlier = new Intl.DateTimeFormat([], { month: "short", day: "numeric", year: "numeric", ...clock })
+
 /** When a message was sent, shown on hover. Its space is always reserved, so it never moves the text. */
 function MessageTime({ at }: { at: string }) {
   const date = new Date(at)
   if (Number.isNaN(date.valueOf())) return null
   const now = new Date()
-  const day: Intl.DateTimeFormatOptions = date.toDateString() === now.toDateString() ? {}
-    : { month: "short", day: "numeric", year: date.getFullYear() === now.getFullYear() ? undefined : "numeric" }
-  return <time className="message-time" dateTime={date.toISOString()}>
-    {date.toLocaleString([], { ...day, hour: "numeric", minute: "2-digit" })}
-  </time>
+  const format = date.toDateString() === now.toDateString() ? timeToday
+    : date.getFullYear() === now.getFullYear() ? timeThisYear : timeEarlier
+  return <time className="message-time" dateTime={date.toISOString()}>{format.format(date)}</time>
 }
 
 // Avoid parsing the entire Markdown history on every streaming update.
-const ResponseText = React.memo(function ResponseText({ text, sessionId, media }: {
+const ResponseText = React.memo(function ResponseText({ text, sessionId, media, finished }: {
   text: string; sessionId: string; media?: ComputerMedia[]
+  /** A finished reply keeps its parsed form for the next time the conversation opens. One still streaming changes with every word. */
+  finished: boolean
 }) {
-  return <Markdown text={text} mentions urlTransform={captureLinks(sessionId, media)} />
+  return <Markdown text={text} mentions urlTransform={captureLinks(sessionId, media)}
+    reuse={finished ? [sessionId, ...(media ?? []).map(item => item.id)].join(" ") : undefined} />
 })
 
 function CompactionBanner({ startedAt }: { startedAt: string }) {
@@ -128,6 +135,10 @@ function SharedMedia({ url, kind, filename, text, label = filename }: {
   </figure>
 }
 
+/** The rows a conversation draws first, enough to fill a screen, and how many earlier ones each later step adds. */
+const LATEST_ROWS = 3
+const EARLIER_ROWS = 6
+
 interface TranscriptProps {
   session: Session
   sessions: Session[]
@@ -158,6 +169,17 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const rows = React.useMemo(() => transcriptRows(timeline, { shared, headings, activeRunId: running && !queued ? activeRunId : undefined }),
     [timeline, shared, headings, running, queued, activeRunId])
   const stopped = React.useMemo(() => stoppedReplies(timeline), [timeline])
+  // Opening a long conversation draws its latest rows at once, since those are the ones on screen.
+  // The history above them follows in steps that yield to touches and typing.
+  const [skipped, setSkipped] = React.useState(() => Math.max(0, rows.length - LATEST_ROWS))
+  React.useEffect(() => {
+    if (skipped) React.startTransition(() => setSkipped(count => Math.max(0, count - EARLIER_ROWS)))
+  }, [skipped])
+  let start = skipped ? Math.min(skipped, Math.max(0, rows.length - LATEST_ROWS)) : 0
+  // Pages next to each other share one grid, so the drawn part never starts inside such a run: a grid that
+  // gained earlier pages would be drawn anew.
+  while (start > 0 && rows[start].kind === "page" && rows[start - 1].kind === "page") start--
+  const shown = start ? rows.slice(start) : rows
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
@@ -183,11 +205,28 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     setShowJump(false)
   }
 
+  // Earlier history arriving above must not move what is being read, and not every browser holds the place itself.
+  // The first row drawn so far marks the place: history lands above it and nothing else does, so however far
+  // it moved on screen is how far the view has to follow.
+  const body = React.useRef<HTMLDivElement>(null)
+  const place = React.useRef<{ row: Element; top: number }>(undefined)
+  const mark = () => {
+    const row = skipped ? body.current?.firstElementChild : undefined
+    place.current = row ? { row, top: row.getBoundingClientRect().top } : undefined
+  }
+  React.useLayoutEffect(() => {
+    const node = viewport.current
+    const held = place.current
+    if (node && held?.row.isConnected && !follow.current) node.scrollTop += held.row.getBoundingClientRect().top - held.top
+  }, [skipped])
+
   React.useLayoutEffect(() => {
     const sent = lastUserMessageId && lastUserMessageId !== previousUserMessageId.current
     previousUserMessageId.current = lastUserMessageId
     if (follow.current || sent) jump()
-  }, [items, lastUserMessageId, approvals, running])
+  }, [items, lastUserMessageId, approvals, running, skipped])
+
+  React.useLayoutEffect(mark)
 
   // Modified clicks keep the browser's own behavior, such as opening a new tab.
   function followArtifact(event: React.MouseEvent<HTMLElement>) {
@@ -267,7 +306,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       const name = String(payload.harnessName ?? harnessNames.get(agentId) ?? agentId)
       return <article key={id} className="message assistant-message" aria-label={name}>
         {agentId !== session.harnessId && <small>{name}</small>}
-        <ResponseText sessionId={session.id} media={media} text={text} />
+        <ResponseText sessionId={session.id} media={media} text={text} finished={kind === "assistant_message"} />
         {kind === "assistant_message" && text && item.reasoningTokens && <span className="response-reasoning">
           {item.reasoningTokens.toLocaleString()} reasoning token{item.reasoningTokens === 1 ? "" : "s"}
         </span>}
@@ -286,13 +325,14 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     <div className="transcript" role="region" aria-label="Conversation" tabIndex={0} ref={viewport}
       onScroll={event => {
         const node = event.currentTarget
+        mark()
         follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
         setShowJump(!follow.current)
       }}>
-      <div className={shared ? "transcript-body shared-transcript" : headings ? "transcript-body bot-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
+      <div ref={body} className={shared ? "transcript-body shared-transcript" : headings ? "transcript-body bot-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
-        {rows.map(renderRow)}
+        {shown.map(renderRow)}
         {waiting && shared && last?.kind === "message" && last.event.kind === "user_message" && <MoyaiByline />}
         {waiting &&
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { z } from "zod"
 import { registerKnowledge } from "./knowledge.js"
 import { registerArtifacts } from "./artifacts.js"
+import { registerGatewayModels } from "./gateway-models.js"
 import { gatewayPermissions, manageGateway } from "../gateway/management.js"
 import { GATEWAY_REQUEST_BYTES, NATIVE_DEFAULT_MODEL, SkillDraftSchema, SkillName, resourceId } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
@@ -26,6 +27,7 @@ export function registerCatalogRoutes(
 ): void {
   registerArtifacts(app, config, gateway)
   registerKnowledge(app, config, gateway, store)
+  registerGatewayModels(app, config, gateway)
   app.get("/api/harnesses", async (request, reply) => {
     const user = getRequestUser(request, config)
     const { global, disabled } = await readHarnessPolicy(store, user ? { userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" } : undefined, config)
@@ -52,7 +54,11 @@ export function registerCatalogRoutes(
   app.get("/api/models", async (request) => {
     const fallbackDefaultModel = !gateway.login ? (await readSessionDefaults(store)).modelId ?? undefined : undefined
     const existing = config.localWorkspace ? config.localHarnessAuthIds : []
-    const models = await gateway.listModels(getRequestUser(request, config)?.id, undefined, undefined, {
+    const userId = getRequestUser(request, config)?.id
+    // After a model change the browser asks for a fresh list. Whichever replica answers drops
+    // only this person's cached lists, so the change shows without waiting for the cache to expire.
+    if (userId && (request.query as { fresh?: string } | undefined)?.fresh === "1") gateway.forgetModelCatalogs(userId)
+    const models = await gateway.listModels(userId, undefined, undefined, {
       fallbackDefaultModel: fallbackDefaultModel === NATIVE_DEFAULT_MODEL ? undefined : fallbackDefaultModel,
     })
     return {

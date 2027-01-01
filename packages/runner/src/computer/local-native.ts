@@ -113,7 +113,7 @@ export class LauncherComputerLease implements ComputerLease {
   private owned = false
   async acquire(signal: AbortSignal) {
     signal.throwIfAborted()
-    if (!process.connected || !process.send) throw new Error("Start local computer use through npm run moyai or npx @berriai/moyai.")
+    if (!process.connected || !process.send) throw new Error("Start local computer use through npm run moyai or the moyai command.")
     if (this.owned) return true
     const requestId = randomUUID()
     return new Promise<boolean>((resolve, reject) => {

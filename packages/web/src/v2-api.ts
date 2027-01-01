@@ -1,5 +1,6 @@
 import type {
   Approval,
+  GatewayModelCatalogView, GatewayModelInput, GatewayModelsView, GatewayProviderInput,
   RoleInputBody,
   RoleView,
   Automation,
@@ -8,7 +9,8 @@ import type {
   OutcomeSummary,
   Bot,
   BotChatAccessChange,
-  WorkspacePerson,
+  BotReach,
+  WorkspacePerson, SharingGroups,
   BotSlackAccess,
   BotSlackDirectory,
   BotSlackOption,
@@ -18,6 +20,10 @@ import type {
   ComputerAction,
   ComputerState,
   DesktopSignInRequest,
+  McpAuthorizationRequest,
+  McpCallbackSettings,
+  McpConnection,
+  McpConsent,
   CatalogConnector,
   GatewayAgent,
   GatewayMcpServer,
@@ -58,6 +64,10 @@ import type {
   SessionGitChanges,
   SessionGitStatus,
   SessionWorkspaceFile,
+  UsageAnalyticsDays,
+  UsageAnalyticsFeature,
+  UsageAnalyticsResponse,
+  UsageAnalyticsScope,
   SessionWorkspaceListing,
   SessionEvent,
   SlackProfileLinkPreview,
@@ -111,6 +121,13 @@ export interface ModelItem {
   provider: string
   /** True for LiteLLM auto routers, which pick the underlying model per request. */
   isAutoRouter?: boolean
+}
+
+export interface SpeechSettingsView {
+  talkModel: string | null
+  dictationModel: string | null
+  /** The models used while a field is blank. Null when the gateway lists none. */
+  found: { talk: string | null; dictation: string | null }
 }
 
 export interface TelemetrySettingsView {
@@ -221,6 +238,12 @@ export const api = {
     req<{ user: MoyaiUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
   desktopSignIn: (request: DesktopSignInRequest) =>
     req<{ url: string }>("/api/auth/desktop", { method: "POST", body: JSON.stringify(request) }),
+  mcpConsent: (request: McpAuthorizationRequest) =>
+    req<McpConsent>("/api/mcp/oauth/consent", { method: "POST", body: JSON.stringify({ request }) }),
+  decideMcpConsent: (request: McpAuthorizationRequest, approved: boolean) =>
+    req<{ url: string }>("/api/mcp/oauth/consent", { method: "POST", body: JSON.stringify({ request, approved }) }),
+  mcpConnections: () => req<{ connections: McpConnection[] }>("/api/mcp/connections"),
+  disconnectMcp: (id: string) => req<{ ok: boolean }>(`/api/mcp/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   personalGateway: () => req<{ enabled: boolean; connected: boolean; revision: string; url: string }>("/api/settings/gateway-key"),
   changeGatewayKey: (accountId: string, revision: string, token?: string) =>
     req<{ connected: boolean; modelCount?: number }>("/api/settings/gateway-key", {
@@ -288,6 +311,9 @@ export const api = {
   telemetrySettings: () => req<TelemetrySettingsView>("/api/admin/settings/telemetry"),
   saveTelemetrySettings: (enabled: boolean) =>
     req<TelemetrySettingsView>("/api/admin/settings/telemetry", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  mcpCallbacks: () => req<McpCallbackSettings>("/api/admin/settings/mcp-callbacks"),
+  saveMcpCallbacks: (body: McpCallbackSettings) =>
+    req<McpCallbackSettings>("/api/admin/settings/mcp-callbacks", { method: "PUT", body: JSON.stringify(body) }),
   postHogSettings: () => req<PostHogSettingsView>("/api/admin/settings/posthog"),
   savePostHogSettings: (body: { enabled: boolean; host: string; projectKey?: string | null }) =>
     req<PostHogSettingsView>("/api/admin/settings/posthog", { method: "PUT", body: JSON.stringify(body) }),
@@ -350,7 +376,8 @@ export const api = {
   }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[]; defaultHarnesses?: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean }>("/api/harnesses"),
-  models: () => req<{ models: ModelItem[] }>("/api/models"),
+  /** `fresh` skips the server's short model list cache, for right after the gateway's models change. */
+  models: (fresh = false) => req<{ models: ModelItem[] }>(fresh ? "/api/models?fresh=1" : "/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
 
   listSkills: (query: string, offset: number, signal: AbortSignal) =>
@@ -427,6 +454,13 @@ export const api = {
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
+  speech: () => req<{ talk: boolean; dictation: boolean }>("/api/speech"),
+  /** Turns one recording into text. */
+  dictate: (recording: Blob) =>
+    req<{ text: string }>("/api/dictation", { method: "POST", body: recording, headers: { "content-type": recording.type || "audio/webm" } }),
+  speechSettings: () => req<SpeechSettingsView>("/api/admin/settings/speech"),
+  saveSpeechSettings: (body: { talkModel: string | null; dictationModel: string | null }) =>
+    req<SpeechSettingsView>("/api/admin/settings/speech", { method: "PUT", body: JSON.stringify(body) }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setSessionPinned: (id: string, pinned: boolean) =>
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ pinned }) }),
@@ -450,6 +484,9 @@ export const api = {
   },
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
+  /** Trades a WebRTC offer for the voice model's answer. Without a session the call starts one. */
+  talk: (id: string | undefined, sdp: string) =>
+    req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }) }),
   sendNow: async (sessionId: string, activeRunId: string, queuedRunId: string) => {
     const { ok } = await req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/send-now`, {
       method: "POST",
@@ -503,7 +540,8 @@ export const api = {
     `/api/bots/${encodeURIComponent(id)}/slack`, { method: "PATCH", body: JSON.stringify(access) }),
   joinBotSlackChannel: (id: string, channel: string) => req<{ ok: boolean }>(
     `/api/bots/${encodeURIComponent(id)}/slack/channels`, { method: "POST", body: JSON.stringify({ channel }) }),
-  listBots: (scope?: "mine") => req<{ bots: Bot[]; canShareWithTeam?: boolean }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
+  listBots: (scope?: "mine") => req<{ bots: Bot[] }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
+  sharingGroups: (signal?: AbortSignal) => req<SharingGroups>("/api/sharing-groups", { signal }),
   people: (q: string) => req<{ people: WorkspacePerson[] }>(`/api/people?q=${encodeURIComponent(q)}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
@@ -512,6 +550,9 @@ export const api = {
       method: "PATCH", body: JSON.stringify({ ...body, expectedUpdatedAt: bot.updatedAt }),
     }),
   deleteBot: (id: string) => req<{ ok: boolean }>(`/api/bots/${id}`, { method: "DELETE" }),
+  botSecretNames: (id: string) => req<{ names: string[] }>(`/api/bots/${encodeURIComponent(id)}/secrets`),
+  changeBotSecret: (id: string, name: string, value: string | null) =>
+    req<{ ok: true }>(`/api/bots/${encodeURIComponent(id)}/secrets`, { method: "PUT", body: JSON.stringify({ name, value }) }),
   openBotChat: (botId: string) => req<{ session: Session }>(`/api/bots/${botId}/chat`, { method: "POST" }),
 
   listOutcomes: () => req<{ outcomes: OutcomeSummary[] }>("/api/outcomes"),
@@ -524,6 +565,10 @@ export const api = {
 
   listAutomations: (signal?: AbortSignal) => req<{
     automations: Automation[]
+    /** Names for the people on shared automations, by user ID. */
+    people?: Record<string, string>
+    /** What runs can reach through each bot, by bot ID. */
+    botReach?: Record<string, BotReach>
     schedulerTimezone?: string
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
@@ -532,7 +577,7 @@ export const api = {
     req<{ statuses: Record<string, Run["status"]> }>(`/api/automations/${encodeURIComponent(id)}/runs`, { signal }),
   createAutomation: (body: Partial<Automation>) =>
     req<{ automation: Automation; webhookUrl?: string | null }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
-  updateAutomation: (id: string, body: Partial<Automation>) =>
+  updateAutomation: (id: string, body: Partial<Automation> & { takeOver?: true; expectedUpdatedAt?: string }) =>
     req<{ automation: Automation; webhookUrl?: string | null }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteAutomation: (id: string) =>
     req<{ ok: boolean }>(`/api/automations/${id}`, { method: "DELETE" }),
@@ -581,6 +626,7 @@ export const api = {
     req<{ name?: string }>(`/api/integrations/slack/channels/${encodeURIComponent(id)}`, { signal }),
   slackUser: (id: string, signal: AbortSignal) =>
     req<{ name?: string }>(`/api/integrations/slack/users/${encodeURIComponent(id)}`, { signal }),
+  slackAvatar: () => req<{ avatarUrl?: string }>("/api/integrations/slack/avatar"),
   slackThread: (id: string, signal: AbortSignal, cursor?: string, oldest?: string) => {
     const query = new URLSearchParams()
     if (cursor) query.set("cursor", cursor)
@@ -616,12 +662,46 @@ export const api = {
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
   saveConnectorOAuthClient: (serverId: string, client: { clientId: string; clientSecret: string }) =>
     req<{ saved: true }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/oauth-client`, { method: "PUT", body: JSON.stringify(client) }),
+  gatewayModels: () => req<GatewayModelsView>("/api/integrations/gateway-models"),
+  gatewayModelCatalog: (provider: string) =>
+    req<GatewayModelCatalogView>(`/api/integrations/gateway-model-catalog?provider=${encodeURIComponent(provider)}`),
+  addGatewayProvider: (body: GatewayProviderInput) =>
+    req<{ saved: true }>("/api/integrations/gateway-providers", { method: "POST", body: JSON.stringify(body) }),
+  removeGatewayProvider: (name: string) =>
+    req<{ deleted: true }>(`/api/integrations/gateway-providers/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  addGatewayModel: (body: GatewayModelInput) =>
+    req<{ saved: true }>("/api/integrations/gateway-models", { method: "POST", body: JSON.stringify(body) }),
+  removeGatewayModel: (id: string) =>
+    req<{ deleted: true }>(`/api/integrations/gateway-models/${encodeURIComponent(id)}`, { method: "DELETE" }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
   createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>
     req<{ connection: Connection }>("/api/connections", { method: "POST", body: JSON.stringify(body) }),
   deleteConnection: (id: string) => req<{ ok: boolean }>(`/api/connections/${id}`, { method: "DELETE" }),
+  getUsageAnalytics: (
+    params: {
+      days?: UsageAnalyticsDays
+      scope?: UsageAnalyticsScope
+      feature?: UsageAnalyticsFeature
+      teamId?: string
+      harnessId?: string
+      timeZone?: string
+      refresh?: boolean
+    } = {},
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams()
+    if (params.days) query.set("days", String(params.days))
+    if (params.scope) query.set("scope", params.scope)
+    if (params.feature) query.set("feature", params.feature)
+    if (params.teamId) query.set("teamId", params.teamId)
+    if (params.harnessId) query.set("harnessId", params.harnessId)
+    if (params.timeZone) query.set("timeZone", params.timeZone)
+    if (params.refresh) query.set("refresh", "1")
+    const suffix = query.toString() ? `?${query.toString()}` : ""
+    return req<UsageAnalyticsResponse>(`/api/analytics/usage${suffix}`, { signal })
+  },
 }
 
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed"

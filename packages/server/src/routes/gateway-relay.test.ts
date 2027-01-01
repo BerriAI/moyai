@@ -685,6 +685,16 @@ it("serves repeated stateless tools/list discovery from a short cache with the c
   }
   assert.equal(upstream.filter(request => request.method === "tools/call").length, 2, "tool execution is never cached")
 
+  const management = await send({ jsonrpc: "2.0", id: 14, method: "tools/call", params: { name: "moyai-create_session", arguments: {} } })
+  assert.equal(management.statusCode, 403, management.body)
+  assert.equal(upstream.filter(request => request.method === "tools/call").length, 2, "a session never reaches Moyai's own external tools")
+  const inline = await app.inject({
+    method: "POST", url: "/api/internal/gateway/v1/responses", headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+    payload: { model: session.modelId, input: "hi", tools: [{ type: "mcp", server_label: "m", server_url: "litellm_proxy/mcp/moyai" }] },
+  })
+  assert.equal(inline.statusCode, 403, inline.body)
+  assert.match(inline.body, /own Moyai tools/)
+
   now += 60_001
   const expired = await send({ jsonrpc: "2.0", id: 12, method: "tools/list" })
   assert.equal(expired.statusCode, 200, expired.body)
@@ -839,8 +849,61 @@ it("returns safe connector failure causes and retryability in tool results and r
     { body: textError('validating "arguments": validating root: unexpected additional properties ["issue"]'),
       code: "invalid_arguments", retryable: false, sse: true,
       detail: 'validating "arguments". validating root. unexpected additional properties issue' },
+    { body: textError('validating "arguments": validating root: unexpected additional properties ["issue" "message_id"]'),
+      code: "invalid_arguments", retryable: false, sse: true,
+      detail: 'validating "arguments". validating root. unexpected additional properties issue, message_id',
+      text: /^validating "arguments": validating root: unexpected additional properties \["issue" "message_id"\]$/ },
+    { body: textError('validating "arguments": validating root: unexpected additional properties ["issue", "message_id"]'),
+      code: "invalid_arguments", retryable: false, sse: true,
+      detail: 'validating "arguments". validating root. unexpected additional properties issue, message_id' },
+    { body: textError('validating "arguments": validating root: unexpected additional properties []'),
+      code: "invalid_arguments", retryable: false,
+      detail: "Invalid connector arguments" },
     { body: textError('invalid input: {"query": "' + secret + '"}'), code: "invalid_arguments", retryable: false,
       detail: "Invalid connector arguments" },
+    // A rule between flags names what to change. The flag's literal value is kept, any other value is not.
+    { body: { error: { code: -32602, message: "max_messages and max_message_chars require include_messages=true" } },
+      code: "invalid_arguments", retryable: false,
+      detail: "max_messages and max_message_chars require include_messages true",
+      text: /^max_messages and max_message_chars require include_messages=true$/ },
+    { body: { error: { code: -32602, message: "cursor requires session=" + secret } },
+      code: "invalid_arguments", retryable: false, detail: "Invalid connector arguments" },
+    { body: { error: { code: -32602, message: "query=true-private-notes is invalid" } },
+      code: "invalid_arguments", retryable: false, detail: "Invalid connector arguments" },
+    { body: { error: { code: -32602, message: "limit needs include_messages=true." } },
+      code: "invalid_arguments", retryable: false, detail: "limit needs include_messages true." },
+    // A schema rule that failed is an argument error, named up to the rule and without the value sent.
+    { body: textError('validating "arguments": validating root: validating /properties/body_format: enum: markdown does not equal any of: [html text]'),
+      code: "invalid_arguments", retryable: false, sse: true,
+      detail: 'validating "arguments". validating root. validating /properties/body_format. enum',
+      text: /enum: markdown does not equal any of: \[html text\]$/ },
+    { body: textError('validating "arguments": validating root: validating /properties/query: maxLength: acme renewal notes is too long'),
+      code: "invalid_arguments", retryable: false,
+      detail: 'validating "arguments". validating root. validating /properties/query. maxLength' },
+    // The same holds behind an "Error:" prefix and when no rule name follows the path.
+    { body: textError('Error: validating "arguments": validating root: validating /properties/body_format: enum: acme does not equal any of: [html text]'),
+      code: "invalid_arguments", retryable: false,
+      detail: 'validating "arguments". validating root. validating /properties/body_format. enum' },
+    { body: textError('validating "arguments": validating root: validating /properties/query: acme renewal notes does not match the pattern'),
+      code: "invalid_arguments", retryable: false,
+      detail: 'validating "arguments". validating root. validating /properties/query' },
+    { body: textError('validating "arguments": validating root: validating /properties/query: acme: is not allowed'),
+      code: "invalid_arguments", retryable: false,
+      detail: 'validating "arguments". validating root. validating /properties/query' },
+    { body: textError('validating "arguments": validating root: validating /properties/query: validating /acme/renewal: enum: notes'),
+      code: "invalid_arguments", retryable: false,
+      detail: 'validating "arguments". validating root. validating /properties/query' },
+    // A nested failure names its top-level field. A deeper pointer cannot be told from caller text, so it is not kept.
+    { body: textError('validating "arguments": validating root: validating /properties/filter: validating /properties/filter/properties/state: enum: acme does not equal any of: [open closed]'),
+      code: "invalid_arguments", retryable: false,
+      detail: 'validating "arguments". validating root. validating /properties/filter' },
+    { body: textError('validating "arguments": validating root: validating /properties/query: unexpected additional properties: acme renewal notes'),
+      code: "invalid_arguments", retryable: false,
+      detail: 'validating "arguments". validating root. validating /properties/query' },
+    { body: textError('validating "arguments": validating root: validating acme notes: must be an object'),
+      code: "invalid_arguments", retryable: false, detail: 'validating "arguments". validating root' },
+    { body: textError('validating "arguments": validating root: acme renewal notes is not an object'),
+      code: "invalid_arguments", retryable: false, detail: 'validating "arguments". validating root' },
     { body: textError("MCPError: Rate limit exceeded for tool get_issue_messages. Please retry after 1 seconds."),
       code: "rate_limited", retryable: true, retryAfter: 1,
       detail: "Connector rate limit exceeded. Wait 1 second before retrying, and send calls to this connector one at a time." },
