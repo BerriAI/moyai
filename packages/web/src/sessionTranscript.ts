@@ -399,7 +399,8 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
   let early: ReturnType<typeof draw> | undefined
   // The first frame is the paint of the tap that opened the session. The kept transcript draws on the one after,
   // so indexing a long transcript cannot hold that paint back.
-  let earlyFrame = remembered && !options.initial && options.onRemembered
+  // An empty one has nothing to draw, and its session may be a draft that only the answer can describe.
+  let earlyFrame = remembered?.length && !options.initial && options.onRemembered
     ? options.requestFrame(() => {
         earlyFrame = options.requestFrame(() => {
           earlyFrame = undefined
@@ -467,7 +468,9 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
     }
     open()
   }).catch(error => {
-    if (!closed) options.onError(error)
+    if (closed) return
+    cancelEarlyFrame()
+    options.onError(error)
   })
 
   return {

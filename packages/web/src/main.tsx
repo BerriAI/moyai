@@ -598,6 +598,9 @@ function App({ account, onAccountChange }: {
 
   React.useEffect(() => {
     appliedSessionRevision.current = ++sessionRefreshRef.current
+    // What an earlier view showed from its list row says nothing about this one.
+    shownFromList.current = null
+    choiceFromList.current = null
     awaitingFirstAnswer.current = false
     decidedApprovals.current.clear()
     settledRuns.current.clear()
@@ -702,6 +705,8 @@ function App({ account, onAccountChange }: {
         applySessionState(detail)
       },
       onMissingRuns: () => {
+        // The request answered, even where a newer revision kept its metadata from applying.
+        failedSessionLoads.current.delete(activeSessionId)
         awaitingFirstAnswer.current = false
         void syncSession()
       },

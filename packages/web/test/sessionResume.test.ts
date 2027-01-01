@@ -763,6 +763,37 @@ test("a kept transcript waits for the request when the caller cannot show the se
   assert.equal(h.frames.size, 0)
 })
 
+test("an empty kept transcript and a failed request draw nothing early", async () => {
+  const h = harness({ A: [] })
+  const cache = new SessionTranscriptCache()
+  cache.remember("A", [])
+  h.open("A", cache, undefined, undefined, () => true)
+  assert.equal(h.frames.size, 0, "there is nothing to draw, and the session may be a draft only the answer describes")
+
+  // A request that fails between the two frames withdraws the second, so the error is not followed by the session.
+  const frames = new Map<number, () => void>()
+  const seen: string[] = []
+  let next = 1
+  cache.remember("B", [message("B", 1)])
+  openSessionTranscript<Detail>({
+    id: "B", cache, revision: { issued: { current: 0 }, applied: { current: 0 } },
+    getSession: async () => { throw new Error("offline") },
+    subscribe: () => () => {},
+    requestFrame: callback => { frames.set(next, callback); return next++ },
+    cancelFrame: handle => { frames.delete(handle) },
+    onRemembered: () => { seen.push("remembered"); return true },
+    onLoaded: () => { seen.push("loaded") },
+    onTimeline: () => { seen.push("timeline") },
+    onEvent: () => {},
+    onError: error => { seen.push(`error:${error.message}`) },
+  })
+  for (const [handle, callback] of [...frames]) { frames.delete(handle); callback() }
+  assert.equal(frames.size, 1)
+  await settle()
+  assert.equal(frames.size, 0)
+  assert.deepEqual(seen, ["error:offline"])
+})
+
 test("a kept transcript drawn early is redrawn when shared history is presented", async () => {
   const server = { A: [message("A", 1), message("A", 2)] }
   const h = harness(server)
