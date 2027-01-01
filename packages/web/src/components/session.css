@@ -352,7 +352,6 @@ button.task-notice:hover { color: var(--ui-foreground); }
 }
 @media (max-width: 720px) {
   .topbar { padding: 4px 16px; }
-  .header-controls:has([aria-expanded]) .pause-label { position: absolute; clip-path: inset(50%); }
   .header-controls > button { padding-inline: 8px; }
   .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary, .turn-work > summary, .tool-file { min-height: 44px; min-width: 44px; }
   /* Keep the icon in line with the text inside its larger target. */

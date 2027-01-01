@@ -117,7 +117,7 @@ it("lays out and paints only the diff blocks near the screen, at a size known be
   assert.match(block, /contain-intrinsic-block-size: calc\(var\(--diff-lines\) \* 20px\)/, "a block reserves 20px for each of its lines")
   assert.match(block, /min-width: fit-content/, "a block is never narrower than its own lines, which would clip them")
   assert.match(css, /\.diff-width \{ width: calc\(var\(--diff-columns\) \* 1ch \+ 96px\); \}/, "the diff is as wide as its widest line before that line is drawn")
-  assert.match(css, /\.workspace-diff, \.workspace-code \{[^}]*line-height: 20px/, "the reserved height matches the line height")
+  assert.match(css, /\.workspace-diff \{[^}]*line-height: 20px/, "the reserved height matches the line height")
 })
 
 it("lays out the blocks off screen one at a time in quiet moments, and stops when the file is closed", () => {

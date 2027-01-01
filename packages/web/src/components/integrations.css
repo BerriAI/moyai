@@ -36,7 +36,7 @@ a.integration-connect:hover { text-decoration: underline; text-underline-offset:
 .integration-details { display: grid; gap: 18px; overflow-wrap: anywhere; }
 .integration-details :is(dl, dd) { margin: 0; }
 .integration-details dl > div { display: grid; grid-template-columns: minmax(80px, 25%) 1fr; padding: 4px 0; }
-.integration-details dt, .integration-help, .integration-details details p { color: var(--ui-muted); font-size: 13.5px; }
+.integration-details dt, .integration-details details p { color: var(--ui-muted); font-size: 13.5px; }
 .integration-details details p { margin-block: 8px; }
 .integration-doc-link { display: inline-flex; align-items: center; gap: 5px; color: var(--ui-accent); font-weight: 500; }
 .integration-doc-link:hover { text-decoration: underline; text-underline-offset: 3px; }
