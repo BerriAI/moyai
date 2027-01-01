@@ -260,10 +260,14 @@ function rowKey(item: TranscriptRow) {
   return item.kind === "heading" || item.kind === "byline" || item.kind === "work" || item.kind === "activity" ? `${item.kind}-${item.id}` : item.id
 }
 
-/** Runs `read` just before React changes the page, while it still shows what the reader sees. No hook runs then. */
-class BeforeDraw extends React.Component<{ read: () => void }> {
-  getSnapshotBeforeUpdate() {
-    this.props.read()
+/**
+ * Runs `read` just before React changes the page, while it still shows what the reader sees. No hook runs then.
+ * Only a draw in which one of `when` changed counts: reading the page's sizes makes the browser lay it out, and a
+ * draw that changes nothing in the conversation should not pay for that.
+ */
+class BeforeDraw extends React.Component<{ read: () => void; when: unknown[] }> {
+  getSnapshotBeforeUpdate(before: { when: unknown[] }) {
+    if (before.when.some((value, index) => value !== this.props.when[index])) this.props.read()
     return null
   }
   componentDidUpdate() {}
@@ -492,7 +496,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
         moved(viewport.current)
         if (follow.current) jump()
       }}>
-        <BeforeDraw read={() => { if (viewport.current) moved(viewport.current) }} />
+        <BeforeDraw read={() => { if (viewport.current) moved(viewport.current) }} when={[items, lastUserMessageId, approvals, running, skipped]} />
         {shown.map(renderRow)}
         {waiting && shared && last?.kind === "message" && last.event.kind === "user_message" && <MoyaiByline />}
         {waiting &&
