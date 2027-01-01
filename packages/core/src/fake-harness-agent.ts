@@ -1,19 +1,25 @@
 // The process behind fakeHarness(): an ACP agent that replays a script.
 import { Readable, Writable } from "node:stream"
 import { agent, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk"
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { FakeRequest, FakeTurn } from "./testing.js"
 
 // The folder fakeHarness() made: the script, how far it has played, and the log the test reads.
 const dir = process.argv[2]!
-const cursor = join(dir, "cursor")
+const script = JSON.parse(readFileSync(join(dir, "script.json"), "utf8")) as { turns: FakeTurn[]; models?: string[] }
 const state = {
   nextTurn(): FakeTurn | undefined {
-    const turns = JSON.parse(readFileSync(join(dir, "turns.json"), "utf8")) as FakeTurn[]
-    const index = existsSync(cursor) ? Number(readFileSync(cursor, "utf8")) : 0
-    writeFileSync(cursor, String(index + 1))
-    return turns[index]
+    // Creating a file that must not exist is atomic, so two processes never claim the same turn.
+    for (let index = 0; index < script.turns.length; index++) {
+      try {
+        writeFileSync(join(dir, `turn-${index}.claimed`), "", { flag: "wx" })
+        return script.turns[index]
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      }
+    }
+    return undefined
   },
   record(method: FakeRequest["method"], params: unknown): void {
     appendFileSync(join(dir, "requests.jsonl"), `${JSON.stringify({ method, params })}\n`)
@@ -28,7 +34,17 @@ const connection = agent({ name: "moyai-fake-harness" })
   })
   .onRequest(methods.agent.session.new, ({ params }) => {
     state.record("session/new", params)
-    return { sessionId: "fake-session" }
+    const [currentValue, ...rest] = script.models ?? []
+    if (currentValue === undefined) return { sessionId: "fake-session" }
+    const options = [currentValue, ...rest].map(value => ({ value, name: value }))
+    return {
+      sessionId: "fake-session",
+      configOptions: [{ id: "model", name: "Model", category: "model", type: "select" as const, currentValue, options }],
+    }
+  })
+  .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
+    state.record("session/set_config_option", params)
+    return { configOptions: [] }
   })
   .onRequest("session/set_model", params => params, ({ params }) => {
     state.record("session/set_model", params)

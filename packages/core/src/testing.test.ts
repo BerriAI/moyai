@@ -1,12 +1,13 @@
 import { it } from "node:test"
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
+import { existsSync } from "node:fs"
 import { Readable, Writable } from "node:stream"
 import { client, methods, ndJsonStream, PROTOCOL_VERSION, type SessionUpdate } from "@agentclientprotocol/sdk"
 import { fakeHarness, type FakeHarness } from "./testing.js"
 
 /** Starts the fake the way any ACP client would, sends one prompt and returns what came back. */
-async function prompt(fake: FakeHarness, text: string) {
+async function prompt(fake: FakeHarness, text: string, model?: string) {
   const child = spawn(fake.launch.executable, fake.launch.args, { stdio: ["pipe", "pipe", "inherit"] })
   const updates: SessionUpdate[] = []
   const connection = client({ name: "test" })
@@ -16,7 +17,9 @@ async function prompt(fake: FakeHarness, text: string) {
     .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
   try {
     await connection.agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} })
-    const { sessionId } = await connection.agent.request(methods.agent.session.new, { cwd: process.cwd(), mcpServers: [] })
+    const { sessionId, configOptions } = await connection.agent.request(methods.agent.session.new, { cwd: process.cwd(), mcpServers: [] })
+    const option = configOptions?.find(candidate => candidate.category === "model")
+    if (model && option) await connection.agent.request(methods.agent.session.setConfigOption, { sessionId, configId: option.id, value: model })
     const { stopReason } = await connection.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text }] })
     return { updates, stopReason }
   } finally {
@@ -58,4 +61,32 @@ it("asks for permission, records the answer, and fails a turn scripted to fail",
   assert.deepEqual((await prompt(fake, "run the tests")).updates, [text("ran it")])
   assert.deepEqual(fake.requests().find(request => request.method === "permission")?.params, { outcome: { outcome: "selected", optionId: "yes" } })
   await assert.rejects(prompt(fake, "again"), error => (error as { data?: { details?: string } }).data?.details === "model overloaded")
+})
+
+it("gives two processes prompted at once different turns", async () => {
+  const fake = fakeHarness({ turns: [{ steps: ["first"] }, { steps: ["second"] }] })
+
+  const replies = await Promise.all([prompt(fake, "one"), prompt(fake, "two")])
+
+  assert.deepEqual(replies.map(reply => reply.updates).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))), [[text("first")], [text("second")]])
+})
+
+it("offers a model option when given models and records the one the client selects", async () => {
+  const fake = fakeHarness({ turns: [{ steps: ["ok"] }], models: ["small", "large"] })
+
+  await prompt(fake, "go", "large")
+
+  const selected = fake.requests().find(request => request.method === "session/set_config_option")
+  assert.deepEqual(selected?.params, { sessionId: "fake-session", configId: "model", value: "large" })
+})
+
+it("removes its temporary files on close", () => {
+  const fake = fakeHarness({ turns: [] })
+  const dir = fake.launch.args.at(-1)!
+  assert.equal(existsSync(dir), true)
+
+  fake.close()
+
+  assert.equal(existsSync(dir), false)
+  assert.deepEqual(fake.requests(), [])
 })
