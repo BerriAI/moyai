@@ -14,9 +14,10 @@ import { currentAppearance, setAppearance, subscribeAppearance } from "../appear
 import { Field, ManagementDialog } from "./ManagementUI"
 import { setSidebarOpen } from "../sidebarOpenState"
 import { useSidebarScroll } from "../sidebarScrollState"
-import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, personalSessions, SessionHistory, sessionBotId, workingFamilies, type OrganizationAction } from "./SessionHistory"
+import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, personalSessions, PHONE_FIRST_ROWS, SessionHistory, sessionBotId, workingFamilies, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
 import { usePhone } from "../phone"
+import { closeMobileMenu, useMobileMenu } from "../mobileMenu"
 import { BotSidebar } from "./BotsPanel"
 import { botState } from "./botWorkState"
 import { SlackSessions } from "./SlackThread"
@@ -36,6 +37,16 @@ function SessionList({ scrollKey, children }: { scrollKey?: string; children: Re
   </div>
 }
 
+/* A modal turns pointer events off on body, and every element inherits that, so opening the phone menu over a long
+   transcript restyled all of it, and closing the menu did so again. The page keeps its own value while the menu is
+   open. The scrim covers the page, so nothing behind the menu can be tapped. */
+function PageBehindMenu() {
+  React.useLayoutEffect(() => { document.getElementById("root")?.classList.add("behind-menu") }, [])
+  // A passive cleanup runs after the dialog's own, which puts body back first, so the page does not inherit the change on the way out.
+  React.useEffect(() => () => document.getElementById("root")?.classList.remove("behind-menu"), [])
+  return null
+}
+
 /* The full-screen sessions view is the docked list expanded; its Dock button comes back. The docked list keeps a single labeled action (New session), so Expand is icon-only. */
 function ExpandToggle({ onExpand }: { onExpand: () => void }) {
   return <button type="button" className="new-folder" onClick={onExpand}
@@ -48,10 +59,6 @@ interface SidebarProps {
   account?: GatewayAccount
   collapsed: boolean
   onToggle: () => void
-  mobileOpen: boolean
-  /** The session group the phone menu scrolls to as it opens. */
-  mobileGroup?: string
-  onCloseMobile: () => void
   /** The id of the open `nav.tab` entry. */
   activeTab: string
   onSelectTab: (tab: string) => void
@@ -204,7 +211,7 @@ export function SidebarPane({ title, className, style, header, children }: {
 const botSessionsShown = 30
 
 export function Sidebar({
-  account, collapsed, onToggle, mobileOpen, mobileGroup, onCloseMobile, activeTab, onSelectTab, onOpenSlackConnection,
+  account, collapsed, onToggle, activeTab, onSelectTab, onOpenSlackConnection,
   folders, onOrganized, sessions, activeSessionId, onSelectSession, onOpenBotSession, onDeleteSession, onTogglePinSession, onAcknowledgeSessions,
   onMoveSessionToFolder,
   externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
@@ -212,6 +219,8 @@ export function Sidebar({
   const [search, setSearch] = React.useState("")
   const mobileScroll = React.useRef<HTMLDivElement>(null)
   const phone = usePhone()
+  // The group is the one the phone menu scrolls to as it opens.
+  const { open: mobileOpen, group: mobileGroup } = useMobileMenu()
   const [paneWidth, setPaneWidth] = React.useState(savedPaneWidth)
   const slack = React.useContext(SlackSessions)
   const [action, setAction] = React.useState<OrganizationAction>()
@@ -343,6 +352,8 @@ export function Sidebar({
         <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
       {/* The default "Anyone · Anywhere" choice has an empty label and narrows nothing, so it must not count as filtering. */}
       <SessionHistory folders={running ? [] : filter?.folders ?? folders} onAction={setAction} key={term ? "search" : "recent"} rows={running ?? results} flat={Boolean(term)} automationNames={automationNames}
+        // A Home link scrolls to its group as the menu opens, so rows that arrived later above the group would move it.
+        firstRows={mobileOpen && !atGroup ? PHONE_FIRST_ROWS : undefined}
         matches={filter?.label ? filter.matches : undefined}
         inProject={filter?.label ? filter.inProject : undefined} openFolder={filter?.label ? filter.projectId : undefined}
         selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
@@ -426,7 +437,7 @@ export function Sidebar({
 
   // The closed menu shows nothing on a phone, so it must not keep every session drawn behind the page.
   if (phone && !mobileOpen) return <aside className="sidebar" aria-label="Sidebar"><>{dialogs}</></aside>
-  if (mobileOpen) return <Dialog.Root open onOpenChange={open => { if (!open) onCloseMobile() }}>
+  if (mobileOpen) return <Dialog.Root open onOpenChange={open => { if (!open) closeMobileMenu() }}>
     <Dialog.Portal>
       <Dialog.Overlay className="sidebar-scrim" />
       <Dialog.Content className="sidebar mobile-sidebar" aria-describedby={undefined}
@@ -439,8 +450,9 @@ export function Sidebar({
           if (scroll && group) scroll.scrollTop = group.getBoundingClientRect().top - scroll.getBoundingClientRect().top
         }}
         onEscapeKeyDown={event => { if (search) { event.preventDefault(); setSearch("") } }}>
+        <PageBehindMenu />
         <Dialog.Title className="sr-only">Navigation</Dialog.Title>
-        <div className="mobile-sidebar-head"><SidebarLogo expanded onToggle={onCloseMobile} /></div>
+        <div className="mobile-sidebar-head"><SidebarLogo expanded onToggle={closeMobileMenu} /></div>
         <div className="mobile-sidebar-scroll" tabIndex={-1} ref={mobileScrollRef}>
           {!botChat && searchRow}
           {!term && <nav aria-label="Main navigation" className="mobile-places">
