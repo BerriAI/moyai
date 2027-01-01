@@ -35,6 +35,8 @@ export interface GatewayAccount {
   gatewaySignIn?: boolean
   skillsEnabled?: boolean
   skillsHubUrl?: string
+  /** Whether a LiteLLM gateway is connected. Unset where the deployment cannot say. */
+  gatewayConnected?: boolean
   /** Gateway usage dashboard pre-filtered to Moyai's request tag. */
   usageUrl?: string
   canSignOut?: boolean
@@ -103,10 +105,10 @@ export function GatewaySignIn({ children }: {
       }
       if (signedIn && !response?.ok) throw new Error()
       if (response?.ok) {
-        const { user, directoryId, teamAlias, sessionPreference, responsePreference, knowledgeSkips, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl } = await response.json()
+        const { user, directoryId, teamAlias, sessionPreference, responsePreference, knowledgeSkips, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, gatewayConnected, usageUrl } = await response.json()
         if (!isCurrent()) return
         setAccount({
-          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, knowledgeSkips, signIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl, mode: config.mode,
+          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, knowledgeSkips, signIn, personalGateway, skillsEnabled, skillsHubUrl, gatewayConnected, usageUrl, mode: config.mode,
           gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
           canSignOut: config.mode === "accounts" || config.mode === "litellm",
         })
