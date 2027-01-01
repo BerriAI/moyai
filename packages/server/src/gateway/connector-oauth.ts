@@ -149,6 +149,17 @@ export class ConnectorOAuth {
   }
 
   /**
+   * Which sign-in a callback belongs to, without using the state up. Null when it cannot be read or was
+   * started by another account. A signed-out browser may ask: the state only ever travels in the browser
+   * that started the sign-in, and the answer leads to a start that asks for a sign-in first.
+   */
+  describe(userId: string | undefined, sealedState: string): { serverId: string; popup: boolean } | null {
+    const state = this.login.open<OAuthState>(statePurpose, sealedState)
+    if (!state || (userId !== undefined && state.userId !== userId) || typeof state.serverId !== "string") return null
+    return { serverId: state.serverId, popup: state.popup === true }
+  }
+
+  /**
    * Finishes the hand-off for the signed-in person: exchanges the code,
    * stores the credential on the gateway, then notifies completion handlers.
    */
