@@ -7,7 +7,7 @@ import type { SlackBinding, SlackToolAccess } from "./access.js"
 import { historyReadMs, pageInfo, threadMessage } from "./thread.js"
 import { result } from "./result.js"
 
-type SearchAccess = Pick<SlackToolAccess, "channel" | "fromSlack" | "origin"> & {
+type SearchAccess = Pick<SlackToolAccess, "channel" | "fromSlack" | "origin" | "readChannel"> & {
   binding: Pick<SlackBinding, "botUserId">
 }
 
@@ -69,11 +69,16 @@ function defaultChannel(access: SearchAccess) {
 }
 
 async function search(access: SearchAccess, args: Search, signal: AbortSignal) {
-  const { threadTs, latest, oldest } = args
+  const { latest, oldest } = args
   if (access.fromSlack && !access.origin) throw new WorkspaceError("The originating Slack conversation is unavailable.")
   const channel = args.channel ?? defaultChannel(access)
   if (!channel) throw new WorkspaceError("This conversation has no Slack channel to default to. Pass channel with an ID from list_channels.")
   if (latest && oldest && Number(latest) <= Number(oldest)) throw new WorkspaceError("Use an earlier oldest timestamp.")
+  return access.readChannel(channel, () => scan(access, channel, args, signal))
+}
+
+async function scan(access: SearchAccess, channel: string, args: Search, signal: AbortSignal) {
+  const { threadTs } = args
   const { botUserId } = access.binding
   const threads: Thread[] = []
   const deadline = Date.now() + historyReadMs
