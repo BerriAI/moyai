@@ -29,8 +29,8 @@ function page() {
     /** An input at `time`, which the page hears about no earlier than that. `send` when it sends a message. */
     input(type: "tap" | "key" | "back", time: number, send = false) {
       clock.time = Math.max(clock.time, time)
-      timing.input(type, time, send)
-      if (send) timing.sending()
+      timing.input(type, time)
+      if (send) { timing.submitting(); timing.sending(); timing.submitted() }
     },
     /** The app's frame is up, so what follows is no longer part of loading. */
     ready() { timing.shellDrawn(); paint(clock.time) },
@@ -750,40 +750,39 @@ test("a tap while a session is still being drawn does not lose its opening, and 
 test("a send with files counts from the tap on send, through the upload", () => {
   const { timing, at, paint, entries } = page()
   at(1000)
-  timing.input("tap", 1000, true)
-  // The files upload for four seconds before the message is accepted.
+  timing.input("tap", 1000)
+  timing.submitting()
+  // The files upload for four seconds, and the person taps something else meanwhile.
+  at(3000)
+  timing.input("tap", 3000)
   at(5000)
   timing.sending()
+  timing.submitted()
   at(5400)
   timing.messageShown()
   paint(5450)
   assert.deepEqual(entries(), [{ kind: "send", at: 1000, ms: 4450 }])
-  // Whatever else the person taps while the files upload, the send still counts from its own tap.
+  // Enter that picked a skill, or a message the composer refused or could not upload, starts nothing. A message
+  // spoken afterwards counts from when it was accepted.
   at(10_000)
-  timing.input("tap", 10_000, true)
-  at(12_000)
-  timing.input("tap", 12_000)
-  at(12_500)
+  timing.input("key", 10_000)
+  at(11_000)
+  timing.input("tap", 11_000)
+  timing.submitting()
+  timing.submitted()
+  at(14_000)
   timing.sending()
-  at(12_800)
+  at(14_300)
   timing.messageShown()
-  paint(12_850)
-  assert.deepEqual(entries()[1], { kind: "send", at: 10_000, ms: 2850 })
-  // Any other input is not what sent a message accepted now, as when one is spoken.
-  at(20_000)
-  timing.input("tap", 20_000)
-  at(24_000)
-  timing.sending()
-  at(24_300)
-  timing.messageShown()
-  paint(24_350)
-  assert.deepEqual(entries()[2], { kind: "send", at: 24_000, ms: 350 })
+  paint(14_350)
+  assert.deepEqual(entries()[1], { kind: "send", at: 14_000, ms: 350 })
 })
 
 test("a message accepted after the person went to another session is not timed there", () => {
   const { timing, at, paint, entries } = page()
   at(1000)
-  timing.input("tap", 1000, true)
+  timing.input("tap", 1000)
+  timing.submitting()
   // The files are still uploading when the person opens another session.
   at(2000)
   timing.input("tap", 2000)
@@ -791,6 +790,7 @@ test("a message accepted after the person went to another session is not timed t
   timing.sessionOpening("other", false).loaded(40)
   at(2300)
   timing.sending()
+  timing.submitted()
   timing.transcriptDrawn("other", 12, true, true)
   timing.messageShown()
   paint(2500)

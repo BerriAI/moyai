@@ -109,8 +109,8 @@ export function createTiming(clock: Clock) {
   let drawnId: string | undefined
   let pendingMenu: number | undefined
   let pendingSend: number | undefined
-  /** The latest tap on send, or Enter in the composer, until a message is accepted for it. */
-  let sendInput: number | undefined
+  /** When the composer took the message being sent now, counted from the tap or key that submitted it. */
+  let submitAt: number | undefined
   let inputs = 0
   let openedAt = 0
   let othersWrite = false
@@ -185,32 +185,39 @@ export function createTiming(clock: Clock) {
   }
 
   return {
-    /** A tap, a key or a step through history. `sends` for the send button or Enter in the composer. */
-    input(type: Input, at: number, sends = false) {
+    /** A tap, a key or a step through history. */
+    input(type: Input, at: number) {
       inputs++
       lastInput = { type, at, used: false }
-      if (sends) sendInput = at
     },
+
+    /**
+     * The composer took a message and is sending it, which starts with uploading its files. It counts from the tap
+     * or the key that submitted it. `submitted` follows when that is over, sent or not.
+     */
+    submitting() {
+      const now = clock.now()
+      submitAt = lastInput && lastInput.at > 0 && lastInput.at <= now && now - lastInput.at <= 1000 ? lastInput.at : now
+    },
+
+    submitted() { submitAt = undefined },
 
     /** How many inputs have been handled. None can be while the page is busy putting something on screen. */
     inputsSeen: () => inputs,
 
     /**
-     * A message was accepted for sending. It counts from the tap or the key that sent it. Enter in the composer can
-     * also pick a skill or be refused, so the input alone does not say a message is on its way. Files are uploaded
-     * between the tap and the acceptance, and the person waits for that too, so a tap on send is looked back for
-     * for across anything else they do meanwhile.
+     * A message is on its way. It counts from when the composer took it, so through the upload of its files. One
+     * that did not come through the composer, a spoken one, counts from now. Enter in the composer can also pick
+     * a skill or be refused, so an input alone never says a message is on its way.
      */
     sending() {
-      const now = clock.now()
-      // One tap sends one message. One accepted with no such tap behind it, a spoken one, counts from now.
-      const tapped = sendInput !== undefined && sendInput > 0 && sendInput <= now && now - sendInput <= SEND_WAIT_MS ? sendInput : undefined
-      sendInput = undefined
-      // After the tap the person went to another session. The message shows in one no longer on the page, and
+      const from = submitAt ?? clock.now()
+      // After submitting, the person went to another session. The message shows in one no longer on the page, and
       // the messages of the one that is are not it.
-      if (othersWrite || (tapped !== undefined && tapped < openedAt)) return
-      pendingSend = tapped ?? now
+      if (othersWrite || from < openedAt) return
+      pendingSend = from
     },
+
 
 
     /** The page went to the background, or came back from it. */
@@ -447,9 +454,8 @@ export function startTiming(): void {
   if (document.visibilityState === "hidden") timing.visibilityChanged(true)
   document.addEventListener("visibilitychange", () => timing.visibilityChanged(document.visibilityState === "hidden"))
   const passive = { capture: true, passive: true }
-  const within = (event: Event, selector: string) => event.target instanceof Element && Boolean(event.target.closest(selector))
-  document.addEventListener("click", event => timing.input("tap", event.timeStamp, within(event, ".composer-send")), passive)
-  document.addEventListener("keydown", event => timing.input("key", event.timeStamp, event.key === "Enter" && within(event, ".composer")), passive)
+  document.addEventListener("click", event => timing.input("tap", event.timeStamp), passive)
+  document.addEventListener("keydown", event => timing.input("key", event.timeStamp), passive)
   window.addEventListener("popstate", event => timing.input("back", event.timeStamp))
   try {
     // The browser stops timing requests once it holds 250 of them. Nothing else here reads them, so they make room.
