@@ -56,7 +56,7 @@ test("opening a session from a tap is split into request, network, parse and dra
   paint(3100)
   assert.deepEqual(entries(), [{
     kind: "session_open", at: 1000, from: "tap", cached: false,
-    request: 42, network: 300, parse: 58, first: 900, full: 2100, kb: 2048, wireKb: 300, events: 3000, rows: 400,
+    request: 42, network: 300, parse: 58, draw: 500, first: 900, full: 2100, kb: 2048, wireKb: 300, events: 3000, rows: 400,
   }])
 })
 
@@ -72,7 +72,7 @@ test("a short session is drawn whole in one frame", () => {
   const [entry] = entries()
   assert.deepEqual([entry.kind === "session_open" && entry.first, entry.kind === "session_open" && entry.full], [160, 160])
   // The browser did not time the request, so the wait for the answer stands in for it and no size is claimed.
-  assert.deepEqual(entry, { kind: "session_open", at: 100, from: "tap", cached: false, request: 10, network: 90, first: 160, full: 160, events: 4, rows: 3 })
+  assert.deepEqual(entry, { kind: "session_open", at: 100, from: "tap", cached: false, request: 10, network: 90, draw: 60, first: 160, full: 160, events: 4, rows: 3 })
 })
 
 test("a session opened by a link counts from the start of the page load, and only the first one does", () => {
@@ -119,7 +119,7 @@ test("a remembered session says so and claims no event count", () => {
   opening.loaded(0)
   timing.transcriptDrawn("a", 30, true, true)
   paint(640)
-  assert.deepEqual(entries(), [{ kind: "session_open", at: 500, from: "back", cached: true, request: 6, network: 34, parse: 5, kb: 2, wireKb: 1, first: 140, full: 140, rows: 30 }])
+  assert.deepEqual(entries(), [{ kind: "session_open", at: 500, from: "back", cached: true, request: 6, network: 34, parse: 5, kb: 2, wireKb: 1, draw: 95, first: 140, full: 140, rows: 30 }])
   // Every refresh asks for the same address, before and after. The request is the one that ran while this opened.
   input("tap", 9000)
   at(9010)
@@ -133,7 +133,7 @@ test("a remembered session says so and claims no event count", () => {
   requested("/api/sessions/b?metadataOnly=true", 9200, 9260, 8192, 1024)
   timing.transcriptDrawn("b", 30, true, false)
   paint(9400)
-  assert.deepEqual(entries()[1], { kind: "session_open", at: 9000, from: "tap", cached: true, request: 12, network: 28, parse: 10, kb: 3, wireKb: 2, first: 100, full: 400, rows: 30 })
+  assert.deepEqual(entries()[1], { kind: "session_open", at: 9000, from: "tap", cached: true, request: 12, network: 28, parse: 10, kb: 3, wireKb: 2, draw: 50, first: 100, full: 400, rows: 30 })
   // When the browser has dropped its timing of the request, the wait for the answer stands in and no size is claimed.
   input("tap", 20_000)
   at(20_010)
@@ -143,7 +143,7 @@ test("a remembered session says so and claims no event count", () => {
   dropped.loaded(0)
   timing.transcriptDrawn("c", 30, true, true)
   paint(20_100)
-  assert.deepEqual(entries()[2], { kind: "session_open", at: 20_000, from: "tap", cached: true, request: 10, network: 40, first: 100, full: 100, rows: 30 })
+  assert.deepEqual(entries()[2], { kind: "session_open", at: 20_000, from: "tap", cached: true, request: 10, network: 40, draw: 50, first: 100, full: 100, rows: 30 })
 })
 
 test("leaving before the whole conversation is drawn keeps the part that was timed", () => {
@@ -154,7 +154,7 @@ test("leaving before the whole conversation is drawn keeps the part that was tim
   timing.transcriptDrawn("a", 200, false, true)
   paint(400)
   timing.transcriptLeft("a")
-  assert.deepEqual(entries(), [{ kind: "session_open", at: 100, from: "tap", cached: false, request: 10, network: 0, first: 300, events: 900 }])
+  assert.deepEqual(entries(), [{ kind: "session_open", at: 100, from: "tap", cached: false, request: 10, network: 0, draw: 290, first: 300, events: 900 }])
   // Its last frame arriving afterwards adds nothing.
   timing.transcriptDrawn("a", 200, true, false)
   paint(900)
@@ -485,7 +485,7 @@ test("timing a session's request passes its answer and its failure through untou
   assert.equal(await answer, detail)
   timing.transcriptDrawn("a/b", 3, true, true)
   paint(150)
-  assert.deepEqual(entries(), [{ kind: "session_open", at: 50, from: "tap", cached: false, request: 12, network: 20, parse: 8, kb: 4, wireKb: 1, first: 100, full: 100, events: 3, rows: 3 }])
+  assert.deepEqual(entries(), [{ kind: "session_open", at: 50, from: "tap", cached: false, request: 12, network: 20, parse: 8, kb: 4, wireKb: 1, draw: 60, first: 100, full: 100, events: 3, rows: 3 }])
   await assert.rejects(load("gone", true), /Not found/)
   timing.transcriptDrawn("gone", 3, true, true)
   paint(400)
@@ -523,7 +523,7 @@ test("asking for the open session again, as switching tabs does, is not an openi
   timing.longTask(30_020, 250)
   paint(30_300)
   assert.deepEqual(entries().slice(3), [
-    { kind: "session_open", at: 30_000, from: "tap", cached: true, request: 10, network: 0, first: 300, full: 300, rows: 12 },
+    { kind: "session_open", at: 30_000, from: "tap", cached: true, request: 10, network: 0, draw: 290, first: 300, full: 300, rows: 12 },
     { kind: "long_task", at: 30_020, ms: 250, doing: "session_open" },
   ])
 })
@@ -617,7 +617,7 @@ test("a session opened by a link finds the request made before the app started",
   paint(2100)
   assert.deepEqual(entries(), [{
     kind: "session_open", at: 0, from: "load", cached: false,
-    request: 120, network: 780, parse: 620, kb: 2048, wireKb: 300, first: 2100, full: 2100, events: 800, rows: 90,
+    request: 120, network: 780, parse: 620, kb: 2048, wireKb: 300, draw: 580, first: 2100, full: 2100, events: 800, rows: 90,
   }])
 })
 
@@ -654,9 +654,10 @@ test("a request the press started before the tap is still this opening's", () =>
   opening.loaded(500)
   timing.transcriptDrawn("a", 60, true, true)
   paint(10_600)
+  // The drawing took 400 ms. Worked out from the parts it would read 330, since 120 ms of the request ran before the tap.
   assert.deepEqual(entries(), [{
     kind: "session_open", at: 10_000, from: "tap", cached: false,
-    request: 0, network: 270, parse: 50, kb: 2048, wireKb: 300, first: 600, full: 600, events: 500, rows: 60,
+    request: 0, network: 270, parse: 50, kb: 2048, wireKb: 300, draw: 400, first: 600, full: 600, events: 500, rows: 60,
   }])
 })
 

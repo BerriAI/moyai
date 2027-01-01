@@ -32,7 +32,7 @@ export function timingReport({ load, sessions, worstInput, slowInputs, longTasks
     if (entry.kind === "session_open") {
       const waited = entry.request !== undefined && entry.network !== undefined
         ? `: request ${entry.request}, network ${entry.network}${entry.parse === undefined ? "" : `, parse ${entry.parse}`}, `
-          + `draw ${Math.max(0, entry.first - entry.request - entry.network - (entry.parse ?? 0))}`
+          + `draw ${entry.draw}`
         : ""
       lines.push(`${at} open session (${entry.from}${entry.cached ? ", cached" : ""}) first message ${entry.first} ms, `
         + `${entry.full === undefined ? "left before all was drawn" : `all ${entry.full} ms`}${waited}`

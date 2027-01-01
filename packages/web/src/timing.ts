@@ -41,6 +41,8 @@ export type TimingEntry =
     network?: number
     /** From the last byte to the answer reaching the app. Missing when the browser did not time the request. */
     parse?: number
+    /** From the answer reaching the app until the latest messages were painted. Missing with the three above. */
+    draw?: number
     /** From the input until the latest messages were painted. */
     first: number
     /** From the input until the whole conversation was painted. Missing when the person left first. */
@@ -161,6 +163,8 @@ export function createTiming(clock: Clock) {
         network: whole(request ? request.end - request.start : waited.loaded - span.requested),
       }),
       ...(waited && request && { parse: whole(waited.loaded - request.end), kb: whole(request.bytes / 1024), wireKb: whole(request.wireBytes / 1024) }),
+      // Measured, not worked out from the parts: a request the press started ran partly before the input.
+      ...(waited && { draw: whole(span.start + span.first - waited.loaded) }),
       first: whole(span.first),
       ...(fullAt !== undefined && { full: whole(fullAt - span.start) }),
       ...(span.cached ? {} : { events: span.events }),
