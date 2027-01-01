@@ -16,17 +16,25 @@ function logChange(message: string, actor: string, plugin: InstalledMoyaiPlugin)
 }
 
 /** Admin-only: a Moyai plugin runs as server code, so only admins may see or change the list. */
-export function registerPluginRoutes(app: FastifyInstance, config: AppConfig, plugins: PluginHost): void {
+export function registerPluginRoutes(
+  app: FastifyInstance,
+  config: AppConfig,
+  plugins: PluginHost,
+  /** The installed records as they were when this process loaded them. */
+  loadedAtStart: () => readonly InstalledMoyaiPlugin[],
+): void {
   app.get("/api/admin/plugins", async (request, reply) => {
     const auth = requireAdmin(getRequestUser(request, config))
     if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
     const installed = await plugins.list()
-    // `load` is null until the server restarts with this commit installed. A report for an older pin of
-    // the same plugin does not describe the record shown, so it is left out.
+    // `load` is null until the server restarts with this record installed. A report describes the
+    // repository, folder and commit that were loaded at start, so it is shown only for that same record.
+    const loaded = loadedAtStart()
     return {
       plugins: installed.map(plugin => {
-        const report = plugins.report(plugin.id)
-        return { ...plugin, load: report?.commitSha === plugin.commitSha ? report : null }
+        const running = loaded.some(was =>
+          was.id === plugin.id && was.repoUrl === plugin.repoUrl && was.subpath === plugin.subpath && was.commitSha === plugin.commitSha)
+        return { ...plugin, load: running ? plugins.report(plugin.id) : null }
       }),
     }
   })
