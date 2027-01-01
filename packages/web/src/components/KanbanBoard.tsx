@@ -51,6 +51,7 @@ import {
   isWorkingStatus,
   liveBoardTask,
   resolveBoardScope,
+  sameBoardTask,
   scopeHeading,
   summarizeBoard,
   type BoardScope,
@@ -62,6 +63,10 @@ import "./kanban.css"
 
 const DRAG_MIME = "text/x-moyai-session-id"
 const FINISHED_PREVIEW = 6
+/** A column draws this many cards at first, then this many more each time the reader comes within a few cards of the last one drawn. */
+const FIRST_CARDS = 16
+const MORE_CARDS = 32
+const CARDS_AHEAD = 4
 const stageActions = [
   { stage: "done", label: "Mark done", Icon: CircleCheck },
   { stage: "in_review", label: "Move to Open PRs", Icon: GitPullRequest },
@@ -96,26 +101,31 @@ function ColumnIcon({ id }: { id: KanbanTask["column"] }) {
   }
 }
 
-function KanbanCard({
-  task,
-  harnesses,
-  showProjectTag,
-  pending,
-  dragging,
-  onDragTask,
-  onOpen,
-  onSelectProject,
-  onAction,
-  onDelete,
-  onMoveStage,
-  onAcknowledge,
-  onStart,
-}: {
-  task: KanbanTask
-  harnesses: HarnessEntry[]
-  showProjectTag: boolean
-  pending: boolean
-  dragging: boolean
+/** Every card has a menu and few are ever opened, so a card starts with only the button. The menu itself is built on first use. */
+function CardMenu({ title, items }: { title: string; items: () => React.ReactNode }) {
+  const [open, setOpen] = React.useState(false)
+  const [used, setUsed] = React.useState(false)
+  if (!used) return <button type="button" className="kanban-card-menu" aria-haspopup="menu" aria-expanded={false} aria-label={`Actions for ${title}`}
+    onClick={() => { setUsed(true); setOpen(true) }}
+    onKeyDown={event => {
+      if (event.key !== "ArrowDown") return
+      event.preventDefault()
+      setUsed(true)
+      setOpen(true)
+    }}><Ellipsis size={14} /></button>
+  return <DropdownMenu.Root open={open} onOpenChange={setOpen}>
+    <DropdownMenu.Trigger className="kanban-card-menu" aria-label={`Actions for ${title}`}>
+      <Ellipsis size={14} />
+    </DropdownMenu.Trigger>
+    <DropdownMenu.Portal>
+      <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
+        {items()}
+      </DropdownMenu.Content>
+    </DropdownMenu.Portal>
+  </DropdownMenu.Root>
+}
+
+type CardActions = {
   onDragTask: (id: string | null) => void
   onOpen: (id: string) => void
   onSelectProject: (folderId: string) => void
@@ -124,7 +134,36 @@ function KanbanCard({
   onMoveStage: (session: Session, stage: ManualBoardStage) => void
   onAcknowledge: (session: Session) => void
   onStart: (session: Session) => void
-}) {
+}
+
+type CardProps = {
+  task: KanbanTask
+  harnesses: HarnessEntry[]
+  showProjectTag: boolean
+  pending: boolean
+  dragging: boolean
+  /** The shared minute clock, so the relative time and the 24h tag stay current on a card that is otherwise unchanged. */
+  minute: number
+  ref?: React.Ref<HTMLElement>
+} & CardActions
+
+// The board redraws on every list update, keystroke and column swipe. A card whose own task did not change skips that.
+const KanbanCard = React.memo(function KanbanCard({
+  task,
+  harnesses,
+  showProjectTag,
+  pending,
+  dragging,
+  ref,
+  onDragTask,
+  onOpen,
+  onSelectProject,
+  onAction,
+  onDelete,
+  onMoveStage,
+  onAcknowledge,
+  onStart,
+}: CardProps) {
   const { session, title, isSlack, folderName } = task
   const isChild = Boolean(session.parentSessionId)
   const isBotTask = Boolean(session.botId && !session.isBotChat)
@@ -152,39 +191,33 @@ function KanbanCard({
   const start = !!session.backlogDraft && session.status !== "archived" && <span onClick={event => event.stopPropagation()}>
     <Button size="sm" variant="secondary" disabled={pending} onClick={() => onStart(session)}>Start</Button>
   </span>
-  const menu = <DropdownMenu.Root>
-    <DropdownMenu.Trigger className="kanban-card-menu" aria-label={`Actions for ${title}`}>
-      <Ellipsis size={14} />
-    </DropdownMenu.Trigger>
-    <DropdownMenu.Portal>
-      <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
-        <DropdownMenu.Item onSelect={() => onOpen(session.id)}>
-          <MessageSquare size={15} />Open session
-        </DropdownMenu.Item>
-        {stageActions.filter(({ stage }) => stage !== task.column && canMoveToStage(session, stage)).map(({ stage, label, Icon }) => (
-          <DropdownMenu.Item key={stage} disabled={pending} onSelect={() => onMoveStage(session, stage)}>
-            <Icon size={15} />{label}
-          </DropdownMenu.Item>
-        ))}
-        <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}>
-          <Pencil size={15} />Rename session
-        </DropdownMenu.Item>
-        <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}>
-          <FolderInput size={15} />Move to project
-        </DropdownMenu.Item>
-        <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
-        {!isChild && <MuteAction kind="session" id={session.id} />}
-        <DropdownMenu.Item data-danger onSelect={() => onDelete(session)}>
-          <Trash2 size={15} />Delete session
-        </DropdownMenu.Item>
-      </DropdownMenu.Content>
-    </DropdownMenu.Portal>
-  </DropdownMenu.Root>
+  const menu = <CardMenu title={title} items={() => <>
+    <DropdownMenu.Item onSelect={() => onOpen(session.id)}>
+      <MessageSquare size={15} />Open session
+    </DropdownMenu.Item>
+    {stageActions.filter(({ stage }) => stage !== task.column && canMoveToStage(session, stage)).map(({ stage, label, Icon }) => (
+      <DropdownMenu.Item key={stage} disabled={pending} onSelect={() => onMoveStage(session, stage)}>
+        <Icon size={15} />{label}
+      </DropdownMenu.Item>
+    ))}
+    <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}>
+      <Pencil size={15} />Rename session
+    </DropdownMenu.Item>
+    <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}>
+      <FolderInput size={15} />Move to project
+    </DropdownMenu.Item>
+    <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
+    {!isChild && <MuteAction kind="session" id={session.id} />}
+    <DropdownMenu.Item data-danger onSelect={() => onDelete(session)}>
+      <Trash2 size={15} />Delete session
+    </DropdownMenu.Item>
+  </>} />
   // A press starting on card text disarms dragging for that gesture, so the text stays selectable and copyable.
   const [dragArmed, setDragArmed] = React.useState(true)
 
   return (
     <article
+      ref={ref}
       className="kanban-card"
       draggable={dragArmed && !pending && task.column !== "archived"}
       data-dragging={dragging || undefined}
@@ -246,6 +279,31 @@ function KanbanCard({
       </div>}
     </article>
   )
+}, (before, after) => {
+  const keys = Object.keys(after) as (keyof CardProps)[]
+  return keys.length === Object.keys(before).length
+    && keys.every(key => key === "task" ? sameBoardTask(before.task, after.task) : before[key] === after[key])
+})
+
+/** A column can hold hundreds of cards and a phone shows about eight, so it draws the first of them and adds
+    the rest as the reader scrolls toward the last one drawn. Without IntersectionObserver every card is drawn. */
+function ColumnCards({ tasks, renderTask }: {
+  tasks: KanbanTask[]
+  renderTask: (task: KanbanTask, ref?: React.Ref<HTMLElement>) => React.ReactNode
+}) {
+  const [drawn, setDrawn] = React.useState(FIRST_CARDS)
+  const count = typeof IntersectionObserver === "undefined" ? tasks.length : Math.min(drawn, tasks.length)
+  const watched = count < tasks.length ? tasks[Math.max(0, count - 1 - CARDS_AHEAD)].session.id : null
+  const watch = React.useRef<HTMLElement>(null)
+  React.useEffect(() => {
+    if (!watched || !watch.current) return
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) setDrawn(count + MORE_CARDS)
+    })
+    observer.observe(watch.current)
+    return () => observer.disconnect()
+  }, [watched, count])
+  return tasks.slice(0, count).map(task => renderTask(task, task.session.id === watched ? watch : undefined))
 }
 
 function NewTaskDialog({
@@ -612,12 +670,33 @@ export function KanbanBoard({
     setShowArchived(false)
   }
 
-  function renderTask(task: KanbanTask) {
-    return <KanbanCard key={task.session.id} task={task} harnesses={harnesses}
+  // The card's handlers keep one identity for the life of the board and call the latest ones, so a redraw of the board leaves unchanged cards alone.
+  const latestActions = React.useRef<CardActions>(undefined)
+  latestActions.current = {
+    onDragTask: id => { setDraggedTaskId(id); setDropStage(null) },
+    onOpen: onOpenSession,
+    onSelectProject: folderId => onSelectScope({ kind: "project", folderId }),
+    onAction,
+    onDelete: onDeleteSession,
+    onMoveStage: moveStage,
+    onAcknowledge: acknowledge,
+    onStart: startTask,
+  }
+  const cardActions = React.useMemo<CardActions>(() => ({
+    onDragTask: id => latestActions.current!.onDragTask(id),
+    onOpen: id => latestActions.current!.onOpen(id),
+    onSelectProject: folderId => latestActions.current!.onSelectProject(folderId),
+    onAction: action => latestActions.current!.onAction(action),
+    onDelete: session => latestActions.current!.onDelete(session),
+    onMoveStage: (session, stage) => latestActions.current!.onMoveStage(session, stage),
+    onAcknowledge: session => latestActions.current!.onAcknowledge(session),
+    onStart: session => latestActions.current!.onStart(session),
+  }), [])
+
+  function renderTask(task: KanbanTask, ref?: React.Ref<HTMLElement>) {
+    return <KanbanCard key={task.session.id} ref={ref} task={task} harnesses={harnesses}
       pending={pending.has(task.session.id)} showProjectTag={resolvedScope.kind === "all"}
-      dragging={draggedTaskId === task.session.id} onDragTask={id => { setDraggedTaskId(id); setDropStage(null) }}
-      onOpen={onOpenSession} onSelectProject={folderId => onSelectScope({ kind: "project", folderId })}
-      onAction={onAction} onDelete={onDeleteSession} onMoveStage={moveStage} onAcknowledge={acknowledge} onStart={startTask} />
+      dragging={draggedTaskId === task.session.id} minute={clock} {...cardActions} />
   }
 
   return (
@@ -802,7 +881,8 @@ export function KanbanBoard({
                   {column.tasks.length === 0 ? (
                     <div className="kanban-column-empty">No sessions</div>
                   ) : (
-                    column.tasks.slice(0, column.id === "done" && !showFinished && !hasFilters ? FINISHED_PREVIEW : undefined).map(renderTask)
+                    <ColumnCards renderTask={renderTask}
+                      tasks={column.id === "done" && !showFinished && !hasFilters ? column.tasks.slice(0, FINISHED_PREVIEW) : column.tasks} />
                   )}
                   {column.id === "done" && !hasFilters && column.tasks.length > FINISHED_PREVIEW && (
                     <button type="button" className="kanban-show-more" aria-expanded={showFinished} onClick={() => setShowFinished(shown => !shown)}>

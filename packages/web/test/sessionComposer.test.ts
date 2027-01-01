@@ -366,6 +366,63 @@ test("the board says why a session needs you, opens or acknowledges it from the 
   assert.equal(columns[3].querySelectorAll(".kanban-card").length, 8)
 })
 
+test("a board column draws its first cards, then more as the reader nears the last one, and a card builds its menu on first use", async t => {
+  const { container, renderBoard } = await sessionView(t, "/board")
+  const watching: { target: Element; notify(entries: object[]): void }[] = []
+  Object.assign(globalThis, { IntersectionObserver: class {
+    constructor(private notify: (entries: object[]) => void) {}
+    observe(target: Element) { watching.push({ target, notify: this.notify }) }
+    disconnect() { watching.splice(0, watching.length, ...watching.filter(item => item.notify !== this.notify)) }
+  } })
+  t.after(() => { Reflect.deleteProperty(globalThis, "IntersectionObserver") })
+  const at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString()
+  const times = Array.from({ length: 60 }, (_, i) => at(i + 1))
+  // Each call parses the list again, the way every update from the server brings new objects.
+  const listed = (renamed?: number) => times.map((time, i) => SessionSchema.parse({
+    id: `pr-${i}`, title: i === renamed ? "Renamed" : `Task pr-${i}`, titleEdited: true, userId: "alex", harnessId: "codex", blueprintId: "test", modelId: "gpt",
+    latestEventSeq: 2, lastUserMessage: { at: time, text: "Go" }, createdAt: time, updatedAt: time, lastActiveAt: time,
+    pullRequests: [{ repository: "example/web", prNumber: i, branch: "work", status: "open" }],
+  }))
+  const harnesses: HarnessEntry[] = []
+  const onAction = t.mock.fn()
+  await renderBoard({ harnesses, onAction, sessions: listed() })
+  const column = container.querySelector('.kanban-column[aria-label="Open PRs"]')!
+  const cards = () => [...column.querySelectorAll(".kanban-card")]
+  assert.equal(cards().length, 16)
+  assert.equal(column.querySelector(".kanban-column-count")?.textContent, "60", "the count is of every card, drawn or not")
+  assert.deepEqual(watching.map(item => item.target), [cards()[11]], "the card a few before the last one drawn is watched")
+  await act(async () => watching[0].notify([{ isIntersecting: false }]))
+  assert.equal(cards().length, 16)
+  await act(async () => watching[0].notify([{ isIntersecting: true }]))
+  assert.equal(cards().length, 48)
+  assert.deepEqual(watching.map(item => item.target), [cards()[43]])
+
+  // An update that changes one session redraws that card and no other.
+  const drawn = t.mock.method(Date.prototype, "toLocaleString")
+  await renderBoard({ harnesses, onAction, sessions: listed() })
+  assert.equal(drawn.mock.callCount(), 0)
+  await renderBoard({ harnesses, onAction, sessions: listed(3) })
+  assert.equal(drawn.mock.callCount(), 1)
+  assert.equal(cards()[3].querySelector(".kanban-card-title")?.textContent, "Renamed")
+  drawn.mock.restore()
+
+  await act(async () => watching[0].notify([{ isIntersecting: true }]))
+  assert.equal(cards().length, 60)
+  assert.equal(watching.length, 0, "nothing is left to draw")
+
+  const trigger = () => column.querySelector<HTMLButtonElement>('[aria-label="Actions for Task pr-0"]')!
+  assert.equal(trigger().getAttribute("aria-haspopup"), "menu")
+  assert.equal(trigger().getAttribute("aria-expanded"), "false")
+  assert.equal(trigger().hasAttribute("data-state"), false, "the menu behind the button is not built yet")
+  await act(async () => trigger().click())
+  assert.equal(trigger().getAttribute("aria-expanded"), "true")
+  const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
+  assert.deepEqual(items.map(item => item.textContent), ["Open session", "Mark done", "Rename session", "Move to project", "Sync with Slack", "Delete session"])
+  await act(async () => items[2].click())
+  assert.deepEqual(onAction.mock.calls.map(call => call.arguments[0].kind), ["Rename session"])
+  assert.equal(document.querySelector('[role="menu"]'), null)
+})
+
 test("a board task waits for the personal profile and submits its harness and model", async t => {
   const requests: object[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
