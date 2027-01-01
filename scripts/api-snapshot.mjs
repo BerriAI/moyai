@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import ts from "typescript"
@@ -32,6 +32,7 @@ export function snapshot(dir) {
   const sections = files.sort().map(file => {
     const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest)
     // Private members are named in declarations but are not part of what a caller can use.
+    // tsc emits each one as a single line with no type, so dropping the line drops the member.
     // A private constructor stays: it is what stops a caller writing `new`.
     const text = printer.printFile(source).split("\n").filter(line => !/^\s+(private (?!constructor\()|#private;)/.test(line)).join("\n")
     return `\n// ---- ${relative(dir, file).replaceAll("\\", "/")}\n${text.trimEnd()}\n`
@@ -51,7 +52,9 @@ export function difference(expected, actual) {
   return lines.length ? lines : ["(the same lines, repeated or in a different order)"]
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Node resolves symlinks for the module but not for the argument, so compare real paths:
+// otherwise a run through a symlinked checkout would skip the check and exit 0.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const dir = resolve(dirname(fileURLToPath(import.meta.url)), "../packages/core")
   const file = join(dir, "api-snapshot.txt")
   const actual = snapshot(dir)
