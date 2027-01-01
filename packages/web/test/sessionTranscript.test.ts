@@ -383,14 +383,19 @@ test("a kept transcript about to open is not the one pushed out by closing the s
   assert.equal(cache.keep("a"), false, "a taken transcript is no longer kept")
 })
 
-test("an event is measured once however often its session is closed", () => {
+test("a transcript is measured by walking it, tool output included, without writing it out", () => {
   const cache = new SessionTranscriptCache()
-  const big = { ...event(1), payload: { text: "x".repeat(1000) } }
-  let measured = 0
-  Object.defineProperty(big, "toJSON", { enumerable: false, value: () => { measured++; return { id: big.id } } })
-  cache.remember("a", [big])
-  cache.remember("a", cache.take("a")!)
-  assert.equal(measured, 1)
+  // Output nested inside a tool result counts toward the bound like a reply's text does.
+  const output = (chars: number) => ({ ...event(2), payload: { callId: "c", details: { command: "rg" }, results: [{ output: "x".repeat(chars) }] } })
+  cache.remember("fits", [event(1), output(4_000_000)])
+  assert.equal(cache.take("fits")?.length, 2)
+  cache.remember("oversized", [event(1), output(8_000_000)])
+  assert.equal(cache.take("oversized"), undefined)
+  // Measuring never serializes an event, which is what made leaving a long session slow.
+  const watched = event(3)
+  Object.defineProperty(watched, "toJSON", { enumerable: false, value: () => { throw new Error("serialized") } })
+  cache.remember("walked", [watched])
+  assert.equal(cache.take("walked")?.length, 1)
 })
 
 // Each request stays open until the test answers it, and records whether it was aborted.

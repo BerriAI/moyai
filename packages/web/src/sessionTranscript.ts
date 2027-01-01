@@ -183,14 +183,19 @@ const MAX_CACHED_TRANSCRIPTS = 2
 // Long agent sessions run to several megabytes of tool output, and they are the ones that cost most to fetch again.
 const MAX_CACHED_TRANSCRIPT_CHARS = 8_000_000
 
-// An event never changes once received, so its size is measured once however often its session is closed.
-const eventSizes = new WeakMap<SessionEvent, number>()
-function eventSize(event: SessionEvent): number {
-  let size = eventSizes.get(event)
-  if (size === undefined) {
-    size = JSON.stringify(event).length
-    eventSizes.set(event, size)
+/**
+ * About how many characters a value takes as JSON. It walks the value instead of writing it out, so leaving a
+ * session of several megabytes builds no string of that size on the way to the next one.
+ */
+function jsonSize(value: unknown): number {
+  if (typeof value === "string") return value.length + 2
+  if (value === null || typeof value !== "object") return 8
+  let size = 2
+  if (Array.isArray(value)) {
+    for (const item of value) size += jsonSize(item) + 1
+    return size
   }
+  for (const key in value) size += key.length + 4 + jsonSize((value as Record<string, unknown>)[key])
   return size
 }
 
@@ -218,7 +223,7 @@ export class SessionTranscriptCache {
   remember(id: string, events: SessionEvent[]) {
     let size = 0
     for (const event of events) {
-      size += eventSize(event)
+      size += jsonSize(event)
       if (size > MAX_CACHED_TRANSCRIPT_CHARS) return
     }
 
