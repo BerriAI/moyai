@@ -1,0 +1,34 @@
+import type { NodePgDatabase } from "drizzle-orm/node-postgres"
+
+/** How the local store treats a slice method: a write is on disk before its caller continues. */
+export type SliceOperation = "read" | "write"
+
+/** A slice method. The local store wraps and queues every one, so none may be optional or answer without a promise. */
+export type SliceMethods<T> = { [K in keyof T]-?: (...args: never[]) => Promise<unknown> }
+
+/** What a slice may save in a field: the collections and counters the local store checks on the way back in. */
+export type MemorySliceField = Map<unknown, unknown> | Set<unknown> | unknown[] | number
+
+/** The in-memory half of a slice. Its snapshot fields sit beside the store's own in the local store file. */
+export interface MemorySlice {
+  /** Data only, under field names neither the store nor another slice uses. */
+  snapshot(): Record<string, MemorySliceField>
+  /** Replaces the data with a snapshot that has already been checked against `snapshot()`. */
+  restore(snapshot: Record<string, unknown>): void
+}
+
+/**
+ * Storage one feature owns. The store hands out one instance per store, so calls made inside
+ * `withSession` and the other store transactions run in that transaction.
+ */
+export interface StoreSlice<T extends SliceMethods<T>> {
+  readonly id: string
+  /** Every method chooses a persistence policy at compile time. */
+  readonly operations: Record<keyof T, SliceOperation>
+  postgres(db: NodePgDatabase<Record<string, unknown>>): T
+  memory(): T & MemorySlice
+}
+
+export function defineStoreSlice<T extends SliceMethods<T>>(slice: StoreSlice<T>): StoreSlice<T> {
+  return slice
+}
