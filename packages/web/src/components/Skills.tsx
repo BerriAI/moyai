@@ -32,7 +32,7 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
     setImporting(false)
     setSubmissions(false)
     onPreviewChange(null)
-    refresh()
+    reload()
   }
   const [adding, setAdding] = React.useState(false)
   const [importing, setImporting] = React.useState(false)
@@ -41,10 +41,12 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
   const attach = (skill: Skill) => onUse(SkillRefSchema.parse(skill))
   const scopes = useCatalogScopes()
   const [filter, setFilter] = React.useState<CatalogScopeFilter>({ scope: "all" })
-  const shared = scopes.data?.skills
+  const shared = scopes.data
   const audiencesOf = (skill: Skill) => shared
-    && catalogAudiences(Object.hasOwn(shared, skill.name) ? shared[skill.name] : undefined, skill.visibility === "public")
-  const visible = page?.skills.filter(skill => { const audiences = audiencesOf(skill); return !audiences || inCatalogScope(audiences, filter) }) ?? []
+    && catalogAudiences(shared, Object.hasOwn(shared.skills, skill.name) ? shared.skills[skill.name] : undefined, skill.visibility === "public")
+  const visible = page?.skills.filter(skill => !shared || inCatalogScope(audiencesOf(skill), filter)) ?? []
+  // Sharing can change on the gateway with the list, so one refresh reads both.
+  const reload = () => { refresh(); void scopes.refetch() }
 
   return <div key={skillName} className="management-panel skills-panel">
     <div className="panel-content">
@@ -52,7 +54,7 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
       {skillName ? <SkillPreview name={skillName} onBack={() => onPreviewChange(null)} onUse={attach} actions={actions ?? []} done={done} /> : <>
         <PanelHeader title="Skills">
           <Button variant="ghost" size="icon" aria-label="Refresh skills" title="Refresh skills"
-            onClick={refresh} disabled={loading}><RefreshCw className={loading ? "spinning" : undefined} /></Button>
+            onClick={reload} disabled={loading}><RefreshCw className={loading ? "spinning" : undefined} /></Button>
           {actions?.includes("submissions") && <Button variant="outline" onClick={() => setSubmissions(true)}>Submissions</Button>}
           {actions?.includes("upload") && <Button variant="outline" onClick={() => setImporting(true)}>Import</Button>}
           {(!actions || actions.includes("upload")) && <Button aria-haspopup="dialog" onClick={() => setAdding(true)}>
@@ -63,7 +65,7 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
         {actions && importing && actions.includes("upload") && <SkillEditor actions={actions} done={done} close={() => setImporting(false)} />}
         {adding && <SkillComposer hubUrl={hubUrl} onCancel={() => setAdding(false)}
           onSaved={(name, pending) => done(pending ? `Submitted "${name}" for admin approval.` : `Saved "${name}".`)} />}
-        <ScopeToolbar what="skills" filter={shared ? filter : { scope: "all" }} onFilter={setFilter} ready={Boolean(shared)}
+        <ScopeToolbar what="skills" filter={shared ? filter : { scope: "all" }} onFilter={setFilter} ready={Boolean(shared)} partial={shared?.complete === false}
           failed={scopes.isError} retry={() => void scopes.refetch()} hint="Type / in chat to use one.">
           <SearchField placeholder="Search skills" value={query} onChange={onQueryChange} />
         </ScopeToolbar>
@@ -78,7 +80,7 @@ export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, on
               </button>
               <p>{skill.portable ? skill.description : "No downloadable SKILL.md"}</p>
             </div>
-            {shared && <ScopeBadge audiences={audiencesOf(skill)!} />}
+            <ScopeBadge audiences={audiencesOf(skill)} />
             {actions?.includes("download") && <Button variant="ghost" size="sm" aria-label={`Manage ${skill.name}`}
               onClick={() => setManaging(skill)}>Manage</Button>}
             {skill.portable && <Button variant="ghost" size="sm" aria-label={`Use ${skill.name} in chat`}

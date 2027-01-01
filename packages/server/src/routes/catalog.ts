@@ -7,7 +7,6 @@ import { gatewayPermissions, manageGateway } from "../gateway/management.js"
 import { catalogScopes } from "../gateway/catalog-scopes.js"
 import { SignInRequired } from "../gateway/login.js"
 import { AccountError } from "../auth/accounts.js"
-import { sharingGroups } from "../runtime/sharing-groups.js"
 import { GATEWAY_REQUEST_BYTES, NATIVE_DEFAULT_MODEL, SkillDraftSchema, SkillName, resourceId } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -234,10 +233,10 @@ export function registerCatalogRoutes(
         if (response.ok) return response.json()
         await response.body?.cancel()
         if (response.status === 404) return undefined
-        if (response.status === 401) throw new SignInRequired()
+        // A refusal here, 401 included, is about this optional read. It must not end the Moyai session.
         throw new Error("The gateway did not share this")
       }
-      return await catalogScopes(read, await sharingGroups(store, user.id, user.teamId))
+      return await catalogScopes(read)
     } catch (error) {
       if (error instanceof SignInRequired || error instanceof AccountError) throw error
       return reply.code(502).send({ error: "Could not load sharing from the AI gateway." })

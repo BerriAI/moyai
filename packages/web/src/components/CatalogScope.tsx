@@ -27,12 +27,14 @@ function viewAudience(filter: CatalogScopeFilter, what: string, name?: string) {
 }
 
 /** Scope tabs, the search beside them, one chip per team or organization, and a line saying who sees the view. */
-export function ScopeToolbar({ what, filter, onFilter, ready, failed, retry, hint, children }: {
+export function ScopeToolbar({ what, filter, onFilter, ready, partial, failed, retry, hint, children }: {
   /** Plural noun for the list, e.g. "skills". */
   what: string
   filter: CatalogScopeFilter; onFilter: (next: CatalogScopeFilter) => void
   /** Sharing has loaded, so the scopes other than All can be shown. */
   ready: boolean; failed?: boolean; retry?: () => void
+  /** Some grants could not be read, so items without a badge have an unknown audience. */
+  partial?: boolean
   hint?: string
   children: React.ReactNode
 }) {
@@ -43,6 +45,7 @@ export function ScopeToolbar({ what, filter, onFilter, ready, failed, retry, hin
     <div className="knowledge-toolbar">
       <nav aria-label={`${what} by who can use them`}>{tabs.map(scope =>
         <button key={scope} aria-pressed={scope === filter.scope} disabled={scope !== "all" && !ready}
+          style={scope !== "all" && !ready ? { opacity: .5, cursor: "default" } : undefined}
           onClick={() => onFilter({ scope })}>{labels[scope]}</button>)}</nav>
       {children}
     </div>
@@ -54,6 +57,7 @@ export function ScopeToolbar({ what, filter, onFilter, ready, failed, retry, hin
     <p className="knowledge-info">
       {failed ? <>Couldn’t load who these {what} are shared with. {retry && <button onClick={retry}>Try again</button>}</>
         : viewAudience(filter, what, current?.name)}
+      {partial && ` Some ${what} have no badge because who they are shared with isn’t known here.`}
       {hint && " " + hint}
     </p>
   </>
@@ -73,10 +77,11 @@ const reach: Record<CatalogScope, string> = {
 }
 
 /** The widest audience an item reaches, with every audience in its tooltip. */
-export function ScopeBadge({ audiences }: { audiences: readonly CatalogAudience[] }) {
+export function ScopeBadge({ audiences }: { audiences: readonly CatalogAudience[] | undefined }) {
+  if (!audiences) return null
   const Icon = icons[audiences[0].scope]
   const title = audiences.map(item => item.name ? `${reach[item.scope]}: ${item.name}` : reach[item.scope]).join("\n")
-  return <span className={`knowledge-badge catalog-scope ${audiences[0].scope === "personal" ? "readonly" : "editable"}`} title={title}>
-    <Icon size={12} aria-hidden />{badgeText(audiences)}
+  return <span className={`knowledge-badge ${audiences[0].scope === "personal" ? "readonly" : "editable"}`} title={title} style={{ gap: 5 }}>
+    <Icon size={12} aria-hidden style={{ flex: "none" }} />{badgeText(audiences)}
   </span>
 }

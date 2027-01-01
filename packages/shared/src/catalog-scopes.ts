@@ -11,20 +11,26 @@ export type CatalogAudience = z.infer<typeof CatalogAudience>
 export const CatalogScopes = z.object({
   skills: z.record(z.array(CatalogAudience)),
   mcps: z.record(z.array(CatalogAudience)),
+  /** False when some grants could not be read, so an item without one here has an unknown audience. */
+  complete: z.boolean(),
 })
 export type CatalogScopes = z.infer<typeof CatalogScopes>
 
 const widestFirst: readonly CatalogScope[] = ["global", "org", "team", "personal"]
 
-/** Everyone an item reaches, widest first. Something nobody else was granted is personal. */
-export function catalogAudiences(granted: readonly CatalogAudience[] | undefined, everyone = false): CatalogAudience[] {
+/**
+ * Everyone an item reaches, widest first. Something nobody else was granted is personal.
+ * Undefined when that cannot be told: no grant is known and the grants are incomplete.
+ */
+export function catalogAudiences(scopes: Pick<CatalogScopes, "complete">, granted: readonly CatalogAudience[] | undefined, everyone = false): CatalogAudience[] | undefined {
   const shared = [...(everyone ? [{ scope: "global" as const }] : []), ...(granted ?? []).filter(item => item.scope !== "global" || !everyone)]
-  if (!shared.length) return [{ scope: "personal" }]
+  if (!shared.length) return scopes.complete ? [{ scope: "personal" }] : undefined
   return shared.sort((a, b) => widestFirst.indexOf(a.scope) - widestFirst.indexOf(b.scope))
 }
 
 export type CatalogScopeFilter = { scope: CatalogScope | "all"; id?: string }
 
-export function inCatalogScope(audiences: readonly CatalogAudience[], filter: CatalogScopeFilter) {
-  return filter.scope === "all" || audiences.some(item => item.scope === filter.scope && (!filter.id || item.id === filter.id))
+/** An item with an unknown audience shows under All only. */
+export function inCatalogScope(audiences: readonly CatalogAudience[] | undefined, filter: CatalogScopeFilter) {
+  return filter.scope === "all" || Boolean(audiences?.some(item => item.scope === filter.scope && (!filter.id || item.id === filter.id)))
 }

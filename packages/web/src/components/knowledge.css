@@ -98,6 +98,3 @@ html[data-theme=dark] .knowledge-row :is(.fact,.source), html[data-theme=dark] .
   .knowledge-row [data-slot=button] { grid-column: 3; grid-row: 1; }
   .knowledge-setup li { gap: 10px; padding: 20px 0; }
 }
-.catalog-scope { gap: 5px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
-.catalog-scope svg { flex: none; }
-.knowledge-toolbar nav button:disabled { opacity: .5; cursor: default; }
