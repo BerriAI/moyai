@@ -276,6 +276,12 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id, error: { code: -32002, message: "Resource not found" } })
       return
     }
+    const sessionDirectory = process.env.ACP_TEST_SESSION_DIRECTORY
+    if (method === "session/resume" && sessionDirectory && params.cwd !== sessionDirectory) {
+      send({ id, error: { code: -32602, message: "Invalid params: session " + params.sessionId + " does not belong to cwd: " + params.cwd,
+        data: { sessionId: params.sessionId, cwd: params.cwd, directory: sessionDirectory } } })
+      return
+    }
     mcp = params.mcpServers?.find(server => ["litellm", "slack"].includes(server.name))?.url
     const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
@@ -3593,6 +3599,80 @@ describe("ACP process reuse", () => {
     setup = (await messages()).findLast(line => line.method === "session/new")
     assert.equal(setup?.processCwd, workspace)
     assert.equal(setup?.setupCwd, workspace)
+  })
+
+  it("resumes where the conversation started when the harness refuses it in the new checkout", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    const req = { ...request(), env: { ACP_TEST_LOG: log, ACP_TEST_SESSION_DIRECTORY: workspace } }
+    const nativeSessionId = await turn(bridge, req, workspace)
+    assert.ok(nativeSessionId)
+
+    execFileSync("git", ["init", "--quiet", repo])
+    const offset = (await messages()).length
+    // The conversation stays in the workspace root, so the prompt carries no separate-checkout note.
+    await turn(bridge, { ...req, runId: "after-clone", nativeSessionId }, workspace)
+    const calls = (await messages()).slice(offset)
+    const resumes = calls.filter(line => line.method === "session/resume")
+    assert.deepEqual(resumes.map(line => line.setupCwd), [repo, workspace])
+    assert.deepEqual(resumes.map(line => line.nativeId), [nativeSessionId, nativeSessionId])
+    assert.equal(calls.filter(line => line.method === "session/new").length, 0)
+    const prompts = calls.filter(line => line.method === "session/prompt")
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0].nativeId, nativeSessionId)
+
+    await turn(bridge, { ...req, runId: "warm", nativeSessionId }, workspace)
+    assert.equal((await messages()).at(-1)?.pid, prompts[0].pid)
+  })
+
+  it("resumes in the original checkout when a second checkout moves the turn to the workspace root", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    const other = join(workspace, "repositories", "example", "other-project")
+    await mkdir(other, { recursive: true })
+    execFileSync("git", ["init", "--quiet", repo])
+    const req = { ...request(), env: { ACP_TEST_LOG: log, ACP_TEST_SESSION_DIRECTORY: repo } }
+    const repoPrompt = [
+      `Moyai workspace root: ${workspace} (separate from the repository working directory).`,
+      `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspace, ".moyai/handoff-context.md")}, ${join(workspace, ".moyai/repositories.json")}, and ${join(workspace, "repositories/<owner>/<name>")}).`,
+      "Keep the current working directory for commands within the checked-out repository.",
+    ].join("\n") + `\n\n${req.prompt}`
+    const nativeSessionId = await turn(bridge, req, workspace, repoPrompt)
+    assert.equal((await messages()).findLast(line => line.method === "session/new")?.setupCwd, repo)
+
+    execFileSync("git", ["init", "--quiet", other])
+    const offset = (await messages()).length
+    // The conversation stays in its checkout, so the prompt keeps the workspace root note.
+    await turn(bridge, { ...req, runId: "second-clone", nativeSessionId }, workspace, repoPrompt)
+    const calls = (await messages()).slice(offset)
+    const resumes = calls.filter(line => line.method === "session/resume")
+    assert.deepEqual(resumes.map(line => line.setupCwd), [workspace, repo])
+    assert.deepEqual(resumes.map(line => line.nativeId), [nativeSessionId, nativeSessionId])
+    assert.equal(calls.filter(line => line.method === "session/new").length, 0)
+    assert.equal(calls.filter(line => line.method === "session/prompt").length, 1)
+  })
+
+  it("does not resume in a directory outside the workspace that a refusal names", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    const req = { ...request(), env: { ACP_TEST_LOG: log, ACP_TEST_SESSION_DIRECTORY: root } }
+    const nativeSessionId = await turn(bridge, req, workspace)
+
+    execFileSync("git", ["init", "--quiet", repo])
+    const offset = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    await assert.rejects(bridge.runTurn({ ...req, runId: "after-clone", nativeSessionId }, workspace,
+      new AbortController().signal, event => events.push(event)), /does not belong to cwd/)
+    const resumes = (await messages()).slice(offset).filter(line => line.method === "session/resume")
+    assert.deepEqual(resumes.map(line => line.setupCwd), [repo])
   })
 
   it("rebinds a gateway-relayed Claude conversation to the sole checkout without reinitializing", async t => {

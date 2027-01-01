@@ -1704,11 +1704,43 @@ test("a resumed named mention uses the original bot and thread", async t => {
   }, settings, bot.id)
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(await confirm(), true)
-  assert.deepEqual(announce.mock.calls.map(call => call.arguments), [[settings.installation, "U2"]])
+  // The confirmation is addressed to the bot's own app, which offered the link.
+  assert.deepEqual(announce.mock.calls.map(call => call.arguments), [[settings.installation, "U2", undefined, bot.id]])
   assert.equal(starts.length, 1)
   assert.equal(starts[0].message?.source.threadTs, "1700.101")
   assert.equal(starts[0].message?.source.botUserId, "U42")
   assert.equal((await store.getSession(starts[0].sessionId))?.botId, bot.id)
+})
+
+test("a managed bot's link confirmation is delivered by its own app, or not at all", async t => {
+  const { store, workspace, delivered } = await setup()
+  t.after(() => workspace.close())
+  const settings = (await workspace.current())!
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-4242", ownerId: user.id, name: "Docs Bot", harnessId: "codex", createdAt: now, updatedAt: now,
+  }))
+  const box = new SecretBox(config.sessionSecret)
+  const key = `slack:managed:${settings.installation}:${bot.id}`
+  await store.updateGatewayGrant(key, async () => box.seal(key, {
+    botUserId: "U42", appId: "A42", signingSecret: "s", botToken: "test-managed", name: bot.name,
+  }))
+  const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)) }
+  workspace.announceLink(settings.installation, "U2", undefined, bot.id)
+  await settle()
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].botToken, "test-managed")
+  assert.deepEqual(delivered[0].target, { channel: "U2", senderId: "U2" })
+  assert.match(delivered[0].text, /successfully connected/)
+  // Without the bot's app the confirmation is skipped, never sent by the workspace app.
+  await store.updateGatewayGrant(key, async () => null)
+  workspace.announceLink(settings.installation, "U2", undefined, bot.id)
+  await settle()
+  assert.equal(delivered.length, 1)
+  // A link the workspace app offered still confirms through it.
+  workspace.announceLink(settings.installation, "U2")
+  await settle()
+  assert.equal(delivered.at(-1)?.botToken, "bot-oauth-token")
 })
 
 test("only the latest Slack task resumes when mentions finish out of order", async t => {
