@@ -81,7 +81,7 @@ describe("PluginHost install list", () => {
     assert.equal((await host.list())[0]!.repoUrl, repo.url)
     assert.equal(await host.remove("missing"), null)
     assert.deepEqual(await host.remove("same-id"), third)
-    assert.equal(await store.getSetting(MOYAI_PLUGINS_SETTING_KEY), null)
+    assert.deepEqual(await host.list(), [])
   })
 
   it("refuses every repository by default, and any repository the operator did not allow, before fetching", async () => {
@@ -103,7 +103,7 @@ describe("PluginHost install list", () => {
     const store = new MemoryStore()
     const host = new PluginHost(store, ANY_SOURCE)
     await host.install({ repoUrl: repo.url }, "admin-1")
-    const conflict = (error: Error & { statusCode?: number }) => error.statusCode === 409 && /changed while it was being installed/.test(error.message)
+    const conflict = (error: Error & { statusCode?: number }) => error.statusCode === 409 && /changed while 'racy' was being installed/.test(error.message)
     const slow = (during: () => Promise<unknown>) => {
       const loader = new GitPluginLoader()
       const load = loader.loadMoyaiPlugin.bind(loader)
@@ -125,6 +125,15 @@ describe("PluginHost install list", () => {
     await host.remove("racy")
     await assert.rejects(slow(() => host.install({ repoUrl: repo.url }, "admin-4")).install({ repoUrl: repo.url }, "admin-5"), conflict)
     assert.equal((await host.list())[0]!.installedBy, "admin-4")
+
+    // Installed and removed again during the fetch: the list looks the same as before, and the removal still wins.
+    await host.remove("racy")
+    const installedThenRemoved = async () => {
+      await host.install({ repoUrl: repo.url }, "admin-6")
+      await host.remove("racy")
+    }
+    await assert.rejects(slow(installedThenRemoved).install({ repoUrl: repo.url }, "admin-7"), conflict)
+    assert.deepEqual(await host.list(), [])
   })
 
   it("checks the repository the loader will store, and refuses redirects by default", async () => {
