@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { SessionActivity } from "../src/components/SessionActivity"
 import { workspaceRelativePath } from "../src/components/artifactTabs"
 import { createSessionTimeline, selectLiveActivity, type ToolStep } from "../src/components/sessionTimeline"
+import { transcriptTool } from "../src/components/transcriptTool"
 
 /** Mounts an activity in a page. What is inside a row is drawn when the row is opened, so a test that reads it opens the rows first. */
 function mount(t: TestContext, props: ComponentProps<typeof SessionActivity>) {
@@ -149,5 +150,45 @@ test("tool paths resolve to workspace files only", () => {
   assert.equal(workspaceRelativePath("/workspace/repo/a b.png"), "repo/a b.png")
   for (const path of ["/workspace", "/workspace/", "/workspace/../etc/passwd", "/tmp/a.png", "../a.png", "src/app.ts", "./src/app.ts", ""]) {
     assert.equal(workspaceRelativePath(path), undefined, path)
+  }
+})
+
+test("every built-in tool card is registered, and a renderer added later draws the calls it matches", t => {
+  assert.deepEqual(transcriptTool.list().map(slot => slot.id), ["tool", "search", "read", "edit", "command"])
+  const deploy: ToolStep = { id: "d", name: "Deploy", state: "done", details: { output: "3 pods" } }
+  // A card's title and body are drawn once its rows are opened, so each case is read from a page with them open.
+  const open = (props: ComponentProps<typeof SessionActivity>) => {
+    const { opened, close } = mount(t, props)
+    const html = opened()
+    close()
+    return html
+  }
+  const render = () => open({ tools: [deploy, read], omitted: 0, running: false })
+  assert.match(render(), /1 tool, 1 read/)
+  t.after(transcriptTool.register({
+    id: "deploy", noun: ["deploy", "deploys"], match: step => step.name === "Deploy", hasBody: () => true,
+    title: () => ({ label: "Deployed", subject: "web" }),
+    component: ({ step }) => createElement("p", null, `Rolled out ${step.details?.output ?? "nothing"}`),
+  }))
+  const html = render()
+  assert.match(html, /1 deploy, 1 read/)
+  assert.match(html, /Deployed <code>web<\/code>/)
+  assert.match(html, /<p>Rolled out 3 pods<\/p>/)
+  assert.match(html, /Read <code>app.ts/)
+  // A renderer decides for itself whether a call opens to anything, so one with no details still shows its body.
+  const bare: ToolStep = { id: "n", name: "Deploy", state: "done" }
+  for (const tools of [[bare], [bare, read]]) {
+    assert.match(open({ tools, omitted: 0, running: false }), /<p>Rolled out nothing<\/p>/)
+  }
+  // And one that says a call opens to nothing is not drawn, alone beside reasoning or in a group.
+  t.after(transcriptTool.register({
+    id: "quiet", noun: ["ping", "pings"], match: step => step.name === "Ping", hasBody: () => false,
+    title: () => ({ label: "Pinged" }), component: () => createElement("p", null, "Never shown"),
+  }))
+  const ping: ToolStep = { id: "p", name: "Ping", state: "done" }
+  for (const tools of [[ping], [ping, read]]) {
+    const quiet = open({ tools, omitted: 0, running: false, thought: "Checking." })
+    assert.match(quiet, /Pinged/)
+    assert.doesNotMatch(quiet, /Never shown/)
   }
 })
