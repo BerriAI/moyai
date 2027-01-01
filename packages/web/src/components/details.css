@@ -12,8 +12,9 @@
 .toggle-dot { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--ui-warning); box-shadow: 0 0 0 2px var(--ui-canvas); }
 .session-toggles button:has(.toggle-recording) .toggle-dot { left: 17px; right: auto; top: calc(50% - 10px); }
 
-/* Floating card at the top right of the session canvas. */
-.workspace.details-open { position: relative; }
+/* Floating card at the top right of the session canvas. The workspace is positioned whether or not the card is open:
+   switching that on a tap makes the browser rework the paint of the whole conversation under it. */
+.workspace { position: relative; }
 .session-details {
   position: absolute; z-index: 20; top: 12px; right: 12px; width: var(--ui-details-width);
   max-width: calc(100% - 24px); max-height: calc(100% - 24px); overflow: auto; scrollbar-width: thin;

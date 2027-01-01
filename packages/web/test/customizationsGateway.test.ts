@@ -15,34 +15,31 @@ async function customizations(t: TestContext) {
       React.createElement(Customizations, { section, hasAccount: true, skillsEnabled: true, gateway, children: "The page" })))
 }
 
-const modelsUrl = "/settings/session-preferences"
 const settingsUrl = "/settings/gateway"
 
-test("a connected gateway is named as the source and links to what lives in Settings", async t => {
+test("a connected gateway shows its status in the navigation and nothing above the page", async t => {
   const render = await customizations(t)
-  const member = render("mcp", { connected: true, modelsUrl })
-  assert.match(member, /Served by your AI Gateway/)
+  const member = render("mcp", { connected: true })
   assert.match(member, /<small data-connected="true">Connected<\/small>/)
-  assert.match(member, /href="\/settings\/session-preferences"/)
+  assert.ok(!member.includes("customizations-source"))
   assert.ok(member.includes("The page"))
   // Gateway settings are admin only, so a member gets the status without a link to them.
   assert.ok(!member.includes(settingsUrl))
 
-  const admin = render("mcp", { connected: true, modelsUrl, settingsUrl })
-  assert.equal(admin.split(`href="${settingsUrl}"`).length - 1, 2)
+  const admin = render("mcp", { connected: true, settingsUrl })
+  assert.equal(admin.split(`href="${settingsUrl}"`).length - 1, 1)
 })
 
 test("without a gateway the gateway-served pages offer to connect one", async t => {
   const render = await customizations(t)
   const connect = React.createElement("form", null, "Gateway URL")
   for (const section of ["knowledge", "skills", "mcp", "agents"] as const) {
-    const admin = render(section, { connected: false, modelsUrl, settingsUrl, connect })
+    const admin = render(section, { connected: false, settingsUrl, connect })
     assert.match(admin, /<small data-connected="false">Not connected<\/small>/)
     assert.match(admin, /Gateway URL/)
     assert.ok(!admin.includes("The page"), section)
-    assert.ok(!admin.includes("Served by your AI Gateway"))
 
-    const member = render(section, { connected: false, modelsUrl })
+    const member = render(section, { connected: false })
     assert.match(member, /No AI Gateway connected/)
     assert.match(member, /Ask an admin to connect one/)
     assert.ok(!member.includes("The page"), section)

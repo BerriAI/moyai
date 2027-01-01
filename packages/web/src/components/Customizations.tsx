@@ -2,7 +2,7 @@ import { Bot, BookOpen, FileText, Server, type LucideIcon } from "lucide-react"
 import type { ReactNode } from "react"
 import { Link } from "react-router"
 import { appRouteUrl, type CustomizationRoute } from "../appRoute"
-import { GatewayMissing, GatewaySource, GatewayStatus, type CustomizationsGateway } from "./CustomizationsGateway"
+import { GatewayMissing, GatewayStatus, type CustomizationsGateway } from "./CustomizationsGateway"
 import { EmptyState, PanelHeader } from "./ManagementUI"
 import { SidebarPane } from "./Sidebar"
 import "./customizations.css"
@@ -34,7 +34,6 @@ export function Customizations({ section, hasAccount, skillsEnabled, gateway, ch
       {gateway && <GatewayStatus gateway={gateway} />}
     </SidebarPane>
     <div className="customizations-page">
-      {gateway?.connected && <GatewaySource gateway={gateway} />}
       {section === "knowledge" && !hasAccount
         ? <div className="management-panel"><div className="panel-content">
             <PanelHeader title="Knowledge" />

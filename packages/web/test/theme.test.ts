@@ -197,11 +197,14 @@ test("the supported token list and its docs match theme.css", () => {
   const shippedTokens = declared(block(":root"))
   // Sizes that phone and touch media queries in theme.css restate, and a compound shadow: not themeable.
   const fixed = ["--ui-shadow", "--ui-gutter", "--ui-page-width", "--ui-reading-width", "--ui-topbar-height", "--ui-details-width", "--ui-control-height"]
+  // The scales every component sizes itself from. A theme changes colour and font, not the steps.
+  const scale = (token: string) => /^--ui-(?:text|weight|leading|space|duration|z)-|^--ui-radius-|^--ui-(?:control-(?:sm|md)|row-height|duration|ease-out)$/.test(token)
   // A token added to theme.css must be made themeable or listed as fixed here.
-  assert.deepEqual([...shippedTokens].sort(), [...Object.keys(themeTokens), ...fixed].sort())
+  assert.deepEqual([...shippedTokens].filter(token => !scale(token)).sort(), [...Object.keys(themeTokens), ...fixed].sort())
   for (const token of declared(block('html[data-theme="light"]'))) assert.ok(shippedTokens.has(token), `${token} has a dark value`)
   const docs = readFileSync(new URL("../../../docs/theme-tokens.md", import.meta.url), "utf8")
   const documented = [...docs.matchAll(/^\| `(--ui-[a-z-]+)` \|/gm)].map((match) => match[1])
   assert.deepEqual(documented.sort(), Object.keys(themeTokens).sort())
   for (const token of fixed) assert.ok(docs.includes(`\`${token}\``), `${token} is documented as fixed`)
+  assert.ok(docs.includes("packages/web/ui/DESIGN.md#scales"), "the scale tokens are documented as fixed")
 })

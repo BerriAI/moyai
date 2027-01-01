@@ -44,7 +44,14 @@
 }
 .stream-status button:hover { background: var(--ui-secondary); }
 .header-controls { gap: 4px; flex-wrap: wrap; }
-.workspace { display: grid; flex: 1; min-height: 0; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.workspace { display: grid; flex: 1; min-height: 0; grid-template: minmax(0, 1fr) / minmax(0, 1fr); --chat-covered: flex; }
+/* On a narrow screen a panel takes the chat's cell. The covered chat keeps its layout and scroll position without
+   being drawn, so closing the panel shows the transcript again without building it. A chat that is not drawn still
+   stacks above its neighbors, so the panel that covers it sets a z-index. */
+.workspace > .chat { grid-area: 1 / 1; }
+@supports not (content-visibility: hidden) {
+  .workspace { --chat-covered: none; }
+}
 .workspace.computer-expanded .chat { display: none; }
 .chat { container: chat / inline-size; }
 .transcript-wrap { flex: 1; min-height: 0; position: relative; }
