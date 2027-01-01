@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
+import "fake-indexeddb/auto"
+import type { Session } from "@moyai/shared"
+import { DeviceSessions } from "../src/deviceSessions"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
@@ -101,4 +104,29 @@ test("hosted gateway sign-in keeps its existing button", async t => {
   assert.equal(page.starts(), 0)
   assert.equal(page.button().textContent, "Continue with LiteLLM")
   assert.deepEqual(page.navigations, [])
+})
+
+async function deviceList() {
+  const store = new DeviceSessions("owner")
+  store.saveList([{ id: "session", title: "Private title" } as Session], [])
+  await store.flush()
+  assert.ok(await store.readList())
+  return store
+}
+
+test("a sign-in that has ended leaves nothing of it on the device", async t => {
+  const store = await deviceList()
+  await t.test("a reload that is still signed in keeps the copy", async t => {
+    const page = await signIn(t, { authenticated: true })
+    assert.equal(page.container.textContent, "Signed in")
+    for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve))
+    assert.ok(await store.readList())
+  })
+  await t.test("an expired cookie removes it", async t => {
+    // /api/me answers 401 and the sign-in screen shows.
+    const page = await signIn(t, { localWorkspace: false })
+    assert.equal(page.button().textContent, "Continue with LiteLLM")
+    for (let turn = 0; turn < 50 && await store.readList(); turn++) await new Promise(resolve => setImmediate(resolve))
+    assert.equal(await store.readList(), undefined)
+  })
 })

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import "fake-indexeddb/auto"
+import type { Session, SessionEvent } from "@moyai/shared"
 import { api, startBacklogTask } from "../src/v2-api"
+import { DeviceSessions } from "../src/deviceSessions"
 
 const draft = {
   content: "Review @docs",
@@ -81,4 +84,60 @@ test("startOidcLogin bypasses the browser HTTP cache and forwards its abort sign
   assert.equal(init?.method, "POST")
   assert.equal(init?.cache, "no-store")
   assert.equal(init?.signal, controller.signal)
+})
+
+/** A signed-in tab with a transcript and the session list on the device. */
+async function deviceCopy() {
+  const store = new DeviceSessions("owner")
+  const event: SessionEvent = {
+    id: "event-1", seq: 1, sessionId: "session", runId: null, kind: "user_message",
+    payload: { text: "private words" }, createdAt: new Date(0).toISOString(),
+  }
+  store.saveTranscript("session", [event])
+  store.saveList([{ id: "session", title: "Private title" } as Session], [])
+  await store.flush()
+  assert.ok(await store.readTranscript("session"))
+  assert.ok(await store.readList())
+  const empty = async () => !await store.readTranscript("session") && !await store.readList()
+  return { store, empty }
+}
+
+test("a request the server answers with 401 removes what the sign-in stored on the device", async t => {
+  const events: string[] = []
+  let status = 503
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Refused" }, { status }))
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { dispatchEvent: (event: Event) => events.push(event.type) } })
+  t.after(() => Reflect.deleteProperty(globalThis, "window"))
+  const { empty } = await deviceCopy()
+  // A failure that says nothing about the sign-in keeps the copy.
+  await assert.rejects(api.listSessions(), { status: 503 })
+  for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(await empty(), false)
+
+  // Neither does a refused sign-in attempt, which another tab's stale sign-in form can send.
+  status = 401
+  await assert.rejects(api.passwordSignIn("user@example.test", "wrong"), { status: 401 })
+  for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(await empty(), false)
+
+  await assert.rejects(api.listSessions(), { status: 401 })
+  assert.deepEqual(events, ["moyai-session-ended", "moyai-session-ended"])
+  for (let turn = 0; turn < 50 && !await empty(); turn++) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(await empty(), true)
+})
+
+test("signing out removes the device copy before the request is sent, and again after it", async t => {
+  const { empty } = await deviceCopy()
+  const emptyAtRequest: boolean[] = []
+  let late: Awaited<ReturnType<typeof deviceCopy>> | undefined
+  const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) => {
+    emptyAtRequest.push(await empty())
+    // Another tab loads while the cookie is still valid and stores the account's sessions again.
+    late = await deviceCopy()
+    return Response.json({ ok: true })
+  })
+  await api.logout()
+  assert.deepEqual(fetch.mock.calls.map(call => call.arguments[0]), ["/api/auth/logout"])
+  assert.deepEqual(emptyAtRequest, [true])
+  assert.equal(await late!.empty(), true)
 })

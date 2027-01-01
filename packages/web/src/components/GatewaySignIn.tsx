@@ -10,6 +10,7 @@ import liteLLMWhite from "../assets/litellm-logo-white.png"
 import { consumePendingRoute, savePendingRoute } from "../appRoute"
 import { createSessionLoader, createSessionRecovery, shouldRetrySessionLoadOnPageShow, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
+import { clearDeviceSessions } from "../deviceSessions"
 import { desktop } from "../desktop"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
@@ -86,6 +87,8 @@ export function GatewaySignIn({ children }: {
       const signedIn = config.mode === "accounts" || config.mode === "litellm" || config.mode === "proxy"
       const response = await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
       if (!isCurrent()) return
+      // Nobody is signed in, so whatever the last sign-in stored on this device goes.
+      if (response?.status === 401) void clearDeviceSessions()
       if (signedIn && response?.status === 401) {
         if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
         if (straightToSso(config, location.search)) {

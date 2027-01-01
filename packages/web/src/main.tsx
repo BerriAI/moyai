@@ -56,6 +56,8 @@ import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
 import { runStartupFetches } from "./startup"
 import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
+import { deviceOwner, DeviceSessions, keptOnDevice, type DeviceSessionList } from "./deviceSessions"
+import { usePhone } from "./phone"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
@@ -112,6 +114,7 @@ function App({ account, onAccountChange }: {
   const [boardAction, setBoardAction] = React.useState<OrganizationAction>()
   const [boardDeleting, setBoardDeleting] = React.useState<Session>()
   const [mobileOpen, setMobileOpen] = React.useState(false)
+  const phone = usePhone()
   /** The session group the menu opens at, when Home sent the user there. */
   const [mobileGroup, setMobileGroup] = React.useState<string>()
   const [folders, setFolders] = React.useState<SessionFolder[]>([])
@@ -122,6 +125,18 @@ function App({ account, onAccountChange }: {
   const homeFolderId = homeProject === null ? null
     : folders.some(folder => folder.id === homeProject) ? homeProject : defaultProject
   const [sessions, setSessions] = React.useState<Session[]>([])
+  // The list this device last saw, drawn in the phone menu when it is opened before the server's first list
+  // has arrived. It is never copied into `sessions`, so alerts, Home and everything that acts on a session
+  // only see the server's.
+  const [deviceList, setDeviceList] = React.useState<DeviceSessionList>()
+  const listedSessions = foldersLoaded ? sessions : deviceList?.sessions ?? sessions
+  const listedFolders = foldersLoaded ? folders : deviceList?.folders ?? folders
+  const deviceSlack = React.useMemo(() => new Set(deviceList?.slack), [deviceList?.slack])
+  // A change made to a row applies to whichever list the menu is drawing.
+  const updateSessions = React.useCallback((update: (sessions: Session[]) => Session[]) => {
+    setSessions(update)
+    setDeviceList(list => list && { ...list, sessions: update(list.sessions) })
+  }, [])
   // Navigating away also discards any skill waiting for this chat's editor.
   const [retainedSessionId, setRetainedSessionId] = React.useState<string | null>(
     () => (route.tab === "sessions" ? route.sessionId : null),
@@ -208,6 +223,8 @@ function App({ account, onAccountChange }: {
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
   const slackSessions = useSlackSessions(sessions, activeSessionId)
+  const slackSessionsRef = React.useRef(slackSessions)
+  slackSessionsRef.current = slackSessions
   const { project, changed, names: slackNames, channelName, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
     activeSessionId, Boolean(activeSessionId && (slackSessions.has(activeSessionId)
       || (activeSession?.id === activeSessionId && activeSession.sharedBy))),
@@ -273,13 +290,44 @@ function App({ account, onAccountChange }: {
     setProfileState({ owner: accountId, profiles })
     setProfileFailure(undefined)
   }
-  const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
+  // The copy on this device belongs to one signed-in account and team. Nobody signed in keeps nothing.
+  const owner = deviceOwner(account)
+  const deviceSessions = React.useMemo(() => new DeviceSessions(owner), [owner])
+  const deviceSessionsRef = React.useRef(deviceSessions)
+  deviceSessionsRef.current = deviceSessions
+  const phoneRef = React.useRef(phone)
+  phoneRef.current = phone
+  React.useEffect(() => {
+    // A phone discards a hidden tab without warning, so this is the last moment to write.
+    const hidden = () => { if (document.visibilityState === "hidden") void deviceSessions.flush() }
+    const leaving = () => { void deviceSessions.flush() }
+    document.addEventListener("visibilitychange", hidden)
+    window.addEventListener("pagehide", leaving)
+    return () => {
+      document.removeEventListener("visibilitychange", hidden)
+      window.removeEventListener("pagehide", leaving)
+    }
+  }, [deviceSessions])
+  const transcriptCache = React.useMemo(() => new SessionTranscriptCache(deviceSessions), [accountId, deviceSessions])
   const [sessionError, setSessionError] = React.useState("")
   const pinningSessionsRef = React.useRef(new Set<string>())
   const [feedbackNotice, setFeedbackNotice] = React.useState("")
   const [sessionLoadError, setSessionLoadError] = React.useState("")
   const [sessionLoadAttempt, setSessionLoadAttempt] = React.useState(0)
   const [recentSessionsError, setRecentSessionsError] = React.useState("")
+  // The stored list is read only when the menu needs it, since a long list takes a while to draw and an open
+  // session comes first. Once a list request has failed the menu is empty under the alert, as it was before.
+  const [listFailed, setListFailed] = React.useState(false)
+  const wantsDeviceList = phone && mobileOpen && !foldersLoaded && !listFailed
+  React.useEffect(() => {
+    if (!wantsDeviceList) return
+    let cancelled = false
+    void deviceSessions.readList().then(list => { if (!cancelled) setDeviceList(list) })
+    return () => {
+      cancelled = true
+      setDeviceList(undefined)
+    }
+  }, [deviceSessions, wantsDeviceList])
   const recentSessionsGeneration = React.useRef(0)
   const [modelError, setModelError] = React.useState("")
   const [modelLoadFailed, setModelLoadFailed] = React.useState(false)
@@ -409,11 +457,17 @@ function App({ account, onAccountChange }: {
           setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
           setSessions(previous => keepPendingSessions(previous, nextSessions, pending))
+          deviceSessionsRef.current.keepOnly(nextSessions)
+          // Only the phone menu reads the stored list.
+          if (phoneRef.current) deviceSessionsRef.current.saveList(nextSessions, nextFolders, () => slackSessionsRef.current)
           window.clearTimeout(sharedRetry.current)
           if (pending.length) sharedRetry.current = window.setTimeout(() => void refreshSessions(accept).catch(() => {}), 3_000)
           onSessionsAppliedRef.current?.()
         },
-        setRecentSessionsError,
+        message => {
+          setRecentSessionsError(message)
+          if (message) setListFailed(true)
+        },
       ),
     [],
   )
@@ -575,6 +629,7 @@ function App({ account, onAccountChange }: {
       initial: initial?.session.id === activeSessionId ? initial : undefined,
       revision: { issued: sessionRefreshRef, applied: appliedSessionRevision },
       getSession: api.getSession,
+      keep: detail => keptOnDevice(detail.session),
       subscribe: subscribeSessionEvents,
       requestFrame: (callback) => requestAnimationFrame(callback),
       cancelFrame: (handle) => cancelAnimationFrame(handle),
@@ -942,7 +997,8 @@ function App({ account, onAccountChange }: {
 
   return (
     <SlackSessions.Provider value={slackSessions}><SlackNames.Provider value={slackNames}><UnseenSessions.Provider value={unseen}><div className="app">
-      <Sidebar
+      {/* Stored rows are titled by the Slack sessions stored with them, until the server's list and its own arrive. */}
+      <SlackSessions.Provider value={!foldersLoaded && deviceList ? deviceSlack : slackSessions}><Sidebar
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
         onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : setSessionsCollapsed)(value => !value)}
@@ -952,9 +1008,9 @@ function App({ account, onAccountChange }: {
         activeTab={activeTab}
         onSelectTab={selectTab}
         onOpenSlackConnection={workspace => openConnection("slack", workspace && canManageWorkspaceApp(workspaceApps, "slack") ? true : undefined)}
-        folders={folders}
+        folders={listedFolders}
         onOrganized={() => refreshSessions().catch(() => {})}
-        sessions={sessions}
+        sessions={listedSessions}
         activeSessionId={activeSessionId}
         onSelectSession={selectSession}
         onOpenBotSession={(id, draft) => openBotSession(id, { draft })}
@@ -963,13 +1019,13 @@ function App({ account, onAccountChange }: {
           pinningSessionsRef.current.add(session.id)
           const pinned = !session.pinned
           // Optimistic: the list re-sorts immediately; the refresh settles the server state.
-          setSessions(prev => prev.map(s => s.id === session.id ? { ...s, pinned } : s))
+          updateSessions(prev => prev.map(s => s.id === session.id ? { ...s, pinned } : s))
           try {
             await api.setSessionPinned(session.id, pinned)
             setSessionError("")
             await refreshSessions().catch(() => {})
           } catch (error) {
-            setSessions(prev => prev.map(s => s.id === session.id ? { ...s, pinned: session.pinned } : s))
+            updateSessions(prev => prev.map(s => s.id === session.id ? { ...s, pinned: session.pinned } : s))
             setSessionError(error instanceof Error ? error.message : "Could not update this session.")
           } finally {
             pinningSessionsRef.current.delete(session.id)
@@ -978,10 +1034,10 @@ function App({ account, onAccountChange }: {
         onAcknowledgeSessions={async asking => {
           const reasons = new Map(asking.map(session => [session.id, session.needsYou]))
           // Optimistic, like pinning: the rows leave Needs you at once.
-          setSessions(prev => prev.map(s => reasons.has(s.id) ? { ...s, needsYou: null } : s))
+          updateSessions(prev => prev.map(s => reasons.has(s.id) ? { ...s, needsYou: null } : s))
           const results = await Promise.allSettled(asking.map(session => api.editSession(session.id, { acknowledge: session.needsYou! })))
           const failed = new Set(asking.filter((_, index) => results[index].status === "rejected").map(session => session.id))
-          if (failed.size) setSessions(prev => prev.map(s => failed.has(s.id) ? { ...s, needsYou: reasons.get(s.id) } : s))
+          if (failed.size) updateSessions(prev => prev.map(s => failed.has(s.id) ? { ...s, needsYou: reasons.get(s.id) } : s))
           const error = results.find(result => result.status === "rejected")?.reason
           setSessionError(error ? error instanceof Error ? error.message : "Could not update this session." : "")
           await refreshSessions().catch(() => {})
@@ -1001,6 +1057,7 @@ function App({ account, onAccountChange }: {
         onDeleteSession={async (id) => {
           try {
             await api.deleteSession(id)
+            transcriptCache.forget(id)
             composerDrafts.drop(id)
             if (activeSessionIdRef.current === id) navigateSession(null, { replace: true })
           } catch (error) {
@@ -1009,7 +1066,7 @@ function App({ account, onAccountChange }: {
           }
           await refreshSessions().catch(() => {})
         }}
-      />
+      /></SlackSessions.Provider>
       <main className="main">
         <div className="mobile-menu">
           <button type="button" aria-label="Open menu" aria-expanded={mobileOpen} onClick={() => openMobileSidebar()}>

@@ -181,9 +181,38 @@ export async function openCreatedSession<S extends { id: string }>(
 
 const MAX_CACHED_TRANSCRIPTS = 2
 const MAX_CACHED_TRANSCRIPT_CHARS = 1_000_000
+/** A device copy this many events behind the server is downloaded again instead of replayed one by one. */
+const MAX_CATCH_UP_EVENTS = 500
+/** How long the replay of what a device copy is missing may take before the transcript is downloaded instead. */
+const CATCH_UP_DEADLINE_MS = 5_000
+
+/** Where transcripts outlive the page. `DeviceSessions` is the real one; the default keeps nothing. */
+export interface TranscriptDevice {
+  hasTranscript(id: string): boolean
+  readTranscript(id: string): Promise<SessionEvent[] | undefined>
+  saveTranscript(id: string, events: readonly SessionEvent[]): void
+  removeTranscript(id: string): Promise<void>
+  forgetTranscript(id: string): Promise<void>
+}
+
+const noDevice: TranscriptDevice = {
+  hasTranscript: () => false,
+  readTranscript: async () => undefined,
+  saveTranscript: () => {},
+  removeTranscript: async () => {},
+  forgetTranscript: async () => {},
+}
 
 export class SessionTranscriptCache {
   private readonly entries = new Map<string, SessionEvent[]>()
+
+  constructor(readonly device: TranscriptDevice = noDevice) {}
+
+  /** Drops a session that was deleted or can no longer be opened, here and on the device. */
+  forget(id: string) {
+    this.entries.delete(id)
+    void this.device.forgetTranscript(id)
+  }
 
   take(id: string): SessionEvent[] | undefined {
     const events = this.entries.get(id)
@@ -223,6 +252,11 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
   revision: { issued: { current: number }; applied: { current: number } }
   /** A cached transcript is only ever revalidated with `metadataOnly = true`. */
   getSession: (id: string, metadataOnly: boolean) => Promise<D>
+  /**
+   * Whether this session's transcript may be kept on the device, asked of the server's current answer.
+   * Left out, nothing is read from or written to the device.
+   */
+  keep?: (detail: D) => boolean
   subscribe: (
     id: string,
     afterSeq: number,
@@ -248,10 +282,28 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
   onError: (error: Error) => void
 }
 
+/** The server refused the session: it was deleted, or this reader lost access to it. */
+function sessionGone(error: unknown) {
+  const status = (error as { status?: unknown } | null)?.status
+  return status === 403 || status === 404 || status === 410
+}
+
+function latestServerSeq(detail: unknown) {
+  const seq = (detail as { session?: { latestEventSeq?: unknown } }).session?.latestEventSeq
+  return typeof seq === "number" ? seq : undefined
+}
+
 /**
  * Loads a session transcript (from the cache plus a metadata-only request when
  * possible), then streams only events after the last one received. Closing
  * puts the transcript back in the cache for the next visit.
+ *
+ * After a reload the cache is empty, so a copy kept on the device stands in for
+ * it. A tab can be away for days, so the rule is stricter: nothing of the copy
+ * is shown until the metadata request has answered with the current session,
+ * runs and approvals, and the stream has replayed every event the server had
+ * by then. A copy too far behind, or one the stream does not complete in time,
+ * gives way to the full download.
  */
 export function openSessionTranscript<D extends { events: SessionEvent[]; runs: { id: string }[] }>(options: OpenSessionTranscript<D>) {
   const { id, cache, revision } = options
@@ -264,13 +316,59 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
   let redraw: (() => void) | undefined
 
   const remembered = transcript
+  const keep = options.keep
+  let restored = false
+  let stopCatchUp: (() => void) | undefined
+  // Replays the events after the copy up to `latest`, the last one the server's answer accounts for.
+  // They are history, like the events of a full download, so they are not reported as live events.
+  const catchUp = (events: SessionEvent[], latest: number) => new Promise<boolean>(resolve => {
+    let settled = false
+    let unsubscribe: (() => void) | undefined
+    const finish = (complete: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      stopCatchUp = undefined
+      unsubscribe?.()
+      resolve(complete)
+    }
+    const timer = setTimeout(() => finish(false), CATCH_UP_DEADLINE_MS)
+    stopCatchUp = () => finish(false)
+    unsubscribe = options.subscribe(id, transcriptCursor(events), evt => {
+      // Anything newer belongs to the live stream, which starts after this one and reports each event.
+      if (settled || evt.seq > latest || !appendSessionEvent(events, evt)) return
+      if (evt.seq === latest) finish(true)
+    }, state => {
+      if (state === "closed") finish(false)
+    })
+    if (settled) unsubscribe()
+  })
+  const restore = async (keep: (detail: D) => boolean): Promise<D> => {
+    const [state, events] = await Promise.all([options.getSession(id, true), cache.device.readTranscript(id)])
+    const latest = latestServerSeq(state)
+    // A copy that cannot be read, or that runs past the server's own log, is not this session's history.
+    if (!events || !keep(state) || (latest !== undefined && transcriptCursor(events) > latest)) {
+      void cache.device.removeTranscript(id)
+      return options.getSession(id, false)
+    }
+    if (latest !== undefined && latest > transcriptCursor(events) && !closed) {
+      const complete = latest - transcriptCursor(events) <= MAX_CATCH_UP_EVENTS && await catchUp(events, latest)
+      if (!complete && !closed) return options.getSession(id, false)
+    }
+    restored = true
+    return { ...state, events }
+  }
   const loadRevision = ++revision.issued.current
   const load: Promise<D> = options.initial
     ? Promise.resolve(options.initial)
     : remembered
     ? options.getSession(id, true).then(state => ({ ...state, events: remembered }))
+    : keep && cache.device.hasTranscript(id)
+    ? restore(keep)
     : options.getSession(id, false)
   void load.then(detail => {
+    const kept = keep?.(detail) ?? false
+    if (keep && !kept) void cache.device.forgetTranscript(id)
     if (closed) return
     let stale = true
     applySessionRevision(loadRevision, revision.applied, () => {
@@ -283,13 +381,17 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
       // resumes after them, so a completion or approval they carry is never
       // replayed; only a fresh metadata snapshot can reconcile runs and approvals.
       options.onMissingRuns?.()
-    } else if (!remembered && options.onMissingRuns) {
+    } else if (!remembered && !restored && options.onMissingRuns) {
       const loadedRunIds = new Set(detail.runs.map(run => run.id))
       if (detail.events.some(event => event.kind === "user_message" && event.runId && !loadedRunIds.has(event.runId))) {
         options.onMissingRuns()
       }
     }
     transcript = detail.events
+    const save = () => {
+      if (kept) cache.device.saveTranscript(id, detail.events)
+    }
+    save()
     // Keep the cursor and cache on the original event log. Shared history
     // can change independently, without reopening SSE or replaying callbacks.
     const index = () => createSessionTimeline(project?.(detail.events) ?? detail.events)
@@ -306,6 +408,7 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
         transcriptCursor(detail.events),
         evt => {
           if (closed || !appendSessionEvent(detail.events, evt)) return
+          save()
           const reindex = project && (evt.kind === "conversation_changed" || (evt.kind === "user_message" && evt.payload.source))
           if (reindex) timeline = index()
           if ((reindex || timeline.append(evt)) && frame === undefined) {
@@ -327,6 +430,10 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
     }
     open()
   }).catch(error => {
+    if (sessionGone(error)) {
+      transcript = undefined
+      cache.forget(id)
+    }
     if (!closed) options.onError(error)
   })
 
@@ -342,6 +449,7 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
     close() {
       closed = true
       reopen = null
+      stopCatchUp?.()
       if (frame !== undefined) options.cancelFrame(frame)
       unsubscribe?.()
       if (transcript) cache.remember(id, transcript)

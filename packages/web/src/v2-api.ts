@@ -93,6 +93,7 @@ import type {
   SkillPage,
   SkillPublication,
 } from "@moyai/shared"
+import { clearDeviceSessions } from "./deviceSessions"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 /** Providers other than GitHub, which share one settings card and set of routes. */
@@ -201,6 +202,8 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   })
+  // The sign-in is over, so nothing it stored on this device may stay. A refused password ends nothing.
+  if (res.status === 401 && path !== "/api/auth/password") void clearDeviceSessions()
   if (res.status === 401 && !signingOut) window.dispatchEvent(new Event("moyai-session-ended"))
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
@@ -339,12 +342,16 @@ export const api = {
   startOidcLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/oidc/start", { method: "POST", signal }),
   logout: async () => {
     signingOut = true
+    // Before the request: once signed out, a tab that closes early must not leave the copy behind.
+    await clearDeviceSessions()
     try {
       await req("/api/auth/logout", { method: "POST" })
     } catch (error) {
       signingOut = false
       throw error
     }
+    // A tab that loaded while the request was on its way may have stored the account's sessions again.
+    await clearDeviceSessions()
   },
   githubStatus: () => req<GitHubStatus>("/api/github/status"),
   githubRepositories: () => req<{ repositories: GitHubRepository[]; organization: string | null }>("/api/github/repositories"),
