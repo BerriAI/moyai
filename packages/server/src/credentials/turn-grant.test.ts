@@ -1,10 +1,12 @@
 import assert from "node:assert/strict"
-import { randomBytes } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
+import pg from "pg"
 import { RunSchema, SessionSchema } from "@moyai/shared"
 import { loadConfig } from "../config.js"
-import { MemoryStore } from "../db/store.js"
+import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
+import { recoverLocalSessions } from "../runtime/local-recovery.js"
 import { WorkspaceAccessRevoked } from "../workspace/messages.js"
 import { CredentialBroker } from "./broker.js"
 import type { TurnActor, WorkspaceTools } from "./slack.js"
@@ -16,9 +18,10 @@ const savedToken = "saved-by-alice-0123456789"
 const actor: TurnActor = { userId: "alice", teamId: null, interactive: true }
 const source = { kind: "slack", channel: "C1" }
 
-async function fixture(tools?: WorkspaceTools, sessionSecret = randomBytes(32).toString("base64url")) {
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+async function fixture(tools?: WorkspaceTools, sessionSecret = randomBytes(32).toString("base64url"), store: Store = new MemoryStore()) {
   const config = loadConfig({ MOYAI_SESSION_SECRET: sessionSecret })
-  const store = new MemoryStore()
   const broker = () => new CredentialBroker(config, store, {} as never, {} as never, tools)
   const now = new Date().toISOString()
   const session = await store.createSession(SessionSchema.parse({
@@ -60,7 +63,7 @@ test("a hook's secret reaches the runner as a personal secret and stays redacted
   const { store, broker, session, run, saved } = await fixture()
   const credentials = broker()
   let value = vaultToken
-  credentials.hooks.register("vault", () => ({ secrets: { VAULT_TOKEN: value, EXAMPLE: "hook-example-0123456789" } }))
+  const remove = credentials.hooks.register("vault", () => ({ secrets: { VAULT_TOKEN: value, EXAMPLE: "hook-example-0123456789" } }))
   await credentials.personalSecrets.change("alice", "EXAMPLE", savedToken)
   const redactions: string[] = []
   const grant = await credentials.forTurn(session, run, actor, source, redactions)
@@ -82,6 +85,8 @@ test("a hook's secret reaches the runner as a personal secret and stays redacted
   const resumed = await broker().submittedSecrets(run)
   for (const secret of [vaultToken, rotatedToken, "hook-example-0123456789", savedToken]) assert.ok(resumed.includes(secret))
 
+  // The saved values are dropped at the turn's end even when the hook was removed while it ran.
+  remove()
   credentials.turnEnded(store, run)
   for (let i = 0; i < 100 && (await saved()).length; i++) await delay(5)
   assert.deepEqual(await saved(), [])
@@ -96,4 +101,40 @@ test("a hook's secret is refused when it cannot be sealed for a restart", async 
   await assert.rejects(credentials.forTurn(session, run, actor, source, redactions), /MOYAI_SESSION_SECRET/)
   assert.deepEqual(redactions, [vaultToken])
   assert.deepEqual(await saved(), [])
+})
+
+test("a run that a restart ends drops its sealed hook secrets, locally and in Postgres", async t => {
+  const sealed = async (store?: Store) => {
+    const made = await fixture(undefined, undefined, store)
+    const credentials = made.broker()
+    credentials.hooks.register("vault", () => ({ secrets: { VAULT_TOKEN: vaultToken } }))
+    await credentials.forTurn(made.session, made.run, actor, source, [])
+    assert.deepEqual(await made.saved(), ["turn-secrets:run"])
+    return made
+  }
+  const local = await sealed()
+  await recoverLocalSessions(local.store)
+  assert.equal((await local.store.getRun("run"))?.status, "interrupted")
+  assert.deepEqual(await local.saved(), [])
+
+  if (!databaseUrl) return t.diagnostic("Postgres part skipped: MOYAI_TEST_DATABASE_URL is not set")
+  const database = `moyai_turn_grant_${randomUUID().replaceAll("-", "")}`
+  const admin = new pg.Pool({ connectionString: databaseUrl })
+  await admin.query(`CREATE DATABASE "${database}"`)
+  const url = new URL(databaseUrl)
+  if (url.protocol === "socket:") url.searchParams.set("db", database)
+  else url.pathname = `/${database}`
+  const pool = new pg.Pool({ connectionString: url.toString() })
+  const store = new PostgresStore(pool)
+  t.after(async () => {
+    await store.close().catch(() => {})
+    await admin.query(`DROP DATABASE "${database}"`).catch(() => {})
+    await admin.end()
+  })
+  await store.init()
+  const remote = await sealed(store)
+  await pool.query("UPDATE sessions SET updated_at = now() - interval '3 minutes'")
+  await store.recoverAbandonedRuns()
+  assert.equal((await store.getRun("run"))?.status, "failed")
+  assert.deepEqual(await remote.saved(), [])
 })

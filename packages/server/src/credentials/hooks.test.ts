@@ -98,6 +98,23 @@ test("a hook that throws or times out blocks the turn without showing its error"
   assert.deepEqual(late, [otherToken])
 })
 
+test("a hook that blocks the event loop past its deadline is late, even though no timer could fire", async () => {
+  const busy = (ms: number) => { for (const until = performance.now() + ms; performance.now() < until;); }
+  const grant = { secrets: { VAULT_TOKEN: vaultToken } }
+  const hooks: [string, () => CredentialGrant | Promise<CredentialGrant>][] = [
+    ["sync", () => { busy(30); return grant }],
+    ["async", async () => { await delay(1); busy(30); return grant }],
+    ["thrower", () => { busy(30); throw new Error(vaultToken) }],
+  ]
+  for (const [name, hook] of hooks) {
+    const registry = new CredentialHooks()
+    registry.register(name, hook, { timeoutMs: 10 })
+    const redactions: string[] = []
+    assert.equal((await blocked(registry, redactions)).reason, "timeout")
+    assert.deepEqual(redactions, [])
+  }
+})
+
 test("a grant that cannot be used blocks the turn", async () => {
   const unusable: unknown[] = [
     { secrets: { VAULT_TOKEN: "short" } },
@@ -132,9 +149,11 @@ test("registration refuses a bad name, a duplicate and a bad timeout, and remova
   const remove = hooks.register("vault", () => ({ secrets: { VAULT_TOKEN: vaultToken } }))
   assert.throws(() => hooks.register("vault", () => undefined), /already registered/)
   assert.throws(() => hooks.register("bad name\n", () => undefined), TypeError)
-  assert.throws(() => hooks.register("zero", () => undefined, { timeoutMs: 0 }), RangeError)
+  for (const timeoutMs of [0, Infinity, 2_147_483_648]) assert.throws(() => hooks.register("timed", () => undefined, { timeoutMs }), RangeError)
+  hooks.register("longest", () => undefined, { timeoutMs: 2_147_483_647 })()
   remove()
   remove()
   assert.deepEqual(await hooks.run(request, []), { workspace: undefined, secrets: {} })
-  assert.equal(hooks.external, false)
+  // Still true: a turn the removed hook granted a secret may be running.
+  assert.equal(hooks.external, true)
 })

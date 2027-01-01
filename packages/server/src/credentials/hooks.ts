@@ -60,6 +60,8 @@ const secretName = /^[A-Z][A-Z0-9_]{0,63}$/
 // Redaction replaces exact text, so a shorter value would blank unrelated output wherever it happens to appear.
 const minSecretLength = 8
 const maxSecretLength = 8192
+// setTimeout fires at once for a longer delay, which would time every hook out.
+const maxTimeoutMs = 2_147_483_647
 
 type Entry = { name: string; hook: CredentialHook; builtIn: boolean; timeoutMs: number }
 type Outcome = { grant: CredentialGrant | undefined } | { error: unknown }
@@ -71,24 +73,27 @@ type Outcome = { grant: CredentialGrant | undefined } | { error: unknown }
  */
 export class CredentialHooks {
   private readonly entries: Entry[] = []
+  /**
+   * Whether a hook that is not built in was ever registered here. It stays true once the hook is removed: a turn
+   * it granted a secret may still be running.
+   */
+  external = false
 
   /** Registers a hook under a name used in block messages. Returns a function that removes it. */
   register(name: string, hook: CredentialHook, options: CredentialHookOptions = {}): () => void {
     if (!hookName.test(name)) throw new TypeError("credential hook name must be 1 to 64 letters, digits, or . : _ -")
     if (this.entries.some(entry => entry.name === name)) throw new Error(`credential hook "${name}" is already registered`)
     const timeoutMs = options.timeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RangeError("credential hook timeoutMs must be above 0")
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > maxTimeoutMs) {
+      throw new RangeError(`credential hook timeoutMs must be above 0 and at most ${maxTimeoutMs}`)
+    }
     const entry: Entry = { name, hook, builtIn: options.builtIn === true, timeoutMs }
     this.entries.push(entry)
+    if (!entry.builtIn) this.external = true
     return () => {
       const index = this.entries.indexOf(entry)
       if (index !== -1) this.entries.splice(index, 1)
     }
-  }
-
-  /** Whether any hook that is not built in is registered. */
-  get external() {
-    return this.entries.some(entry => !entry.builtIn)
   }
 
   /**
@@ -140,17 +145,23 @@ function usable(grant: CredentialGrant, builtIn: boolean): { workspace?: Workspa
 }
 
 async function settle(entry: Entry, request: CredentialRequest): Promise<Outcome> {
+  const startedAt = performance.now()
   // The async wrapper turns a synchronous throw into a rejection. A hook that is not built in gets a copy,
   // so it cannot change the turn the request is built from.
   const ran = (async () => entry.hook(entry.builtIn ? request : structuredClone(request)))()
   if (entry.builtIn) return ran.then(grant => ({ grant: grant ?? undefined }), error => ({ error }))
+  const late = (): Outcome => ({ error: new CredentialHookBlocked(entry.name, "timeout") })
   let timer: ReturnType<typeof setTimeout> | undefined
   const timedOut = new Promise<Outcome>(resolve => {
-    timer = setTimeout(() => resolve({ error: new CredentialHookBlocked(entry.name, "timeout") }), entry.timeoutMs)
+    timer = setTimeout(() => resolve(late()), entry.timeoutMs)
   })
+  // A hook that blocks the event loop past its deadline keeps the timer from firing, so the deadline is
+  // checked again when the hook returns or throws.
+  const overdue = () => performance.now() - startedAt >= entry.timeoutMs
   try {
     return await Promise.race([
-      ran.then((grant): Outcome => ({ grant: grant ?? undefined }), (): Outcome => ({ error: new CredentialHookBlocked(entry.name, "threw") })),
+      ran.then((grant): Outcome => overdue() ? late() : { grant: grant ?? undefined },
+        (): Outcome => overdue() ? late() : { error: new CredentialHookBlocked(entry.name, "threw") }),
       timedOut,
     ])
   } finally {
