@@ -81,7 +81,7 @@ import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-id
 import { SecretBox, workspaceDirection, workspaceInputs, type AuthoredMessage } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
 import type { TurnActor, WorkspaceTools } from "../workspace/tools.js"
-import { slackContinuation } from "../slack/turn-watch.js"
+import { chatContinuation } from "../agentchat/surfaces.js"
 import { SessionWakes, ownerTools, sessionKeepsAccess, wakeKeepsAccess, type SessionWake } from "./session-wakes.js"
 import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
 import { configuredProviders } from "../git-providers/index.js"
@@ -4126,7 +4126,7 @@ export class SessionOrchestrator {
     }
     const personal = await this.keepsOwnerAccess(tx, session)
     const scheduled = await wakeKeepsAccess(tx, session, wake)
-    const continuation = wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, wake.prompt) : undefined
+    const continuation = wake.slack ? await chatContinuation(tx, this.box, session, wake.originRunId, wake.prompt) : undefined
     if (wake.slack && !continuation) return
     if (wake.connectorId) {
       if (!personal || session.botId || !wake.slack || !continuation?.ownerTools ||
@@ -4197,7 +4197,7 @@ export class SessionOrchestrator {
     const owned = origin?.sessionId === parent.id && origin.initiatorUserId === parent.userId
     // An authorized Slack result also replays the owner's own request from that
     // turn, as a timer wake does, so the recipients they chose there still apply.
-    const continuation = await slackContinuation(store, this.box, parent, parentRunId,
+    const continuation = await chatContinuation(store, this.box, parent, parentRunId,
       owned && origin.initiatorSource === "slack" ? "Continue after the delegated task result." : undefined)
     const source = owned
       ? origin.initiatorSource === "web" && !continuation ? "web" as const
