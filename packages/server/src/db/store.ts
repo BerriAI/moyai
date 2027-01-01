@@ -3435,6 +3435,13 @@ export class MemoryStore implements Store {
   async listAutomations(): Promise<Automation[]> {
     return [...this.automations.values()]
   }
+  // What the store holds at this instant, for an in-memory slice that must not wait between two reads.
+  sessionsNow(): readonly Session[] {
+    return [...this.sessions.values()]
+  }
+  automationsNow(): readonly Automation[] {
+    return [...this.automations.values()]
+  }
   async getAutomation(id: string): Promise<Automation | null> {
     return this.automations.get(id) ?? null
   }
