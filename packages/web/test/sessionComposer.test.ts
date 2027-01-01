@@ -525,6 +525,64 @@ test("a long conversation ends up with its whole history in order, after drawing
   assert.deepEqual(shown, events.map(event => event.payload.text))
 })
 
+test("a shared video fetches nothing until it is within a screen of the view", async t => {
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const watched: { node: Element; options?: IntersectionObserverInit; notify: (entries: object[]) => void }[] = []
+  Object.assign(globalThis, {
+    ResizeObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class {
+      constructor(private notify: (entries: object[]) => void, private options?: IntersectionObserverInit) {}
+      observe(node: Element) { watched.push({ node, options: this.options, notify: this.notify }) }
+      disconnect() {}
+    },
+  })
+  t.after(() => { Reflect.deleteProperty(globalThis, "ResizeObserver"); Reflect.deleteProperty(globalThis, "IntersectionObserver") })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "shared-video", userId: "alex", title: "Demo", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const file = { name: `${crypto.randomUUID()}.mp4`, kind: "video", mimeType: "video/mp4", size: 2048, filename: "demo.mp4" }
+  const events: SessionEvent[] = [
+    { id: "shown", sessionId: session.id, runId: "run", seq: 1, createdAt: now, kind: "shared_file", payload: file },
+    { id: "answer", sessionId: session.id, runId: "run", seq: 2, createdAt: now, kind: "assistant_message", payload: { text: "Here it is." } },
+  ]
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot() })
+  const video = container.querySelector<HTMLVideoElement>(".transcript video")!
+  assert.equal(video.getAttribute("src"), `/api/sessions/shared-video/media/${file.name}`)
+  assert.equal(video.getAttribute("preload"), "none")
+  // The conversation scrolls inside its own region, so nearness is judged against that region, a screen either way.
+  const watch = watched.find(entry => entry.node === video)!
+  assert.equal(watch.options?.root, container.querySelector(".transcript"))
+  assert.equal(watch.options?.rootMargin, "100% 0px")
+  await act(async () => watch.notify([{ isIntersecting: false }]))
+  assert.equal(video.getAttribute("preload"), "none")
+  const region = container.querySelector<HTMLElement>(".transcript")!
+  let box = { top: -300, height: 150 }
+  video.getBoundingClientRect = () => box as DOMRect
+  region.getBoundingClientRect = () => ({ top: 0 }) as DOMRect
+  await act(async () => watch.notify([{ isIntersecting: true }]))
+  assert.equal(video.getAttribute("preload"), "metadata")
+
+  // The video takes its real height once its size is known. Above a reader who has scrolled up, the view follows by
+  // as much as it grew, since this page has no scroll anchoring of its own.
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 900 })
+  Object.defineProperty(region, "scrollTop", { configurable: true, writable: true, value: 100 })
+  await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
+  box = { top: -300, height: 205 }
+  await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 155)
+  // On screen it moves nothing above the reader, and a view resting on the latest message stays there.
+  box = { top: 40, height: 260 }
+  await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 155)
+  region.scrollTop = 900
+  await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
+  region.scrollTop = 700
+  await act(async () => { video.dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 900)
+})
+
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {
   const artifactId = crypto.randomUUID()
   t.mock.method(globalThis, "fetch", async (input: string) => input.endsWith("/api/artifacts/" + artifactId)

@@ -49,3 +49,17 @@ test("the page links a manifest with the Moyai name, colors and icons", () => {
     assert.deepEqual(png(icon.src), { width: size, height: size, alpha: false })
   }
 })
+
+// The mark is drawn 20 to 38px wide: on the loading and sign-in screens and beside every reply. A picture that small
+// ships inside the script, so it is there with the first paint instead of arriving later over its own request.
+test("the Moyai mark in the app is a small picture that ships inside the script", () => {
+  for (const file of ["brand.tsx", "components/Transcript.tsx"]) {
+    const source = resolve(src, file)
+    const asset = /import mark from "(.+\.png)\?inline"/.exec(readFileSync(source, "utf8"))?.[1]
+    assert.ok(asset, `${file} imports the mark inline`)
+    const bytes = readFileSync(resolve(source, "..", asset))
+    assert.ok(bytes.length < 6000, `${asset} is ${bytes.length} bytes`)
+    // Sharp at 38px on a screen with three device pixels to one.
+    assert.ok(bytes.readUInt32BE(16) >= 114 && bytes.readUInt32BE(16) === bytes.readUInt32BE(20), `${asset} is square and at least 114px`)
+  }
+})

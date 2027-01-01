@@ -53,6 +53,8 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
+- A video shared in the conversation downloads nothing until it is within a screen of the view, so videos far up in the history do not load when the session opens.
+- A video that takes its real height once it loads does not move a view resting on the latest message, nor the place of a reader who has scrolled up.
 - A finished reply is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer replies have taken its place.
 
 ## Navigation

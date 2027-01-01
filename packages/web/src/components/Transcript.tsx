@@ -15,7 +15,7 @@ import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
 import { hasOtherSpeakers, stoppedReplies, transcriptRows, type HeadingRow, type TranscriptRow, type WorkRow } from "./transcriptRows"
 import { BotAvatar } from "./BotAvatar"
 import { ErrorNotice } from "./ManagementUI"
-import mark from "../assets/moyai-mark.png"
+import mark from "../assets/moyai-mark-184.png?inline"
 import { Button } from "@/components/ui/button"
 import { linkedArtifact, tabHref, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { InlineArtifact, type ArtifactCache } from "./Artifacts"
@@ -118,6 +118,37 @@ function TurnWork({ row, children }: { row: WorkRow; children: React.ReactNode }
   </details>
 }
 
+/** A shared video fetches nothing until it is within a screen of the view. One far up in history would
+ * otherwise start downloading as soon as it is drawn, alongside the conversation being opened. */
+function SharedVideo({ url, label, onError }: { url: string; label: string; onError: () => void }) {
+  const video = React.useRef<HTMLVideoElement>(null)
+  const [near, setNear] = React.useState(false)
+  // How tall the video was drawn before its own size was known.
+  const height = React.useRef(0)
+  React.useEffect(() => {
+    const node = video.current
+    if (near || !node) return
+    const load = () => {
+      height.current = node.getBoundingClientRect().height
+      setNear(true)
+    }
+    if (typeof IntersectionObserver === "undefined") return load()
+    const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) load() },
+      { root: node.closest(".transcript"), rootMargin: "100% 0px" })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [near])
+  return <video ref={video} src={url} controls preload={near ? "metadata" : "none"} playsInline aria-label={label} onError={onError}
+    onLoadedMetadata={event => {
+      // The video takes its real height now. Above a reader who has scrolled up, that moves what they are reading
+      // unless the browser holds the place itself, so the view follows by as much as the video grew.
+      const node = event.currentTarget, region = node.closest<HTMLElement>(".transcript")
+      if (!region || !height.current || getComputedStyle(region).overflowAnchor === "auto") return
+      const box = node.getBoundingClientRect()
+      if (box.top < region.getBoundingClientRect().top) region.scrollTop += box.height - height.current
+    }} />
+}
+
 // An image or video the agent showed in chat: a relay-generated image, or a file shared with send_file.
 function SharedMedia({ url, kind, filename, text, label = filename }: {
   url: string; kind: "image" | "video"; filename: string; text?: string; label?: string
@@ -126,7 +157,7 @@ function SharedMedia({ url, kind, filename, text, label = filename }: {
   if (failed) return <span className="management-muted">{kind === "video" ? "Video" : "Image"} unavailable</span>
   return <figure className="generated-image">
     {kind === "video"
-      ? <video src={url} controls preload="metadata" playsInline aria-label={label} onError={() => setFailed(true)} />
+      ? <SharedVideo url={url} label={label} onError={() => setFailed(true)} />
       : <ImagePreview src={url} name={filename}>
         <img src={url} alt={label} loading="lazy" onError={() => setFailed(true)} />
       </ImagePreview>}
@@ -331,6 +362,9 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       }}>
       <div ref={body} className={shared ? "transcript-body shared-transcript" : headings ? "transcript-body bot-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
+      }} onLoadedMetadataCapture={() => {
+        // A video takes its real height once its size is known, which would push the latest message out of view.
+        if (follow.current) jump()
       }}>
         {shown.map(renderRow)}
         {waiting && shared && last?.kind === "message" && last.event.kind === "user_message" && <MoyaiByline />}
