@@ -71,6 +71,8 @@ export function pluginFrameSdk(appOrigin: string) {
   return `{
   const app = ${JSON.stringify(appOrigin)}, parent = window.parent, post = parent.postMessage.bind(parent)
   const listeners = new Set()
+  // Exactly the fields the contract names: anything else is dropped.
+  const exact = (value, fields) => typeof value === "object" && value !== null && Object.keys(value).length === fields
   let current, port
   const deliver = data => {
     current = data
@@ -79,10 +81,12 @@ export function pluginFrameSdk(appOrigin: string) {
   window.addEventListener("message", event => {
     if (event.source !== parent || event.origin !== app) return
     const message = event.data
-    if (!message || message.moyai !== "plugin.connect" || message.v !== ${pluginProtocol} || !event.ports[0]) return
+    if (!exact(message, 2) || message.moyai !== "plugin.connect" || message.v !== ${pluginProtocol} || event.ports.length !== 1) return
     port?.close()
     port = event.ports[0]
-    port.onmessage = ({ data }) => { if (data && data.type === "data") deliver(data.data) }
+    port.onmessage = ({ data }) => {
+      if (exact(data, 2) && data.type === "data" && typeof data.data === "object" && data.data !== null) deliver(data.data)
+    }
   })
   Object.defineProperty(window, "moyai", { value: Object.freeze({
     /** Calls back with the granted data now, if it has arrived, and on every change. Returns a function that stops. */
@@ -110,10 +114,13 @@ export function pluginFrameUrl(entry: string, appOrigin: string) {
 type Listen = Pick<Window, "addEventListener" | "removeEventListener">
 
 /**
- * The app's end of one plugin document. It answers only the frame it was given, only while that frame has the
- * opaque origin the sandbox gives it, and only once: the document Moyai wrote asks first, so a page the frame
- * opens later gets no channel. Call `send` with new data, `loaded` when the frame fires load, and `close` when
- * the frame goes away.
+ * The app's end of one plugin frame. It answers only the frame it was given, only while that frame has the
+ * opaque origin the sandbox gives it, and only once, so a page the frame opens after that gets no channel.
+ * Call `send` with new data, `loaded` when the frame fires load, and `close` when the frame goes away.
+ *
+ * The app cannot tell two documents in a cross-origin frame apart, so a plugin page that sends its frame
+ * elsewhere before asking hands the one channel to that page. What bounds this is the app page's `frame-src`:
+ * only the plugin origin can load in the frame, and every page there carries `pluginContentPolicy`.
  */
 export function connectPluginFrame(frame: () => Window | null | undefined, initial: PluginData, host: Listen = window) {
   let data = initial

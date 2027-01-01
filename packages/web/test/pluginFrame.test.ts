@@ -59,6 +59,56 @@ test("the SDK in the frame answers only the app that framed it", () => {
   assert.doesNotThrow(() => new Function(sdk), "it is a script the plugin origin can serve as is")
 })
 
+// Runs the SDK as the plugin origin would serve it, in a stand-in frame window.
+function sdkFrame(app = "https://moyai.example") {
+  const parent = { postMessage: (message: unknown, target: string) => { posted.push([message, target]) } }
+  const posted: unknown[] = []
+  let onMessage = (_event: unknown) => {}
+  const frame = { parent, addEventListener: (_type: string, listener: typeof onMessage) => { onMessage = listener } } as Record<string, any>
+  new Function("window", pluginFrameSdk(app))(frame)
+  const seen: unknown[] = []
+  frame.moyai.onData((data: unknown) => seen.push(data))
+  const connect = (over: Record<string, unknown> = {}) => {
+    const channel = new MessageChannel()
+    onMessage({ source: parent, origin: app, data: { moyai: "plugin.connect", v: 1 }, ports: [channel.port2], ...over })
+    return channel
+  }
+  const settle = () => new Promise(resolve => setTimeout(resolve, 20))
+  return { parent, posted, seen, connect, settle, frame }
+}
+
+test("the SDK takes a channel only from the app that framed it, and only the exact connect message", async () => {
+  const { posted, seen, connect, settle } = sdkFrame()
+  assert.deepEqual(posted, [[{ moyai: "plugin.ready", v: 1 }, "https://moyai.example"]])
+  const refused = [
+    connect({ source: {} }), connect({ origin: "https://evil.example" }), connect({ origin: "null" }),
+    connect({ data: { moyai: "plugin.connect", v: 2 } }), connect({ data: { moyai: "plugin.connect", v: 1, extra: true } }),
+    connect({ data: "plugin.connect" }), connect({ ports: [] }),
+  ]
+  for (const channel of refused) channel.port1.postMessage({ type: "data", data: one })
+  await settle()
+  assert.deepEqual(seen, [], "a channel from anyone else, or with a message outside the contract, is never used")
+  for (const channel of refused) { channel.port1.close(); channel.port2.close() }
+})
+
+test("the SDK hands the plugin only well-formed data messages", async () => {
+  const { seen, connect, settle, frame } = sdkFrame()
+  const channel = connect()
+  for (const message of [null, "data", { type: "data" }, { type: "data", data: null }, { type: "data", data: "x" },
+    { type: "other", data: one }, { type: "data", data: one, extra: true }]) channel.port1.postMessage(message)
+  await settle()
+  assert.deepEqual(seen, [])
+  channel.port1.postMessage({ type: "data", data: one })
+  await settle()
+  assert.deepEqual(seen, [one])
+  const late: unknown[] = []
+  frame.moyai.onData((data: unknown) => late.push(data))
+  assert.deepEqual(late, [one], "a listener added later gets the data already here")
+  assert.ok(Object.isFrozen(frame.moyai))
+  channel.port1.close()
+  channel.port2.close()
+})
+
 test("only a versioned ready message opens a channel", () => {
   assert.ok(isPluginReady({ moyai: "plugin.ready", v: 1 }))
   for (const value of [null, "plugin.ready", {}, { moyai: "plugin.ready" }, { moyai: "plugin.ready", v: 2 }, { moyai: "plugin.connect", v: 1 },
