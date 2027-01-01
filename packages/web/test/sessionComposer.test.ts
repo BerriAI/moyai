@@ -659,6 +659,66 @@ test("artifact links in the conversation open the viewer beside it", async t => 
   assert.equal(viewer(), "Other page")
 })
 
+test("new output follows a reader at the end and never pulls back one who has started up", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  const { createRoot } = await import("react-dom/client")
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "following", userId: "alex", title: "Following", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "running", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  const draw = (replies: number) => act(() => root.render(React.createElement(Transcript, {
+    session, sessions: [], approvals: [], harnesses: [], running: true,
+    timeline: createSessionTimeline(Array.from({ length: replies + 1 }, (_, index): SessionEvent => ({
+      id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+      kind: index ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))).snapshot(),
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  })))
+  await draw(3)
+  const transcript = host.querySelector<HTMLElement>(".transcript")!
+  // jsdom lays nothing out, so the test supplies the sizes: a 700px window, and 100px more for each new reply.
+  let height = 2000
+  let top = 1300
+  Object.defineProperties(transcript, {
+    scrollHeight: { get: () => height }, clientHeight: { value: 700 },
+    scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, height - 700) } },
+  })
+  const scrollTo = (value: number) => act(() => { top = value; transcript.dispatchEvent(new window.Event("scroll")) })
+  let replies = 3
+  const grow = () => { height += 100; return draw(++replies) }
+  const offered = () => Boolean(host.querySelector('[aria-label="Jump to latest message"]'))
+
+  await scrollTo(1300)
+  await grow()
+  assert.equal(top, 1400, "at the end, the view follows new output")
+  // A finger moving slowly has gone 5px by the time the page learns of it, far less than the reply grew.
+  await scrollTo(1395)
+  await grow()
+  assert.equal(top, 1395, "a reader who has started up is left where they are, however little they moved")
+  assert.equal(offered(), true)
+  // Coming back down short of the end is not coming back, nor is a resting finger wobbling there.
+  await scrollTo(1470)
+  await scrollTo(1471)
+  await grow()
+  assert.equal(top, 1471)
+  assert.equal(offered(), true)
+  // Reaching the end follows again.
+  await scrollTo(1600)
+  assert.equal(offered(), false)
+  await grow()
+  assert.equal(top, 1700)
+  // The page getting shorter moves a reader at the end up with it. That is not leaving.
+  height -= 60
+  await scrollTo(height - 700)
+  await grow()
+  assert.equal(top, height - 700, "a reader held at the end by a shorter page still follows")
+  await act(() => root.unmount())
+})
+
+
+
 test("a long conversation ends up with its whole history in order, after drawing the latest messages first", async t => {
   const { container, render, createSessionTimeline, Transcript } = await sessionView(t)
   const now = new Date().toISOString()

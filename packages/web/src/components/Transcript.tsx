@@ -321,6 +321,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
+  const lastTop = React.useRef(0)
   const previousUserMessageId = React.useRef<string | undefined>(undefined)
   const [showJump, setShowJump] = React.useState(false)
   const pending = approvals.filter(a => a.status === "pending")
@@ -360,7 +361,10 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
 
   function jump() {
     const node = viewport.current
-    if (node) node.scrollTop = node.scrollHeight
+    if (node) {
+      node.scrollTop = node.scrollHeight
+      lastTop.current = node.scrollTop
+    }
     follow.current = true
     setShowJump(false)
   }
@@ -432,7 +436,13 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       onScroll={event => {
         const node = event.currentTarget
         mark()
-        follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
+        const gap = node.scrollHeight - node.scrollTop - node.clientHeight
+        // Near the end, the reader leaves by moving up and is back only on reaching it. A reply that keeps
+        // growing would otherwise pull a slow drag back before it got clear, and again each time the finger
+        // wobbled. Dense screens lose a pixel to rounding.
+        if (gap <= 2) follow.current = true
+        else if (gap >= 48 || node.scrollTop < lastTop.current) follow.current = false
+        lastTop.current = node.scrollTop
         setShowJump(!follow.current)
       }}>
       <div ref={body} className={shared ? "transcript-body shared-transcript" : headings ? "transcript-body bot-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
