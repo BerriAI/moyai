@@ -1,5 +1,6 @@
 import {
   USAGE_ANALYTICS_FEATURES,
+  type GatewayMcpServer,
   type Session,
   type UsageAnalyticsDailyPoint,
   type UsageAnalyticsDays,
@@ -22,6 +23,11 @@ import { can } from "../auth/roles.js"
 import type { DirectoryUser, SessionPullRequest, Store } from "../db/store.js"
 import type { GatewaySpendFetcher, GatewaySpendEntry } from "../gateway/spend.js"
 import { readTeamAliases } from "../team-aliases.js"
+import { hyphenatedPrefixes, rankToolUse } from "./tools.js"
+
+/** Tool name prefixes of gateway MCP servers with a hyphen in their name, as seen by any viewer. */
+export const MCP_PREFIXES_KEY = "analytics.mcp-hyphenated-prefixes"
+const MCP_PREFIXES_LIMIT = 500
 
 const MS_PER_DAY = 86_400_000
 
@@ -183,6 +189,8 @@ export class UsageAnalyticsService {
     private readonly now: () => Date = () => new Date(),
     /** Other people's sessions the viewer may still open, such as a Slack thread they take part in. */
     private readonly openable?: (viewer: AuthUser, sessions: Session[]) => Promise<Set<string>>,
+    /** The viewer's gateway connectors, for their names and logos. Rankings work without it. */
+    private readonly listMcpServers?: (userId: string) => Promise<GatewayMcpServer[]>,
   ) {}
 
   /** `acting` is an agent calling as the user. It never sees incognito sessions, as on the session routes. */
@@ -338,15 +346,32 @@ export class UsageAnalyticsService {
     // Older sessions that spent in the range get a row too, so user, harness and CSV costs add up to the total.
     const rowSessions = filteredSessions.filter(session => currentSessionIds.has(session.id) || sessionSpend.has(session.id))
     const rowSessionIds = rowSessions.map(session => session.id)
+    // Padded so the first local day is covered in any zone. Days outside the range are dropped after.
+    const windowStartMs = Date.parse(`${window.startDate}T00:00:00Z`) - ZONE_PAD_MS
     const othersSessions = rowSessions.filter(session => session.userId !== user.id)
-    const [pullRequests, runCounts, openableIds] = await Promise.all([
+    const [pullRequests, runCounts, openableIds, toolUse, mcpServers] = await Promise.all([
       this.store.listSessionPullRequests(rowSessionIds),
       this.store.countRunsBySession(rowSessionIds),
       // A failed check only costs the link: the title still shows as text.
       this.openable && othersSessions.length && !acting
         ? this.openable(user, othersSessions).catch(() => new Set<string>())
         : Promise.resolve(new Set<string>()),
+      // Any session still active in the range may have made calls in it, however old it is.
+      this.store.countToolUse(
+        filteredSessions.filter(session => Date.parse(session.lastActiveAt || session.createdAt) >= windowStartMs).map(session => session.id),
+        new Date(windowStartMs), timeZone,
+      ),
+      this.listMcpServers?.(user.id).catch(() => []) ?? [],
     ])
+
+    // One person can own sessions under several sign-in IDs; count them once.
+    const tools = rankToolUse(
+      toolUse,
+      new Map(filteredSessions.map(session => [session.id, usersById.get(session.userId)?.id ?? session.userId])),
+      window.dateKeys,
+      mcpServers,
+      await this.hyphenatedMcpPrefixes(mcpServers),
+    )
 
     // A pull request belongs to every session that published it, not only the latest one.
     const prsBySession = new Map<string, SessionPullRequest[]>()
@@ -664,8 +689,36 @@ export class UsageAnalyticsService {
       users,
       models,
       harnesses,
+      mcps: tools.mcps,
+      skills: tools.skills,
+      toolsDaily: tools.daily,
       filters,
     }
+  }
+
+  /**
+   * A tool name cannot show where a hyphenated server name ends, and each viewer's gateway list can
+   * differ. So the hyphenated names any viewer has been shown are kept, and everyone's calls are
+   * grouped with the same list. Only the names are stored.
+   */
+  private async hyphenatedMcpPrefixes(servers: GatewayMcpServer[]): Promise<string[]> {
+    const read = async (store: Pick<Store, "getSetting">) => {
+      const saved = (await store.getSetting(MCP_PREFIXES_KEY))?.value.prefixes
+      return Array.isArray(saved) ? saved.filter((prefix): prefix is string => typeof prefix === "string") : []
+    }
+    // A failed read fails the report, like any other store read: ranking without the shared list
+    // would quietly regroup servers for this one response.
+    const known = await read(this.store)
+    const fresh = hyphenatedPrefixes(servers)
+    if (fresh.every(prefix => known.includes(prefix))) return known
+    const merge = (current: string[]) => [...current, ...fresh.filter(prefix => !current.includes(prefix))].slice(-MCP_PREFIXES_LIMIT)
+    // Read and write under the setting's lock, so two viewers learning different names both keep theirs.
+    // A failed save only delays sharing the new names. This response still uses the shared list.
+    return this.store.withSettingLock(MCP_PREFIXES_KEY, async locked => {
+      const all = merge(await read(locked))
+      await locked.putSetting(MCP_PREFIXES_KEY, { prefixes: all })
+      return all
+    }).catch(() => merge(known))
   }
 
   private isMoyaiLog(entry: GatewaySpendEntry): boolean {
