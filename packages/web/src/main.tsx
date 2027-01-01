@@ -958,7 +958,7 @@ function App({ account, onAccountChange }: {
           await refreshSessions().catch(() => {})
         }}
       />
-      <main className="main" inert={mobileOpen}>
+      <main className="main">
         <div className="mobile-menu">
           <button type="button" aria-label="Open menu" aria-expanded={mobileOpen} onClick={() => openMobileSidebar()}>
             <Menu size={20} aria-hidden />

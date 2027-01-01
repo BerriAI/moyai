@@ -5,6 +5,7 @@ import test, { type TestContext } from "node:test"
 import { ATTACHMENT_PROMPT, ApprovalSchema, AutomationSchema, BotSchema, HarnessEntrySchema, SessionSchema, TEST_PASSWORD_TOOL, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
 import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
 import { ComposerDraft, useComposerDrafts } from "../src/components/composerDraft"
@@ -45,6 +46,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   cleanup.push(() => server.close())
   const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
   const { BotsHome, BotSidebar } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
   const { SessionExecutionSettings } = await server.ssrLoadModule("/components/SessionExecutionSettings.tsx") as typeof import("../src/components/SessionExecutionSettings")
@@ -168,7 +170,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { show, window, container, form, render, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline }
+  return { show, window, container, form, render, renderBots, renderBotSidebar, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -499,6 +501,28 @@ test("artifact links in the conversation open the viewer beside it", async t => 
   assert.equal(viewer(), "Own page")
   assert.equal(await click("theirs"), true)
   assert.equal(viewer(), "Other page")
+})
+
+test("a long conversation ends up with its whole history in order, after drawing the latest messages first", async t => {
+  const { container, render, createSessionTimeline, Transcript } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "long-history", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 40 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  const timeline = createSessionTimeline(events).snapshot()
+  // The first draw, before any effect runs, holds only the end of the conversation.
+  const first = renderToStaticMarkup(React.createElement(Transcript, {
+    session, sessions: [], timeline, approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))
+  assert.deepEqual(first.match(/Message \d+\./g), ["Message 38.", "Message 39.", "Message 40."])
+  await render(false, session, [], undefined, [], { timeline })
+  const shown = [...container.querySelectorAll(".transcript .message")].map(message => message.textContent!.match(/Message \d+\./)![0])
+  assert.deepEqual(shown, events.map(event => event.payload.text))
 })
 
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {

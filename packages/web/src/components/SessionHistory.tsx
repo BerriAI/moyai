@@ -267,10 +267,23 @@ type Actions = {
   onAction(action: OrganizationAction): void
 }
 
-function ActionsMenu({ name, children, open, onOpenChange }: {
+function ActionsMenu({ name, children, open: chosen, onOpenChange }: {
   name: string; children: React.ReactNode; open?: boolean; onOpenChange?(open: boolean): void
 }) {
-  return <DropdownMenu.Root open={open} onOpenChange={onOpenChange}>
+  const [own, setOwn] = React.useState(false)
+  const open = chosen ?? own
+  const change = onOpenChange ?? setOwn
+  // Every row has a menu and few are ever opened, so a row starts with only the button. The menu itself is built on first use.
+  const [used, setUsed] = React.useState(open)
+  if (open && !used) setUsed(true)
+  if (!used) return <button type="button" className="session-actions" aria-haspopup="menu" aria-expanded={false} aria-label={`Actions for ${name}`}
+    onClick={() => change(true)}
+    onKeyDown={event => {
+      if (event.key !== "Enter" && event.key !== " " && event.key !== "ArrowDown") return
+      event.preventDefault()
+      change(true)
+    }}><Ellipsis size={16} /></button>
+  return <DropdownMenu.Root open={open} onOpenChange={change}>
     <DropdownMenu.Trigger className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></DropdownMenu.Trigger>
     <DropdownMenu.Portal>
       <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
@@ -572,6 +585,9 @@ export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, i
   </>
 }
 
+/** The rows a list draws before the rest: more than a screen shows. */
+const FIRST_ROWS = 20
+
 /** Long child lists render in pages so hundreds of children don't flood the sidebar. */
 const CHILD_PAGE = 20
 
@@ -679,15 +695,16 @@ function AutomationGroup({ name, count, openKey, startOpen, selected, unread, ch
   </>
 }
 
-/** One labelled section of the list. Search results have their own choice, so a closed Recent cannot hide them. */
-function Section({ label, count, flat, children }: { label: string; count: number; flat?: boolean; children: React.ReactNode }) {
+/** One labelled section of the list. Search results have their own choice, so a closed Recent cannot hide them.
+    A closed section draws none of its rows: the Archive can hold every session a person ever started. */
+function Section({ label, count, flat, children }: { label: string; count: number; flat?: boolean; children(): React.ReactNode }) {
   // The Archive starts closed: long-inactive families are kept, not shown.
   const [open, toggle] = useOpen(`group:${flat ? "Search" : label}`, label !== "Archive")
   return <details className="session-day" data-group={label} open={open}
     // The browser has already toggled; an event that only echoes a render changes nothing.
     onToggle={event => { if (event.currentTarget.open !== open) toggle() }}>
     <summary>{label}<small>{count}</small><ChevronDown size={12} aria-hidden /></summary>
-    {children}
+    {open && children()}
   </details>
 }
 
@@ -741,8 +758,15 @@ function DayGroups({ rows, flat, unlabeled, scope, matches, automationNames, ...
   // A run that leads someone's own session on the same pull request stays out, so that session is not tucked away with it.
   const automationOf = (row: Row) => flat || descendants(row.session.id).some(member => related.has(member.session.id) && !member.session.automationId)
     ? undefined : row.session.automationId
-  /** Lists families in order, gathering an automation's repeated runs where its newest one sits. */
-  const list = (items: Row[], section = scope, startOpen = false) => {
+  // A long list draws its first screenful at once and the rest right after, so opening it is not held up by rows out of view.
+  let room = React.useDeferredValue(Infinity, FIRST_ROWS)
+  const take = (items: Row[]) => {
+    const drawn = Math.min(items.length, room)
+    room -= drawn
+    return drawn
+  }
+  /** Lists the first `drawn` families in order, gathering an automation's repeated runs where its newest one sits. */
+  const list = (items: Row[], drawn: number, section = scope, startOpen = false) => {
     const runs = new Map<string, Row[]>()
     for (const row of items) {
       const id = automationOf(row)
@@ -750,7 +774,7 @@ function DayGroups({ rows, flat, unlabeled, scope, matches, automationNames, ...
       if (!runs.has(id)) runs.set(id, [])
       runs.get(id)!.push(row)
     }
-    return items.map(row => {
+    return items.slice(0, drawn).map(row => {
       const id = automationOf(row)
       const group = id ? runs.get(id)! : []
       if (!id || group.length < 2) return family(row)
@@ -764,9 +788,14 @@ function DayGroups({ rows, flat, unlabeled, scope, matches, automationNames, ...
       </AutomationGroup>
     })
   }
-  if (unlabeled) return <>{list([...pinned, ...recent])}</>
-  return <>{groups.map(([label, items]) => <Section key={label} label={label} count={items.length} flat={flat}>
-    {/* Repeated runs only tuck away once they are history: what needs the user, is running or was pinned stays in view. */}
-    {list(items, label, label !== "Recent" && label !== "Archive")}
-  </Section>)}</>
+  if (unlabeled) return <>{list([...pinned, ...recent], take([...pinned, ...recent]))}</>
+  return <>{groups.map(([label, items]) => {
+    // A closed section draws nothing until it is opened, and then all of it, so it takes no share of the first screenful.
+    const open = sidebarOpen(`group:${flat ? "Search" : label}`) ?? label !== "Archive"
+    const drawn = open ? take(items) : items.length
+    return <Section key={label} label={label} count={items.length} flat={flat}>
+      {/* Repeated runs only tuck away once they are history: what needs the user, is running or was pinned stays in view. */}
+      {() => list(items, drawn, label, label !== "Recent" && label !== "Archive")}
+    </Section>
+  })}</>
 }

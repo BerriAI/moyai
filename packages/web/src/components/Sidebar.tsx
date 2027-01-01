@@ -15,6 +15,7 @@ import { Field, ManagementDialog } from "./ManagementUI"
 import { setSidebarOpen } from "../sidebarOpenState"
 import { botSession, botSessions, filterableRows, filterHistoryRows, historyRows, holdClock, needsYou, personalSessions, SessionHistory, sessionBotId, workingFamilies, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
+import { usePhone } from "../phone"
 import { BotSidebar } from "./BotsPanel"
 import { botState } from "./botWorkState"
 import { SlackSessions } from "./SlackThread"
@@ -213,6 +214,7 @@ export function Sidebar({
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
   const mobileScroll = React.useRef<HTMLDivElement>(null)
+  const phone = usePhone()
   const [paneWidth, setPaneWidth] = React.useState(savedPaneWidth)
   const slack = React.useContext(SlackSessions)
   const [action, setAction] = React.useState<OrganizationAction>()
@@ -345,7 +347,8 @@ export function Sidebar({
       {shownBotRows.length < botRows.length && <button className="session-filter-clear" onClick={() => setAllBotSessions(true)}>Show all {botRows.length}</button>}
     </SessionList>}
   </BotSidebar>
-  const dialogs = <>
+  // Keyed, so a dialog that is open keeps what was typed in it when the window crosses between phone and desktop width.
+  const dialogs = <React.Fragment key="dialogs">
     {activeAction?.kind === "Sync with Slack"
       ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
         onSetup={workspace => { clearAction(); onOpenSlackConnection(workspace) }} />
@@ -358,7 +361,7 @@ export function Sidebar({
       </>}>
       <p>“{activeDeleting?.title}” will be removed from your sessions.</p>
     </ManagementDialog>
-  </>
+  </React.Fragment>
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
       <div className="sidebar-rail">
@@ -406,6 +409,8 @@ export function Sidebar({
     {dialogs}
   </>
 
+  // The closed menu shows nothing on a phone, so it must not keep every session drawn behind the page.
+  if (phone && !mobileOpen) return <aside className="sidebar" aria-label="Sidebar"><>{dialogs}</></aside>
   if (mobileOpen) return <Dialog.Root open onOpenChange={open => { if (!open) onCloseMobile() }}>
     <Dialog.Portal>
       <Dialog.Overlay className="sidebar-scrim" />

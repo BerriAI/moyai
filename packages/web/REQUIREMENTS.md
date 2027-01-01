@@ -10,6 +10,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Child sessions nest under their listed parent; orphaned children stay top-level. Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
 - A child group starts collapsed behind a toggle that counts its sessions and says how many are working, need the user or are blocked. It opens when the user toggles it or opens a session inside it, and never on its own because work inside changed state.
 - Within each section and project, two or more runs of one automation collect in a group headed by the automation's name, placed where its newest run sits. Groups start closed in Recent, Archive and projects, and open under Pinned, Needs you and Working; opening one of its sessions opens the group. Search results are not grouped.
+- A closed section shows its count and draws none of its rows. The Archive starts closed, so its rows are first drawn when it is opened.
 - Opening or closing a section (Pinned, Needs you, Working, Recent, Archive), a project, a child or related group, or an automation group by hand is remembered per browser: it holds when the sidebar closes and reopens, when the list remounts, after a reload, and in other tabs. Only choices made by hand are saved, the most recent 300 of them; anything never toggled keeps its default.
 - Opening a session inside a closed project or group reveals it, and a project chosen by the filter reveals its section, for as long as the page stays open. One closed by hand around the open session stays closed until a different session opens inside it. Search results keep their own choice, so a closed Recent cannot hide them.
 - Each row shows its source (Moyai, Slack, Child), status, and time. Quiet statuses (idle, paused) are visually hidden but announced to screen readers.
@@ -44,8 +45,15 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 ## Mobile and accessibility
 
 - The sidebar opens as a modal dialog on small screens.
+- On small screens the closed menu draws no session rows. Opening it draws the first screenful at once and the rest right after.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
+
+## Opening a session
+
+- A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
+- History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
+- A finished reply is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer replies have taken its place.
 
 ## Navigation
 
