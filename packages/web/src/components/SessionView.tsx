@@ -23,6 +23,7 @@ import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { PullRequestPanel } from "./PullRequestPanel"
 import { reviewablePullRequests } from "./pullRequestState"
 import { SessionMediaButton, SessionMediaPanel } from "./SessionMedia"
+import { sessionSidePanel, type SessionSidePanelProps } from "./sessionSidePanel"
 import { SessionGoal } from "./SessionGoal"
 import { SlackSessions } from "./SlackThread"
 import { SlackAccess } from "./SlackAccount"
@@ -142,6 +143,43 @@ interface SessionViewProps {
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
 }
 
+// An open file or preview stays mounted while the panel is closed, so its frame keeps its state.
+function FilesPanel({ session, timeline, open, expanded, onExpand, files }: SessionSidePanelProps) {
+  return <>
+    {files.active && <div className="artifact-panel-slot" hidden={!open}>
+      <ArtifactPanel session={session} tabs={files.tabs} publications={files.publications} active={files.active}
+        expanded={expanded} onSelect={files.onSelectTab} onAdd={files.onAddTab} onRemove={files.onRemoveTab}
+        resumeDisabled={files.resumeDisabled} onExpand={() => onExpand(!expanded)} onClose={files.onClose}
+        onResume={files.onResume} />
+    </div>}
+    {open && !files.active && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
+      timeline={timeline} expanded={expanded} onExpand={onExpand}
+      startInFiles={files.startInFiles} onOpenFile={file => files.onSelectTab(workspaceTab(file))}
+      openTabs={files.tabs} onSelectTab={files.onSelectTab}
+      onClose={files.onClose} />}
+  </>
+}
+
+// The built-in panels, in the order they sit in the page. They register here, not in their own
+// module, because this file's import order decides the order of their stylesheets.
+sessionSidePanel.register({ id: "files", available: state => state.canShowFiles, keepMounted: true, Panel: FilesPanel })
+sessionSidePanel.register({
+  id: "pullRequest",
+  available: state => state.pullRequests.length > 0,
+  Panel: ({ session, timeline, expanded, onExpand, onClose, pullRequests, pullRequest, onSelectPullRequest }) =>
+    <PullRequestPanel key={`pull-request-${session.id}`} sessionId={session.id}
+      pullRequests={pullRequests} selected={pullRequest} onSelect={onSelectPullRequest} completedTurn={timeline.completedTurn}
+      expanded={expanded} onExpand={onExpand} onClose={onClose} />,
+})
+sessionSidePanel.register({
+  id: "media",
+  available: state => state.hasSessionItems,
+  Panel: ({ session, expanded, onExpand, onClose, media, onOpenPullRequest }) =>
+    <SessionMediaPanel key={`media-${session.id}-${session.writerEpoch}`}
+      media={media} session={session} onOpenPullRequest={onOpenPullRequest}
+      expanded={expanded} onExpand={onExpand} onClose={onClose} />,
+})
+
 export function SessionView({
   session,
   slackChannelName, slackDestination,
@@ -213,27 +251,33 @@ export function SessionView({
   const latestEvent = latest?.[1]
   // SessionView is keyed by session. Only a new publish should open over chat.
   const lastArtifactEvent = React.useRef(latestEvent)
-  const [panel, setPanel] = React.useState<"files" | "media" | "pullRequest" | null>(null)
+  const [panel, setPanel] = React.useState<string | null>(null)
   const [panelExpanded, setPanelExpanded] = React.useState(false)
   const [tabs, setTabs] = React.useState<ArtifactTab[]>([])
   const ownRows = session && sessionDetailRows(session, sessions, computer, timeline.files)
   const rows = shared && ownRows ? { ...ownRows, pause: false } : ownRows
   const canShowFiles = Boolean(rows?.workspaceReady || rows?.changes || tabs.length)
-  const filesOpen = !computer.open && panel === "files" && canShowFiles
-  const mediaOpen = !computer.open && panel === "media"
   // A teammate's session keeps plain links: the panel reads the Git host as the session owner.
   const pullRequests = shared ? [] : reviewablePullRequests(session?.pullRequests)
   const [pullRequest, setPullRequest] = React.useState<PullRequestRef>()
-  const pullRequestOpen = !computer.open && panel === "pullRequest" && pullRequests.length > 0
+  // Pausing can release the sandbox. Keep saved media, PRs and recorded edits reachable.
+  const loadingMedia = Boolean(!shared && session?.sandboxId && !computer.state && (!session.botId || session.botPersonalTools))
+  const hasSessionItems = loadingMedia || Boolean(computer.state?.media?.length || session?.pullRequests?.length)
+  // The open panel comes from the session.sidePanel slot. Shared layout reads openPanel; these name the built-in ones the header toggles.
+  const panelAvailable = Boolean(panel && sessionSidePanel.get(panel)?.available({ canShowFiles, hasSessionItems, pullRequests }))
+  const openPanel = !computer.open && panelAvailable ? panel : null
+  const filesOpen = openPanel === "files"
+  const mediaOpen = openPanel === "media"
+  const pullRequestOpen = openPanel === "pullRequest"
   React.useEffect(() => {
     const changed = lastArtifactEvent.current !== latestEvent
     lastArtifactEvent.current = latestEvent
-    if (!session || computer.open || filesOpen || mediaOpen || pullRequestOpen || botChat.view === "settings") {
+    if (!session || computer.open || openPanel || botChat.view === "settings") {
       setArtifact(undefined)
       return
     }
     if (changed && latest) setArtifact(latest[0])
-  }, [session?.id, latestEvent, computer.open, filesOpen, mediaOpen, pullRequestOpen, botChat.view])
+  }, [session?.id, latestEvent, computer.open, openPanel, botChat.view])
   const [activeTab, setActiveTab] = React.useState<string>()
   const [sideWidth, setSideWidth] = useSidePanelWidth()
   const panelOpener = React.useRef<HTMLElement>(null)
@@ -348,16 +392,12 @@ export function SessionView({
     return () => window.removeEventListener("hashchange", openLinkedTab)
   }, [session?.id])
 
-  // Pausing can release the sandbox. Keep saved media, PRs and recorded edits reachable.
-  const loadingMedia = Boolean(!shared && session?.sandboxId && !computer.state && (!session.botId || session.botPersonalTools))
-  const hasSessionItems = loadingMedia || Boolean(computer.state?.media?.length || session?.pullRequests?.length)
   React.useEffect(() => {
-    if (computer.open || (panel === "files" && !canShowFiles) || (panel === "media" && !hasSessionItems)
-      || (panel === "pullRequest" && !pullRequests.length)) {
+    if (computer.open || (panel && !panelAvailable)) {
       setPanel(null)
       setPanelExpanded(false)
     }
-  }, [computer.open, panel, canShowFiles, hasSessionItems, pullRequests.length])
+  }, [computer.open, panel, panelAvailable])
 
   React.useLayoutEffect(() => {
     const input = promptRef.current
@@ -569,7 +609,7 @@ export function SessionView({
   )
 
   const parent = sessions.find(item => item.id === session.parentSessionId)
-  const panelOpen = computer.open || filesOpen || mediaOpen || pullRequestOpen
+  const panelOpen = computer.open || openPanel !== null
   const viewerOpen = Boolean(artifact && !panelOpen)
   const media = computer.state?.media ?? []
   const otherPullRequests = (session.pullRequests?.length ?? 0) - pullRequests.length
@@ -579,7 +619,7 @@ export function SessionView({
   const awaiting = session.isBotChat && !shared ? botSessions(session.botId ?? undefined, sessions).filter(item => item.status === "waiting_approval") : []
   // Which panel sits beside the chat, so one splitter can resize it.
   const split = computer.open ? (computer.expanded ? undefined : "computer")
-    : filesOpen || mediaOpen || pullRequestOpen ? (panelExpanded ? undefined : "files")
+    : openPanel ? (panelExpanded ? undefined : "files")
     : viewerOpen ? "viewer" : undefined
   function selectPanel(next: typeof panel) {
     if (computer.open) computer.show(false)
@@ -662,7 +702,7 @@ export function SessionView({
             computer={computer} onComputer={toggleComputer} />}
         </div>
       </header>
-      <div className={`workspace${showDetails ? " details-open" : ""}${computer.expanded && computer.open ? " computer-expanded" : ""}${(filesOpen || mediaOpen || pullRequestOpen) && panelExpanded ? " files-expanded" : ""}${filesOpen && active ? " artifact-split" : ""}`}
+      <div className={`workspace${showDetails ? " details-open" : ""}${computer.expanded && computer.open ? " computer-expanded" : ""}${openPanel && panelExpanded ? " files-expanded" : ""}${filesOpen && active ? " artifact-split" : ""}`}
         data-split={split} style={sideWidth === null ? undefined : { "--side-width": `${sideWidth}%` } as React.CSSProperties}>
         {split && <SidePanelSplitter width={sideWidth} onResize={setSideWidth} />}
         <div className="chat" {...(shared ? {} : uploads.dropZone)}>
@@ -724,10 +764,14 @@ export function SessionView({
             onOpenPullRequest={shared ? undefined : openPullRequest} />
         </React.Activity>}
         {computer.open && <ComputerPanel key={`${session.id}:${session.writerEpoch}`} computer={computer} session={session} />}
-        {active && <div className="artifact-panel-slot" hidden={!filesOpen}>
-          <ArtifactPanel session={session} tabs={displayTabs} publications={publishedTabs} active={displayTabs.find(tab => tabKey(tab) === activeTab) ?? active}
-              expanded={panelExpanded} onSelect={selectTab} onAdd={() => { openFileList.current = true; setActiveTab(undefined) }}
-              onRemove={tab => {
+        {sessionSidePanel.list().map(({ id, keepMounted, Panel }) => (openPanel === id || keepMounted) &&
+          <Panel key={id} session={session} timeline={timeline} open={openPanel === id}
+            expanded={panelExpanded} onExpand={setPanelExpanded} onClose={() => selectPanel(null)}
+            files={{
+              tabs: displayTabs, publications: publishedTabs, active: displayTabs.find(tab => tabKey(tab) === activeTab) ?? active,
+              startInFiles: openFileList.current, resumeDisabled: busy || submitting,
+              onSelectTab: selectTab, onAddTab: () => { openFileList.current = true; setActiveTab(undefined) },
+              onRemoveTab: tab => {
                 const remaining = tabs.filter(open => tabKey(open) !== tabKey(tab))
                 setTabs(remaining)
                 if (activeTab === tabKey(tab)) {
@@ -736,21 +780,12 @@ export function SessionView({
                   if (!next) openFileList.current = true
                   setActiveTab(next && tabKey(next))
                 }
-              }}
-              resumeDisabled={busy || submitting} onExpand={() => setPanelExpanded(!panelExpanded)} onClose={closeFiles}
-              onResume={tab => void perform(() => onSubmitPrompt(`Restart the application for the existing preview named ${JSON.stringify(tab.name)}. Use publish_preview with the same name once it is running.`))} />
-        </div>}
-        {filesOpen && !active && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
-              timeline={timeline} expanded={panelExpanded} onExpand={setPanelExpanded}
-              startInFiles={openFileList.current} onOpenFile={file => selectTab(workspaceTab(file))}
-              openTabs={displayTabs} onSelectTab={selectTab}
-              onClose={closeFiles} />}
-        {pullRequestOpen && <PullRequestPanel key={`pull-request-${session.id}`} sessionId={session.id}
-          pullRequests={pullRequests} selected={pullRequest} onSelect={setPullRequest} completedTurn={timeline.completedTurn}
-          expanded={panelExpanded} onExpand={setPanelExpanded} onClose={() => selectPanel(null)} />}
-        {mediaOpen && <SessionMediaPanel key={`media-${session.id}-${session.writerEpoch}`}
-          media={computer.state?.media ?? []} session={session} onOpenPullRequest={shared ? undefined : openPullRequest}
-          expanded={panelExpanded} onExpand={setPanelExpanded} onClose={() => selectPanel(null)} />}
+              },
+              onResume: tab => void perform(() => onSubmitPrompt(`Restart the application for the existing preview named ${JSON.stringify(tab.name)}. Use publish_preview with the same name once it is running.`)),
+              onClose: closeFiles,
+            }}
+            pullRequests={pullRequests} pullRequest={pullRequest} onSelectPullRequest={setPullRequest}
+            onOpenPullRequest={shared ? undefined : openPullRequest} media={computer.state?.media ?? []} />)}
       </div>
     </div>
   )

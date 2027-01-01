@@ -156,7 +156,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
     await act(() => root.render(React.createElement(AccountQueries, null, React.createElement(Settings, {
       onAccountChange: noop, onGatewayChange: noop, harnesses: [], models: [], modelsError: "", profileError: "",
-      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onModelsChange: async () => {},
+      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onModelsChange: async () => {}, onOpenSession: noop,
       collapsed: false, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
     }))))
   }
@@ -2823,7 +2823,7 @@ test("Settings groups the same authorized sections in the sidebar and mobile pic
   assert.equal(picker().value, "profile")
 })
 
-test("Settings leaves the Administration sections out of what Profile loads, and fetches them once the page is idle", async t => {
+test("Settings leaves the Usage and Administration code out of what Profile loads, and fetches it once the page is idle", async t => {
   const { renderSettings, container, window, server } = await sessionView(t)
   // Every section here draws its heading before its data, so a failed read is enough.
   t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Unavailable" }, { status: 503 }))
@@ -2832,7 +2832,7 @@ test("Settings leaves the Administration sections out of what Profile loads, and
     requestIdleCallback: (run: () => void) => idle.push(run) - 1,
     cancelIdleCallback: (id: number) => { idle[id] = undefined },
   })
-  const sections = ["HarnessSettings", "GatewayModelsCard", "WorkloadIdentitySettings"]
+  const sections = ["UsageAnalyticsPanel", "HarnessSettings", "GatewayModelsCard", "WorkloadIdentitySettings"]
   const loaded = async () => (await Promise.all(sections.map(async file =>
     (await server.moduleGraph.getModuleByUrl(`/components/${file}.tsx`, true))?.ssrModule ? file : null))).filter(Boolean)
   const shown = async (heading: string) => {
@@ -2846,8 +2846,8 @@ test("Settings leaves the Administration sections out of what Profile loads, and
 
   await renderSettings({ ...props, account })
   assert.equal(container.querySelector("h1")?.textContent, "Profile")
-  assert.deepEqual(await loaded(), [], "Profile draws without the Administration code")
-  assert.equal(idle.length, 0, "a member can open none of those sections, so none is fetched ahead")
+  assert.deepEqual(await loaded(), [], "Profile draws without the code of any other section")
+  assert.equal(idle.length, 1, "of those sections a member can open only Usage, so only that is fetched ahead")
 
   // A page opened straight on a section asks for that section's code while Settings itself loads.
   const { sectionCode } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
@@ -2864,7 +2864,7 @@ test("Settings leaves the Administration sections out of what Profile loads, and
 
   await renderSettings({ ...props, account: admin })
   assert.deepEqual(await loaded(), ["GatewayModelsCard", "WorkloadIdentitySettings"], "only the sections asked for so far")
-  assert.equal(idle.filter(Boolean).length, 2, "an admin's other two sections wait for the page to be idle")
+  assert.equal(idle.filter(Boolean).length, 3, "an admin's other three sections wait for the page to be idle")
   for (const run of idle) run?.()
   for (let tries = 0; tries < 200 && (await loaded()).length < sections.length; tries++) await new Promise(resolve => setTimeout(resolve, 10))
   assert.deepEqual(await loaded(), sections)
