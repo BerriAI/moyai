@@ -962,3 +962,97 @@ html[data-theme="light"] .an-tools-charts {
     padding: 18px 16px 36px;
   }
 }
+
+/* Phone: the page reads top to bottom in one column. Controls are 44px targets, the chart is drawn at its
+   real width, and each table row becomes a card so nothing is cut off or needs sideways scrolling. */
+@media (max-width: 720px) {
+  .an-inner { gap: 20px; }
+  /* The settings header above already names the page. */
+  .an-inner > .management-heading h1 { position: absolute; clip-path: inset(50%); }
+  .an-inner > .management-heading p { margin-top: 0; }
+  .an-inner > .management-heading .management-heading-actions { width: 100%; gap: 10px; }
+  .an-inner > .management-heading .management-heading-actions > * { flex: 1 1 auto; min-height: 44px; font-size: 15px; }
+
+  .an-control-group { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .an-control-group > .an-select:first-child, .an-segmented { grid-column: 1 / -1; }
+  .an-segmented { display: flex; }
+  .an-segmented button { flex: 1; min-height: 44px; font-size: 15px; }
+  .an-select { width: 100%; min-width: 0; height: 44px; font-size: 16px; }
+  .an-range-label, .an-hero-stat-sub { font-size: 13px; }
+  .an-banner { align-items: flex-start; font-size: 14px; }
+
+  .an-card { min-width: 0; padding: 16px; }
+  .an-table-card { padding: 0; }
+  .an-hero-sub, .an-hero-stat-label { font-size: 14px; }
+  .an-hero-pr-kpis { display: grid; width: 100%; gap: 0; border: 1px solid var(--ui-border); border-radius: 10px; }
+  .an-hero-stat {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; min-width: 0;
+    padding: 12px 14px; border: 0; border-radius: 0; background: none;
+  }
+  .an-hero-stat + .an-hero-stat { border-top: 1px solid var(--ui-border); }
+  .an-hero-stat-value { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
+
+  .an-feature-legend { display: grid; gap: 0; font-size: 14px; }
+  .an-legend-item { min-height: 44px; padding: 0 6px; gap: 10px; font-size: 15px; }
+  .an-legend-val { margin-left: auto; }
+  .an-legend-cumulative { min-height: 36px; margin-left: 6px; gap: 10px; }
+
+  /* A sideways drag picks a day while an up or down drag still scrolls the page. */
+  .an-chart-svg { touch-action: pan-y; }
+  .an-chart-readout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; padding: 12px; font-size: 13px; }
+  .an-chart-readout strong { grid-column: 1 / -1; font-size: 14px; }
+
+  .an-table-header { flex-flow: column nowrap; align-items: stretch; gap: 10px; padding: 12px 16px; }
+  .an-tabs { display: flex; overflow-x: auto; scrollbar-width: none; }
+  .an-tabs button { flex: none; min-height: 44px; font-size: 15px; white-space: nowrap; }
+  .an-tabs button span { font-size: 12px; }
+  .an-phone-sort { display: flex; gap: 10px; }
+  .an-phone-sort .an-select { flex: 1 1 0; }
+  .an-sort-dir {
+    display: inline-flex; flex: none; align-items: center; gap: 6px; min-height: 44px; padding: 0 12px;
+    border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-surface);
+    color: var(--ui-foreground); font-size: 14px; white-space: nowrap; cursor: pointer;
+  }
+  .an-size-legend { gap: 6px 12px; padding: 10px 16px; font-size: 13px; }
+  .an-size-legend-title { flex-basis: 100%; }
+
+  .an-table-scroll { overflow: visible; }
+  .an-table, .an-table tbody, .an-table td { display: block; }
+  .an-table thead { display: none; }
+  .an-table tr {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px;
+    padding: 16px; border-bottom: 1px solid var(--ui-border);
+  }
+  .an-table tbody tr:last-child { border-bottom: 0; }
+  .an-table tbody tr:hover { background: none; }
+  .an-table td, .an-table td.num {
+    min-width: 0; max-width: none; padding: 0; border: 0;
+    font-size: 15px; text-align: left; white-space: normal; overflow-wrap: anywhere;
+  }
+  .an-table td[data-label]::before {
+    content: attr(data-label); display: block; margin-bottom: 2px;
+    color: var(--ui-muted); font-size: 13px; font-weight: 400;
+  }
+  .an-table td:is(.an-name-cell, .an-email-cell, .an-session-cell, .an-size-col, .an-wide-cell, .an-lead-stat) { grid-column: 1 / -1; }
+  .an-table td.an-name-cell { display: flex; order: -2; }
+  .an-table td.an-email-cell { order: -1; margin-top: -10px; font-size: 14px; }
+  .an-name-cell strong, .an-session-link, .an-session-title { font-size: 16px; font-weight: 550; white-space: normal; }
+  .an-table td.an-lead-stat { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 18px; }
+  .an-table td.an-lead-stat::before { margin: 0; font-size: 14px; }
+  /* The title keeps its place in the card while its tap area grows to 44px. */
+  .an-session-link { margin-block: -11px; padding-block: 11px; }
+  .an-size-bar { height: 10px; }
+  .an-size-counts { gap: 4px 10px; font-size: 12px; }
+  .an-sub, .an-sub-inline, .an-area-pill { font-size: 13px; }
+  .an-mono { font-size: 12.5px; }
+  .an-harness-badge { font-size: 14px; }
+  /* Each pill's tap area reaches 8px above and below and 4px to each side, and the gaps keep neighbours' areas apart. */
+  .an-pr-list { gap: 16px 10px; margin-block: 6px 4px; }
+  .an-pr-pill { position: relative; padding: 4px 10px; font-size: 13px; }
+  .an-pr-pill::after { content: ""; position: absolute; inset: -8px -4px; }
+
+  .an-models-grid { gap: 0; padding: 0; }
+  .an-models-grid > div + div { border-top: 1px solid var(--ui-border); }
+  .an-subtable-title { margin: 0; padding: 16px 16px 0; font-size: 15px; }
+  .an-empty-note { padding: 12px 16px 16px; font-size: 14px; }
+}
