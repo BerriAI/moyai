@@ -3788,19 +3788,29 @@ test("Bots stops opening a bot once its old chat has itself read a list that has
 })
 
 test("an outcome's page shows what was last read while it reads again, but never a deleted outcome", async t => {
-  const { bot } = botChat()
+  const { bot, chat } = botChat()
   let held: Promise<void> | undefined
+  let listHeld: Promise<void> | undefined
   let reads = 0
   let deleted = false
-  t.mock.method(globalThis, "fetch", async (_path: string, init?: RequestInit) => {
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
     if (init?.method === "DELETE") { deleted = true; return Response.json({ ok: true }) }
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path === "/api/outcomes") {
+      // The answer is the list as it was when the read left.
+      const outcomes = deleted ? [] : [{ ...outcomeOf(bot), botName: bot.name, primary: null, lastPostAt: null }]
+      await listHeld
+      return Response.json({ outcomes })
+    }
+    if (path !== "/api/outcomes/goal") return Response.json({ available: false, automations: [] })
     reads++
     await held
     return deleted ? Response.json({ error: "Outcome not found" }, { status: 404 })
       : Response.json({ outcome: outcomeOf(bot), botName: bot.name, sessions: [], nextRunAt: null, feed: [], data: { dashboards: [], metrics: [] } })
   })
-  const { container, renderOutcomePage } = await sessionView(t)
+  const { container, render, renderOutcomePage } = await sessionView(t)
   const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  const offered = () => [...container.querySelectorAll("button")].some(item => item.textContent === "Outcome")
   await renderOutcomePage("goal")
   assert.match(container.textContent, /Support questions answered per day/)
   await renderOutcomePage()
@@ -3815,6 +3825,15 @@ test("an outcome's page shows what was last read while it reads again, but never
   arrive()
   await settle()
 
+  // The bot's chat offers the outcome, and a turn ending sends a read of the list that is slow to answer.
+  await render(false, { ...chat("alex"), status: "running" })
+  await settle()
+  assert.equal(offered(), true)
+  let listArrives!: () => void
+  listHeld = new Promise(resolve => { listArrives = resolve })
+  await render(false, chat("alex"))
+
+  await renderOutcomePage("goal")
   await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Delete outcome"]')!.click())
   await clickButton(document.querySelector('[role="dialog"]')!, "Delete outcome")
   assert.equal(deleted, true)
@@ -3824,6 +3843,16 @@ test("an outcome's page shows what was last read while it reads again, but never
   await settle()
   assert.doesNotMatch(container.textContent, /Support questions answered per day/)
   assert.match(container.textContent, /Outcome not found/)
+
+  // The slow read answers now with the list from before the delete. The chat does not offer the outcome again,
+  // even before its own next read of the list has answered.
+  listHeld = undefined
+  listArrives()
+  await settle()
+  listHeld = new Promise(() => {})
+  await render(false, chat("alex"))
+  await settle()
+  assert.equal(offered(), false)
 })
 
 test("a new bot shared with specific people adds each one, and trying again doesn't make a second bot", async t => {

@@ -308,7 +308,8 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
           setBusy("delete")
           try {
             await api.deleteOutcome(outcome.id)
-            // The bot's chat must not offer it from the list it last read.
+            // The bot's chat must not offer it from the list it last read, nor from a read of that list that left before the delete.
+            await queryClient.cancelQueries({ queryKey: outcomesKey })
             queryClient.setQueryData<{ outcomes: OutcomeSummary[] }>(outcomesKey, list => list && { outcomes: list.outcomes.filter(item => item.id !== outcome.id) })
             onBack()
             // Going back in the browser must not show its numbers and buttons again from what was read before.
