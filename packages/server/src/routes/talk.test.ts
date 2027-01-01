@@ -4,7 +4,8 @@ import type { AddressInfo } from "node:net"
 import { it, type TestContext } from "node:test"
 import rateLimit from "@fastify/rate-limit"
 import Fastify from "fastify"
-import { TALK_SEND, TALK_STOP, type Session } from "@moyai/shared"
+import { TALK_SEND, TALK_STOP, type Permission, type Session } from "@moyai/shared"
+import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerTalkRoutes } from "./talk.js"
@@ -19,12 +20,16 @@ const listed = ["anthropic/claude-haiku-5-5", "openai/gpt-realtime", "openai/gpt
   "openai/gpt-realtime-2025-08-28", "openai/gpt-realtime-translate", "openai/whisper-1", "openai/gpt-4o-mini-transcribe"]
 
 /** A gateway that lists its models, mints a call secret for the deployment key and answers an offer only for that secret. */
-async function setup(t: TestContext, { models = listed, mint = 200 }: { models?: string[]; mint?: number } = {}) {
+async function setup(t: TestContext, { models = listed, mint = 200, env = {}, chosen }: {
+  models?: string[]; mint?: number; env?: Record<string, string>; chosen?: Record<string, unknown>
+} = {}) {
+  let listings = 0
   const seen: Array<{ path: string; authorization?: string; type?: string; body: Buffer }> = []
   const gateway = createServer(async (request, response) => {
     const body = await read(request)
     const keyed = request.headers.authorization === "Bearer deployment-key"
     if (request.url !== "/v1/models") seen.push({ path: request.url ?? "", authorization: request.headers.authorization, type: request.headers["content-type"], body })
+    if (request.url === "/v1/models") listings++
     if (request.url === "/v1/models" && keyed) {
       response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: models.map(id => ({ id })) }))
     } else if (request.url === "/v1/realtime/client_secrets" && keyed) {
@@ -39,7 +44,7 @@ async function setup(t: TestContext, { models = listed, mint = 200 }: { models?:
   t.after(() => gateway.close())
   const config = loadConfig({
     MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", LITELLM_API_KEY: "deployment-key",
-    LITELLM_API_BASE: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}/v1`,
+    LITELLM_API_BASE: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}/v1`, ...env,
   })
   const sessions: Record<string, Partial<Session>> = {
     mine: { id: "mine", userId: "user-dev", title: "Fix the \"auth\" test\n" },
@@ -50,7 +55,7 @@ async function setup(t: TestContext, { models = listed, mint = 200 }: { models?:
   t.after(() => app.close())
   // As the server registers it: off unless a route asks for a limit.
   await app.register(rateLimit, { global: false, max: 600, timeWindow: "1 minute" })
-  const saved = new Map<string, Record<string, unknown> | null>()
+  const saved = new Map<string, Record<string, unknown> | null>(chosen ? [["speech_models", chosen]] : [])
   registerTalkRoutes(app, config, {
     getSession: async id => (sessions[id] as Session | undefined) ?? null,
     getSetting: async key => saved.get(key) ? { value: saved.get(key)!, updatedAt: "" } : null,
@@ -60,7 +65,10 @@ async function setup(t: TestContext, { models = listed, mint = 200 }: { models?:
     app.inject({ method: "POST", url: id ? `/api/sessions/${id}/talk` : "/api/talk", payload })
   const dictate = (body: Buffer | string, type = "audio/webm;codecs=opus") =>
     app.inject({ method: "POST", url: "/api/dictation", body, headers: { "content-type": type } })
-  return { app, talk, dictate, seen }
+  // Someone other than the admin that development mode signs in.
+  const as = (permissions?: Permission[]) => ({ authorization: `Bearer ${signSessionToken(
+    { id: "user-2", email: "sam@moyai.local", name: "Sam", role: "member", teamId: "team-default", ...(permissions && { permissions }) }, config.sessionSecret)}` })
+  return { app, talk, dictate, seen, as, saved, listings: () => listings }
 }
 
 it("offers speech only when the gateway has the models, with nothing configured", async t => {
@@ -164,4 +172,33 @@ it("makes speech available on a gateway that lists no speech model once an admin
   assert.deepEqual((await app.inject({ url: "/api/speech" })).json(), { talk: false, dictation: false })
   await app.inject({ method: "PUT", url: "/api/admin/settings/speech", payload: { talkModel: "my-voice", dictationModel: "my-stt" } })
   assert.deepEqual((await app.inject({ url: "/api/speech" })).json(), { talk: true, dictation: true })
+})
+
+it("keeps the model setting to people who manage the gateway", async t => {
+  const { app, as, saved } = await setup(t)
+  const url = "/api/admin/settings/speech"
+  const payload = { talkModel: "my-voice", dictationModel: null }
+  assert.equal((await app.inject({ url, headers: as() })).statusCode, 403)
+  assert.equal((await app.inject({ method: "PUT", url, headers: as(), payload })).statusCode, 403)
+  assert.equal(saved.size, 0)
+  const manager = as(["gateway.manage"])
+  assert.equal((await app.inject({ url, headers: manager })).statusCode, 200)
+  assert.equal((await app.inject({ method: "PUT", url, headers: manager, payload })).json().talkModel, "my-voice")
+})
+
+it("uses a named model without asking the gateway what it lists", async t => {
+  const { talk, dictate, seen, listings } = await setup(t, { chosen: { talkModel: "my-voice", dictationModel: "my-stt" } })
+  assert.equal((await talk("mine")).statusCode, 200)
+  assert.equal((await dictate(Buffer.from("opus bytes"))).statusCode, 200)
+  assert.equal(JSON.parse(seen[0].body.toString()).session.model, "my-voice")
+  assert.equal(listings(), 0)
+})
+
+it("offers no speech while the gateway is turned off, whatever was saved", async t => {
+  const { app, talk, seen } = await setup(t, {
+    env: { MOYAI_LOCAL_WORKSPACE: "true", MOYAI_LOCAL_GATEWAY_ENABLED: "false" }, chosen: { talkModel: "my-voice", dictationModel: "my-stt" },
+  })
+  assert.deepEqual((await app.inject({ url: "/api/speech" })).json(), { talk: false, dictation: false })
+  assert.equal((await talk("mine")).statusCode, 404)
+  assert.equal(seen.length, 0)
 })
