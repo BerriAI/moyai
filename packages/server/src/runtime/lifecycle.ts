@@ -55,7 +55,6 @@ import {
   WORKSPACE_PREPARATION_TTL_MS,
   automationConditionPayload,
   workspacePreparationPayload,
-  toolActivity,
   type Mention,
   type WorkloadIdentityDenial,
   NATIVE_DEFAULT_MODEL, currentOutcome, missingOutcomePrompt, outcomePrompt, primaryMetric, sharedCountPrompt,
@@ -3164,7 +3163,6 @@ export class SessionOrchestrator {
             }
             const streamedSegments: string[] = []
             const seenToolCalls = new Set<string>()
-            let sidebarActivity: string | undefined
             let currentSegment = ""
             let firstRunnerOutput = false
             let visibleReply = false
@@ -3376,13 +3374,6 @@ export class SessionOrchestrator {
               }
               if (event.type === "tool_call" && !seenToolCalls.has(event.callId)) {
                 seenToolCalls.add(event.callId)
-                // The sidebar row says what the agent is doing. Only a tool's first announcement names the step,
-                // so later progress from an older tool cannot take the row back, and a repeat of the same step writes nothing.
-                const doing = toolActivity(event)
-                if (doing !== sidebarActivity) {
-                  sidebarActivity = doing
-                  await this.store.updateSession(sessionId, { activity: doing }).catch(() => {})
-                }
                 noteFirstToken(currentSegment, now)
                 if (currentSegment) streamedSegments.push(currentSegment)
                 currentSegment = ""

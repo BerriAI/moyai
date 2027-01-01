@@ -3223,11 +3223,13 @@ describe("@moyai/server end-to-end lifecycle", () => {
   it("names the step a running session is on for its sidebar row", async t => {
     const { server, runnerStreams, createSource, send } = await harnessSwitchFixture(t)
     const id = await createSource("Inspect the repo")
-    const written: unknown[] = []
-    const update = server.store.updateSession.bind(server.store)
-    server.store.updateSession = (sessionId, patch, ...rest) => {
-      if ("activity" in patch) written.push(patch.activity)
-      return update(sessionId, patch, ...rest)
+    const shown: unknown[] = []
+    const append = server.store.appendEvent.bind(server.store)
+    server.store.appendEvent = async (...args) => {
+      const event = await append(...args)
+      const activity = (await server.store.getSession(id))?.activity ?? null
+      if (activity !== shown.at(-1)) shown.push(activity)
+      return event
     }
     runnerStreams.set("Ship it", [
       { type: "tool_call", callId: "a", name: "Run npm test -- --token secret", input: {}, details: { kind: "execute", command: "npm test -- --token secret" } },
@@ -3238,8 +3240,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
       { type: "complete", text: "Shipped." },
     ])
     await send(id, "Ship it")
-    assert.deepEqual(written, ["Run command", "Generate image", null], "one write per change, never the command itself, and none left for the next turn")
-    assert.equal((await server.store.getSession(id))?.activity, null)
+    assert.deepEqual(shown, [null, "Run command", "Generate image"], "the row names each new step, never the command itself")
+    assert.equal((await server.store.getSession(id))?.activity, null, "a finished turn leaves no step for the next one")
   })
 
   it("reconstructs a legacy completion after redacting a secret split across deltas", async t => {

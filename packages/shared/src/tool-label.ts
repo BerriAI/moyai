@@ -22,8 +22,12 @@ export function toolLabel(title: unknown, details?: ToolActivityDetails): string
 /**
  * The one line a session's sidebar row shows while it works, from a tool_call event's payload.
  * It is the same short label the transcript shows, so it never carries a command, a path or an argument.
+ * A tool_call that reports output is progress from a tool that was already named, possibly long after
+ * a newer one started, so it names nothing.
  */
-export function toolActivity(payload: { name?: unknown; details?: unknown }): string {
-  const details = ToolActivityDetailsSchema.safeParse(payload.details)
-  return toolLabel(payload.name, details.success ? details.data : undefined)
+export function toolActivity(payload: { name?: unknown; details?: unknown }): string | undefined {
+  const parsed = ToolActivityDetailsSchema.safeParse(payload.details)
+  const details = parsed.success ? parsed.data : undefined
+  if (details?.output !== undefined || details?.stderr !== undefined || details?.exitCode !== undefined) return
+  return toolLabel(payload.name, details)
 }

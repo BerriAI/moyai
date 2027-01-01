@@ -73,4 +73,50 @@ for (const backend of ["memory", "postgres"]) {
     assert.equal(await needsYou(), null)
     assert.equal(await nextSteps(), null)
   })
+
+  it(`${backend} keeps the latest tool call as what the sidebar says the agent is doing`, {
+    skip: backend === "postgres" && !databaseUrl,
+  }, async t => {
+    const store = backend === "memory" ? new MemoryStore() : new PostgresStore(new pg.Pool({ connectionString: databaseUrl }))
+    const id = randomUUID(), userId = randomUUID()
+    const now = new Date().toISOString()
+    await store.init()
+    t.after(async () => {
+      try { await store.deleteSession(id) } finally { await store.close() }
+    })
+    await store.createSession(SessionSchema.parse({
+      id, userId, title: "Test", harnessId: "test", modelId: "test", blueprintId: "test",
+      lastActiveAt: now, createdAt: now, updatedAt: now,
+    }))
+    let notified = 0
+    const unsubscribe = store.subscribeSessions(userId, () => { notified += 1 })
+    t.after(unsubscribe)
+    // Postgres delivers its notifications later and on another connection, so the count is checked in memory.
+    const told = (times: number, why?: string) => { if (backend === "memory") assert.equal(notified, times, why) }
+    const activity = async () => (await store.listSessions(userId, { sidebar: true }))[0].activity ?? null
+    notified = 0
+    assert.equal(await activity(), null)
+
+    // The label never carries the command, only what kind of step it is.
+    await store.appendEvent(id, null, "tool_call", { callId: "1", name: "Run npm test -- --secret", details: { kind: "execute", command: "npm test -- --secret" } })
+    assert.equal(await activity(), "Run command")
+    told(1)
+    await store.appendEvent(id, null, "tool_result", { callId: "1", output: "ok" })
+    await store.appendEvent(id, null, "tool_call", { callId: "2", name: "Bash", details: { kind: "execute", command: "ls" } })
+    assert.equal(await activity(), "Run command")
+    told(1, "a repeat of the same step does not reload the session list")
+    await store.appendEvent(id, null, "tool_call", { callId: "3", name: "mcp__images__generate_image" })
+    assert.equal(await activity(), "Generate image")
+    told(2)
+    // Late output from the first command is progress, so it does not take the row back from the newer step.
+    await store.appendEvent(id, null, "tool_call", { callId: "1", name: "Bash", details: { kind: "execute", command: "ls", output: "ok" } })
+    assert.equal(await activity(), "Generate image")
+    told(2)
+    await store.appendEvent(id, null, "assistant_message", { text: "Done" })
+    assert.equal(await activity(), "Generate image")
+
+    await store.appendEvent(id, null, "user_message", { automatic: true, text: "CI finished" })
+    assert.equal(await activity(), null)
+    told(3)
+  })
 }
