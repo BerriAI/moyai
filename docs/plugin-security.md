@@ -169,7 +169,7 @@ A trusted web plugin runs in the app origin with no frame. It can do anything th
 
 Never grantable to a framed plugin: credentials of any kind, cookies, other users' or other sessions' data, admin APIs, a raw API proxy, top-level navigation.
 
-`session.read.transcript` with `net.fetch` lets a plugin send conversation content off-site. The approval screen must say so when both are requested.
+`session.read.transcript` lets a plugin send conversation content off-site: to any `net.fetch` host it was granted, and over WebRTC with no grant at all (see Residual risk). The approval screen must say so whenever `session.read.transcript` is requested, with or without `net.fetch`.
 
 ## 5. Review and tests
 
@@ -214,7 +214,7 @@ Run in a real browser (`e2e/`):
 - The host ignores a message from a window other than the plugin's frame, a message that fails its schema, and a request for data the plugin has no permission for.
 - A plugin with no permissions receives no session or viewer data.
 - With `session.read.transcript`, the frame receives only the open session, redacted, and nothing from another session or user.
-- The frame cannot reach a host outside its approved `net.fetch` list (CSP blocks it).
+- By fetch, XHR, WebSocket, beacon or form, the frame cannot reach a host outside its approved `net.fetch` list (CSP blocks it). WebRTC is outside what CSP covers and is not part of this test.
 - `session.prompt` sends nothing until the user confirms.
 - With no plugin domain configured, a framed plugin does not mount.
 - A plugin not marked trusted never mounts in the app origin. Trust is dropped after an update.
