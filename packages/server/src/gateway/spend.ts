@@ -2,7 +2,7 @@ import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { GatewaySettings } from "./settings.js"
 import type { AccountLogin } from "../auth/account-login.js"
-import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
+import { gatewayIdentityHeaders, isDirectProvider } from "@moyai/core"
 import type { GatewayAppOptions } from "./app-options.js"
 
 const SPEND_REQUEST_TIMEOUT_MS = 20_000
