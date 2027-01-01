@@ -196,7 +196,7 @@ const KanbanCard = React.memo(function KanbanCard({
   )
   // A disabled button loses pointer events, so the wrapper keeps a click during a start from reaching the card's onOpen.
   // A session archived by hand doesn't offer its draft, matching the session view; one merely tucked away by age still does.
-  const start = !!session.backlogDraft && session.status !== "archived" && <span onClick={event => event.stopPropagation()}>
+  const start = !!session.backlogDraft && session.status !== "archived" && <span data-press-none="" onClick={event => event.stopPropagation()}>
     <Button size="sm" variant="secondary" disabled={pending} onClick={() => onStart(session)}>Start</Button>
   </span>
   const menu = <CardMenu title={title} items={() => <>
@@ -227,6 +227,7 @@ const KanbanCard = React.memo(function KanbanCard({
     <article
       ref={ref}
       className="kanban-card"
+      data-pressable=""
       draggable={dragArmed && !pending && task.column !== "archived"}
       data-dragging={dragging || undefined}
       onPointerDown={event => setDragArmed(
@@ -261,7 +262,7 @@ const KanbanCard = React.memo(function KanbanCard({
       </div>
 
       <div className="kanban-card-content">
-        <button className="kanban-card-title" onClick={event => { if (!selectionClick(event)) onOpen(session.id) }} title={title}>
+        <button className="kanban-card-title" data-press-parent="" onClick={event => { if (!selectionClick(event)) onOpen(session.id) }} title={title}>
           <span>{title}</span><MutedBell kind="session" id={session.id} /><UnseenDot id={session.id} />
         </button>
         {note && <p className="kanban-card-reason">{note}</p>}

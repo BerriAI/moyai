@@ -55,7 +55,7 @@
 .talk-stage[data-size=large] .talk-caption { height: 4.2em; font-size: 20px; line-height: 1.4; letter-spacing: -.018em; font-weight: 450; }
 .talk-stage[data-size=small] .talk-caption { height: 3em; font-size: 14px; line-height: 1.5; }
 /* On Home the call is the page: the orb takes the heading's place and everything under the composer steps back. */
-.home:has(.talk-stage) .home-content > :not(.talk-stage, .home-prompt) { display: none; }
+.home-content[data-talking] > :not(.talk-stage, .home-prompt) { display: none; }
 .home:has(.talk-stage) .composer { --input-min: 44px; }
 .home-content > .talk-stage { align-self: end; }
 .talk-caption[data-error] { color: var(--ui-danger); }
@@ -67,7 +67,7 @@
   border: 1px solid var(--ui-border); color: var(--ui-foreground); transition: transform 120ms, background 120ms;
 }
 :is(.talk-mute, .talk-end):hover { background: var(--ui-hover); }
-:is(.talk-mute, .talk-end):active { transform: scale(.93); }
+:is(.talk-mute, .talk-end):is(:active, [data-pressed]) { transform: scale(.93); }
 .talk-mute[aria-pressed=true] { color: var(--ui-danger); border-color: color-mix(in srgb, var(--ui-danger) 35%, var(--ui-border)); }
 
 @media (max-width: 720px) {

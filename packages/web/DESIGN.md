@@ -27,6 +27,7 @@ At 720px and below, move navigation into the drawer. Adapt each panel to its ava
 - In a session the transcript runs to the top edge and the top row floats over it as three rounded pieces: the way back to the session list, the title with its harness and model underneath, and the session's buttons. The last of those, three dots, opens the details card with Files, Computer, pull requests and artifacts.
 - The composer is the same shape on Home and in a session: the message on top, then one row with +, the setup, the microphone and Send. It does not collapse. While there is nothing to send, Talk takes Send's place as a filled round button, and typing or attaching brings Send back. The top row shows a Talk button on a phone only while a call is up, so it can be ended from any panel.
 - The + button holds files, skills, connectors and, on Home, bots. Pickers and dialogs rise from the bottom edge.
+- A finger on a control tints it with 8% of the text color on the next frame, before the tap's result is ready. Inside a list that scrolls it waits 40 ms first, so most scrolls do not flash a row. [press.ts](src/press.ts) does this for every button, link, summary and menu item; add `data-pressable` to anything else that opens on a tap, and `data-press-parent` to a control inside it that only repeats it, such as a card's title. Do not style `:active` for touch: the browser applies it too late to be seen.
 
 ## Session chrome
 
