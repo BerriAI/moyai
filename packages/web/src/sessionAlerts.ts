@@ -126,21 +126,25 @@ export async function refreshSessionRows<T extends { id: string }>(
     has: (id: string) => boolean
   },
   accept: () => boolean,
-  replaceRows: (rows: Map<string, T>) => void,
+  replaceRows: (rows: Map<string, T>, also: { added: string[]; removed: string[] }) => void,
+  /** Sessions the stream said are new, which are fetched like changed rows, and ones it said are gone. */
+  also: { added: string[]; removed: string[] } = { added: [], removed: [] },
 ) {
   for (let out: Promise<unknown> | undefined; out !== list.out.current;) {
     out = list.out.current
     await out.catch(() => {})
   }
   if (!accept()) return true
-  if (ids.length > MAX_ROWS || list.issued.current !== list.applied.current || !ids.every(list.has)) return false
+  const wanted = [...ids, ...also.added]
+  if (wanted.length + also.removed.length > MAX_ROWS || list.issued.current !== list.applied.current || !ids.every(list.has)) return false
   const generation = list.issued.current
-  const { sessions, partial } = await listRows(ids)
+  // A session that only went away needs no request: the row is dropped from the list the page holds.
+  const { sessions, partial } = wanted.length ? await listRows(wanted) : { sessions: [], partial: true }
   if (!accept()) return true
   if (!partial || generation !== list.issued.current) return false
   const rows = new Map(sessions.map(row => [row.id, row]))
-  if (!ids.every(id => rows.has(id))) return false
-  replaceRows(rows)
+  if (!wanted.every(id => rows.has(id))) return false
+  replaceRows(rows, also)
   return true
 }
 
@@ -156,14 +160,36 @@ export function ownSessionIds(sessions: readonly { id: string; sharedBy?: string
  * The list with fresh rows in place. Returns the same list when no row differs, so a refresh that
  * found nothing new does not draw the whole list again.
  */
-export function replaceSessionRows<T extends { id: string }>(previous: T[], rows: ReadonlyMap<string, T>) {
+export function replaceSessionRows<T extends { id: string; updatedAt?: string; sharedBy?: string }>(
+  previous: T[], rows: ReadonlyMap<string, T>, also: { added: readonly string[]; removed: readonly string[] } = { added: [], removed: [] },
+) {
   let changed = false
-  const next = previous.map(session => {
+  const held = new Set<string>()
+  const next: T[] = []
+  for (const session of previous) {
+    // The stream speaks for the person's own sessions, so a row a teammate shared is never dropped by it.
+    if (also.removed.includes(session.id) && session.sharedBy === undefined) {
+      changed = true
+      continue
+    }
+    held.add(session.id)
     const row = rows.get(session.id)
-    if (!row || sameData(row, session)) return session
+    if (!row || sameData(row, session)) next.push(session)
+    else {
+      changed = true
+      next.push(row)
+    }
+  }
+  // A new session goes where the server lists it: among the person's own sessions, newest first, ahead of the
+  // ones they joined. Any other row the list does not hold is left out, as before.
+  for (const id of also.added) {
+    const row = rows.get(id)
+    if (!row || held.has(id)) continue
+    held.add(id)
     changed = true
-    return row
-  })
+    const at = next.findIndex(session => session.sharedBy !== undefined || (session.updatedAt ?? "") < (row.updatedAt ?? ""))
+    next.splice(at < 0 ? next.length : at, 0, row)
+  }
   return changed ? next : previous
 }
 
@@ -178,12 +204,15 @@ export function followSessionList(options: {
    * Resolves false when the rows could not be applied and the whole list is needed. `wanted` turns false
    * once the wait for these rows is over: from then on they must not be fetched or applied.
    */
-  refreshRows: (ids: string[], wanted: () => boolean) => Promise<boolean>
+  refreshRows: (ids: string[], wanted: () => boolean, also: { added: string[]; removed: string[] }) => Promise<boolean>
   /** How long one request may hold up the changes behind it. */
   waitMs?: number
 }) {
   let all = false
   const rows = new Set<string>()
+  // Sessions the stream said are new, and ones it said are gone. They fold into the next request like rows.
+  const added = new Set<string>()
+  const removed = new Set<string>()
   let waiting: Array<() => void> = []
   let busy = false
   // A request on a dead connection may never answer. The changes behind it go ahead without it: the rows
@@ -201,13 +230,16 @@ export function followSessionList(options: {
   })
   const drain = async () => {
     try {
-      while (all || rows.size) {
+      while (all || rows.size || added.size || removed.size) {
         const ids = all ? null : [...rows]
+        const also = { added: [...added], removed: [...removed] }
         const carried = waiting
         all = false
         rows.clear()
+        added.clear()
+        removed.clear()
         waiting = []
-        const applied = ids !== null && await within(wanted => options.refreshRows(ids, wanted), false)
+        const applied = ids !== null && await within(wanted => options.refreshRows(ids, wanted, also), false)
         if (!applied) await within(() => Promise.resolve(options.refreshAll()), undefined)
         for (const done of carried) done()
       }
@@ -219,9 +251,20 @@ export function followSessionList(options: {
    * Resolves once the request that carries this change has been applied. It does not wait for changes
    * that arrive later, so a caller is never held up by a list that keeps changing.
    */
-  return (ids: readonly string[] | null): Promise<void> => {
-    if (ids) for (const id of ids) rows.add(id)
-    else all = true
+  return (ids: readonly string[] | null, also?: { added: readonly string[]; removed: readonly string[] }): Promise<void> => {
+    if (ids) {
+      // A new session that changes again before it is fetched is still new, and one that is gone needs no row.
+      for (const id of ids) if (!added.has(id)) rows.add(id)
+      for (const id of also?.added ?? []) {
+        removed.delete(id)
+        added.add(id)
+      }
+      for (const id of also?.removed ?? []) {
+        rows.delete(id)
+        added.delete(id)
+        removed.add(id)
+      }
+    } else all = true
     const done = new Promise<void>(resolve => { waiting.push(resolve) })
     if (!busy) {
       busy = true

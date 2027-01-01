@@ -293,18 +293,20 @@ export function registerSessionRoutes(
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    // A client the stream told which rows changed asks for those alone, and only those are read: the stream
+    // speaks for the person's own sessions, and their list can hold thousands.
+    const { ids } = request.query as { ids?: string }
+    if (typeof ids === "string") {
+      const wanted = await store.listSessions(user.id, { sidebar: true, ids: [...new Set(ids.split(","))].slice(0, MAX_SIGNALLED_ROWS) })
+      const sessions = await attachReports(await attachCheckIns(user, await attachGoals(wanted.filter(session => !session.incognito || !actingUser(request)))))
+      return { partial: true, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
+    }
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
     const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
       .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id)))))
     const rows = sessions.map(session => ({ ...session, sandboxEndpoint: null }))
-    // A client the stream told which rows changed asks for those alone.
-    const { ids } = request.query as { ids?: string }
-    if (typeof ids === "string") {
-      const wanted = new Set(ids.split(","))
-      return { partial: true, sessions: rows.filter(session => wanted.has(session.id)) }
-    }
     const body = JSON.stringify({ folders, sessions: rows,
       // Slack was slow about these. The client asks again shortly.
       ...(shared.pending.length && { sharedPending: shared.pending }) })
@@ -338,23 +340,32 @@ export function registerSessionRoutes(
     }
     // A client that asks for signals is told which rows changed and fetches them, so a change to one
     // session does not send the whole list. Without the flag every frame carries the whole list, as before.
-    const signals = (request.query as { signal?: string }).signal === "1"
+    const { signal, rows: placesRows } = request.query as { signal?: string; rows?: string }
+    const signals = signal === "1"
+    // A client that also sends `rows=1` can place a new row and drop a removed one, so a session that appears
+    // or goes away is named like any other change. Agents start sessions all the time, and without this each
+    // one sends the whole list again.
+    const places = placesRows === "1"
     let sentRows: Map<string, string> | null = null
     let sentRest: string | null = null
-    const changedRows = (sessions: Session[], rest: string): string[] | "all" => {
+    const changedRows = (sessions: Session[], rest: string): { changed: string[] | "all"; added?: string[]; removed?: string[] } => {
       const rows = new Map(sessions.map(session => [session.id, createHash("sha1").update(JSON.stringify(session)).digest("base64")]))
       const previous = sentRows
-      const sameList = previous !== null && rest === sentRest && rows.size === previous.size
+      const sameRest = previous !== null && rest === sentRest
       sentRows = rows
       sentRest = rest
-      if (!sameList) return "all"
+      if (!sameRest || (!places && rows.size !== previous.size)) return { changed: "all" }
       const changed: string[] = []
+      const added: string[] = []
       for (const [id, row] of rows) {
         const before = previous.get(id)
-        if (before === undefined) return "all"
-        if (before !== row) changed.push(id)
+        if (before === undefined) added.push(id)
+        else if (before !== row) changed.push(id)
       }
-      return changed.length && changed.length <= MAX_SIGNALLED_ROWS ? changed : "all"
+      const removed = [...previous.keys()].filter(id => !rows.has(id))
+      const named = changed.length + added.length + removed.length
+      if (!named || named > MAX_SIGNALLED_ROWS || (!places && added.length + removed.length)) return { changed: "all" }
+      return { changed, ...(added.length && { added }), ...(removed.length && { removed }) }
     }
 
     let closed = false
@@ -399,7 +410,7 @@ export function registerSessionRoutes(
           if (closed || reply.raw.writableEnded) return
           // A snapshot without goals, check-ins or report-back flags is still worth sending.
           const sessions = await attachReports(await attachCheckIns(user, await attachGoals(next.sessions).catch(() => next.sessions)))
-          sendSse(signals ? { changed: changedRows(sessions, next.rest) } : { sessions })
+          sendSse(signals ? changedRows(sessions, next.rest) : { sessions })
         }
       } finally {
         flushing = false
