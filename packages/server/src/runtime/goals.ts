@@ -36,6 +36,8 @@ export type Goal = {
   missedUpdates?: number
   /** Blocked reports in a row from the goal's own rechecks; each one doubles the wait before the next. */
   blockedRechecks?: number
+  /** The recheck that last added to blockedRechecks, so a second report from it counts once. */
+  blockedRecheckRunId?: string
   /** Optional budgets: null means the goal runs until met (or the owner stops it). */
   maxTicks: number | null
   expiresAt: string | null
@@ -324,7 +326,7 @@ export class GoalManager {
         ? goal.criteria.map(({ text }) => ({ text, status: "pending" as const }))
         : goal.criteria
       const criteria = applyCriterionUpdates(prior, params.criteria)
-      const base: Goal = { ...goal, verificationRunId: undefined, missedUpdates: undefined, blockedRechecks: undefined, criteria, note, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
+      const base: Goal = { ...goal, verificationRunId: undefined, missedUpdates: undefined, blockedRechecks: undefined, blockedRecheckRunId: undefined, criteria, note, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
       if (params.status === "done") {
         const unmet = criteria.map(formatCriterion)
           .filter((_, index) => criteria[index].status !== "passed" || !criteria[index].evidence)
@@ -374,10 +376,18 @@ export class GoalManager {
         }
         // Only the goal's own recheck finding the same blocker backs off. A turn the
         // owner started, or the first report of a blocker, begins again at a day.
+        // A message steered into the recheck makes it a turn that answers someone, so
+        // it begins again at a day too and is free to reply.
         const recheck = goal.state === "blocked" && run.operationKey.startsWith(wakePrefix + goalWakeId(current.id))
-        const blockedRechecks = recheck ? (goal.blockedRechecks ?? 0) + 1 : 0
+          && !(await tx.listEvents(current.id)).some(event => event.runId === run.id && event.kind === "user_message" && event.payload.steered)
+        // A recheck that reports twice (a retry, a corrected note) backs off and spends a tick once.
+        const repeat = recheck && goal.blockedRecheckRunId === run.id
+        const blockedRechecks = recheck ? (goal.blockedRechecks ?? 0) + (repeat ? 0 : 1) : 0
         const wait = blockedRecheckMs(blockedRechecks)
-        const next: Goal = { ...base, state: "blocked", ticks: base.ticks + 1, ...(blockedRechecks > 0 && { blockedRechecks }) }
+        const next: Goal = {
+          ...base, state: "blocked", ticks: base.ticks + (repeat ? 0 : 1),
+          ...(blockedRechecks > 0 && { blockedRechecks, blockedRecheckRunId: run.id }),
+        }
         await tx.saveGoal(next)
         await this.arm(tx, next, new Date(now.getTime() + wait))
         return {
@@ -427,7 +437,7 @@ export class GoalManager {
   async resume(session: Session) {
     return this.transition(session, goal => {
       if (goal.state !== "paused" && goal.state !== "blocked") return `This goal is ${goal.state}; only a paused or blocked goal can be resumed.`
-      return { ...goal, state: "active" as const, missedUpdates: undefined, blockedRechecks: undefined, note: withoutStalledNote(goal.note) }
+      return { ...goal, state: "active" as const, missedUpdates: undefined, blockedRechecks: undefined, blockedRecheckRunId: undefined, note: withoutStalledNote(goal.note) }
     }, { armNow: true })
   }
 

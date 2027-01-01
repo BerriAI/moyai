@@ -171,21 +171,38 @@ it("waits longer between rechecks each time a blocked goal's own check finds the
   const day = 24 * 60 * 60_000
   const first = await goals.update(session, run, { status: "blocked", note: "need repo admin approval" })
   assert.match(first.reminder ?? "", /Tell the owner exactly what you need/)
-  const recheckRun = { ...run, operationKey: `session-wake:${goalWakeId(session.id)}:2026-01-02T00:00:00.000Z` }
+  const recheckRun = () => ({ ...run, id: randomUUID(), operationKey: `session-wake:${goalWakeId(session.id)}:${clock.now().toISOString()}` })
   for (const expected of [2, 4, 7, 7]) {
     const [due] = await store.sessionWakes({ sessionId: session.id })
     clock.advance(Date.parse(due.dueAt!) - clock.now().getTime())
-    const again = await goals.update(session, recheckRun, { status: "blocked", note: "need repo admin approval" })
+    const thisRecheck = recheckRun()
+    const again = await goals.update(session, thisRecheck, { status: "blocked", note: "need repo admin approval" })
     assert.match(again.reminder ?? "", new RegExp(`no visible text[\\s\\S]*re-checks in ${expected} days`))
     const [recheck] = await store.sessionWakes({ sessionId: session.id })
     assert.equal(Date.parse(recheck.dueAt!) - clock.now().getTime(), expected * day)
+    // A second report from the same recheck neither doubles the wait again nor spends a tick.
+    const ticks = (await store.sessionGoal(session.id))?.ticks
+    const retried = await goals.update(session, thisRecheck, { status: "blocked", note: "need repo admin approval (retry)" })
+    assert.match(retried.reminder ?? "", new RegExp(`re-checks in ${expected} days`))
+    assert.equal(Date.parse((await store.sessionWakes({ sessionId: session.id }))[0].dueAt!) - clock.now().getTime(), expected * day)
+    assert.equal((await store.sessionGoal(session.id))?.ticks, ticks)
   }
+  // The owner writing into a running recheck makes it a turn that answers them: a day again, and free to reply.
+  const answered = recheckRun()
+  await store.appendEvent(session.id, answered.id, "user_message", { text: "what do you still need?", steered: true })
+  const replied = await goals.update(session, answered, { status: "blocked", note: "need repo admin approval" })
+  assert.match(replied.reminder ?? "", /Tell the owner exactly what you need/)
+  assert.equal(Date.parse((await store.sessionWakes({ sessionId: session.id }))[0].dueAt!) - clock.now().getTime(), day)
+  assert.equal((await store.sessionGoal(session.id))?.blockedRechecks, undefined)
+  await goals.update(session, recheckRun(), { status: "blocked", note: "need repo admin approval" })
+  assert.equal((await store.sessionGoal(session.id))?.blockedRechecks, 1)
   // The owner replying in the session and the blocker being restated starts over at a day.
   const restated = await goals.update(session, run, { status: "blocked", note: "now need a second approval" })
   assert.match(restated.reminder ?? "", /Tell the owner exactly what you need/)
   const [recheck] = await store.sessionWakes({ sessionId: session.id })
   assert.equal(Date.parse(recheck.dueAt!) - clock.now().getTime(), day)
   assert.equal((await store.sessionGoal(session.id))?.blockedRechecks, undefined)
+  assert.equal((await store.sessionGoal(session.id))?.blockedRecheckRunId, undefined)
 })
 
 it("re-arms a tick whose turn died without reporting, once the grace period passes", async () => {
