@@ -407,29 +407,30 @@ test("a draw that cost little is followed by the next frame, and a costly one by
   let draws = 0
   const draw = () => { draws++ }
 
-  frames.request(draw)
-  main.frame(2)
-  assert.equal(draws, 1)
-  // A draw requested while the last one is still being painted waits for that to end.
-  frames.request(draw)
-  assert.equal(main.waitingFrames(), 1, "only the frame that times the paint is waiting")
-  main.idle(10)
-  main.frame(1)
-  // Three milliseconds of work earn a three millisecond pause, which the wait for a frame outlasts.
-  main.idle(3)
-  main.frame(60)
-  assert.equal(draws, 2)
+  // Half a millisecond of work each: a draw in every frame, as without pacing.
+  for (let frame = 1; frame <= 4; frame++) {
+    frames.request(draw)
+    main.idle(16)
+    main.frame(0.5)
+    assert.equal(draws, frame)
+  }
+  main.idle(16)
+  main.frame()
 
   // Sixty milliseconds to render, ten idle, thirty to paint: ninety of work, so ninety of rest before the next draw.
   frames.request(draw)
+  main.frame(60)
+  assert.equal(draws, 5)
+  frames.request(draw)
   main.idle(10)
   main.frame(30)
+  assert.equal(draws, 5, "the next draw waits while the last one is painted")
   main.idle(89)
   assert.equal(main.waitingFrames(), 0, "the pause is not over")
   main.idle(1)
   assert.equal(main.waitingFrames(), 1)
   main.frame()
-  assert.equal(draws, 3)
+  assert.equal(draws, 6)
 })
 
 test("one slow draw holds the next back a quarter of a second at most, and a cancelled draw never runs", () => {
@@ -441,19 +442,21 @@ test("one slow draw holds the next back a quarter of a second at most, and a can
   main.frame(4000)
   main.frame(1000)
   frames.request(draw)
-  main.idle(250)
+  main.idle(249)
+  assert.equal(main.waitingFrames(), 0)
+  main.idle(1)
   main.frame()
   assert.equal(draws, 2)
   main.frame()
+  main.idle(1000)
 
-  // Cancelled while the draw before it is timed, while it waits out the pause, and while it waits for its frame.
+  // Cancelled while it waits out the pause, and while it waits for its frame.
   frames.request(draw)
   main.frame(100)
-  const held = frames.request(draw)
-  frames.cancel(held)
-  main.frame(100)
+  assert.equal(draws, 3)
   const paused = frames.request(draw)
   frames.cancel(paused)
+  main.frame(100)
   main.idle(1000)
   const due = frames.request(draw)
   frames.cancel(due)

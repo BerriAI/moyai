@@ -139,6 +139,13 @@ const streamedReplies = {
     "Opening paragraph.", "", "Second paragraph.", "", "<!-- a comment", "", "that spans a blank line -->", "", "<details>", "<summary>More</summary>", "", "Inside.", "",
     "</details>", "", "After.", "",
   ].join("\n"),
+  // Text the parser reads differently at the start of a document than after what came before it.
+  afterIndentedCode: "Run this:\n\n    npm install\n\n2. Then start the server\n\n    y\n+\n\n>\n    z\n*\n\nEnd.\n",
+  tableHeaderLikeAList: "Totals\n2. b | c\n---|---\n\nAfter.\n\na\n1)\n|-|\n\nEnd.\n",
+  openFenceInAList: `- item\n  ${fence}\n  code\n\nNext paragraph\n\nEnd.\n`,
+  loneCarriageReturns: `x\n\na\nb\r\rc\n\n- a\n- b\r\rc\n\n${fence}\na\nb\n${fence}\rc\n\nEnd.\n`,
+  byteOrderMarks: "a [x]\n\n\uFEFF# b\n\n\uFEFF    c\n\n\uFEFF[x]: /u\n\nEnd.\n",
+  emptyItemThenBrackets: "Intro.\n\n-\n[x] done\n\nEnd.\n",
   windows: ["# Title", "", "Para one", "continues.", "", "- a", "- b", "", `${fence}`, "code", "", "more", `${fence}`, "", "\tTabbed code", "", "End"].join("\r\n"),
 }
 

@@ -8,7 +8,7 @@ import { Markdown } from "./Markdown"
 // The block grammar `Markdown` uses for a reply. Only asked where top-level blocks start, never for output.
 const blocks = unified().use(remarkParse).use(remarkGfm)
 
-type Node = { type: string; children?: Node[]; position?: { start: { offset?: number } } }
+type Node = { type: string; lang?: string | null; children?: Node[]; position?: { start: { offset?: number } } }
 
 /**
  * A link or footnote definition changes how text anywhere in the reply reads, so one rules out drawing in parts.
@@ -16,6 +16,17 @@ type Node = { type: string; children?: Node[]; position?: { start: { offset?: nu
  * The parser then says whether it is one.
  */
 const definitionLike = /^[ \t>*+\-\d.)]*\[[^]{1,1000}?\]:/m
+
+/** The top-level blocks of a text. */
+const top = (text: string) => (blocks.parse(text) as Node).children ?? []
+/** What blocks are, apart from where they are. */
+const shape = (nodes: Node[]) => JSON.stringify(nodes, (key, value) => key === "position" ? undefined : value)
+
+const afterBlankLine = /(?:^|[\r\n])[ \t]*(?:\r\n|\n|\r)$/
+/** The first or last block inside a block, down to one that holds no other. */
+const edge = (node: Node, at: 0 | -1): Node => node.children?.length ? edge(node.children.at(at)!, at) : node
+/** Code with no language may be indented code. Fenced code without one is treated the same. */
+const indented = (node: Node) => node.type === "code" && !node.lang
 
 function defines(node: Node): boolean {
   return node.type === "definition" || node.type === "footnoteDefinition" || Boolean(node.children?.some(defines))
@@ -48,22 +59,29 @@ export function streamedParts(previous: StreamedParts | undefined, text: string)
   if (previous.whole) return whole
   // Checked on every change, unfinished last line included: a definition applies from the moment it can be read.
   const open = text.slice(previous.start)
-  if (definitionLike.test(open) && defines(blocks.parse(open) as Node)) return whole
+  if (definitionLike.test(open) && top(open).some(defines)) return whole
   const settled = previous.parts.slice(0, -1)
   const keep = (start: number, due: number) => ({ text, parts: [...settled, start === previous.start ? open : text.slice(start)], start, due, whole: false })
   if (lines < previous.due) return keep(previous.start, previous.due)
   // Only whole lines count: a line still arriving can turn out to belong to the block before it.
-  const tree = blocks.parse(text.slice(previous.start, lines)) as Node
-  const children = tree.children ?? []
+  const region = text.slice(previous.start, lines)
+  const children = top(region)
   // Raw HTML is drawn as bare text with no element of its own, which the spacing between parts cannot follow.
-  if (defines(tree) || children.some(child => child.type === "html")) return whole
-  const last = children.length > 1 ? children.at(-1)!.position?.start.offset : undefined
-  // Every block but the last is closed for good. The last one starts on its own line, indent included.
-  const cut = last === undefined ? 0 : text.lastIndexOf("\n", previous.start + last - 1) + 1
+  if (children.some(child => child.type === "html" || defines(child))) return whole
+  // Every block but the last is closed for good, so the text can be cut where one starts. The parser does not
+  // always read a block alone as it reads it after others, so a cut is only made where that is sure: after a
+  // blank line, away from indented code, which it keeps open past blank lines, and where both sides parsed
+  // apart are the blocks they were together.
+  for (let index = children.length - 1; index > 0 && index >= children.length - 3; index--) {
+    let cut = children[index].position?.start.offset ?? 0
+    while (cut > 0 && (region[cut - 1] === " " || region[cut - 1] === "\t")) cut--
+    if (!afterBlankLine.test(region.slice(0, cut)) || indented(edge(children[index - 1], -1)) || indented(edge(children[index], 0))) continue
+    if (shape([...top(region.slice(0, cut)), ...top(region.slice(cut))]) !== shape(children)) continue
+    settled.push(region.slice(0, cut))
+    return keep(previous.start + cut, lines + 1)
+  }
   // Nothing closed: wait for a quarter more text, so one long block is not searched on every line.
-  if (cut <= previous.start) return keep(previous.start, lines + Math.max(1, (lines - previous.start) >> 2))
-  settled.push(text.slice(previous.start, cut))
-  return keep(cut, lines + 1)
+  return keep(previous.start, lines + Math.max(1, region.length >> 2))
 }
 
 /** Draws a reply that is still arriving. Blocks that are finished keep their parsed form while the rest streams in. */

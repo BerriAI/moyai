@@ -34,10 +34,9 @@ const browser: PacingClock = {
 export function pacedFrames(clock: PacingClock = browser) {
   /** When the next draw may start. */
   let free = 0
-  /** A draw is being timed. Requests wait for it, then for the pause it earns. */
+  /** A draw is being timed, so one sharing its frames is not timed as well. */
   let timing = false
   let handles = 0
-  const held = new Map<number, () => void>()
   const waiting = new Map<number, () => void>()
 
   function timed(started: number) {
@@ -46,15 +45,13 @@ export function pacedFrames(clock: PacingClock = browser) {
     // between the two is not the draw's.
     clock.afterWork(() => {
       const rendered = clock.now() - started
+      free = Math.max(free, clock.now() + Math.min(rendered, LONGEST_WAIT))
       clock.requestFrame(() => {
         const painting = clock.now()
         clock.afterWork(() => {
           const ended = clock.now()
-          free = ended + Math.min(rendered + ended - painting, LONGEST_WAIT)
+          free = Math.max(free, ended + Math.min(rendered + ended - painting, LONGEST_WAIT))
           timing = false
-          const ready = [...held.values()]
-          held.clear()
-          for (const begin of ready) begin()
         })
       })
     })
@@ -63,28 +60,26 @@ export function pacedFrames(clock: PacingClock = browser) {
   return {
     request(callback: () => void): number {
       const handle = ++handles
-      const frame = () => {
-        const id = clock.requestFrame(() => {
+      const begin = () => {
+        // Asked again when the wait is over: painting the last draw may have earned a longer one meanwhile.
+        const wait = free - clock.now()
+        if (wait > 0) {
+          const timer = clock.setTimeout(begin, wait)
+          waiting.set(handle, () => clock.clearTimeout(timer))
+          return
+        }
+        const frame = clock.requestFrame(() => {
           waiting.delete(handle)
           const started = clock.now()
           callback()
-          // Draws that share a frame are timed as the one piece of work they are.
           if (!timing) timed(started)
         })
-        waiting.set(handle, () => clock.cancelFrame(id))
+        waiting.set(handle, () => clock.cancelFrame(frame))
       }
-      const begin = () => {
-        const wait = free - clock.now()
-        if (wait <= 0) return frame()
-        const timer = clock.setTimeout(frame, wait)
-        waiting.set(handle, () => clock.clearTimeout(timer))
-      }
-      if (timing) held.set(handle, begin)
-      else begin()
+      begin()
       return handle
     },
     cancel(handle: number) {
-      held.delete(handle)
       waiting.get(handle)?.()
       waiting.delete(handle)
     },
