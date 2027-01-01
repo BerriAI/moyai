@@ -278,17 +278,19 @@ export function SessionView({
     input.focus()
   }, [])
   // Dictated words that came back while the mention editor was away with its hidden page. The draft has them
-  // already. The editor, which kept its own older text, gets them when it returns.
-  const unwritten = React.useRef("")
+  // already. The editor that was hidden kept its own older text, so it gets them when it returns.
+  const unwritten = React.useRef<{ text: string; instance?: object } | null>(null)
+  const shown = React.useRef<object>(undefined)
   const setEditor = React.useCallback((input: PromptEditor | null) => {
     editor.current = input
-    // A frame later, once the editor is listening again, so the draft follows what is written into it.
-    if (input && unwritten.current) requestAnimationFrame(() => {
-      if (editor.current !== input || !unwritten.current) return
-      // A freshly mounted editor starts from the draft and has them already.
-      if (input.text() !== composerDraft.get().message.text) input.append(unwritten.current)
-      unwritten.current = ""
-    })
+    if (input) {
+      const held = unwritten.current
+      unwritten.current = null
+      shown.current = input.instance
+      // A new editor starts from the draft and has the words. The one that was hidden gets them a frame later,
+      // once it is listening again, so the draft follows what is written into it.
+      if (held && held.instance === input.instance) requestAnimationFrame(() => { if (editor.current === input) input.append(held.text) })
+    }
     if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
   }, [approvalTarget.active, botChat.view, focusComposer])
   const setPrompt = React.useCallback((input: HTMLTextAreaElement | null) => {
@@ -430,7 +432,7 @@ export function SessionView({
       else {
         // Otherwise the draft takes them. It outlives this view, so they are there when the session is opened again.
         composerDraft.setMessage({ text: held.text.trim() ? `${held.text.trimEnd()} ${text}` : text, mentions: held.mentions })
-        if (mentionsEnabled) unwritten.current = unwritten.current ? `${unwritten.current} ${text}` : text
+        if (mentionsEnabled) unwritten.current = { text: unwritten.current ? `${unwritten.current.text} ${text}` : text, instance: shown.current }
       }
       requestAnimationFrame(() => (editor.current ?? promptRef.current)?.focus())
     }
