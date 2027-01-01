@@ -140,10 +140,7 @@ for (const backend of ["memory", "postgres"] as const) {
       const withRun = await store.appendEvent(id, "run-1", "tool_result", payload)
       const withoutRun = await store.appendEvent(id, null, "sandbox_released", {})
       const replayed = await store.listEvents(id)
-      // The Postgres append hands back `createdAt` as Postgres text ("2026-01-01 09:00:00.123456+00"),
-      // the replay as ISO (#2155). Both name the same millisecond, which is what this pins.
-      const sameInstant = (event: SessionEvent) => ({ ...event, createdAt: new Date(event.createdAt).toISOString() })
-      assert.deepEqual(replayed, [withRun, withoutRun].map(sameInstant))
+      assert.deepEqual(replayed, [withRun, withoutRun])
       assert.deepEqual(
         { sessionId: withRun.sessionId, runId: withRun.runId, kind: withRun.kind, payload: withRun.payload },
         { sessionId: id, runId: "run-1", kind: "tool_result", payload },
