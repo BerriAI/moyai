@@ -113,12 +113,16 @@ test("the page keeps its pointer events behind a modal menu or dialog, and a she
 test("every modal layer in the app marks the page, and the stylesheet keeps the marked page and the sheet in reach", () => {
   const components = new URL("../src/components/", import.meta.url)
   const read = (name: string) => readFileSync(new URL(name, components), "utf8")
-  // A menu opened with modal={false} leaves body alone, so it needs no mark.
-  const lists = readdirSync(components).filter(name => name.endsWith(".tsx") && !read(name).includes("modal={false}"))
-    .map(name => ({ name, lists: read(name).split("</DropdownMenu.Content>").length - 1, sheets: read(name).split("<PageBehind scrim />").length - 1 }))
-    .filter(({ lists }) => lists > 0)
-  assert.ok(lists.length >= 8, "finds the app's menus")
-  assert.deepEqual(lists.filter(({ lists, sheets }) => lists !== sheets), [], "each modal menu list ends with its sheet")
+  // Each menu is checked on its own, so one without a sheet cannot hide behind another in the same file.
+  const menus = readdirSync(components).filter(name => name.endsWith(".tsx")).flatMap(name =>
+    [...read(name).matchAll(/<DropdownMenu\.Root\b([^]*?)<\/DropdownMenu\.Root>/g)].map(([, menu], index) => ({
+      menu: `${name} menu ${index + 1}`,
+      // A menu opened with modal={false} leaves body alone, so it needs no mark. The setting sits on the root's own tag.
+      modal: !menu.slice(0, menu.indexOf("<DropdownMenu.")).includes("modal={false}"),
+      sheet: /<PageBehind scrim \/>\s*<\/DropdownMenu\.Content>/.test(menu),
+    })))
+  assert.ok(menus.filter(({ modal }) => modal).length >= 10, "finds the app's modal menus")
+  assert.deepEqual(menus.filter(({ modal, sheet }) => modal !== sheet), [], "each modal menu list ends with its sheet, and a menu that is not modal has none")
   for (const name of ["ManagementUI.tsx", "Sidebar.tsx"]) assert.match(read(name), /<Dialog\.Content[^]*?<PageBehind \/>/, `the dialog in ${name} marks the page`)
   const css = read("management.css")
   assert.match(css, /^#root\.behind-modal \{ pointer-events: auto; \}$/m)
