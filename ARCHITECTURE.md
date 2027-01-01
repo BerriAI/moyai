@@ -10,32 +10,72 @@ Moyai has two packages. Everything else is an app or a plugin.
 
 ```mermaid
 flowchart TB
-  subgraph APPS["Apps and plugins (ours and yours)"]
-    WEB[Web app]
-    SLACK[Slack, Teams]
-    GH[GitHub, PRs]
-    BOTS[Bots, automations]
-    YOURS[Your plugin]
+  subgraph TOP["Apps, interfaces and plugins"]
+    direction TB
+    FEAT["Slack, Teams, GitHub,<br/>bots, your plugin"]
+    UI["Web, CLI, desktop"]
+    FRAME["Third-party UI plugin<br/>sandboxed frame,<br/>separate origin,<br/>no session token<br/>(planned #2138)"]
+    UI -. "messages only" .-> FRAME
   end
-  subgraph DURABLE["@moyai/durable (the server)"]
-    SESS[Sessions and queue]
-    SBX[Sandbox]
-    REC[Recovery]
-    CRED[Credentials]
-    LOG[Event log]
-    HOST[Plugin host]
+  subgraph DURABLE["@moyai/durable (server side)"]
+    direction LR
+    SESS["Sessions and queue"] ~~~ SBX["Sandbox"] ~~~ CRED["Credentials"]
+    REC["Recovery"] ~~~ LOG["Event log"] ~~~ HOST["Plugin host<br/>(planned #2131)"]
   end
-  subgraph CORE["@moyai/core (thin, runs anywhere)"]
-    RUN["run()"]
-    REG[Harness registry]
-    HOOKS[Hooks]
+  subgraph CORE["@moyai/core (thin, no server needed)"]
+    direction LR
+    RUN["run()"] ~~~ REG["Harness registry"] ~~~ GW["Gateway client"] ~~~ HOOKS["Hooks (planned<br/>#2128 to #2130)"]
   end
-  HARN[Harnesses: Claude Code, Codex, Pi, yours]
-  LLM[LiteLLM gateway]
-  APPS --> DURABLE --> CORE
-  CORE --> HARN
-  CORE --> LLM
+  HARN["Harnesses<br/>built-ins from<br/>packages/shared/src/harnesses.json"]
+  LLM["LiteLLM gateway"]
+  TOP -- "imports" --> DURABLE
+  TOP -- "imports" --> CORE
+  DURABLE -- "imports" --> CORE
+  CORE -- "launches" --> HARN
+  CORE -- "calls" --> LLM
+  HARN -- "model calls" --> LLM
 ```
+
+How to read it:
+
+- Each layer builds on the one below. Arrows marked "imports" only point down, never the other way.
+- `core` launches a harness and calls the LiteLLM gateway. The harness sends its model calls to the same gateway. The built-in harnesses are listed in `packages/shared/src/harnesses.json`.
+- Web plugins are secure by default. A third-party UI plugin runs in a sandboxed frame on a separate origin. It gets no session token and no cookies, and it talks to the app by messages only. Running a plugin inside the app as trusted code is an admin opt-in, per plugin. See the [plugin security model](docs/plugin-security.md).
+- "Planned" marks a part that is not on `main` yet, with its issue number. Today `packages/core` and `packages/durable` are empty, and the code for the other boxes still lives in `packages/server`, `packages/runner` and `packages/shared`.
+
+## One turn
+
+What happens when a user sends one message:
+
+```mermaid
+sequenceDiagram
+  actor User
+  participant App as Web, CLI<br/>or Slack
+  participant Durable as @moyai/durable
+  participant Core as @moyai/core
+  participant Harness
+  participant Gateway as LiteLLM<br/>gateway
+  User->>App: message
+  App->>Durable: start a turn
+  Note over Durable: queue the turn
+  Note over Durable,Core: before("turn") hooks<br/>(planned #35;2129)
+  Durable->>Core: run() (planned #35;2126)
+  Core->>Harness: launch
+  Harness->>Gateway: model call
+  Gateway-->>Harness: response with a tool call
+  Harness->>Core: ask to run the tool
+  Note over Core: before("tool") hooks<br/>(planned #35;2130)
+  Core-->>Harness: allow or deny
+  Harness->>Core: tool result
+  Note over Core: after("tool") hooks<br/>(planned #35;2130)
+  Core-->>Durable: events
+  Note over Durable: append to<br/>the event log
+  Note over Durable,Core: after("turn") hooks<br/>(planned #35;2129)
+  Durable-->>App: reply
+  App-->>User: reply
+```
+
+The hook steps are planned: the hook runner is [#2128](https://github.com/BerriAI/moyai/issues/2128), the turn hooks are [#2129](https://github.com/BerriAI/moyai/issues/2129) and the tool hooks are [#2130](https://github.com/BerriAI/moyai/issues/2130). Plugins will register hooks through the plugin host, which is also planned ([#2131](https://github.com/BerriAI/moyai/issues/2131)). `run()` in `core` is planned too ([#2126](https://github.com/BerriAI/moyai/issues/2126)). Today the same turn runs without hooks: the turn loop in `packages/server` queues it, and `packages/runner` launches the harness in the sandbox.
 
 ## Import rules
 
@@ -44,7 +84,7 @@ flowchart TB
 3. Apps and plugins import `durable` or `core`.
 4. Nothing in `core` or `durable` imports an app or a plugin.
 
-CI will enforce these: a PR that breaks one fails. That check is part of [#2114](https://github.com/BerriAI/moyai/issues/2114) and is not in CI yet.
+CI enforces these: a PR that breaks one fails. The check is `scripts/package-boundaries.mjs`, and `npm test` runs it. While code is still moving, the check also lets `core` import `@moyai/shared`, and lets `durable` import `@moyai/shared` and `@moyai/runner`.
 
 ## Where things go
 
