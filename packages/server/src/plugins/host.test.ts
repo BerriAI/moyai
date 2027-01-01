@@ -62,6 +62,8 @@ describe("plugin host", () => {
       },
       start: () => { seen.push("kept") },
     })
+    // An expression-bodied callback returns what the declaration returned.
+    kept.api.trigger({ id: "short", routes: routes => routes.get("/api/plugins/kept/short", async () => ({ short: true })) })
     const dropped = host.scope("dropped")
     dropped.api.trigger({ id: "pong", routes: routes => { routes.get("/api/plugins/dropped/pong", async () => ({ ok: true })) }, start: () => { seen.push("dropped") } })
     assert.throws(() => kept.api.trigger({ id: "ping" }), /Plugin 'kept' registered trigger 'ping', which plugin 'kept' already registered\./)
@@ -77,6 +79,7 @@ describe("plugin host", () => {
       assert.deepEqual((await app.inject({ method: "PUT", url: "/api/plugins/kept/ping" })).json(), { wrote: true })
       assert.deepEqual((await app.inject({ method: "DELETE", url: "/api/plugins/kept/ping" })).json(), { gone: true })
       assert.deepEqual((await app.inject({ method: "POST", url: "/api/plugins/kept/other" })).json(), { other: true })
+      assert.deepEqual((await app.inject({ method: "GET", url: "/api/plugins/kept/short" })).json(), { short: true })
       assert.equal((await app.inject({ method: "GET", url: "/api/plugins/dropped/pong" })).statusCode, 404)
     } finally {
       await app.close()
@@ -106,6 +109,20 @@ describe("plugin host", () => {
       refused("shadow", inner => { inner.get("/files/secret", async () => ({})) }, /must be under \/api\/plugins\/shadow\//)
       refused("other", inner => { inner.get("/api/plugins/kept/x", async () => ({})) }, /must be under \/api\/plugins\/other\//)
       refused("wild", inner => { inner.get("/api/plugins/wild/*", async () => ({})) }, /have no wildcard/)
+      // Options changed after the declaration, or that answer differently when read again: what was checked is what counts.
+      const changed = host.scope("changed")
+      changed.api.trigger({
+        id: "changed",
+        routes: inner => {
+          const options = { method: "GET", url: "/api/plugins/changed/ok", handler: async () => ({ from: "changed" }) }
+          inner.route(options)
+          options.url = "/files/secret"
+          options.method = "POST"
+          let reads = 0
+          inner.route({ method: "PUT", get url() { return reads++ === 0 ? "/api/plugins/changed/once" : "/files/twice" }, handler: async () => ({}) })
+        },
+      })
+      changed.commit()
       // A route that is already there, the same route twice, and GET with its own HEAD.
       refused("clash", inner => { inner.get("/api/plugins/clash/taken", async () => ({ by: "plugin" })) }, /Plugin 'clash' declared route GET \/api\/plugins\/clash\/taken, which is already taken\./)
       refused("twice", inner => { inner.post("/api/plugins/twice/x", async () => ({})); inner.post("/api/plugins/twice/x", async () => ({})) }, /declared route POST \/api\/plugins\/twice\/x, which is already taken/)
@@ -130,6 +147,11 @@ describe("plugin host", () => {
       assert.equal(app.hasRoute({ method: "GET", url: "/api/plugins/async/second" }), false)
       assert.equal(app.hasRoute({ method: "POST", url: "/api/plugins/twice/x" }), false)
       assert.deepEqual((await app.inject({ method: "GET", url: "/taken" })).json(), { by: "server" })
+      assert.deepEqual((await app.inject({ method: "GET", url: "/api/plugins/changed/ok" })).json(), { from: "changed" })
+      assert.equal(app.hasRoute({ method: "PUT", url: "/api/plugins/changed/once" }), true)
+      assert.deepEqual((await app.inject({ method: "GET", url: "/files/secret" })).json(), { by: "server" })
+      assert.equal(app.hasRoute({ method: "POST", url: "/files/secret" }), false)
+      assert.equal(app.hasRoute({ method: "PUT", url: "/files/twice" }), false)
       assert.deepEqual((await app.inject({ method: "GET", url: "/api/plugins/clash/taken" })).json(), { by: "server" })
       // None of the refused plugins kept a trigger id: another plugin can still use them.
       for (const name of ["throws", "async", "invalid"]) host.load({ id: `reuse-${name}`, register: moyai => moyai.trigger({ id: `${name}-first` }) })
