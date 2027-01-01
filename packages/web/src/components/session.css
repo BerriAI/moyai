@@ -321,7 +321,8 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .prompt-connect-blocked a { color: var(--ui-accent); font-weight: 500; }
 .prompt-menu-connect { flex: none; font-style: normal; font-size: 12.5px; font-weight: 500; color: var(--ui-accent); }
 @container composer (max-width: 560px) {
-  .composer-tools span { display: none; }
+  /* The labels come back below when the selects wrap onto a row of their own. */
+  .composer-tools span { display: var(--composer-tool-label, none); }
   .composer-tools button { min-width: 36px; justify-content: center; }
   .composer-selects, .composer-actions, .composer-tools { gap: 0; }
   .composer-send, .composer-stop { margin-left: 4px; }
@@ -331,7 +332,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
   .composer-selects { order: -1; width: 100%; justify-content: flex-start; }
   .composer-selects .search-select { max-width: 60%; }
   .composer-selects .setup-trigger { max-width: 100%; }
-  .composer-actions:has(.composer-selects) .composer-tools span { display: inline; }
+  .composer-actions:has(.composer-selects) { --composer-tool-label: inline; }
 }
 @container chat (max-width: 560px) {
   .transcript { padding-inline: 18px; }
@@ -358,7 +359,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
    the space the composer leaves, so Send stays on screen in short windows. */
 .chat .composer-wrap:has(> .session-goal) { display: flex; flex-direction: column; min-height: 0; }
 /* The transcript never gets shorter than its own padding, which would otherwise cover the bar and take its clicks. */
-.chat:has(.session-goal) > .transcript-wrap { min-height: 36px; }
+.chat > .transcript-wrap:has(~ * > .session-goal) { min-height: 36px; }
 .composer-wrap > :not(.session-goal), .goal-bar, .goal-error { flex: none; }
 .session-goal {
   display: flex; flex-direction: column; margin-inline: 12px; min-width: 0; min-height: 0;

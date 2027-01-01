@@ -215,7 +215,7 @@
     .customizations-layout .panel-content > .management-heading:first-child h1:not(:only-child) { display: none; }
     /* A lone icon action stays beside the description instead of taking a row of its own. */
     .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) { flex-wrap: nowrap; align-items: flex-start; }
-    .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) p { margin-top: 0; padding-block: 11px; }
+    .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) .management-heading-description { margin-top: 0; padding-block: 11px; }
     .customizations-layout .panel-content > .management-heading:first-child:has(p) > .management-heading-actions > [data-size="icon"]:only-child { width: 44px; height: 44px; }
     .settings-content { gap: 28px; }
     /* Blueprint and pool details read at the phone detail size, image names included. */
@@ -224,7 +224,7 @@
     :is(.settings-location + .management-heading, .settings-location + * > .management-heading:first-child):not(:has(p, .management-heading-actions)) { display: contents; }
 
     .management-check:has(code) { display: block; line-height: 24px; }
-    .management-check:has(code) input { margin-right: 9px; vertical-align: -2px; }
+    .management-check input:has(~ code, ~ * code) { margin-right: 9px; vertical-align: -2px; }
     /* Artifacts and Board put their controls beside the menu button too. */
     .artifact-list > :first-child { margin-left: 48px; }
     .kanban-panel, .kanban-header, .kanban-toolbar, .kanban-board-scroll { background: var(--ui-canvas); }
