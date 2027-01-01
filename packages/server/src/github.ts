@@ -19,6 +19,8 @@ export class GitHubApiError extends GitHubAccessError {
   rejectedFields?: string
   /** GitHub's free-text validation errors. Matched against known refusals only; never shown to the agent. */
   upstreamErrors?: string[]
+  /** What GitHub said about the rate limit that refused this request, if it was one. */
+  rateLimit?: GitHubRateLimit
   constructor(message: string, statusCode: number, readonly failureStatus: number, upstreamStatus: number) {
     super(message, statusCode, undefined, { errorClass: "http", statusCode: upstreamStatus })
   }
@@ -128,6 +130,28 @@ class GitHubPullRequestBaseMismatchError extends GitHubToolGuidanceError {
 export function githubHttpFailureStatus(response: Response, detail: string) {
   return response.status === 403 && (response.headers.get("x-ratelimit-remaining") === "0" ||
     response.headers.has("retry-after") || /rate limit|abuse detection/i.test(detail)) ? 429 : response.status
+}
+
+export type GitHubRateLimit = { retryAfterSeconds?: number; contentCreation: boolean }
+
+// GitHub blocks new comments, reviews, issues and pull requests for an account that creates
+// too many in a short time, while reads keep working, and it extends the block when requests
+// keep arriving. The wait and the kind of block are the two facts a caller needs to stop retrying.
+export function githubRateLimit(response: Response, detail: string, limited?: boolean): GitHubRateLimit | undefined {
+  if (!(limited ?? (response.status === 429 || githubHttpFailureStatus(response, detail) === 429))) return
+  const header = response.headers.get("retry-after")?.trim() ?? ""
+  const seconds = /^\d{1,5}$/.test(header) ? Number(header) : 0
+  return { ...(seconds > 0 && { retryAfterSeconds: seconds }), contentCreation: /content creation/i.test(detail) }
+}
+
+/** Agent-safe guidance built only from fixed wording and GitHub's own wait in seconds. */
+export function githubRateLimitHint(limit: GitHubRateLimit | undefined, plain: string) {
+  if (!limit || (!limit.contentCreation && limit.retryAfterSeconds === undefined)) return plain
+  const wait = limit.retryAfterSeconds === undefined ? "Wait at least a minute before retrying"
+    : `Wait ${limit.retryAfterSeconds} second${limit.retryAfterSeconds === 1 ? "" : "s"} before retrying`
+  return limit.contentCreation
+    ? `GitHub is temporarily blocking new comments, reviews, issues and pull requests from this account. Reads still work. ${wait}: each attempt during the block extends it. Then combine what is left into fewer writes.`
+    : `GitHub rate limit reached. ${wait}.`
 }
 
 function githubTransportError(error: unknown) {
@@ -841,15 +865,20 @@ export class GitHubAccess {
     const payload = await this.readJson(response) as { data?: T; message?: string; errors?: Array<{ message?: string; type?: string }> }
     if (!response.ok) {
       const msg = payload?.errors?.map(e => e.message).filter(Boolean).join("; ") || `GitHub GraphQL error (${response.status})`
-      throw new GitHubApiError(msg, response.status >= 400 && response.status < 500 ? response.status : 502,
-        githubHttpFailureStatus(response, typeof payload?.message === "string" ? payload.message : msg), response.status)
+      const detail = typeof payload?.message === "string" ? payload.message : msg
+      const error = new GitHubApiError(msg, response.status >= 400 && response.status < 500 ? response.status : 502,
+        githubHttpFailureStatus(response, detail), response.status)
+      error.rateLimit = githubRateLimit(response, detail)
+      throw error
     }
     if (payload?.errors?.length) {
       const message = payload.errors.map(e => e.message).filter(Boolean).join("; ") || "GitHub GraphQL error"
       const type = payload.errors[0]?.type
       const failureStatus = type === "RATE_LIMITED" || /\brate limit\b/i.test(message) ? 429 : type === "FORBIDDEN" ? 403
         : type === "NOT_FOUND" ? 404 : type === "INTERNAL" ? 502 : 422
-      throw new GitHubApiError(message, 422, failureStatus, response.status)
+      const error = new GitHubApiError(message, 422, failureStatus, response.status)
+      error.rateLimit = githubRateLimit(response, message, failureStatus === 429)
+      throw error
     }
     if (payload?.data == null) throw new GitHubAccessError("GitHub returned no GraphQL data.")
     return payload.data
@@ -1765,12 +1794,17 @@ export class GitHubAccess {
 async function pullRequestError(response: Response, validation = "") {
   const upstream = { errorClass: "http" as const, statusCode: response.status }
   let status = githubHttpFailureStatus(response, "")
-  if (status === 403) status = githubHttpFailureStatus(response, await response.text().catch(() => ""))
+  let detail = ""
+  if (response.status === 403 || response.status === 429) {
+    detail = await response.text().catch(() => "")
+    status = githubHttpFailureStatus(response, detail)
+  }
   switch (status) {
     case 401: return new GitHubToolGuidanceError("GitHub authorization expired or was revoked. Reconnect your GitHub account in Settings.", 403, "github_auth_expired", upstream)
     case 403: return new GitHubToolGuidanceError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "github_access_denied", upstream)
     case 404: return new GitHubToolGuidanceError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.", 404, "repo_not_found", upstream)
-    case 429: return new GitHubToolGuidanceError("GitHub rate limit reached. Try again shortly.", 429, "github_rate_limited", upstream)
+    case 429: return new GitHubToolGuidanceError(
+      githubRateLimitHint(githubRateLimit(response, detail), "GitHub rate limit reached. Try again shortly."), 429, "github_rate_limited", upstream)
     case 422: {
       if (/no commits between/i.test(validation)) {
         return new GitHubToolGuidanceError("There are no commits to open a pull request with. Commit changes on your branch first.", 422, "no_commits", upstream)

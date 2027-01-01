@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { rmSync, writeFileSync } from "node:fs"
-import { lstat, readdir, rm } from "node:fs/promises"
+import { rm } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
@@ -28,6 +28,7 @@ import { AcpRelay, ALL_DEPLOYMENTS_IN_COOLDOWN, type AcpRelaySession } from "./a
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
+import { refusedSessionDirectory, repositoryCwd } from "./session-directory.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import { invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
@@ -1122,6 +1123,8 @@ const PREWARM_MODELS = new Map([
 type LiveProcess = {
   command: string
   cwd: string
+  // Set when the harness would only resume the conversation in the directory it started in.
+  sessionCwd?: string
   owner?: { workspaceRoot: string; sessionId: string; writerEpoch: number }
   fingerprint: string
   directGatewayKey?: string
@@ -1234,31 +1237,6 @@ function formatAcpError(
 function positiveInteger(value: number | string | undefined, fallback: number): number {
   const number = Number(value)
   return Number.isInteger(number) && number > 0 && number <= 2_147_483_647 ? number : fallback
-}
-
-export async function repositoryCwd(workspace: string): Promise<string> {
-  const repositories = join(workspace, "repositories")
-  try {
-    if (!(await lstat(repositories)).isDirectory()) return workspace
-    let checkout: string | undefined
-    for (const owner of await readdir(repositories, { withFileTypes: true })) {
-      if (!owner.isDirectory()) continue
-      const directory = join(repositories, owner.name)
-      for (const repo of await readdir(directory, { withFileTypes: true })) {
-        if (!repo.isDirectory()) continue
-        const path = join(directory, repo.name)
-        const git = await lstat(join(path, ".git")).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error
-        })
-        if (!git?.isDirectory() && !git?.isFile()) continue
-        if (checkout) return workspace
-        checkout = path
-      }
-    }
-    return checkout ?? workspace
-  } catch {
-    return workspace
-  }
 }
 
 function signalHarness(child: ChildProcessWithoutNullStreams, signal: "SIGTERM" | "SIGKILL"): void {
@@ -2671,6 +2649,7 @@ export class AcpBridge {
                 let options: SessionConfigOption[] | null | undefined
                 let adoptedPreparedSession = false
                 let resumedSession = Boolean(sessionId)
+                let sessionCwd: string | undefined
                 const createNewSession = async () => {
                   const created = await withRunnerSpan(
                     "moyai.runner.acp.session_new",
@@ -2737,9 +2716,23 @@ export class AcpBridge {
                     }
                   } catch (resumeError) {
                     if (rebindingCheckout && attempt === 0 && !signal.aborted && !this.closed) return false
-                    if (!isNativeSessionNotFound(resumeError)) throw resumeError
-                    await createNewSession()
-                    recoveringNativeSession = !promptHasContext
+                    const directory = caps.sessionCapabilities?.resume
+                      ? refusedSessionDirectory(resumeError, workspaceRoot, cwd) : undefined
+                    if (directory) {
+                      // The working directory moved when the first checkout appeared. Keep the conversation
+                      // by resuming it where it started instead of failing every later turn.
+                      const resumed = await withRunnerSpan(
+                        "moyai.runner.acp.session_resume",
+                        { "moyai.session_id": req.sessionId, "moyai.native_session_id": sessionId },
+                        () => agent.request(methods.agent.session.resume, { ...setup, cwd: directory, sessionId: sessionId! }),
+                      )
+                      options = resumed?.configOptions
+                      sessionCwd = directory
+                    } else {
+                      if (!isNativeSessionNotFound(resumeError)) throw resumeError
+                      await createNewSession()
+                      recoveringNativeSession = !promptHasContext
+                    }
                   }
                 } else if (preparedSession && (!mcpServers.length || attachedMcp)) {
                   sessionId = preparedSession.sessionId
@@ -2802,6 +2795,7 @@ export class AcpBridge {
                 entry.preparedSession = undefined
                 entry.sessionId = sessionId
                 entry.cwd = cwd
+                entry.sessionCwd = sessionCwd
               }
               // Claude's auto mode decides on its own: it can deny a tool, or run one without asking.
               if (req.harness.command === "claude-code-acp") {
@@ -2858,7 +2852,7 @@ export class AcpBridge {
                     req.skillServer && receivesHttpMcp(entry) ? req.skillServer.instructions : null,
                     req.additionalServers?.wait && receivesHttpMcp(entry)
                       ? backgroundWaitInstructions(req.harness.command, workspaceRoot) : null,
-                    cwd !== workspaceRoot ? [
+                    (entry.sessionCwd ?? cwd) !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
                       `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspaceRoot, ".moyai/handoff-context.md")}, ${join(workspaceRoot, ".moyai/repositories.json")}, and ${join(workspaceRoot, "repositories/<owner>/<name>")}).`,
                       "Keep the current working directory for commands within the checked-out repository.",
