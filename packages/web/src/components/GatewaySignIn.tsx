@@ -78,7 +78,8 @@ export function GatewaySignIn({ children }: {
   const routerNavigate = useNavigate()
   const locationRef = React.useRef(routerLocation)
   locationRef.current = routerLocation
-  // The router hands out a new navigate with every path. Read here, it does not make `load` new with it.
+  // The router hands out a new navigate function whenever the path changes. Reading it through a ref keeps
+  // `load` the same function, so opening a session does not check the sign-in again and redraw the app twice.
   const navigateRef = React.useRef(routerNavigate)
   navigateRef.current = routerNavigate
   const [emailLogin, setEmailLogin] = React.useState(() => new URLSearchParams(routerLocation.search).has("local"))
@@ -137,7 +138,6 @@ export function GatewaySignIn({ children }: {
       if (pendingRoute) navigateRef.current(pendingRoute, { replace: true })
       setStatus("ready")
     })
-    // Not on navigation: opening a session or another page changes nothing about who is signed in.
   }, [])
 
   React.useEffect(() => {

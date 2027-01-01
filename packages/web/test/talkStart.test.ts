@@ -284,7 +284,7 @@ it("joins the microphone to the line when it arrives, before the answer or after
   assert.ok(late.muteButton())
 })
 
-it("says it is listening only once the line is open, and greets then", async t => {
+it("says it is listening only once the line is open, and does not greet", async t => {
   const page = await scene(t)
   await page.tap()
   await page.step(() => page.asked[0].give(new FakeStream()))
@@ -297,10 +297,8 @@ it("says it is listening only once the line is open, and greets then", async t =
   await page.open(page.peers[0])
   assert.equal(page.word(), "Listening")
   assert.equal(page.phase(), "listening")
-  const sent = page.peers[0].channel.sent
-  assert.equal(sent.length, 1)
-  assert.equal(sent[0].type, "response.create")
-  assert.match(sent[0].response?.instructions ?? "", /Greet the person/)
+  // The word under the orb is how the person knows. Nothing is said, and on Home there is no session to describe.
+  assert.deepEqual(page.peers[0].channel.sent, [])
 })
 
 it("carries on without a microphone when it is refused", async t => {
@@ -319,7 +317,7 @@ it("carries on without a microphone when it is refused", async t => {
   assert.deepEqual(page.peers[0].remote, [{ type: "answer", sdp: "the answer" }])
   await page.open(page.peers[0])
   assert.equal(page.word(), "Microphone is off")
-  assert.equal(page.peers[0].channel.sent[0]?.type, "response.create")
+  assert.deepEqual(page.peers[0].channel.sent, [])
   assert.ok(page.stage())
 })
 

@@ -10,7 +10,7 @@ import type {
   Bot,
   BotChatAccessChange,
   BotReach,
-  WorkspacePerson, SharingGroups,
+  WorkspacePerson, SharingGroups, CatalogScopes,
   BotSlackAccess,
   BotSlackDirectory,
   BotSlackOption,
@@ -547,6 +547,7 @@ export const api = {
     `/api/bots/${encodeURIComponent(id)}/slack/channels`, { method: "POST", body: JSON.stringify({ channel }) }),
   listBots: (scope?: "mine") => req<{ bots: Bot[] }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
   sharingGroups: (signal?: AbortSignal) => req<SharingGroups>("/api/sharing-groups", { signal }),
+  catalogScopes: (signal?: AbortSignal) => req<CatalogScopes>("/api/catalog/scopes", { signal }),
   people: (q: string) => req<{ people: WorkspacePerson[] }>(`/api/people?q=${encodeURIComponent(q)}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),

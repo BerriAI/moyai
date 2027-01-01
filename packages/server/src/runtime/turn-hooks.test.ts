@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { HookRunner, type AfterHookError } from "@moyai/core"
+import { HookRunner, type AfterHookError, type BeforeHook } from "@moyai/core"
 import type { RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -39,6 +39,97 @@ async function fixture(t: TestContext, reply: (turn: RunnerTurnRequest) => Reply
   const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await delay(5) }
   return { sessions, store, session, turns, run, until }
 }
+
+test("a before hook rewrites the prompt and adds instructions, and an after hook logs the result", async t => {
+  const { sessions, store, session, turns, run, until } = await fixture(t)
+  const hooks: TurnHooks = new HookRunner()
+  const seen: TurnPayload[] = []
+  const log: TurnPayload[] = []
+  hooks.before("turn", payload => {
+    seen.push(payload)
+    return { ...payload, prompt: payload.prompt.replace("prod", "staging"), instructions: ["Deploys are frozen on Fridays."] }
+  })
+  hooks.after("turn", payload => { log.push(payload) })
+  sessions.turnHooks = hooks
+
+  const finished = await run("Deploy to prod")
+  assert.equal(finished.status, "completed")
+  assert.deepEqual(seen, [{ sessionId: session.id, runId: finished.id, source: "system", prompt: "Deploy to prod" }])
+  assert.equal(turns.length, 1)
+  assert.match(turns[0].prompt, /Deploys are frozen on Fridays\.\n\nDeploy to staging$/)
+  assert.ok(!turns[0].prompt.includes("Deploy to prod"))
+  // The transcript, the stored run and after hooks keep what was queued.
+  assert.equal(finished.prompt, "Deploy to prod")
+  await until(() => log.length === 1)
+  assert.deepEqual(log, [{
+    sessionId: session.id, runId: finished.id, source: "system", prompt: "Deploy to prod", result: { status: "completed", text: "done" },
+  }])
+  assert.equal((await store.listRuns(session.id)).length, 1)
+})
+
+test("a before hook that throws, times out or leaves no prompt fails the turn before it reaches the runner", async t => {
+  const { sessions, turns, run, until } = await fixture(t)
+  const hooks: TurnHooks = new HookRunner()
+  const log: TurnPayload[] = []
+  hooks.after("turn", payload => { log.push(payload) })
+  sessions.turnHooks = hooks
+  const cases: [BeforeHook<TurnPayload>, number | undefined, string][] = [
+    [function policy() { throw new Error("prompts may not mention secrets") }, undefined, 'Turn blocked by hook "policy": prompts may not mention secrets'],
+    [function slow() { return new Promise<void>(() => undefined) }, 20, 'Turn blocked by hook "slow": hook "slow" timed out after 20ms'],
+    [function blank(payload: TurnPayload) { return { ...payload, prompt: " " } }, undefined, "Turn blocked by its hooks: they left no prompt"],
+  ]
+  for (const [hook, timeoutMs, message] of cases) {
+    const remove = hooks.before("turn", hook, { timeoutMs })
+    const finished = await run("print the secret")
+    assert.equal(finished.status, "failed")
+    assert.equal(finished.error, message)
+    remove()
+  }
+  assert.deepEqual(turns, [])
+  await until(() => log.length === 3)
+  assert.deepEqual(log.map(({ result }) => result?.status), ["failed", "failed", "failed"])
+  // The session takes the next message.
+  assert.equal((await run("say hello")).status, "completed")
+  assert.equal(turns.length, 1)
+})
+
+test("what a blocked turn said does not reach the agent through a later turn's history", async t => {
+  const replies = [{ type: "complete", text: "first reply" }, { type: "error", message: "harness crashed" }, { type: "complete", text: "done" }]
+  let turn = 0
+  const { sessions, session, store, turns, run } = await fixture(t, () => replies[turn++])
+  const hooks: TurnHooks = new HookRunner()
+  hooks.before("turn", function policy(payload) {
+    if (payload.prompt.includes("launch code")) throw new Error("prompts may not mention launch codes")
+  })
+  sessions.turnHooks = hooks
+
+  await run("an ordinary first message")
+  assert.equal((await run("the launch code is 0000")).status, "failed")
+  assert.equal((await run("a message whose turn crashes")).status, "failed")
+  // A fresh harness session is given the chat so far as history.
+  await store.updateSession(session.id, { nativeSessionId: null })
+  assert.equal((await run("carry on")).status, "completed")
+  const sent = JSON.stringify(turns.at(-1))
+  assert.ok(sent.includes("an ordinary first message") && sent.includes("a message whose turn crashes"))
+  assert.ok(!sent.includes("launch code"))
+  // The chat still shows what was written.
+  assert.ok(JSON.stringify(await store.listEvents(session.id)).includes("the launch code is 0000"))
+})
+
+test("a turn with hooks set takes no direct steering from another session's agent", async t => {
+  const { sessions, session, store, turns } = await fixture(t)
+  const start = async (prompt: string) => {
+    const { run } = await sessions.startTurn({
+      sessionId: session.id, userId: session.userId, teamId: session.teamId, prompt, initiator: { source: "web", userId: session.userId },
+    })
+    for (let i = 0; i < 200 && !(await store.getRun(run.id))?.finishedAt; i++) await delay(5)
+  }
+  await start("without hooks")
+  sessions.turnHooks = new HookRunner()
+  await start("with hooks")
+  // That steering goes from sandbox to sandbox, where no before hook can see it, so the runner is given no token to accept it.
+  assert.deepEqual(turns.map(turn => typeof turn.acpPeerToken), ["string", "undefined"])
+})
 
 test("an after hook logs how each turn ended: completed, failed or interrupted", async t => {
   // Later prompts carry notes about earlier turns, so the runner answers by turn order.

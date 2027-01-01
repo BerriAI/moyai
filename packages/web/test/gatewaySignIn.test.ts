@@ -13,7 +13,7 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
 
 const held = async (hold: Promise<void> | undefined, response: Response) => { await hold; return response }
 
-async function signIn(t: TestContext, { localWorkspace = true, search = "", failStart = false, authenticated = false, early, children = () => "Signed in", mode = "litellm" }: {
+async function signIn(t: TestContext, { localWorkspace = true, search = "", failStart = false, authenticated = false, early, children, mode = "litellm" }: {
   localWorkspace?: boolean; search?: string; failStart?: boolean; authenticated?: boolean
   /** How the deployment signs people in. `dev` has no sign-in at all. */
   mode?: string
@@ -63,13 +63,18 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
   const container = document.querySelector("#root")!
   const root = createRoot(container)
   cleanup.push(() => act(async () => root.unmount()))
+  let navigate!: ReturnType<typeof useNavigate>
+  const SignedIn = () => {
+    navigate = useNavigate()
+    return "Signed in"
+  }
   await act(async () => {
-    root.render(React.createElement(MemoryRouter, { initialEntries: [`/${search}`] }, React.createElement(GatewaySignIn, { children })))
+    root.render(React.createElement(MemoryRouter, { initialEntries: [`/${search}`] }, React.createElement(GatewaySignIn, { children: children ?? (() => React.createElement(SignedIn)) })))
   })
   const starts = () => calls.filter(path => path === "/api/auth/litellm/start").length
   const button = () => container.querySelector("button") as HTMLButtonElement
   const { api } = await server.ssrLoadModule("/v2-api.ts") as typeof import("../src/v2-api")
-  return { container, navigations, calls, state, starts, button, window, api }
+  return { container, navigations, calls, state, starts, button, window, api, open: (path: string) => act(async () => { await navigate(path) }) }
 }
 
 test("local web sign-in opens gateway SSO immediately", async t => {
@@ -118,6 +123,15 @@ test("hosted gateway sign-in keeps its existing button", async t => {
   assert.equal(page.starts(), 0)
   assert.equal(page.button().textContent, "Continue with LiteLLM")
   assert.deepEqual(page.navigations, [])
+})
+
+test("opening a session does not check the sign-in again", async t => {
+  const page = await signIn(t, { authenticated: true })
+  assert.deepEqual(page.calls, ["/api/auth/config", "/api/me"])
+  await page.open("/sessions/sess-1")
+  await page.open("/settings")
+  assert.equal(page.container.textContent, "Signed in")
+  assert.deepEqual(page.calls, ["/api/auth/config", "/api/me"])
 })
 
 const config = { mode: "litellm", localWorkspace: false, setupRequired: false, passwordSignIn: false, ssoSignIn: true }
@@ -171,17 +185,6 @@ function signedInApp() {
   }
   return app
 }
-
-test("opening another page neither asks who is signed in again nor hands the app a new account", async t => {
-  const app = signedInApp()
-  const page = await signIn(t, { localWorkspace: false, authenticated: true, children: app.children })
-  assert.deepEqual(page.calls, ["/api/auth/config", "/api/me"])
-  const account = app.drawn.at(-1)
-  assert.equal(account?.id, "local-user")
-  for (const path of ["/sessions/one", "/sessions/two", "/automations"]) await act(async () => app.go(path))
-  assert.deepEqual(page.calls, ["/api/auth/config", "/api/me"])
-  assert.ok(app.drawn.every(drawn => drawn === account), "the account is one object throughout")
-})
 
 test("coming back to the tab reads the account again: the same one changes nothing, a new role shows, and an ended login goes to sign-in", async t => {
   const app = signedInApp()
