@@ -82,6 +82,10 @@ it("tells the voice of a direction typed partway through a turn, at once", () =>
   const next = talkUpdate(told, { ...live, request: "fix the login test Then they added: keep the old name" }, 2000)
   assert.equal(next.note, "You are working right now on: fix the login test Then they added: keep the old name")
   assert.deepEqual(talkUpdate(next.told, { ...live, request: "fix the login test Then they added: keep the old name" }, 3000), { told: next.told })
+  // A long direction after a short request keeps the room the request left, so a change late in it still shows.
+  const long = (end: string) => talkLive(timeline([...working, event("two", "user_message", { text: "x".repeat(300) + end })]), true, false).request!
+  assert.ok(long("one").endsWith("one") && long("one") !== long("two"))
+  assert.ok(talkLive(timeline([...working, event("two", "user_message", { text: "x".repeat(900) })]), true, false).request!.length <= 420)
 })
 
 it("shows the plan's current step ahead of the newest tool, and never the words still being written", () => {
@@ -142,7 +146,11 @@ it("notes a turn that starts and one that ends, once each, and says nothing of o
   assert.equal(started.note, "You are working right now on: fix the login test")
   assert.deepEqual(talkUpdate(started.told, live, 2000), { told: started.told })
   // A run the page cannot name yet is held, so it is described once, with its request.
-  assert.deepEqual(talkUpdate(fresh, { state: "working" }, 1000), { told: fresh })
+  const unnamed = talkUpdate(fresh, { state: "working" }, 1000)
+  assert.equal(unnamed.note, undefined)
+  assert.equal(talkUpdate(unnamed.told, live, 1500).note, "You are working right now on: fix the login test")
+  // A call that joined just then was told work was under way, so it hears of it ending without ever being named.
+  assert.equal(talkUpdate(unnamed.told, { state: "idle" }, 1500).note, "Nothing is running now.")
   const waiting = talkUpdate(started.told, { ...live, state: "waiting" }, 3000)
   assert.equal(waiting.note, undefined)
   // Allowed, so it is working again, which the voice would otherwise not know.

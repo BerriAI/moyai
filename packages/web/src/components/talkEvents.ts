@@ -171,7 +171,9 @@ export function talkLive({ items, runQueueStates }: Pick<SessionTimeline, "items
   // A direction given partway belongs to the same turn, so it is part of what was asked. The newest one is kept
   // whole when they run long, since it is the one that changed the work.
   const mine = asked.filter(item => eventTurn(item.event) === turn).map(item => item.text)
-  const request = mine.length > 1 ? `${clip(mine[0], REQUEST / 2)} Then they added: ${clip(mine.at(-1)!, REQUEST / 2)}` : clip(mine[0] ?? "", REQUEST)
+  const first = clip(mine[0] ?? "", mine.length > 1 ? REQUEST / 2 : REQUEST)
+  // It gets whatever room a short first request leaves.
+  const request = mine.length > 1 ? `${first} Then they added: ${clip(mine.at(-1)!, REQUEST - first.length)}` : first
   // The newest plan is the only one that counts, even when none of its steps is under way.
   let plan: string | null | undefined
   let tool: string | undefined
@@ -245,8 +247,9 @@ export const PROGRESS_GAP_MAX = 5 * 60_000
  */
 export function talkUpdate(told: TalkTold, live: TalkLive, now: number): { told: TalkTold; note?: string; wait?: number } {
   const active = live.state === "working" || live.state === "queued"
-  // A turn the page has not named yet is described once it has, so it is not described twice.
-  if (active && !live.turn) return { told }
+  // A turn the page has not named yet is described once it has, so it is not described twice. It is remembered as
+  // under way, since a call that joined just then was told so, and has to hear of it if it ends unnamed.
+  if (active && !live.turn) return { told: told.key === undefined ? { ...told, key: "unnamed" } : told }
   // What was asked is part of it, so a direction typed partway reaches the voice at once.
   const key = live.state === "idle" ? undefined : `${live.state}:${live.turn ?? ""}:${live.request ?? ""}`
   const doing = talkDoing(live)
