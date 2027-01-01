@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { Readable, Writable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
 import {
@@ -123,9 +123,9 @@ async function* harnessTurn(
     try {
       if (child.pid === undefined) return
       if (process.platform !== "win32") process.kill(-child.pid, name)
-      // Windows has no process groups to signal. taskkill /T ends the harness and what it started.
-      else if (name === "SIGKILL") spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" }).on("error", () => {})
-      else child.kill(name)
+      // Windows has no process groups to signal, and a harness that exits first would leave what it started.
+      // taskkill /T ends the whole tree at once, and running it to completion means it finishes before this process can exit.
+      else spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" })
     } catch { /* already gone */ }
   }
   // The harness is outside this process's group, so Ctrl-C or an exit here would leave it running.
