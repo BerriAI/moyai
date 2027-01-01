@@ -20,21 +20,23 @@ const dist = join(import.meta.dirname, "../packages/web/dist")
  */
 const limits = {
   /** The script index.html starts. */
-  script: 537_000,
+  script: 550_000,
   /** The stylesheets index.html links. */
-  styles: 42_200,
+  styles: 41_900,
   /** Every script and stylesheet fetched before the app runs: the two above, and what they import by name or preload. */
-  firstLoad: 578_000,
+  firstLoad: 592_500,
   /** Every script and stylesheet in the build, which adds the pages and panels loaded when first used. */
-  everything: 1_434_000,
+  everything: 1_454_500,
 }
-/** The sizes the limits were set from (main at bf0a66a3, and index.css when the design scale tokens were added), used to name the file that grew. */
+/** The sizes the limits were set from (main at 75105672), used to name the file that grew. */
 const recorded = {
-  "appearance.js": 375, "index.js": 521_158, "index.css": 40_995,
-  "PromptInput.js": 80_930, "Settings.js": 57_345, "Settings.css": 1_407, "rfb.js": 54_624,
-  "PdfPreview.js": 223_276, "PdfPreview.css": 714, "pdf.worker.js": 398_946,
-  "UsageAnalyticsPanel.js": 6_420, "UsageAnalyticsPanel.css": 2_077,
-  "MicrosoftTeams.js": 2_304, "WorkspaceIntegrations.js": 2_535,
+  "appearance.js": 375, "index.js": 534_402, "index.css": 40_722,
+  "PromptInput.js": 81_136, "Settings.js": 25_222, "Settings.css": 688, "rfb.js": 54_624,
+  "PdfPreview.js": 223_275, "PdfPreview.css": 714, "pdf.worker.js": 398_946,
+  "UsageAnalyticsPanel.js": 9_236, "UsageAnalyticsPanel.css": 2_648,
+  "MicrosoftTeams.js": 2_300, "WorkspaceIntegrations.js": 2_532,
+  "GatewayModelsCard.js": 15_665, "GatewayModelsCard.css": 733, "SessionExecutionSettings.js": 10_129,
+  "HarnessSettings.js": 4_781, "HarnessSettings.css": 417, "WorkloadIdentitySettings.js": 3_631,
 }
 
 const gzipped = path => gzipSync(readFileSync(join(dist, path)), { level: 9 }).length

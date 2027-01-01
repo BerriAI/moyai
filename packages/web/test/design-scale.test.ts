@@ -68,8 +68,20 @@ export function findingsIn(file: string, source: string): Finding[] {
     }
     for (const rule of rules) {
       if (!rule.property.test(property)) continue
-      // A looping effect such as a spinner runs for as long as it suits the motion. The scale is for things that arrive and leave.
-      if (rule.name === "duration" && /\binfinite\b/.test(raw)) continue
+      if (rule.name === "duration" && property.startsWith("animation")) {
+        // A looping effect such as a spinner runs for as long as it suits the motion. The scale is for things that arrive and leave.
+        // Each animation in a list is judged alone. A bare duration is judged by its own rule block, which is as far as this reads:
+        // one that retimes a loop started in another rule is counted, and belongs in that rule.
+        const block = css.slice(css.lastIndexOf("{", match.index) + 1, css.indexOf("}", match.index))
+        if (property === "animation-duration" && /\binfinite\b/.test(block)) continue
+        for (const one of raw.split(/,(?![^(]*\))/)) {
+          if (/\binfinite\b/.test(one)) continue
+          for (const number of withoutFunctions(one).matchAll(/(?<![\w.#-])(-?\d*\.?\d+)(m?s)(?![\w-])/g)) {
+            if (!rule.allowed(Number(number[1]), number[2])) findings.push({ file, line, rule: rule.name, text, use: rule.use })
+          }
+        }
+        continue
+      }
       for (const number of value.matchAll(/(?<![\w.#-])(-?\d*\.?\d+)([a-z%]*)/g)) {
         const unit = number[2]
         if (!rule.units.test(unit)) continue
@@ -130,6 +142,8 @@ test("the scale check reads a stylesheet the way it is written", () => {
   assert.deepEqual(found(".a { font: 12.5px var(--ui-font-mono); }"), ["font-size"])
   assert.deepEqual(found(".a { animation: appear 140ms ease-out; }"), ["duration"])
   assert.deepEqual(found(".a { animation: appear 160ms var(--ui-ease-out); animation: spin 1s linear infinite; }"), [])
+  assert.deepEqual(found(".a { animation: spin 1s linear infinite, appear 140ms ease-out; }"), ["duration"])
+  assert.deepEqual(found(".a { animation: spin 1s linear infinite; animation-duration: 1.4s; } .b { animation-duration: 140ms; }"), ["duration"])
   assert.deepEqual(found(".a { background: white; border: 1px solid lightgray; color: lch(50% 40 20); }"), ["colour", "colour", "colour"])
   assert.deepEqual(found(".a { box-shadow: 0 1px 2px #0003, 0 0 0 1px rgb(0 0 0 / .2); }"), ["colour", "colour"])
   assert.deepEqual(found(".a { font-weight: bold; } .b { font-weight: normal; }"), ["font-weight"])
