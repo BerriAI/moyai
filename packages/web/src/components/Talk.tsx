@@ -2,6 +2,7 @@ import React from "react"
 import { AudioLines, Mic, MicOff, X } from "lucide-react"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
+import { closeMicrophone, openMicrophone } from "./microphone"
 import type { SessionTimeline } from "./sessionTimeline"
 import type { TalkTurn } from "@moyai/shared"
 import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, talkSaid, talkSent, talkSettled, talkUnheard, unheardTurns, type Said, type TalkPhase } from "./talkEvents"
@@ -234,7 +235,7 @@ export function useTalk(options: TalkOptions) {
     if (current.frame) cancelAnimationFrame(current.frame)
     clearTimeout(current.slow)
     current.asking.abort()
-    for (const track of current.mic?.getTracks() ?? []) track.stop()
+    if (current.mic) closeMicrophone(current.mic)
     current.speaker.srcObject = null
     void current.meter?.close().catch(() => {})
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -395,8 +396,8 @@ export function useTalk(options: TalkOptions) {
       // The line is offered with room for the microphone before there is one, so neither the browser's question nor
       // a slow microphone holds up the call. It joins the line when it arrives.
       const line = peer.addTransceiver("audio", { direction: "sendrecv" })
-      void Promise.resolve(navigator.mediaDevices?.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })).catch(() => undefined).then(async mic => {
-        if (call.current !== current) return mic?.getTracks().forEach(track => track.stop())
+      void openMicrophone().catch(() => undefined).then(async mic => {
+        if (call.current !== current) return mic && closeMicrophone(mic)
         current.mic = mic
         const [track] = mic?.getAudioTracks() ?? []
         if (!track) return setState(now => ({ ...now, mic: false }))
