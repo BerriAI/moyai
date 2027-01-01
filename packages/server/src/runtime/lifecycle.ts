@@ -57,7 +57,7 @@ import {
   workspacePreparationPayload,
   type Mention,
   type WorkloadIdentityDenial,
-  NATIVE_DEFAULT_MODEL, currentOutcome, missingOutcomePrompt, outcomePrompt, primaryMetric, sharedCountPrompt,
+  NATIVE_DEFAULT_MODEL, missingOutcomePrompt, outcomePrompt, sharedCountPrompt,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import { gatewayDefaultModel, localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
@@ -102,6 +102,7 @@ import {
   readYoloAllowed, YoloDisabledError, type HarnessSubject,
 } from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
+import { currentBotOutcome } from "./outcomes.js"
 
 interface NewSession extends HarnessSubject {
   title?: string
@@ -2171,14 +2172,10 @@ export class SessionOrchestrator {
   private async botOutcomePrompt(session: Session, run: Run, ownerChat: boolean) {
     const bot = session.botId ? await this.store.getBot(session.botId) : null
     if (!bot?.enabled) return
-    const outcomes = (await this.store.listOutcomes(bot.ownerId)).filter(outcome => outcome.botId === bot.id)
-    const outcome = currentOutcome(outcomes)
-    if (outcome) {
-      const metric = primaryMetric(await this.store.getOutcomeData(outcome.id) ?? { metrics: [], dashboards: [] })
-      return bot.ownerId === session.userId ? outcomePrompt(outcome, metric) : sharedCountPrompt(metric)
-    }
+    const { any, outcome, metric } = await currentBotOutcome(this.store, bot)
+    if (outcome) return bot.ownerId === session.userId ? outcomePrompt(outcome, metric) : sharedCountPrompt(metric)
     // A paused or finished outcome was the owner's choice, so don't ask again.
-    return !outcomes.length && ownerChat && session.isBotChat
+    return !any && ownerChat && session.isBotChat
       && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
       ? missingOutcomePrompt : undefined
   }
@@ -2261,7 +2258,7 @@ export class SessionOrchestrator {
     const [workspace, granted, handoff, knowledgeLookup, preferences, memories] = await Promise.all([
       withPreSubmitSpan("build_request.slack_auth", () =>
         withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () =>
-          session.unpersonalized ? undefined : this.credentials.slack.forTurn(session, run, actor, source))),
+          session.unpersonalized ? undefined : this.credentials.forTurn(session, run, actor, source, secrets))),
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
@@ -2308,7 +2305,6 @@ export class SessionOrchestrator {
       userId: userId ?? "moyai-system", teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
-    if (workspace?.slackToken) secrets.push(workspace.slackToken)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
     // OAuth changes the tool catalog even when the adapter still sees the same "litellm" server.
     const scope = connectorId ? { connectorId, runId: run.id } : manual
@@ -2553,7 +2549,7 @@ export class SessionOrchestrator {
         ...nativeEnv,
       },
     })
-    return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
+    return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: bundle.hasPersonalSecrets }
   }
 
   // Secret-backed QA test services reach only turn requests of enabled,
@@ -2679,6 +2675,7 @@ export class SessionOrchestrator {
     // e.g. an ACP setup timeout surfaced through a runner error event.
     const classified = failed ? classifyTerminalFailure(text) : undefined
     this.recordRunOutcome(store, run, status, failed ? (classified !== "unknown" ? classified : failureReason) : undefined, inAttempt)
+    this.credentials.turnEnded(store, run)
     afterTurn(this.turnHooks, store, run, status, text)
     return queued
   }
@@ -2763,7 +2760,7 @@ export class SessionOrchestrator {
       const settled = (text: string) => text.replace(/&#?\w*$/, "")
       const secrets = recovery?.submitted ? await this.credentials.submittedSecrets(run) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
-      let hasPersonalSecrets = false
+      let hasPersonalSecrets = this.credentials.holdsSealed(run)
       let progressDeadline: number | undefined
       // A resumed turn cannot tell whether the original request carried personal
       // secrets, so it assumes so whenever the principal has any.
