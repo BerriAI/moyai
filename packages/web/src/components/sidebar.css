@@ -104,6 +104,15 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
   font-size: 14px; line-height: 20px; font-weight: 500; letter-spacing: -.01em;
 }
 .sidebar-session-link[aria-current] { font-weight: 500; }
+/* The last picture or video the session showed. It spans both lines, so the row keeps its height, and it steps aside for the row's actions. */
+.sidebar-session-link:has(> .session-proof) { grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--ui-space-4); }
+.session-proof {
+  display: grid; place-items: center; grid-column: 2; grid-row: 1 / span 2; align-self: center;
+  width: var(--ui-control-md); height: var(--ui-control-md); overflow: hidden;
+  border: 1px solid var(--ui-border); border-radius: var(--ui-radius-xs); background: var(--ui-secondary); color: var(--ui-muted);
+}
+.session-proof > img { width: 100%; height: 100%; object-fit: cover; }
+.sidebar-session:is(:hover, :focus-within) .session-proof { display: none; }
 .sidebar-session-heading, .session-byline, .session-state { display: flex; align-items: center; gap: 4px; }
 .session-byline {
   color: var(--ui-muted); gap: 6px; position: relative; white-space: nowrap;

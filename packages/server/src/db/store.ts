@@ -14,6 +14,8 @@ import type { Goal, GoalState } from "../runtime/goals.js"
 import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import {
   SandboxPluginSchema,
+  GeneratedImageName,
+  SharedMediaName,
   slackVisibleText,
   toolActivity,
   type Approval,
@@ -167,6 +169,12 @@ function eventUpdatesActivity(kind: SessionEventKind, payload: Record<string, un
 function sidebarActivity(kind: SessionEventKind, payload: Record<string, unknown>) {
   if (kind === "tool_call") return toolActivity(payload)
   if (kind === "user_message") return null
+}
+
+/** The picture or video a session last showed, which its sidebar row shows small. */
+function sidebarProof(kind: SessionEventKind, payload: Record<string, unknown>) {
+  if (kind === "generated_image" && GeneratedImageName.safeParse(payload.name).success) return `images/${payload.name}`
+  if (kind === "shared_file" && SharedMediaName.safeParse(payload.name).success) return `media/${payload.name}`
 }
 
 // Project only the authored event text. Run prompts can include private thread context.
@@ -1787,14 +1795,16 @@ export class PostgresStore implements Store {
     // The row is locked before it is read, so the label this write replaces is the one it is compared with.
     const doing = sidebarActivity(kind, payload)
     const changed = doing === undefined ? sql`` : sql`, activity = ${doing}, activity_run_id = ${doing === null ? null : runId}`
-    const notify = message ? sql`true`
+    const proof = sidebarProof(kind, payload)
+    const shown = proof ? sql`, proof = ${proof}` : sql``
+    const notify = message || proof ? sql`true`
       : doing === undefined ? sql`false` : sql`(SELECT was FROM next) IS DISTINCT FROM ${doing}::text`
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
       WITH next AS (
         UPDATE sessions s SET latest_event_seq = s.latest_event_seq + 1,
-          ${activity} updated_at = now() ${preview} ${changed}
+          ${activity} updated_at = now() ${preview} ${changed} ${shown}
         FROM (SELECT id, activity FROM sessions WHERE id = ${sessionId} FOR UPDATE) prior
         WHERE s.id = prior.id
         RETURNING s.latest_event_seq, s.user_id, prior.activity AS was
@@ -3372,12 +3382,14 @@ export class MemoryStore implements Store {
     const doing = sidebarActivity(kind, payload)
     const changed = doing !== undefined && doing !== (session.activity ?? null)
     if (doing !== undefined) session.activity = doing
+    const proof = sidebarProof(kind, payload)
+    if (proof) session.proof = proof
     if (message) {
       this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
       session.needsYou = null
       session.nextSteps = null
     }
-    if (message || changed) this.notifyUserSessions(session.userId)
+    if (message || changed || proof) this.notifyUserSessions(session.userId)
     return evt
   }
   async listEvents(sessionId: string, afterSeq = 0, limit?: number, throughSeq?: number): Promise<SessionEvent[]> {

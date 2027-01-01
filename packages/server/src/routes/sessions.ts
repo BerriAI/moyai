@@ -46,6 +46,7 @@ import { GitHubAccessError } from "../github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
 import { keepTalkTurns } from "./talk.js"
+import { sessionThumbnail } from "./session-thumbnail.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -143,7 +144,7 @@ export function registerSessionRoutes(
   async function sharedFields(session: Session): Promise<Partial<Session>> {
     const owner = await findDirectoryUser(store, session.userId)
     return { sharedBy: owner?.name || owner?.email || "a teammate",
-      folderId: null, boardStage: null, needsYou: null, nextSteps: null, activity: null, backlogDraft: null }
+      folderId: null, boardStage: null, needsYou: null, nextSteps: null, activity: null, proof: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
   async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: string[] }> {
@@ -526,6 +527,29 @@ export function registerSessionRoutes(
       .header("cross-origin-resource-policy", "same-origin")
       .header("content-disposition", `inline; filename="${name}"`)
       .send(bytes)
+  })
+
+  // A small still of a picture the session showed, for its sidebar row. The name never changes what it holds,
+  // so a browser keeps it. Videos have no still.
+  app.get<{ Params: { id: string; source: string; name: string } }>("/api/sessions/:id/thumbnails/:source/:name", async (request, reply) => {
+    const { id, source, name } = request.params
+    reply.header("cache-control", "private, no-store")
+    if (request.headers["sec-fetch-site"] === "cross-site") return reply.code(404).send()
+    let bytes: Buffer | undefined
+    if (source === "images" && GeneratedImageName.safeParse(name).success) {
+      bytes = await store.getImage(id, name)
+    } else if (source === "media" && SharedMediaName.safeParse(name).success) {
+      const media = await store.media.get(id, name)
+      const body = media?.mimeType.startsWith("image/") && await store.media.read(id, name, 0, media.size - 1)
+      if (body) bytes = Buffer.concat(await body.toArray())
+    }
+    const thumbnail = bytes && await sessionThumbnail(bytes)
+    if (!thumbnail) return reply.code(404).send()
+    return reply.type("image/webp")
+      .header("cache-control", "private, max-age=86400, immutable")
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .send(thumbnail)
   })
 
   app.route<{ Params: { id: string; name: string } }>({
