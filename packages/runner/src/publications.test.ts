@@ -99,7 +99,8 @@ test("send_file streams workspace images and videos to the run's chat, and leave
     attachedBody = body
     const unlinked = await attach("notes.md")
     assert.match(unlinked, /^Attached in the Moyai web chat only, in this session's side panel\. It was not posted to Slack/)
-    assert.doesNotMatch(unlinked, /javascript|Link:/)
+    assert.doesNotMatch(unlinked, /javascript|Link:|the link/)
+    assert.match(unlinked, /no Slack file tool is available on this turn, so tell them to open this session in the Moyai web app\. Never tell them it is attached there\.$/)
   }
   const shown = await call({ path: "chart.png", text: "Weekly signups" })
   assert.equal(shown.isError, false, JSON.stringify(shown))

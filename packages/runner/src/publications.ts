@@ -43,8 +43,8 @@ export const attachedInWebChat = (url: string | undefined, slackFiles: boolean) 
   url ? "Include this link in your reply wherever you mention the file, so the reader can open it." : "Say where it is when you mention the file.",
   slackFiles
     ? "If the person you are answering reads in Slack, also upload the file there with send_file."
-    : "If the person you are answering reads in Slack, the file did not reach them and no Slack file tool is available on this turn, so the link is how they open it.",
-  "Never say a file is attached without the link or a send_file result that confirms it was posted.",
+    : `If the person you are answering reads in Slack, the file did not reach them and no Slack file tool is available on this turn, so ${url ? "the link is how they open it" : "tell them to open this session in the Moyai web app"}.`,
+  url ? "Never say a file is attached without the link or a send_file result that confirms it was posted." : "Never tell them it is attached there.",
 ].join(" ")
 export const shownInWebChat = (kind: SharedMediaKind) =>
   `Shown inline in the Moyai web chat only, as ${kind === "video" ? "a video" : "an image"}. ${webChatOnly}`
