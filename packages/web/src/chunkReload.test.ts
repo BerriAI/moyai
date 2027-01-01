@@ -241,3 +241,18 @@ test("a chunk is fetched once however often it is asked for, and a failed fetch 
   assert.equal(fetches, 2)
   assert.equal(isChunkLoadError(asked), true, "so the error boundary reloads once, as for any missing chunk")
 })
+
+test("a render that waits for its chunk suspends until it arrives and gets the error of a failed fetch", async () => {
+  const thrown = (run: () => void) => { try { run() } catch (error) { return error } }
+  const Section = lazyChunk(async () => () => createElement("h1", null, "Harnesses"))
+  const waiting = thrown(Section.suspend)
+  assert.equal(typeof (waiting as Promise<unknown>)?.then, "function", "React suspends on a thrown promise")
+  await Section.load()
+  assert.equal(thrown(Section.suspend), undefined, "nothing to wait for once the chunk is here")
+
+  const failure = new TypeError("Failed to fetch dynamically imported module: https://x/assets/HarnessSettings-12345678.js")
+  const Broken = lazyChunk(async () => { throw failure })
+  await Broken.load().catch(() => {})
+  // Throwing the rejected promise again would keep the loading line up and never reach the error boundary.
+  assert.equal(thrown(Broken.suspend), failure)
+})
