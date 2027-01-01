@@ -192,7 +192,8 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
   // On a phone the menu scrolls as a whole and keeps its own place. A search is another list.
   const botsScroll = useSidebarScroll(phone || term ? undefined : "bots")
   const searching = Boolean(term)
-  React.useEffect(() => {
+  // Before the browser paints and reports the shorter list's scroll, so the menu is no longer following by then.
+  React.useLayoutEffect(() => {
     onSearching?.(searching)
     return () => onSearching?.(false)
   }, [searching, onSearching])

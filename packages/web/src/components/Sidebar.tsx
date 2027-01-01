@@ -245,8 +245,11 @@ export function Sidebar({
   const [wasOpen, setWasOpen] = React.useState(mobileOpen)
   // Running work can be pinned or in a closed project, so its link lists just those sessions.
   const [onlyWorking, setOnlyWorking] = React.useState(false)
+  // An opening that asks for a group goes to that group and not to the place the menu was left at.
+  const [atGroup, setAtGroup] = React.useState(false)
   if (mobileOpen !== wasOpen) {
     setWasOpen(mobileOpen)
+    setAtGroup(mobileOpen && Boolean(mobileGroup))
     setOnlyWorking(mobileOpen && mobileGroup === "Working")
     if (mobileOpen && mobileGroup) { setSearch(""); filter?.onClear() }
   }
@@ -295,7 +298,9 @@ export function Sidebar({
   // On a phone the whole menu scrolls as one. It comes back where it was left, unless this opening asks for a group.
   // Search results (sessions or bots) and the running-only list are other lists, so they neither move that place nor start from it.
   const [botSearching, setBotSearching] = React.useState(false)
-  const rememberMobileScroll = useSidebarScroll(term || onlyWorking || botSearching ? undefined : botChat ? "menu:bots" : "menu", !mobileGroup)
+  // The group has been shown by the time a search starts, so clearing that search returns to where the menu was before it.
+  if (atGroup && (term || botSearching)) setAtGroup(false)
+  const rememberMobileScroll = useSidebarScroll(term || onlyWorking || botSearching ? undefined : botChat ? "menu:bots" : "menu", !atGroup)
   const mobileScrollRef = React.useCallback((node: HTMLDivElement | null) => {
     mobileScroll.current = node
     const forget = rememberMobileScroll(node)
