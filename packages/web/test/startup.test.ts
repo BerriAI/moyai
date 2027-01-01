@@ -429,6 +429,21 @@ test("an overtaken list refresh waits for the newer request before it decides to
   assert.equal(await sessionListBehind(3, { applied: { current: 3 }, out: { current: new Promise(() => {}) } }), false)
 })
 
+test("a newer list request that never answers does not keep an overtaken refresh from retrying", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  // The newer request is stuck on a dead connection: no answer and no error will ever come.
+  const list = { applied: { current: 3 }, out: { current: new Promise<unknown>(() => {}) } }
+  let behind: boolean | undefined
+  void sessionListBehind(4, list).then(value => { behind = value })
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(29_999)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(behind, undefined)
+  t.mock.timers.tick(1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(behind, true, "the retry is due once the wait is over")
+})
+
 function heldList(ids: string[], generation = 3) {
   return {
     issued: { current: generation }, applied: { current: generation },
