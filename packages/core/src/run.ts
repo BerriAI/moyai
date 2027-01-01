@@ -83,9 +83,14 @@ export async function* runTurn(harness: HarnessDefinition, options: RunOptions, 
 
   const exited = new Promise<never>((_, reject) => {
     child.once("error", error => reject(new Error(`Could not start harness '${harness.id}': ${error.message}`)))
-    child.once("close", code => reject(new Error(
-      `Harness '${harness.id}' exited with code ${code} before the turn finished${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
-    )))
+    child.once("exit", (code, killedBy) => {
+      const fail = () => reject(new Error(
+        `Harness '${harness.id}' exited with code ${code ?? killedBy} before the turn finished${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
+      ))
+      // Output can trail the exit, so wait for the pipes, but not for long: a worker it left behind can hold them open.
+      child.once("close", fail)
+      setTimeout(fail, EXIT_GRACE_MS).unref()
+    })
   })
 
   const connection = client({ name: "moyai-core" })
