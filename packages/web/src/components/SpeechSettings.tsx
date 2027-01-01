@@ -1,7 +1,6 @@
 import React from "react"
-import { Button } from "@/components/ui/button"
 import { api, type SpeechSettingsView } from "../v2-api"
-import { ErrorNotice, Field, PanelHeader, errorMessage } from "./ManagementUI"
+import { ErrorNotice, PanelHeader, SaveButton, SettingRow, SettingsGroup, errorMessage } from "./ManagementUI"
 
 /** Which gateway models voice and dictation use. Blank means the one Moyai finds on the gateway, so most deployments never open this. */
 export function SpeechSettings({ revision, onSaved }: {
@@ -71,21 +70,20 @@ export function SpeechSettings({ revision, onSaved }: {
       description="People can talk with a session and dictate messages when your AI gateway serves a realtime model and a speech-to-text model. Moyai finds them on its own. Name a model here only to use a different one." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading voice settings…</p>}
-    {data && <form className="settings-card" onSubmit={save}>
-      <div className="settings-form-grid">
-        <Field label="Voice model" hint={hint(data.found.talk, "openai/gpt-realtime")}>
-          <input className="management-input" value={draft.talkModel ?? data.talkModel ?? ""} disabled={busy} maxLength={512}
-            placeholder={data.found.talk ?? "openai/gpt-realtime"} onChange={event => update({ talkModel: event.target.value })} />
-        </Field>
-        <Field label="Dictation model" hint={hint(data.found.dictation, "openai/gpt-4o-mini-transcribe")}>
-          <input className="management-input" value={draft.dictationModel ?? data.dictationModel ?? ""} disabled={busy} maxLength={512}
-            placeholder={data.found.dictation ?? "openai/gpt-4o-mini-transcribe"} onChange={event => update({ dictationModel: event.target.value })} />
-        </Field>
-      </div>
-      <footer className="settings-card-footer">
-        {saved && <span className="management-muted" role="status">Voice settings saved.</span>}
-        <Button type="submit" disabled={busy}>{busy ? "Saving…" : "Save voice settings"}</Button>
-      </footer>
+    {data && <form onSubmit={save}>
+      <SettingsGroup footer={<>
+        <span className="management-muted" role="status">{saved ? "Voice settings saved." : ""}</span>
+        <SaveButton dirty={Object.keys(draft).length > 0} busy={busy} />
+      </>}>
+        <SettingRow label="Voice model" description={hint(data.found.talk, "openai/gpt-realtime")}>
+          {ids => <input {...ids} className="management-input" value={draft.talkModel ?? data.talkModel ?? ""} disabled={busy} maxLength={512}
+            placeholder={data.found.talk ?? "openai/gpt-realtime"} onChange={event => update({ talkModel: event.target.value })} />}
+        </SettingRow>
+        <SettingRow label="Dictation model" description={hint(data.found.dictation, "openai/gpt-4o-mini-transcribe")}>
+          {ids => <input {...ids} className="management-input" value={draft.dictationModel ?? data.dictationModel ?? ""} disabled={busy} maxLength={512}
+            placeholder={data.found.dictation ?? "openai/gpt-4o-mini-transcribe"} onChange={event => update({ dictationModel: event.target.value })} />}
+        </SettingRow>
+      </SettingsGroup>
     </form>}
   </section>
 }

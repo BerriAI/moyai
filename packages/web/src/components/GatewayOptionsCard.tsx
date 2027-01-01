@@ -2,7 +2,7 @@ import React from "react"
 import type { GatewayOptionsInput, GatewayOptionsView } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { ErrorNotice, Field, errorMessage, useLoad } from "./ManagementUI"
+import { ErrorNotice, PanelHeader, SaveButton, SettingRow, SettingSwitch, SettingsGroup, errorMessage, useLoad } from "./ManagementUI"
 
 export function GatewayOptionsCard({ showLoginRegistration = true }: { showLoginRegistration?: boolean } = {}) {
   const { data: options, setData, error } = useLoad<GatewayOptionsView>(api.gatewayOptions)
@@ -81,68 +81,42 @@ function GatewayOptionsForm({ options, showLoginRegistration, saved, onEdit, onC
     }
   }
 
-  return <form className="management-form" onSubmit={save}>
+  const dirty = adminMcpEnabled !== options.adminMcpEnabled || requestTagsEnabled !== options.requestTagsEnabled
+    || extraTagsText !== options.extraRequestTags.join(", ") || Boolean(loginRegistration.trim()) || clearRegistration
+
+  return <form className="settings-section" onSubmit={save}>
+    <PanelHeader as="h2" title={showLoginRegistration ? "LiteLLM Admin MCP, request tags and login registration" : "LiteLLM Admin MCP and request tags"} />
     {formError && <ErrorNotice>{formError}</ErrorNotice>}
-    <div className="settings-card">
-      <div className="settings-card-body">
-        <h3 className="settings-card-title">LiteLLM Admin MCP</h3>
-        <label className="management-check">
-          <input type="checkbox" checked={adminMcpEnabled} aria-describedby="admin-mcp-help"
-            onChange={e => { onEdit(); setAdminMcpEnabled(e.target.checked) }} />
-          Enable gateway management tools
-        </label>
-        <p className="management-muted" id="admin-mcp-help">
-          Starting next turn, users can manage models, keys and connectors in their own chats using their gateway permissions.
-          Requires <code>/admin/mcp</code> on LiteLLM. Bots and automations are excluded.
-        </p>
-      </div>
-    </div>
-    <div className="settings-card">
-      <div className="settings-card-body">
-        <h3 className="settings-card-title">{showLoginRegistration ? "Request tags & login registration" : "Request tags"}</h3>
-        <label className="management-check">
-          <input type="checkbox" checked={requestTagsEnabled}
-            onChange={e => { onEdit(); setRequestTagsEnabled(e.target.checked) }} />
-          Send Moyai request tags (<code>x-litellm-tags</code>) to LiteLLM Gateway
-        </label>
-        <Field label="Extra request tags (comma-separated)">
-          <input className="management-input" value={extraTagsText} placeholder="team:platform, env:prod"
-            onChange={e => { onEdit(); setExtraTagsText(e.target.value) }} />
-        </Field>
-        {showLoginRegistration && (
-          <>
-            <Field label="Static LiteLLM login registration JSON (optional, encrypted at rest)">
-              {options.hasLoginRegistration && !clearRegistration && (
-                <p className="management-muted">
-                  Saved registration
-                  {options.loginRegistrationSummary
-                    ? `: issuer ${options.loginRegistrationSummary.issuer} (client ${options.loginRegistrationSummary.clientId})`
-                    : " is active."}
-                </p>
-              )}
-              <textarea className="management-input" rows={4} value={loginRegistration}
-                placeholder={options.hasLoginRegistration ? "Leave blank to keep saved registration, or paste new JSON to replace…" : '{"gateway":"...","issuer":"...","authorize":"...","client_id":"...","callback":"..."}'}
-                onChange={e => { onEdit(); setClearRegistration(false); setLoginRegistration(e.target.value) }} />
-            </Field>
-            {options.hasLoginRegistration && (
-              <label className="management-check">
-                <input type="checkbox" checked={clearRegistration}
-                  onChange={e => { onEdit(); setClearRegistration(e.target.checked) }} />
-                Clear saved static login registration (fall back to dynamic discovery)
-              </label>
-            )}
-          </>
-        )}
-      </div>
-    </div>
-    <div className="management-actions">
-      <Button type="submit" disabled={busy}>Save gateway options</Button>
-      {options.updatedAt && (
-        <Button type="button" variant="outline" disabled={busy} onClick={() => void reset()}>
-          Reset to defaults
-        </Button>
-      )}
+    <SettingsGroup footer={<>
       <span role="status" className="management-muted">{saved}</span>
-    </div>
+      {options.updatedAt && <Button type="button" variant="ghost" disabled={busy} onClick={() => void reset()}>Reset to defaults</Button>}
+      <SaveButton dirty={dirty} busy={busy} />
+    </>}>
+      <SettingRow label="Enable gateway management tools"
+        description={<>Starting next turn, users can manage models, keys and connectors in their own chats using their gateway permissions.
+          Requires <code>/admin/mcp</code> on LiteLLM. Bots and automations are excluded.</>}>
+        {ids => <SettingSwitch {...ids} checked={adminMcpEnabled} onCheckedChange={on => { onEdit(); setAdminMcpEnabled(on) }} />}
+      </SettingRow>
+      <SettingRow label={<>Send Moyai request tags (<code>x-litellm-tags</code>) to LiteLLM Gateway</>}>
+        {ids => <SettingSwitch {...ids} checked={requestTagsEnabled} onCheckedChange={on => { onEdit(); setRequestTagsEnabled(on) }} />}
+      </SettingRow>
+      <SettingRow stacked label="Extra request tags (comma-separated)">
+        {ids => <input {...ids} className="management-input" value={extraTagsText} placeholder="team:platform, env:prod"
+          onChange={e => { onEdit(); setExtraTagsText(e.target.value) }} />}
+      </SettingRow>
+      {showLoginRegistration && <SettingRow stacked label="Static LiteLLM login registration JSON (optional, encrypted at rest)"
+        description={options.hasLoginRegistration && !clearRegistration
+          ? `Saved registration${options.loginRegistrationSummary
+            ? `: issuer ${options.loginRegistrationSummary.issuer} (client ${options.loginRegistrationSummary.clientId})`
+            : " is active."}`
+          : undefined}>
+        {ids => <textarea {...ids} className="management-input" rows={4} value={loginRegistration}
+          placeholder={options.hasLoginRegistration ? "Leave blank to keep saved registration, or paste new JSON to replace…" : '{"gateway":"...","issuer":"...","authorize":"...","client_id":"...","callback":"..."}'}
+          onChange={e => { onEdit(); setClearRegistration(false); setLoginRegistration(e.target.value) }} />}
+      </SettingRow>}
+      {showLoginRegistration && options.hasLoginRegistration && <SettingRow label="Clear saved static login registration" description="Fall back to dynamic discovery.">
+        {ids => <SettingSwitch {...ids} checked={clearRegistration} onCheckedChange={on => { onEdit(); setClearRegistration(on) }} />}
+      </SettingRow>}
+    </SettingsGroup>
   </form>
 }

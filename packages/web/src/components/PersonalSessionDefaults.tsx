@@ -6,7 +6,7 @@ import { modelAfterHarnessChange, modelLabel, selectDraftDefaults, suggestedMode
 import { EffortSelect } from "./EffortSelect"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { HarnessLogo } from "./HarnessLogo"
-import { ErrorNotice, Field, PanelHeader, errorMessage } from "./ManagementUI"
+import { ErrorNotice, Field, PanelHeader, SettingsGroup, errorMessage } from "./ManagementUI"
 import { ModelLogo } from "./ModelLogo"
 import { SearchSelect } from "./SearchSelect"
 
@@ -84,11 +84,12 @@ export function PersonalSessionDefaults({
     ...offered.filter(model => !suggested.includes(model)).map(({ id }) => ({ value: id, label: modelLabel(id), icon: <ModelLogo modelId={id} />, group: "All models" })),
   ]
 
-  return <section className="settings-section-group">
+  return <section className="settings-section">
     <PanelHeader as="h2" title="Default for new sessions"
       description="Used on the web and in Slack, with the reasoning effort you pick for the model. Saves as soon as you pick. Picks in the composer don’t change it." />
     {error && <ErrorNotice>{error}</ErrorNotice>}
-    {pair && <div className="session-pickers">
+    <SettingsGroup>
+    {pair && <div className="setting-row session-pickers">
       <Field label="Harness">
         <SearchSelect label="Harness" value={pair.harnessId}
           options={harnesses.map(({ id, name }) => ({ value: id, label: name, icon: <HarnessLogo harnessId={id} size={15} /> }))}
@@ -104,7 +105,7 @@ export function PersonalSessionDefaults({
       </Field>
       {pair.modelId && <EffortSelect modelId={pair.modelId} value={effort ?? null} onChange={value => chooseEffort(value ?? undefined)} />}
     </div>}
-    {presets.length > 0 && <div className="preset-list" role="group" aria-label="Use a preset">
+    {presets.length > 0 && <div className="setting-row preset-list" role="group" aria-label="Use a preset">
       <span className="management-muted">Or use a preset</span>
       {presets.map(([name, { harnessId, modelId }]) => {
         const selected = current?.kind === "profile" && current.id === name
@@ -120,7 +121,7 @@ export function PersonalSessionDefaults({
         </button>
       })}
     </div>}
-    <div className="session-default-status">
+    <div className="setting-row session-default-status">
       <span role="status" className="management-muted">
         {problem || (pending ? "Saving…"
           : current && !personal ? "Your saved default isn’t available, so new sessions use the workspace default."
@@ -132,5 +133,6 @@ export function PersonalSessionDefaults({
       {undo && !pending && <button type="button" onClick={() => void choose(undo.choice)}>Undo</button>}
       {current && !pending && <button type="button" onClick={() => void choose(null)}>Use workspace default</button>}
     </div>
+    </SettingsGroup>
   </section>
 }

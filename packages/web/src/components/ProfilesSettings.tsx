@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { api, type ModelItem } from "../v2-api"
 import { modelAfterHarnessChange, modelLabel } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import { ErrorNotice, Field, ManagementDialog, SettingRow, SettingsEmpty, SettingsGroup, errorMessage } from "./ManagementUI"
 import { ModelLogo } from "./ModelLogo"
 import { SearchSelect } from "./SearchSelect"
 
@@ -43,23 +43,18 @@ export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harn
     {loadError && <><ErrorNotice>{loadError}</ErrorNotice><Button variant="outline" onClick={onRetry}>Retry</Button></>}
     {!profiles && !loadError && <p role="status">Loading presets…</p>}
     {profiles && <>
-      <p className="management-muted">{entries.length} {entries.length === 1 ? "preset" : "presets"}</p>
-      {entries.length === 0 ? <EmptyState title="No presets yet" description="Create a preset to reuse your favorite harness and model." /> :
-        <div className="settings-card">
-          <table className="settings-table">
-            <thead><tr><th>Name</th><th>Harness</th><th>Model</th><th>Actions</th></tr></thead>
-            <tbody>{entries.map(([name, profile]) => <tr key={name}>
-              <td><strong>{name}</strong></td>
-              <td><div className="settings-person"><HarnessLogo harnessId={profile.harnessId} size={15} />
-                {harnesses.find(harness => harness.id === profile.harnessId)?.name ?? profile.harnessId}</div></td>
-              <td className="settings-muted-cell">{modelLabel(profile.modelId)}</td>
-              <td><Button variant="ghost" size="sm" aria-label={`Edit ${name}`} disabled={busy}
-                onClick={() => { setError(""); setEditing(name) }}>Edit</Button>
-              <Button variant="ghost" size="sm" aria-label={`Delete ${name}`} disabled={busy}
-                onClick={() => { setError(""); setDeleting(name) }}>Delete</Button></td>
-            </tr>)}</tbody>
-          </table>
-        </div>}
+      {entries.length > 0 && <p className="management-muted">{entries.length} {entries.length === 1 ? "preset" : "presets"}</p>}
+      <SettingsGroup>
+        {entries.length === 0 && <SettingsEmpty>No presets yet. Create a preset to reuse your favorite harness and model.</SettingsEmpty>}
+        {entries.map(([name, profile]) => <SettingRow key={name} label={name}
+          description={<span className="preset-row-detail"><HarnessLogo harnessId={profile.harnessId} size={13} />
+            {harnesses.find(harness => harness.id === profile.harnessId)?.name ?? profile.harnessId} · {modelLabel(profile.modelId)}</span>}>
+          <Button variant="ghost" size="sm" aria-label={`Edit ${name}`} disabled={busy}
+            onClick={() => { setError(""); setEditing(name) }}>Edit</Button>
+          <Button variant="ghost" size="sm" aria-label={`Delete ${name}`} disabled={busy}
+            onClick={() => { setError(""); setDeleting(name) }}>Delete</Button>
+        </SettingRow>)}
+      </SettingsGroup>
     </>}
     {editing !== null && <ProfileEditor name={editing} profile={editing ? profiles?.[editing] : undefined}
       profiles={profiles ?? {}} harnesses={harnesses} models={models} modelsError={modelsError} busy={busy} error={error}

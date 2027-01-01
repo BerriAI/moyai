@@ -1,5 +1,5 @@
 import React from "react"
-import { Dialog } from "radix-ui"
+import { Dialog, Switch } from "radix-ui"
 import { AlertCircle, Check, ChevronDown, Copy, Search, X, type LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import "./management.css"
@@ -59,6 +59,47 @@ export function EmptyState({ icon: Icon, title, description, children }: {
   icon?: LucideIcon; title: string; description: string; children?: React.ReactNode;
 }) {
   return <div className="management-empty">{Icon && <Icon size={23} aria-hidden />}<h3>{title}</h3><p>{description}</p>{children}</div>
+}
+
+/** The hairline box that holds a section's rows. The footer is where Save goes. */
+export function SettingsGroup({ children, footer }: { children: React.ReactNode; footer?: React.ReactNode }) {
+  return <div className="settings-group">{children}{footer && <footer className="settings-group-footer">{footer}</footer>}</div>
+}
+
+/**
+ * One setting: label and description on the left, one control on the right. Pass `stacked` when the control needs
+ * the full width, or `wide` for a select whose values are long. Give the children as a function to receive the id that ties the control to its label.
+ */
+export function SettingRow({ label, description, stacked = false, wide = false, children }: {
+  label: React.ReactNode; description?: React.ReactNode; stacked?: boolean;
+  /** A 320px select, for values as long as a model name. */
+  wide?: boolean;
+  children?: React.ReactNode | ((ids: { id: string; "aria-describedby"?: string }) => React.ReactNode);
+}) {
+  const id = React.useId()
+  const hint = description ? `${id}-hint` : undefined
+  const labelled = typeof children === "function"
+  return <div className={stacked ? "setting-row setting-row-stacked" : wide ? "setting-row setting-row-wide" : "setting-row"}>
+    <div className="setting-row-copy">
+      {labelled ? <label htmlFor={id}>{label}</label> : <span className="setting-row-label">{label}</span>}
+      {description && <p id={hint}>{description}</p>}
+    </div>
+    {children !== undefined && <div className="setting-row-control">{labelled ? children({ id, "aria-describedby": hint }) : children}</div>}
+  </div>
+}
+
+export function SettingSwitch(props: React.ComponentProps<typeof Switch.Root>) {
+  return <Switch.Root className="settings-switch" {...props}><Switch.Thumb /></Switch.Root>
+}
+
+/** The one Save button: filled when there is something to save, quiet when there is not. */
+export function SaveButton({ dirty = true, busy = false, disabled = false }: { dirty?: boolean; busy?: boolean; disabled?: boolean }) {
+  return <Button type="submit" variant={dirty ? "default" : "secondary"} disabled={busy || disabled}>{busy ? "Saving…" : "Save"}</Button>
+}
+
+/** An empty list inside a form: one muted sentence and, if there is one, the action. */
+export function SettingsEmpty({ children, action }: { children: React.ReactNode; action?: React.ReactNode }) {
+  return <div className="settings-empty"><p>{children}</p>{action}</div>
 }
 
 export function ErrorNotice({ children }: { children: React.ReactNode }) {

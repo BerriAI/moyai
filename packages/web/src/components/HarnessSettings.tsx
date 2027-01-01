@@ -27,12 +27,12 @@ export function HarnessSettings({ directory, defaults, onChanged }: {
   defaults: React.ReactNode
   onChanged: () => Promise<void>
 }) {
-  return <section className="settings-section">
+  return <>
     <PanelHeader title="Coding harnesses"
       description="Choose what new sessions start with, which harnesses people can use, and how tool approvals behave." />
     {defaults}
     {directory && <HarnessDirectoryControls onChanged={onChanged} />}
-  </section>
+  </>
 }
 
 function HarnessDirectoryControls({ onChanged }: { onChanged: () => Promise<void> }) {

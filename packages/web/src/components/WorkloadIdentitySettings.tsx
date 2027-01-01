@@ -1,5 +1,5 @@
 import React from "react"
-import { Cloud, Plus } from "lucide-react"
+import { Plus } from "lucide-react"
 import {
   AWS_ROLE_ARN_PATTERN, DEFAULT_WORKLOAD_SUBJECT_KEYS, WORKLOAD_SUBJECT_KEYS, WORKLOAD_TARGET_PROVIDERS,
   type WorkloadIdentitySettingsInput, type WorkloadIdentitySettingsView, type WorkloadIdentityTarget,
@@ -7,7 +7,7 @@ import {
 } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
+import { CopyValue, ErrorNotice, Field, ManagementDialog, PanelHeader, SettingRow, SettingSwitch, SettingsEmpty, SettingsGroup, errorMessage } from "./ManagementUI"
 
 type TargetInput = WorkloadIdentitySettingsInput["targets"][number]
 
@@ -70,48 +70,30 @@ export function WorkloadIdentitySettings() {
     {!settings && !error && <p role="status">Loading cloud access settings…</p>}
     {settings && <>
       {!dialog && actionError && <ErrorNotice>{actionError}</ErrorNotice>}
-      <div className="settings-card">
-        <div className="settings-card-body">
-          <label className="management-check">
-            <input type="checkbox" checked={settings.enabled} disabled={busy || Boolean(settings.requirement)}
-              aria-label="Enable workload identity"
-              onChange={event => void save({ enabled: event.target.checked },
-                event.target.checked ? "Workload identity enabled." : "Workload identity disabled. Capabilities already in sandboxes stop working within seconds.")} />
-            Enable workload identity
-          </label>
-          <p className="management-muted">
-            Moyai acts as an OIDC issuer: each active turn can mint identity tokens that AWS STS, Google Cloud,
-            Vault, or your own APIs verify against this deployment’s public JWKS and exchange for temporary credentials.
-          </p>
-          {settings.requirement && <ErrorNotice>{settings.requirement}</ErrorNotice>}
-          {!settings.requirement && <>
-            <CopyValue label="Issuer" value={settings.issuer} />
-            <CopyValue label="JWKS URL" value={settings.jwksUrl} />
-          </>}
-        </div>
-      </div>
-      <PanelHeader as="h3" title="Targets"
+      <SettingsGroup>
+        <SettingRow label="Enable workload identity"
+          description="Moyai acts as an OIDC issuer: each active turn can mint identity tokens that AWS STS, Google Cloud, Vault, or your own APIs verify against this deployment’s public JWKS and exchange for temporary credentials.">
+          {ids => <SettingSwitch {...ids} checked={settings.enabled} disabled={busy || Boolean(settings.requirement)}
+            onCheckedChange={on => void save({ enabled: on },
+              on ? "Workload identity enabled." : "Workload identity disabled. Capabilities already in sandboxes stop working within seconds.")} />}
+        </SettingRow>
+        {settings.requirement && <div className="setting-row"><ErrorNotice>{settings.requirement}</ErrorNotice></div>}
+        {!settings.requirement && <div className="setting-row setting-row-stacked"><CopyValue label="Issuer" value={settings.issuer} /></div>}
+        {!settings.requirement && <div className="setting-row setting-row-stacked"><CopyValue label="JWKS URL" value={settings.jwksUrl} /></div>}
+      </SettingsGroup>
+      <PanelHeader as="h2" title="Targets"
         description="The roles and audiences sessions may assume. Every session is told its targets at the start of each turn and uses the moyai-oidc CLI to mint credentials.">
         <Button disabled={busy || Boolean(settings.requirement)} onClick={() => { setActionError(""); setDialog({}) }}>
           <Plus size={14} /> Add target
         </Button>
       </PanelHeader>
-      {!settings.targets.length && <EmptyState icon={Cloud} title="No cloud targets yet"
-        description="Add an AWS IAM role or an OIDC audience. Sessions only learn about targets after you add them here." />}
-      {settings.targets.length > 0 && <div className="settings-card">
-        <table className="settings-table">
-          <thead><tr><th>Name</th><th>Provider</th><th>Access</th><th>Team</th><th><span className="sr-only">Actions</span></th></tr></thead>
-          <tbody>{settings.targets.map(target => <tr key={target.id}>
-            <td><div className="settings-person"><span><strong>{target.name}</strong>{target.notes && <small>{target.notes}</small>}</span></div></td>
-            <td>{PROVIDER_LABEL[target.provider]}</td>
-            <td className="settings-mono-cell">{targetDetail(target)}</td>
-            <td className="settings-muted-cell">{target.teamId || "All teams"}</td>
-            <td className="settings-actions-cell">
-              <Button variant="outline" size="sm" disabled={busy} onClick={() => { setActionError(""); setDialog({ target }) }}>Edit</Button>
-            </td>
-          </tr>)}</tbody>
-        </table>
-      </div>}
+      <SettingsGroup>
+        {!settings.targets.length && <SettingsEmpty>No cloud targets yet. Add an AWS IAM role or an OIDC audience. Sessions only learn about targets after you add them here.</SettingsEmpty>}
+        {settings.targets.map(target => <SettingRow key={target.id} label={target.name}
+          description={<>{PROVIDER_LABEL[target.provider]} · <code>{targetDetail(target)}</code> · {target.teamId || "All teams"}{target.notes && <><br />{target.notes}</>}</>}>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => { setActionError(""); setDialog({ target }) }}>Edit</Button>
+        </SettingRow>)}
+      </SettingsGroup>
       <span role="status" className="management-muted">{saved}</span>
       {dialog && <TargetDialog settings={settings} target={dialog.target} busy={busy} error={actionError}
         onClose={() => { if (!busy) { setDialog(null); setActionError("") } }}

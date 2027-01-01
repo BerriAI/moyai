@@ -1,7 +1,6 @@
 import React from "react"
-import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { ErrorNotice, Field, PanelHeader, errorMessage, useLoad } from "./ManagementUI"
+import { ErrorNotice, PanelHeader, SaveButton, SettingRow, SettingSwitch, SettingsGroup, errorMessage, useLoad } from "./ManagementUI"
 
 export function PostHogSettings() {
   const { data, setData, error } = useLoad(api.postHogSettings)
@@ -44,32 +43,29 @@ export function PostHogSettings() {
       description="When someone uses !flag in a web session or Slack thread, Moyai sends their comment, user and session identifiers, harness and model to your PostHog project. It does not send the session transcript or store feedback reports." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading PostHog settings…</p>}
-    {data && <form className="settings-card" onSubmit={save}>
-      <label className="management-check">
-        <input type="checkbox" checked={enabled} disabled={busy}
-          onChange={event => { update({ enabled: event.target.checked }); setRemoveKey(false) }} />
-        Send session feedback to PostHog
-      </label>
-      <div className="settings-form-grid">
-        <Field label="PostHog host" hint="Use your project's HTTPS ingestion host.">
-          <input className="management-input" type="url" value={draft.host ?? data.host} required disabled={busy}
-            maxLength={2048} onChange={event => update({ host: event.target.value })} />
-        </Field>
-        <Field label="Project API key" hint={data.hasProjectKey ? "A key is saved. Leave blank to keep it." : "Use the project key, not a personal API key."}>
-          <input className="management-input" type="password" autoComplete="new-password" value={draft.key ?? ""}
+    {data && <form onSubmit={save}>
+      <SettingsGroup footer={<>
+        <span className="management-muted" role="status">{saved ? "PostHog settings saved." : ""}</span>
+        <SaveButton dirty={removeKey || Object.keys(draft).length > 0} busy={busy} />
+      </>}>
+        <SettingRow label="Send session feedback to PostHog">
+          {ids => <SettingSwitch {...ids} checked={enabled} disabled={busy}
+            onCheckedChange={on => { update({ enabled: on }); setRemoveKey(false) }} />}
+        </SettingRow>
+        <SettingRow stacked label="PostHog host" description="Use your project's HTTPS ingestion host.">
+          {ids => <input {...ids} className="management-input" type="url" value={draft.host ?? data.host} required disabled={busy}
+            maxLength={2048} onChange={event => update({ host: event.target.value })} />}
+        </SettingRow>
+        <SettingRow label="Project API key" description={data.hasProjectKey ? "A key is saved. Leave blank to keep it." : "Use the project key, not a personal API key."}>
+          {ids => <input {...ids} className="management-input" type="password" autoComplete="new-password" value={draft.key ?? ""}
             required={enabled && !data.hasProjectKey} disabled={busy || removeKey} maxLength={512}
-            onChange={event => update({ key: event.target.value })} />
-        </Field>
-      </div>
-      {!enabled && data.hasProjectKey && <label className="management-check">
-        <input type="checkbox" checked={removeKey} disabled={busy}
-          onChange={event => { setRemoveKey(event.target.checked); setSaved(false) }} />
-        Remove saved project key
-      </label>}
-      <footer className="settings-card-footer">
-        {saved && <span className="management-muted" role="status">PostHog settings saved.</span>}
-        <Button type="submit" disabled={busy}>{busy ? "Saving…" : "Save PostHog settings"}</Button>
-      </footer>
+            onChange={event => update({ key: event.target.value })} />}
+        </SettingRow>
+        {!enabled && data.hasProjectKey && <SettingRow label="Remove saved project key">
+          {ids => <SettingSwitch {...ids} checked={removeKey} disabled={busy}
+            onCheckedChange={on => { setRemoveKey(on); setSaved(false) }} />}
+        </SettingRow>}
+      </SettingsGroup>
     </form>}
   </section>
 }

@@ -2,7 +2,7 @@ import React from "react"
 import type { A2AGatewayOptionsInput, A2AGatewayOptionsView } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { ErrorNotice, Field, errorMessage, useLoad } from "./ManagementUI"
+import { ErrorNotice, PanelHeader, SaveButton, SettingRow, SettingSwitch, SettingsGroup, errorMessage, useLoad } from "./ManagementUI"
 
 export function A2AGatewayCard() {
   const { data: options, setData, error } = useLoad<A2AGatewayOptionsView>(api.a2aGatewayOptions)
@@ -60,33 +60,24 @@ function A2AGatewayForm({ options, saved, onEdit, onChange }: {
     }
   }
 
-  return <form className="management-form" onSubmit={save}>
+  const dirty = enabled !== options.enabled || agentTemplate !== options.agentTemplate
+
+  return <form className="settings-section" onSubmit={save}>
+    <PanelHeader as="h2" title="Bot-to-bot A2A gateway" />
     {formError && <ErrorNotice>{formError}</ErrorNotice>}
-    <div className="settings-card">
-      <div className="settings-card-body">
-        <h3 className="settings-card-title">Bot-to-bot A2A gateway</h3>
-        <label className="management-check">
-          <input type="checkbox" checked={enabled} onChange={e => { onEdit(); setEnabled(e.target.checked) }} />
-          Route bot-to-bot delegation through the AI Gateway
-        </label>
-        <p className="management-muted">
-          When on, Moyai registers enabled bots except incognito bots if the gateway allows it.
-          Delegation requires the caller’s own gateway access. When off, bots delegate directly.
-        </p>
-        {enabled && <Field label="Agent name template ({botId} is replaced with the target bot id)">
-          <input className="management-input" value={agentTemplate} placeholder="moyai-{botId}"
-            onChange={e => { onEdit(); setAgentTemplate(e.target.value) }} />
-        </Field>}
-      </div>
-    </div>
-    <div className="management-actions">
-      <Button type="submit" disabled={busy}>Save A2A gateway</Button>
-      {options.updatedAt && (
-        <Button type="button" variant="outline" disabled={busy} onClick={() => void reset()}>
-          Clear configuration
-        </Button>
-      )}
+    <SettingsGroup footer={<>
       <span role="status" className="management-muted">{saved}</span>
-    </div>
+      {options.updatedAt && <Button type="button" variant="ghost" disabled={busy} onClick={() => void reset()}>Clear configuration</Button>}
+      <SaveButton dirty={dirty} busy={busy} />
+    </>}>
+      <SettingRow label="Route bot-to-bot delegation through the AI Gateway"
+        description="When on, Moyai registers enabled bots except incognito bots if the gateway allows it. Delegation requires the caller’s own gateway access. When off, bots delegate directly.">
+        {ids => <SettingSwitch {...ids} checked={enabled} onCheckedChange={on => { onEdit(); setEnabled(on) }} />}
+      </SettingRow>
+      {enabled && <SettingRow stacked label="Agent name template ({botId} is replaced with the target bot id)">
+        {ids => <input {...ids} className="management-input setting-input-short" value={agentTemplate} placeholder="moyai-{botId}"
+          onChange={e => { onEdit(); setAgentTemplate(e.target.value) }} />}
+      </SettingRow>}
+    </SettingsGroup>
   </form>
 }

@@ -218,6 +218,14 @@
     .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) p { margin-top: 0; padding-block: 11px; }
     .customizations-layout .panel-content > .management-heading:first-child:has(p) > .management-heading-actions > [data-size="icon"]:only-child { width: 44px; height: 44px; }
     .settings-content { gap: 28px; }
+    /* Settings rows follow the phone sizes: 16px labels, 14px details, 48px rows. */
+    .setting-row, .settings-empty { min-height: var(--ui-space-10); }
+    .setting-row-copy :is(label, .setting-row-label) { font-size: var(--ui-text-lg); }
+    .setting-row-copy p, .settings-empty p { font-size: var(--ui-text-md); line-height: 1.45; }
+    .setting-row-control > :is(.management-select, .search-select, input.management-input) { width: 100%; }
+    .setting-row-control:has(> :is(.management-select, .search-select, input.management-input)) { flex: 1 1 100%; }
+    .settings-content .management-empty h3 { font-size: var(--ui-text-lg); }
+    .settings-content .management-empty p { font-size: var(--ui-text-md); }
     /* Blueprint and pool details read at the phone detail size, image names included. */
     .execution-badge, .management-row-copy p.execution-facts, .execution-facts code { font-size: 13px; }
     :is(.settings-location + .management-heading, .settings-location + * > .management-heading:first-child) h1 { position: absolute; clip-path: inset(50%); }

@@ -1,7 +1,6 @@
 import React from "react"
-import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { ErrorNotice, Field, PanelHeader, errorMessage, useLoad } from "./ManagementUI"
+import { ErrorNotice, PanelHeader, SaveButton, SettingRow, SettingsGroup, errorMessage, useLoad } from "./ManagementUI"
 
 /** Where hosted MCP clients, such as Claude Desktop, may return after a person approves them. */
 export function McpCallbackSettings() {
@@ -34,16 +33,17 @@ export function McpCallbackSettings() {
       description="Apps on a person’s own computer and your AI gateway can already connect to Moyai over MCP. Add the callback URL of any other hosted app, such as Claude Desktop, that people may connect." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading MCP client callbacks…</p>}
-    {data && <form className="settings-card" onSubmit={save}>
-      <Field label="Allowed callback URLs" hint="One HTTPS URL per line, exactly as the app sends it.">
-        <textarea className="management-input" rows={4} spellCheck={false} disabled={busy}
-          placeholder="https://claude.ai/api/mcp/auth_callback" value={draft ?? data.callbacks.join("\n")}
-          onChange={event => { setDraft(event.target.value); setSaved(false) }} />
-      </Field>
-      <footer className="settings-card-footer">
-        {saved && <span className="management-muted" role="status">MCP client callbacks saved.</span>}
-        <Button type="submit" disabled={busy}>{busy ? "Saving…" : "Save callbacks"}</Button>
-      </footer>
+    {data && <form onSubmit={save}>
+      <SettingsGroup footer={<>
+        <span className="management-muted" role="status">{saved ? "MCP client callbacks saved." : ""}</span>
+        <SaveButton dirty={draft !== undefined && draft !== data.callbacks.join("\n")} busy={busy} />
+      </>}>
+        <SettingRow stacked label="Allowed callback URLs" description="One HTTPS URL per line, exactly as the app sends it.">
+          {ids => <textarea {...ids} className="management-input" rows={4} spellCheck={false} disabled={busy}
+            placeholder="https://claude.ai/api/mcp/auth_callback" value={draft ?? data.callbacks.join("\n")}
+            onChange={event => { setDraft(event.target.value); setSaved(false) }} />}
+        </SettingRow>
+      </SettingsGroup>
     </form>}
   </section>
 }

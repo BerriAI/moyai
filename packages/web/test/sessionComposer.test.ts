@@ -3101,7 +3101,8 @@ test("Session presets label the runtime as a harness", async t => {
   assert.match(container.textContent!, /Save a harness and model together/)
   assert.match(container.textContent!, /reuse your favorite harness and model/)
   await renderProfiles({ profiles: { fast: { harnessId: "codex", modelId: "provider/model" } } })
-  assert.ok(Array.from(container.querySelectorAll("th")).some(header => header.textContent === "Harness"))
+  // A preset is one settings row: its name, then its harness and model.
+  assert.match(container.querySelector(".setting-row")!.textContent!, /^fast.*codex · provider\/model/)
   await act(() => container.querySelector<HTMLButtonElement>("button[aria-label='Edit fast']")!.click())
   assert.ok(document.querySelector("[role='dialog'] button[aria-label='Harness, codex (unavailable)']"))
 })

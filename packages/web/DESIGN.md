@@ -13,7 +13,7 @@ Use the [shared navigation](src/components/Sidebar.tsx) and [theme](ui/theme.css
 | Library | Center a column up to 1040px wide | Put the create action opposite the page title |
 | Automations | One column up to 1040px wide; a row opens a 760px page. Who runs it sits under the name and the next run under the schedule, so a row scans as three things | See what ran and what needs attention |
 | Artifacts | Sections and people in a `SidebarPane`, then a `clamp(290px, 28vw, 400px)` list, then the page. One column at 900px and below | Preview a page without leaving the list |
-| Settings | Keep navigation flush with the rail. Use up to 940px for content and 560px for a profile form | Keep Save beside the fields it affects |
+| Settings | Keep navigation flush with the rail. One left-aligned 720px column on every page; only data-heavy pages (Usage, the roles matrix) use `settings-content-wide`. See [Settings](#settings) | Change one setting in its row, then Save in that group |
 
 At 720px and below, move navigation into the drawer. Adapt each panel to its available width with container queries. Keep touch targets at least 44px high on small screens. Let long names wrap where they affect a decision.
 
@@ -51,6 +51,19 @@ Start from [Skills](src/components/Skills.tsx) for a collection and [Settings](s
 2. Show frequently used setup actions in the first viewport. Keep account linking separate from automation triggers. Show admin controls only to admins.
 3. Use `SearchSelect` for choices that can grow. Keep short action menus direct. Support typing, arrow keys, Enter and Escape. Return focus when a dialog closes.
 4. Show progress at the action, preserve input after failures and offer a recovery path. Confirm destructive changes and name the item affected.
+
+## Settings
+
+Every settings page is the same column, header and rows. Copy [NotificationSettings](src/components/NotificationSettings.tsx) for switches and [GatewayOptionsCard](src/components/GatewayOptionsCard.tsx) for a saved form.
+
+- **Column.** 720px, left aligned, 32px (`--ui-space-9`) between sections. No breadcrumb: the sidebar and the title name the page.
+- **Header.** `PanelHeader` with the page title at `--ui-text-xl` semibold and at most one muted line at `--ui-text-md`.
+- **Heading ladder.** Section title (`PanelHeader as="h2"`) at `--ui-text-md` semibold, description at `--ui-text-sm` muted, 64ch at most. Nothing in between: no 15px or 17px headings.
+- **Group.** A section is its header, then one `SettingsGroup`: a hairline box (`--ui-radius-lg`, no fill) with hairlines between rows.
+- **Row.** `SettingRow` has a label and an optional one-line description on the left and exactly one control on the right: a `SettingSwitch` for a boolean, a 240px select (320px with `wide` for model names), a text input up to 360px, a button or a read-only value. Pass `stacked` when the control needs the width (textarea, URL, tag list). Lists of saved things (presets, secrets, targets) are rows too, with their actions on the right.
+- **Save.** Where a group saves explicitly, use `SaveButton` in the group footer, right aligned and always labelled "Save": primary with unsaved changes, secondary without. Quiet actions such as "Reset to defaults" are ghost buttons to its left, and the saved message sits at the far left. Switches that save on their own need no footer.
+- **Empty.** Inside a form use `SettingsEmpty`: one muted sentence and the action, inside the group, no icon.
+- **Disabled.** A disabled button is `--ui-secondary` with muted text, never a dimmed primary.
 
 ## Bot portraits
 

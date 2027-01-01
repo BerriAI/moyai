@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
 import { modelAfterHarnessChange, modelLabel, modelsForHarness } from "../modelSelection"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, Select, errorMessage, useLoad } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SaveButton, SearchField, Select, SettingRow, SettingSwitch, SettingsGroup, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
 import { AccountAvatar } from "./AccountAvatar"
 import { SidebarPane } from "./Sidebar"
@@ -189,14 +189,14 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
           <PersonalSecrets />
           {account?.personalGateway && <PersonalGateway key={account.id} accountId={account.id} />}
         </>}
-        {active === "session-preferences" && <div className="settings-section">
+        {active === "session-preferences" && <>
           <PanelHeader title="Session preferences" />
           {account && <PersonalSessionDefaults key={account.id} account={account} onAccountChange={onAccountChange}
             harnesses={harnesses} defaults={defaults} defaultLoading={defaultLoading} defaultError={defaultError}
             models={models} modelLoadFailed={modelLoadFailed} profiles={profiles} profileError={profileError} />}
           <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
             onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />
-        </div>}
+        </>}
         {active === "notifications" && <NotificationSettings />}
         {active === "usage" && (
           <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
@@ -229,14 +229,14 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
         {active === "gateway" && canDo("gateway.manage") && <>
           {account?.mode === "accounts"
             ? <GatewaySettings onSave={settings => { setGatewaySaves(saves => saves + 1); onGatewayChange(settings) }} signedInWithSso={account.signIn === "sso"} onModelsChange={onModelsChange} />
-            : <section className="settings-section">
+            : <>
                 <PanelHeader title="AI Gateway"
                   description={account?.mode === "litellm"
                     ? "Configure LiteLLM Admin MCP, request tags and static OAuth login registration for this deployment."
                     : "Configure LiteLLM Admin MCP and request tags for this deployment."} />
                 <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
                 <A2AGatewayCard />
-              </section>}
+              </>}
           <SpeechSettings revision={gatewaySaves} onSaved={onSpeechChange} />
         </>}
         {active === "harnesses" && <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
@@ -315,31 +315,31 @@ function ProfileSettings({ account, onAccountChange }: { account?: GatewayAccoun
       setSaved("Profile saved.")
     } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
   }
-  return <section className="settings-section">
+  return <>
     <PanelHeader title="Profile" />
-    <form className="profile-form" onSubmit={save}>
+    <form className="settings-section" onSubmit={save}>
       <div className="profile-summary">
         <AccountAvatar name={account?.name || ""} />
         <div><h2>{account?.name}</h2><p className="management-muted">{account?.email}</p></div>
       </div>
-      {password && <Field label="Full name"><input value={name} onChange={event => setName(event.target.value)}
-        required maxLength={160} /></Field>}
-      <dl className="profile-details">
-        <div><dt>Team</dt><dd>{account?.teamId
-          ? <>{account.teamAlias ?? account.teamId}{account.teamAlias && <small className="settings-team-id">{account.teamId}</small>}</>
-          : "No team"}</dd></div>
-        <div><dt>Role</dt><dd>{roleName}</dd></div>
-        <div><dt>Sign-in</dt><dd>{password ? "Password" : "Single sign-on"}</dd></div>
-      </dl>
       {error && <ErrorNotice>{error}</ErrorNotice>}
-      {password && <footer className="settings-card-footer">
-        <Button type="button" variant="outline" onClick={() => setPasswordOpen(true)}>Change password</Button>
+      <SettingsGroup footer={password && <>
         <span role="status" className="management-muted">{saved}</span>
-        <Button type="submit" disabled={busy || !name.trim() || name === account?.name}>{busy ? "Saving…" : "Save"}</Button>
-      </footer>}
+        <Button type="button" variant="ghost" onClick={() => setPasswordOpen(true)}>Change password</Button>
+        <SaveButton dirty={name !== account?.name} busy={busy} disabled={!name.trim() || name === account?.name} />
+      </>}>
+        {password && <SettingRow label="Full name">
+          {ids => <input {...ids} className="management-input" value={name} onChange={event => setName(event.target.value)} required maxLength={160} />}
+        </SettingRow>}
+        <SettingRow label="Team">{account?.teamId
+          ? <span>{account.teamAlias ?? account.teamId}{account.teamAlias && <small className="settings-team-id">{account.teamId}</small>}</span>
+          : "No team"}</SettingRow>
+        <SettingRow label="Role">{roleName}</SettingRow>
+        <SettingRow label="Sign-in">{password ? "Password" : "Single sign-on"}</SettingRow>
+      </SettingsGroup>
     </form>
     {passwordOpen && <PasswordDialog onClose={() => setPasswordOpen(false)} />}
-  </section>
+  </>
 }
 
 function AppearanceSettings() {
@@ -347,24 +347,26 @@ function AppearanceSettings() {
   const archiveAfter = React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays)
   return <section className="settings-section">
     <PanelHeader as="h2" title="Appearance" />
-    <Field label="Theme">
-      <Select aria-label="Theme" value={theme} onChange={event => setAppearance(event.currentTarget.value as Appearance)}>
-        <option value="light">Light</option>
-        <option value="dark">Dark</option>
-      </Select>
-    </Field>
-    <Field label="Auto-archive sessions after" hint="Quiet sessions and their children leave the list and board for the Archive.">
-      <Select aria-label="Auto-archive sessions after" value={String(archiveAfter)}
-        onChange={event => setArchiveAfterDays(Number(event.currentTarget.value) as ArchiveAfterDays)}>
-        <option value="1">1 day</option>
-        <option value="2">2 days</option>
-        <option value="3">3 days</option>
-        <option value="7">1 week</option>
-        <option value="14">2 weeks</option>
-        <option value="30">30 days</option>
-        <option value="0">Never</option>
-      </Select>
-    </Field>
+    <SettingsGroup>
+      <SettingRow label="Theme">
+        <Select aria-label="Theme" value={theme} onChange={event => setAppearance(event.currentTarget.value as Appearance)}>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </Select>
+      </SettingRow>
+      <SettingRow label="Auto-archive sessions after" description="Quiet sessions and their children leave the list and board for the Archive.">
+        <Select aria-label="Auto-archive sessions after" value={String(archiveAfter)}
+          onChange={event => setArchiveAfterDays(Number(event.currentTarget.value) as ArchiveAfterDays)}>
+          <option value="1">1 day</option>
+          <option value="2">2 days</option>
+          <option value="3">3 days</option>
+          <option value="7">1 week</option>
+          <option value="14">2 weeks</option>
+          <option value="30">30 days</option>
+          <option value="0">Never</option>
+        </Select>
+      </SettingRow>
+    </SettingsGroup>
   </section>
 }
 
@@ -885,14 +887,13 @@ function TelemetrySettings() {
       description="Once a day, Moyai sends LiteLLM an anonymous count of how much this deployment uses the AI gateway, MCP gateway and skills, and how often each page is opened. It never says who opened a page. It never sends prompts, code, names, emails, repositories, MCP server names or skill names. Nothing is sent during the first 24 hours after install." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading telemetry settings…</p>}
-    {data && <div className="settings-card">
-      <label className="management-check">
-        <input type="checkbox" checked={data.enabled} disabled={busy} aria-label="Send anonymous usage telemetry"
-          onChange={event => void toggle(event.target.checked)} />
-        {!data.enabled ? "Telemetry is off" : data.available ? "Sending anonymous usage telemetry" : "Telemetry is on"}
-      </label>
-      {!data.available && <p className="management-muted">This deployment doesn't send telemetry because Moyai isn't using its own database (DATABASE_URL).</p>}
-    </div>}
+    {data && <SettingsGroup>
+      <SettingRow label="Send anonymous usage telemetry"
+        description={!data.enabled ? "Telemetry is off." : data.available ? "Sending anonymous usage telemetry."
+          : "Telemetry is on, but this deployment doesn't send it because Moyai isn't using its own database (DATABASE_URL)."}>
+        {ids => <SettingSwitch {...ids} checked={data.enabled} disabled={busy} onCheckedChange={on => void toggle(on)} />}
+      </SettingRow>
+    </SettingsGroup>}
   </section>
 }
 
@@ -934,37 +935,32 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     modelOptions.push({ value: chosenModel, label: modelLabel(chosenModel) + " (unavailable)", icon: <ModelLogo modelId={chosenModel} /> })
   }
 
-  return <div className="settings-section-group">
-    <h3 className="settings-subheading">Workspace session defaults</h3>
+  return <form className="settings-section" onSubmit={event => { event.preventDefault(); void save(draft) }}>
+    <PanelHeader as="h2" title="Workspace session defaults"
+      description="Choose the fallback harness and model for new sessions when someone hasn’t set an available personal default in Session preferences." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
-    {data && <form className="settings-card" onSubmit={event => { event.preventDefault(); void save(draft) }}>
-      <div className="settings-card-body">
-        <p className="management-muted">Choose the fallback harness and model for new sessions when someone hasn’t set an available personal default in Session preferences.</p>
-        {modelsError && <ErrorNotice>{modelsError}</ErrorNotice>}
-        <div className="settings-form-grid">
-          <Field label="Default harness">
-            <SearchSelect label="Default harness" value={(draft.harnessId === undefined ? data.harnessId : draft.harnessId) ?? ""}
-              disabled={busy} onChange={harnessId => edit({ harnessId,
-                ...(chosenModel ? { modelId: modelAfterHarnessChange(models, harnessId || data.fallback.harnessId, chosenModel) } : {}),
-              })}
-              options={[{ value: "", label: "Automatic (based on model)" },
-                ...harnesses.map(harness => ({ value: harness.id, label: harness.name, icon: <HarnessLogo harnessId={harness.id} size={15} /> }))]} />
-          </Field>
-          <Field label="Default model">
-            <SearchSelect label="Default model" value={(draft.modelId === undefined ? data.modelId : draft.modelId) ?? ""}
-              disabled={busy} onChange={modelId => edit({ modelId })}
-              options={[{ value: "", label: "Deployment default (" + modelLabel(modelAfterHarnessChange(models, chosenHarness, data.fallback.modelId)) + ")" }, ...modelOptions]} />
-          </Field>
-        </div>
-      </div>
-      <footer className="settings-card-footer">
-        <span role="status" className="management-muted">{saved ? "Workspace session defaults saved." : ""}</span>
-        <Button type="submit" disabled={busy || !Object.keys(draft).length}>Save changes</Button>
-        <Button type="button" variant="outline" disabled={busy || (!data.harnessId && !data.modelId && !Object.keys(draft).length)}
-          onClick={() => void save({ harnessId: null, modelId: null })}>Reset to deployment defaults</Button>
-      </footer>
-    </form>}
-  </div>
+    {data && modelsError && <ErrorNotice>{modelsError}</ErrorNotice>}
+    {data && <SettingsGroup footer={<>
+      <span role="status" className="management-muted">{saved ? "Workspace session defaults saved." : ""}</span>
+      <Button type="button" variant="ghost" disabled={busy || (!data.harnessId && !data.modelId && !Object.keys(draft).length)}
+        onClick={() => void save({ harnessId: null, modelId: null })}>Reset to deployment defaults</Button>
+      <SaveButton dirty={Object.keys(draft).length > 0} busy={busy} disabled={!Object.keys(draft).length} />
+    </>}>
+      <SettingRow label="Default harness">
+        <SearchSelect label="Default harness" value={(draft.harnessId === undefined ? data.harnessId : draft.harnessId) ?? ""}
+          disabled={busy} onChange={harnessId => edit({ harnessId,
+            ...(chosenModel ? { modelId: modelAfterHarnessChange(models, harnessId || data.fallback.harnessId, chosenModel) } : {}),
+          })}
+          options={[{ value: "", label: "Automatic (based on model)" },
+            ...harnesses.map(harness => ({ value: harness.id, label: harness.name, icon: <HarnessLogo harnessId={harness.id} size={15} /> }))]} />
+      </SettingRow>
+      <SettingRow wide label="Default model">
+        <SearchSelect label="Default model" value={(draft.modelId === undefined ? data.modelId : draft.modelId) ?? ""}
+          disabled={busy} onChange={modelId => edit({ modelId })}
+          options={[{ value: "", label: "Deployment default (" + modelLabel(modelAfterHarnessChange(models, chosenHarness, data.fallback.modelId)) + ")" }, ...modelOptions]} />
+      </SettingRow>
+    </SettingsGroup>}
+  </form>
 }
 
 function PersonalGateway({ accountId }: { accountId: string }) {
@@ -990,20 +986,19 @@ function PersonalGateway({ accountId }: { accountId: string }) {
     <PanelHeader as="h2" title="Personal virtual key">
       {data.connected && <span className="management-status active">Key saved</span>}
     </PanelHeader>
-    <form className="settings-card" onSubmit={event => {
+    {problem && <ErrorNotice>{problem}</ErrorNotice>}
+    <form onSubmit={event => {
       event.preventDefault()
       if (key.trim()) void change(key.trim())
     }}>
-      <div className="settings-card-body">
-        <Field label="LiteLLM virtual key" hint={"Used only for your account on " + data.url + ". The saved key cannot be viewed. Use a personal key, never the gateway master key."}>
-          <input type="password" required autoComplete="new-password" value={key} onChange={e => setKey(e.target.value)} />
-        </Field>
-        {problem && <ErrorNotice>{problem}</ErrorNotice>}
-      </div>
-      <footer className="settings-card-footer">
-        {data.connected && <Button type="button" variant="outline" disabled={busy} onClick={() => void change()}>Disconnect</Button>}
-        <Button type="submit" disabled={busy || !key.trim()}>{busy ? "Checking…" : data.connected ? "Replace key" : "Connect"}</Button>
-      </footer>
+      <SettingsGroup footer={<>
+        {data.connected && <Button type="button" variant="ghost" disabled={busy} onClick={() => void change()}>Disconnect</Button>}
+        <Button type="submit" variant={key.trim() ? "default" : "secondary"} disabled={busy || !key.trim()}>{busy ? "Checking…" : data.connected ? "Replace key" : "Connect"}</Button>
+      </>}>
+        <SettingRow stacked label="LiteLLM virtual key" description={"Used only for your account on " + data.url + ". The saved key cannot be viewed. Use a personal key, never the gateway master key."}>
+          {ids => <input {...ids} className="management-input setting-input-short" type="password" required autoComplete="new-password" value={key} onChange={e => setKey(e.target.value)} />}
+        </SettingRow>
+      </SettingsGroup>
     </form>
   </section>
 }
@@ -1015,7 +1010,7 @@ function GatewaySettings({ onSave, signedInWithSso, onModelsChange }: {
 }) {
   const { data: settings, setData, error } = useLoad<GatewaySettingsView>(api.gatewaySettings)
   const [saved, setSaved] = React.useState(false)
-  return <section className="settings-section">
+  return <>
     <PanelHeader title="AI Gateway">
       {settings?.url && <span className="management-status active">Configured</span>}
     </PanelHeader>
@@ -1025,5 +1020,5 @@ function GatewaySettings({ onSave, signedInWithSso, onModelsChange }: {
     {settings?.url && <GatewayModelsCard key={"models:" + (settings.updatedAt ?? "new")} onChanged={onModelsChange} />}
     <GatewayOptionsCard showLoginRegistration={false} />
     <A2AGatewayCard />
-  </section>
+  </>
 }
