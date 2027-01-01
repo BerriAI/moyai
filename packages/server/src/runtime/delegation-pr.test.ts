@@ -304,6 +304,7 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
   const [legacyPr] = (await call(legacy, true)).tools
   assert.match(legacyPr.description, /^Open a ready-for-review pull request/)
   assert.match(legacyPr.inputSchema.properties.baseBranch.description, /Required when asOriginalRequester is true/)
+  assert.match(legacyPr.inputSchema.properties.branch.description, /checked out at path.*once per branch, not in parallel/)
   const emptyGrantPr = (await call(current.token, true)).tools.find((tool: { name: string }) => tool.name === "open_pull_request")
   assert.ok(emptyGrantPr)
   assert.match(emptyGrantPr.description, /No GitHub repositories are granted on this turn.*will be rejected/)
@@ -1011,7 +1012,10 @@ it("records a checkout mismatch without changing the checkout conflict reason", 
     headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
     payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
   })
-  assert.match(response.json().result.content[0].text, /^Moyai tool error: github\.open_pull_request_checkout_changed\n/)
+  const text = response.json().result.content[0].text
+  assert.match(text, /^Moyai tool error: github\.open_pull_request_checkout_changed\n/)
+  assert.match(text, /The checkout is on a different branch than the one requested\./)
+  assert.doesNotMatch(text, /The checkout changed\./)
   const span = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request")
   assert.equal(span?.attributes["moyai.pull_request.push_reason"], "checkout_changed")
   assert.equal(span?.attributes["moyai.pull_request.checkout_mismatch"], "checkout_branch")
@@ -1045,6 +1049,39 @@ it("reports an oversized push without retrying or publishing a pull request", as
   assert.equal(span?.attributes["moyai.pull_request.stage"], "push")
   assert.equal(span?.attributes["moyai.pull_request.status_code"], 413)
   assert.equal(span?.attributes["moyai.pull_request.failure_reason"], "request_body_limit")
+  assert.equal(pushBodies.length, 1)
+  assert.equal(rebaseBodies.length, 0)
+  assert.ok(!githubCalls.includes("pr-create"))
+})
+
+it("reports a push that lacks objects as a request to fix, not as an outage", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+  const message = "Objects the push needs are missing from the checkout."
+  const { config, sessions, run, store, pushBodies, rebaseBodies, githubCalls, runnerServer } = await setup({
+    pushError: { status: 422, error: message, reason: "missing_objects" },
+  })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const response = await app.inject({
+    method: "POST", url: new URL(url).pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+  })
+  assert.equal(response.json().result.isError, true)
+  assert.match(response.json().result.content[0].text, /^Moyai tool error: github\.open_pull_request_missing_objects\n.*git rev-list HEAD --not --remotes.*Repeating the call without them fails the same way\.$/)
+  const span = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request")
+  assert.equal(span?.attributes["moyai.pull_request.stage"], "push")
+  assert.equal(span?.attributes["moyai.pull_request.status_code"], 422)
+  assert.equal(span?.attributes["moyai.pull_request.failure_reason"], "missing_objects")
   assert.equal(pushBodies.length, 1)
   assert.equal(rebaseBodies.length, 0)
   assert.ok(!githubCalls.includes("pr-create"))

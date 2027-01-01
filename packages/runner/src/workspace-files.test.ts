@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
+import { createRunnerApp } from "./index.js"
 import { checkoutChanges, parseChangedFiles, workspaceFilePatch } from "./session-git.js"
 import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 
@@ -201,4 +202,37 @@ it("lists a real checkout's staged, unstaged and untracked changes", async t => 
   // A plain folder is not a checkout: the caller reports it as changed/missing, not an empty diff.
   await mkdir(join(root, "plain"))
   assert.equal(await checkoutChanges(root, "plain"), undefined)
+})
+
+it("streams workspace PDFs and videos with ranges, typed from their bytes", async t => {
+  const root = await workspaceFixture(t)
+  const outside = await workspaceFixture(t)
+  const pdf = Buffer.from("%PDF-1.7\nbody")
+  const video = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(300 * 1024, 7)])
+  await writeFile(join(root, "report.pdf"), pdf)
+  await writeFile(join(root, "demo.mp4"), video)
+  await writeFile(join(root, "page.pdf"), "<script>alert(1)</script>")
+  await writeFile(join(outside, "secret.pdf"), pdf)
+  await symlink(join(outside, "secret.pdf"), join(root, "leak.pdf"))
+  const app = createRunnerApp({ workspaceDir: root })
+  t.after(() => app.close())
+  // A checkpoint attempt binds the workspace to this session and writer.
+  await app.inject({ method: "POST", url: "/checkpoint", payload: { sessionId: "session", writerEpoch: 1, uploadUrl: "http://127.0.0.1:1/checkpoint" } })
+  const get = (file: string, headers = {}, epoch = 1) =>
+    app.inject({ url: `/workspace/media?${new URLSearchParams({ sessionId: "session", writerEpoch: String(epoch), file })}`, headers })
+
+  const whole = await get("report.pdf")
+  assert.equal(whole.statusCode, 200, whole.body)
+  assert.equal(whole.headers["content-type"], "application/pdf")
+  assert.deepEqual(whole.rawPayload, pdf)
+  const part = await get("demo.mp4", { range: "bytes=4-11" })
+  assert.equal(part.statusCode, 206)
+  assert.equal(part.headers["content-type"], "video/mp4")
+  assert.equal(part.headers["content-range"], `bytes 4-11/${video.length}`)
+  assert.equal(part.body, "ftypisom")
+  assert.equal((await get("demo.mp4", { range: `bytes=${video.length}-` })).statusCode, 416)
+  assert.equal((await get("page.pdf")).statusCode, 415)
+  for (const file of ["leak.pdf", "missing.pdf"]) assert.equal((await get(file)).statusCode, 404)
+  assert.equal((await get("../secret.pdf")).statusCode, 400)
+  assert.equal((await get("report.pdf", {}, 2)).statusCode, 409)
 })

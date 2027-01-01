@@ -1,18 +1,26 @@
 import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import type { SkillsHub } from "../gateway/skills.js"
-import { BotSchema, canEditBot, Mentions, sharedBot, UploadIds, type Bot, type BotActivity, type Session } from "@moyai/shared"
+import {
+  ArtifactPublication, BotSchema, canEditBot, Mentions, PreviewPublication, sharedBot, UploadIds,
+  type Bot, type BotActivity, type BotWorkOutput, type Session,
+} from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
-import type { Store } from "../db/store.js"
+import { groupPullRequestSummaries, type Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
-import { applyEdit, canUseBot, changeChatAccess } from "../runtime/bot-access.js"
+import { botSecretsKey } from "../credentials/personal-secrets.js"
+import { groupIdsOf, shareRefusal, sharingGroups } from "../runtime/sharing-groups.js"
+import { applyEdit, canShareWithTeam, canUseBot, changeChatAccess, searchPeople } from "../runtime/bot-access.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
+import { requestSessions } from "../runtime/incognito.js"
 import { findDirectoryUser } from "../auth/accounts.js"
-import { getRequestUser, type AuthUser } from "../auth/auth.js"
+import { actingUser, getRequestUser, type AuthUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { readHarnessPolicy } from "../harness-policy.js"
 import { Email } from "./auth.js"
+import { SecretChange } from "./credentials.js"
 
 const GeneralSettings = BotSchema.pick({
   name: true,
@@ -22,14 +30,21 @@ const GeneralSettings = BotSchema.pick({
   systemPrompt: true,
 }).partial().strict()
 
+// Pausing carries no text, so an editor's choice applies to the owner's schedules at once.
+const MemberSettings = GeneralSettings.extend({ schedulePaused: z.boolean().optional() }).strict()
+
 const BotUpdateSchema = GeneralSettings.merge(BotSchema.pick({
   harnessId: true,
   blueprintId: true,
   modelId: true,
   maxChildSessions: true,
   githubIdentity: true,
+  schedulePaused: true,
   enabled: true,
   visibility: true,
+  sharedTeamIds: true,
+  sharedOrganizationId: true,
+  incognito: true,
   mcpAccess: true,
 }).partial()).extend({
   expectedUpdatedAt: z.string().optional(),
@@ -38,6 +53,7 @@ const BotUpdateSchema = GeneralSettings.merge(BotSchema.pick({
   chatAccess: z.union([
     z.object({ addEmail: Email }).strict(),
     z.object({ removeUserId: z.string().min(1) }).strict(),
+    z.object({ removeEveryone: z.literal(true) }).strict(),
   ]).optional(),
 }).strict()
 
@@ -49,8 +65,43 @@ const DelegationSchema = z.object({
   uploadIds: UploadIds,
 })
 
-async function botActivity(store: Store, userId: string, botId: string, offset: number, limit: number): Promise<BotActivity> {
-  const sessions = await store.listSessions(userId)
+const sharesGroups = (visibility: unknown) => visibility === "groups" || visibility === "groups_edit"
+const groupShare = (bot: Bot) => ({ teamIds: bot.sharedTeamIds ?? [], organizationId: bot.sharedOrganizationId ?? null })
+
+const RESULT_CHARS = 280
+const MAX_OUTPUTS = 6
+
+/** The opening paragraph of an answer, without Markdown, short enough for a list. */
+export function resultSummary(answer: string) {
+  const paragraph = answer.replace(/^(`{3,}|~{3,})[\s\S]*?(^\1|$(?![\s\S]))/gm, "").split(/\n\s*\n/)
+    .map(block => block.split("\n").filter(line => !/^\s*(#{1,6}\s|\||([-*_]\s*){3,}$)/.test(line)).join(" ").trim())
+    .find(Boolean) ?? ""
+  const text = paragraph
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/(\*\*|__|`)(.+?)\1/g, "$2")
+    .replace(/^([-*+]|\d+\.|>)\s+/, "")
+    .replace(/\s+/g, " ").trim()
+  return text.length > RESULT_CHARS ? `${text.slice(0, RESULT_CHARS - 1).trimEnd()}…` : text
+}
+
+async function workOutputs(store: Store, sessionIds: string[]) {
+  const outputs = new Map<string, BotWorkOutput[]>()
+  for (const { sessionId, kind, payload } of await store.listPublications(sessionIds)) {
+    const artifact = kind === "artifact_published" ? ArtifactPublication.safeParse(payload) : undefined
+    const preview = kind === "preview_published" ? PreviewPublication.safeParse(payload) : undefined
+    const output: BotWorkOutput | undefined = artifact?.success ? { kind: "artifact", ...artifact.data }
+      : preview?.success ? { kind: "preview", ...preview.data } : undefined
+    if (!output) continue
+    const list = outputs.get(sessionId) ?? []
+    // Attaching a file again publishes a new copy, so keep only the newest of each path.
+    const same = (item: BotWorkOutput) => item.kind === "artifact" && output.kind === "artifact" && item.path === output.path
+    if (list.length < MAX_OUTPUTS && !list.some(same)) list.push(output)
+    outputs.set(sessionId, list)
+  }
+  return outputs
+}
+
+async function botActivity(store: Store, sessions: Session[], botId: string, offset: number, limit: number): Promise<BotActivity> {
   const children = new Map<string, Session[]>()
   // Roots include externally initiated sessions (e.g. Slack threads): bot-attributed
   // sessions without a parent, but not parented sessions lacking a task key.
@@ -73,14 +124,21 @@ async function botActivity(store: Store, userId: string, botId: string, offset: 
   const work = sessions.filter(session => !session.isBotChat && members.has(session.id))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
   const page = work.slice(offset, offset + limit)
-  const [statuses, approvals] = await Promise.all([
-    store.latestRunStatuses(page.map(session => session.id)),
+  const ids = page.map(session => session.id)
+  const [statuses, approvals, outputs, pullRequests] = await Promise.all([
+    store.latestRunStatuses(ids),
     store.listPendingApprovals([...members.keys()]),
+    workOutputs(store, ids),
+    store.listSessionPullRequests(ids).then(groupPullRequestSummaries),
   ])
+  const answers = await store.latestAnswers(ids.filter(id => statuses.get(id) === "completed"))
   const awaiting = new Set(approvals.map(approval => approval.sessionId))
   return {
     work: page.map(({ id, title, automationId, updatedAt }) => ({
       id, title, automationId, updatedAt,
+      result: resultSummary(answers.get(id) ?? "") || undefined,
+      pullRequests: pullRequests.get(id) ?? [],
+      outputs: outputs.get(id) ?? [],
       status: awaiting.has(id) ? "waiting_approval" : statuses.get(id) ?? "not_started",
     })),
     workCount: work.length,
@@ -94,7 +152,7 @@ export function registerBotRoutes(
   app: FastifyInstance,
   config: AppConfig,
   store: Store,
-  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask" | "getBlueprint"> & {
+  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask" | "getBlueprint" | "credentials"> & {
     sandboxRegistry?: Pick<SessionOrchestrator["sandboxRegistry"], "refreshIfStale">
   },
   skills: SkillsHub,
@@ -104,26 +162,28 @@ export function registerBotRoutes(
     if (bot.ownerId === userId) return bot
     const shared = sharedBot(bot)
     return {
-      ...shared, chatGuests: undefined, workspaceEdit: undefined, mcpAccess: undefined,
+      ...shared, chatGuests: undefined, workspaceEdit: undefined, mcpAccess: undefined, sharedTeamIds: undefined, sharedOrganizationId: undefined,
       systemPrompt: canEditBot(bot, userId) ? shared.systemPrompt : "",
     }
   }
-  const canShareWithTeam = async (user: AuthUser, directory: Store = store) => {
-    if (config.authMode === "proxy" || !user.teamId) return false
-    const owner = await findDirectoryUser(directory, user.id)
-    if (!owner?.teamId || owner.disabled) return false
-    return (await directory.listUsers()).some(account =>
-      account.id !== owner.id && !account.disabled && account.teamId !== owner.teamId)
-  }
+  const teamSharing = (user: AuthUser, directory: Store = store) => canShareWithTeam(directory, config.authMode, user)
+  app.get("/api/sharing-groups", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    return sharingGroups(store, user.id, user.teamId)
+  })
+
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const bots = await store.listBots()
+    const bots = (await store.listBots()).filter(bot => !bot.incognito || !actingUser(request))
     if ((request.query as { scope?: string }).scope === "mine") return { bots: bots.filter(bot => bot.ownerId === user.id) }
     let account: ReturnType<typeof findDirectoryUser> | undefined
     const viewer = () => account ??= findDirectoryUser(store, user.id)
-    const allowed = await Promise.all(bots.map(bot => canUseBot(store, bot, user.id, user.teamId, viewer)))
-    return { bots: bots.filter((_, i) => allowed[i]).map(bot => visibleBot(bot, user.id)), canShareWithTeam: await canShareWithTeam(user) }
+    let found: ReturnType<typeof groupIdsOf> | undefined
+    const groups = () => found ??= groupIdsOf(store, user.id, user.teamId)
+    const allowed = await Promise.all(bots.map(bot => canUseBot(store, bot, user.id, user.teamId, viewer, groups)))
+    return { bots: bots.filter((_, i) => allowed[i]).map(bot => visibleBot(bot, user.id)), canShareWithTeam: await teamSharing(user) }
   })
 
   app.get<{ Params: { id: string } }>("/api/bots/:id", async (request, reply) => {
@@ -144,7 +204,15 @@ export function registerBotRoutes(
       limit: z.coerce.number().int().min(1).max(100).default(30),
     }).safeParse(request.query)
     if (!query.success) return reply.status(400).send({ error: "Invalid work page." })
-    return botActivity(store, user.id, request.params.id, query.data.offset, query.data.limit)
+    return botActivity(store, await requestSessions(store, user.id, Boolean(actingUser(request))), request.params.id, query.data.offset, query.data.limit)
+  })
+
+  app.get<{ Querystring: { q?: string } }>("/api/people", {
+    config: { rateLimit: { max: 120, timeWindow: "1 minute" } },
+  }, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    return { people: await searchPeople(store, user.id, String(request.query.q ?? "")) }
   })
 
   app.post("/api/bots", async (request, reply) => {
@@ -164,20 +232,29 @@ export function registerBotRoutes(
       avatarIcon: body.avatarIcon,
       avatarColor: body.avatarColor,
       ownerId: user.id,
-      visibility: "private",
-      mcpAccess: body.mcpAccess === undefined ? "all" : body.mcpAccess,
+      visibility: body.incognito === true ? "private" : body.visibility ?? "private",
+      ...(sharesGroups(body.visibility) && body.incognito !== true && { sharedTeamIds: body.sharedTeamIds ?? [], sharedOrganizationId: body.sharedOrganizationId ?? null }),
+      ...(body.incognito !== undefined && { incognito: body.incognito }),
+      mcpAccess: body.mcpAccess === undefined ? [] : body.mcpAccess,
       harnessId: body.harnessId ?? defaults?.harnessId,
       blueprintId: body.blueprintId ?? "portable-default",
       modelId: body.modelId ?? defaults?.modelId,
       systemPrompt: body.systemPrompt ?? "",
       maxChildSessions: body.maxChildSessions ?? 5,
-      githubIdentity: body.githubIdentity ?? "owner",
+      githubIdentity: body.githubIdentity ?? "app",
       enabled: body.enabled ?? true,
       createdAt: now,
       updatedAt: now,
     })
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
     const bot = parsed.data
+    if (bot.visibility === "team" && !await teamSharing(user)) {
+      return reply.status(400).send({ error: "My team is not an available visibility option." })
+    }
+    if (sharesGroups(bot.visibility)) {
+      const refused = await shareRefusal(store, user, groupShare(bot))
+      if (refused) return reply.status(400).send({ error: refused })
+    }
     await orchestrator.sandboxRegistry?.refreshIfStale()
     try {
       orchestrator.getBlueprint(bot.blueprintId, { teamId: user.teamId, isAdmin: user.role === "admin" })
@@ -203,12 +280,14 @@ export function registerBotRoutes(
         return reply.status(400).send({ error: `Unknown sandbox '${parsed.data.blueprintId}'.` })
       }
     }
+    // Asks the gateway if needed, before the locks below: checks inside them use the saved answer.
+    await groupIdsOf(store, user.id, user.teamId)
     const bot = await store.withTaskLock(id, null, async tx => {
       const existing = await tx.getBot(id)
-      if (!existing || !canEditBot(existing, user.id)) return null
+      if (!existing || !canEditBot(existing, user.id) || !await canUseBot(tx, existing, user.id, user.teamId)) return null
       const { expectedUpdatedAt, expectedWorkspaceEdit, chatAccess, ...patch } = parsed.data
       const owner = existing.ownerId === user.id
-      if (!owner && (chatAccess || expectedWorkspaceEdit !== undefined || !GeneralSettings.safeParse(patch).success)) {
+      if (!owner && (chatAccess || expectedWorkspaceEdit !== undefined || !MemberSettings.safeParse(patch).success)) {
         throw taskError(403, "Only the bot owner can change these settings.")
       }
       // The version of what this person was shown, and of what their save replaces. The owner's
@@ -218,11 +297,27 @@ export function registerBotRoutes(
         || (expectedWorkspaceEdit !== undefined && expectedWorkspaceEdit !== existing.workspaceEdit?.updatedAt)) {
         throw taskError(409, "This bot changed while you were editing. Review the latest version, then save again.")
       }
-      if (patch.visibility === "team" && !await canShareWithTeam(user, tx)) {
+      if (patch.visibility === "team" && !await teamSharing(user, tx)) {
         throw taskError(400, "My team is not an available visibility option.")
       }
+      const incognito = patch.incognito ?? existing.incognito ?? false
+      if (incognito) {
+        if (chatAccess || (patch.visibility && patch.visibility !== "private")) throw taskError(400, "Only you can use an incognito bot. Change Privacy to Standard to share it.")
+        patch.visibility = "private"
+        if (!existing.incognito) await tx.hideBotSessions(id, existing.ownerId)
+      }
       const visibility = patch.visibility ?? existing.visibility ?? "private"
-      let chatGuests = visibility === "private" ? existing.chatGuests ?? [] : []
+      if (!sharesGroups(visibility)) Object.assign(patch, { sharedTeamIds: [], sharedOrganizationId: null })
+      else if (patch.visibility !== undefined || patch.sharedTeamIds !== undefined || patch.sharedOrganizationId !== undefined) {
+        const refused = await shareRefusal(tx, user, groupShare({ ...existing, ...patch }), groupShare(existing))
+        if (refused) throw taskError(400, refused)
+      }
+      // Someone else's text already runs with this bot, for what it could reach when they were allowed to write it.
+      if (BotPolicy.lends(existing) && !BotPolicy.lends({ ...existing, ...patch })) {
+        const lent = (await tx.listAutomations()).find(auto => auto.botId === id && auto.editedBy)
+        if (lent) throw taskError(400, `Someone else last changed “${lent.name}”, which runs with this bot. Open it under Automations, check it and save it. Then you can give this bot all your connectors or your GitHub account.`)
+      }
+      let chatGuests = visibility === "private" && !incognito ? existing.chatGuests ?? [] : []
       if (chatAccess) {
         if (visibility !== "private") throw taskError(400, "Individual chat access requires a private bot.")
         const guests = await changeChatAccess(tx, existing, chatAccess)
@@ -237,6 +332,32 @@ export function registerBotRoutes(
     return { bot: visibleBot(bot, user.id) }
   })
 
+  // Anyone but the owner gets the same answer as for a bot that does not exist.
+  const secretsPath = "/api/bots/:id/secrets"
+  app.get<{ Params: { id: string } }>(secretsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    reply.header("cache-control", "no-store")
+    const { id } = request.params
+    if ((await store.getBot(id))?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found" })
+    return { names: Object.keys(await orchestrator.credentials.botSecrets.read(id)).sort() }
+  })
+  app.put<{ Params: { id: string } }>(secretsPath, { bodyLimit: 32_768 }, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { id } = request.params
+    if ((await store.getBot(id))?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found" })
+    const parsed = SecretChange.safeParse(request.body)
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid secret name or value." })
+    // Under the lock that deletes the bot, so a late save cannot leave its secrets behind.
+    const saved = await store.withTaskLock(id, null, async tx => {
+      if (!await tx.getBot(id)) return false
+      await orchestrator.credentials.botSecrets.change(id, parsed.data.name, parsed.data.value, tx)
+      return true
+    })
+    return saved ? { ok: true } : reply.status(404).send({ error: "Bot not found" })
+  })
+
   app.post("/api/bots/:id/chat", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -245,7 +366,9 @@ export function registerBotRoutes(
     if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
     const settings = chatSettings(bot.ownerId === user.id ? bot : sharedBot(bot))
-    const session = await orchestrator.createSession({ ...settings, userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" })
+    const session = await orchestrator.createSession({
+      ...settings, userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin", acting: Boolean(actingUser(request)),
+    })
     return { session }
   })
 
@@ -277,6 +400,7 @@ export function registerBotRoutes(
     const result = await store.withTaskLock(id, null, async tx => {
       if ((await tx.getBot(id))?.ownerId !== user.id) return "missing"
       if (await tx.botInUse(id)) return "in-use"
+      await tx.updateGatewayGrant(botSecretsKey(id), async () => null)
       return await tx.deleteBot(id) ? "deleted" : "missing"
     })
     if (result === "missing") return reply.status(404).send({ error: "Bot not found" })

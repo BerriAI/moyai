@@ -668,7 +668,10 @@ for (const sameScope of [true, false]) test(
     f.podBySandbox.set(binding.sandboxId, "http://pod-1.test")
     f.pods.set("http://pod-1.test", pod)
     await f.store.updateSession(f.session.id, { ...binding, sandboxEndpoint: "http://pod-1.test" })
-    const { run } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Unsent" })
+    const { run } = await f.sessions.startTurn({
+      sessionId: f.session.id, userId: f.session.userId, prompt: "Unsent",
+      initiator: { source: "web", userId: f.session.userId },
+    })
     await f.store.updateRun(run.id, binding)
     const scope = pod.activity.turnAdmissionScope
     assert.ok(typeof scope === "string")

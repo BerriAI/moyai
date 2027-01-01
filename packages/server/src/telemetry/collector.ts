@@ -1,5 +1,6 @@
 import type pg from "pg"
 import { DeploymentActivity, GatewayUsage, HeartbeatPayload } from "./payload.js"
+import { readPageUsage } from "./pages.js"
 import { USAGE_KEYS } from "./usage.js"
 
 type Query = Pick<pg.PoolClient, "query">
@@ -27,6 +28,8 @@ export async function collectHeartbeat(client: Query, deploymentId: string, vers
   const users = (await client.query(`SELECT count(*) AS n FROM users WHERE NOT disabled`)).rows[0]
   const pulls = (await client.query(`SELECT count(*) AS n FROM session_pull_requests WHERE updated_at >= $1`, [since])).rows[0]
   const automations = (await client.query(`SELECT count(*) AS n FROM automations`)).rows[0]
+  // `since` is 24 hours ago, so its UTC day is the last full one.
+  const pages = await readPageUsage(client, since)
   const bots = (await client.query(`SELECT count(*) AS n FROM bots`)).rows[0]
 
   return new HeartbeatPayload(
@@ -42,5 +45,6 @@ export async function collectHeartbeat(client: Query, deploymentId: string, vers
       count(bots, "n"),
       Array.isArray(activity?.harnesses) ? activity.harnesses.map(String) : [],
     ),
+    pages,
   )
 }

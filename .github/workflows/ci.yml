@@ -33,6 +33,45 @@ jobs:
       - run: node scripts/check-supply-chain.mjs
       - run: node --test scripts/check-supply-chain.test.mjs
 
+  cli:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: packages/cli
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packages/cli/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:e2e
+  desktop:
+    runs-on: macos-15
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: packages/desktop
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packages/desktop/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:e2e
+      - run: npm run test:package
   verify:
     runs-on: ubuntu-latest
     services:
@@ -64,6 +103,10 @@ jobs:
             npm run typecheck --workspace "@moyai/$workspace"
           done
       - run: npm run build
+      - name: Run a harness turn through npm run moyai
+        run: npm run test:e2e
+      - name: Run the same turns from the installed npm package
+        run: npm run test:e2e:npm
       - name: Run tests
         env:
           MOYAI_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/moyai_test

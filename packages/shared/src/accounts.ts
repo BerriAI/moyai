@@ -63,6 +63,8 @@ export type EntraConnectResult = { status: "pending" } | { status: "connected"; 
 
 export interface AuthOptions {
   mode: string
+  /** A local launcher opens the configured gateway sign-in directly. */
+  localWorkspace?: boolean
   setupRequired: boolean
   passwordSignIn: boolean
   ssoSignIn: boolean
@@ -82,4 +84,21 @@ export interface GatewaySettingsView {
   hasToken: boolean
   supportsPasswordSkills: boolean
   updatedAt: string | null
+}
+
+/**
+ * Gateway usage dashboard pre-filtered to Moyai traffic via its `moyai` request tag.
+ * Null for direct provider URLs (OpenAI, Anthropic), which serve no LiteLLM dashboard.
+ */
+export function gatewayUsageUrl(gatewayUiRoot: string): string | null {
+  let hostname: string
+  try {
+    hostname = new URL(gatewayUiRoot.trim()).hostname
+  } catch {
+    return null
+  }
+  if (hostname === "api.openai.com" || hostname === "api.anthropic.com") return null
+  let end = gatewayUiRoot.length
+  while (end > 0 && gatewayUiRoot[end - 1] === "/") end--
+  return gatewayUiRoot.slice(0, end) + "/ui?page=new_usage&view=tag&tag=moyai"
 }

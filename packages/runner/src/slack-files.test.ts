@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { link, mkdir, mkdtemp, open, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, link, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { buffer } from "node:stream/consumers"
@@ -10,7 +10,7 @@ import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { TurnSteering } from "./steering.js"
-import { openAttachment, prepareInputs, saveAttachment } from "./attachments.js"
+import { attachmentErrorMessage, openAttachment, prepareInputs, saveAttachment } from "./attachments.js"
 import { CaptureFiles } from "./computer/files.js"
 import { registerSlackFiles } from "./slack-files.js"
 
@@ -53,6 +53,78 @@ test("attachments reject traversals, links, hidden state and unpublished capture
   assert.equal((await readdir(root)).some(name => name.startsWith("slack-")), false)
 })
 
+test("each unreadable path says what was tried and how to fix it", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "moyai-unreadable-"))
+  t.after(() => rm(folder, { recursive: true, force: true }))
+  const root = join(folder, "workspace")
+  await mkdir(join(root, "evidence"), { recursive: true })
+  await mkdir(join(root, "repo"))
+  const outside = join(folder, "outside.png")
+  await writeFile(outside, "private")
+  await writeFile(join(root, "evidence", "proxy.log"), "log")
+  const captures = new CaptureFiles(join(folder, "captures"))
+  const open = (path: string) => openAttachment(root, path, name => captures.readPath(name))
+  const message = (path: string) => open(path).then(
+    async file => { await file.handle.close(); return "opened" }, error => attachmentErrorMessage(error))
+
+  // Accepted: workspace-root-relative and absolute paths to a regular file, and a capture saved in this sandbox.
+  assert.equal(await message("evidence/proxy.log"), "opened")
+  assert.equal(await message(join(root, "evidence", "proxy.log")), "opened")
+  const shot = await captures.save("screenshot", path => writeFile(path, "png"))
+  assert.equal(await message(shot), "opened")
+
+  // 1. Traversal, backslashes and control characters.
+  for (const path of ["../outside.png", "evidence/../../outside.png", "evidence\\proxy.log", "evidence/proxy\n.log"]) {
+    assert.match(await message(path), /cannot contain '\.\.', backslashes, or control characters/)
+  }
+  // 2. Outside the workspace: an arbitrary file, and a capture path from a sandbox that no longer exists
+  // (what production sent: /tmp/moyai-desktop-<id>/captures/<uuid>.png after a restart).
+  const stale = join(tmpdir(), "moyai-desktop-UFTco1", "captures", "f1d8bd66-61a2-4f23-b0ca-fb1990c83b93.png")
+  for (const path of [outside, stale]) {
+    const text = await message(path)
+    assert.ok(text.includes(`outside the workspace (${root})`), text)
+    assert.match(text, /lost when the sandbox restarts.*Take a new capture, or send a copy kept inside the workspace/)
+  }
+  // A capture that was deleted is gone the same way.
+  await rm(shot)
+  assert.match(await message(shot), /not a saved desktop capture in this sandbox/)
+  // 3. Hidden, node_modules and secret-looking names.
+  await mkdir(join(root, ".cache"))
+  await writeFile(join(root, ".cache", "report.md"), "x")
+  await writeFile(join(root, "evidence", "credentials.json"), "x")
+  for (const path of [".cache/report.md", "evidence/credentials.json", "node_modules/pkg/index.js"]) {
+    assert.match(await message(path), /Hidden files, node_modules, and secret\/credential filenames/)
+  }
+  // 4. Missing file. A path the model meant relative to its shell directory resolves against the workspace root.
+  const missing = await message("qa/report.md")
+  assert.ok(missing.includes(`File not found at ${join(await realpath(root), "qa", "report.md")}`), missing)
+  assert.match(missing, /Relative paths resolve against the workspace root .*not the shell's current directory/)
+  assert.match(await message(join(root, "evidence", "not-written-yet.log")), /^File not found at /)
+  // 5. Owner-only file or directory. The runner is not the agent user, so mode 600 hides the file from it.
+  // Root ignores file modes, so this half only runs unprivileged (the runner is unprivileged in production).
+  if (process.getuid?.() !== 0) {
+    await writeFile(join(root, "evidence", "mode000.log"), "log")
+    await chmod(join(root, "evidence", "mode000.log"), 0)
+    const unreadable = await message("evidence/mode000.log")
+    assert.ok(unreadable.includes(`Moyai cannot read ${join(await realpath(root), "evidence", "mode000.log")}`), unreadable)
+    assert.match(unreadable, /Run chmod a\+r on the file \(and chmod a\+rx on any private parent directory/)
+    await mkdir(join(root, "private"))
+    await writeFile(join(root, "private", "report.md"), "x")
+    await chmod(join(root, "private"), 0)
+    assert.match(await message("private/report.md"), /^Moyai cannot read .*readable only by its owner/)
+    await chmod(join(root, "private"), 0o755)
+  }
+  // 6. Directories and other non-regular files.
+  assert.match(await message("evidence"), /must be a regular file/)
+  // 7. Symlinks, including one through a directory, and 8. hardlinks. Neither is followed out of the workspace.
+  await symlink(outside, join(root, "link.png"))
+  await symlink(folder, join(root, "nested"))
+  await link(outside, join(root, "hardlink.png"))
+  for (const path of ["link.png", "nested/outside.png", "hardlink.png"]) {
+    assert.match(await message(path), /Symlinks and hardlinked files cannot be shared/)
+  }
+})
+
 test("Slack file tools transfer exact bytes without exposing tokens, file contents or download URLs", async t => {
   const workspace = await mkdtemp(join(tmpdir(), "moyai-slack-files-"))
   const api = Fastify()
@@ -87,6 +159,11 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   api.post("/upload", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-turn")
     if (status === 400 || status === 403) return reply.code(status).send(denial && { reason: denial })
+    if (status === 0) {
+      reply.hijack()
+      request.raw.socket.destroy()
+      return
+    }
     const length = Number(request.headers["x-moyai-upload-length"])
     const body = await buffer(request.body as Readable)
     const meta = JSON.parse(body.subarray(0, length).toString())
@@ -160,7 +237,15 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   const missingUpload = await call("send_file", { path: "missing-report.png" })
   assert.equal(missingUpload.isError, true)
   assert.match((missingUpload.content as { text: string }[])[0].text,
-    /^Moyai tool error: slack.file_unreadable\nChoose a regular, non-secret workspace file/)
+    /^Moyai tool error: slack.file_unreadable\nFile not found at .*missing-report\.png\. Relative paths resolve against the workspace root/)
+  const outsideUpload = await call("send_file", { path: "/tmp/not-a-saved-capture.png" })
+  assert.equal(outsideUpload.isError, true)
+  assert.match((outsideUpload.content as { text: string }[])[0].text,
+    /^Moyai tool error: slack.file_unreadable\n.*outside the workspace \(.*\) and not a saved desktop capture in this sandbox/)
+  const secretUpload = await call("send_file", { path: "secret.txt" })
+  assert.equal(secretUpload.isError, true)
+  assert.match((secretUpload.content as { text: string }[])[0].text,
+    /^Moyai tool error: slack.file_unreadable\n.*Hidden files, node_modules, and secret\/credential filenames/)
   status = 424
   const denied = await send()
   assert.equal(denied.isError, true)
@@ -179,13 +264,35 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   assert.equal(recheck.isError, true)
   assert.match(JSON.stringify(recheck), /Could not recheck Slack channel permissions\. No file was shared\./)
   uploadError = undefined
+  // The server uploaded but could not see the share in time. The file may be in Slack, so the result
+  // stays an error and tells the model to look before sending a second copy.
+  status = 409
+  const unverified = await send()
+  assert.equal(unverified.isError, true)
+  const unverifiedText = (unverified.content as { text: string }[])[0].text
+  assert.match(unverifiedText, /^Moyai tool error: slack\.file_delivery_unconfirmed\nThe upload ran, but Moyai could not confirm/)
+  assert.match(unverifiedText, /Do not call send_file again for this file yet: a new call posts a duplicate\. First read the place this call posted to: the channel itself if you set topLevel or named a channel other than this conversation's without threadTs, otherwise the thread \(the threadTs you passed, or this conversation's thread\)\. Resend only if the file is missing there\./)
+  // A dropped connection says nothing about the upload either way, and gives the same resend rule.
+  status = 0
+  const dropped = await send()
+  assert.equal(dropped.isError, true)
+  assert.match((dropped.content as { text: string }[])[0].text,
+    /^Moyai tool error: slack\.file_delivery_unconfirmed\nThe connection to Moyai dropped.*may or may not have been posted.*or this conversation's thread\)\. Resend only if the file is missing there\.$/)
+  status = 502
   const before = calls.length
   const invalid = await call("send_file", { path, text: "   " })
   assert.equal(invalid.isError, true)
+  assert.match((invalid.content as { text: string }[])[0].text, /^Moyai tool error: slack\.file_invalid_metadata\ntext must be non-empty/)
   assert.doesNotMatch(JSON.stringify(invalid), /unconfirmed/)
+  const badChannel = await call("send_file", { path, channel: "#general" })
+  assert.equal(badChannel.isError, true)
+  assert.match((badChannel.content as { text: string }[])[0].text, /^Moyai tool error: slack\.file_invalid_metadata\nchannel must be a Slack channel ID/)
+  const badThread = await call("send_file", { path, channel: "C1", threadTs: "not-a-ts" })
+  assert.equal(badThread.isError, true)
+  assert.match((badThread.content as { text: string }[])[0].text, /^Moyai tool error: slack\.file_invalid_metadata\nthreadTs must be a Slack message timestamp/)
   const preflight = await call("send_file", { path: ".hidden" })
   assert.equal(preflight.isError, true)
-  assert.match(JSON.stringify(preflight), /No file was sent/)
+  assert.match((preflight.content as { text: string }[])[0].text, /^Moyai tool error: slack\.file_invalid_metadata\n.*filename.*No file was sent/)
   assert.equal(calls.length, before)
   // Reject before consuming the file, then reuse the same runner and descriptor source.
   status = 403
@@ -230,17 +337,17 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   assert.match(JSON.stringify(unknown), /Check Slack access/)
   assert.doesNotMatch(JSON.stringify(unknown), /private diagnostic/)
   status = 400
-  for (const [reason, guidance] of [
-    ["invalid_framing", "saved and readable"],
-    ["invalid_metadata", "Check the filename, destination, and file comment"],
-    ["invalid_destination", "Pick an accessible Slack channel with list_channels"],
-    ["request_id_conflict", "already used for a different upload"],
-    ["slack_rejected", "Slack rejected the upload"],
+  for (const [reason, errorClass, guidance] of [
+    ["invalid_framing", "slack.file_invalid_framing", "saved and readable"],
+    ["invalid_metadata", "slack.file_invalid_metadata", "Check the filename, destination, and file comment"],
+    ["invalid_destination", "slack.file_invalid_destination", "Pick an accessible Slack channel with list_channels"],
+    ["request_id_conflict", "slack.file_request_id_conflict", "already used for a different upload"],
+    ["slack_rejected", "slack.file_slack_rejected", "Slack rejected the upload"],
   ]) {
     denial = reason
     const failed = await send()
     assert.equal(failed.isError, true)
-    assert.match(JSON.stringify(failed), /slack\.file_invalid_metadata/)
+    assert.equal((failed.content as { text: string }[])[0].text.split("\n")[0], "Moyai tool error: " + errorClass)
     assert.ok(JSON.stringify(failed).includes(`[${reason}]`))
     assert.ok(JSON.stringify(failed).includes(guidance))
   }
@@ -251,7 +358,7 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   denial = undefined
   const bare = await send()
   assert.equal(bare.isError, true)
-  assert.match((bare.content as { text: string }[])[0].text, /^Moyai tool error: slack\.file_invalid_metadata\n/)
+  assert.match((bare.content as { text: string }[])[0].text, /^Moyai tool error: slack\.file_invalid_framing\n/)
   assert.match(JSON.stringify(bare), /No file was shared/)
   status = 200
   // A capture that grew past its recorded size still sends exactly the bytes
@@ -282,6 +389,78 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   files.end()
   files.begin({ url, token: "next" }, new AbortController().signal)
   assert.equal((await probe()).statusCode, 403)
+})
+
+test("send_file in a private Moyai web chat shows media inline without hitting Slack when channel is omitted", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-web-slack-files-"))
+  const api = Fastify()
+  const runner = Fastify()
+  let uploadCalls = 0
+  api.addContentTypeParser("application/vnd.moyai.slack-file", (_, stream, done) => done(null, stream))
+  api.post("/upload", async (_request, reply) => {
+    uploadCalls++
+    return reply.code(200).send({ channel: "C1", fileId: "F9" })
+  })
+  const url = await api.listen({ port: 0, host: "localhost" })
+  const shared: string[] = []
+  const shareMedia = async (path: string) => {
+    shared.push(path)
+    if (path.endsWith("missing.png")) return { ok: false as const, message: "File not found at that path. Verify the file exists and is saved before calling send_file.", reason: "unreadable" as const }
+    if (path.endsWith("flaky.png")) return { ok: false as const, message: "Delivery to the Moyai chat is unconfirmed. Check the chat before retrying.", reason: "delivery_unconfirmed" as const }
+    if (path.endsWith(".png")) return { ok: true as const, kind: "image" as const }
+    return { ok: false as const, message: "Only images and videos show inline: PNG, JPEG, GIF or WebP up to 10 MiB, or MP4 or WebM up to 50 MiB. Use attach_file for other files.", reason: "unsupported_type" as const }
+  }
+  const files = registerSlackFiles(runner, root, undefined, shareMedia)
+  await runner.listen({ port: 0, host: "localhost" })
+  t.after(async () => {
+    await files.end()
+    await Promise.all([api.close(), runner.close()])
+    await rm(root, { recursive: true, force: true })
+  })
+  await writeFile(join(root, "shot.png"), Buffer.from("89504e470d0a1a0a", "hex"))
+  await writeFile(join(root, "notes.md"), "# notes")
+  const turn = new AbortController()
+  const local = files.begin({ url, token: "example-turn" }, turn.signal)!
+  files.setTurn({ origin: false })
+  const client = new Client({ name: "example", version: "1" })
+  await client.connect(new StreamableHTTPClientTransport(new URL(local.url),
+    { requestInit: { headers: { authorization: "Bearer " + local.token } } }))
+  t.after(() => client.close())
+  const call = (args: object) => client.callTool({ name: "send_file", arguments: { ...args } })
+
+  // Omitting channel in a private web chat shares inline in Moyai without calling Slack upload.
+  const shown = await call({ path: "shot.png", text: "UI proof" })
+  assert.equal(shown.isError, false, JSON.stringify(shown))
+  assert.match(JSON.stringify(shown), /Shown inline in the Moyai web chat only, as an image/)
+  assert.equal(uploadCalls, 0)
+  assert.deepEqual(shared, ["shot.png"])
+
+  // Non-media file without channel tells the caller to use attach_file or pass a Slack channel.
+  const nonMedia = await call({ path: "notes.md" })
+  assert.equal(nonMedia.isError, true)
+  assert.match((nonMedia.content as { text: string }[])[0].text, /^Moyai tool error: slack\.file_invalid_destination\n/)
+  assert.match(JSON.stringify(nonMedia), /attach_file/)
+  assert.match(JSON.stringify(nonMedia), /list_channels/)
+  assert.equal(uploadCalls, 0)
+
+  // Missing file still reports slack.file_unreadable.
+  const missing = await call({ path: "missing.png" })
+  assert.equal(missing.isError, true)
+  assert.match((missing.content as { text: string }[])[0].text, /^Moyai tool error: slack\.file_unreadable\nFile not found/)
+  assert.equal(uploadCalls, 0)
+
+  // Unconfirmed Moyai chat delivery does not mislabel as a destination error or suggest Slack.
+  const flaky = await call({ path: "flaky.png" })
+  assert.equal(flaky.isError, true)
+  assert.match((flaky.content as { text: string }[])[0].text, /^Moyai tool error: slack\.file_delivery_unconfirmed\n/)
+  assert.doesNotMatch(JSON.stringify(flaky), /list_channels/)
+  assert.equal(uploadCalls, 0)
+
+  // Passing an explicit Slack channel uploads to Slack AND shares inline.
+  const explicit = await call({ path: "shot.png", channel: "C1", text: "For the channel" })
+  assert.equal(explicit.isError, false, JSON.stringify(explicit))
+  assert.equal(uploadCalls, 1)
+  assert.match(JSON.stringify(explicit), /F9/)
 })
 
 test("a live direction stages its inputs once and keeps text when one file fails", async t => {

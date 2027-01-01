@@ -1,5 +1,8 @@
-# Changes to build, release, and supply-chain paths need review from release admins.
-# Everything else follows the normal review flow.
+# Admins review everything by default.
+* @BerriAI/litellm-moyai-admins
+
+# Build, release, and supply-chain paths need review from release admins.
+# Later rules win, so these override the default above.
 
 /Dockerfile                        @BerriAI/litellm-moyai-release-admins
 /sandboxes/                        @BerriAI/litellm-moyai-release-admins

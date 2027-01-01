@@ -1,5 +1,6 @@
 export { collectHeartbeat } from "./collector.js"
 export { CAPTURE_ENDPOINT, POSTHOG_PROJECT_KEY, sendHeartbeat, startHeartbeat, type HeartbeatOptions } from "./heartbeat.js"
-export { DeploymentActivity, GatewayUsage, HEARTBEAT_EVENT, HeartbeatPayload } from "./payload.js"
+export { DeploymentActivity, GatewayUsage, HEARTBEAT_EVENT, HeartbeatPayload, PageUsage } from "./payload.js"
+export { prunePageUsage, readPageUsage, recordPageView } from "./pages.js"
 export { readTelemetryEnabled, TELEMETRY_SETTINGS_KEY, writeTelemetryEnabled } from "./settings.js"
 export { recordGatewayUse, USAGE_KEYS, type GatewayProduct } from "./usage.js"

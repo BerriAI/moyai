@@ -1,6 +1,7 @@
 import React from "react"
 import { useNavigate } from "react-router"
 import { DESKTOP_SIGN_IN_PATH, DesktopSignInRequest, type DesktopBridge, type Session } from "@moyai/shared"
+import { allowsAlert, notificationPreference } from "./notificationPreference"
 
 declare global {
   interface Window { moyaiDesktop?: DesktopBridge }
@@ -55,15 +56,10 @@ export function sessionAlerts(previous: ReadonlyMap<string, Session["status"]>, 
 }
 
 export const UnseenSessions = React.createContext<ReadonlySet<string>>(new Set())
-/** Sessions that finished or failed and have not been opened since. The sidebar keeps them in Active until they are. */
-export const UnopenedSessions = React.createContext<ReadonlySet<string>>(new Set())
-
-const finished = new Set<Session["status"]>(["idle", "checkpointing", "paused"])
-const stopped = new Set<Session["status"]>([...finished, "failed"])
 
 export function updateUnseen(
   previous: ReadonlySet<string>, current: ReadonlyMap<string, Session["status"]>,
-  alerts: { id: string }[], viewed: string | null, counts: ReadonlySet<Session["status"]> = finished,
+  alerts: { id: string }[], viewed: string | null,
 ): ReadonlySet<string> {
   const next = new Set(previous)
   for (const { id } of alerts) next.add(id)
@@ -71,7 +67,7 @@ export function updateUnseen(
     const status = current.get(id)
     // Only finishes count, including ones first seen while the sandbox suspends.
     // Failures and approval requests still get native alerts, not completion dots.
-    if (id === viewed || !status || !counts.has(status)) next.delete(id)
+    if (id === viewed || (status !== "idle" && status !== "checkpointing" && status !== "paused")) next.delete(id)
   }
   return next.size === previous.size && [...next].every(id => previous.has(id)) ? previous : next
 }
@@ -85,23 +81,20 @@ export function useDesktopApp(sessions: Session[], activeSessionId: string | nul
   latest.current = actions
   const statuses = React.useRef(new Map<string, Session["status"]>())
   const [unseen, setUnseen] = React.useState<ReadonlySet<string>>(() => new Set())
-  const [unopened, setUnopened] = React.useState<ReadonlySet<string>>(() => new Set())
 
   React.useEffect(() => {
-    const viewed = document.hasFocus() ? activeSessionId : null
+    const focused = document.hasFocus()
+    const viewed = focused ? activeSessionId : null
     const alerts = sessionAlerts(statuses.current, sessions).filter(alert => alert.id !== viewed)
     const current = new Map(sessions.map(session => [session.id, session.status]))
     statuses.current = current
+    const byId = new Map(sessions.map(session => [session.id, session]))
     for (const { id, title, body } of alerts) {
-      desktop?.notify({ title, body, path: `/sessions/${encodeURIComponent(id)}` })
+      if (allowsAlert(notificationPreference(), byId.get(id)!, focused)) desktop?.notify({ title, body, path: `/sessions/${encodeURIComponent(id)}` })
     }
     setUnseen(previous => updateUnseen(previous, current, alerts, viewed))
-    setUnopened(previous => updateUnseen(previous, current, alerts, viewed, stopped))
 
-    const markSeen = () => {
-      setUnseen(previous => updateUnseen(previous, current, [], activeSessionId))
-      setUnopened(previous => updateUnseen(previous, current, [], activeSessionId, stopped))
-    }
+    const markSeen = () => setUnseen(previous => updateUnseen(previous, current, [], activeSessionId))
     window.addEventListener("focus", markSeen)
     return () => window.removeEventListener("focus", markSeen)
   }, [sessions, activeSessionId])
@@ -125,5 +118,5 @@ export function useDesktopApp(sessions: Session[], activeSessionId: string | nul
     }
   }), [navigate])
 
-  return { unseen, unopened }
+  return unseen
 }
