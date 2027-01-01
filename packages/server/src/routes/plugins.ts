@@ -20,7 +20,7 @@ export function registerPluginRoutes(
   app: FastifyInstance,
   config: AppConfig,
   plugins: PluginRegistry,
-  /** The installed records as they were when this process loaded them. */
+  /** The installed records this process loaded from: the same ones its load reports describe. */
   loadedAtStart: () => readonly InstalledMoyaiPlugin[],
   /** Drops what the removed plugin has running in this process that can be dropped at once: its hooks. */
   onRemoved: (id: string) => void = () => {},

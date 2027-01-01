@@ -182,6 +182,25 @@ describe("plugin host", () => {
     ])
   })
 
+  it("stops a scoped trigger again when its start finishes after the host stopped", async () => {
+    const seen: string[] = []
+    let finishStart = () => {}
+    const host = createPluginHost(Fastify(), { startTimeoutMs: 20, log: () => {} })
+    const scope = host.scope("slow")
+    scope.api.trigger({
+      id: "late",
+      start: () => new Promise<void>(resolve => { finishStart = () => { seen.push("started"); resolve() } }),
+      stop: () => { seen.push("stop") },
+    })
+    scope.commit()
+    await host.start()
+    host.stop()
+    assert.deepEqual(seen, ["stop"])
+    finishStart()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(seen, ["stop", "started", "stop"])
+  })
+
   it("still lets a first-party trigger's start failure stop the server from starting", async () => {
     const host = createPluginHost(Fastify())
     host.load({ id: "builtin", register: moyai => moyai.trigger({ id: "cron", start: () => { throw new Error("cron is broken") } }) })

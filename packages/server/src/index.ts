@@ -572,8 +572,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     allowSource: deps.allowPluginSource ?? (repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl)),
     apiFor: plugin => plugins.scope(plugin.id),
   })
-  const loadedPlugins = await pluginRegistry.list().catch(() => [])
-  registerPluginRoutes(app, config, pluginRegistry, () => loadedPlugins, id => plugins.removeHooks(id))
+  registerPluginRoutes(app, config, pluginRegistry, () => pluginRegistry.loaded(), id => plugins.removeHooks(id))
   await pluginRegistry.loadAll()
   pluginsLoaded()
   await startRecovery?.()
