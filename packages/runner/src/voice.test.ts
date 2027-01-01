@@ -60,8 +60,9 @@ it("puts narration on the audio track of a recording, and leaves an un-narrated 
   assert.equal(capture.narrated, false)
 
   await capture.start("agent")
-  const first = await capture.narrate(capture.mark(), audio)
-  const second = await capture.narrate(capture.mark(), audio)
+  const say = () => capture.voice(capture.mark(), Promise.resolve(audio))
+  const first = await say()
+  const second = await say()
   assert.ok(Math.abs(first.seconds - 1) < 0.2, "reports how long the line takes to say")
   assert.ok(second.at >= first.at + first.seconds, "a line waits for the one before it")
   const [narrated] = await capture.stop(turn.signal)
@@ -77,8 +78,21 @@ it("puts narration on the audio track of a recording, and leaves an un-narrated 
   await capture.endPause("resume")
   const resumed = capture.mark()
   assert.ok(resumed.at >= 0.8 && resumed.at < 3, `time before the pause counts once (${resumed.at})`)
-  await capture.narrate(resumed, audio)
+  await capture.voice(resumed, Promise.resolve(audio))
   assert.deepEqual(await streams((await capture.stop(turn.signal))[0]), ["audio", "video"])
+
+  // Lines keep the order they were marked in, even when a later one is spoken first, and a
+  // line still at the gateway is on the video once stop_recording has waited for it.
+  await capture.start("agent")
+  let arrive!: (audio: Buffer) => void
+  const early = capture.voice(capture.mark(), new Promise<Buffer>(resolve => { arrive = resolve }))
+  const later = capture.voice(capture.mark(), Promise.resolve(audio))
+  const waited = capture.settled()
+  arrive(audio)
+  await waited
+  assert.ok((await later).at >= (await early).at + (await early).seconds, "the line marked first is said first")
+  assert.deepEqual(await streams((await capture.stop(turn.signal))[0]), ["audio", "video"])
+  await assert.rejects(capture.voice(resumed, Promise.resolve(audio)), /No recording in progress/, "a line cannot join a finished recording")
 
   // A recording a person started stays silent.
   await capture.start("user")
@@ -87,9 +101,9 @@ it("puts narration on the audio track of a recording, and leaves an un-narrated 
 
   // Stop task ends the wait for the last line instead of recording on.
   await capture.start("agent")
-  const late = await capture.narrate(capture.mark(), audio)
-  await capture.narrate(capture.mark(), audio)
-  await capture.narrate(capture.mark(), audio)
+  const late = await say()
+  await say()
+  await say()
   const stopping = performance.now()
   setTimeout(() => turn.abort(), 200)
   const [cut] = await capture.stop(turn.signal)
@@ -159,7 +173,7 @@ async function captureTool(t: TestContext, speak?: Speak) {
   await server.connect(serverTransport)
   await client.connect(clientTransport)
   t.after(async () => { await client.close(); await server.close(); await computer.close() })
-  const mark = t.mock.method(Capture.prototype, "mark", () => ({ clip: {}, at: 0 }))
+  const mark = t.mock.method(Capture.prototype, "mark", () => ({ at: 0 }))
   const call = async (action: string, text?: string) => {
     const result = await client.callTool({ name: "capture", arguments: { action, text } })
     return { isError: !!result.isError, text: (result.content as { text: string }[])[0].text }
@@ -175,7 +189,7 @@ it("tells the agent to narrate demo videos and says plainly when a video has no 
 
   t.mock.method(Capture.prototype, "start", async () => {})
   t.mock.method(Capture.prototype, "stop", async () => ["/tmp/video.mp4"])
-  const narrate = t.mock.method(Capture.prototype, "narrate", async () => ({ at: 0, seconds: 1 }))
+  const narrate = t.mock.method(Capture.prototype, "voice", async () => ({ at: 0, seconds: 1 }))
   assert.match((await call("start_recording")).text, /narrate/)
 
   // No speech access on this turn: the recording goes on, and every result says it is silent.
@@ -201,26 +215,40 @@ it("narrates in the Moyai voice and reports a speech failure without losing the 
     return Buffer.from("speech")
   })
   let narrated = true
-  t.mock.method(Capture.prototype, "narrate", async () => ({ at: 2, seconds: 3.5 }))
-  t.mock.method(Capture.prototype, "stop", async function (this: Capture) {
+  t.mock.method(Capture.prototype, "voice", async (_line: unknown, audio: Promise<Buffer>) => {
+    await audio
+    return { at: 2, seconds: 3.5 }
+  })
+  const queued = t.mock.method(Computer.prototype, "agent")
+  const stop = t.mock.method(Capture.prototype, "stop", async function (this: Capture) {
     this.narrated = narrated
     return ["/tmp/video.mp4"]
   })
 
   assert.match((await call("narrate")).text, /text/)
   const line = await call("narrate", "Here is the fix.")
+  assert.equal(queued.mock.callCount(), 1, "a line takes the desktop once, to mark its moment, so a takeover cannot drop it")
   assert.equal(line.isError, false)
   assert.match(line.text, /2\.0s.*3\.5s/)
   assert.deepEqual(spoken, ["Here is the fix."])
   assert.match((await call("stop_recording")).text, /^Video with narration ready in Computer\./)
 
-  // The desktop is free while the gateway speaks: another call runs before the line is added.
+  // The desktop is free while the gateway speaks: another call runs before the line comes back.
   t.mock.method(Capture.prototype, "screenshot", async () => ({ data: Buffer.from("screen") }))
   const slow = call("narrate", "slow")
   while (!speaking) await sleep(10)
   await client.callTool({ name: "capture", arguments: { action: "inspect" } })
+
+  // A stop called meanwhile waits for that line instead of finishing the video without it.
+  t.mock.method(Capture.prototype, "settled", () => slow)
+  const stops = stop.mock.callCount()
+  const stopped = call("stop_recording")
+  await sleep(100)
+  assert.equal(stop.mock.callCount(), stops, "stop_recording waits for the pending line")
   speaking()
   assert.equal((await slow).isError, false)
+  assert.equal((await stopped).isError, false)
+  assert.equal(stop.mock.callCount(), stops + 1)
 
   // Only a recording the agent started can be narrated, and the gateway is never asked.
   mark.mock.mockImplementationOnce(() => { throw new RecordingError("A person started this recording, so it stays silent. Narrate only a recording you started.") })

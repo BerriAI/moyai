@@ -537,33 +537,41 @@ export function computerMcp(computer: Computer, signal: AbortSignal, passwords?:
       action: z.enum(["inspect", "screenshot", "start_recording", "narrate", "stop_recording"]),
       text: z.string().optional().describe("For narrate: one or two short spoken sentences, up to 600 characters."),
     },
-  }, async ({ action, text: words }, extra) => {
+  }, async ({ action, text: spoken }, extra) => {
     const signal = active(extra.signal)
     const call = (run: (capture: Capture) => Promise<CallToolResult>) => callDesktop(computer, action === "inspect" || action === "screenshot",
       signal, (_, capture) => run(capture), "computer.capture_failed", "Could not capture the desktop.", action)
+    if (action === "stop_recording") {
+      // A line may still be on its way back from the gateway. Wait for it off the desktop queue,
+      // so the video keeps it and a person can still take control meanwhile.
+      let lines: Promise<unknown> | undefined
+      const waiting = await call(async capture => {
+        lines = capture.settled()
+        return text("")
+      })
+      if (!lines) return waiting
+      await Promise.race([lines, new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }))])
+    }
     if (action !== "narrate") return call(capture => captured(capture, action, signal))
-    const line = spokenText.safeParse(words)
-    if (!line.success) return failedTool("computer.capture_failed", "Pass the words to speak in text, up to 600 characters.")
-    // Hold the desktop only to mark the moment and to add the line, never while the gateway speaks.
-    let mark: ReturnType<Capture["mark"]> | undefined
-    const marked = await call(async capture => {
-      mark = capture.mark()
+    const words = spokenText.safeParse(spoken)
+    if (!words.success) return failedTool("computer.capture_failed", "Pass the words to speak in text, up to 600 characters.")
+    // Hold the desktop only to mark the moment, never while the gateway speaks.
+    let marked: { capture: Capture; line: ReturnType<Capture["mark"]> } | undefined
+    const refused = await call(async capture => {
+      marked = { capture, line: capture.mark() }
       return text("")
     })
-    if (!mark) return marked
+    if (!marked) return refused
     if (!speak) return failedTool("computer.narration_unavailable", noVoice + " Keep recording: this video will have no narration." + silentVideo)
-    let audio: Buffer
     try {
-      audio = await speak(line.data, signal)
+      const { at, seconds } = await marked.capture.voice(marked.line, speak(words.data, signal))
+      return text(`Narration starts at ${at.toFixed(1)}s and takes ${seconds.toFixed(1)}s to say. Do the step it describes now.`)
     } catch (error) {
       if (signal.aborted) return failedTool("computer.cancelled", "Computer call cancelled.")
+      if (error instanceof RecordingError) return failedTool("computer.capture_failed", error.message)
       return failedTool("computer.narration_unavailable", (error instanceof SpeechUnavailable ? error.message : "Moyai could not speak this line.") +
         " Keep recording: this line has no narration." + silentVideo)
     }
-    return call(async capture => {
-      const { at, seconds } = await capture.narrate(mark!, audio)
-      return text(`Narration starts at ${at.toFixed(1)}s and takes ${seconds.toFixed(1)}s to say. Do the step it describes now.`)
-    })
   })
 
   async function captured(capture: Capture, action: "inspect" | "screenshot" | "start_recording" | "stop_recording", signal: AbortSignal) {
