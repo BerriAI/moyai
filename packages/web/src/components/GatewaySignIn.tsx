@@ -68,6 +68,10 @@ export function GatewaySignIn({ children }: {
   const routerNavigate = useNavigate()
   const locationRef = React.useRef(routerLocation)
   locationRef.current = routerLocation
+  // The router hands out a new navigate function whenever the path changes. Reading it through a ref keeps
+  // `load` the same function, so opening a session does not check the sign-in again and redraw the app twice.
+  const navigateRef = React.useRef(routerNavigate)
+  navigateRef.current = routerNavigate
   const [emailLogin, setEmailLogin] = React.useState(() => new URLSearchParams(routerLocation.search).has("local"))
   const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "setup" | "error">("loading")
   const statusRef = React.useRef(status)
@@ -122,10 +126,10 @@ export function GatewaySignIn({ children }: {
         return
       }
       const pendingRoute = consumePendingRoute(locationRef.current.pathname)
-      if (pendingRoute) routerNavigate(pendingRoute, { replace: true })
+      if (pendingRoute) navigateRef.current(pendingRoute, { replace: true })
       setStatus("ready")
     })
-  }, [routerNavigate])
+  }, [])
 
   React.useEffect(() => {
     const loader = loaderRef.current!

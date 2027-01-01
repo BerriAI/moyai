@@ -5,6 +5,7 @@ import { errorMessage } from "./ManagementUI"
 import { closeMicrophone, openMicrophone } from "./microphone"
 import type { SessionTimeline } from "./sessionTimeline"
 import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, unheardTurns, type TalkPhase } from "./talkEvents"
+import { talkLive, talkOpening, talkUpdate, type TalkTold } from "./talkEvents"
 import "./talk.css"
 
 interface Call {
@@ -26,6 +27,8 @@ interface Call {
   open: number
   /** The newest finished turn already handed to the voice. */
   heard?: string
+  /** What the voice has been told, in silence, of the turn under way. */
+  told: TalkTold
   /** Requests said on Home that were not refused. The call carries over only into a session one of them starts. */
   starting: Array<{ callId: string; message: string }>
   /** Those words, while the call waits to see that the session it moved into opens with them. */
@@ -151,6 +154,21 @@ export function useTalk(options: TalkOptions) {
     ask()
   }
 
+  // Keeps the voice's picture of the session current without a word said, so it can answer "what are we working
+  // on?" itself. A call that joins a session is told where it stands. After that it hears of a turn that starts and,
+  // now and then, the step it is on. Returns how long until a step that was held back may be told.
+  const inform = (joining = false) => {
+    const current = call.current
+    const { sessionId, timeline, busy, needsApproval } = latest.current
+    if (!sessionId || current?.events.readyState !== "open" || current.claim !== undefined) return
+    const live = talkLive(timeline, busy, needsApproval)
+    const { told, note, wait } = talkUpdate(current.told, live, Date.now())
+    current.told = told
+    const text = joining ? talkOpening(live, latestAnswer(timeline.items)?.text) : note
+    if (text) tell(talkNote(text))
+    return wait
+  }
+
   const end = React.useCallback((error = "") => {
     const current = call.current
     if (!current) return
@@ -238,7 +256,7 @@ export function useTalk(options: TalkOptions) {
     // Made here, on the click, so the browser lets the orb's meter run.
     let meter: AudioContext | undefined
     try { meter = new AudioContext() } catch {}
-    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, starting: [], asked: false, replying: false, owed: false, muted: false, asking: new AbortController(), heard: finishedTurns(timeline.items).at(-1)?.id }
+    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, starting: [], asked: false, replying: false, owed: false, muted: false, asking: new AbortController(), heard: finishedTurns(timeline.items).at(-1)?.id, told: { at: 0, notes: 0 } }
     call.current = current
     // The call is live at once. The line opens underneath, and the wait is only named when it runs long.
     setState({ ...off, phase: "listening" })
@@ -293,15 +311,10 @@ export function useTalk(options: TalkOptions) {
         if (call.current !== current) return
         clearTimeout(current.slow)
         setState(now => ({ ...now, phase: "listening", up: true }))
-        // Enough to answer "where were we?" without asking the agent again.
-        const last = latestAnswer(timeline.items)
-        if (last) tell(talkNote(`The agent's latest answer in this session, for context. Do not read it out unless asked.\n\n${last.text.slice(0, 2000)}`))
-        // Whatever happened while the call was connecting comes first. Otherwise a few words show it can hear.
+        // The call carries on where the session is, so there is no greeting: the orb shows it can hear. Only news
+        // is spoken, which is whatever happened while the call was connecting.
+        inform(true)
         brief()
-        if (!current.replying) {
-          current.replying = true
-          current.events.send(JSON.stringify({ ...speak, response: { instructions: "Greet the person in three or four words so they know you can hear them." } }))
-        }
       }
       await peer.setLocalDescription(await peer.createOffer())
       const { sdp } = await api.talk(sessionId, peer.localDescription?.sdp ?? "", current.asking.signal)
@@ -352,6 +365,13 @@ export function useTalk(options: TalkOptions) {
   React.useEffect(report, [ended])
 
   React.useEffect(ask, [options.needsApproval])
+  // After the effects above, so nothing about a session reaches a call that is not yet known to belong to it.
+  React.useEffect(() => {
+    const wait = inform()
+    if (wait === undefined) return
+    const timer = setTimeout(inform, wait)
+    return () => clearTimeout(timer)
+  }, [options.sessionId, options.timeline, options.busy, options.needsApproval])
   React.useEffect(() => () => end(), [end])
 
   const { sending, silent, ...shown } = state

@@ -6,7 +6,7 @@ import "fake-indexeddb/auto"
 import type { SessionEvent } from "@moyai/shared"
 import { DeviceSessions } from "../src/deviceSessions"
 import React, { act } from "react"
-import { MemoryRouter } from "react-router"
+import { MemoryRouter, useNavigate } from "react-router"
 import { createServer } from "vite"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
@@ -57,12 +57,17 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
   const container = document.querySelector("#root")!
   const root = createRoot(container)
   cleanup.push(() => act(async () => root.unmount()))
+  let navigate!: ReturnType<typeof useNavigate>
+  const SignedIn = () => {
+    navigate = useNavigate()
+    return "Signed in"
+  }
   await act(async () => {
-    root.render(React.createElement(MemoryRouter, { initialEntries: [`/${search}`] }, React.createElement(GatewaySignIn, { children: () => "Signed in" })))
+    root.render(React.createElement(MemoryRouter, { initialEntries: [`/${search}`] }, React.createElement(GatewaySignIn, { children: () => React.createElement(SignedIn) })))
   })
   const starts = () => calls.filter(path => path === "/api/auth/litellm/start").length
   const button = () => container.querySelector("button") as HTMLButtonElement
-  return { container, navigations, calls, state, starts, button, window }
+  return { container, navigations, calls, state, starts, button, window, open: (path: string) => act(async () => { await navigate(path) }) }
 }
 
 test("local web sign-in opens gateway SSO immediately", async t => {
@@ -140,6 +145,15 @@ test("a sign-in that has ended leaves nothing of it on the device", async t => {
     for (let turn = 0; turn < 50 && await store.readTranscript("session"); turn++) await new Promise(resolve => setImmediate(resolve))
     assert.equal(await store.readTranscript("session"), undefined)
   })
+})
+
+test("opening a session does not check the sign-in again", async t => {
+  const page = await signIn(t, { authenticated: true })
+  assert.deepEqual(page.calls, ["/api/auth/config", "/api/me"])
+  await page.open("/sessions/sess-1")
+  await page.open("/settings")
+  assert.equal(page.container.textContent, "Signed in")
+  assert.deepEqual(page.calls, ["/api/auth/config", "/api/me"])
 })
 
 const config = { mode: "litellm", localWorkspace: false, setupRequired: false, passwordSignIn: false, ssoSignIn: true }
