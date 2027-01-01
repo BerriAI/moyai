@@ -715,6 +715,31 @@ describe("control plane orchestration MCP", () => {
     assert.equal((await store.getSession(session.id))!.needsYou, null)
   })
 
+  it("lets a session suggest next steps, and the user's next message clears them", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const session = await orchestrator.createSession({ userId: "alex", title: "Add budget alerts" })
+    await activeRun(store, session.id, "run-next")
+    const set = (steps: string[]) => call("run-next", undefined, "set_next_steps", { steps })
+    const saved = async () => (await store.getSession(session.id))!.nextSteps ?? null
+    assert.deepEqual(parseJson((await set([" Write the docs ", "Add tests", "Add tests"])).result), { nextSteps: ["Write the docs", "Add tests"] })
+    assert.deepEqual(await saved(), ["Write the docs", "Add tests"])
+    // Four steps, an empty one or an overlong one leaves what was there.
+    assert.equal((await set(["a", "b", "c", "d"])).result?.isError, true)
+    assert.equal((await set([" "])).result?.isError, true)
+    assert.equal((await set(["a".repeat(81)])).result?.isError, true)
+    assert.deepEqual(await saved(), ["Write the docs", "Add tests"])
+    // An agent's own message keeps them; the user's reply makes them stale.
+    await store.appendEvent(session.id, null, "assistant_message", { text: "Done." })
+    assert.deepEqual(await saved(), ["Write the docs", "Add tests"])
+    await store.appendEvent(session.id, null, "user_message", { text: "Add tests" }, { userAuthored: true })
+    assert.equal(await saved(), null)
+    await set(["Write the docs"])
+    assert.deepEqual(parseJson((await set([])).result), { nextSteps: null })
+    assert.equal(await saved(), null)
+  })
+
   it("hands an agent-started child the parent turn's permissions and allows steering it", async (t) => {
     const turns: RunnerTurnRequest[] = []
     const steeredTexts: string[] = []

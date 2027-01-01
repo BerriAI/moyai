@@ -3,6 +3,11 @@
 .markdown > * { margin-block: .8em; }
 .markdown > :first-child { margin-top: 0; }
 .markdown > :last-child { margin-bottom: 0; }
+/* A reply still arriving is drawn as several .markdown parts. They lay out as one: only the wrapper makes a box, and
+   a part after another keeps the space above its first block, which the margin below the block before it collapses into. */
+.markdown-stream { display: flow-root; white-space: normal; }
+.markdown-stream > .markdown { display: contents; }
+.markdown-stream > .markdown ~ .markdown > :first-child { margin-top: .8em; }
 .markdown :is(h1, h2, h3, h4, h5, h6) { margin-block: var(--ui-space-7) var(--ui-space-4); font-size: var(--ui-text-md); line-height: var(--ui-leading-normal); font-weight: var(--ui-weight-semibold); letter-spacing: -.01em; }
 .markdown :is(h1, h2) { font-size: var(--ui-text-lg); }
 .markdown :is(h1, h2, h3, h4, h5, h6) + * { margin-top: 0; }
