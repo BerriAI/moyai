@@ -6,6 +6,7 @@ import { api, type ModelItem } from "../v2-api"
 import { modelAfterHarnessChange, modelLabel } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import { ModelLogo } from "./ModelLogo"
 import { SearchSelect } from "./SearchSelect"
 
 export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harnesses, models, modelsError }: {
@@ -95,9 +96,9 @@ function ProfileEditor({ name, profile, profiles, harnesses, models, modelsError
   const offered = models.filter(model => modelAvailableForHarness(model, harnessId))
   const validModel = offered.some(model => model.id === modelId)
   const agentOptions = harnesses.map(harness => ({ value: harness.id, label: harness.name, icon: <HarnessLogo harnessId={harness.id} size={15} /> }))
-  const modelOptions = offered.map(model => ({ value: model.id, label: modelLabel(model.id) }))
+  const modelOptions = offered.map(model => ({ value: model.id, label: modelLabel(model.id), icon: <ModelLogo modelId={model.id} /> }))
   if (harnessId && !validHarness) agentOptions.unshift({ value: harnessId, label: `${harnessId} (unavailable)`, icon: <HarnessLogo harnessId={harnessId} size={15} /> })
-  if (modelId && !validModel) modelOptions.unshift({ value: modelId, label: `${modelLabel(modelId)} (unavailable)` })
+  if (modelId && !validModel) modelOptions.unshift({ value: modelId, label: `${modelLabel(modelId)} (unavailable)`, icon: <ModelLogo modelId={modelId} /> })
   const overwrites = !name && Object.hasOwn(profiles, nameInput)
 
   function submit(event: React.FormEvent) {

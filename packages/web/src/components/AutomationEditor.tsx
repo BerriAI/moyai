@@ -8,6 +8,7 @@ import { automationScheduleLabel, DAYS } from "./automationState"
 import { BotReachNote } from "./BotReachNote"
 import { HarnessLogo } from "./HarnessLogo"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import { ModelLogo } from "./ModelLogo"
 import { SearchSelect } from "./SearchSelect"
 import "./automations.css"
 
@@ -109,9 +110,9 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
   const defaultModel = defaults && workspaceDefaultModel(defaults.modelId, harnessId, models)
   const modelOptions = [
     { value: "", label: defaultModel ? `Workspace default (${modelLabel(defaultModel)})` : "Workspace default" },
-    ...[...new Set([modelId, editing?.modelId ?? ""])].filter(id => id && !models.some(model => model.id === id)).map(id => ({ value: id, label: modelLabel(id) })),
-    ...suggested.map(({ id }) => ({ value: id, label: modelLabel(id), group: "Suggested" })),
-    ...offered.filter(model => !suggested.includes(model)).map(({ id }) => ({ value: id, label: modelLabel(id), group: "All models" })),
+    ...[...new Set([modelId, editing?.modelId ?? ""])].filter(id => id && !models.some(model => model.id === id)).map(id => ({ value: id, label: modelLabel(id), icon: <ModelLogo modelId={id} /> })),
+    ...suggested.map(({ id }) => ({ value: id, label: modelLabel(id), icon: <ModelLogo modelId={id} />, group: "Suggested" })),
+    ...offered.filter(model => !suggested.includes(model)).map(({ id }) => ({ value: id, label: modelLabel(id), icon: <ModelLogo modelId={id} />, group: "All models" })),
   ]
 
   function save(event: React.FormEvent) {
