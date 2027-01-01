@@ -3,6 +3,8 @@ import { useQuery } from "@tanstack/react-query"
 import { ArrowUpRight, ChevronRight, LoaderCircle, Plus, Search } from "lucide-react"
 import type { Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
+import { usePhone } from "../phone"
+import { useSidebarScroll } from "../sidebarScrollState"
 import { api } from "../v2-api"
 import { BotAvatar } from "./BotAvatar"
 import { BotRow } from "./BotMenu"
@@ -193,9 +195,11 @@ export function HomeBots({ sessions, onCreate, onOpenSession }: { sessions: Sess
 }
 
 /** Bots on top, and the selected bot's sessions under them. */
-export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, toolsEnabled, children }: {
+export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, onSearching, toolsEnabled, children }: {
   botId: string | undefined; inChat: boolean; sessions: Session[]; accountId?: string
   onOpenSession: OpenSession; toolsEnabled?: boolean
+  /** Told while a search narrows the bots, for the phone menu, which scrolls this pane as part of itself. */
+  onSearching?: (searching: boolean) => void
   /** The selected bot's sessions. */
   children: React.ReactNode
 }) {
@@ -205,6 +209,15 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
   const [search, setSearch] = React.useState<string>()
   const chat = useBotChat(onOpenSession, sessions)
   const term = search?.trim().toLowerCase() ?? ""
+  const phone = usePhone()
+  // On a phone the menu scrolls as a whole and keeps its own place. A search is another list.
+  const botsScroll = useSidebarScroll(phone || term ? undefined : "bots")
+  const searching = Boolean(term)
+  // Before the browser paints and reports the shorter list's scroll, so the menu is no longer following by then.
+  React.useLayoutEffect(() => {
+    onSearching?.(searching)
+    return () => onSearching?.(false)
+  }, [searching, onSearching])
   const found = bots?.filter(bot => bot.enabled && `${bot.name} ${bot.description}`.toLowerCase().includes(term)) ?? []
   const mine = found.filter(bot => !accountId || bot.ownerId === accountId)
   const shared = found.filter(bot => accountId && bot.ownerId !== accountId)
@@ -224,7 +237,7 @@ export function BotSidebar({ botId, inChat, sessions, accountId, onOpenSession, 
       <input type="search" autoFocus aria-label="Search bots" placeholder="Search bots" value={search} onChange={event => setSearch(event.target.value)}
         onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setSearch(undefined) } }} /></label>}
     {(actionError || error || chat.error) && <ErrorNotice>{actionError || error || chat.error}</ErrorNotice>}
-    <div className="bot-sidebar-list">
+    <div className="bot-sidebar-list" ref={botsScroll}>
       {mine.map(row)}
       {shared.length > 0 && <><h3>Shared with me</h3>{shared.map(row)}</>}
       {term && !found.length && <p role="status">No matching bots</p>}
