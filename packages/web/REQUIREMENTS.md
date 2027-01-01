@@ -31,6 +31,12 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - It clears only the ask on screen, so one the agent has since replaced stays in Needs you.
 - The next time the agent asks, the session returns to Needs you.
 
+## Board
+
+- A column draws its first 16 cards and adds more as the reader scrolls toward the last one drawn. Its count is of every card, drawn or not, and a screen reader is told how many are still to come. Search looks through every card. A browser without IntersectionObserver draws them all.
+- A card's actions menu is built the first time it is opened. Enter, Space and the down arrow open it on its first item, and closing it returns focus to its button.
+- A list update redraws only the cards whose session changed.
+
 ## Search
 
 - Search matches the session title and last user message; Enter opens the first result.
@@ -55,7 +61,9 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
 - A session's row asks for its session ahead of the click that opens it, one session at a time: a mouse as it presses, a finger as it lifts from a tap. A touch that scrolls or holds asks for nothing, and a request no click follows within two seconds is stopped.
 - A conversation kept from a recent visit draws from the list’s row and the kept messages once the tap has painted, without waiting for the server. Its running state and approvals follow with the server's answer, and a failed answer shows the error and Retry in its place. Bot chats, a teammate's session and a link to an approval wait for the answer. Up to two conversations are kept, each up to about eight million characters.
-- A finished reply is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer replies have taken its place.
+- A finished reply or Slack message is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer ones have taken its place.
+- A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
+- A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.
 
 ## Navigation
 
