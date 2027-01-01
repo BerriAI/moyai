@@ -9,6 +9,7 @@ import { sessionPath } from "../sessionRoute"
 import { sessionStatus } from "./SessionStatus"
 import { IncognitoIcon } from "./Incognito"
 import { MuteAction, MutedBell } from "./Notifications"
+import { changeNoun, changeNumber } from "./pullRequestState"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" })
@@ -345,6 +346,11 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
   const prs = session.pullRequests?.length ?? 0
   const prState = pullRequestState(session.pullRequests)
   const PrIcon = prState ? prStates[prState].Icon : GitPullRequest
+  // One pull request is named by its number, so the icon alone says which it is and where it stands.
+  const [onlyPr] = session.pullRequests ?? []
+  const prLabel = prState && (prs === 1 && onlyPr
+    ? `${changeNoun(onlyPr.repository)} ${changeNumber(onlyPr.repository, onlyPr.prNumber)} ${prStates[prState].label}`
+    : `${prs} pull requests, ${prStates[prState].label}`)
   const linked = session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />
   const phone = usePhone()
   const [menuOpen, setMenuOpen] = React.useState(false)
@@ -363,8 +369,7 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
         <time className="session-state" data-tone={tone} data-short={shortTime(sent, now)} dateTime={session.lastUserMessage?.at ?? session.createdAt}
           aria-label={`${label}. ${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{label}</time>
         {session.sharedBy && <span className="session-owner" title={`Started by ${session.sharedBy}`}>Started by {session.sharedBy}</span>}
-        {prState && <span className="session-prs" data-state={prState}
-          aria-label={`${prs} pull request${prs === 1 ? "" : "s"}, ${prStates[prState].label}`}>
+        {prState && <span className="session-prs" data-state={prState} aria-label={prLabel} title={prLabel} role="img" data-count={prs}>
           <PrIcon size={12} aria-hidden />{prs}</span>}
         {session.incognito && !child && <span className="session-source"><IncognitoIcon size={12} aria-label="Incognito" /></span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}

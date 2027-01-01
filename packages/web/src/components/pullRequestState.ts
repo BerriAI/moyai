@@ -8,6 +8,8 @@ export function reviewablePullRequests(pullRequests: SessionPullRequestSummary[]
 /** GitHub keys are "owner/name". Others start with their host, as GitLab's "host/group/project" does. */
 /** GitHub repositories are owner/name. GitLab ones carry the host and at least one group, even on a single-label host. */
 const onGitHub = (repository: string) => repository.split("/").length === 2
+/** What each host calls one: "PR" on GitHub, "MR" on GitLab. */
+export const changeNoun = (repository: string) => onGitHub(repository) ? "PR" : "MR"
 export const hostName = (repository: string) => onGitHub(repository) ? "GitHub" : "GitLab"
 /** "#7" on GitHub, "!7" on GitLab, as each host writes them. */
 export const changeNumber = (repository: string, number: number) => `${onGitHub(repository) ? "#" : "!"}${number}`

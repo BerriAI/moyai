@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import test from "node:test"
 import { act, createElement } from "react"
@@ -286,6 +287,34 @@ test("the pull request badge takes GitHub's state: open, then merged, then close
   assert.equal(badge(["closed", "merged"]), "merged")
   assert.equal(badge(["closed"]), "closed")
   assert.equal(badge([]), undefined)
+})
+
+// The phone sidebar keeps one line per session and hid everything in the byline but the state,
+// which left no sign of a pull request there.
+test("the phone sidebar keeps the pull request badge, named by its number and state", () => {
+  const badge = (status: string) => renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([{ ...first, pullRequests: [{ repository: "o/r", prNumber: 123, branch: "b", status }] }], new Set()),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  })).match(/<span class="session-prs"[^]*?<\/span>/)?.[0] ?? ""
+  for (const [status, icon] of [["open", "lucide-git-pull-request"], ["merged", "lucide-git-merge"], ["closed", "lucide-git-pull-request-closed"]]) {
+    const markup = badge(status)
+    assert.match(markup, new RegExp(`data-state="${status}"`))
+    assert.match(markup, new RegExp(`(aria-label|title)="PR #123 ${status}"[^>]*(aria-label|title)="PR #123 ${status}"`))
+    assert.match(markup, new RegExp(`class="[^"]*\\b${icon}\\b(?!-)`))
+  }
+  const css = readFileSync(new URL("../src/mobile.css", import.meta.url), "utf8")
+  const hidden = [...css.matchAll(/\.mobile-sidebar \.session-byline > ([^{]+)\{[^}]*display: none/g)].map(match => match[1])
+  assert.ok(hidden.length, "mobile.css trims the byline to one line")
+  for (const selector of hidden) assert.match(selector, /:not\([^)]*\.session-prs/, "the pull request badge stays on a phone")
+  // A lone pull request is just its icon on a phone, which the stylesheet decides from the count on the badge.
+  assert.match(badge("open"), /data-count="1"/)
+  const two = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([{ ...first, pullRequests: [1, 2].map(prNumber => ({ repository: "o/r", prNumber, branch: `b${prNumber}`, status: "open" })) }], new Set()),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  }))
+  assert.match(two, /class="session-prs"[^>]*data-count="2"/)
+  const iconOnly = [...css.matchAll(/\.mobile-sidebar \.session-prs(\[[^\]]*\])? \{[^}]*font-size: 0/g)].map(match => match[1])
+  assert.deepEqual(iconOnly, ['[data-count="1"]'], "only a lone pull request drops its count")
 })
 
 test("the list answers what needs you, what is working, and what happened, in that order", () => {
