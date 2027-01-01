@@ -8,7 +8,6 @@ import { Agent } from "undici"
 import { adminMcpSession } from "../credentials/gateway.js"
 import { CredentialBroker } from "../credentials/broker.js"
 import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
-import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
 import {
   CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED,
   CHECKPOINT_UPLOAD_MARGIN_MS,
@@ -23,7 +22,6 @@ import {
   RunnerStreamEventSchema,
   RunnerGitCheckoutMismatch,
   RunnerGitPushConflictReason,
-  RunnerGitRebaseResult,
   type Blueprint,
   type Bot,
   type HarnessEntry,
@@ -80,7 +78,9 @@ import { GitHubAccess, GitHubAccessError, GitHubToolGuidanceError, localHandoffI
 import { findDirectoryUser } from "../auth/accounts.js"
 import { proxyTeamId } from "../auth/auth.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
-import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
+import { SecretBox, workspaceDirection, workspaceInputs, type AuthoredMessage } from "../workspace/messages.js"
+import { workspaceReply } from "../workspace/reply.js"
+import type { TurnActor, WorkspaceTools } from "../workspace/tools.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, ownerTools, sessionKeepsAccess, wakeKeepsAccess, type SessionWake } from "./session-wakes.js"
 import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
@@ -123,12 +123,6 @@ interface NewSession extends HarnessSubject {
   acting?: boolean
   permissionMode?: Session["permissionMode"]
   conversation?: { key: string; loginRevision?: string; openingMessageId?: string }
-}
-
-export interface AuthoredMessage {
-  text: string
-  source: Record<string, string>
-  files?: { id: string; name?: string }[]
 }
 
 /** Shared sessions in one sidebar. Each one costs an access check. */
@@ -539,7 +533,7 @@ export class SessionOrchestrator {
   readonly pullRequestEvents: PullRequestEvents
   /** Repository-keyed git provider calls (GitHub, plus any other configured provider). */
   readonly git: GitRouter
-  /** Set by the Slack integration to mark merged PRs in their session's thread. */
+  /** Set by a chat surface to mark merged PRs in their session's conversation. */
   onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
@@ -564,7 +558,14 @@ export class SessionOrchestrator {
       throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
     }
     this.box = new SecretBox(config.sessionSecret)
-    this.git = new GitRouter(github, configuredProviders(config, store))
+    this.git = new GitRouter(github, configuredProviders(config, store), {
+      store,
+      credentials: () => this.credentials.github,
+      gitStatus: (session, path) => this.gitStatus(session, path),
+      gitRequest: (session, path, init, onPushConflict) => this.gitRequest(session, path, init, onPushConflict),
+      trackPullRequest: (session, input, url) => this.pullRequestEvents.trackPullRequest(session, input, url),
+      busy: () => new SessionBusy(),
+    })
     this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools, this.git.registry)
     this.wakes = new SessionWakes(store, this.git, (tx, session, wake) => this.enqueueWake(tx, session, wake))
     this.goals = new GoalManager(store, { onChange: userId => this.sessionWatches.get(userId)?.wake() })
@@ -1898,81 +1899,6 @@ export class SessionOrchestrator {
       response.status === 401 ? "runner_unauthorized" : undefined)
   }
 
-  private async pushSessionBranch(
-    session: Session,
-    input: OpenSessionPullRequest,
-    options: { run?: Run; mode?: "linked-user" | "user-or-app"; allowRebase?: boolean; assertActive?: () => Promise<void>; span?: ReturnType<typeof trace.getActiveSpan> } = {},
-  ): Promise<string> {
-    const maxRebaseRetries = options.allowRebase === false ? 0 : 2
-    let commit = input.commit
-    for (let attempt = 0; attempt <= maxRebaseRetries; attempt++) {
-      await options.assertActive?.()
-      const current = await this.store.getSession(session.id)
-      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
-        if (!options.run) throw new SessionBusy()
-        throw new GitHubAccessError("Session workspace changed before push. Try again.", 409, "workspace_changed_before_push")
-      }
-      if (!options.run && !canUseSessionGit(current.status)) throw new SessionBusy()
-      let conflictReason: RunnerGitPushConflictReason | undefined
-      let pushError: unknown
-      try {
-        await this.gitRequest(session, "/git/push", {
-          method: "POST",
-          body: JSON.stringify({
-            sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-            repository: input.repository, branch: input.branch, commit,
-            relay: await this.credentials.github.gitPushRelay(session, { ...input, commit }, options.run, options.mode),
-            readCapability: (await this.credentials.github.gitReadRelay(session, input.repository, options.run)).capability,
-            ...(options.run ? { runId: options.run.id } : {}),
-          }),
-        }, (reason, mismatch) => {
-          conflictReason = reason
-          if (mismatch) options.span?.setAttribute("moyai.pull_request.checkout_mismatch", mismatch)
-        })
-        return commit
-      } catch (error) {
-        if (conflictReason !== "non_fast_forward" || attempt >= maxRebaseRetries) {
-          if (conflictReason) options.span?.setAttribute("moyai.pull_request.push_reason", conflictReason)
-          throw error
-        }
-        pushError = error
-      }
-      await options.assertActive?.()
-      const beforeRebase = await this.store.getSession(session.id)
-      if (!beforeRebase || beforeRebase.sandboxId !== session.sandboxId || beforeRebase.writerEpoch !== session.writerEpoch) {
-        if (!options.run) throw new SessionBusy()
-        throw new GitHubAccessError("Session workspace changed before rebase. Try again.", 409, "workspace_changed_before_push")
-      }
-      if (!options.run && !canUseSessionGit(beforeRebase.status)) throw new SessionBusy()
-      let rebased: unknown
-      try {
-        rebased = await this.gitRequest(session, "/git/rebase", {
-          method: "POST",
-          body: JSON.stringify({
-            sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-            repository: input.repository, branch: input.branch, commit,
-            relay: await this.credentials.github.gitReadRelay(session, input.repository, options.run),
-            ...(options.run ? { runId: options.run.id } : {}),
-          }),
-        }, reason => { options.span?.setAttribute("moyai.pull_request.push_reason", reason) })
-      } catch (rebaseError) {
-        // Older runners without /git/rebase return 404 with no repository error; preserve the original non-fast-forward conflict.
-        if (rebaseError instanceof GitHubAccessError && rebaseError.statusCode === 404 && !rebaseError.message.includes("repository")) {
-          options.span?.setAttribute("moyai.pull_request.push_reason", "non_fast_forward")
-          throw pushError
-        }
-        throw rebaseError
-      }
-      const parsed = RunnerGitRebaseResult.safeParse(rebased)
-      if (!parsed.success) {
-        throw new GitHubAccessError("The session workspace returned an invalid rebase response.", 502, "invalid_rebase_response")
-      }
-      commit = parsed.data.commit
-      options.span?.setAttribute("moyai.pull_request.rebased", true)
-    }
-    return commit
-  }
-
   async gitStatus(session: Session, path?: string): Promise<SessionGitStatus> {
     if (!session.sandboxId || !session.sandboxEndpoint || !canUseSessionGit(session.status)) {
       throw new GitHubAccessError("The session workspace is not ready. Try again shortly.", 409)
@@ -2096,20 +2022,6 @@ export class SessionOrchestrator {
     } catch { /* The runner is unreachable or the client left. */ }
   }
 
-  async openPullRequest(session: Session, input: OpenSessionPullRequest) {
-    const { repositories } = await this.gitStatus(session, input.path)
-    const repo = repositories.find(item => item.path === input.path)
-    if (!repo || repo.repository !== input.repository || repo.branch !== input.branch || repo.lastCommit?.id !== input.commit) {
-      throw new GitHubAccessError("The checkout changed or is not active. Refresh its Git status and try again.", 409)
-    }
-    let pushedCommit = input.commit
-    const opened = await this.git.openSessionPullRequest(session.userId, input, async () => {
-      pushedCommit = await this.pushSessionBranch(session, input)
-    })
-    await this.pullRequestEvents.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})
-    return opened
-  }
-
   /**
    * Agent-initiated PR path: called from the open_pull_request MCP tool during an active run.
    * Does not require idle/failed session status — the agent IS the running turn.
@@ -2166,7 +2078,7 @@ export class SessionOrchestrator {
     const opened = await this.credentials.github.openPullRequest(run, { ...input, updateExisting: true }, async () => {
       await assertActive()
       span?.setAttribute("moyai.pull_request.stage", "push")
-      pushedCommit = await this.pushSessionBranch(session, input, { run, mode, allowRebase: !approvedHandoff, assertActive, span })
+      pushedCommit = await this.git.pullRequests.pushBranch(session, input, { run, mode, allowRebase: !approvedHandoff, assertActive, span })
       span?.setAttribute("moyai.pull_request.stage", "publish")
     }, assertActive, mode)
     if (run.initiatorUserId === session.userId) await this.pullRequestEvents.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})
@@ -2342,9 +2254,8 @@ export class SessionOrchestrator {
     return this.runtime().blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
   }
 
-  // Early tool-first progress belongs to turns a person is watching: the web
-  // composer, or a chat conversation that streams messages (Slack and other
-  // agentchat DMs and threads). Wakes and task follow-ups stay silent.
+  // Early tool-first progress belongs to turns a person is watching: the web composer, or a chat
+  // conversation that streams messages (agentchat DMs and threads). Wakes and task follow-ups stay silent.
   private turnProgressDeadline(run: Run, reply: { streamMessages?: boolean } | undefined) {
     return (run.initiatorSource === "web" || reply?.streamMessages)
       && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
@@ -2472,7 +2383,7 @@ export class SessionOrchestrator {
       ? (tools.length <= 2048 ? `The bot's current LiteLLM MCP tools are ${tools}. ` : "")
         + "For connector requests, look up the selected tool with ToolSearch when available."
       : undefined
-    const reply = this.credentials.slack.reply(source)
+    const reply = workspaceReply(source)
     const progressDeadline = this.turnProgressDeadline(run, reply)
     const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
@@ -3171,7 +3082,7 @@ export class SessionOrchestrator {
           // dropped secret-bearing deltas, so replayed ones are recorded.
           resumedWithSecrets = secrets.length > 0
           const prompt = await this.store.turnStart(sessionId, run.id)
-          progressDeadline = this.turnProgressDeadline(run, this.credentials.slack.reply(prompt?.source ?? undefined))
+          progressDeadline = this.turnProgressDeadline(run, workspaceReply(prompt?.source ?? undefined))
         }
         return { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody }
       }

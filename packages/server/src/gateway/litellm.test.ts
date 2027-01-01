@@ -7,7 +7,6 @@ import Fastify from "fastify"
 import { AccountError } from "../auth/accounts.js"
 import { loadConfig, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import type { AutomationScheduler } from "../routes/automations.js"
 import { registerIntegrationRoutes } from "../routes/integrations.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
@@ -636,7 +635,7 @@ describe("gateway MCP registry", () => {
   it("returns a retryable, sanitized API error when the gateway is unavailable", async (t) => {
     t.mock.method(globalThis, "fetch", async () => { throw new Error("private-test-key: upstream details") })
     const app = Fastify()
-    registerIntegrationRoutes(app, config, {} as Store, {} as AutomationScheduler, new LiteLLMGateway(config))
+    registerIntegrationRoutes(app, config, {} as Store, new LiteLLMGateway(config))
     try {
       const response = await app.inject({ method: "GET", url: "/api/integrations/mcps" })
       assert.equal(response.statusCode, 502)
