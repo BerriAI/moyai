@@ -92,6 +92,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A handler given to the session list, the conversation or the composer acts on the page as it is on screen when it is called, even if that part has not been redrawn since. One held by a page that is hidden acts as when that page was last shown, so a send still waiting there cannot open its session over the page the person moved to.
 - When the open session and its list row both carry a goal, the newer one shows, whichever arrived last. A goal that only the list row carries is taken when the list changes.
 
+## First load
+
+- Home loads without the code for the transcript, the Markdown parser, or the pages behind other tabs (Board, Automations, Artifacts, Skills, MCPs, Agents, Settings and Connections). Each loads when it is first needed.
+- The transcript's code is requested when a session is chosen, alongside its events, and ahead of that once Home is idle. A session keeps its loading sketch until both have arrived, so a linked approval or message is there when the session first draws.
+- A page that is still loading shows a status line in its place. The open session stays mounted behind it, and the list of sections in Customizations and Settings stays on screen.
+- Code fetched ahead of need never reloads the page when its download fails. The reload is left to the moment the code is needed.
+- The styles of pages that load later stay in the first stylesheet, in their original order, because pages share rules.
+
 ## Navigation
 
 - The URL is the single source of truth for navigation (active tab, session, and settings section); never mirror route state in React `useState` or hand-roll `window.history` sync.
