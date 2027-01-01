@@ -40,12 +40,15 @@ const SessionExecutionSettings = lazyChunk(() => import("./SessionExecutionSetti
 const HarnessSettings = lazyChunk(() => import("./HarnessSettings").then(module => module.HarnessSettings))
 const GatewayModelsCard = lazyChunk(() => import("./GatewayModelsCard").then(module => module.GatewayModelsCard))
 const WorkloadIdentitySettings = lazyChunk(() => import("./WorkloadIdentitySettings").then(module => module.WorkloadIdentitySettings))
-const sectionChunks: Partial<Record<SettingsSection, { load: () => Promise<unknown>; preloadWhenIdle: () => () => void }>> = {
-  usage: UsageAnalyticsPanel, "session-execution": SessionExecutionSettings, harnesses: HarnessSettings, gateway: GatewayModelsCard,
-  "security-privacy": WorkloadIdentitySettings,
+type SectionChunk = { load: () => Promise<unknown>; ready: () => boolean; preloadWhenIdle: () => () => void }
+// Sections whose whole page is one chunk.
+const sectionPages: Partial<Record<SettingsSection, SectionChunk>> = {
+  usage: UsageAnalyticsPanel, "session-execution": SessionExecutionSettings, harnesses: HarnessSettings,
 }
-/** Fetches the code a section needs beyond Settings itself, if it has any. */
-export const sectionCode = (section: SettingsSection) => sectionChunks[section]?.load()
+// Every section with code of its own. The last two draw the rest of their page without it.
+const sectionChunks: Partial<Record<SettingsSection, SectionChunk>> = {
+  ...sectionPages, gateway: GatewayModelsCard, "security-privacy": WorkloadIdentitySettings,
+}
 const sectionLoading = <p role="status">Loading settings…</p>
 
 const BUILT_IN_ROLE_LABEL: Record<string, string> = { admin: "Admin", member: "Member" }
@@ -156,6 +159,13 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
     setUsersRoleFilter(roleId)
     onSelectSection("people-and-access", "users")
   }, [onSelectSection])
+  // Settings opened straight on a section that is one chunk waits for it here, behind the loading line that is
+  // already showing, and then draws once. It is the section this account may open, so nobody waits for code they
+  // cannot use. Switching sections later never waits here: that section shows its own loading line in the frame.
+  const [opened] = React.useState(active)
+  const openedPage = active === opened ? sectionPages[active] : undefined
+  // Thrown rather than passed to React.use: use would also suspend for a moment on a chunk that is already here.
+  if (openedPage && !openedPage.ready()) throw openedPage.load()
   // Once Settings is open the next tap is likely another section, so the ones this account can open are
   // fetched while the page is idle.
   const ahead = items.map(([id]) => id).filter(id => sectionChunks[id]).join(" ")

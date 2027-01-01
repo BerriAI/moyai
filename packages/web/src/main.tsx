@@ -42,7 +42,7 @@ import {
   openCreatedSession, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
-import { defaultRoute, parseAppRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
+import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
 import { canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { usePageUsage } from "./pageUsage"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
@@ -72,12 +72,7 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
   return apps
 }
 
-const Settings = lazyChunk(() => import("./components/Settings").then(async module => {
-  // A page opened straight on a section with code of its own waits for both, and draws once instead of loading twice.
-  const route = parseAppRoute(location.pathname, location.search, location.hash)
-  if (route.tab === "settings") await module.sectionCode(route.section)
-  return module.default
-}))
+const Settings = lazyChunk(() => import("./components/Settings").then(module => module.default))
 const emptyTimeline = createSessionTimeline().snapshot()
 const NO_MODELS = "No models are available. Ask an admin to check the AI Gateway settings."
 /** Whether the composer of a chat offers skills and connectors. Other chats send a chosen skill to a new one. */

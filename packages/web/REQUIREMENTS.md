@@ -69,7 +69,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - Profile draws without the code for the Usage dashboard and the Administration sections (Session execution, Harnesses, the AI Gateway model list, Cloud access). Each is its own chunk, fetched when its section is first opened.
 - Once the signed-in page is idle it fetches the Settings code, and open Settings fetches those sections the account can open. A section whose code is already there draws in the same step as the tap, with no loading line.
-- Switching to a section whose code has not arrived says so inside the Settings frame: the section list and the page title stay. A page opened straight on such a section loads its code together with Settings and draws once.
+- Switching to a section whose code has not arrived says so inside the Settings frame: the section list and the page title stay. Settings opened straight on Usage, Session execution or Harnesses waits for that code behind the loading line already showing and draws once. A link to a section the account may not open lands on Profile without waiting for that section's code.
 - Code fetched ahead of need never reloads the page when the fetch fails. Opening that page later reloads once, as for any missing chunk.
 
 ## Connecting an MCP client

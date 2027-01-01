@@ -59,6 +59,8 @@ export function reloadOnceOnChunkError(deps: ChunkReloadDeps): boolean {
 }
 
 let chunksAhead = 0
+const quietFailures = new WeakSet<object>()
+const isQuietFailure = (error: unknown) => typeof error === "object" && error !== null && quietFailures.has(error)
 
 /**
  * Fetches a chunk before anyone opens the page that needs it. A failure stays quiet: reloading for code
@@ -67,7 +69,9 @@ let chunksAhead = 0
  */
 export function preloadChunk(load: () => Promise<unknown>): void {
   chunksAhead++
-  void Promise.resolve().then(load).catch(() => {}).finally(() => { chunksAhead-- })
+  void Promise.resolve().then(load).catch(error => {
+    if (typeof error === "object" && error !== null) quietFailures.add(error)
+  }).finally(() => { chunksAhead-- })
 }
 
 type IdleHost = {
@@ -91,6 +95,8 @@ export function preloadChunkWhenIdle(load: () => Promise<unknown>, host: IdleHos
 
 type ChunkErrorEventLike = {
   preventDefault?: () => void
+  /** The error of a failed fetch, on the build tool's own event. */
+  payload?: unknown
   error?: unknown
   message?: unknown
   reason?: unknown
@@ -104,10 +110,14 @@ export function installChunkReloadHandlers(
   // dynamic import fails to load. preventDefault suppresses the rethrow, but
   // only when we actually reload — otherwise let React surface the error.
   target.addEventListener("vite:preloadError", (event) => {
-    // A chunk fetched ahead of need may fail quietly. Its error goes back to preloadChunk, which drops it.
-    // This event does not say which fetch failed, so one that was asked for meanwhile is left to the error
-    // boundary and the listeners below, which reload for it the same way.
-    if (chunksAhead > 0) return
+    // A chunk fetched ahead of need may fail quietly. This event does not say which fetch failed, but it carries
+    // the error the import then rejects with. So while an early fetch is pending, wait for preloadChunk to take
+    // that error as its own. If it does not, a fetch somebody asked for failed, and the page reloads as usual.
+    if (chunksAhead > 0) {
+      const error = event.payload
+      setTimeout(() => { if (!isQuietFailure(error)) reloadOnceOnChunkError(deps) }, 0)
+      return
+    }
     if (reloadOnceOnChunkError(deps)) event.preventDefault?.()
   })
   target.addEventListener("error", (event) => {

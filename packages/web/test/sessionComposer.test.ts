@@ -2824,7 +2824,7 @@ test("Settings groups the same authorized sections in the sidebar and mobile pic
 })
 
 test("Settings leaves the Usage and Administration code out of what Profile loads, and fetches it once the page is idle", async t => {
-  const { renderSettings, container, window, server } = await sessionView(t)
+  const { renderSettings, renderProfiles, container, window, server } = await sessionView(t)
   // Every section here draws its heading before its data, so a failed read is enough.
   t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Unavailable" }, { status: 503 }))
   const idle: Array<(() => void) | undefined> = []
@@ -2849,29 +2849,37 @@ test("Settings leaves the Usage and Administration code out of what Profile load
   assert.deepEqual(await loaded(), [], "Profile draws without the code of any other section")
   assert.equal(idle.length, 1, "of those sections a member can open only Usage, so only that is fetched ahead")
 
-  // A page opened straight on a section asks for that section's code while Settings itself loads.
-  const { sectionCode } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
-  assert.equal(sectionCode("profile"), undefined, "Profile has no code of its own to wait for")
-  await sectionCode("gateway")
-  assert.deepEqual(await loaded(), ["GatewayModelsCard"])
+  // An old link to a section a member may not open lands on Profile without waiting for that section's code.
+  await renderSettings({ ...props, account, section: "harnesses" })
+  assert.equal(container.querySelector("h1")?.textContent, "Profile")
+  assert.deepEqual(await loaded(), [])
 
-  // A section opened before its code arrives keeps the page frame and says it is loading.
+  // Settings opened straight on a section waits for its code before it draws, so no loading line shows inside it.
   const admin = { ...account, role: "admin" } as const
+  let loadingLines = 0
+  const watch = new window.MutationObserver(() => { if (/Loading settings/.test(container.textContent ?? "")) loadingLines++ })
+  await renderProfiles()
+  watch.observe(container, { childList: true, subtree: true, characterData: true })
+  await renderSettings({ ...props, account: admin, section: "session-execution" })
+  assert.ok(await shown("Session execution"))
+  assert.equal(container.querySelector('header [aria-current="page"]')?.textContent, "Session execution")
+  assert.equal(loadingLines, 0)
+  watch.disconnect()
+
+  // Switching to a section before its code arrives keeps the page frame and says it is loading.
   await renderSettings({ ...props, account: admin, section: "security-privacy" })
   assert.equal(container.querySelector('header [aria-current="page"]')?.textContent, "Security & privacy")
   assert.equal(container.querySelector("h1")?.textContent, "Security & privacy")
   assert.ok(await shown("Cloud access"))
 
   await renderSettings({ ...props, account: admin })
-  assert.deepEqual(await loaded(), ["GatewayModelsCard", "WorkloadIdentitySettings"], "only the sections asked for so far")
-  assert.equal(idle.filter(Boolean).length, 3, "an admin's other three sections wait for the page to be idle")
+  assert.deepEqual(await loaded(), ["WorkloadIdentitySettings"], "only the section that was opened")
+  assert.equal(idle.filter(Boolean).length, 4, "an admin's other four sections wait for the page to be idle")
   for (const run of idle) run?.()
   for (let tries = 0; tries < 200 && (await loaded()).length < sections.length; tries++) await new Promise(resolve => setTimeout(resolve, 10))
   assert.deepEqual(await loaded(), sections)
 
   // Fetched ahead, a section opens in the same render. The loading line is never drawn, not even for a moment.
-  let loadingLines = 0
-  const watch = new window.MutationObserver(() => { if (/Loading settings/.test(container.textContent ?? "")) loadingLines++ })
   watch.observe(container, { childList: true, subtree: true, characterData: true })
   await renderSettings({ ...props, account: admin, section: "harnesses" })
   await act(() => new Promise(resolve => setTimeout(resolve, 20)))

@@ -24,6 +24,8 @@ export function lazyChunk<Props extends object>(load: () => Promise<React.Compon
   }
   return Object.assign(Chunk, {
     load: fetch,
+    /** Whether the chunk has arrived, so drawing it now shows no fallback. */
+    ready: () => loaded !== undefined,
     /** Fetches the chunk once the page is idle. Returns a cancel for an effect cleanup. */
     preloadWhenIdle: () => fetching ? () => {} : preloadChunkWhenIdle(fetch),
   })

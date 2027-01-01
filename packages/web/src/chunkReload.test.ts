@@ -131,23 +131,33 @@ test("global error and unhandledrejection handlers only react to chunk failures"
   assert.equal(calls.reloads, 1)
 })
 
-test("a chunk fetched ahead of need fails quietly, and the page reloads again for one that was asked for", async () => {
+test("a chunk fetched ahead of need fails quietly, and one that was asked for meanwhile still reloads the page", async () => {
   const { deps, calls } = fakeDeps()
   const target = fakeTarget()
   installChunkReloadHandlers(target, deps)
+  const settle = () => new Promise(resolve => setTimeout(resolve, 5))
   let fail!: (error: Error) => void
   let prevented = 0
   preloadChunk(() => new Promise((_, reject) => { fail = reject }))
   await Promise.resolve()
-  // Vite reports the failed fetch before it rejects the import.
-  target.dispatch("vite:preloadError", { preventDefault: () => { prevented++ } })
+  // The build tool reports the failed fetch with its error, then rejects the import with that same error.
+  const early = new TypeError("Failed to fetch dynamically imported module: https://x/assets/Settings-12345678.js")
+  target.dispatch("vite:preloadError", { payload: early, preventDefault: () => { prevented++ } })
+  fail(early)
+  await settle()
   assert.equal(calls.reloads, 0, "nobody opened the page this chunk belongs to")
   assert.equal(prevented, 0, "the error still reaches preloadChunk, which drops it")
-  fail(new TypeError("Failed to fetch dynamically imported module: https://x/assets/Settings-12345678.js"))
-  await new Promise(resolve => setImmediate(resolve))
-  target.dispatch("vite:preloadError", { preventDefault: () => { prevented++ } })
+
+  // A second early fetch is still on its way when a chunk somebody asked for fails.
+  let arrive!: () => void
+  preloadChunk(() => new Promise<void>(resolve => { arrive = resolve }))
+  await Promise.resolve()
+  target.dispatch("vite:preloadError", { payload: new TypeError("Failed to fetch dynamically imported module: https://x/assets/PdfPreview-12345678.js") })
+  assert.equal(calls.reloads, 0, "not decided until the early fetch had its chance to claim the error")
+  await settle()
   assert.equal(calls.reloads, 1)
-  assert.equal(prevented, 1)
+  arrive()
+  await settle()
 })
 
 test("a loader that throws before it returns a promise is dropped like any other failed preload", async () => {
