@@ -8,7 +8,8 @@ import type {
   OutcomeSummary,
   Bot,
   BotChatAccessChange,
-  WorkspacePerson,
+  BotReach,
+  WorkspacePerson, SharingGroups,
   BotSlackAccess,
   BotSlackDirectory,
   BotSlackOption,
@@ -516,7 +517,8 @@ export const api = {
     `/api/bots/${encodeURIComponent(id)}/slack`, { method: "PATCH", body: JSON.stringify(access) }),
   joinBotSlackChannel: (id: string, channel: string) => req<{ ok: boolean }>(
     `/api/bots/${encodeURIComponent(id)}/slack/channels`, { method: "POST", body: JSON.stringify({ channel }) }),
-  listBots: (scope?: "mine") => req<{ bots: Bot[]; canShareWithTeam?: boolean }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
+  listBots: (scope?: "mine") => req<{ bots: Bot[] }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
+  sharingGroups: (signal?: AbortSignal) => req<SharingGroups>("/api/sharing-groups", { signal }),
   people: (q: string) => req<{ people: WorkspacePerson[] }>(`/api/people?q=${encodeURIComponent(q)}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
@@ -525,6 +527,9 @@ export const api = {
       method: "PATCH", body: JSON.stringify({ ...body, expectedUpdatedAt: bot.updatedAt }),
     }),
   deleteBot: (id: string) => req<{ ok: boolean }>(`/api/bots/${id}`, { method: "DELETE" }),
+  botSecretNames: (id: string) => req<{ names: string[] }>(`/api/bots/${encodeURIComponent(id)}/secrets`),
+  changeBotSecret: (id: string, name: string, value: string | null) =>
+    req<{ ok: true }>(`/api/bots/${encodeURIComponent(id)}/secrets`, { method: "PUT", body: JSON.stringify({ name, value }) }),
   openBotChat: (botId: string) => req<{ session: Session }>(`/api/bots/${botId}/chat`, { method: "POST" }),
 
   listOutcomes: () => req<{ outcomes: OutcomeSummary[] }>("/api/outcomes"),
@@ -537,6 +542,10 @@ export const api = {
 
   listAutomations: (signal?: AbortSignal) => req<{
     automations: Automation[]
+    /** Names for the people on shared automations, by user ID. */
+    people?: Record<string, string>
+    /** What runs can reach through each bot, by bot ID. */
+    botReach?: Record<string, BotReach>
     schedulerTimezone?: string
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
@@ -545,7 +554,7 @@ export const api = {
     req<{ statuses: Record<string, Run["status"]> }>(`/api/automations/${encodeURIComponent(id)}/runs`, { signal }),
   createAutomation: (body: Partial<Automation>) =>
     req<{ automation: Automation; webhookUrl?: string | null }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
-  updateAutomation: (id: string, body: Partial<Automation>) =>
+  updateAutomation: (id: string, body: Partial<Automation> & { takeOver?: true; expectedUpdatedAt?: string }) =>
     req<{ automation: Automation; webhookUrl?: string | null }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteAutomation: (id: string) =>
     req<{ ok: boolean }>(`/api/automations/${id}`, { method: "DELETE" }),
@@ -594,6 +603,7 @@ export const api = {
     req<{ name?: string }>(`/api/integrations/slack/channels/${encodeURIComponent(id)}`, { signal }),
   slackUser: (id: string, signal: AbortSignal) =>
     req<{ name?: string }>(`/api/integrations/slack/users/${encodeURIComponent(id)}`, { signal }),
+  slackAvatar: () => req<{ avatarUrl?: string }>("/api/integrations/slack/avatar"),
   slackThread: (id: string, signal: AbortSignal, cursor?: string, oldest?: string) => {
     const query = new URLSearchParams()
     if (cursor) query.set("cursor", cursor)
