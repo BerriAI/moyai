@@ -190,6 +190,8 @@ interface SessionViewProps {
   onDecideApproval: (approvalId: string, approved: boolean, always?: boolean) => Promise<void>
   onGoalChange?: (goal: Session["goal"]) => void
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
+  /** Everything loaded of this session's conversation is on screen. */
+  onTranscriptDrawn?: (sessionId: string) => void
 }
 
 // An open file or preview stays mounted while the panel is closed, so its frame keeps its state.
@@ -283,6 +285,7 @@ export function SessionView({
   onDecideApproval,
   onGoalChange,
   onSendNow,
+  onTranscriptDrawn,
   composerDraft,
 }: SessionViewProps) {
   // A session waits for its transcript's code, so nothing below looks for a message before the conversation is drawn.
@@ -814,7 +817,8 @@ export function SessionView({
                 compactionStartedAt={compactionStartedAt}
                 onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow}
                 onOpenTab={selectTab} openArtifact={artifact}
-                onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} bot={botChat.bot} yoloAllowed={yoloAllowed} />}
+                onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} bot={botChat.bot} yoloAllowed={yoloAllowed}
+                onDrawn={onTranscriptDrawn && (() => onTranscriptDrawn(session.id))} />}
           <div className="composer-wrap">
             {backlogDraft && <section className="backlog-draft" aria-label="Saved draft">
               <div className="backlog-draft-header">

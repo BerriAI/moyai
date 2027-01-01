@@ -88,6 +88,12 @@ test("send_file streams workspace images and videos to the run's chat, and leave
       "the file or one of its directories is readable only by its owner. " +
       "Run chmod a+r on the file (and chmod a+rx on any private parent directory inside the workspace), then try again.")
   }
+  // A path outside the workspace is refused with what does work: send_file for a saved capture, a workspace copy for the rest.
+  const outside = `Moyai tool error: publication.invalid_path\nattach_file only takes a file inside the workspace (${workspace}). ` +
+    "For a desktop capture saved in this sandbox, call send_file with its path. Copy any other file into the workspace first, then attach the copy."
+  for (const path of ["/tmp/moyai-desktop-x/captures/clip.mp4", "../notes.md"]) assert.equal(await attach(path), outside)
+  // A path that is inside the workspace but not a usable file path keeps the short refusal.
+  for (const path of [workspace, "a\\b.md"]) assert.equal(await attach(path), "Moyai tool error: publication.invalid_path\nChoose a file inside the workspace.")
   // The result carries a link the reply can use, and says a Slack reader has only that link on this turn.
   const attached = await attach("notes.md")
   assert.ok(attached.startsWith(`Attached in the Moyai web chat only. Link: ${attachedUrl} It was not posted to Slack or any other chat app. Include this link in your reply`), attached)

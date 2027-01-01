@@ -634,6 +634,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         return Response.json({ id_token: bearer })
       }
       assert.ok(bearer && new Headers(init?.headers).get("authorization") === "Bearer " + bearer)
+      if (url === gatewayUrl + "/model/info" || url === gatewayUrl + "/v1/models") return Response.json({ data: [] })
       if (url === gatewayUrl + "/user/info?admin_mcp=true") {
         return Response.json({ user_info: { user_role: role, user_id: "alice" }, keys: ["not-for-models"] })
       }
