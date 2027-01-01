@@ -32,7 +32,7 @@ import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, sig
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import { invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
-import { addedHarnessEnv, harnessInvocation, harnessLaunch, isExecutableAvailable, type AddedHarnesses } from "./harness-launch.js"
+import { addedHarnessEnv, addedHarnessSecrets, harnessInvocation, harnessLaunch, isExecutableAvailable, type AddedHarnesses } from "./harness-launch.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -923,7 +923,7 @@ function asksPermission(req: Pick<AcpTurn, "harness" | "permissionMode">) {
 function spawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string,
   gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, moyaiGateway: boolean, ask = false,
-  localHarnessAuth = false,
+  localHarnessAuth = false, added?: AddedHarnesses,
 ): NodeJS.ProcessEnv {
   // The runner's own NODE_ENV (production in deployments) must not reach workloads,
   // where it changes build and dependency behavior; only an explicit override sets it.
@@ -932,7 +932,7 @@ function spawnEnvironment(
   const env = { ...inherited, ...overrides }
   // Catalog defaults (harnesses.json) apply only where neither the turn nor the runner sets a value,
   // so prewarm and claim environments always match.
-  const defaults = Object.fromEntries(Object.entries(harnessDefaults(harness.id).env)
+  const defaults = Object.fromEntries(Object.entries({ ...addedHarnessEnv(harness.id, added), ...harnessDefaults(harness.id).env })
     .filter(([name]) => !overrides[name] && !process.env[name]))
   if (localHarnessAuth) {
     // The existing CLI's HOME, credentials, provider and selected model remain its own.
@@ -1163,11 +1163,11 @@ function generatedPiAgentDirectory(env: NodeJS.ProcessEnv) {
 
 function relaySpawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string, relay: AcpRelaySession,
-  ask = false,
+  ask = false, added?: AddedHarnesses,
 ): NodeJS.ProcessEnv {
   const gateway = relay.gatewayUrl
   const env = spawnEnvironment(harness, computer, overrides, model, gateway, "<RUNNER_RELAY>",
-    gateway.slice(0, -3), "<RUNNER_RELAY>", true, ask)
+    gateway.slice(0, -3), "<RUNNER_RELAY>", true, ask, false, added)
   env.MOYAI_LITELLM_BASE_URL = new URL("/v1", gateway).href
   env.MOYAI_LITELLM_API_KEY = relay.scriptKey
   if (harness.command === "agy") env.GOOGLE_GEMINI_BASE_URL = gateway.slice(0, -3)
@@ -1756,7 +1756,7 @@ export class AcpBridge {
     try {
       entry = this.spawnProcess(harness, cwd, (relay, git) => {
         const gatewayUrl = relay!.gatewayUrl
-        env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, relay!))
+        env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, relay!, false, this.harnesses))
         if (!restore && harness.command === "hermes") profile = hermesRelayProfile(env, model, gatewayUrl)
         const spawnEnv = restore ? { ...env, MOYAI_SESSION_ID: restore.sessionId }
           : profile ? { ...env, HERMES_MANAGED_DIR: profile.directory } : env
@@ -1894,7 +1894,7 @@ export class AcpBridge {
         const expectedEnvironment = () => {
           const expected = withoutGitHubCredentials(relaySpawnEnvironment(
             req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!,
-            asksPermission(req),
+            asksPermission(req), this.harnesses,
           ))
           if (req.harness.command === "codex-acp") {
             expected.CODEX_CONFIG = codexContextConfig(expected.CODEX_CONFIG, req.modelId)
@@ -2295,11 +2295,10 @@ export class AcpBridge {
 
         const environment = (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => {
           const env = {
-            ...addedHarnessEnv(req.harness.id, this.harnesses),
             ...(useGatewayRelay
-              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!, asksPermission(req))
+              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!, asksPermission(req), this.harnesses)
               : spawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId,
-                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req), localHarnessAuth)),
+                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req), localHarnessAuth, this.harnesses)),
             MOYAI_SESSION_ID: req.sessionId,
             ...personalEnv,
             ...(turnScoped ? { MOYAI_RUN_ID: req.runId } : {}),
@@ -2338,7 +2337,7 @@ export class AcpBridge {
           })
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
-          const relaySecrets = [relaySecret, entry.relay?.scriptKey]
+          const relaySecrets = [relaySecret, entry.relay?.scriptKey, ...addedHarnessSecrets(req.harness.id, this.harnesses)]
           for (const secret of relaySecrets) if (secret) addSecret?.(secret)
           entry.redactStderr = withRedactedSecrets(relaySecrets, () =>
             AsyncLocalStorage.bind((text: string) => redactRunnerText(text)),

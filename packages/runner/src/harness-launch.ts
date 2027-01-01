@@ -2,6 +2,7 @@ import { access, constants } from "node:fs/promises"
 import { delimiter, isAbsolute, join } from "node:path"
 import { builtinHarnesses, type HarnessRegistry } from "@moyai/core"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
+import { isEnvironmentSecret } from "./telemetry.js"
 
 /** Every built-in harness, read from the catalog in harnesses.json. */
 export const HARNESSES = builtinHarnesses(DEFAULT_HARNESSES)
@@ -27,14 +28,21 @@ function addedHarness(id: string, added: AddedHarnesses | undefined) {
 export function harnessLaunch(harness: { id: string; command: string }, added?: AddedHarnesses) {
   const registered = addedHarness(harness.id, added)
   if (!registered) return harnessInvocation(harness.command)
+  const { executable } = registered.launch
   // The turn must name the registered executable, so it cannot swap in another one.
-  if (registered.launch.executable !== harness.command) return undefined
+  // A relative path would start from the workspace, which the agent can write to, so it is never allowed.
+  if (executable !== harness.command || (!isAbsolute(executable) && /[\\/]/.test(executable))) return undefined
   return { executable: registered.launch.executable, args: [...registered.launch.args] }
 }
 
-/** The environment an added harness registered. Anything the turn or the runner sets takes precedence. */
+/** The environment an added harness registered. It applies like a built-in harness's catalog defaults. */
 export function addedHarnessEnv(id: string, added?: AddedHarnesses): Readonly<Record<string, string>> {
   return addedHarness(id, added)?.env ?? {}
+}
+
+/** The registered values to hide from output and logs, chosen by name like any other environment secret. */
+export function addedHarnessSecrets(id: string, added?: AddedHarnesses): string[] {
+  return Object.entries(addedHarnessEnv(id, added)).filter(([name, value]) => isEnvironmentSecret(name, value)).map(([, value]) => value)
 }
 
 /** Whether the executable can be started: an absolute path, or a command found on PATH. */

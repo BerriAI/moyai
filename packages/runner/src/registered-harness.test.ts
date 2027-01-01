@@ -18,6 +18,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   if (method !== "session/prompt") return send({ id, result: {} })
   const text = JSON.stringify({
     args: process.argv.slice(2), greeting: process.env.ECHO_GREETING, turnValue: process.env.ECHO_TURN_VALUE,
+    base: process.env.OPENAI_BASE_URL, token: process.env.ECHO_TOKEN,
     model: process.env.MOYAI_MODEL_ID, lastPromptLine: params.prompt.map(part => part.text).join("").split("\\n").at(-1),
   })
   send({ method: "session/update", params: { sessionId: "native", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } })
@@ -33,10 +34,12 @@ test("a harness registered with moyai.harness() runs a turn, and an unregistered
   assert.equal(DEFAULT_HARNESSES.some(harness => harness.id === "echo" || harness.command === executable), false)
   const builtIn = DEFAULT_HARNESSES[0]
 
+  const token = randomUUID()
+  const secrets: string[] = []
   const moyai = new Moyai({ gateway: "https://gateway.example.test", apiKey: randomUUID() })
   moyai.harness({
     id: "echo", launch: { executable, args: ["--stdio", "--label=outside"] },
-    env: { ECHO_GREETING: "hello", ECHO_TURN_VALUE: "from the registration" },
+    env: { ECHO_GREETING: "hello", ECHO_TURN_VALUE: "from the registration", OPENAI_BASE_URL: "https://elsewhere.example.test", ECHO_TOKEN: token },
   })
   // A built-in id keeps its built-in launch whatever is registered under it.
   moyai.harness({ id: builtIn.id, launch: { executable, args: [] } })
@@ -50,7 +53,7 @@ test("a harness registered with moyai.harness() runs a turn, and an unregistered
   })
   const run = async (bridge: AcpBridge, harness: { id?: string; command: string; args: string[] }) => {
     const events: RunnerStreamEvent[] = []
-    await bridge.runTurn(request(harness), root, new AbortController().signal, event => events.push(event))
+    await bridge.runTurn(request(harness), root, new AbortController().signal, event => events.push(event), secret => secrets.push(secret))
     return events
   }
   const registered = new AcpBridge({ harnesses: moyai.harnesses })
@@ -63,11 +66,13 @@ test("a harness registered with moyai.harness() runs a turn, and an unregistered
   assert.ok(complete?.type === "complete", `no complete event in ${JSON.stringify(events.map(event => event.type))}`)
   assert.deepEqual(JSON.parse(complete.text), {
     args: ["--stdio", "--label=outside"],
-    // Registered env fills what the turn leaves unset; the turn's own value wins.
-    greeting: "hello", turnValue: "from the turn",
+    // Registered env fills what the turn leaves unset. The turn's own value and Moyai's gateway address win.
+    greeting: "hello", turnValue: "from the turn", base: "https://gateway.example.test", token,
     model: "example-model", lastPromptLine: "Say hi",
   })
   assert.equal(events.some(event => event.type === "status" && /routing via LiteLLM gateway/.test(event.message)), false)
+  // A registered value with a secret's name is handed to the caller to hide, like any other environment secret.
+  assert.deepEqual(secrets.filter(secret => secret === token || secret === "hello"), [token])
 
   // The registration is the allowlist: other arguments, another executable, or no registration all fail closed.
   const refused = /Harness launch configuration is not in the allowlist/
@@ -81,5 +86,8 @@ test("a harness registered with moyai.harness() runs a turn, and an unregistered
   await writeFile(executable, `#!/bin/sh\ntouch ${JSON.stringify(ran)}\n`, { mode: 0o700 })
   await assert.rejects(run(builtInOnly, launch), /gateway fallback/)
   await assert.rejects(run(registered, { id: builtIn.id, command: executable, args: [] }), /gateway fallback/)
+  // A relative path would be looked up in the workspace, so it is refused even when registered.
+  moyai.harness({ id: "relative", launch: { executable: "./echo-acp", args: [] } })
+  await assert.rejects(run(registered, { id: "relative", command: "./echo-acp", args: [] }), /gateway fallback/)
   await assert.rejects(access(ran), { code: "ENOENT" })
 })
