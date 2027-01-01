@@ -95,7 +95,12 @@ async function view(t: TestContext, options: { url?: string; phone?: boolean } =
     }],
   })
   cleanup.push(() => server.close())
-  const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  const { SessionView, loadTranscript } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  // SessionView fetches the transcript when a session is chosen and these panels when they first open. Loading them
+  // here lets a test see a session or a panel as soon as it is drawn.
+  await loadTranscript()
+  await server.ssrLoadModule("/components/ArtifactPanel.tsx")
+  await server.ssrLoadModule("/components/PullRequestPanel.tsx")
   const { AccountQueries } = await server.ssrLoadModule("/queries.tsx") as typeof import("../src/queries")
   const { createSessionTimeline } = await server.ssrLoadModule("/components/sessionTimeline.ts") as typeof import("../src/components/sessionTimeline")
   const { timeoutManager } = await import("@tanstack/react-query")
