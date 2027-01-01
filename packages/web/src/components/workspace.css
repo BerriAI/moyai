@@ -78,6 +78,12 @@
 }
 .diff-hunk { color: color-mix(in srgb, var(--ui-foreground) 50%, transparent); background: color-mix(in srgb, var(--ui-canvas) 92%, var(--ui-foreground)); min-height: 24px; padding: 2px 12px; font-family: var(--ui-font); font-size: 11px; white-space: pre; }
 
+/* A block off screen is not laid out or painted. It holds a known number of 20px lines and is as wide as the file's
+   widest line, so the scrollbars do not move as blocks are drawn. */
+.diff-block {
+  content-visibility: auto; contain-intrinsic-block-size: auto calc(var(--diff-lines) * 20px);
+  width: max(100%, calc(var(--diff-columns) * 1ch + 96px)); min-width: fit-content;
+}
 .diff-line, .code-line { display: flex; white-space: pre; min-width: fit-content; }
 .diff-gutter {
   flex: none; inline-size: 34px; padding-right: 8px; text-align: right;
@@ -113,7 +119,9 @@
 
 @container conversation (width < 740px) {
   .workspace-panel { border: 0; }
-  .workspace:has(> .workspace-panel, > .artifact-panel-slot:not([hidden])) .chat, .workspace-panel .workspace-expand { display: none; }
+  .workspace > :is(.workspace-panel, .artifact-panel-slot) { grid-area: 1 / 1; z-index: 1; }
+  .workspace:has(> .workspace-panel, > .artifact-panel-slot:not([hidden])) .chat { display: var(--chat-covered); content-visibility: hidden; }
+  .workspace-panel .workspace-expand { display: none; }
 }
 @media (pointer: coarse), (max-width: 720px) {
   .workspace-toolbar { padding-block: 0; }

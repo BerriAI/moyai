@@ -150,10 +150,12 @@ function FileStatus({ status }: Pick<PullRequestFile, "status">) {
   return <span className={`workspace-status status-${status}`} title={label} aria-label={label}>{letter}</span>
 }
 
-function Overview({ details }: { details: PullRequestDetails }) {
+export function Overview({ details }: { details: PullRequestDetails }) {
   const images = React.useMemo(() => descriptionImages(details.bodyHtml), [details.bodyHtml])
   const dialog = React.useRef<HTMLDialogElement>(null)
   const [preview, setPreview] = React.useState<{ src: string; alt: string }>()
+  // A long description is thousands of elements. It stays collapsed, so it is drawn when first opened.
+  const [described, setDescribed] = React.useState(false)
   const { label, Icon } = states[details.state]
   const failed = details.checks?.filter(check => check.state === "failed") ?? []
   return <div className="workspace-body pull-request-overview">
@@ -193,9 +195,9 @@ function Overview({ details }: { details: PullRequestDetails }) {
         <img src={image.src} alt={image.alt || `Image ${index + 1}`} loading="lazy" />
       </button>)}</div>
     </section>}
-    <details className="pull-request-description">
+    <details className="pull-request-description" onToggle={event => { if (event.currentTarget.open) setDescribed(true) }}>
       <summary><ChevronRight size={14} aria-hidden /> Description</summary>
-      {details.bodyHtml ? <GitHubHtml html={details.bodyHtml} /> : <p className="management-muted">No description.</p>}
+      {!details.bodyHtml ? <p className="management-muted">No description.</p> : described && <GitHubHtml html={details.bodyHtml} />}
     </details>
     <dialog ref={dialog} aria-label="Image preview" onClose={() => setPreview(undefined)}
       onClick={event => { if (event.target === event.currentTarget) dialog.current?.close() }}>

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync, readdirSync } from "node:fs"
 import { it } from "node:test"
 import { TALK_SEND, TALK_STOP, type SessionEvent } from "@moyai/shared"
 import { sessionTimeline } from "../src/components/sessionTimeline"
@@ -139,3 +140,61 @@ it("keeps the turns of a copied session apart", () => {
   ])
   assert.deepEqual(finishedTurns(items).map(turn => turn.text), ["Done."])
 })
+
+// Browsers keep one list of what to restyle when any :has() changes its answer. A rule that styles an unnamed
+// element after :has(), such as `.home:has(.talk-stage) .home-content > :not(.home-prompt)`, puts "everything" on
+// that list, so opening a panel beside a conversation restyles every element of the conversation.
+it("no rule styles an unnamed element after :has()", () => {
+  const folders = ["../src/", "../src/components/"].map(folder => new URL(folder, import.meta.url))
+  const sheets = folders.flatMap(folder => readdirSync(folder).filter(name => name.endsWith(".css")).map(name => new URL(name, folder)))
+  assert.ok(sheets.some(sheet => sheet.pathname.endsWith("/talk.css")))
+  const unnamed: string[] = []
+  for (const sheet of sheets) {
+    const css = readFileSync(sheet, "utf8").replace(/\/\*[^]*?\*\//g, "")
+    for (const [, prelude] of css.matchAll(/([^{};]+)\{/g)) {
+      if (prelude.trim().startsWith("@")) continue
+      for (const selector of splitSelectors(prelude)) {
+        const subject = afterHas(selector)
+        if (subject !== undefined && !/[.#[]|^[a-z]/i.test(lastCompound(subject))) unnamed.push(`${sheet.pathname.split("/").at(-1)}: ${selector.trim()}`)
+      }
+    }
+  }
+  assert.deepEqual(unnamed, [])
+})
+
+/** Splits a selector list at its top-level commas. */
+function splitSelectors(prelude: string) {
+  const selectors: string[] = []
+  let depth = 0, start = 0
+  for (let at = 0; at < prelude.length; at++) {
+    if (prelude[at] === "(") depth++
+    else if (prelude[at] === ")") depth--
+    else if (prelude[at] === "," && !depth) { selectors.push(prelude.slice(start, at)); start = at + 1 }
+  }
+  return [...selectors, prelude.slice(start)]
+}
+
+/** What follows the last top-level :has(), when a combinator follows it. */
+function afterHas(selector: string) {
+  let depth = 0, end = -1
+  for (let at = 0; at < selector.length; at++) {
+    if (selector[at] === "(") { if (!depth && selector.slice(0, at).endsWith(":has")) end = -2; depth++ }
+    else if (selector[at] === ")") { depth--; if (!depth && end === -2) end = at + 1 }
+  }
+  if (end < 0) return undefined
+  // The rest of the compound that holds :has() is not a later element.
+  const rest = selector.slice(end).replace(/^(?:[^\s>+~(]|\([^)]*\))*/, "")
+  return rest.trim() ? rest : undefined
+}
+
+/** The last compound selector, without what its negations and other functions hold. */
+function lastCompound(selector: string) {
+  let flat = "", depth = 0, negated = 0
+  for (let at = 0; at < selector.length; at++) {
+    const char = selector[at]
+    if (char === "(") { depth++; if (!negated && flat.endsWith(":not")) negated = depth; continue }
+    if (char === ")") { if (negated === depth) negated = 0; depth--; continue }
+    if (!negated) flat += depth ? char.replace(/[\s>+~]/, "") : char
+  }
+  return flat.trim().split(/[\s>+~]+/).at(-1)!.replace(/::?[a-z-]+/gi, "")
+}

@@ -185,6 +185,10 @@ export class ApiError extends Error {
   }
 }
 
+// The checkouts each session last reported. The details card reads them before Files opens, so Files can ask for
+// the changes at once instead of waiting for the list a second time.
+const knownCheckouts = new Map<string, SessionGitStatus["repositories"]>()
+
 // One key per set of attached files, so resending a message never sends them twice.
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
 
@@ -399,7 +403,11 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
     ),
   sessionGit: async (id: string, signal?: AbortSignal) => {
-    const load = () => req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal })
+    const load = async () => {
+      const status = await req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal })
+      knownCheckouts.set(id, status.repositories)
+      return status
+    }
     try {
       return await load()
     } catch (error) {
@@ -410,6 +418,8 @@ export const api = {
       return load()
     }
   },
+  /** The checkouts from the last Git status read for this session, if there were any. They can be out of date. */
+  knownCheckouts: (id: string) => knownCheckouts.get(id)?.length ? knownCheckouts.get(id) : undefined,
   sessionGitChanges: (id: string, path: string, signal?: AbortSignal) =>
     req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }),
   sessionGitPatch: async (id: string, path: string, file: string, from?: string, signal?: AbortSignal) => {

@@ -82,3 +82,16 @@ test("startOidcLogin bypasses the browser HTTP cache and forwards its abort sign
   assert.equal(init?.cache, "no-store")
   assert.equal(init?.signal, controller.signal)
 })
+
+test("the checkouts a Git status read found are kept for the Files panel", async t => {
+  const repository = { path: "repositories/acme/widgets", repository: "acme/widgets", branch: "main", dirty: true, ahead: null, upstream: null, lastCommit: null }
+  let repositories: object[] = []
+  t.mock.method(globalThis, "fetch", async () => Response.json({ repositories, truncated: false }))
+  assert.equal(api.knownCheckouts("session-checkouts"), undefined)
+  await api.sessionGit("session-checkouts")
+  assert.equal(api.knownCheckouts("session-checkouts"), undefined, "an empty list still shows as loading until it is read again")
+  repositories = [repository]
+  await api.sessionGit("session-checkouts")
+  assert.deepEqual(api.knownCheckouts("session-checkouts"), [repository])
+  assert.equal(api.knownCheckouts("another-session"), undefined)
+})

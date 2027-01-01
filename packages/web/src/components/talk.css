@@ -52,8 +52,10 @@
 .talk-caption > span { flex: none; margin-bottom: auto; }
 .talk-stage[data-size=large] .talk-caption { height: 4.2em; font-size: 20px; line-height: 1.4; letter-spacing: -.018em; font-weight: 450; }
 .talk-stage[data-size=small] .talk-caption { height: 3em; font-size: 14px; line-height: 1.5; }
-/* On Home the call is the page: the orb takes the heading's place and everything under the composer steps back. */
-.home:has(.talk-stage) .home-content > :not(.talk-stage, .home-prompt) { display: none; }
+/* On Home the call is the page: the orb takes the heading's place and everything under the composer steps back.
+   The orb is the first thing in the page, so its siblings are named from it. A bare :not() after :has() would make
+   the browser restyle a whole conversation each time a panel opens or closes beside it. */
+.home-content > .talk-stage ~ :not(.home-prompt) { display: none; }
 .home:has(.talk-stage) .composer { --input-min: 44px; }
 .home-content > .talk-stage { align-self: end; }
 .talk-caption[data-error] { color: var(--ui-danger); }
