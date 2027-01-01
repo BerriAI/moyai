@@ -66,4 +66,7 @@ it("keeps a bot's chat and a backlog card free of spoken turns, and refuses turn
   assert.deepEqual((await server.store.listEvents(backlog.json().session.id)).filter(event => event.kind === "talk_turn"), [])
   const bad = await server.app.inject({ method: "POST", url: "/api/sessions", payload: { talk: [{ id: "item-1", role: "system", text: "Hello" }] } })
   assert.notEqual(bad.statusCode, 201)
+  // A call kept with an empty prompt is still named for what the person said.
+  const named = await server.app.inject({ method: "POST", url: "/api/sessions", payload: { talk, prompt: "  " } })
+  assert.equal(named.json().session.title, "What can you do for me today?")
 })
