@@ -283,14 +283,25 @@ export function useTalk(options: TalkOptions) {
           // stopped, which can be before the line is up. The hold is only closed once that track is on the line,
           // since until then the hold's track is what carries the person.
           void kept.live.then(async () => {
-            if (call.current !== current) return
+            if (call.current !== current || current.hold !== kept) return
             await send(track)
             try { kept.close() } catch {}
-            if (current.hold === kept) current.hold = undefined
+            current.hold = undefined
             setState(now => ({ ...now, kept: false }))
-          }).catch(() => {})
-          // A hold whose track cannot join the line is closed, which hands over to the microphone's own.
-          await send(kept.track).catch(() => kept.close())
+          }).catch(() => {
+            // The hold still passes the microphone through while its audio runs. Once that has stopped too, nothing
+            // carries the person, and the call says so.
+            if (call.current !== current || current.hold !== kept || meter?.state === "running") return
+            for (const track of current.mic?.getTracks() ?? []) track.stop()
+            setState(now => ({ ...now, mic: false, kept: false }))
+          })
+          // A hold whose track cannot join the line is dropped for the microphone's own. If that cannot join either,
+          // there is no microphone on the call.
+          await send(kept.track).catch(() => {
+            current.hold = undefined
+            try { kept.close() } catch {}
+            return send(track)
+          })
         } else await send(track)
         if (call.current !== current) return
         setState(now => ({ ...now, mic: true, kept: Boolean(current.hold) }))

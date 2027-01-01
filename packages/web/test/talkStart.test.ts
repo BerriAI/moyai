@@ -704,6 +704,19 @@ it("goes back to the microphone's own track when the hold stops before the line 
   assert.equal(greetings(peer.channel).length, 1)
 })
 
+it("says the microphone is off when neither the hold nor the microphone can join the line", async t => {
+  const page = await scene(t, { hold: true, replaceFails: true })
+  await page.tap()
+  const mic = new FakeStream()
+  await page.step(() => page.asked[0].give(mic))
+  assert.equal(page.word(), "Microphone is off")
+  assert.equal(page.muteButton(), null)
+  assert.equal(mic.tracks[0].stopped, true)
+  // The hold is let go too, and the call goes on without a microphone.
+  assert.equal(page.contexts[0].out.tracks[0].stopped, true)
+  assert.equal(page.peers[0].closed, false)
+})
+
 it("does not keep a microphone that arrives after the line is up", async t => {
   const page = await scene(t, { hold: true })
   await page.tap()
