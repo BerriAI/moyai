@@ -65,6 +65,7 @@ async function setup(t: TestContext, { models = listed, mint = 200, env = {}, ch
       kept.push({ sessionId, runId, kind, payload })
       return { id: `evt-${kept.length}`, sessionId, runId, seq: kept.length, kind, payload, createdAt: "" }
     },
+    lastPublication: async (sessionId, kind, id) => kept.find(event => event.sessionId === sessionId && event.kind === kind && event.payload.id === id)?.payload,
   }, new LiteLLMGateway(config))
   const talk = (id?: string, payload: object = { sdp: "v=0 offer" }) =>
     app.inject({ method: "POST", url: id ? `/api/sessions/${id}/talk` : "/api/talk", payload })
@@ -127,6 +128,9 @@ it("keeps what was said in the session, in the order it was said", async t => {
     { sessionId: "mine", runId: null, kind: "talk_turn", payload: { id: "item-1", role: "user", text: "What can you do?" } },
     { sessionId: "mine", runId: null, kind: "talk_turn", payload: turns[1] },
   ])
+  // Sent again because its answer was lost, with one turn more: only the new turn is added.
+  assert.equal((await said("mine", { turns: [...turns, { id: "item-3", role: "user", text: "Thanks." }] })).statusCode, 201)
+  assert.deepEqual(kept.map(event => event.payload.id), ["item-1", "item-2", "item-3"])
 })
 
 it("keeps nothing for a session that cannot be spoken with, or for words it cannot read", async t => {
@@ -136,10 +140,16 @@ it("keeps nothing for a session that cannot be spoken with, or for words it cann
   assert.equal((await said("mine", { turns }, as())).statusCode, 404)
   for (const bad of [{}, { turns: [] }, { turns: [{ id: "item-1", role: "system", text: "Hello" }] }, { turns: [{ id: "item-1", role: "user", text: "  " }] },
     { turns: [{ role: "user", text: "Hello" }] }, { turns: [{ id: "item-1", role: "user", text: "Hello", runId: "run-1" }] },
-    { turns: Array.from({ length: 201 }, (_, index) => ({ id: `item-${index}`, role: "user", text: "Hello" })) }]) {
+    { turns: [{ id: "item 1", role: "user", text: "Hello" }] }, { turns: [{ id: "item-1", role: "user", text: "Hel\0lo" }] },
+    { turns: [{ id: "item-1", role: "user", text: "a".repeat(2001) }] },
+    { turns: Array.from({ length: 101 }, (_, index) => ({ id: `item-${index}`, role: "user", text: "Hello" })) }]) {
     assert.notEqual((await said("mine", bad)).statusCode, 201)
   }
   assert.equal(kept.length, 0)
+  // The most a request may carry fits in the body it is allowed: the longest turns, in the widest characters.
+  const full = { turns: Array.from({ length: 100 }, (_, index) => ({ id: `item-${index}`, role: "user", text: "\u{1F600}".repeat(1000) })) }
+  assert.equal((await said("mine", full)).statusCode, 201)
+  assert.equal(kept.length, 100)
 })
 
 it("says so when the gateway has no voice model or refuses it", async t => {
