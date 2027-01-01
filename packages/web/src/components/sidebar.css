@@ -100,14 +100,13 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .session-children-toggle:hover { color: var(--ui-foreground); background: var(--ui-hover); }
 .session-children .sidebar-session-link { padding-block: 7px; font-size: 13px; line-height: 18px; }
 .sidebar-session-link {
-  display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; flex: 1; padding: 10px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 0; flex: 1; padding: 10px;
   font-size: 14px; line-height: 20px; font-weight: 500; letter-spacing: -.01em;
 }
 .sidebar-session-link[aria-current] { font-weight: 500; }
-/* The last picture or video the session showed. It spans both lines, so the row keeps its height, and it steps aside for the row's actions. */
-.sidebar-session-link:has(> .session-proof) { grid-template-columns: minmax(0, 1fr) auto; }
-/* The two lines stay stacked in the first column when the still is hidden. */
-.sidebar-session-link:has(> .session-proof) > :not(.session-proof) { grid-column: 1; }
+/* The last picture or video the session showed sits in a second column that is empty, and so has no width, on a row without one.
+   It spans both lines, so the row keeps its height, and it steps aside for the row's actions. */
+.sidebar-session-link > :is(.sidebar-session-heading, .session-byline) { grid-column: 1; }
 .session-proof {
   display: grid; place-items: center; grid-column: 2; grid-row: 1 / span 2; align-self: center; margin-left: var(--ui-space-4);
   width: var(--ui-control-md); height: var(--ui-control-md); overflow: hidden;
