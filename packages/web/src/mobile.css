@@ -205,9 +205,11 @@
     .an-segmented button { flex: 1; min-height: 40px; font-size: 14px; }
     .an-select { flex: 1 1 140px; min-width: 0; height: 44px; font-size: 16px; }
     .an-range-label, .an-hero-sub, .an-hero-stat-label, .an-hero-stat-sub, .an-size-legend, .an-table th { font-size: 13px; }
-    .an-hero-pr-kpis { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
-    .an-hero-stat { min-width: 0; }
-    .an-hero-stat:last-child:nth-child(odd) { grid-column: 1 / -1; }
+    /* One stat per row, its figure at the right edge, so a five-figure amount has the row's width. */
+    .an-hero-pr-kpis { display: grid; width: 100%; }
+    .an-hero-stat { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 12px; min-width: 0; }
+    .an-hero-stat-value { grid-column: 2; grid-row: 1 / span 2; max-width: 100%; overflow-wrap: anywhere; text-align: right; }
+    .an-hero-stat-sub { grid-column: 1; }
     .an-feature-legend { display: grid; gap: 0; font-size: 14px; }
     .an-legend-item { min-height: 44px; font-size: 14px; }
     .an-legend-val { margin-left: auto; }
@@ -219,6 +221,8 @@
     .an-tabs button span { font-size: 13px; }
     .an-table th { height: 44px; padding-block: 0; }
     .an-table th button { min-height: 44px; }
+    /* The tab row and the table scroll, which would cut off a ring drawn outside these. */
+    :is(.an-tabs, .an-table th) button:focus-visible { outline-offset: -2px; }
 
     /* Customizations and Settings already name the page in their first row. */
     .customizations-nav { flex: none; gap: 4px; padding: 8px 14px 4px; border-bottom: 0; background: none; }
