@@ -33,7 +33,7 @@ import "./components/skills.css"
 import "./components/github-access.css"
 import "./components/settings.css"
 import { SessionOpening } from "./components/SessionOpening"
-import { loadTranscript, SessionView } from "./components/SessionView"
+import { loadTranscript, preloadPromptInput, SessionView } from "./components/SessionView"
 import type { IncognitoMode } from "./components/Incognito"
 import { useComposerDrafts } from "./components/composerDraft"
 import { activeOrQueuedRunId } from "./components/composerState"
@@ -114,6 +114,11 @@ function App({ account, onAccountChange }: {
 }) {
   const workspaceApps = React.useMemo(() => workspaceAppsFor(account?.role, account?.permissions),
     [account?.role, account?.permissions])
+  // The mention editor is a chunk of its own. Fetched while the session loads, it is in the composer's first draw.
+  const writesMentions = account?.skillsEnabled
+  React.useEffect(() => {
+    if (writesMentions) void preloadPromptInput()
+  }, [writesMentions])
   const {
     route,
     githubReturn,
