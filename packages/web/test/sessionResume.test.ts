@@ -679,7 +679,8 @@ test("a kept transcript draws before the request answers when the session is alr
   cache.remember("A", [...server.A])
   const release = h.hold()
   const view = h.open("A", cache, undefined, undefined, () => true)
-  // The tap paints first: nothing is drawn until the next frame.
+  // The tap paints first: nothing is drawn in its frame, only in the one after.
+  h.flushFrames()
   assert.deepEqual(h.log, [])
   h.flushFrames()
   // The request is out and unanswered, and the two kept messages are already drawn.
@@ -710,15 +711,18 @@ test("a kept transcript waits for the request when the caller cannot show the se
   const release = h.hold()
   const view = h.open("A", cache, undefined, undefined, () => false)
   h.flushFrames()
+  h.flushFrames()
   assert.deepEqual(h.log, ["remembered"])
   release()
   await settle()
   assert.deepEqual(h.log, ["remembered", "loaded:A", "timeline:1", "subscribe:A:1"])
   view.close()
 
-  // An answer that beats the frame draws as before, and the frame is withdrawn.
+  // An answer that lands between the two frames draws as before, and the second frame is withdrawn.
   h.log.length = 0
   const fast = h.open("A", cache, undefined, undefined, () => true)
+  h.flushFrames()
+  assert.equal(h.frames.size, 1)
   await settle()
   assert.equal(h.frames.size, 0)
   assert.deepEqual(h.log, ["loaded:A", "timeline:1", "subscribe:A:1"])
@@ -745,6 +749,7 @@ test("a kept transcript drawn early is redrawn when shared history is presented"
   cache.remember("A", [...server.A])
   const release = h.hold()
   const view = h.open("A", cache, undefined, undefined, () => true)
+  h.flushFrames()
   h.flushFrames()
   view.present(events => events.slice(1))
   assert.deepEqual(texts(h.timelines.at(-1)!), ["A-2"])

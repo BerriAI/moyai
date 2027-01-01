@@ -329,8 +329,8 @@ export interface OpenSessionTranscript<D extends { events: SessionEvent[] }> {
   requestFrame: (callback: () => void) => number
   cancelFrame: (handle: number) => void
   /**
-   * Called on the next frame when a transcript kept from the last visit is still
-   * waiting for its request. Returning true says the caller is now showing the
+   * Called once the tap has painted, when a transcript kept from the last visit is
+   * still waiting for its request. Returning true says the caller is now showing the
    * session, so the kept transcript draws at once instead of after the request.
    */
   onRemembered?: () => boolean
@@ -380,11 +380,14 @@ export function openSessionTranscript<D extends { events: SessionEvent[]; runs: 
     return view
   }
   let early: ReturnType<typeof draw> | undefined
-  // The kept transcript draws on the next frame, so the tap that opened the session paints before the work of drawing it.
+  // The first frame is the paint of the tap that opened the session. The kept transcript draws on the one after,
+  // so indexing a long transcript cannot hold that paint back.
   let earlyFrame = remembered && !options.initial && options.onRemembered
     ? options.requestFrame(() => {
-        earlyFrame = undefined
-        if (options.onRemembered?.()) early = draw(remembered)
+        earlyFrame = options.requestFrame(() => {
+          earlyFrame = undefined
+          if (options.onRemembered?.()) early = draw(remembered)
+        })
       })
     : undefined
   const cancelEarlyFrame = () => {
