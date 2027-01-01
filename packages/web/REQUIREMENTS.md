@@ -69,7 +69,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 
 - The composer can be written in as soon as it is drawn. Where skills are on, the mention editor is fetched while the session loads. If it is still on its way, a plain box of the same height takes the words, and the editor takes them over when it arrives, with the caret at their end if the box was being typed in. Drawing a long history does not hold the editor back.
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
-- History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up.
+- History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up. The place is kept when the page around the conversation moves it in the meantime.
 - A finished turn's steps, a group of tool calls and a tool call's output are each drawn when their row is first opened, and stay as they were left after that. Until then they are not in the page, so the browser's find does not reach them. A long turn shows its first steps with the tap and the rest right after.
 - A running turn keeps its steps in view, its current step says what it is doing, and an opened step follows its live output.
 - A finished reply or Slack message is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer ones have taken its place.
@@ -81,7 +81,23 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Only the unfinished end of a reply is parsed when more of it arrives. Blocks that are complete keep their drawn form.
 - What is on screen always equals the text so far parsed once: across open code fences, tables and lists, and once a link or footnote definition arrives. The finished reply is one parsed text.
 - Rows above the reply are not drawn again as it grows.
+- Typing in the message box and a reply arriving do not restyle the conversation already on screen, however long it is.
 - Draws are spaced by what the last one cost, a quarter of a second at most, so a long reply on a slow phone leaves about half of the main thread to touches and typing.
+
+## Redrawing
+
+- Typing does not redraw the conversation, and a streamed reply does not redraw the session list.
+- Reading the session list, the open session, profiles, speech availability or a Slack thread again and getting the same answer redraws nothing. This covers a return to the tab and a window focus.
+- A handler given to the session list, the conversation or the composer acts on the page as it is on screen when it is called, even if that part has not been redrawn since. One held by a page that is hidden acts as when that page was last shown, so a send still waiting there cannot open its session over the page the person moved to.
+- When the open session and its list row both carry a goal, the newer one shows, whichever arrived last. A goal that only the list row carries is taken when the list changes.
+
+## First load
+
+- Home loads without the code for the transcript, the Markdown parser, or the pages behind other tabs (Board, Automations, Artifacts, Skills, MCPs, Agents, Settings and Connections). Each loads when it is first needed.
+- The transcript's code is requested when a session is chosen, alongside its events, and ahead of that once Home is idle. A session keeps its loading sketch until both have arrived, so a linked approval or message is there when the session first draws.
+- A page that is still loading shows a status line in its place. The open session stays mounted behind it, and the list of sections in Customizations and Settings stays on screen.
+- Code fetched ahead of need never reloads the page when its download fails. The reload is left to the moment the code is needed.
+- The styles of pages that load later stay in the first stylesheet, in their original order, because pages share rules.
 
 ## Navigation
 
@@ -122,3 +138,14 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Every turn that ends during a call is spoken once and in order, whether it was asked aloud or typed, including one that ends while the call is connecting. Turns from before the call are not read out.
 - A refused microphone does not end a call: answers are still read aloud. A call that fails to start or drops says why where the orb was.
 - The composer microphone records with a moving waveform. Discard drops the recording, Stop puts the words in the composer after any draft, and Send sends them unless a draft is already there.
+
+## Bots and automations
+
+- Bots opens the last bot talked to. When the session list already holds that chat it opens at once: it does not wait for the bot list, ask for the chat or read the session list again. A chat the list does not hold is still asked for.
+- A person's chat with a bot carries the bot's name. A chat opened without asking for it asks once it knows its bot was renamed, unless its title was edited by hand.
+- A bot that was archived or removed stops being where Bots opens once its old chat has shown that.
+- Choosing a bot in the left bar opens a chat the session list holds the same way.
+- The Bots page, the left bar and an open bot chat share one read of the bot list, and each shows what was last read while it reads again. A list read in the last ten seconds is not read again only because another of them came on screen. Changing a bot, a turn ending and opening a bot's settings read it at once.
+- An outcome's page shows what was last read, by itself or by the outcome beside the chat, while it reads again. A deleted outcome is not shown again from what was read before.
+- A bot chat calls its bot gone only on the word of a list it read itself. A list read before the chat opened, one already on its way then, and a read that failed do not count.
+- The Automations list writes its times in the viewer's time zone, read once for the page, and its rows share their date formatters.
