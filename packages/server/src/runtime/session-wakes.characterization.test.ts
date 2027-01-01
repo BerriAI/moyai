@@ -169,7 +169,8 @@ describe("scheduled task tools", () => {
     assert.ok(Date.parse(delayed.payload.dueAt) >= before + 90_000 && Date.parse(delayed.payload.dueAt) <= after + 90_000)
 
     // The prompt is trimmed, an offset timestamp is stored in UTC, and the owner's own turn gets no access notice.
-    const once = await tools.call("schedule_task", { prompt: "  Check CI again  ", at: at.replace("Z", "+00:00") })
+    const offsetAt = new Date(Date.parse(at) + 19_800_000).toISOString().replace("Z", "+05:30")
+    const once = await tools.call("schedule_task", { prompt: "  Check CI again  ", at: offsetAt })
     assert.match(once.payload.id, /^[0-9a-f-]{36}$/)
     assert.deepEqual(once.payload, { id: once.payload.id, prompt: "Check CI again", dueAt: at, destination: "session" })
 
