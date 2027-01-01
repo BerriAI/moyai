@@ -6,7 +6,7 @@ import ts from "typescript"
 /**
  * Keeps changes to what @moyai/core exports deliberate:
  *
- *   npm run api:check    fail when the built exports differ from packages/core/api-snapshot.txt
+ *   npm run api:check    fail when the built exports differ from packages/core/api-snapshot.txt (npm test runs this too)
  *   npm run api:update   rewrite the snapshot, after a change you meant to make
  *
  * The snapshot is every type declaration reachable from the package entry point, read from the built

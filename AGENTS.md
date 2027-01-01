@@ -8,7 +8,7 @@ Read [ARCHITECTURE.md](ARCHITECTURE.md) before adding a package or moving code b
 
 - Install dev dependencies with `npm ci --include=dev` from the repository root.
 - Run `npm run typecheck` at the root, or `npm run typecheck -w @moyai/<workspace>` for a single workspace. Use these scripts rather than raw `tsc --noEmit`: consumers resolve workspace packages through their generated `dist` declarations.
-- `npm run api:check` fails when what `@moyai/core` exports differs from `packages/core/api-snapshot.txt`. If you meant to change the exports, run `npm run api:update` and commit the snapshot with your change.
+- `npm test` fails when what `@moyai/core` exports differs from `packages/core/api-snapshot.txt`; `npm run api:check` runs that check alone. If you meant to change the exports, run `npm run api:update` and commit the snapshot with your change.
 - Put tests that launch a built app in `e2e/` and run them with `npm run test:e2e`. Keep `npm test` working without a build of the app.
 
 # Product surfaces to keep
