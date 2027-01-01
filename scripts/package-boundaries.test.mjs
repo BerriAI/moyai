@@ -29,6 +29,7 @@ test("imports that point down are allowed", () => {
   assert.deepEqual(
     violationsFor({
       "packages/core/src/index.ts": 'import { readFile } from "node:fs/promises"\nimport { z } from "zod"\nimport type { Run } from "@moyai/shared"\nexport * from "./run.js"\nexport const fs = await import("node:fs")\nexport const load = () => import(`./run.js`)\n',
+      "packages/core/src/names.ts": 'export const name = "createRequire"\nexport const registry = { require: (id: string) => id }\nexport const pick = (id: string) => registry.require(id)\nexport const text = await import("./run.js?raw")\n',
       "packages/core/src/types.ts": '/// <reference path="run.ts" />\n/// <reference types="node" />\nexport {}\n',
       "packages/core/src/run.ts": "export {}\n",
       "packages/durable/package.json": JSON.stringify({ dependencies: { "@moyai/core": "*", pg: "^8.0.0", zod3: "npm:zod@^3.24.2", ws: "8.23.2", yaml: "~2.9.1", undici: ">=7.30.1 <8", tsx: "latest" } }),
@@ -82,6 +83,14 @@ const forbidden = {
   "createRequire imported by string name": ["packages/durable/src/index.ts", 'import { "createRequire" as make } from "node:module"\nexport { make }\n'],
   "a drive-letter path reference": ["packages/core/src/index.ts", '/// <reference path="C:/app/packages/server/src/index.ts" />\nexport {}\n'],
   "a drive-letter import": ["packages/core/src/index.ts", 'import "C:\\\\app\\\\packages\\\\server\\\\src\\\\index.js"\n'],
+  "createRequire taken from a dynamic import": ["packages/durable/src/index.ts", 'export const { createRequire: make } = await import("node:module")\n'],
+  "a parenthesized require of app code": ["packages/durable/src/index.cjs", 'exports.sdk = (require)("@slack/web-api")\n'],
+  "an optional-call require of app code": ["packages/durable/src/index.cjs", 'exports.sdk = require?.("@slack/web-api")\n'],
+  "a non-null require of app code": ["packages/durable/src/index.cts", 'export const sdk = require!("@slack/web-api")\n'],
+  "a parenthesized module.require of app code": ["packages/durable/src/index.cjs", 'exports.sdk = (module.require)("@moyai/server")\n'],
+  "a backslash path out of the package": ["packages/durable/src/index.cjs", 'exports.up = require("..\\\\..\\\\server\\\\src\\\\index.js")\n'],
+  "a local app module with a query suffix": ["packages/core/src/index.ts", 'import text from "./slack?raw"\n'],
+  "a local app module with a hash suffix": ["packages/core/src/index.ts", 'import view from "./routes#view"\n'],
   "a git dependency": ["packages/core/package.json", JSON.stringify({ dependencies: { sdk: "github:slackapi/node-slack-sdk" } })],
   "a URL dependency": ["packages/core/package.json", JSON.stringify({ dependencies: { sdk: "https://example.com/sdk.tgz" } })],
   "durable listed as a core dependency": ["packages/core/package.json", JSON.stringify({ dependencies: { "@moyai/durable": "*" } })]

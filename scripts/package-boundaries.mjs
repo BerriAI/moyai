@@ -45,7 +45,9 @@ function appSegment(path) {
   return path.split(/[\\/]/).find((segment) => APP_PATH_SEGMENT.test(segment))
 }
 
-function importProblem(name, allowed, packageDir, file, specifier) {
+function importProblem(name, allowed, packageDir, file, written) {
+  // "..\\..\\server" leaves the package on Windows, and "./slack?raw" still loads ./slack.
+  const specifier = written.startsWith(".") ? written.replace(/\\/g, "/").replace(/[?#].*$/, "") : written
   if (win32.isAbsolute(specifier) && !specifier.startsWith("/")) return "absolute paths cannot be checked; import a package or a relative file"
   if (specifier.startsWith(".") || specifier.startsWith("/")) {
     const target = resolve(dirname(file), specifier)
@@ -92,28 +94,32 @@ function dependencyProblem(name, allowed, packageDir, manifestPath, dependency, 
 // Module loads that ts.preProcessFile does not list. "hidden" are loads whose
 // target the check cannot read: a target built at run time, such as
 // import(new URL("../../server/src/routes/x.js", import.meta.url)), or a
-// require made by createRequire. "fixed" are x.require("name") calls.
+// require made by createRequire. "fixed" are the targets written as a string
+// in import(), require() and module.require() calls, however they are wrapped.
 function otherLoads(file, text) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, /\.[cm]?[jt]sx$/.test(file) ? ts.ScriptKind.TSX : undefined)
   const hidden = []
   const fixed = []
   const shown = (node) => node.getText(source).replace(/\s+/g, " ").slice(0, 80)
+  // The name read by x.name or x["name"], and by { name } in an import or a destructuring.
+  const memberName = (node) => {
+    if (ts.isPropertyAccessExpression(node)) return node.name.text
+    if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) return node.argumentExpression.text
+    if (ts.isImportSpecifier(node) || ts.isBindingElement(node)) return (node.propertyName ?? node.name).text
+    return undefined
+  }
   const visit = (node) => {
-    if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text === "createRequire") {
-      hidden.push(`${shown(node.parent)}: createRequire hides what it loads; use import`)
-    }
+    // Only a reference to the loader counts. The word in a string or a comment does not.
+    if (memberName(node) === "createRequire") hidden.push(`${shown(node)}: createRequire hides what it loads; use import`)
     if (ts.isCallExpression(node)) {
-      const callee = node.expression
-      const member =
-        (ts.isPropertyAccessExpression(callee) && callee.name.text === "require") ||
-        (ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression) && callee.argumentExpression.text === "require")
-      const loads = callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === "require") || member
+      // (require)("x"), require!("x") and require?.("x") all load "x".
+      const callee = ts.skipOuterExpressions(node.expression)
+      const moduleRequire =
+        memberName(callee) === "require" && ts.isIdentifier(ts.skipOuterExpressions(callee.expression)) && ts.skipOuterExpressions(callee.expression).text === "module"
+      const loads = callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === "require") || moduleRequire
       const target = node.arguments[0]
-      if (loads && target && !ts.isStringLiteralLike(target)) {
-        hidden.push(`${shown(node)}: the import target is computed, so it cannot be checked; import a fixed module name`)
-      } else if (member && target) {
-        fixed.push(target.text)
-      }
+      if (loads && target && ts.isStringLiteralLike(target)) fixed.push(target.text)
+      else if (loads && target) hidden.push(`${shown(node)}: the import target is computed, so it cannot be checked; import a fixed module name`)
     }
     ts.forEachChild(node, visit)
   }
