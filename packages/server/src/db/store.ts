@@ -492,6 +492,13 @@ async function bootstrapSchema(pool: pg.Pool): Promise<void> {
   }
 }
 
+// pg reports a connection the server ended while it sat idle (a failover, a restart, an
+// administrator terminating it) as "error" on the pool, after dropping that connection. With no
+// listener Node throws it as an uncaught exception and the server exits.
+function warnIdleConnectionError(error: Error): void {
+  console.warn("Database connection failed:", error.message)
+}
+
 export class PostgresStore implements Store {
   readonly attachments: PostgresAttachments
   readonly media: PostgresMedia
@@ -515,6 +522,7 @@ export class PostgresStore implements Store {
     private readonly commitCallbacks?: Array<() => void>,
   ) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
+    if (!this.pool.listeners("error").includes(warnIdleConnectionError)) this.pool.on("error", warnIdleConnectionError)
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
     this.attachments = new PostgresAttachments(this.pool, this.db)
@@ -1755,7 +1763,7 @@ export class PostgresStore implements Store {
     const id = `evt-${randomUUID()}`
     const message = sidebarMessage(kind, payload, options)
     const preview = message
-      ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now()), needs_you = NULL` : sql``
+      ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now()), needs_you = NULL, next_steps = NULL` : sql``
     const activity = eventUpdatesActivity(kind, payload) ? sql`last_active_at = now(),` : sql``
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
@@ -3329,6 +3337,7 @@ export class MemoryStore implements Store {
     if (message) {
       this.sidebarMessages.set(sessionId, { ...message, at: evt.createdAt })
       session.needsYou = null
+      session.nextSteps = null
       this.notifyUserSessions(session.userId)
     }
     return evt
