@@ -9,6 +9,7 @@ import { Check, Copy } from "lucide-react"
 import { useQuery } from "@tanstack/react-query"
 import { slackChannelUrl } from "@moyai/shared"
 import { api } from "../v2-api"
+import { SlackNames } from "./slackNames"
 
 function CopyCodeButton({ getText }: { getText: () => string }) {
   const [copied, setCopied] = React.useState(false)
@@ -69,10 +70,14 @@ function SlackChannel({ id, name }: { id: string; name?: string }) {
 
 // Replies mention people as <@U123>, which only Slack itself turns into a name.
 function SlackUser({ id, name }: { id: string; name?: string }) {
+  // The open thread names the people in it, so only someone it leaves out is asked for.
+  const thread = React.useContext(SlackNames)
+  const known = name || thread.users?.[id]
   const { data } = useQuery({
-    queryKey: ["slack-user", id], queryFn: ({ signal }) => api.slackUser(id, signal), staleTime: 5 * 60_000, enabled: !name,
+    queryKey: ["slack-user", id], queryFn: ({ signal }) => api.slackUser(id, signal), staleTime: 5 * 60_000,
+    enabled: !known && !thread.pending,
   })
-  return <span className="slack-user">{name || data?.name ? `@${name || data?.name}` : "Slack user"}</span>
+  return <span className="slack-user">{known || data?.name ? `@${known || data?.name}` : "Slack user"}</span>
 }
 
 type TextNode = { type: string; value?: string; children?: TextNode[]; data?: unknown }
