@@ -62,6 +62,7 @@ So installing a server plugin is the same decision as deploying new server code.
 
 1. The stored pin is always a full commit SHA. A branch or tag given at install is resolved once and only the SHA is kept as what runs.
 2. Every load fetches that SHA and checks `rev-parse HEAD` equals it. A mismatch skips the plugin and reports it.
+   - Known limit: this needs a Git host that serves a reachable commit by its ID. GitHub and GitLab do. On a host that does not, the plugin is skipped and reported once its branch has moved past the pinned commit, and an admin installs it again to pin the new one. The loader does not fall back to the branch, because that would run a commit nobody approved.
 3. No automatic update. An update is an admin action that shows the old and new SHA and any change in permissions. New permissions need new approval. Trust (section 3) is dropped on every update.
 4. Keep the existing loader limits: 30 second clone timeout, bounded manifest size, subpath and symlink containment, temporary clone removed afterwards.
 5. A plugin that fails to fetch, parse or validate is skipped and reported. The server still starts.
