@@ -4,12 +4,13 @@ import { assertSnapshot } from "./snapshot.js"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
+import type { MemorySlice, SliceMethods, SliceOperation, StoreSlice } from "./slice.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import type { Goal, GoalState } from "../runtime/goals.js"
-import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import {
   SandboxPluginSchema,
   slackVisibleText,
@@ -203,7 +204,11 @@ type AutomationOutcome = {
 export interface Store {
   readonly attachments: AttachmentStore
   readonly media: MediaStore
+  /** Storage a feature owns. Inside a transaction, its calls run in that transaction. */
+  slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
+  /** Runs the callback once this store's transaction commits, or at once outside one. A rolled-back transaction drops it. */
+  afterCommit(callback: () => void): void
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
   updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
@@ -320,6 +325,8 @@ export interface Store {
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; reportToParent?: unknown; background?: boolean; interactive?: boolean; userAuthored?: boolean; ownerSchedule?: boolean; othersWork?: boolean | null } | undefined>
+  /** Which of these sessions have an unfinished turn whose result will wake their parent. */
+  sessionsWakingParent(sessionIds: string[]): Promise<string[]>
   pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   latestUserMessage(sessionId: string, runId: string): Promise<{ seq: number; text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff" | "in-place-handoff"): Promise<TranscriptContext>
@@ -470,6 +477,14 @@ const recoverableTurn = sql`
       AND prior.finished_at IS NULL
   )`
 
+// Pull requests any of these sessions published. Each row's few publishers are looked up in the list,
+// which Postgres hashes once: `session_ids && list` would unpack the whole list again for every row.
+function publishedBy(sessionIds: string[]) {
+  const ids = sql.param(sessionIds)
+  return sql`(session_pull_requests.session_id = ANY(${ids}::text[]) OR EXISTS (
+    SELECT 1 FROM unnest(session_pull_requests.session_ids) AS publisher WHERE publisher = ANY(${ids}::text[])))`
+}
+
 function commandDispatchLock(sessionId: string) {
   return sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${`moyai:session-command:${sessionId}`}, 0)) AS locked`
 }
@@ -517,6 +532,14 @@ export class PostgresStore implements Store {
     this.transactional = db !== undefined
     this.attachments = new PostgresAttachments(this.pool, this.db)
     this.media = new PostgresMedia(this.pool)
+  }
+
+  private readonly slices = new Map<object, object>()
+
+  slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T {
+    let instance = this.slices.get(slice)
+    if (!instance) this.slices.set(slice, instance = slice.postgres(this.db))
+    return instance as T
   }
 
   warmSlots(pool: string) {
@@ -1381,10 +1404,9 @@ export class PostgresStore implements Store {
       lastUserMessage: sql<Session["lastUserMessage"] | null>`last_user_message - 'slackTs'`,
     }).from(sessionsTable).where(where).orderBy(...(first ? [desc(first)] : []), desc(sessionsTable.updatedAt))
     const rows = limit === undefined ? await query : await query.limit(limit)
-    const ids = sql.param(rows.map(row => row.id))
     const pullRequests = await this.db.execute<SessionPullRequestSummary & { sessionId: string; sessionIds: string[] | null }>(sql`
       SELECT session_id AS "sessionId", session_ids AS "sessionIds", repository, pr_number AS "prNumber", branch, status
-      FROM session_pull_requests WHERE session_id = ANY(${ids}::text[]) OR session_ids && ${ids}::text[]
+      FROM session_pull_requests WHERE ${publishedBy(rows.map(row => row.id))}
       ORDER BY updated_at DESC, repository, pr_number`)
     const bySession = groupPullRequestSummaries(pullRequests.rows)
     return rows.map(({ lastUserMessage, ...row }) => ({
@@ -1901,6 +1923,29 @@ export class PostgresStore implements Store {
     return result.rows[0]
   }
 
+  // One statement for a whole session list. It applies runWakesParent's rule to every unfinished turn.
+  async sessionsWakingParent(sessionIds: string[]) {
+    if (!sessionIds.length) return []
+    // JSON null, false, 0 and "" are what that rule reads as absent.
+    const present = (value: SQL) => sql`COALESCE(${value} NOT IN ('null', 'false', '0', '""'), FALSE)`
+    const { rows } = await this.db.execute<{ id: string }>(sql`
+      SELECT DISTINCT s.id FROM sessions s
+      JOIN runs r ON r.session_id = s.id AND r.finished_at IS NULL
+      CROSS JOIN LATERAL (
+        SELECT payload->'reportToParent' AS report,
+          COALESCE(NULLIF(payload->'taskOrigin', 'null'), payload->'reportToParent') AS origin
+        FROM session_events WHERE session_id = r.session_id AND run_id = r.id AND kind = 'user_message'
+        ORDER BY seq LIMIT 1
+      ) start
+      LEFT JOIN runs asking ON ${present(sql`start.origin->'parentRunId'`)} AND asking.id = start.origin->>'parentRunId'
+      WHERE s.id = ANY(${sql.param(sessionIds)}::text[]) AND s.parent_session_id <> s.id
+        AND CASE WHEN s.task_key IS NOT NULL THEN r.operation_key = s.task_key
+          ELSE s.bot_id IS NULL AND ${present(sql`start.report`)} END
+        AND ${present(sql`start.origin`)}
+        AND asking.status IS DISTINCT FROM 'interrupted'`)
+    return rows.map(row => row.id)
+  }
+
   async pendingTaskFollowup(sessionId: string) {
     const result = await this.db.execute<{ payload: SessionEvent["payload"] }>(sql`
       SELECT event.payload FROM session_events event
@@ -2413,9 +2458,7 @@ export class PostgresStore implements Store {
     if (sessionIds && sessionIds.length === 0) return []
     const query = this.db.select().from(sessionPullRequestsTable)
     const rows = sessionIds
-      ? await query.where(sql`${sessionPullRequestsTable.sessionId} = ANY(${sql.param(sessionIds)}::text[])
-          OR ${sessionPullRequestsTable.sessionIds} && ${sql.param(sessionIds)}::text[]`)
-        .orderBy(desc(sessionPullRequestsTable.updatedAt))
+      ? await query.where(publishedBy(sessionIds)).orderBy(desc(sessionPullRequestsTable.updatedAt))
       : await query.orderBy(desc(sessionPullRequestsTable.updatedAt))
     return rows.map(mapSessionPullRequest)
   }
@@ -2603,9 +2646,54 @@ export class PostgresStore implements Store {
   }
 }
 
+/** A slice's saved fields, checked, or undefined when `fields` has none. The caller removes them once the slice holds them. */
+function savedSliceFields(slice: MemorySlice, fields: Record<string, unknown>): Record<string, unknown> | undefined {
+  const shape = slice.snapshot()
+  const names = Object.keys(shape).filter(name => Object.hasOwn(fields, name))
+  if (!names.length) return undefined
+  const saved = Object.fromEntries(names.map(name => [name, fields[name]]))
+  assertSnapshot(shape, saved)
+  return saved
+}
+
 export class MemoryStore implements Store {
+  afterCommit(callback: () => void): void {
+    callback()
+  }
+
+  private readonly slices = new Map<{ memory(): MemorySlice }, MemorySlice>()
+  // Restored fields of slices nothing has asked for yet. They are saved back unchanged.
+  private detached: Record<string, unknown> = {}
+
+  slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T {
+    let instance = this.slices.get(slice)
+    if (!instance) {
+      instance = slice.memory()
+      // A slice that reused a field name would replace that data on the next save.
+      const taken = new Set([...Object.keys(this.ownSnapshot()), ...[...this.slices.values()].flatMap(other => Object.keys(other.snapshot()))])
+      const clash = Object.keys(instance.snapshot()).find(name => taken.has(name))
+      if (clash) throw new Error(`Store slice ${slice.id} cannot save a field named ${clash}: it is already in use.`)
+      const saved = savedSliceFields(instance, this.detached)
+      if (saved) instance.restore(saved)
+      this.adoptSlice(instance, slice.operations)
+      // Only now does the slice hold its data. A failure above leaves the saved fields where they were.
+      this.slices.set(slice, instance)
+      for (const name of Object.keys(saved ?? {})) delete this.detached[name]
+    }
+    return instance as unknown as T
+  }
+
+  /** Called once for each new slice, before anything uses it. */
+  protected adoptSlice(_instance: object, _operations: Record<string, SliceOperation>): void {}
+
   /** Data only: local persistence never saves promises, listeners or in-flight ownership claims. */
-  snapshot() {
+  snapshot(): Record<string, unknown> {
+    const data: Record<string, unknown> = { ...this.ownSnapshot(), ...this.detached }
+    for (const slice of this.slices.values()) Object.assign(data, slice.snapshot())
+    return data
+  }
+
+  private ownSnapshot() {
     return {
       folders: this.folders,
       grants: this.grants,
@@ -2646,11 +2734,23 @@ export class MemoryStore implements Store {
     if (snapshot && Object.getPrototypeOf(snapshot) === Object.prototype && !Object.hasOwn(snapshot, "runSlackChannelDenials")) {
       snapshot = { ...snapshot, runSlackChannelDenials: new Map() }
     }
-    assertSnapshot(this.snapshot(), snapshot)
-    const { attachments, media, ...data } = snapshot
+    if (!snapshot || Object.getPrototypeOf(snapshot) !== Object.prototype) throw new Error("Invalid local store data")
+    const shape = this.ownSnapshot()
+    // Fields the store does not own belong to slices.
+    const own: Record<string, unknown> = {}
+    const detached: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(snapshot)) (Object.hasOwn(shape, key) ? own : detached)[key] = value
+    assertSnapshot(shape, own)
+    // Check every slice before replacing any live data. A slice the snapshot does not mention starts empty.
+    const slices = [...this.slices].map(([slice, instance]) =>
+      [instance, savedSliceFields(instance, detached) ?? slice.memory().snapshot()] as const)
+    for (const [, fields] of slices) for (const name of Object.keys(fields)) delete detached[name]
+    const { attachments, media, ...data } = own
     this.attachments.restore(attachments)
     this.media.restore(media)
     Object.assign(this, data)
+    this.detached = detached
+    for (const [instance, fields] of slices) instance.restore(fields)
   }
 
 
@@ -3302,6 +3402,22 @@ export class MemoryStore implements Store {
     if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, uploads: event.payload.uploads, taskOrigin: event.payload.taskOrigin, reportToParent: event.payload.reportToParent, background: event.payload.background === true, interactive: event.payload.interactive === true, userAuthored: event.payload.userAuthored === true, ownerSchedule: event.payload.ownerSchedule === true, othersWork: event.payload.othersWork as boolean | undefined }
   }
 
+  async sessionsWakingParent(sessionIds: string[]) {
+    const waking: string[] = []
+    for (const id of sessionIds) {
+      const session = this.sessions.get(id)
+      if (!session) continue
+      for (const run of await this.listRuns(id, { unfinishedOnly: true })) {
+        if (session.taskKey && run.operationKey !== session.taskKey) continue
+        if (await runWakesParent(this, session, run)) {
+          waking.push(id)
+          break
+        }
+      }
+    }
+    return waking
+  }
+
   async pendingTaskFollowup(sessionId: string) {
     const runs = await this.listRuns(sessionId)
     for (const event of this.events.get(sessionId) ?? []) {
@@ -3856,10 +3972,4 @@ function userRow(user: DirectoryUser): typeof usersTable.$inferInsert {
     createdAt: new Date(user.createdAt),
     lastSignInAt: user.lastSignInAt ? new Date(user.lastSignInAt) : null,
   }
-}
-
-/** Runs the callback once the store's transaction commits, or at once when there is none. */
-export function afterCommit(store: Store, callback: () => void): void {
-  if (store instanceof PostgresStore) store.afterCommit(callback)
-  else callback()
 }
