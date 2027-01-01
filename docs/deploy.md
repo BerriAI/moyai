@@ -136,7 +136,8 @@ Run these commands once from your working directory. They install the [OpenSandb
 ```bash
 # Download, verify and extract as one chain: a failed checksum stops before tar runs.
 # shasum -a 256 covers macOS, where sha256sum is not installed by default.
-mkdir ../opensandbox-v1.3.1 &&
+# Start from an empty directory, so a rerun verifies again and a failed check leaves no chart to install.
+rm -rf ../opensandbox-v1.3.1 && mkdir ../opensandbox-v1.3.1 &&
 curl -fsSL -o ../opensandbox-v1.3.1.tar.gz https://github.com/opensandbox-group/OpenSandbox/archive/0ffc3cf1b75b88027dd208582366944e7bb0dd2d.tar.gz &&
 echo "7f5597d9ca7cc52f771300e0d95b42afcffae0b4ddf2d6bcea26dc2308358f12  ../opensandbox-v1.3.1.tar.gz" > ../opensandbox-v1.3.1.tar.gz.sha256 &&
 if command -v sha256sum >/dev/null; then sha256sum -c ../opensandbox-v1.3.1.tar.gz.sha256; else shasum -a 256 -c ../opensandbox-v1.3.1.tar.gz.sha256; fi &&
