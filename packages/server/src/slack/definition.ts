@@ -6,6 +6,8 @@ import { slackContinuation } from "./turn-watch.js"
 export const slackDefinition = defineChatSurface({
   id: "slack",
   displayName: "Slack",
+  senderLogin: true,
+  connectorWakes: true,
   capabilities: { ephemeral: true, threadStatus: "native", editMessages: true },
   continuation: slackContinuation,
   replyStyle: ({ delivery, channel, threadTs, ts }) => [
