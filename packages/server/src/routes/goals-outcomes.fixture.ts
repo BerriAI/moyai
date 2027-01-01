@@ -11,10 +11,10 @@ import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 // endpoint, on a server built by createServer. That is what lets the tests keep
 // passing when goals and outcomes move to their own storage slices.
 //
-// Four helpers reach past those surfaces, because nothing public does what they
+// Five helpers reach past those surfaces, because nothing public does what they
 // need. They are the only lines to repoint if the code they call moves:
-//  - deliverDueWakes and sweepGoals run the wake poller and the goal watchdog
-//    at a chosen time, in place of waiting for their timers;
+//  - testServer keeps the wake poller and the goal watchdog off their timers,
+//    and deliverDueWakes and sweepGoals run them at a chosen time instead;
 //  - seedFeedPost and seedOwnSchedule write the two kinds of outcome row that
 //    no route or tool creates any more.
 
@@ -25,8 +25,13 @@ export type TestServer = Awaited<ReturnType<typeof createServer>>
 
 /**
  * A dev-auth server whose every request is the owner's. Pass `localDataDir` or
- * `databaseUrl` to pick the backend. Turns the server queues are never started:
- * there is no sandbox to run them in, so a test plays the turn itself.
+ * `databaseUrl` to pick the backend.
+ *
+ * Its wake poller and goal watchdog never start on their own timers, and the
+ * turns it queues are never started in a sandbox. A test delivers checks, runs
+ * the watchdog and plays turns itself, at the time it chooses, so nothing moves
+ * behind its back and a server on a shared test database touches only its own
+ * sessions.
  */
 export async function testServer(deps: Pick<ServerDeps, "localDataDir"> & { databaseUrl?: string; secret?: string } = {}) {
   const server = await createServer({
@@ -41,8 +46,9 @@ export async function testServer(deps: Pick<ServerDeps, "localDataDir"> & { data
     ...(deps.localDataDir && { localDataDir: deps.localDataDir }),
     sandboxes: new WarmEndpointPoolProvider([]),
   })
-  // The server's own wake poller runs beside the tests. Whoever delivers a due
-  // check, the turn it queues stays queued for the test to play.
+  // The server arms both timers when it takes its first request, which has not happened yet.
+  Object.assign(server.orchestrator.wakes, { start() {} })
+  Object.assign(server.orchestrator.goals, { start() {} })
   Object.assign(server.orchestrator, { dispatchTaskFollowup() {} })
   return server
 }
@@ -91,8 +97,7 @@ export async function endTurn({ store }: Pick<TestServer, "store">, runId: strin
  * Delivers every timer due at `at` the way the wake poller does, and returns
  * the turns that were queued, oldest first, now running. `first` is the step
  * that makes a check deliverable, such as ending the turn in front of it or
- * the owner's resume. It runs after the existing turns are noted, so a check
- * the server's own poller delivers in between is still counted.
+ * the owner's resume; it runs after the existing turns are noted.
  */
 export async function deliverDueWakes(
   { orchestrator, store }: Pick<TestServer, "orchestrator" | "store">, sessionId: string, at: Date, first?: () => Promise<unknown>,

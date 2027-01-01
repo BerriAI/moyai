@@ -18,18 +18,25 @@ import { OWNER, between, bot, orchestrationMcp, ownerTurn, testServer, type Test
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const GOAL = { objective: "Get the build green", criteria: ["CI on main passes", "no open P0 issue"] }
-// Counted work lands on a calendar day, so the clock stands still at noon in Tokyo:
-// midnight cannot fall between two steps. It is far enough ahead that no other
-// server on a shared test database sees this goal's check as due.
-const NOW = Date.UTC(2099, 5, 15, 3)
-const TODAY = "2099-06-15"
+
+/**
+ * Counted work lands on a calendar day, so each test stops the clock where it
+ * is: midnight cannot fall between two steps, and the server never runs ahead
+ * of the other servers on a shared test database.
+ */
+function holdClock(t: TestContext) {
+  const now = Date.now()
+  t.mock.timers.enable({ apis: ["Date"], now })
+  // The outcome below keeps its days in Tokyo.
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit" }).format(now)
+}
 
 /** What a test made, noted as it is made, so a setup that fails half way is still cleaned up. */
 type Made = { botId: string; sessionIds: string[]; outcomeIds: string[] }
 const nothingYet = (): Made => ({ botId: `bot-${randomUUID()}`, sessionIds: [], outcomeIds: [] })
 
 /** A goal two reports in and an outcome with counted work and readings, built only through tools and routes. */
-async function populate(server: TestServer, made: Made) {
+async function populate(server: TestServer, made: Made, today: string) {
   const { app, store, orchestrator } = server
   const mcp = orchestrationMcp(server)
   const { botId } = made
@@ -52,7 +59,7 @@ async function populate(server: TestServer, made: Made) {
   const chatRun = await ownerTurn(server, chat)
   await mcp.ok(chatRun, "define_metric", { id: "merged", name: "PRs merged", unit: "PRs", howComputed: "merged pull requests", kind: "count", target: 5, isPrimary: true })
   await mcp.ok(chatRun, "define_metric", { id: "open", name: "Open PRs", howComputed: "open pull requests" })
-  assert.deepEqual(await mcp.ok(chatRun, "count_metric", { key: "pr-1" }), { counted: true, day: TODAY, today: 1 })
+  assert.deepEqual(await mcp.ok(chatRun, "count_metric", { key: "pr-1" }), { counted: true, day: today, today: 1 })
   await mcp.ok(chatRun, "count_metric", { key: "pr-2", amount: 2 })
   await mcp.ok(chatRun, "record_metric", { id: "open", points: [{ date: "2026-12-02", value: 7 }, { date: "2026-12-01", value: 9 }] })
   return { botId, session, chat, goalRun, created, reported, outcome }
@@ -87,16 +94,16 @@ it("a server with local data serves the same goal and outcome after a restart, a
   const secret = randomBytes(24).toString("hex")
   let server: TestServer | undefined
   t.after(async () => { try { await server?.close() } finally { await rm(localDataDir, { recursive: true, force: true }) } })
-  t.mock.timers.enable({ apis: ["Date"], now: NOW })
+  const today = holdClock(t)
   server = await testServer({ localDataDir, secret })
 
-  const made = await populate(server, nothingYet())
+  const made = await populate(server, nothingYet(), today)
   const before = await shown(server, made)
   assert.deepEqual([before.page?.state, before.page?.ticks, before.listed?.note], ["active", 2, "CI is green, checking issues"])
   assert.equal(before.check?.dueAt, made.reported.nextCheckAt)
   assert.ok(typeof before.detail === "object")
   assert.deepEqual(before.detail.data.metrics.map(metric => [metric.id, metric.points]), [
-    ["merged", [{ date: TODAY, value: 3 }]],
+    ["merged", [{ date: today, value: 3 }]],
     ["open", [{ date: "2026-12-01", value: 9 }, { date: "2026-12-02", value: 7 }]],
   ])
 
@@ -107,8 +114,8 @@ it("a server with local data serves the same goal and outcome after a restart, a
   // Work counted before the restart is still remembered, and the goal reports on from tick two.
   const mcp = orchestrationMcp(server)
   const chatRun = await ownerTurn(server, made.chat)
-  assert.deepEqual(await mcp.ok(chatRun, "count_metric", { key: "pr-2" }), { counted: false, day: TODAY, today: 3 })
-  assert.deepEqual(await mcp.ok(chatRun, "count_metric", { key: "pr-3" }), { counted: true, day: TODAY, today: 4 })
+  assert.deepEqual(await mcp.ok(chatRun, "count_metric", { key: "pr-2" }), { counted: false, day: today, today: 3 })
+  assert.deepEqual(await mcp.ok(chatRun, "count_metric", { key: "pr-3" }), { counted: true, day: today, today: 4 })
   const goalRun = await ownerTurn(server, made.session)
   const status = await mcp.ok(goalRun, "goal_status")
   assert.deepEqual(status, {
@@ -137,11 +144,11 @@ async function postgres(t: TestContext) {
       try { await server?.close() } finally { await pool.end() }
     }
   })
-  t.mock.timers.enable({ apis: ["Date"], now: NOW })
+  const today = holdClock(t)
   server = await testServer({ databaseUrl })
-  const made = await populate(server, track)
+  const made = await populate(server, track, today)
   const rows = async (text: string, values: unknown[]) => (await pool.query(text, values)).rows as Array<Record<string, unknown>>
-  return { pool, server, made, rows }
+  return { pool, server, made, rows, today }
 }
 
 it("Postgres keeps a goal as one session_goals row: its state in a column and the whole goal as a JSON document", { skip: !databaseUrl }, async t => {
@@ -182,7 +189,7 @@ it("Postgres keeps a goal as one session_goals row: its state in a column and th
 })
 
 it("Postgres keeps an outcome as one outcomes row with its numbers in the data document, and counted work in outcome_counts", { skip: !databaseUrl }, async t => {
-  const { server, made, rows } = await postgres(t)
+  const { server, made, rows, today } = await postgres(t)
   const { outcome, botId } = made
   const detail = (await shown(server, made)).detail as OutcomeDetail
   const [merged, open] = detail.data.metrics
@@ -194,7 +201,7 @@ it("Postgres keeps an outcome as one outcomes row with its numbers in the data d
     automation_id: null, cron_expression: null, timezone: "Asia/Tokyo",
     data: {
       metrics: [
-        { id: "merged", name: "PRs merged", unit: "PRs", howComputed: "merged pull requests", kind: "count", target: 5, isPrimary: true, points: [{ date: TODAY, value: 3 }], updatedAt: merged.updatedAt },
+        { id: "merged", name: "PRs merged", unit: "PRs", howComputed: "merged pull requests", kind: "count", target: 5, isPrimary: true, points: [{ date: today, value: 3 }], updatedAt: merged.updatedAt },
         { id: "open", name: "Open PRs", unit: "", howComputed: "open pull requests", kind: "level", target: null, isPrimary: false, points: [{ date: "2026-12-01", value: 9 }, { date: "2026-12-02", value: 7 }], updatedAt: open.updatedAt },
       ],
       dashboards: [],

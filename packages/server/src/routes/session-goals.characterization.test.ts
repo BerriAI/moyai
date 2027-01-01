@@ -669,10 +669,13 @@ describe("session goals: the session they belong to", () => {
     }
     assert.equal((await f.page(session.id))!.state, "paused", "the guarded session and its goal survive")
 
+    // Back at work, the goal has a pending check again for the delete to take with it.
+    await f.control(session.id, "resume")
+    assert.ok(await f.check(session.id), "a check is pending before the delete")
     const forced = await remove("?force=true")
     assert.deepEqual([forced.statusCode, forced.json()], [200, { ok: true }])
     assert.equal((await f.server.app.inject({ method: "GET", url: `/api/sessions/${session.id}` })).statusCode, 404)
-    assert.equal(await f.check(session.id), undefined)
+    assert.equal(await f.check(session.id), undefined, "the deleted session's check is gone")
     assert.equal(await f.listed(session.id), undefined)
   })
 
