@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
+import { BotSchema } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { GitHubAccessError } from "../github.js"
@@ -53,6 +54,43 @@ it("coalesces missed heartbeats, handles daylight saving changes and rejects sta
   await wakes.tick(new Date("2027-03-16T12:00:00Z"))
   assert.equal(calls, 1)
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+})
+
+it("skips recurring runs while the bot's schedule is paused and keeps one-time timers", async () => {
+  const store = new MemoryStore()
+  const sessions = fixture(store)
+  const now = new Date("2027-03-12T15:00:00Z")
+  const bot = BotSchema.parse({ id: "scout", name: "Scout", ownerId: "alex", createdAt: now.toISOString(), updatedAt: now.toISOString() })
+  await store.upsertBot(bot)
+  const session = await sessions.createSession({ userId: "alex", botId: bot.id })
+  const run = await store.createRun({
+    id: randomUUID(), sessionId: session.id, operationKey: randomUUID(), status: "running",
+    prompt: "Audit daily", harnessId: session.harnessId, modelId: session.modelId,
+    sandboxId: null, writerEpoch: 1, traceId: null, error: null, startedAt: now.toISOString(), finishedAt: null,
+  })
+  const started: string[] = []
+  const wakes = new SessionWakes(store, { async sessionPullRequestDetails() { throw new Error() } },
+    async (_tx, _session, wake) => () => { started.push(wake.prompt) })
+  await wakes.schedule(session, run, "daily", { cron: "0 17 * * *" }, now)
+  await wakes.schedule(session, run, "once", { at: "2027-03-12T18:00:00Z" }, now)
+  await store.updateRun(run.id, { finishedAt: now.toISOString(), status: "completed" })
+  await store.upsertBot({ ...bot, schedulePaused: true })
+  await wakes.tick(new Date("2027-03-12T19:00:00Z"))
+  assert.deepEqual(started, ["once"])
+  const left = await store.sessionWakes({ sessionId: session.id })
+  assert.deepEqual(left.map(wake => [wake.prompt, wake.dueAt]), [["daily", "2027-03-13T17:00:00.000Z"]])
+  await store.upsertBot({ ...bot, schedulePaused: false })
+  await wakes.tick(new Date("2027-03-13T17:00:00Z"))
+  assert.deepEqual(started, ["once", "daily"])
+
+  // Due while the chat is busy and paused: gone, not run late after a resume.
+  await store.upsertBot({ ...bot, schedulePaused: true })
+  await store.updateRun(run.id, { finishedAt: null, status: "running" })
+  await wakes.tick(new Date("2027-03-14T17:00:00Z"))
+  await store.upsertBot({ ...bot, schedulePaused: false })
+  await store.updateRun(run.id, { finishedAt: now.toISOString(), status: "completed" })
+  await wakes.tick(new Date("2027-03-14T18:00:00Z"))
+  assert.deepEqual(started, ["once", "daily"])
 })
 
 it("persists timers across restart and atomically queues one durable command across replicas", { skip: !database }, async t => {
@@ -209,11 +247,60 @@ it("upgrades a duplicate schedule to the owner's authority without ever downgrad
   assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].authorized, true)
 })
 
-it("rechecks idle watches on a retry of the same close without waking an open PR", async () => {
+it("keeps the owner's authority on every cron tick", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const delivered: Array<boolean | undefined> = []
+  const wakes = new SessionWakes(store, { async sessionPullRequestDetails() { throw new Error() } },
+    async (_tx, _session, wake) => { delivered.push(wake.authorized); return () => {} })
+  const turn = async (payload: Record<string, unknown>) => {
+    const live = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID(),
+      initiatorUserId: session.userId, initiatorSource: "web" })
+    await store.appendEvent(session.id, live.id, "user_message", { text: "check", ...payload })
+    return live
+  }
+  await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
+  const owner = await turn({ userId: session.userId })
+  const now = new Date("2027-01-01T00:00:00Z")
+  const cron = await wakes.schedule(session, owner, "Check", { cron: "*/15 * * * *" }, now)
+  assert.equal(cron.notice, undefined)
+  await store.updateRun(owner.id, { finishedAt: now.toISOString(), status: "completed" })
+  await wakes.tick(new Date("2027-01-01T00:15:00Z"))
+  await wakes.tick(new Date("2027-01-01T00:30:00Z"))
+  assert.deepEqual(delivered, [true, true])
+})
+
+it("keeps the owner's authority only for timers chained from an owner-authorized wake", async () => {
+  const store = new MemoryStore()
+  const { sessions, session, run } = await setup(store)
+  const owned = { initiatorUserId: session.userId, initiatorSource: "web" as const }
+  const wake = { automatic: true, background: true, text: "wake" }
+  const cases = [
+    { name: "authorized wake", key: "session-wake:a", run: owned, event: { ...wake, interactive: true }, authorized: true },
+    // GitHub watches and other restricted wakes are admitted without the interactive grant.
+    { name: "restricted wake", key: "session-wake:b", run: { initiatorSource: "system" as const }, event: wake },
+    { name: "wake for another principal", key: "session-wake:c", run: { ...owned, initiatorUserId: randomUUID() },
+      event: { ...wake, interactive: true } },
+    { name: "delegated result", key: "task-followup:d", run: owned, event: { ...wake, interactive: true } },
+    { name: "delegated task", key: "session-wake:e", run: owned,
+      event: { ...wake, interactive: true, taskOrigin: { sessionId: "parent" } } },
+  ]
+  for (const item of cases) {
+    const caller = await store.createRun({ ...run, ...item.run, id: randomUUID(), operationKey: item.key })
+    await store.appendEvent(session.id, caller.id, "user_message", item.event)
+    const { id, notice } = await sessions.wakes.schedule(session, caller, item.name, { delaySeconds: 60 })
+    const saved = (await store.sessionWakes({ sessionId: session.id })).find(w => w.id === id)
+    assert.equal(saved?.authorized, item.authorized, item.name)
+    if (item.authorized) assert.equal(notice, undefined, item.name)
+    else assert.match(notice ?? "", /without the owner's access/, item.name)
+  }
+})
+
+for (const finished of ["closed", "merged"] as const) it(`rechecks idle watches on a retry of the same close without waking an open PR, and retires them once ${finished}`, async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)
   const pr = { repository: "example/project", prNumber: 19 }
-  const live = { state: "open" as "open" | "closed", headSha: "a".repeat(40), mergeable: true, mergeableState: "clean" }
+  const live = { state: "open" as "open" | "closed" | "merged", headSha: "a".repeat(40), mergeable: true, mergeableState: "clean" }
   let unavailable = false
   const owners: string[] = []
   const wakes = new SessionWakes(store, {
@@ -241,7 +328,7 @@ it("rechecks idle watches on a retry of the same close without waking an open PR
   unavailable = false
   await wakes.tick(retry)
   assert.deepEqual((await rows()).map(row => row.dueAt), [null, null, null])
-  live.state = "closed"
+  live.state = finished
   // A publish can invalidate the tracked status update but keep the same close check pending.
   await verify()
   assert.equal((await store.sessionWakes({ due: new Date().toISOString() })).length, 2)

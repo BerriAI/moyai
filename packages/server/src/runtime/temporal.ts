@@ -6,7 +6,7 @@ import type { AppConfig } from "../config.js"
 import type { PostgresStore, SessionCommand } from "../db/store.js"
 import { RunnerDisconnected, WarmCapacityWait, type SessionOrchestrator } from "./lifecycle.js"
 import type { AutomationScheduler } from "../routes/automations.js"
-import { waitForReadyReserve, type SandboxProvider } from "./opensandbox.js"
+import { waitForSandboxController, type SandboxProvider } from "./opensandbox.js"
 import { startScheduleRelay } from "./schedules.js"
 import { startOutbox, startTurnReconciliation } from "./outbox.js"
 import { startWorkflowReconciliation } from "./workflow-reconciliation.js"
@@ -103,12 +103,10 @@ export async function startSessionWorker(
     }
     return
   }
-  // Gate turn consumption on this generation's verified ready reserve so a
-  // new deployment never picks up turns it could only serve by waiting or
-  // creating per turn. Enqueueing (outbox, schedules) starts right away; the
-  // previous generation's workers keep executing until this gate opens.
+  // Poll once the pool controller is ready; turns without a compatible runner
+  // use durable overflow retries while the reserve fills.
   const gate = new AbortController()
-  const gated = waitForReadyReserve(sandboxes, gate.signal)
+  const gated = waitForSandboxController(sandboxes, gate.signal)
   const running = gated.then(ready => (ready && !gate.signal.aborted ? worker.run() : undefined))
   const stopSchedules = startScheduleRelay(client, taskQueue, store)
   // Let the pod supervisor replace a dead poller instead of accepting stranded turns.

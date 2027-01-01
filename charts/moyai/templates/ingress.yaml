@@ -3,6 +3,14 @@
 {{- if le (int .Values.rollout.preStopSeconds) (int $alb.deregistrationDelaySeconds) }}
 {{- fail "rollout.preStopSeconds must exceed ingress.alb.deregistrationDelaySeconds" }}
 {{- end }}
+{{- /* An upgrade with --reuse-values carries values without the key, so only an explicit setting is validated. */}}
+{{- $idleTimeoutSeconds := 600 }}
+{{- if hasKey $alb "idleTimeoutSeconds" }}
+{{- $idleTimeoutSeconds = int $alb.idleTimeoutSeconds }}
+{{- end }}
+{{- if or (lt $idleTimeoutSeconds 1) (gt $idleTimeoutSeconds 4000) }}
+{{- fail "ingress.alb.idleTimeoutSeconds must be between 1 and 4000" }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -26,13 +34,30 @@ metadata:
     {{- range $key, $value := $targetGroupAttributes }}
       {{- $attributes = append $attributes (printf "%s=%s" $key $value) }}
     {{- end }}
+    {{- $lbAttributesKey := "alb.ingress.kubernetes.io/load-balancer-attributes" }}
+    {{- $lbAttributes := dict }}
+    {{- range splitList "," (get .Values.ingress.annotations $lbAttributesKey) }}
+      {{- if trim . }}
+        {{- $pair := splitn "=" 2 . }}
+        {{- if or (ne (len $pair) 2) (not (trim $pair._0)) }}
+          {{- fail (printf "%s must contain comma-separated key=value pairs" $lbAttributesKey) }}
+        {{- end }}
+        {{- $_ := set $lbAttributes (trim $pair._0) (trim $pair._1) }}
+      {{- end }}
+    {{- end }}
+    {{- $_ := set $lbAttributes "idle_timeout.timeout_seconds" (toString $idleTimeoutSeconds) }}
+    {{- $lbAttributeList := list }}
+    {{- range $key, $value := $lbAttributes }}
+      {{- $lbAttributeList = append $lbAttributeList (printf "%s=%s" $key $value) }}
+    {{- end }}
     {{- $annotations := dict
       "alb.ingress.kubernetes.io/target-type" "ip"
       "alb.ingress.kubernetes.io/healthcheck-path" "/api/health"
       "alb.ingress.kubernetes.io/healthcheck-interval-seconds" (toString $alb.healthcheckIntervalSeconds)
       "alb.ingress.kubernetes.io/healthy-threshold-count" (toString $alb.healthyThresholdCount)
       "alb.ingress.kubernetes.io/unhealthy-threshold-count" (toString $alb.unhealthyThresholdCount)
-      $attributesKey (join "," $attributes) }}
+      $attributesKey (join "," $attributes)
+      $lbAttributesKey (join "," $lbAttributeList) }}
     {{- merge $annotations .Values.ingress.annotations | toYaml | nindent 4 }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}

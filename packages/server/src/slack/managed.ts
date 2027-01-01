@@ -8,6 +8,7 @@ import {
 } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import type { Store } from "../db/store.js"
+import { canUseBot } from "../runtime/bot-access.js"
 import { SecretBox, WorkspaceError } from "../workspace/messages.js"
 import { localRoom } from "./access.js"
 import { slackClient, slackTimeout } from "./client.js"
@@ -20,7 +21,9 @@ type Manager = { token: string; linkId: string; manifestRead?: boolean }
 type State = {
   nonce: string; expires: number; userId: string; linkId: string
   installation: string; botId: string; sessionId: string
-  authorizeOnly?: boolean
+  // Carried through Slack's approval so one click finishes the whole setup.
+  install?: boolean
+  name?: string
 }
 interface ManagedApp {
   appId: string
@@ -31,6 +34,10 @@ interface ManagedApp {
   customName?: boolean
   // Original installations receive only app_mention until the owner upgrades.
   messagesEnabled?: boolean
+  // Set once the app requests every scope file sharing needs.
+  filesEnabled?: boolean
+  // Set once the app requests the directory and reaction scopes (users:read, reactions:write).
+  directoryEnabled?: boolean
   hasJoined?: boolean
   access?: BotSlackAccess
   manifestUrl?: string
@@ -47,6 +54,11 @@ const initialAccess: BotSlackAccess = { revision: null, audience: "shared", memb
 export function managedConversation(botId: string, channel: string, threadTs?: string) {
   return `${botId}/${channel}/${threadTs ?? "dm"}`
 }
+
+// Permissions are added only when the owner approves an update.
+const upgraded = (app: ManagedApp) => !!app.messagesEnabled && !!app.filesEnabled && !!app.directoryEnabled
+// File sharing needs only its own scopes, not every later permission update.
+const sharesFiles = (app?: ManagedApp | null) => !!app?.botToken && !!app.messagesEnabled && !!app.filesEnabled && !app.reinstall
 
 function botManifest(name: string, requestUrl: string): AppsManifestCreateArguments["manifest"] {
   return {
@@ -78,11 +90,25 @@ export class ManagedApps {
   }
 
   // Slack's apps.managed.permissions.set is Enterprise-only and pre-install only.
-  // Enforce editable shares for the linked sender at intake, execution and delivery.
-  async admit(settings: SlackSettings, app: ManagedApp, ownerId: string, userId: string, senderId: string) {
-    if (ownerId === userId) return true
-    if (!settings.workspaceId || app.access?.audience !== "shared" || !app.access.members.includes(senderId)) return false
-    return localTeammate(await this.workspace.botClient(settings.installation), settings.workspaceId, senderId)
+  // The bot's own access setting decides who can use it in Slack, checked for the
+  // linked sender at intake, execution and delivery. People added in Slack
+  // before that was one setting keep their access until the owner removes them.
+  async admit(settings: SlackSettings, app: ManagedApp, bot: Bot, user: { userId: string; teamId: string | null }, senderId: string) {
+    if (bot.ownerId === user.userId) return true
+    // Some owners limited a bot to themselves in Slack alone. That still holds.
+    if (!settings.workspaceId || app.access?.audience === "owner") return false
+    if (!app.access?.members.includes(senderId) && !await canUseBot(this.store, bot, user.userId, user.teamId)) return false
+    // The bot's own app checks its own audience. An install predating
+    // users:read, or one whose reinstall lags the flag, asks the workspace app
+    // the same question instead.
+    const own = !!(app.directoryEnabled && app.botToken)
+    try {
+      const reader = own ? slackClient(app.botToken!) : await this.workspace.botClient(settings.installation)
+      return await localTeammate(reader, settings.workspaceId, senderId)
+    } catch (error) {
+      if (!own || !(error instanceof WebAPIPlatformError) || error.data.error !== "missing_scope") throw error
+      return localTeammate(await this.workspace.botClient(settings.installation), settings.workspaceId, senderId)
+    }
   }
 
   private async read(installation: string, botId: string) {
@@ -100,7 +126,52 @@ export class ManagedApps {
     const app = await this.get(installation, botId)
     if (!app?.botToken) return
     const bot = await this.store.getBot(botId)
-    return { token: app.botToken, author: this.authorship(installation, bot, app) }
+    return { token: app.botToken, author: this.authorship(installation, bot, app), filesEnabled: !!app.filesEnabled }
+  }
+
+  // Slack refused a file call despite our flags. Record it so the next repair
+  // reinstalls and the owner UI shows the update prompt. A refusal from a token
+  // the app no longer uses is stale news from before a repair; leave it alone.
+  async fileScopesMissing(installation: string, botId: string, failedToken?: string) {
+    const app = await this.get(installation, botId)
+    if (!app?.botToken || (failedToken && app.botToken !== failedToken)) return
+    await this.updateInstalled(installation, botId, app.appId, current => {
+      if (failedToken && current.botToken !== failedToken) return
+      current.filesEnabled = false
+      current.reinstall = true
+    }).catch(() => {})
+  }
+
+  // Moyai created this app and holds the owner's authorization, so a bot that
+  // lacks the file scopes is upgraded in place instead of waiting for a manual
+  // update. True only when the app ends up fully installed with file scopes.
+  async repairFiles(installation: string, botId: string): Promise<boolean> {
+    const settings = await this.workspace.current()
+    if (settings?.installation !== installation || !settings.botToken || !settings.workspaceId
+      || !this.publicUrl.startsWith("https://")) return false
+    const bot = await this.store.getBot(botId)
+    if (!bot?.enabled) return false
+    const owner = await this.store.getUser(bot.ownerId)
+    if (!owner || owner.disabled) return false
+    const { grant, managerKey } = await this.manager(settings, { id: owner.id, teamId: owner.teamId })
+    if (!grant?.manifestRead) return false
+    const key = this.key(installation, botId)
+    // An in-flight migration may not add scopes. Wait it out, then run our own
+    // upgrade; install() returns without touching Slack when nothing is needed.
+    await this.migrations.get(key)?.then(() => {}, () => {})
+    // An app that already shares files is left alone. Its other missing
+    // permissions wait for the owner's update and must not fail an upload.
+    const installed = await this.get(installation, botId)
+    if (installed && sharesFiles(installed) && !this.needsMigration(installed, botId)) return true
+    let repair = this.migrations.get(key)
+    if (!repair) {
+      repair = this.install({ settings, bot, managerKey }, grant.token, { upgrade: true, waitForMigration: true })
+        .finally(() => this.migrations.delete(key))
+      this.migrations.set(key, repair)
+    }
+    const result = await repair.catch(() => null)
+    if (!result || "url" in result) return false
+    return sharesFiles(await this.get(installation, botId))
   }
 
   async avatar(botId: string, signature: unknown) {
@@ -127,7 +198,7 @@ export class ManagedApps {
     const app = await this.get(installation, id)
     if (!app?.botToken || app.botUserId !== source.botUserId) return
     const bot = await this.store.getBot(id)
-    if (!bot?.enabled || !await this.admit(settings, app, bot.ownerId, session.userId, source.senderId)) return
+    if (!bot?.enabled || bot.incognito || !await this.admit(settings, app, bot, session, source.senderId)) return
     const sender = await this.workspace.messages.linkedSender(installation, session, source.senderId)
     if (!sender || sender.linkId !== source.linkId || !await this.workspace.messages.ownsConversation(
       installation, source.senderId, managedConversation(id, source.channel, source.threadTs), session,
@@ -135,9 +206,10 @@ export class ManagedApps {
     return { bot, sender, client: slackClient(app.botToken), installation }
   }
 
-  private async ownedBot(user: Owner, botId: string) {
+  // An archived bot does nothing in Slack, but its owner can still see and change who it is shared with.
+  private async ownedBot(user: Owner, botId: string, { archived = false } = {}) {
     const bot = await this.store.getBot(botId)
-    if (!bot?.enabled || bot.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
+    if (!bot || (!bot.enabled && !archived) || bot.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
     return bot
   }
 
@@ -153,7 +225,7 @@ export class ManagedApps {
   }
 
   async status(user: Owner, botId: string, checkOnly = false): Promise<BotSlackStatus> {
-    const bot = await this.ownedBot(user, botId)
+    const bot = await this.ownedBot(user, botId, { archived: true })
     const settings = await this.workspace.current()
     if (!settings?.workspaceId || !settings.botToken) return { available: false, owner: true, name: null }
     const [state, { grant, sender, managerKey }] = await Promise.all([this.read(settings.installation, botId), this.manager(settings, user)])
@@ -162,22 +234,22 @@ export class ManagedApps {
     const available = this.publicUrl.startsWith("https://")
     const key = this.key(settings.installation, botId)
     const reauthorize = !!app && this.needsMigration(app, botId)
-    if (!checkOnly && available && !claimed && reauthorize && !app.messagesEnabled && grant?.manifestRead && !this.migrations.has(key)) {
+    if (!checkOnly && bot.enabled && available && !claimed && reauthorize && !app.messagesEnabled && grant?.manifestRead && !this.migrations.has(key)) {
       void this.migrate({ settings, bot, managerKey }, grant.token).catch(() => {})
     }
     return {
       available, owner: true, appId: app?.botToken ? app.appId : null, reauthorize,
       migrating: claimed || this.migrations.has(key),
       workspace: settings.workspace, workspaceId: settings.workspaceId, redirectUrl: this.publicUrl + managerCallback,
-      linked: !!sender, authorized: !!grant && (!app || !!grant.manifestRead), name: app?.botToken ? app.name : null,
-      needsUpdate: !!app?.botToken && (!app.messagesEnabled || reauthorize),
+      linked: !!sender, authorized: !!grant, name: app?.botToken ? app.name : null,
+      needsUpdate: !!app?.botToken && (!upgraded(app) || reauthorize),
       hasJoined: !!app?.hasJoined,
       access: app?.botToken ? app.access ?? initialAccess : undefined,
     }
   }
 
-  private async installed(user: Owner, botId: string) {
-    await this.ownedBot(user, botId)
+  private async installed(user: Owner, botId: string, options?: { archived?: boolean }) {
+    await this.ownedBot(user, botId, options)
     const settings = await this.workspace.current()
     if (!settings?.botToken || !settings.workspaceId) throw new WorkspaceError("Connect a Slack workspace first.", 409)
     const app = await this.get(settings.installation, botId)
@@ -229,7 +301,7 @@ export class ManagedApps {
   }
 
   async saveAccess(user: Owner, botId: string, changes: BotSlackAccess) {
-    const { installation, app } = await this.installed(user, botId)
+    const { installation, app } = await this.installed(user, botId, { archived: true })
     const access = {
       revision: randomUUID(), audience: changes.audience,
       members: [...new Set(changes.members)], allowedChannels: [...new Set(changes.allowedChannels)],
@@ -246,14 +318,11 @@ export class ManagedApps {
   async join(user: Owner, botId: string, channel: string) {
     const { client, workspaceId, app, installation } = await this.installed(user, botId)
     if (!app.messagesEnabled || app.reinstall) throw new WorkspaceError("Update this bot in Slack first.", 409)
-    if (!app.access?.allowedChannels.includes(channel)) throw new WorkspaceError("Allow this channel before joining.", 403)
     const { channel: room } = await client.conversations.info({ channel })
     if (room?.id !== channel || !room.is_channel || room.is_private || !localRoom(room, workspaceId)) {
       throw new WorkspaceError("Choose a public channel in this workspace.", 403)
     }
     if (!room.is_member) {
-      const current = await this.get(installation, botId)
-      if (!current?.access?.allowedChannels.includes(channel)) throw new WorkspaceError("Channel access changed.", 409)
       const joined = await client.conversations.join({ channel }).catch(() => null)
       if (joined?.channel?.id !== channel) throw new WorkspaceError(`Couldn’t join #${room.name ?? channel}. Try an invite in Slack.`)
     }
@@ -264,6 +333,7 @@ export class ManagedApps {
   private async context(user: Owner, botId: string, sessionId: string) {
     const session = await this.store.getSession(sessionId)
     const bot = await this.ownedBot(user, botId)
+    if (bot.incognito) throw new WorkspaceError("Incognito bots don’t use Slack.", 409)
     if (!session?.isBotChat || session.botId !== botId
       || session.userId !== user.id || session.teamId !== user.teamId) throw new WorkspaceError("Bot unavailable.", 404)
     const settings = await this.workspace.current()
@@ -271,7 +341,7 @@ export class ManagedApps {
       throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
     }
     const { sender, managerKey, grant } = await this.manager(settings, user)
-    if (!sender) throw new WorkspaceError("Link your Slack account in Integrations first.")
+    if (!sender) throw new WorkspaceError("Link your Slack account in Settings → Connections first.")
     return { bot, settings, sender, managerKey, grant }
   }
 
@@ -283,17 +353,18 @@ export class ManagedApps {
     if (!action && installed?.botToken && !this.needsMigration(installed, botId)) {
       return { name: installed.name, appId: installed.appId }
     }
+    // Changing an installed app needs a permission older approvals lack. Ask
+    // for it then, and carry on from the same click once it is approved.
     if (action === "install" && grant && (!installed || grant.manifestRead)) {
       return this.install(ctx, grant.token, { upgrade: true, name })
     }
-    if (action === "install") throw new WorkspaceError("Authorize Slack first.", 409)
     if (!action && grant) {
       if (!installed || !this.needsMigration(installed, botId)) return this.install(ctx, grant.token)
       if (grant.manifestRead) return this.migrate(ctx, grant.token)
     }
     const state: State = {
       nonce: randomUUID(), expires: Date.now() + 600_000, botId, sessionId, userId: user.id,
-      installation: settings.installation, linkId: sender.linkId, authorizeOnly: action === "authorize",
+      installation: settings.installation, linkId: sender.linkId, ...(action === "install" && { install: true, name }),
     }
     const url = await this.workspace.installUrl(settings, state.nonce, {
       scopes: [], userScopes: slackManagerScopes, teamId: settings.workspaceId, redirectUri: this.publicUrl + managerCallback,
@@ -325,7 +396,7 @@ export class ManagedApps {
     await this.store.updateGatewayGrant(managerKey, async () => this.box.seal(managerKey, {
       token, linkId: sender.linkId, manifestRead: auth.authed_user?.scope?.split(",").includes(slackManifestReadScope) === true,
     }))
-    if (state.authorizeOnly) return { sessionId: state.sessionId }
+    if (state.install) return { sessionId: state.sessionId, ...await this.install(ctx, token, { upgrade: true, name: state.name }) }
     const installed = await this.get(settings.installation, state.botId)
     const result = await (installed && this.needsMigration(installed, state.botId)
       ? this.migrate(ctx, token)
@@ -365,7 +436,7 @@ export class ManagedApps {
         }
         pending.app = current && "claim" in current ? current.app : current
         migrate = !!(pending.app && this.needsMigration(pending.app, bot.id))
-        if (pending.app?.botToken && !migrate && (!upgrade || pending.app.messagesEnabled) && (!name || name === pending.app.name)) {
+        if (pending.app?.botToken && !migrate && (!upgrade || upgraded(pending.app)) && (!name || name === pending.app.name)) {
           return current && "claim" in current ? this.box.seal(key, pending.app) : raw
         }
         pending.expires = Date.now() + 6 * slackTimeout
@@ -399,18 +470,18 @@ export class ManagedApps {
         if (!created.app_id || !created.credentials?.signing_secret) throw new Error()
         pending.app = {
           appId: created.app_id, signingSecret: created.credentials.signing_secret, name: displayName,
-          customName: !!name, manifestUrl: url, messagesEnabled: true,
+          customName: !!name, manifestUrl: url, messagesEnabled: true, filesEnabled: true, directoryEnabled: true,
         }
         await save(false)
-      } else if (pending.app.manifestUrl !== url || (upgrade && !pending.app.messagesEnabled) || (name && name !== pending.app.name)) {
+      } else if (pending.app.manifestUrl !== url || (upgrade && !upgraded(pending.app)) || (name && name !== pending.app.name)) {
         const { manifest } = await client.apps.manifest.export({ app_id: pending.app.appId })
         if (!manifest?.display_information) throw new Error("Slack manifest unavailable")
         const events = manifest.settings?.event_subscriptions
         const scopes = manifest.oauth_config?.scopes?.bot ?? []
         // Automatic URL migrations preserve the original permissions. Only an
-        // owner's explicit upgrade adds DMs, channel replies and channel joins.
-        const enableMessages = upgrade && !pending.app.messagesEnabled
-        if (enableMessages || name || events?.request_url !== url || !scopes.includes(slackCustomizeScope)) {
+        // owner's explicit upgrade adds DMs, channel replies, channel joins and files.
+        const addScopes = upgrade && !upgraded(pending.app)
+        if (addScopes || name || events?.request_url !== url || !scopes.includes(slackCustomizeScope)) {
           const required = upgrade ? slackManagedBotScopes : [slackCustomizeScope]
           const subscriptions = { ...events, request_url: url }
           if (upgrade) {
@@ -425,7 +496,7 @@ export class ManagedApps {
           }
           // Persist before the write. If Slack applies it and the response is
           // lost, even a subsequent permissions_updated=false must reinstall.
-          const mustReinstall = pending.app.reinstall || enableMessages
+          const mustReinstall = pending.app.reinstall || addScopes
           pending.app.reinstall = true
           await save(false)
           const updated = await client.apps.manifest.update({ app_id: pending.app.appId, manifest: {
@@ -436,7 +507,11 @@ export class ManagedApps {
             } },
           } as Parameters<typeof client.apps.manifest.update>[0]["manifest"] })
           pending.app.reinstall = mustReinstall || updated.permissions_updated !== false
-          if (upgrade) pending.app.messagesEnabled = true
+          if (upgrade) {
+            pending.app.messagesEnabled = true
+            pending.app.filesEnabled = true
+            pending.app.directoryEnabled = true
+          }
           if (name) {
             pending.app.name = name
             pending.app.customName = true

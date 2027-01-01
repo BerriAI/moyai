@@ -31,6 +31,8 @@ export type Goal = {
   /** Latest progress, blocker or completion evidence, written by goal_update. */
   note: string
   ticks: number
+  /** Watchdog re-arms in a row since the last goal_update; cleared by goal_update and by a resume. */
+  missedUpdates?: number
   /** Optional budgets: null means the goal runs until met (or the owner stops it). */
   maxTicks: number | null
   expiresAt: string | null
@@ -65,6 +67,28 @@ const BLOCKED_RECHECK_MS = 24 * 60 * 60 * 1000
 const SWEEP_INTERVAL_MS = 60_000
 /** A tick that ended without goal_update and left no wake is re-armed after this. */
 const MIN_GRACE_MS = 10 * 60_000
+/**
+ * Re-arms in a row without goal_update before the watchdog pauses the goal. A
+ * turn that cannot reach goal_update (the tool is not mounted on it, or it
+ * keeps dying) would otherwise wake the session forever with nothing to show.
+ */
+export const MAX_MISSED_UPDATES = 3
+
+const STALLED_NOTE = `Paused by Moyai: ${MAX_MISSED_UPDATES + 1} checks in a row ended without goal_update, so no progress could be recorded. Send !goal resume to try again, or !goal cancel.`
+
+/** The note without the stall notice, so a resumed check is not told the goal is paused and a second stall adds no second copy. */
+function withoutStalledNote(note: string) {
+  return note.startsWith(STALLED_NOTE) ? note.slice(STALLED_NOTE.length).trimStart() : note
+}
+
+export function stalledGoalNote(note: string) {
+  return [STALLED_NOTE, withoutStalledNote(note)].filter(Boolean).join("\n\n").slice(0, 4000)
+}
+
+const grace = (goal: Goal) => Math.max(2 * goal.intervalSeconds * 1000, MIN_GRACE_MS)
+
+/** Leads the note of a goal parked because its scheduled checks have no way to report. */
+export const UNREPORTABLE_NOTE = "Paused by Moyai: scheduled checks in this session run without the goal tools, so they cannot report progress or close the goal. Message the session to keep working it."
 
 export const goalWakeId = (sessionId: string) => `goal:${sessionId}`
 
@@ -240,6 +264,29 @@ export class GoalManager {
     if (goal?.state === "verifying") await tx.saveGoal({ ...goal, verificationRunId: run.id })
   }
 
+  /**
+   * A check that cannot call goal_update cannot report or close the goal, and the
+   * watchdog would re-arm it forever. Park the goal instead of starting that turn.
+   * A goal already past its time budget expires instead, since a parked goal is
+   * never swept: the caller delivers `wrapUp` in place of the check. Returns
+   * undefined when the wake should run as it is.
+   */
+  async holdUnreportable(tx: Store, sessionId: string): Promise<{ wrapUp?: string; notify: () => void } | undefined> {
+    const goal = await tx.sessionGoal(sessionId)
+    if (!goal || (goal.state !== "active" && goal.state !== "verifying" && goal.state !== "blocked")) return
+    const now = this.now()
+    const notify = () => this.changed(goal.userId)
+    if (goal.expiresAt !== null && now.toISOString() >= goal.expiresAt) {
+      const expired: Goal = { ...goal, state: "expired", updatedAt: now.toISOString() }
+      await tx.saveGoal(expired)
+      return { wrapUp: wrapUpPrompt(expired), notify }
+    }
+    const note = goal.note.startsWith(UNREPORTABLE_NOTE) ? goal.note : [UNREPORTABLE_NOTE, goal.note].filter(Boolean).join("\n\n").slice(0, 4000)
+    await tx.removeWake(sessionId, goalWakeId(sessionId))
+    await tx.saveGoal({ ...goal, state: "paused", verificationRunId: undefined, note, updatedAt: now.toISOString() })
+    return { notify }
+  }
+
   /** The end-of-turn contract: the working session reports and the server schedules. */
   async update(caller: Session, run: Run, params: GoalUpdate) {
     const updated = await this.store.withSession(caller.id, async (tx, current) => {
@@ -259,7 +306,7 @@ export class GoalManager {
         ? goal.criteria.map(({ text }) => ({ text, status: "pending" as const }))
         : goal.criteria
       const criteria = applyCriterionUpdates(prior, params.criteria)
-      const base: Goal = { ...goal, verificationRunId: undefined, criteria, note, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
+      const base: Goal = { ...goal, verificationRunId: undefined, missedUpdates: undefined, criteria, note, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
       if (params.status === "done") {
         const unmet = criteria.map(formatCriterion)
           .filter((_, index) => criteria[index].status !== "passed" || !criteria[index].evidence)
@@ -269,7 +316,7 @@ export class GoalManager {
         if (goal.state === "paused") {
           // A pause always wins: the claim is recorded, verification waits for the owner.
           await tx.saveGoal(base)
-          return { ...summary(base), reminder: "Completion claim recorded, but the goal is paused by the owner; it is verified after !goal resume." }
+          return { ...summary(base), reminder: "Completion claim recorded, but the goal is paused; it is verified after !goal resume." }
         }
         if (goal.state === "verifying" || goal.state === "expired") {
           // Confirmed by the independent verification turn (or a final wrap-up report).
@@ -292,7 +339,7 @@ export class GoalManager {
         // A pause always wins: record the blocker, but never spend ticks or re-arm a paused goal.
         if (goal.state === "paused") {
           await tx.saveGoal(base)
-          return { ...summary(base), reminder: "Blocker recorded; the goal stays paused by the owner." }
+          return { ...summary(base), reminder: "Blocker recorded; the goal stays paused." }
         }
         // Only a resume during this turn supersedes its blocker. An ordinary pending
         // check must still be replaced by a daily recheck or expire at the budget.
@@ -315,7 +362,7 @@ export class GoalManager {
       if (goal.state === "paused") {
         // A pause always wins: record the report without spending ticks or budget.
         await tx.saveGoal(base)
-        return { ...summary(base), nextCheckAt: null, reminder: "Note recorded; the goal is paused by the owner, so no tick was spent and no check was scheduled." }
+        return { ...summary(base), nextCheckAt: null, reminder: "Note recorded; the goal is paused, so no tick was spent and no check was scheduled." }
       }
       const interval = clampInterval(params.nextCheckSeconds, goal.intervalSeconds)
       if ((goal.maxTicks !== null && base.ticks + 1 > goal.maxTicks)
@@ -352,7 +399,7 @@ export class GoalManager {
   async resume(session: Session) {
     return this.transition(session, goal => {
       if (goal.state !== "paused" && goal.state !== "blocked") return `This goal is ${goal.state}; only a paused or blocked goal can be resumed.`
-      return { ...goal, state: "active" as const }
+      return { ...goal, state: "active" as const, missedUpdates: undefined, note: withoutStalledNote(goal.note) }
     }, { armNow: true })
   }
 
@@ -428,23 +475,29 @@ export class GoalManager {
           const pending = (await tx.sessionWakes({ sessionId: current.id }))
             .some(wake => wake.goalId === current.id)
           if (pending || await tx.hasUnfinishedRun(current.id)) return
+          if (live.state !== "blocked" && now.getTime() - Date.parse(live.lastTickAt) < grace(live)) return
+          // An exhausted budget still ends in its wrap-up turn; the stall pause never replaces it.
+          if (live.maxTicks !== null && live.ticks + 1 > live.maxTicks) {
+            return this.expireWithWrapUp(tx, live, now)
+          }
+          const missedUpdates = (live.missedUpdates ?? 0) + 1
+          if (missedUpdates > MAX_MISSED_UPDATES) {
+            // Every re-armed check also ended without goal_update. Stop waking the
+            // session; the owner sees why in the goal's note and can resume it.
+            const stalled: Goal = { ...live, state: "paused", verificationRunId: undefined, note: stalledGoalNote(live.note), updatedAt: now.toISOString() }
+            await tx.saveGoal(stalled)
+            return stalled
+          }
           if (live.state === "blocked") {
-            if (live.maxTicks !== null && live.ticks + 1 > live.maxTicks) {
-              return this.expireWithWrapUp(tx, live, now)
-            }
-            const next: Goal = { ...live, ticks: live.ticks + 1, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
+            // A blocked goal's daily recheck that ends without goal_update counts as a miss too.
+            const next: Goal = { ...live, missedUpdates, ticks: live.ticks + 1, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
             await tx.saveGoal(next)
             await this.arm(tx, next, new Date(now.getTime() + BLOCKED_RECHECK_MS))
             return
           }
-          const grace = Math.max(2 * live.intervalSeconds * 1000, MIN_GRACE_MS)
-          if (now.getTime() - Date.parse(live.lastTickAt) < grace) return
-          if (live.maxTicks !== null && live.ticks + 1 > live.maxTicks) {
-            return this.expireWithWrapUp(tx, live, now)
-          }
           // Restart the grace clock so a turn that keeps dying before goal_update
           // costs one re-arm per grace period, not one per sweep.
-          const next: Goal = { ...live, verificationRunId: undefined, ticks: live.ticks + 1, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
+          const next: Goal = { ...live, verificationRunId: undefined, missedUpdates, ticks: live.ticks + 1, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
           await tx.saveGoal(next)
           await this.arm(tx, next, now)
         })

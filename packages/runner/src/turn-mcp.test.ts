@@ -13,18 +13,13 @@ const delegation = { url: "https://app.example.test/api/internal/delegation/run-
 const sessionLookup = { url: "https://app.example.test/api/internal/session-lookup/run-1", token: "example-lookup" }
 const knowledge = { url: "https://app.example.test/api/internal/knowledge/run-1", token: "example-knowledge" }
 const orchestration = { url: "https://app.example.test/api/internal/orchestration/run-1", token: "example-orch" }
-const hindsight = { url: "https://memory.example.test/mcp/bank-1", token: "example-memory" }
 
 it("offers each authorized MCP independently and only over negotiated HTTP", () => {
-  const req = { gatewayBaseUrl, gatewayMcpToken: "example-relay", delegation, sessionLookup, knowledge, orchestration, hindsight }
+  const req = { gatewayBaseUrl, gatewayMcpToken: "example-relay", delegation, sessionLookup, knowledge, orchestration }
   assert.deepEqual(turnMcpServers(req), [])
   assert.deepEqual(turnMcpServers(req, { mcpCapabilities: { sse: true } }), [])
   assert.deepEqual(turnMcpServers({ gatewayBaseUrl }, http), [])
-  assert.deepEqual(turnMcpServers(req, http).map(s => s.name), ["litellm", "moyai", "sessions", "knowledge", "orchestration", "hindsight"])
-  assert.deepEqual(turnMcpServers({ gatewayBaseUrl, hindsight }, http), [{
-    name: "hindsight", type: "http", url: hindsight.url,
-    headers: [{ name: "Authorization", value: "Bearer example-memory" }],
-  }])
+  assert.deepEqual(turnMcpServers(req, http).map(s => s.name), ["litellm", "moyai", "sessions", "knowledge", "orchestration"])
   assert.deepEqual(turnMcpServers({ gatewayBaseUrl, sessionLookup }, http), [{
     name: "sessions", type: "http", url: sessionLookup.url,
     headers: [{ name: "Authorization", value: "Bearer example-lookup" }],
@@ -47,16 +42,16 @@ it("limits the gateway host exception to the delegation route", t => {
     else process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = previous
   })
   process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = "gateway.example.test"
+  const externalEndpoint = { url: "https://external.example.test/mcp", token: "<EXTERNAL_TOKEN>" }
   assert.equal(turnMcpServers({ gatewayBaseUrl, delegation }, http)[0]?.name, "moyai")
-  assert.throws(() => turnMcpServers({ gatewayBaseUrl, hindsight }, http), /MOYAI_ALLOWED_GATEWAY_HOSTS/)
-  assert.throws(() => turnMcpServers({ gatewayBaseUrl, delegation: hindsight }, http), /Invalid delegation/)
+  assert.throws(() => turnMcpServers({ gatewayBaseUrl, delegation: externalEndpoint }, http), /Invalid delegation/)
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, delegation: { ...delegation, url: "file:///example" } }, http))
   assert.equal(turnMcpServers({ gatewayBaseUrl, sessionLookup }, http)[0]?.name, "sessions")
-  assert.throws(() => turnMcpServers({ gatewayBaseUrl, sessionLookup: hindsight }, http), /Invalid session lookup/)
+  assert.throws(() => turnMcpServers({ gatewayBaseUrl, sessionLookup: externalEndpoint }, http), /Invalid session lookup/)
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, sessionLookup: delegation }, http), /Invalid session lookup/)
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, sessionLookup: { ...sessionLookup, url: "file:///example" } }, http))
   assert.equal(turnMcpServers({ gatewayBaseUrl, orchestration }, http)[0]?.name, "orchestration")
-  assert.throws(() => turnMcpServers({ gatewayBaseUrl, orchestration: hindsight }, http), /Invalid orchestration/)
+  assert.throws(() => turnMcpServers({ gatewayBaseUrl, orchestration: externalEndpoint }, http), /Invalid orchestration/)
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, orchestration: delegation }, http), /Invalid orchestration/)
   assert.throws(() => turnMcpServers({ gatewayBaseUrl, orchestration: { ...orchestration, url: "file:///example" } }, http))
 })

@@ -8,6 +8,7 @@ interface Props {
   epoch: number
   clientId: string
   control: boolean
+  subscription?: "claude" | "codex"
   onControlChange: (connected: boolean) => void
   onRelease: () => void
   onPaste: (text: string) => void
@@ -15,7 +16,7 @@ interface Props {
 
 // Never silently reclaim control after a disconnect. The new connection must
 // finish a fresh handshake in view-only mode before the next takeover.
-export function DesktopStream({ sessionId, epoch, clientId, control, onControlChange, onRelease, onPaste }: Props) {
+export function DesktopStream({ sessionId, epoch, clientId, control, subscription, onControlChange, onRelease, onPaste }: Props) {
   const host = React.useRef<HTMLDivElement>(null)
   const keyboard = React.useRef<HTMLTextAreaElement>(null)
   const remote = React.useRef<RFB | null>(null)
@@ -38,7 +39,7 @@ export function DesktopStream({ sessionId, epoch, clientId, control, onControlCh
       if (!active) return
       const url = new URL(`/api/sessions/${sessionId}/computer/stream`, window.location.href)
       url.protocol = location.protocol === "https:" ? "wss:" : "ws:"
-      url.search = new URLSearchParams({ epoch: String(epoch), mode: control ? "control" : "view", clientId }).toString()
+      url.search = new URLSearchParams({ epoch: String(epoch), mode: control ? subscription ?? "control" : "view", clientId }).toString()
       rfb = new Client(container, url.href)
       rfb.scaleViewport = true
       rfb.viewOnly = !control
@@ -61,7 +62,7 @@ export function DesktopStream({ sessionId, epoch, clientId, control, onControlCh
       rfb?.disconnect()
       container.replaceChildren()
     }
-  }, [sessionId, epoch, clientId, control, attempt, onControlChange])
+  }, [sessionId, epoch, clientId, control, subscription, attempt, onControlChange])
 
   const key = (event: React.KeyboardEvent, down: boolean) => {
     const rfb = remote.current

@@ -23,7 +23,7 @@ const goal: SessionGoal = {
   updatedAt: "2026-12-17T10:20:00.000Z",
 }
 
-test("the goal card shows the objective and state, and expands to criteria and the note", async t => {
+test("the goal bar shows the objective and state, and opens to criteria and collapsed agent notes", async t => {
   const { window } = new JSDOM('<div id="root"></div>')
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
   t.after(async () => {
@@ -45,39 +45,56 @@ test("the goal card shows the objective and state, and expands to criteria and t
   const render = (value: SessionGoal) => act(() => root.render(React.createElement(Card, { goal: value })))
 
   await render(goal)
-  const card = container.querySelector<HTMLDetailsElement>("details.session-goal")!
+  const card = container.querySelector<HTMLElement>(".session-goal")!
   assert.equal(card.dataset.state, "active")
   assert.match(card.querySelector(".goal-objective")!.textContent!, /Fix failing CI/)
-  assert.equal(card.querySelector(".goal-state")!.textContent, "Working")
-  assert.equal(card.querySelector(".goal-progress")!.textContent!.trim(), "1/2 verified")
-  assert.equal(card.querySelector(".goal-budget")!.textContent, "3 turns")
+  assert.equal(card.querySelector(".goal-state")!.textContent, "Working on goal")
+  assert.equal(card.querySelector(".goal-progress")!.textContent!.trim(), "1 of 2 done")
+  assert.equal(card.querySelector<HTMLElement>(".goal-progress")!.title, "3 turns so far")
+
+  const toggle = card.querySelector<HTMLButtonElement>(".goal-toggle")!
+  const body = card.querySelector<HTMLElement>(".goal-body")!
+  assert.equal(body.hidden, true)
+  assert.equal(toggle.getAttribute("aria-expanded"), "false")
+  await act(() => toggle.click())
+  assert.equal(body.hidden, false)
+  assert.equal(toggle.getAttribute("aria-expanded"), "true")
+
   const items = [...card.querySelectorAll<HTMLLIElement>(".goal-criteria li")]
   assert.deepEqual(items.map(item => item.dataset.status), ["passed", "pending"])
   assert.match(items[0].textContent!, /CI on main is green/)
-  assert.match(items[0].querySelector(".goal-criterion-mark")!.textContent!, /✓/)
-  assert.equal(items[0].querySelector(".goal-criterion-evidence")!.textContent, "CI run 1832 green")
+  assert.deepEqual(items.map(item => item.querySelector(".goal-mark")!.getAttribute("aria-label")), ["passed", "pending"])
+  assert.equal(items[0].querySelector(".goal-evidence")!.textContent, "CI run 1832 green")
   assert.match(items[1].textContent!, /release PR is approved/)
-  assert.equal(items[1].querySelector(".goal-criterion-evidence"), null)
-  assert.equal(card.querySelector(".goal-note")!.textContent, "CI green; waiting on approval")
+  assert.equal(items[1].querySelector(".goal-evidence"), null)
+  const notes = card.querySelector<HTMLDetailsElement>(".goal-notes")!
+  assert.equal(notes.open, false)
+  assert.equal(notes.querySelector("p")!.textContent, "CI green; waiting on approval")
+  assert.equal(card.querySelector(".goal-needs"), null)
 
   await render({ ...goal, state: "blocked", note: "need release manager approval on PR #41" })
-  assert.equal(container.querySelector<HTMLDetailsElement>("details.session-goal")!.dataset.state, "blocked")
-  assert.equal(container.querySelector(".goal-state")!.textContent, "Needs attention")
+  assert.equal(container.querySelector<HTMLElement>(".session-goal")!.dataset.state, "blocked")
+  assert.equal(container.querySelector(".goal-state")!.textContent, "Goal needs you")
+  assert.equal(container.querySelector(".goal-needs")!.textContent, "need release manager approval on PR #41")
+  assert.equal(container.querySelector(".goal-notes"), null)
 
   await render({ ...goal, state: "verifying" })
-  assert.equal(container.querySelector(".goal-state")!.textContent, "Verifying")
+  assert.equal(container.querySelector(".goal-state")!.textContent, "Checking the result")
 
   await render({ ...goal, maxTicks: 6 })
-  assert.equal(container.querySelector(".goal-budget")!.textContent, "3/6 turns")
+  assert.equal(container.querySelector<HTMLElement>(".goal-progress")!.title, "3 of 6 turns so far")
 
+  const goalControls = () => [...container.querySelectorAll(".goal-footer > button, .goal-bar > button:not(.goal-toggle)")]
+    .map(button => button.getAttribute("aria-label") ?? button.textContent)
+  assert.deepEqual(goalControls(), [])
   // With a session id the owner gets the same controls as Slack's !goal commands.
   await act(() => root.render(React.createElement(Card, { goal, sessionId: "s1" })))
-  assert.deepEqual([...container.querySelectorAll(".goal-actions button")].map(b => b.textContent), ["Pause", "Cancel"])
+  assert.deepEqual(goalControls(), ["Cancel goal", "Pause goal"])
   await act(() => root.render(React.createElement(Card, { goal: { ...goal, state: "paused" }, sessionId: "s1" })))
-  assert.deepEqual([...container.querySelectorAll(".goal-actions button")].map(b => b.textContent), ["Resume", "Cancel"])
+  assert.deepEqual(goalControls(), ["Cancel goal", "Resume goal"])
 
   await render({ ...goal, state: "cancelled" })
-  assert.equal(container.querySelector("details.session-goal"), null)
+  assert.equal(container.querySelector(".session-goal"), null)
 
   // Clicking a goal control passes the updated goal back to the caller so buttons refresh immediately.
   const pausedGoal: SessionGoal = { ...goal, state: "paused", updatedAt: "2026-12-17T10:25:00.000Z" }
@@ -93,8 +110,7 @@ test("the goal card shows the objective and state, and expands to criteria and t
     sessionId: "s1",
     onChange: next => { received = next },
   })))
-  const pauseBtn = [...container.querySelectorAll<HTMLButtonElement>(".goal-actions button")]
-    .find(button => button.textContent === "Pause")!
+  const pauseBtn = container.querySelector<HTMLButtonElement>("[aria-label='Pause goal']")!
   await act(async () => { pauseBtn.click(); await Promise.resolve() })
   assert.deepEqual(received, pausedGoal)
 })

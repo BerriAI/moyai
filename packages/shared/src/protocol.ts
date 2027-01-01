@@ -1,7 +1,8 @@
 import { z } from "zod"
 import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
-import { HarnessEntrySchema, PrepareCommands } from "./catalog.js"
+import { HarnessEntrySchema, PermissionModeSchema, PrepareCommands } from "./catalog.js"
+import type { WorkloadIdentityDenial } from "./workload-identity.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
 /** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
@@ -24,11 +25,6 @@ export const GATEWAY_MCP_CREDENTIAL_REJECTED = {
   code: "credential_rejected", retryable: false,
 } as const
 export type GatewayMcpAuthFailure = typeof GATEWAY_MCP_AUTH_EXPIRED | typeof GATEWAY_MCP_CREDENTIAL_REJECTED
-// The script relay exposes only inference, never the gateway's administration API.
-export const SCRIPT_GATEWAY_PATHS = [
-  "models", "chat/completions", "responses", "messages", "embeddings",
-  "images/generations", "images/edits", "audio/transcriptions",
-]
 export const RunnerResetSchema = z.object({
   challenge: z.string().uuid(),
   nonce: z.string().uuid(),
@@ -122,6 +118,13 @@ export const RunnerTurnRequestSchema = z.object({
     expiresAt: z.number().int(),
     signature: z.string().regex(/^[\w-]{86}$/),
   }).optional(),
+  // An automation's owner-authored condition. Runs in the sandbox after
+  // workspace preparation; a non-zero exit ends the turn before the harness.
+  condition: z.object({
+    script: z.string().min(1).max(8192),
+    expiresAt: z.number().int(),
+    signature: z.string().regex(/^[\w-]{86}$/),
+  }).optional(),
   inputFiles: InputFiles.optional(),
   uploadToken: z.string().min(1).optional(),
   publication: z.object({
@@ -138,22 +141,30 @@ export const RunnerTurnRequestSchema = z.object({
   // config file in the workspace before the harness starts.
   harnessSettings: z.record(z.unknown()).optional(),
   modelId: z.string(),
+  // Absent means the harness default, so older control planes get the same behavior.
+  permissionMode: PermissionModeSchema.optional(),
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
+  // Only a local runner may use an installed harness's existing credentials and model configuration.
+  localHarnessAuth: z.boolean().optional(),
   gitHubRefresh: z.object({ capability: z.string().min(1), expiresAt: z.number().finite(), repositories: z.array(z.string()) }).optional(),
   // Per-turn grant for minting workload identity OIDC tokens from inside the sandbox.
   workloadIdentity: z.object({ url: z.string().min(1), capability: z.string().min(1), expiresAt: z.number().finite() }).optional(),
+  workloadIdentityDenial: z.literal("not_session_owner" satisfies WorkloadIdentityDenial).optional(),
   gatewayModelMetadata: z.object({ nonChat: z.array(z.string()), policy: ModelPolicySchema.optional() }).optional(),
   gatewayMcpToken: z.string().optional(),
+  adminMcp: z.boolean().optional(),
   gatewayMcpScope: z.string().optional(),
   gatewayImageToken: z.string().min(1).optional(),
   gatewayScriptToken: z.string().min(1).optional(),
   skills: z.object({ token: z.string().min(1), selected: SkillSelection, management: z.string().min(1).optional() }).optional(),
   slackToken: z.string().min(1).optional(),
   slackScope: z.enum(["wake"]).optional(),
+  slackOrigin: z.boolean().optional(),
   // Also emit each completed assistant message, independently of the transcript.
   streamMessages: z.boolean().optional(),
+  progressDeadline: z.number().int().positive().optional(),
   // A workspace request names its reply transport. This never grants access.
   replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
@@ -161,7 +172,6 @@ export const RunnerTurnRequestSchema = z.object({
   sessionLookup: McpEndpointSchema.optional(),
   onePasswordGrant: z.string().min(1).optional(),
   orchestration: McpEndpointSchema.optional(),
-  hindsight: McpEndpointSchema.optional(),
   acpPeerToken: z.string().min(1).optional(),
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),
@@ -170,6 +180,8 @@ export const RunnerTurnRequestSchema = z.object({
   personalSecrets: z.record(z.string()).optional(),
   callbackUrl: z.string().optional(),
   computerKey: z.string().optional(),
+  // The control plane explicitly grants the owner's interactive web/CLI turn access to a local host computer.
+  localComputer: z.boolean().optional(),
   steeringKey: z.string().min(1).optional(),
 })
 export type RunnerTurnRequest = z.infer<typeof RunnerTurnRequestSchema>
@@ -185,11 +197,26 @@ export function workspacePreparationPayload(
   return Buffer.from(JSON.stringify(["moyai-workspace-preparation-v1", turn.sessionId, turn.runId, turn.writerEpoch, scope, commands, expiresAt]))
 }
 
+export function automationConditionPayload(
+  turn: Pick<RunnerTurnRequest, "sessionId" | "runId" | "writerEpoch">,
+  scope: string,
+  script: string,
+  expiresAt: number,
+): Buffer {
+  return Buffer.from(JSON.stringify(["moyai-automation-condition-v1", turn.sessionId, turn.runId, turn.writerEpoch, scope, script, expiresAt]))
+}
+
 export const RUNNER_SANDBOX_ID_HEADER = "x-moyai-runner-sandbox-id"
 export const RUNNER_BOOT_ID_HEADER = "x-moyai-runner-boot-id"
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
 export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
+// A 409 whose body carries this code was rejected before any admission or
+// workspace claim: the reservation (admission scope, session, writer epoch)
+// is intact and nothing ran, so the same submission may be retried once the
+// runner finishes its workspace operation. A STALE_WRITER 409 never is.
+export const RUNNER_BUSY_CODE = "RUNNER_BUSY"
+export const RUNNER_ADMISSION_SCOPE_MISMATCH = "admission_scope_mismatch"
 
 export const RunnerSteerRequestSchema = z.object({
   sessionId: z.string().min(1),
@@ -208,8 +235,12 @@ export const RunnerCheckpointRequestSchema = z.object({
   uploadUrl: z.string(),
   nativeStatePaths: z.array(z.string()).default([]),
   archiveBudgetMs: z.number().int().nonnegative().optional(),
+  // Save between turns: leave the agent's processes running, and give up on an archive over maxBytes.
+  keepRunning: z.boolean().optional(),
+  maxBytes: z.number().int().positive().optional(),
 })
 export type RunnerCheckpointRequest = z.infer<typeof RunnerCheckpointRequestSchema>
+export const CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED = "archive_deadline_exceeded"
 
 export const RunnerRestoreRequestSchema = z.object({
   sessionId: z.string(),
@@ -229,15 +260,20 @@ export const RunnerActivitySchema = z.object({
   reason: z.string().optional(),
   needsRestore: z.boolean().optional(),
   canStartTurn: z.boolean().optional(),
+  resetting: z.boolean().optional(),
   turnAdmissionScope: z.string().uuid().optional(),
   supportsWorkspacePreparation: z.boolean().optional(),
+  supportsConditionScripts: z.boolean().optional(),
   supportsPreparedMcpAttach: z.boolean().optional(),
+  supportsLiveCheckpoint: z.boolean().optional(),
 })
 export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 
 export const RunnerApprovalDecisionSchema = z.object({
   approvalId: z.string(),
   approved: z.boolean(),
+  // Approve this request and every later one in the turn without asking.
+  always: z.boolean().optional(),
   reason: z.string().optional(),
 })
 export type RunnerApprovalDecision = z.infer<typeof RunnerApprovalDecisionSchema>
@@ -274,7 +310,12 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("prepared_mcp_prompt") }),
   // Null retires the adapter transcript. Continue from Moyai's redacted history.
   z.object({ type: z.literal("native_session"), nativeSessionId: z.string().nullable() }),
-  z.object({ type: z.literal("delta"), text: z.string() }),
+  z.object({ type: z.literal("delta"), text: z.string(), ttfr: z.object({
+    preparationMs: z.number().int().nonnegative(),
+    setupMs: z.number().int().nonnegative(),
+    promptMs: z.number().int().nonnegative(),
+    modelMs: z.number().int().nonnegative().optional(),
+  }).optional() }),
   z.object({ type: z.literal("generated_image"), name: GeneratedImageName }),
   z.object({ type: z.literal("thought_delta"), text: z.string().max(THOUGHT_STREAM_LIMITS.maxBytes) }),
   z.object({ type: z.literal("plan"), entries: z.array(PlanEntrySchema).max(PLAN_LIMITS.entries) }),
@@ -294,6 +335,9 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
     // The turn ended on a dropped invisible-only segment: an intentionally
     // blank reply. Without it the previous visible segment looks final.
     blankFinal: z.boolean().optional(),
+    // The automation's condition script exited non-zero, so the harness never
+    // started and the run cost no LLM calls.
+    conditionNotMet: z.boolean().optional(),
   }),
   z.object({ type: z.literal("error"), message: z.string() }),
 ])
@@ -327,9 +371,34 @@ export function redactRunnerEvent(event: RunnerStreamEvent, secrets: readonly st
 // and Slack strips them on chat.postMessage. A reply made only of them must
 // count as blank, or it gets delivered as an empty-looking message.
 const invisibleCharacters = /\p{Cf}/gu
+// A model told to reply with whitespace can write the blank as an HTML entity
+// instead ("&nbsp;"). Slack shows that text literally, so a reply made only of
+// blank entities must count as blank too.
+const blankEntities = /&(?:nbsp|ensp|emsp|thinsp|zwnj|zwj|lrm|rlm|shy|#(\d{1,7})|#x([0-9a-f]{1,6}));/gi
 
 export function hasVisibleText(text: string): boolean {
-  return Boolean(text.replace(invisibleCharacters, "").trim())
+  // Strip format characters first so one inside an entity cannot hide it.
+  const shown = text.replace(invisibleCharacters, "")
+  return Boolean(shown.replace(blankEntities, (entity, decimal?: string, hex?: string) => {
+    if (!decimal && !hex) return ""
+    const code = decimal ? Number(decimal) : parseInt(hex!, 16)
+    if (code <= 0 || code > 0x10ffff) return entity
+    return String.fromCodePoint(code).replace(invisibleCharacters, "").trim() ? entity : ""
+  }).trim())
+}
+
+// The progress notice for a turn that reaches for tools before speaking. The
+// name patterns cover the common harness vocabularies; an unrecognized tool
+// still gets a truthful generic notice. Shared so the runner and the server
+// fallback for runners that predate progressDeadline word the notice the same.
+export function toolFirstProgressMessage(toolName: string, detailsKind?: string): string {
+  const name = toolName.toLowerCase().split(/[^a-z0-9_]/, 1)[0]
+  return detailsKind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(name)
+    ? "I’m running a command."
+    : detailsKind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(name) ? "I’m editing files."
+      : /^(read|read_file|view)$/.test(name) ? "I’m reading files."
+        : /^(search|grep|glob|rg|ls|list_files)$/.test(name) ? "I’m searching the workspace."
+          : "I’m using tools to work on this."
 }
 
 export function joinTextSegments(segments: readonly string[]): string {

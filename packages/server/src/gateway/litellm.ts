@@ -4,8 +4,8 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js"
 import { SpanKind } from "@opentelemetry/api"
 import { z } from "zod"
-import { isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel, REASONING_EFFORTS } from "@moyai/shared"
-import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
+import { parseCatalogEntries, isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel, REASONING_EFFORTS, NATIVE_DEFAULT_MODEL } from "@moyai/shared"
+import type { AttributionHeaders, CatalogEntry, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { SkillsHub } from "./skills.js"
@@ -19,6 +19,8 @@ import type { GatewayAppOptions } from "./app-options.js"
 
 export interface ModelEntry {
   id: string
+  harnessIds?: string[]
+  name?: string
   provider: string
   ownedBy?: string
   /** True for LiteLLM auto routers, which pick the underlying model per request. */
@@ -185,6 +187,7 @@ export class LiteLLMGateway {
   private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
+  private readonly pendingMcpScopes = new Map<string, Promise<string | undefined>>()
 
   constructor(
     private readonly config: AppConfig,
@@ -200,11 +203,14 @@ export class LiteLLMGateway {
     return this.config.litellmApiBase
   }
 
+  get enabled() { return !this.config.localWorkspace || this.config.localGatewayEnabled }
+
   private identityHeaders(harnessId?: string, sessionId?: string): Record<string, string> {
     return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.options?.snapshot() ?? this.config, harnessId, sessionId)
   }
 
   async endpoints() {
+    if (!this.enabled) return {}
     if (this.settings) {
       const connection = await this.settings.current()
       return connection
@@ -221,6 +227,10 @@ export class LiteLLMGateway {
     if (this.settings) return (await this.settings.current().catch(() => null))?.url ?? undefined
     if (this.login) return this.login.gatewayUiRoot
     return stripTrailingSlashes(this.baseUrl.trim()).replace(/\/v1$/, "")
+  }
+
+  async adminMcpEnabled() {
+    return (await this.options?.current({ fresh: true }))?.adminMcpEnabled === true
   }
 
   async runnerAccess(
@@ -258,11 +268,14 @@ export class LiteLLMGateway {
       : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
     if (policyModelId) void this.modelMetadata(userId, revision, false).catch(() => {})
     const runAccess = { ...access, runRevision }
+    // Never delegate an installation's shared credential to Admin MCP.
+    const adminMcp = interactive && !mcp && (perUser || (!!user.subject && !this.settings)) &&
+      await this.adminMcpEnabled()
     let gatewayMcpToken: string | undefined
     if (mcp === "task" || mcp === "owner-task" || mcp === "automation" || mcp === "inherited") {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, task: true, teamId: user.teamId })
     } else if (interactive) {
-      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser })
+      gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, adminMcp })
     } else if (mcp?.connectorId && (perUser || (user.subject && connection?.method !== "service-account"))) {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, connectorId: mcp.connectorId })
     }
@@ -270,12 +283,13 @@ export class LiteLLMGateway {
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", runAccess),
+      gatewayRevision: revision,
       // Password accounts have no delegated subject. Never spend a deployment key on images.
       gatewayImageToken: delegatedTools ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       // A task the owner started from their managed-bot thread may call other models for subtasks.
       gatewayScriptToken: (delegatedTools || (mcp === "owner-task" && !!user.subject)) && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
-      gatewayMcpToken,
+      gatewayMcpToken, adminMcp,
       skills: interactive ? {
         selected: skills ?? [], token: login.seal("run-skills", access),
         management: perUser
@@ -315,6 +329,7 @@ export class LiteLLMGateway {
   }
 
   private async modelMetadata(userId?: string | null, revision?: string, waitForMetadata = true) {
+    if (!this.enabled) return new Map<string, ModelCapabilities>()
     const service = userId === null
     if (this.login && !service && (!userId || !revision)) return new Map<string, ModelCapabilities>()
     const connection = await this.settings?.current().catch(() => null)
@@ -372,11 +387,13 @@ export class LiteLLMGateway {
     modelId: string, userId?: string | null, revision?: string, effort?: ReasoningEffort | null,
     { waitForMetadata = true } = {},
   ): Promise<ModelPolicy | undefined> {
+    if (modelId === NATIVE_DEFAULT_MODEL) return
     return policyFor((await this.modelMetadata(userId, revision, waitForMetadata))?.get(modelId), effort)
   }
 
   /** An empty list means a known model has no levels. Undefined means no metadata. */
   async supportedEfforts(modelId: string, userId?: string | null, revision?: string): Promise<ReasoningEffort[] | undefined> {
+    if (modelId === NATIVE_DEFAULT_MODEL) return []
     const account = this.login && userId ? await this.login.account(userId, revision) : undefined
     const model = (await this.modelMetadata(userId, account?.revision ?? revision))?.get(modelId)
     if (!model) return undefined
@@ -384,6 +401,7 @@ export class LiteLLMGateway {
   }
 
   async directModelMetadata(modelId: string, effort?: ReasoningEffort | null) {
+    if (modelId === NATIVE_DEFAULT_MODEL) return
     if (this.login) return
     const models = await this.modelMetadata()
     if (!models) return
@@ -439,8 +457,14 @@ export class LiteLLMGateway {
     userId?: string,
     revision?: string,
     scope?: "sender",
-    { includeAutoRouterLabels = true, fallbackDefaultModel }: { includeAutoRouterLabels?: boolean; fallbackDefaultModel?: string } = {},
+    { includeAutoRouterLabels = true, fallbackDefaultModel, fallback = true }: {
+      includeAutoRouterLabels?: boolean
+      fallbackDefaultModel?: string
+      /** False when absence from the list must mean the gateway lacks the model, so a failed discovery throws. */
+      fallback?: boolean
+    } = {},
   ): Promise<ModelEntry[]> {
+    if (!this.enabled) return []
     const connection = await this.settings?.current()
     if (this.settings && !connection) return []
     return withSpan(
@@ -456,11 +480,11 @@ export class LiteLLMGateway {
           if (account && connection?.method === "personal-key") {
             if (!requestRevision?.startsWith("password:")) throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
             const personal = await this.settings?.personal(account.user.id, connection)
-            if (!personal) throw new AccountError("Connect your virtual key in Settings → Profile.", 403)
+            if (!personal) throw new AccountError("Connect your virtual key in Settings → Personal credentials.", 403)
             if (!requestRevision.endsWith(":" + personal.revision)) throw new SignInRequired()
           }
           const key = JSON.stringify([account?.user.id ?? userId, account?.user.teamId, requestRevision,
-            connection?.url ?? this.config.litellmApiUrl ?? this.baseUrl, connection?.revision, includeAutoRouterLabels, fallbackDefaultModel])
+            connection?.url ?? this.config.litellmApiUrl ?? this.baseUrl, connection?.revision, includeAutoRouterLabels, fallbackDefaultModel, fallback])
           const models = await this.cachedModelCatalog(key, async preventCaching => {
             const res = await this.catalog(userId, "/v1/models", requestRevision, () => { upstream = true })
             upstream = true
@@ -498,7 +522,7 @@ export class LiteLLMGateway {
                 if (!models.some((m) => m.id === extra.id)) models.unshift(extra)
               }
             }
-            if (!models.length) return this.fallbackModels(fallbackDefaultModel)
+            if (!models.length) return fallback ? this.fallbackModels(fallbackDefaultModel) : []
             const metadata = await this.modelMetadata()
             if (!metadata) preventCaching()
             return models.filter(({ id }) => metadata?.get(id)?.chat !== false)
@@ -523,6 +547,7 @@ export class LiteLLMGateway {
             console.warn("LiteLLM model discovery failed", { source, type, status })
             throw Object.assign(new Error("Could not load your LiteLLM models."), { statusCode: 502 })
           }
+          if (!fallback) throw error
           return this.fallbackModels(fallbackDefaultModel)
         }
       },
@@ -561,6 +586,21 @@ export class LiteLLMGateway {
 
   /** Keep credential setup discoverable, but omit disconnected servers from executable tools. */
   async connectedMcpScope(userId: string, revision: string, requested?: string) {
+    // Connector grants can change independently of the login revision.
+    // Share only pending lookups; a later request must refresh visibility.
+    const key = JSON.stringify([userId, revision, requested ?? null])
+    const pending = this.pendingMcpScopes.get(key)
+    if (pending) return pending
+    const lookup = this.loadConnectedMcpScope(userId, revision, requested)
+    this.pendingMcpScopes.set(key, lookup)
+    try {
+      return await lookup
+    } finally {
+      this.pendingMcpScopes.delete(key)
+    }
+  }
+
+  private async loadConnectedMcpScope(userId: string, revision: string, requested?: string) {
     const [servers, missing] = await Promise.all([
       this.listMcpServers(userId, revision),
       this.missingUserFields(userId, revision),
@@ -600,6 +640,7 @@ export class LiteLLMGateway {
    * gateway-managed MCP tools without per-provider integration boilerplate.
    */
   async listMcpServers(userId?: string, revision?: string): Promise<GatewayMcpServer[]> {
+    if (!this.enabled) return []
     if (this.settings && !(await this.settings.current())) return []
     return withSpan(
       "moyai.gateway.list_mcp_servers",
@@ -647,6 +688,7 @@ export class LiteLLMGateway {
                 ...(logoUrl ? { logoUrl } : {}),
                 ...(this.login?.connectorRequest && requiresUserOAuth(rec) && !rec.is_byok ? { authType: "oauth2" } : {}),
                 ...(userConnection ? { userConnection } : {}),
+                ...(typeof rec.needs_oauth_client === "string" && rec.needs_oauth_client ? { needsOAuthClient: rec.needs_oauth_client } : {}),
               } satisfies GatewayMcpServer
             })
           } catch (error) {
@@ -660,6 +702,30 @@ export class LiteLLMGateway {
     )
   }
 
+  /**
+   * The gateway's catalog of well-known remote connectors. Undefined when the
+   * gateway predates the endpoint or won't share it with this user, so the
+   * Connectors page can fall back to the installed-only view.
+   */
+  async listMcpCatalog(userId?: string, revision?: string): Promise<CatalogEntry[] | undefined> {
+    if (!this.enabled) return []
+    if (this.settings && !(await this.settings.current())) return undefined
+    try {
+      const res = await this.connectorCatalog(userId, "/v1/mcp/discover?deployment_mode=remote", revision)
+      // A gateway that rejects discover (401/403/404) just has no catalog for this user; the
+      // installed-server request is what reports a lapsed sign-in.
+      if (!res.ok) {
+        await res.body?.cancel()
+        return undefined
+      }
+      return parseCatalogEntries(await res.json())
+    } catch {
+      // The catalog is optional: a rejected discover (including a sign-in or
+      // account error mapped from 401/403) must not hide installed servers.
+      return undefined
+    }
+  }
+
   // Ask the same MCP endpoint as the runner. The REST catalog uses native
   // names, which can differ from the gateway's prefixed or renamed tools.
   async listMcpTools(userId: string, serverId: string, boundRevision?: string) {
@@ -668,6 +734,7 @@ export class LiteLLMGateway {
     const { revision } = await login.account(userId, boundRevision)
     const send = boundRevision ? login.connectorRequest?.bind(login) : login.request.bind(login)
     if (!send) throw new SignInRequired()
+    // Connector credentials can change without a login revision change.
     const client = new Client({ name: "moyai-tool-picker", version: "1" })
     const timeout = AbortSignal.timeout(15000)
     const transport = new StreamableHTTPClientTransport(new URL("/mcp", login.publicUrl), {
@@ -726,7 +793,11 @@ export class LiteLLMGateway {
     return parsed.success ? parsed.data : null
   }
 
-  // The browser must visit the gateway itself to receive its OAuth state cookie.
+  /**
+   * The browser must visit the gateway itself to receive its OAuth state cookie, and that page needs a gateway
+   * session. Go through the gateway's sign-in, which returns there without a prompt when the identity provider
+   * already knows this person.
+   */
   async mcpAuthorizeLocation(userId: string, serverId: string, params: {
     redirectUri: string
     state: string
@@ -741,7 +812,9 @@ export class LiteLLMGateway {
     })
     const root = await this.gatewayUiRoot()
     if (!root || !await this.mcpAuthStatus(userId, serverId)) throw new SignInRequired()
-    return `${root}/v1/mcp/server/oauth/${encodeURIComponent(serverId)}/authorize?${query}`
+    // LiteLLM accepts only a path here, relative to its origin rather than its root path.
+    const returnTo = `${new URL(root).pathname.replace(/\/$/, "")}/v1/mcp/server/oauth/${encodeURIComponent(serverId)}/authorize?${query}`
+    return `${root}/sso/key/generate?${new URLSearchParams({ return_to: returnTo })}`
   }
 
   /** Exchanges the authorization code at the gateway's MCP token endpoint. */
@@ -811,7 +884,7 @@ export class LiteLLMGateway {
         for (const item of raw) {
           if (!item || typeof item !== "object" || Array.isArray(item)) continue
           const rec = item as Record<string, unknown>
-          if (typeof rec.expires_at === "string" && Date.parse(rec.expires_at) <= Date.now()) continue
+          // An expired access token still counts: the gateway renews it on use.
           if (typeof rec.server_id === "string" && rec.has_credential !== false) ids.add(rec.server_id)
         }
         return ids

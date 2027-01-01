@@ -1,13 +1,12 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import type { AppConfig } from "../config.js"
-import type { CredentialGrant } from "../credentials/grants.js"
+import { turnGrantExpiry, type CredentialGrant } from "../credentials/grants.js"
 import { SecretBox } from "../workspace/messages.js"
 import { checkpointSecret } from "./checkpoint-auth.js"
-import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 const localSecret = randomBytes(32)
 
-type InternalMcpGrant = CredentialGrant & { revision?: string; botId?: string | null; repositories?: string[]; handoffOnly?: boolean }
+type InternalMcpGrant = CredentialGrant & { revision?: string; botId?: string | null; repositories?: string[]; handoffOnly?: boolean; localHandoffOnly?: boolean; githubApp?: boolean }
 
 type InternalMcpKind = "knowledge" | "delegation" | "session-lookup" | "orchestration"
 
@@ -16,9 +15,9 @@ function internalMcpBox(config: AppConfig) {
   return new SecretBox(typeof secret === "string" ? secret : secret.toString("base64url"), "moyai-internal-mcp-v1")
 }
 
-export function internalMcpAccess(config: AppConfig, kind: InternalMcpKind, binding: Omit<InternalMcpGrant, "expires">) {
+export function internalMcpAccess(config: AppConfig, kind: InternalMcpKind, binding: Omit<InternalMcpGrant, "expires" | "renews">) {
   const token = internalMcpBox(config).seal(kind, {
-    ...binding, expires: Date.now() + RUN_CREDENTIAL_TTL_MS,
+    ...binding, ...turnGrantExpiry(),
     ...(kind === "delegation" ? { repositories: binding.repositories ?? [] } : {}),
   })
   const url = new URL(`/api/internal/${kind}/${encodeURIComponent(binding.runId)}`, config.internalUrl).toString()
@@ -30,6 +29,7 @@ export function internalMcpGrant(config: AppConfig, kind: InternalMcpKind, runId
   const grant = internalMcpBox(config).open<InternalMcpGrant>(kind, authorization.slice(7))
   if (grant?.repositories !== undefined && !Array.isArray(grant.repositories)) return
   if (grant?.handoffOnly && grant.repositories?.length !== 0) return
+  if (grant?.localHandoffOnly && (kind !== "delegation" || grant.handoffOnly || grant.repositories?.length !== 0)) return
   if (grant?.runId === runId && grant.userId) return grant
 }
 

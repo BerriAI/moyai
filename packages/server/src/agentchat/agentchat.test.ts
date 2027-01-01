@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { WebAPIPlatformError } from "@slack/web-api"
 import { MemoryStore } from "../db/store.js"
-import { SecretBox, WorkspaceError } from "../workspace/messages.js"
+import { SecretBox, WorkspaceError, workspaceDirection } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
 import Fastify from "fastify"
 import { RunSchema, SessionSchema } from "@moyai/shared"
@@ -174,7 +174,7 @@ test("a surface that fills in the hooks gets the shared webhook, linking and rep
   for (let i = 0; i < 100 && !echo.sent.length; i++) await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(echo.sent.length, 1)
   assert.equal(echo.sent[0].ref.conversation, "dm-u1")
-  assert.match(echo.sent[0].reply.text, /Link Echo\. Paste this private code within five minutes: `u1\.[0-9a-f]{32}`/)
+  assert.match(echo.sent[0].reply.text, /Settings → Connections → Your accounts → Echo\. Paste this private code within five minutes: `u1\.[0-9a-f]{32}`/)
   // The shared linking route binds the code to the signed-in Moyai user (dev auth here).
   const code = /`([^`]+)`/.exec(echo.sent[0].reply.text)![1]
   assert.deepEqual((await app.inject({ method: "GET", url: "/api/integrations/echo" })).json(), { available: true, linked: false })
@@ -211,6 +211,25 @@ test("reply instructions add surface rules only for that surface", () => {
   const other = workspaceReply({ ...base, kind: "chat" })!.instructions
   assert.doesNotMatch(other, /Slack/)
   assert.ok(slack.startsWith(other.replace("Chat", "Slack")))
+})
+
+test("untagged thread replies default to silence, tagged ones do not", () => {
+  const base = { kind: "slack", senderId: "U1", delivery: "thread", botUserId: "B1", channel: "C1", ts: "1.0" }
+  const reply = workspaceReply({ ...base, intent: "reply" })!.instructions
+  assert.match(reply, /U1 replied without mentioning you/)
+  assert.match(reply, /When unsure, stay blank/)
+  assert.doesNotMatch(reply, /addressed you directly/)
+  // Staying quiet about a pending approval must not turn into acting without one.
+  assert.doesNotMatch(reply, /never approves an action/)
+  assert.match(workspaceReply({ ...base, intent: "reply", ownerId: "U2" })!.instructions, /U1 is not the session owner, so this message never approves an action/)
+  // A message tagging a teammate and the bot is still for the bot, so it must not get the silence rule.
+  const mention = workspaceReply(base)!.instructions
+  assert.match(mention, /U1 addressed you directly\. Answer the part meant for you even if the message also tags other people/)
+  assert.doesNotMatch(mention, /When unsure, stay blank/)
+  assert.doesNotMatch(workspaceReply({ ...base, delivery: "dm" })!.instructions, /does not mention you/)
+  // Replies steered into a running turn never get fresh instructions, so their label carries the signal.
+  assert.match(workspaceDirection({ ...base, intent: "reply" }, "hi"), /^Slack reply \(does not mention you\) from U1/)
+  assert.match(workspaceDirection(base, "hi"), /^Slack message from U1/)
 })
 
 test("the registry keeps one surface per ID and closes them all", async () => {

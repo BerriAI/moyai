@@ -1,11 +1,11 @@
 import React from "react"
-import { ExternalLink, FolderGit2, GitBranch, Github, LockKeyhole, RefreshCw, Webhook } from "lucide-react"
+import { ExternalLink, FolderGit2, GitBranch, Github, KeyRound, LockKeyhole, RefreshCw, Webhook } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api, type GitHubRepository, type GitHubStatus } from "../v2-api"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
 import "./github-access.css"
 
-export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { admin: boolean; result?: string | null; returnError?: string | null; onReturnHandled?: () => void }) {
+export function GitHubAccess({ workspace, result, returnError, onReturnHandled }: { workspace: boolean; result?: string | null; returnError?: string | null; onReturnHandled?: () => void }) {
   const [status, setStatus] = React.useState<GitHubStatus | null>(null)
   const [repos, setRepos] = React.useState<GitHubRepository[]>([])
   const [loading, setLoading] = React.useState(true)
@@ -25,14 +25,14 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
       const next = await api.githubStatus()
       if (id !== requestId.current) return
       setStatus(next)
-      if (next.installed && !next.suspended) {
+      if (workspace ? next.installed && !next.suspended : next.linkedAccount) {
         const result = await api.githubRepositories()
         if (id === requestId.current) setRepos(result.repositories)
       } else { setRepos([]) }
       if (clearActionError && id === requestId.current) setActionError("")
     } catch (e) { if (id === requestId.current) { setError(errorMessage(e)); setRepos([]) } }
     finally { if (id === requestId.current) setLoading(false) }
-  }, [])
+  }, [workspace])
   React.useEffect(() => {
     if (!returnError) return
     setActionError(returnError)
@@ -85,51 +85,58 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
   const needsCodeAccess = status?.permissions?.contents === "none"
   const available = status?.installed && !status.suspended && !error && !needsCodeAccess
   const orgs = status?.organizations?.join(", ") || status?.organization
-  const installLink = status?.installUrl
+  const installLink = workspace ? status?.installUrl : undefined
   const legacy = Boolean(status?.permissions && !status.managedApp)
   const filtered = repos.filter((repo) => `${repo.fullName} ${repo.description}`.toLowerCase().includes(search.toLowerCase()))
-  const manageLink = status?.manageUrl
-  const canLink = status?.accountLinkAvailable && (available || !status.managedApp)
+  const manageLink = workspace ? status?.manageUrl : undefined
+  const linkedAccount = workspace ? undefined : status?.linkedAccount
+  const canLink = !workspace && status?.accountLinkAvailable
   const description = loading ? "Checking access…" : error ? "Couldn’t check repository access."
+    : !workspace ? linkedAccount ? `Linked as @${linkedAccount}.`
+      : canLink ? "Link your GitHub account to use your own repository access." : "Account linking is not available. Ask an admin to configure GitHub."
     : status?.suspended ? "Installation suspended in GitHub."
     : needsCodeAccess ? "Requires repository Contents permission."
-    : available ? [status.linkedAccount ? `@${status.linkedAccount}` : "Commit GitHub App", orgs,
-        `${repos.length} ${repos.length === 1 ? "repository" : "repositories"}`].filter(Boolean).join(" · ")
-    : admin && !status?.configured ? "Connect an existing GitHub App to choose repositories."
-    : installLink ? "Choose the repositories Commit can access."
+    : available ? ["Moyai GitHub App", orgs].filter(Boolean).join(" · ")
+    : !status?.configured ? "Connect an existing GitHub App to choose repositories."
+    : installLink ? "Choose the repositories Moyai can access."
     : status?.configured ? "Awaiting authorization." : "Ask an admin to connect GitHub."
 
   return <section aria-label="GitHub repository access">
     <div className="management-row integration-access">
       <Github size={21} />
-      <div className="management-row-copy"><h2>Repository access</h2><p>{description}</p></div>
+      <div className="management-row-copy"><h2>GitHub</h2><p>{description}</p></div>
       <div className="management-actions">
         {error ? <Button variant="outline" disabled={loading} onClick={() => void refresh(true)}>Retry</Button>
-          : available ? <Button variant="outline" onClick={() => { setOpen(true); setSearch("") }}>View repositories</Button>
+          : (workspace ? available : linkedAccount) ? <Button variant="outline" onClick={() => { setOpen(true); setSearch("") }}>
+            {workspace && status?.linkedAccount ? "View your repositories" : "View repositories"}
+          </Button>
           : !available && installLink ? <Button variant="outline" asChild>
               <a href={(status?.suspended || needsCodeAccess) && manageLink ? manageLink : installLink}>
                 {status?.suspended || needsCodeAccess ? "Manage access" : "Connect GitHub"} <ExternalLink />
               </a></Button>
-          : admin && status && !status.configured && <Button variant="outline" disabled={busy} onClick={() => configure(true)}>Configure existing GitHub App</Button>}
-        {canLink && !status?.linkedAccount && <Button variant="outline" asChild>
+          : workspace && status && !status.configured && <Button variant="outline" disabled={busy} onClick={() => configure(true)}>Configure existing GitHub App</Button>}
+        {canLink && !linkedAccount && <Button variant="outline" asChild>
           <a href="/api/github/oauth/start">Link account</a>
         </Button>}
-        {!available && status?.linkedAccount && <Button variant="ghost" onClick={() => setConfirm(true)}>Disconnect</Button>}
+        {linkedAccount && <Button variant="ghost" onClick={() => setConfirm(true)}>Disconnect</Button>}
       </div>
     </div>
-    {admin && (status?.managedApp || (error && !status)) && <div className="management-row integration-access">
-      <div className="management-row-copy"><h2>GitHub App</h2></div>
+    {workspace && (status?.managedApp || (error && !status)) && <div className="management-row integration-access">
+      <KeyRound size={21} aria-hidden />
+      <div className="management-row-copy"><h2>GitHub App</h2><p>Credentials Moyai uses to connect to GitHub.</p></div>
       <Button variant="outline" disabled={busy} onClick={() => configure(true)}>Update credentials</Button>
     </div>}
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {!configuring && !confirm && actionError && <ErrorNotice>{actionError}</ErrorNotice>}
     {(notice || (result === "installed" && available)) &&
       <p className="management-status active" role="status">{notice || "GitHub organization connected."}</p>}
-    {admin && <GitHubWebhookSettings />}
+    {workspace && <GitHubWebhookSettings />}
 
-    <ManagementDialog wide open={open} onOpenChange={setOpen} title="GitHub repositories" description={orgs || undefined}
+    <ManagementDialog wide open={open} onOpenChange={setOpen}
+      title={workspace && status?.linkedAccount ? "Your GitHub repositories" : "GitHub repositories"}
+      description={workspace && status?.linkedAccount ? undefined : orgs || undefined}
       footer={<>
-        {status?.linkedAccount && <Button variant="ghost" onClick={() => setConfirm(true)}>Disconnect</Button>}
+        {linkedAccount && <Button variant="ghost" onClick={() => setConfirm(true)}>Disconnect</Button>}
         {available && status?.managedApp && installLink &&
           <Button variant="ghost" asChild><a href={installLink}>Add organization <ExternalLink /></a></Button>}
         {manageLink && <Button variant="outline" asChild>
@@ -158,13 +165,13 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
         description={search ? "Try another name." : "Ask your organization admin to grant access in GitHub."} />}
     </ManagementDialog>
     <ManagementDialog open={confirm} onOpenChange={value => { if (!busy) setConfirm(value) }} title="Disconnect GitHub?"
-      description={`Commit will lose access through @${status?.linkedAccount}.`}
+      description={`Moyai will lose access through @${status?.linkedAccount}.`}
       footer={<><Button variant="ghost" disabled={busy} onClick={() => setConfirm(false)}>Cancel</Button>
         <Button variant="destructive" disabled={busy} onClick={() => void disconnect()}>{busy ? "Disconnecting…" : "Disconnect"}</Button></>}>
       {actionError && <ErrorNotice>{actionError}</ErrorNotice>}
     </ManagementDialog>
     <ManagementDialog open={configuring} onOpenChange={configure} title="Configure existing GitHub App"
-      description="Commit encrypts the credentials you save."
+      description="Moyai encrypts the credentials you save."
       footer={<>
         <Button variant="ghost" disabled={busy} onClick={() => configure(false)}>Cancel</Button>
         <Button type="submit" form="github-app-credentials" disabled={busy}>{busy ? "Saving…" : "Save credentials"}</Button>
@@ -223,7 +230,7 @@ function GitHubWebhookSettings() {
     finally { setBusy(false) }
   }
 
-  return <section className="github-webhook" aria-label="GitHub webhooks">
+  return <section aria-label="GitHub webhooks">
     <div className="management-row integration-access">
       <Webhook size={21} aria-hidden />
       <div className="management-row-copy">

@@ -3,14 +3,17 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify"
 import { SignInRequired, type SessionLogin } from "../gateway/login.js"
 import type { AppConfig } from "../config.js"
 import { z } from "zod"
+import type { Permission, UserRole } from "@moyai/shared"
 import { AccountError, type Accounts } from "./accounts.js"
 
 export interface AuthUser {
   id: string
   email: string
   name: string
-  role: "admin" | "member"
+  role: UserRole
   teamId: string | null
+  /** Resolved for directory identities. Absent on built-in-role identities; `can` falls back to the built-in mapping. */
+  permissions?: Permission[]
   /** Stable key for the person across teams; the directory stores one row per person. Defaults to `id`. */
   subject?: string
   /** Whether the identity provider vouches for `email`: the ID token's `email_verified` claim is not `false`. */
@@ -18,6 +21,28 @@ export interface AuthUser {
 }
 
 const verifiedUsers = new WeakMap<FastifyRequest, AuthUser>()
+const ACTING_USER_HEADER = "x-moyai-acting-user"
+const actingUsers = new Map<string, AuthUser>()
+
+/**
+ * Runs one in-process request (`app.inject`) as `user`. The token is random,
+ * lives only for the duration of the call, and never leaves this process.
+ */
+export async function injectAsUser<T>(user: AuthUser, send: (headers: Record<string, string>) => Promise<T>): Promise<T> {
+  const token = randomBytes(32).toString("hex")
+  actingUsers.set(token, user)
+  try {
+    return await send({ [ACTING_USER_HEADER]: token })
+  } finally {
+    actingUsers.delete(token)
+  }
+}
+
+export function actingUser(request: FastifyRequest): AuthUser | null {
+  const token = request.headers[ACTING_USER_HEADER]
+  return typeof token === "string" ? actingUsers.get(token) ?? null : null
+}
+
 const COOKIE_NAME = "moyai_session"
 const devCookieName = (config: AppConfig) => config.previewDomain && config.publicUrl.startsWith("https:") ? "__Host-" + COOKIE_NAME : COOKIE_NAME
 const ProxyEmailSchema = z.string().trim().max(254).email()
@@ -73,12 +98,16 @@ export function createAuthenticator(config: AppConfig, accounts?: Accounts, logi
 
 /** Paths that complete sign-in or setup without an existing session. */
 const PUBLIC_POST_PATHS = new Set(["/api/auth/logout", "/api/auth/password", "/api/auth/setup"])
+/** External MCP clients authenticate with their own tokens, never the browser's cookies. */
+const MCP_CLIENT_PATHS = new Set(["/api/mcp", "/api/mcp/oauth/register", "/api/mcp/oauth/token", "/api/mcp/oauth/revoke"])
 
 export function registerProxyOriginProtection(app: FastifyInstance, config: AppConfig): void {
   if (config.authMode !== "proxy" && !isUserScopedAuth(config)) return
   const allowedOrigin = applicationOrigin(config)
   app.addHook("onRequest", async (request, reply) => {
     const origin = request.headers.origin
+    // No cookie is read on these, so another origin cannot borrow anyone's session through them.
+    if (MCP_CLIENT_PATHS.has(request.url.split("?", 1)[0])) return
     if (request.url.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method)
       && origin !== undefined && origin !== allowedOrigin) {
       return reply.status(403).send({ error: "This request must come from the Moyai application origin." })
@@ -110,17 +139,23 @@ export function registerProxyApiAuthentication(
     if (request.method === "POST" && path === "/api/internal/session-lookup/:runId") return
     if (request.method === "POST" && path === "/api/internal/orchestration/:runId") return
     if (path === "/api/internal/delegation/:runId") return
+    // External MCP clients sign in with OAuth: the endpoint checks its own access tokens.
+    if (MCP_CLIENT_PATHS.has(path)) return
     if (request.method === "POST" && path === "/api/internal/github/credential") return
+    // The gh CLI relay authenticates the turn's sealed run grant; its handler rejects a missing or unknown one.
+    if (path === "/api/internal/github/api/*") return
     if (request.method === "GET" && path === "/api/internal/git/:owner/:repo/info/refs") return
     if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-upload-pack") return
     if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-receive-pack") return
+    // Host-qualified (GitLab) relay paths; the handler rejects anything but the three git services.
+    if ((request.method === "GET" || request.method === "POST") && path === "/api/internal/git/*") return
     // The workload identity token endpoint authenticates its own sealed per-turn capability.
     if (request.method === "POST" && path === "/api/internal/workload-identity/token") return
     // Model and MCP relays authenticate a run capability separately from browser sessions.
     if (isUserScopedAuth(config) && path.startsWith("/api/internal/gateway/")) return
     if (request.method === "POST" && (PUBLIC_POST_PATHS.has(path) || path === login?.startPath) && config.authMode !== "proxy") return
     reply.header("cache-control", "no-store")
-    const user = await authenticate(request)
+    const user = actingUser(request) ?? await authenticate(request)
     if (user) verifiedUsers.set(request, user)
     else {
       await limitAnonymous?.(request, reply)
@@ -131,6 +166,13 @@ export function registerProxyApiAuthentication(
 
 /** Organization credentials require an identity-aware proxy, never the dev login. */
 export function validateDeploymentAuth(config: AppConfig): void {
+  if (config.localWorkspace) {
+    const loopback = new Set(["127.0.0.1", "localhost", "::1", "[::1]"])
+    if (!loopback.has(config.host) || !loopback.has(new URL(applicationOrigin(config)).hostname)
+      || !["dev", "litellm"].includes(config.authMode)) {
+      throw new Error("MOYAI_LOCAL_WORKSPACE requires a loopback host and public URL with dev or litellm authentication.")
+    }
+  }
   const githubConfigured = [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey]
     .every((value) => Boolean(value?.trim()))
   if (githubConfigured && config.authMode !== "proxy") {
@@ -188,6 +230,8 @@ export function verifySessionToken(token: string, secret: string): AuthUser | nu
 }
 
 export function getRequestUser(request: FastifyRequest, config: AppConfig): AuthUser | null {
+  const acting = actingUser(request)
+  if (acting) return acting
   // Do not accept browser-supplied cookies, bearer sessions, or dev fallback in proxy mode.
   if (usesDirectory(config)) return verifiedUsers.get(request) ?? null
   const cookie = (request.cookies as Record<string, string> | undefined)?.[devCookieName(config)]
