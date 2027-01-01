@@ -14,19 +14,27 @@ export function SpeechSettings({ revision }: {
   const [busy, setBusy] = React.useState(false)
   const [saveError, setSaveError] = React.useState("")
   const [saved, setSaved] = React.useState(false)
-  // The newest request decides what the card shows, so a slow reload cannot undo a save.
+  // One request at a time decides what the card shows: only the newest may change its models or its error.
   const newest = React.useRef(0)
-  const show = async (request: Promise<SpeechSettingsView>) => {
+  const run = async (request: () => Promise<SpeechSettingsView>, failed: (message: string) => void) => {
     const id = ++newest.current
-    const next = await request
-    if (id === newest.current) setData(next)
+    try {
+      const next = await request()
+      if (id !== newest.current) return false
+      setData(next)
+      setError("")
+      return true
+    } catch (err) {
+      if (id === newest.current) failed(errorMessage(err))
+      return false
+    }
   }
   // Loads the card, and loads it again after a gateway save. What is being typed stays, and a save in flight goes first.
   const loaded = React.useRef<number>(undefined)
   React.useEffect(() => {
     if (busy || loaded.current === revision) return
     loaded.current = revision
-    show(api.speechSettings()).then(() => setError(""), err => setError(errorMessage(err)))
+    void run(api.speechSettings, setError)
   }, [busy, revision])
 
   async function save(event: React.FormEvent) {
@@ -35,18 +43,16 @@ export function SpeechSettings({ revision }: {
     setBusy(true)
     setSaveError("")
     setSaved(false)
-    try {
-      await show(api.saveSpeechSettings({
-        talkModel: (draft.talkModel ?? data.talkModel ?? "").trim() || null,
-        dictationModel: (draft.dictationModel ?? data.dictationModel ?? "").trim() || null,
-      }))
+    const done = await run(() => api.saveSpeechSettings({
+      talkModel: (draft.talkModel ?? data.talkModel ?? "").trim() || null,
+      dictationModel: (draft.dictationModel ?? data.dictationModel ?? "").trim() || null,
+    }), setSaveError)
+    if (done) {
       setDraft({})
       setSaved(true)
-    } catch (err) {
-      setSaveError(errorMessage(err))
-    } finally {
-      setBusy(false)
-    }
+    // A save that failed may have taken the place of a reload, so the card loads again.
+    } else loaded.current = undefined
+    setBusy(false)
   }
 
   const update = (next: typeof draft) => {
