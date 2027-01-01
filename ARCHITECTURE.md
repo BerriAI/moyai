@@ -125,6 +125,7 @@ CI enforces these: a PR that breaks one fails. The check is `scripts/package-bou
 
 - Harness: `moyai.harness({ id, launch })`
 - Hooks: `moyai.before("turn" | "tool", fn)` and `moyai.after("turn" | "tool", fn)`. Before hooks fail closed. After hooks fail open.
+- Credentials: `credentials.hooks.register(name, fn)` on the server's credential broker (`packages/server/src/credentials/hooks.ts`). A credential hook gets the turn's session, run, actor and source, and returns named secrets for that turn. The agent reads each as `MOYAI_SECRET_<NAME>`, and the value is redacted the way a secret the person saved is: from events, the transcript and errors, on a resumed turn too. Hooks run side by side, are asked again every time a request is built, and fail closed without showing their own error text. Slack's workspace grant is the built-in one. A turn in an unpersonalized chat asks no credential hooks.
 - UI slots: `session.sidePanel`, `transcript.tool`, `transcript.event`, `nav.tab`, `settings.section`, theme tokens. Third-party web plugins run in a sandboxed frame unless an admin trusts them.
 
 ### Status
