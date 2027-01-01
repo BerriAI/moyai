@@ -157,6 +157,19 @@ it("stops what the harness started, even when both ignore the request to stop", 
   for (const pid of JSON.parse(readFileSync(pids, "utf8")) as number[]) await waitForExit(pid)
 })
 
+it("reports a harness that died even when a worker it left behind holds its pipes open, and stops the worker", async () => {
+  const pids = join(workspace, "orphan.json")
+  const crashed = `
+    const worker = require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" })
+    require("node:fs").writeFileSync(${JSON.stringify(pids)}, JSON.stringify(worker.pid))
+    process.exit(3)`
+  const moyai = new Moyai(gateway).harness({ id: "crashed", launch: { executable: process.execPath, args: ["-e", crashed] } })
+
+  await assert.rejects(collect(moyai.run({ harness: "crashed", model: "m", prompt: "p", workspace }).events), /Harness 'crashed' exited with code 3/)
+
+  await waitForExit(JSON.parse(readFileSync(pids, "utf8")) as number)
+})
+
 it("throws for a harness that was never added, and for an instance that points at a server", () => {
   const turn = { harness: "nope", model: "m", prompt: "p", workspace }
   assert.throws(() => new Moyai(gateway).run(turn), /Unknown harness 'nope'/)
