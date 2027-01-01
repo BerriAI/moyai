@@ -216,6 +216,8 @@ export interface Store {
   /** Storage a feature owns. Inside a transaction, its calls run in that transaction. */
   slice<T extends SliceMethods<T>>(slice: StoreSlice<T>): T
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
+  /** Runs the callback once this store's transaction commits, or at once outside one. A rolled-back transaction drops it. */
+  afterCommit(callback: () => void): void
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
   updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void>
@@ -316,7 +318,7 @@ export interface Store {
     options?: PreviewOptions,
   ): Promise<SessionEvent>
   listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
-  lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string): Promise<Record<string, unknown> | undefined>
+  lastPublication(sessionId: string, kind: "artifact_published" | "preview_published" | "talk_turn", id: string): Promise<Record<string, unknown> | undefined>
   /** The newest publication of each file and preview these sessions made, newest first. */
   listPublications(sessionIds: string[]): Promise<Pick<SessionEvent, "sessionId" | "kind" | "payload">[]>
   /**
@@ -1792,7 +1794,7 @@ export class PostgresStore implements Store {
     }))
   }
 
-  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published" | "talk_turn", id: string) {
     const { rows: [event] } = await this.db.execute<{ payload: Record<string, unknown> }>(sql`
       SELECT payload FROM session_events WHERE session_id = ${sessionId} AND kind = ${kind}
         AND payload->>'id' = ${id} ORDER BY seq DESC LIMIT 1`)
@@ -2609,6 +2611,10 @@ function savedSliceFields(slice: MemorySlice, fields: Record<string, unknown>): 
 }
 
 export class MemoryStore implements Store {
+  afterCommit(callback: () => void): void {
+    callback()
+  }
+
   private readonly slices = new Map<{ memory(): MemorySlice }, MemorySlice>()
   // Restored fields of slices nothing has asked for yet. They are saved back unchanged.
   private detached: Record<string, unknown> = {}
@@ -2698,7 +2704,7 @@ export class MemoryStore implements Store {
   }
 
 
-  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published" | "talk_turn", id: string) {
     return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
   }
   async listPublications(sessionIds: string[]) {
