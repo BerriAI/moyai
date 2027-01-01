@@ -2825,7 +2825,7 @@ export class SessionOrchestrator {
       // An entity still arriving may turn out blank, so it does not count as visible yet.
       const settled = (text: string) => text.replace(/&#?\w*$/, "")
       const secrets = recovery?.submitted ? await this.credentials.submittedSecrets(run) : []
-      // The runner suppresses secret-bearing deltas before journaling them for replay.
+      // The runner redacts reply deltas and drops secret-bearing thoughts before journaling them for replay.
       let hasPersonalSecrets = false
       let progressDeadline: number | undefined
       // A resumed turn cannot tell whether the original request carried personal
@@ -3075,11 +3075,11 @@ export class SessionOrchestrator {
         } else {
           // A resumed stream arms the server tool-first fallback too: the
           // watched-surface decision only needs the prompt's source, not the
-          // full runner request. Personal-secret turns never record deltas,
-          // so silence before the handoff cannot be verified for them and
+          // full runner request. Older runners record no deltas on personal-secret
+          // turns, so silence before the handoff cannot be verified for them and
           // they stay runner-only (checked where the fallback is armed).
           // hasPersonalSecrets stays false: the runner journal already
-          // dropped secret-bearing deltas, so replayed ones are recorded.
+          // dropped secret-bearing thoughts, so replayed ones are recorded.
           resumedWithSecrets = secrets.length > 0
           const prompt = await this.store.turnStart(sessionId, run.id)
           progressDeadline = this.turnProgressDeadline(run, workspaceReply(prompt?.source ?? undefined))
@@ -3496,7 +3496,7 @@ export class SessionOrchestrator {
                   // The server fallback already posted this exact notice while the
                   // runner looked silent. Distinct notices (a background wait, a
                   // compaction) still flow; only the word-for-word repeat is dropped.
-                } else if (!hasPersonalSecrets || (type !== "delta" && type !== "thought_delta")) {
+                } else if (!hasPersonalSecrets || type !== "thought_delta") {
                   if (event.type === "approval_request") {
                     await store.createApproval({
                       id: event.approvalId, sessionId, runId: run.id, toolName: event.toolName,

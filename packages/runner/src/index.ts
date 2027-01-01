@@ -45,6 +45,7 @@ import { ActivityTracker, StaleWriterError } from "./activity.js"
 import { agentIsolation, browserUid, isolatedHarness, resetAgent, resetBrowser, signalIsolatedHarness } from "./agent-isolation.js"
 import { enforceSudoPolicy } from "./sudo-guard.js"
 import { TurnStream } from "./turn-stream.js"
+import { DeltaRedactor } from "./delta-redactor.js"
 import { registerSteering, TurnSteering } from "./steering.js"
 import { computerEvents } from "./computer/events.js"
 import { slackServer } from "./slack.js"
@@ -1113,7 +1114,6 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
     let hasReply = false
-    let hasVisiblePersonalMessage = false
     let reportedLongWait = false
     let toolFirst = false
     let setupStartedAt: number | undefined
@@ -1130,28 +1130,39 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       stream.emit({ type: "status", code: "long_wait", message }, secrets)
     }
     const reportToolProgress = (event: Extract<RunnerStreamEvent, { type: "tool_call" }>) => {
-      if (!parsed.progressDeadline || hasReply || hasVisiblePersonalMessage || toolFirst || reportedLongWait || event.name === "ToolSearch") return
+      if (!parsed.progressDeadline || hasReply || toolFirst || reportedLongWait || event.name === "ToolSearch") return
       toolFirst = true
       const message = toolFirstProgressMessage(event.name, event.details?.kind)
       const send = () => {
-        if (!terminal && !hasVisiblePersonalMessage && (!hasReply || parsed.streamMessages)) reportLongWait(message)
+        if (!terminal && (!hasReply || parsed.streamMessages)) reportLongWait(message)
       }
       const remaining = parsed.progressDeadline - Date.now()
       if (remaining <= 0) send()
       else progressTimer = setTimeout(send, remaining).unref()
     }
+    // A secret can be split across deltas, where redacting each event on its
+    // own would miss it. Personal-secret turns stream through this instead.
+    const heldText = new DeltaRedactor(secrets)
+    const startedTools = new Set<string>()
+    const flushHeldText = () => {
+      const text = heldText.flush()
+      if (text) forward({ type: "delta", text })
+    }
     const emit = (event: RunnerStreamEvent) => {
-      if (hasPersonalSecrets && (event.type === "delta" || event.type === "thought_delta")) return
-      // Chat replies need every complete message. A personal-secret turn withholds
-      // its deltas, so a complete message (redacted as a whole) is the only way
-      // the transcript can place narration between that turn's tool calls.
-      if (event.type === "message" && !parsed.streamMessages) {
-        if (hasPersonalSecrets) {
-          if (hasVisibleText(event.text)) hasVisiblePersonalMessage = true
-          stream.emit(event, secrets)
-        }
+      if (hasPersonalSecrets && event.type === "thought_delta") return
+      if (hasPersonalSecrets && event.type === "delta") {
+        const text = heldText.push(event.text)
+        if (text) forward({ ...event, text })
         return
       }
+      // Held text is sent only where the text segment ends: at its complete message or a new
+      // tool call. A progress update for a running tool can arrive between two pieces of a secret.
+      if (event.type === "message" || (event.type === "tool_call" && !startedTools.has(event.callId))) flushHeldText()
+      if (event.type === "tool_call") startedTools.add(event.callId)
+      // Chat replies need every complete message. Elsewhere the deltas are the transcript.
+      if (event.type !== "message" || parsed.streamMessages) forward(event)
+    }
+    const forward = (event: RunnerStreamEvent) => {
       if ((event.type === "delta" || event.type === "message") && hasVisibleText(event.text)) hasReply = true
       if (event.type === "tool_call" && event.name === "Compact conversation") {
         reportLongWait("I’m compacting the conversation so I can continue.")
@@ -1463,6 +1474,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           terminal = { type: "interrupted", ...(controller.signal.reason === sandboxShutdown ? { reason: "sandbox_shutdown" } : {}) }
         }
         try {
+          // However the turn ended, the reply keeps the text it was still holding.
+          const held = heldText.flush()
+          if (held) stream.emit({ type: "delta", text: held }, secrets)
           stream.emit(terminal ?? { type: "error", message: "Adapter exited without a result" }, secrets)
           stream.finish()
         } finally {

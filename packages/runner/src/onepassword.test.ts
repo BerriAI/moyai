@@ -169,7 +169,9 @@ test("a field read retires native history even on recovery, replay and a racing 
       const result = await client.callTool({ name: "use_onepassword_field", arguments: { vault: "v", item: "i", field: "f" } })
       await client.close()
       assert.equal(result.isError, false)
-      emit({ type: "delta", text: value.slice(0, 8) })
+      // The model repeats the field across two deltas, so neither holds all of it.
+      emit({ type: "delta", text: `It is ${value.slice(0, 8)}` })
+      emit({ type: "delta", text: `${value.slice(8)}.` })
       emit({ type: "tool_result", callId: "print", output: value, isError: false })
       emit({ type: "native_session", nativeSessionId: "late-recovery-id" })
     }
@@ -190,6 +192,8 @@ test("a field read retires native history even on recovery, replay and a racing 
   const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
   assert.deepEqual(events, [
     { type: "native_session", nativeSessionId: null },
+    { type: "delta", text: "It is " },
+    { type: "delta", text: "[REDACTED]." },
     { type: "tool_result", callId: "print", output: "[REDACTED]", isError: false },
     { type: "complete", text: "ok" },
   ])
