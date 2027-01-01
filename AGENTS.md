@@ -10,6 +10,14 @@ Read [ARCHITECTURE.md](ARCHITECTURE.md) before adding a package or moving code b
 - Run `npm run typecheck` at the root, or `npm run typecheck -w @moyai/<workspace>` for a single workspace. Use these scripts rather than raw `tsc --noEmit`: consumers resolve workspace packages through their generated `dist` declarations.
 - Put tests that launch a built app in `e2e/` and run them with `npm run test:e2e`. Keep `npm test` working without a build of the app.
 
+# Web UI
+
+Before changing anything under `packages/web`, read [packages/web/DESIGN.md](packages/web/DESIGN.md), starting with its rules for every change, and the [visual direction](packages/web/ui/DESIGN.md) with its scales.
+
+- Write sizes, weights, spacing, radii, durations and colors as the `--ui-*` tokens in `packages/web/ui/theme.css`. `npm run test -w @moyai/web` counts off-scale values per stylesheet against `packages/web/test/design-scale-baseline.json` and fails when a file gains one. Never raise a number in that file. When you remove drift, lower it with `UPDATE_DESIGN_BASELINE=1 npm run test -w @moyai/web`.
+- Build pages from the shared components the design doc names. Add a missing pattern to the shared component, not to one page.
+- If a change needs a value or pattern the design doc does not have, change the doc in the same pull request.
+
 # Product surfaces to keep
 
 - **Settings → Usage** is Moyai's own usage analytics dashboard (`UsageAnalyticsPanel`, `/api/analytics/usage`). Do not remove it or swap it for a link to the gateway. It was removed once in #1813 and restored at the owner's request. Add to it instead.
