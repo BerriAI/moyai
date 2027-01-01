@@ -13,6 +13,7 @@ test("a test's Vite server watches no files, so one compiled as the server close
   // Should this fail, the watcher it found is closed so that the failure is reported and not a hang.
   t.after(() => server.watcher.close())
   assert.equal(server.config.server.watch, null)
+  assert.equal(server.environments.client.depsOptimizer, undefined, "nothing is bundled for a browser")
   await server.ssrLoadModule("/appRoute.ts")
   assert.equal(openFileWatchers(), before, "compiling a file opened no watcher")
 
