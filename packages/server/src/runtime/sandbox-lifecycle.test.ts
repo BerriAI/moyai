@@ -4,7 +4,7 @@
 // moves between files or packages without a behaviour change.
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
-import { createPublicKey, verify } from "node:crypto"
+import { createPublicKey, generateKeyPairSync, verify } from "node:crypto"
 import { Sandbox, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
 import {
   BotSchema, DEFAULT_BLUEPRINTS, DEFAULT_SANDBOX_PLUGINS, RUNNER_SANDBOX_ID_HEADER, sandboxPluginToBlueprint,
@@ -86,8 +86,9 @@ describe("choosing a sandbox provider", () => {
 describe("static runner pool allocation and release", () => {
   it("binds the session to the first runner that accepts it, skipping refusing and unreachable runners", async t => {
     const requests = fakeRunners(t, ({ url }) => {
-      if (url.startsWith("http://busy.test")) return new Response(null, { status: 409 })
-      if (url.startsWith("http://down.test")) throw new TypeError("fetch failed")
+      const { hostname } = new URL(url)
+      if (hostname === "busy.test") return new Response(null, { status: 409 })
+      if (hostname === "down.test") throw new TypeError("fetch failed")
       return ok()
     })
     const provider = new WarmEndpointPoolProvider(["http://busy.test", "http://down.test", "http://free.test", "http://spare.test"])
@@ -274,6 +275,12 @@ describe("static runner pool with a bind signing key", () => {
     assert.equal(bindSigningKey(undefined), undefined)
     assert.equal(bindSigningKey(runnerBindKeys().privateKey)?.asymmetricKeyType, "ed25519")
     assert.throws(() => bindSigningKey("not a key"))
+    const { privateKey: ecKey } = generateKeyPairSync("ec", {
+      namedCurve: "prime256v1",
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      publicKeyEncoding: { type: "spki", format: "pem" },
+    })
+    assert.throws(() => bindSigningKey(ecKey), /Runner bind key must be Ed25519/)
   })
 })
 
