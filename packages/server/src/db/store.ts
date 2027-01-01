@@ -488,6 +488,13 @@ async function bootstrapSchema(pool: pg.Pool): Promise<void> {
   }
 }
 
+// pg reports a connection the server ended while it sat idle (a failover, a restart, an
+// administrator terminating it) as "error" on the pool, after dropping that connection. With no
+// listener Node throws it as an uncaught exception and the server exits.
+function warnIdleConnectionError(error: Error): void {
+  console.warn("Database connection failed:", error.message)
+}
+
 export class PostgresStore implements Store {
   readonly attachments: PostgresAttachments
   readonly media: PostgresMedia
@@ -511,6 +518,7 @@ export class PostgresStore implements Store {
     private readonly commitCallbacks?: Array<() => void>,
   ) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
+    if (!this.pool.listeners("error").includes(warnIdleConnectionError)) this.pool.on("error", warnIdleConnectionError)
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
     this.attachments = new PostgresAttachments(this.pool, this.db)

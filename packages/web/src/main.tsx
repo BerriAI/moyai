@@ -45,7 +45,9 @@ import {
   openCreatedSession, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
-import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
+import { defaultRoute, routeTabId, useAppRoute, type AppRoute, type SettingsRoute, type SettingsSection } from "./routing"
+import { NavTabView } from "./builtInTabs"
+import { navTab } from "./navTab"
 import { appRouteUrl, canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { usePageUsage } from "./pageUsage"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
@@ -120,6 +122,7 @@ function App({ account, onAccountChange }: {
   const routeRef = React.useRef(route)
   routeRef.current = route
   const activeTab = route.tab
+  const activeTabId = routeTabId(route)
   const boardScope = route.tab === "board" ? route.scope : defaultBoardScope
   const lastBoardScope = React.useRef(boardScope)
   const lastSettingsRoute = React.useRef<SettingsRoute>({ tab: "settings", section: "profile" })
@@ -370,8 +373,9 @@ function App({ account, onAccountChange }: {
   }, [])
 
   React.useEffect(() => {
-    if (activeTab !== "sessions") document.title = `${activeTab[0].toUpperCase()}${activeTab.slice(1)} · Moyai`
-  }, [activeTab])
+    const label = navTab.get(activeTabId)?.label
+    if (activeTabId !== "sessions" && label) document.title = `${label} · Moyai`
+  }, [activeTabId])
 
   const sessionRefreshRef = React.useRef(0)
   const appliedSessionRevision = React.useRef(0)
@@ -395,10 +399,10 @@ function App({ account, onAccountChange }: {
     if (resolved !== current) navigate(resolved, { replace: true })
   }, [folders, foldersLoaded, navigate, route])
 
-  const selectTab = (tab: NavTab) => {
+  const selectTab = (tab: string) => {
     closeMobileMenu()
-    if (routeRef.current.tab === tab) return
-    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, q: "", harnessId: null })
+    if (routeTabId(routeRef.current) === tab) return
+    if (tab === "board") navigate({ tab: "board", scope: lastBoardScope.current, q: "", harnessId: null })
     else if (tab === "settings") navigate(lastSettingsRoute.current)
     else navigate(defaultRoute(tab))
   }
@@ -1033,7 +1037,7 @@ function App({ account, onAccountChange }: {
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
         onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : setSessionsCollapsed)(value => !value)}
-        activeTab={activeTab}
+        activeTab={activeTabId}
         onSelectTab={selectTab}
         onOpenSlackConnection={workspace => openConnection("slack", workspace && canManageWorkspaceApp(workspaceApps, "slack") ? true : undefined)}
         folders={folders}
@@ -1217,7 +1221,10 @@ function App({ account, onAccountChange }: {
             } : undefined}
           />
         </React.Activity>}
-        {route.tab === "board" && (
+        <NavTabView route={route} views={{
+        // The session stays mounted above while another tab is open, so it keeps its draft.
+        sessions: () => null,
+        board: route => (
           <KanbanBoard
             sessions={sessions}
             folders={folders}
@@ -1256,16 +1263,16 @@ function App({ account, onAccountChange }: {
             onAction={setBoardAction}
             onDeleteSession={setBoardDeleting}
           />
-        )}
-        {route.tab === "automations" && <AutomationsPage route={route} navigate={navigate} sessions={sessions}
+        ),
+        automations: route => <AutomationsPage route={route} navigate={navigate} sessions={sessions}
           harnesses={harnesses} models={models} defaults={defaults} accountId={account?.id} ownerName={account?.name}
           onOpenSession={id => {
             navigateSession(id)
             void refreshSessions().catch(() => {})
           }}
-          onRunStarted={() => void refreshSessions().catch(() => {})} />}
-        {route.tab === "artifacts" && <ArtifactLibrary route={route} navigate={navigate} />}
-        {route.tab === "customizations" && (
+          onRunStarted={() => void refreshSessions().catch(() => {})} />,
+        artifacts: route => <ArtifactLibrary route={route} navigate={navigate} />,
+        customizations: route => (
           <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}
             gateway={account?.gatewayConnected === undefined ? undefined : {
               connected: account.gatewayConnected,
@@ -1295,8 +1302,8 @@ function App({ account, onAccountChange }: {
             {route.section === "mcp" && <ConnectorsPanel query={route.q}
               onQueryChange={q => navigate({ ...route, q }, { replace: true })} />}
           </Customizations>
-        )}
-        {route.tab === "bots" && route.outcomeId && (
+        ),
+        bots: route => route.outcomeId ? (
           <OutcomeDetailPanel
             id={route.outcomeId}
             onBack={() => navigate({ ...route, outcomeId: null })}
@@ -1305,11 +1312,10 @@ function App({ account, onAccountChange }: {
               void refreshSessions().catch(() => {})
             }}
           />
-        )}
-        {route.tab === "bots" && !route.outcomeId && (
+        ) : (
           <BotsHome accountId={accountId} sessions={sessions} toolsEnabled={account?.skillsEnabled} onOpenSession={openBotSession} />
-        )}
-        {route.tab === "settings" && account && (
+        ),
+        settings: route => account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} peopleTab={route.peopleTab} onSelectSection={openSettings}
               onReplaceSection={replaceSettingsSection}
@@ -1350,7 +1356,8 @@ function App({ account, onAccountChange }: {
               onGatewayChange={applyGatewaySettings}
               collapsed={settingsCollapsed} />
           </React.Suspense>
-        )}
+        ),
+        }} />
       </main>
     </div></UnseenSessions.Provider></SlackNames.Provider></SlackSessions.Provider>
   )

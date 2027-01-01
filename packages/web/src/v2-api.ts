@@ -493,8 +493,8 @@ export const api = {
   talkTurns: (id: string, turns: TalkTurn[], keepalive = false) =>
     // Sent as the call ends, which can be as the page closes.
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}/talk/turns`, { method: "POST", body: JSON.stringify({ turns }), keepalive }),
-  talk: (id: string | undefined, sdp: string) =>
-    req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }) }),
+  talk: (id: string | undefined, sdp: string, signal?: AbortSignal) =>
+    req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }), signal }),
   sendNow: async (sessionId: string, activeRunId: string, queuedRunId: string) => {
     const { ok } = await req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/send-now`, {
       method: "POST",

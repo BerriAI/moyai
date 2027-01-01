@@ -12,8 +12,16 @@ interface Call {
   events: RTCDataChannel
   speaker: HTMLAudioElement
   mic?: MediaStream
+  /** The voice, once the model sends it. */
+  voice?: MediaStream
   meter?: AudioContext
   frame?: number
+  /** Says so when the line is taking unusually long to open. */
+  slow?: number
+  /** Muted before the microphone arrived, so it starts muted. */
+  muted: boolean
+  /** Gives up the request for a line when the call ends first, so a tap taken back does not open one. */
+  asking: AbortController
   /** Tool calls the model is still waiting on. It is not asked to speak until they are answered. */
   open: number
   /** The newest finished turn already handed to the voice. */
@@ -56,9 +64,12 @@ const OPENING = 100
 const speak = { type: "response.create" }
 
 interface TalkState {
+  /** A call is live from the tap. It is "connecting" only when the line is unusually slow to open. */
   phase: "off" | "connecting" | TalkPhase
-  /** False when the browser gave no microphone. The voice still reads answers aloud. */
-  mic: boolean
+  /** The line to the model is up. Nothing said before that reaches it, so only then does it say it is listening. */
+  up: boolean
+  /** True once the microphone is on the line, false when the browser gave none. The voice still reads answers aloud. */
+  mic?: boolean
   muted: boolean
   /** Requests that were said and are still being sent. */
   sending: number
@@ -67,7 +78,7 @@ interface TalkState {
   error: string
 }
 
-const off: TalkState = { phase: "off", mic: true, muted: false, sending: 0, silent: false, error: "" }
+const off: TalkState = { phase: "off", up: false, muted: false, sending: 0, silent: false, error: "" }
 
 interface TalkOptions {
   /** The session being spoken with. None on Home, where the first request starts one. */
@@ -90,6 +101,9 @@ interface TalkOptions {
   /** Rejects when there was nothing to stop. The server decides, since a run can start before this page hears of it. */
   onStop: () => Promise<void>
 }
+
+// A line opens in about a second, and in under three on a slow phone. Past this the wait is not normal, so it is named.
+const SLOW = 4000
 
 const approval = talkNote("The agent is waiting for the person to allow an action. The request is on their screen. Tell them.", true)
 
@@ -216,6 +230,8 @@ export function useTalk(options: TalkOptions) {
     if (!current) return closing ? leaving.current?.(true) : undefined
     call.current = null
     if (current.frame) cancelAnimationFrame(current.frame)
+    clearTimeout(current.slow)
+    current.asking.abort()
     for (const track of current.mic?.getTracks() ?? []) track.stop()
     current.speaker.srcObject = null
     void current.meter?.close().catch(() => {})
@@ -250,10 +266,12 @@ export function useTalk(options: TalkOptions) {
     setState({ ...off, error: error || (current.lost ? LOST : "") })
   }, [])
 
-  // The orb follows whoever is louder, the person or the voice. It moves without rendering.
-  const follow = (current: Call, streams: MediaStream[]) => {
+  // The orb follows whoever is louder, the person or the voice. It moves without rendering. The person is followed
+  // as soon as there is a microphone, before the line is open, so the call answers them from the first moment.
+  const follow = (current: Call) => {
     const meter = current.meter
-    if (!meter) return
+    const streams = [current.voice, current.mic].filter(stream => stream !== undefined)
+    if (!meter || !streams.length) return
     // It was made on the click that started the call. Some browsers still hold it until asked.
     void meter.resume().catch(() => {})
     const levels = streams.map(stream => {
@@ -353,24 +371,47 @@ export function useTalk(options: TalkOptions) {
     // Made here, on the click, so the browser lets the orb's meter run.
     let meter: AudioContext | undefined
     try { meter = new AudioContext() } catch {}
-    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, starting: [], asked: false, replying: false, owed: false, heard: finishedTurns(timeline.items).at(-1)?.id,
+    const current: Call = { peer, speaker, meter, events: peer.createDataChannel("oai-events"), open: 0, starting: [], asked: false, replying: false, owed: false, muted: false, asking: new AbortController(), heard: finishedTurns(timeline.items).at(-1)?.id,
       session: sessionId, said: [], ready: [], spoke: false, saving: Promise.resolve(), flying: 0 }
     call.current = current
     said.current = new Set()
-    setState({ ...off, phase: "connecting" })
+    // The call is live at once. The line opens underneath, and the wait is only named when it runs long.
+    setState({ ...off, phase: "listening" })
+    current.slow = window.setTimeout(() => {
+      if (call.current === current && current.events.readyState !== "open") setState(now => ({ ...now, phase: "connecting" }))
+    }, SLOW)
     try {
-      const mic = await navigator.mediaDevices?.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }).catch(() => undefined)
-      if (call.current !== current) return mic?.getTracks().forEach(track => track.stop())
-      current.mic = mic
-      if (mic) for (const track of mic.getAudioTracks()) peer.addTrack(track, mic)
-      else peer.addTransceiver("audio", { direction: "recvonly" })
+      // The line is offered with room for the microphone before there is one, so neither the browser's question nor
+      // a slow microphone holds up the call. It joins the line when it arrives.
+      const line = peer.addTransceiver("audio", { direction: "sendrecv" })
+      void Promise.resolve(navigator.mediaDevices?.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })).catch(() => undefined).then(async mic => {
+        if (call.current !== current) return mic?.getTracks().forEach(track => track.stop())
+        current.mic = mic
+        const [track] = mic?.getAudioTracks() ?? []
+        if (!track) return setState(now => ({ ...now, mic: false }))
+        track.enabled = !current.muted
+        try { follow(current) } catch {}
+        await line.sender.replaceTrack(track)
+        if (call.current !== current) return
+        setState(now => ({ ...now, mic: true }))
+        // Some browsers only play a voice that arrived before the microphone once there is one.
+        if (speaker.srcObject) void speaker.play().then(() => {
+          if (call.current === current) setState(now => ({ ...now, silent: false }))
+        }, () => {})
+      }).catch(() => {
+        // A microphone that could not join the line is let go, so the browser does not show it as in use.
+        if (call.current !== current) return
+        for (const track of current.mic?.getTracks() ?? []) track.stop()
+        setState(now => ({ ...now, mic: false }))
+      })
       peer.ontrack = ({ streams: [voice] }) => {
         if (!voice || call.current !== current) return
         speaker.srcObject = voice
         void speaker.play().catch(() => {
           if (call.current === current) setState(now => ({ ...now, silent: true }))
         })
-        try { follow(current, mic ? [voice, mic] : [voice]) } catch {}
+        current.voice = voice
+        try { follow(current) } catch {}
       }
       peer.onconnectionstatechange = () => {
         if (peer.connectionState === "failed" && call.current === current) end("The call dropped. Start Talk again.")
@@ -385,7 +426,8 @@ export function useTalk(options: TalkOptions) {
       }
       current.events.onopen = () => {
         if (call.current !== current) return
-        setState(now => ({ ...now, phase: "listening", mic: Boolean(mic) }))
+        clearTimeout(current.slow)
+        setState(now => ({ ...now, phase: "listening", up: true }))
         // Enough to answer "where were we?" without asking the agent again.
         const last = latestAnswer(timeline.items)
         if (last) tell(talkNote(`The agent's latest answer in this session, for context. Do not read it out unless asked.\n\n${last.text.slice(0, 2000)}`))
@@ -397,7 +439,7 @@ export function useTalk(options: TalkOptions) {
         }
       }
       await peer.setLocalDescription(await peer.createOffer())
-      const { sdp } = await api.talk(sessionId, peer.localDescription?.sdp ?? "")
+      const { sdp } = await api.talk(sessionId, peer.localDescription?.sdp ?? "", current.asking.signal)
       if (call.current === current) await peer.setRemoteDescription({ type: "answer", sdp })
     } catch (error) {
       if (call.current === current) end(errorMessage(error))
@@ -406,6 +448,7 @@ export function useTalk(options: TalkOptions) {
 
   const mute = () => setState(now => {
     const muted = !now.muted
+    if (call.current) call.current.muted = muted
     for (const track of call.current?.mic?.getAudioTracks() ?? []) track.enabled = !muted
     return { ...now, muted }
   })
@@ -482,9 +525,9 @@ const words = { connecting: "Connecting…", speaking: "Speaking", working: "Wor
 export function TalkStage({ talk, size }: { talk: Talk; size: "large" | "small" }) {
   if (!talk.on) return talk.error ? <p className="talk-failed" role="alert">{talk.error}</p> : null
   const word = talk.phase === "connecting" ? words.connecting : talk.phase === "speaking" ? words.speaking
-    : talk.working ? words.working : !talk.mic ? words.noMic : talk.muted ? words.muted : words.listening
+    : talk.up && talk.working ? words.working : talk.mic === false ? words.noMic : talk.muted ? words.muted : talk.up && talk.mic ? words.listening : "\u00a0"
   const line = talk.error
-    || (talk.phase !== "connecting" && !talk.mic ? "Allow the microphone to speak. Answers are still read aloud." : "")
+    || (talk.phase !== "connecting" && talk.mic === false ? "Allow the microphone to speak. Answers are still read aloud." : "")
   return (
     <div className="talk-stage" data-size={size} data-phase={talk.phase} data-working={talk.working || undefined} role="group" aria-label="Talking with Moyai">
       <span className="talk-orb" ref={talk.orb} aria-hidden="true" />
@@ -498,7 +541,7 @@ export function TalkStage({ talk, size }: { talk: Talk; size: "large" | "small" 
 /** Mute and end, beside the composer while a call is up. */
 export function TalkControls({ talk }: { talk: Talk }) {
   return <>
-    {talk.mic && talk.phase !== "connecting" &&
+    {talk.mic &&
       <button type="button" className="talk-mute" aria-label={talk.muted ? "Unmute microphone" : "Mute microphone"} aria-pressed={talk.muted}
         title={talk.muted ? "Unmute microphone" : "Mute microphone"} onClick={talk.mute}>
         {talk.muted ? <MicOff size={16} /> : <Mic size={16} />}
