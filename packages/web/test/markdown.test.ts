@@ -260,14 +260,14 @@ test("warming up waits for the page to load and be idle, and for a second after 
     const timers: Array<{ run: () => void; after: number }> = []
     const idle: Array<(period: { timeRemaining(): number }) => void> = []
     const samples: string[] = []
-    const state = { now: 5000, listeners, timers, idle, samples }
+    const state = { now: 5000, used: -Infinity, listeners, timers, idle, samples, touch: () => { state.used = state.now } }
     warmParserWhenIdle({
       addEventListener: (type: string, listener: () => void) => { listeners.set(type, listener) },
       setTimeout: (run: () => void, after: number) => timers.push({ run, after }),
       performance: { now: () => state.now },
       document: { readyState },
       ...(idleCallback ? { requestIdleCallback: (run: (period: { timeRemaining(): number }) => void) => idle.push(run) } : {}),
-    } as never, text => samples.push(text))
+    } as never, () => state.used, text => samples.push(text))
     return state
   }
   // An idle period with this many milliseconds left, of which each sample takes ten.
@@ -278,29 +278,27 @@ test("warming up waits for the page to load and be idle, and for a second after 
   assert.equal(phone.idle.length, 1)
   period(phone, 0)
   assert.equal(phone.samples.length, 1)
-  for (const type of ["pointerdown", "touchstart", "touchmove", "keydown", "wheel", "scroll"]) {
-    phone.now += 5000
-    // The touch lands after the next step was asked for.
-    phone.listeners.get(type)!()
-    period(phone, 50)
-    assert.equal(phone.samples.length, 1, `${type} puts the next sample off`)
-    assert.deepEqual([phone.idle.length, phone.timers.map(timer => timer.after)], [0, [1000]], "and the page is left alone for a second")
-    phone.now += 999
-    phone.timers.shift()!.run()
-    assert.deepEqual([phone.idle.length, phone.timers.length], [0, 1], "a second counts from the last use")
-    phone.now += 1
-    phone.timers.shift()!.run()
-    assert.equal(phone.idle.length, 1)
-  }
+  phone.now += 5000
+  // The touch lands after the next step was asked for.
+  phone.touch()
+  period(phone, 50)
+  assert.equal(phone.samples.length, 1, "a touch puts the next sample off")
+  assert.deepEqual([phone.idle.length, phone.timers.map(timer => timer.after)], [0, [1000]], "and the page is left alone for a second")
+  phone.now += 999
+  phone.timers.shift()!.run()
+  assert.deepEqual([phone.idle.length, phone.timers.length], [0, 1], "a second counts from the last use")
+  phone.now += 1
+  phone.timers.shift()!.run()
+  assert.equal(phone.idle.length, 1)
   period(phone, 70)
   assert.deepEqual([phone.samples.length, phone.idle.length], [4, 1], "one idle period takes the samples that fit in it, and the next one the rest")
-  phone.listeners.get("pointerdown")!()
+  phone.touch()
   const before = phone.samples.length
-  phone.idle.shift()!({ timeRemaining: () => { if (phone.samples.length === before + 1) phone.listeners.get("pointerdown")!(); return 50 } })
+  phone.idle.shift()!({ timeRemaining: () => 50 })
   assert.deepEqual([phone.samples.length - before, phone.idle.length, phone.timers.length], [0, 0, 1], "a period that starts on a touch parses nothing")
   phone.now += 1000
   phone.timers.shift()!.run()
-  phone.idle.shift()!({ timeRemaining: () => { if (phone.samples.length === before + 2) phone.listeners.get("pointerdown")!(); return 50 } })
+  phone.idle.shift()!({ timeRemaining: () => { if (phone.samples.length === before + 2) phone.touch(); return 50 } })
   assert.deepEqual([phone.samples.length - before, phone.idle.length, phone.timers.length], [2, 0, 1], "a touch during a period ends it")
 
   // A browser without an idle callback, such as Safari, spaces the samples out with timers.
@@ -310,15 +308,21 @@ test("warming up waits for the page to load and be idle, and for a second after 
   assert.deepEqual([safari.samples.length, safari.timers.map(timer => timer.after)], [1, [50]])
 })
 
-test("the renderer's arrival starts the warm-up in the page the app named", async () => {
-  const listeners: string[] = []
-  const samples: unknown[] = []
+test("a touch made before the renderer arrived still puts the warm-up off", async () => {
+  const listeners = new Map<string, () => void>()
+  const timers: number[] = []
+  let idle = 0
+  let now = 5000
   warmMarkdownIn({
-    addEventListener: (type: string) => { listeners.push(type) }, setTimeout: (run: () => void) => samples.push(run),
-    performance: { now: () => 0 }, document: { readyState: "loading" },
+    addEventListener: (type: string, listener: () => void) => { listeners.set(type, listener) },
+    setTimeout: (_: () => void, after: number) => timers.push(after), requestIdleCallback: () => idle++,
+    performance: { now: () => now }, document: { readyState: "complete" },
   } as never)
-  assert.equal(listeners.length, 0, "nothing starts before the renderer is here")
+  assert.deepEqual([...listeners.keys()], ["pointerdown", "touchstart", "touchmove", "keydown", "wheel", "scroll"], "the page is watched from the start")
+  assert.equal(idle + timers.length, 0, "nothing is parsed before the renderer is here")
+  // The tap that opens a conversation is what fetches the renderer here.
+  listeners.get("pointerdown")!()
+  now += 200
   await loadMarkdown()
-  assert.ok(listeners.includes("load") && listeners.includes("pointerdown"), "it then waits for the page to load and watches for touches")
-  assert.equal(samples.length, 0)
+  assert.deepEqual([idle, timers], [0, [1000]], "the renderer arrives inside the second after the tap, and the samples wait")
 })

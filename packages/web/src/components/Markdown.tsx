@@ -198,13 +198,13 @@ export function warmParser(idle: (step: () => void) => void, interacting: () => 
 type Page = Pick<Window, "addEventListener" | "setTimeout" | "performance" | "document"> & {
   requestIdleCallback?: (run: (period: { timeRemaining(): number }) => void) => unknown
 }
-/** Warms the parser up once the page has loaded, in its idle time and never while it is in use. */
-export function warmParserWhenIdle(page: Page, parse?: (text: string) => void) {
-  let used = -Infinity
-  for (const type of ["pointerdown", "touchstart", "touchmove", "keydown", "wheel", "scroll"]) {
-    page.addEventListener(type, () => { used = page.performance.now() }, { capture: true, passive: true })
-  }
-  const interacting = () => page.performance.now() - used < WARM_QUIET
+/**
+ * Warms the parser up once the page has loaded, in its idle time and never while it is in use.
+ * `usedAt` is when the page last saw a touch, a key or a scroll. Whoever starts this has watched since before the
+ * parser arrived, because the tap that asks for the parser comes first.
+ */
+export function warmParserWhenIdle(page: Page, usedAt: () => number, parse?: (text: string) => void) {
+  const interacting = () => page.performance.now() - usedAt() < WARM_QUIET
   let inPeriod = false
   let waiting: (() => void) | undefined
   const idle = (step: () => void) => {
