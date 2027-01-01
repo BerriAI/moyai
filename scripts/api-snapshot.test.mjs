@@ -51,6 +51,8 @@ test("a comment or an unexported file may change, an exported declaration may no
   edit(dir, "dist/index.d.ts", "start(options", "run(options")
   edit(dir, "dist/options.d.ts", "prompt: string;", "prompt: string;\n    model: string;")
   assert.deepEqual(difference(before, snapshot(dir)), ["+     model: string;"])
+  edit(dir, "dist/index.d.ts", "    private secret;", "    private secret;\n    private constructor();")
+  assert.deepEqual(difference(before, snapshot(dir)), ["+     private constructor();", "+     model: string;"], "a private constructor takes `new` away")
   edit(dir, "dist/options.d.ts", "model: string;", "prompt: string;")
   assert.equal(difference(before, snapshot(dir)).length, 1, "a repeated line still counts as a change")
 })

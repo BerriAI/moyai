@@ -32,7 +32,8 @@ export function snapshot(dir) {
   const sections = files.sort().map(file => {
     const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest)
     // Private members are named in declarations but are not part of what a caller can use.
-    const text = printer.printFile(source).split("\n").filter(line => !/^\s+(private |#private;)/.test(line)).join("\n")
+    // A private constructor stays: it is what stops a caller writing `new`.
+    const text = printer.printFile(source).split("\n").filter(line => !/^\s+(private (?!constructor\()|#private;)/.test(line)).join("\n")
     return `\n// ---- ${relative(dir, file).replaceAll("\\", "/")}\n${text.trimEnd()}\n`
   })
   return HEADER + sections.join("")
