@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js"
@@ -8,6 +7,7 @@ import { parseCatalogEntries, isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToo
 import type { AttributionHeaders, CatalogEntry, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
+import { checkImageModelEligibility } from "./images.js"
 import { SkillsHub } from "./skills.js"
 import { GatewayClient, gatewayIdentityHeaders, isDirectProvider, pickSpeechModels, stripTrailingSlashes, type SpeechModels } from "@moyai/core"
 import type { GatewaySettings } from "./settings.js"
@@ -184,6 +184,9 @@ export class LiteLLMGateway {
   botKnowledge?: import("./bot-knowledge.js").BotKnowledge
   readonly skills: SkillsHub
   private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
+  private readonly imageEligibility = new Map<string, { until: number; eligible: boolean }>()
+  private readonly credentialIds = new Map<string, number>()
+  private nextCredentialId = 0
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
   private modelCatalogGeneration = 0
@@ -274,9 +277,12 @@ export class LiteLLMGateway {
       : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
     if (policyModelId) void this.modelMetadata(userId, revision, false).catch(() => {})
     const runAccess = { ...access, runRevision }
+    const delegatedTools = interactive && !!user.subject
     // Never delegate an installation's shared credential to Admin MCP.
-    const adminMcp = interactive && !mcp && (perUser || (!!user.subject && !this.settings)) &&
-      await this.adminMcpEnabled()
+    const [adminMcp, imageEligible] = await Promise.all([
+      interactive && !mcp && (perUser || (!!user.subject && !this.settings)) && this.adminMcpEnabled(),
+      delegatedTools && this.imageModelEligible(userId, revision, policyModelId ?? "", connection),
+    ])
     let gatewayMcpToken: string | undefined
     if (mcp === "task" || mcp === "owner-task" || mcp === "automation" || mcp === "inherited") {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, task: true, teamId: user.teamId })
@@ -285,13 +291,12 @@ export class LiteLLMGateway {
     } else if (mcp?.connectorId && (perUser || (user.subject && connection?.method !== "service-account"))) {
       gatewayMcpToken = login.seal("run-mcp", { ...runAccess, perUser, connectorId: mcp.connectorId })
     }
-    const delegatedTools = interactive && !!user.subject
     return {
       gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
       gatewayApiKey: login.seal("run", runAccess),
       gatewayRevision: revision,
       // Password accounts have no delegated subject. Never spend a deployment key on images.
-      gatewayImageToken: delegatedTools ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
+      gatewayImageToken: imageEligible ? login.seal("run-images", { ...access, teamId: user.teamId }) : undefined,
       // A task the owner started from their managed-bot thread may call other models for subtasks.
       gatewayScriptToken: (delegatedTools || (mcp === "owner-task" && !!user.subject)) && connection?.method !== "service-account"
         ? login.seal("run-scripts", { ...runAccess, teamId: user.teamId }) : undefined,
@@ -441,15 +446,44 @@ export class LiteLLMGateway {
     return path === "/v1/models" ? this.client.models(init) : this.client.request(path, init)
   }
 
+  private async imageModelEligible(
+    userId: string, revision: string, chat: string, connection: Awaited<ReturnType<GatewaySettings["current"]>> | undefined,
+  ): Promise<boolean> {
+    if (!this.login) return true
+    const key = this.modelCacheKey(connection, userId, revision, chat)
+    const cached = this.imageEligibility.get(key)
+    if (cached && cached.until > Date.now()) return cached.eligible
+    this.imageEligibility.delete(key)
+    const eligible = await checkImageModelEligibility(this.login, { userId, revision }, chat)
+    if (eligible === undefined) return true
+    if (!this.imageEligibility.has(key) && this.imageEligibility.size >= 256) {
+      this.imageEligibility.delete(this.imageEligibility.keys().next().value!)
+    }
+    this.imageEligibility.set(key, { until: Date.now() + 5 * 60_000, eligible })
+    return eligible
+  }
+
+  private modelCacheKey(
+    connection: Awaited<ReturnType<GatewaySettings["current"]>> | undefined,
+    userId: string | null | undefined, revision: string | undefined, chat?: string,
+  ) {
+    const credential = connection?.token ?? this.config.litellmApiKey
+    let credentialId = credential ? this.credentialIds.get(credential) : undefined
+    if (credential && credentialId === undefined) {
+      if (this.credentialIds.size >= 64) this.credentialIds.delete(this.credentialIds.keys().next().value!)
+      credentialId = ++this.nextCredentialId
+      this.credentialIds.set(credential, credentialId)
+    }
+    return JSON.stringify([connection?.url, connection?.revision, credentialId, userId, revision, chat])
+  }
+
   private async modelMetadata(userId?: string | null, revision?: string, waitForMetadata = true) {
     if (!this.enabled) return new Map<string, ModelCapabilities>()
     const service = userId === null
     if (this.login && !service && (!userId || !revision)) return new Map<string, ModelCapabilities>()
     const connection = await this.settings?.current().catch(() => null)
     if (this.settings && !connection) return new Map<string, ModelCapabilities>()
-    const credential = connection?.token ?? this.config.litellmApiKey
-    const fingerprint = credential ? createHash("sha256").update(credential).digest("hex") : undefined
-    const key = JSON.stringify([connection?.url, connection?.revision, fingerprint, userId, revision])
+    const key = this.modelCacheKey(connection, userId, revision)
     const now = Date.now()
     const timeoutMs = waitForMetadata ? 1000 : 5_000
     const cached = this.metadata.get(key)
