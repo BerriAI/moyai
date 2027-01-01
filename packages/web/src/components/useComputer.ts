@@ -106,6 +106,14 @@ export function observeDisplay(
   return { observed: { running: state.running }, open: started }
 }
 
+/**
+ * A poll that finds nothing new keeps the state it already had. A running session is polled every 1.5 seconds,
+ * and a new object each time would draw the whole session view again with nothing to show for it.
+ */
+export function latestComputerState(previous: ComputerState | undefined, next: ComputerState): ComputerState {
+  return previous && JSON.stringify(previous) === JSON.stringify(next) ? previous : next
+}
+
 // Polling is read-only. A regular coding turn must never start a display.
 // `supported` gates the interactive desktop (panel, control, auto-open); state
 // polling stays on for every session so saved captures remain reachable even
@@ -141,7 +149,7 @@ export function useComputer(session: Session | null, supported = true) {
     try {
       const next = await api.computer(id, action)
       if (current !== generation.current) return false
-      setState(next)
+      setState(previous => latestComputerState(previous, next))
       return true
     } catch (e) {
       if (action && current === generation.current) {

@@ -78,6 +78,12 @@
 }
 .diff-hunk { color: color-mix(in srgb, var(--ui-foreground) 50%, transparent); background: color-mix(in srgb, var(--ui-canvas) 92%, var(--ui-foreground)); min-height: 24px; padding: 2px 12px; font-family: var(--ui-font); font-size: 11px; white-space: pre; }
 
+/* A block off screen is not laid out or painted, so it cannot say how wide or tall it is. An empty first row is
+   as wide as the file's widest line (two 34px gutters, a 16px sign and 12px after the text) and each block holds a
+   known number of 20px lines, so the scrollbars do not move as blocks are drawn. The height is always worked out
+   from the lines: a remembered one would be wrong once the block is reused for another file. */
+.diff-width { width: calc(var(--diff-columns) * 1ch + 96px); }
+.diff-block { content-visibility: auto; contain-intrinsic-block-size: calc(var(--diff-lines) * 20px); min-width: fit-content; }
 .diff-line { display: flex; white-space: pre; min-width: fit-content; }
 .diff-gutter {
   flex: none; inline-size: 34px; padding-right: 8px; text-align: right;
@@ -111,7 +117,10 @@
 
 @container conversation (width < 740px) {
   .workspace-panel { border: 0; }
-  .workspace:has(> .workspace-panel, > .artifact-panel-slot:not([hidden])) .chat, .workspace-panel .workspace-expand { display: none; }
+  .workspace > :is(.workspace-panel, .artifact-panel-slot) { grid-area: 1 / 1; z-index: 1; }
+  /* The chat looks for the panel beside it. Asking the workspace instead would have every keystroke search the whole conversation. */
+  .workspace > .chat:has(~ .workspace-panel, ~ .artifact-panel-slot:not([hidden])) { display: var(--chat-covered); content-visibility: hidden; }
+  .workspace-panel .workspace-expand { display: none; }
 }
 @media (pointer: coarse), (max-width: 720px) {
   .workspace-toolbar { padding-block: 0; }

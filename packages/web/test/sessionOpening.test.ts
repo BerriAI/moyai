@@ -41,6 +41,28 @@ test("forced-colors mode keeps the skeleton marks visible without background fil
   assert.match(skeleton, /(border|outline)[^;]*\b(GrayText|CanvasText|ButtonText)\b/, "outlines the marks with a system color")
 })
 
+// On a phone a panel takes the whole conversation. Removing the chat with display: none throws its style and layout
+// away, so closing the panel had to build the whole transcript again.
+test("a panel that covers the chat on a narrow screen keeps the transcript's layout", () => {
+  const read = (name: string) => readFileSync(new URL(`../src/components/${name}.css`, import.meta.url), "utf8")
+  const session = read("session")
+  assert.match(session, /\.workspace > \.chat \{ grid-area: 1 \/ 1; \}/, "the chat names its cell, so a panel can share it")
+  assert.match(session, /\.workspace \{[^}]*--chat-covered: flex;/)
+  assert.match(session, /@supports not \(content-visibility: hidden\) \{\s*\.workspace \{ --chat-covered: none; \}\s*\}/,
+    "a browser that cannot skip drawing the chat removes it as before")
+  const covers = [
+    ["workspace", ".workspace > .chat:has(~ .workspace-panel, ~ .artifact-panel-slot:not([hidden]))", ".workspace > :is(.workspace-panel, .artifact-panel-slot)"],
+    ["computer", ".workspace > .chat:has(~ .computer-panel)", ".workspace > .computer-panel"],
+    ["artifacts", ".workspace > .chat:has(~ .artifact-viewer)", ".workspace > .artifact-viewer"],
+  ]
+  for (const [sheet, chat, panel] of covers) {
+    const css = read(sheet)
+    const rule = (selector: string) => css.split("\n").find(line => line.trim().startsWith(selector + " {"))
+    assert.match(rule(chat) ?? "", /\{ display: var\(--chat-covered\); content-visibility: hidden; \}/, `${sheet}.css keeps the covered chat laid out`)
+    assert.match(rule(panel) ?? "", /\{ grid-area: 1 \/ 1; z-index: 1; \}/, `${sheet}.css puts the panel over the chat's cell`)
+  }
+})
+
 // Regression for slow long conversations: Chromium cannot tell which elements a rule with :has() may newly match when
 // its last part fits any element, so it styles the whole page again on every insertion. Each history step, streamed
 // word and keystroke then pays for every element in the conversation.
@@ -72,6 +94,105 @@ test("no rule with :has() ends in a part that fits any element", () => {
       }).map(selector => `${name}: ${selector}`)
   })
   assert.deepEqual(unkeyed, [])
+})
+
+/** The app's own stylesheets. */
+function stylesheets() {
+  const sheets = ["../src/", "../ui/"].flatMap(folder => {
+    const at = new URL(folder, import.meta.url)
+    return readdirSync(at, { recursive: true, encoding: "utf8" }).filter(name => name.endsWith(".css")).map(name => new URL(name, at))
+  })
+  assert.ok(sheets.some(sheet => sheet.pathname.endsWith("/theme.css")) && sheets.some(sheet => sheet.pathname.endsWith("/session.css")), "finds the app's stylesheets")
+  return sheets
+}
+
+/** Every style rule's selectors in a stylesheet, with nested rules joined to their parents. */
+function selectorsIn(css: string) {
+  const out: string[] = []
+  const open: { selectors: string[]; skip: boolean }[] = []
+  let text = ""
+  for (const part of css.replace(/\/\*[^]*?\*\//g, "").split(/([{};])/)) {
+    if (part === ";") text = ""
+    else if (part === "}") { open.pop(); text = "" }
+    else if (part !== "{") text = part.trim()
+    else {
+      const parent = open.at(-1) ?? { selectors: [""], skip: false }
+      const atRule = text.startsWith("@")
+      const own = atRule || parent.skip ? [] : splitTop(text.replace(/\s+/g, " "), ",")
+      const selectors = own.length ? parent.selectors.flatMap(above => own.map(below => (below.includes("&") ? below.replaceAll("&", above) : `${above} ${below}`).trim())) : parent.selectors
+      if (own.length) out.push(...selectors)
+      open.push({ selectors, skip: parent.skip || /^@(keyframes|font-face|property|theme)\b/.test(text) })
+      text = ""
+    }
+  }
+  return out
+}
+
+/** Splits at the separator wherever it sits outside brackets. A space also splits at the other combinators, which stay on the piece they lead. */
+function splitTop(text: string, separator: "," | " ") {
+  const out: string[] = []
+  let depth = 0, piece = ""
+  for (const char of separator === " " ? text.replace(/\s*([>+~])\s*/g, " $1") : text) {
+    if (char === "(" || char === "[") depth++
+    if (char === ")" || char === "]") depth--
+    if (char === separator && !depth) { out.push(piece); piece = "" } else piece += char
+  }
+  return [...out, piece].map(item => item.trim()).filter(Boolean)
+}
+
+/** The arguments of every pseudo-class of this name in the text, and the text without them. */
+function pseudoArguments(text: string, name: string) {
+  const found: string[] = []
+  let rest = ""
+  for (let at = 0; at < text.length;) {
+    if (!text.startsWith(`:${name}(`, at)) { rest += text[at++]; continue }
+    let end = at + name.length + 2
+    for (let depth = 1; depth && end < text.length; end++) depth += text[end] === "(" ? 1 : text[end] === ")" ? -1 : 0
+    found.push(text.slice(at + name.length + 2, end - 1))
+    at = end
+  }
+  return { found, rest }
+}
+
+/** Whether a compound names what it styles by class, id or attribute, which is what keeps the set of elements it can reach small. */
+function named(compound: string): boolean {
+  let { rest } = pseudoArguments(compound, "has")
+  rest = pseudoArguments(rest, "not").rest
+  const lists = [...pseudoArguments(rest, "is").found, ...pseudoArguments(rest, "where").found]
+  rest = pseudoArguments(pseudoArguments(rest, "is").rest, "where").rest
+  return /[.#[]/.test(rest) || lists.some(list => splitTop(list, ",").every(item => named(splitTop(item, " ").at(-1)!)))
+}
+
+// Regression for typing lag in a long conversation. The browser keeps one list of what to restyle when any
+// :has() on the page is checked again, and it checks them on every keystroke and on every element a reply adds.
+// A rule whose :has() sat on an ancestor of an element named only by its tag put every such element on that
+// list, so each keystroke restyled every span and paragraph in the conversation. A :has() on one of the
+// containers the conversation sits in also made the browser search everything inside it each time. A rule may
+// still do that while a rare state lasts, by asking for that state's mark before the :has().
+test("no :has() rule can make a keystroke restyle or search the whole conversation", () => {
+  const containers = [":root", "html", "body", "#root", ".app", ".main", ".conversation", ".workspace", ".chat", ".transcript-wrap", ".transcript", ".transcript-body"]
+  // Marks the app sets only for a state that does not last. The browser tries them before the :has() that follows.
+  const marks = ["[data-talking]"]
+  const sheets = stylesheets()
+  let checked = 0
+  for (const sheet of sheets) for (const selector of selectorsIn(readFileSync(sheet, "utf8"))) {
+    if (!selector.includes(":has(")) continue
+    checked++
+    const compounds = splitTop(selector, " ")
+    const where = `${sheet.pathname.split("/").at(-1)}: ${selector}`
+    compounds.forEach((compound, index) => {
+      if (!compound.includes(":has(")) return
+      const subject = index === compounds.length - 1
+      if (!subject) assert.ok(named(compounds.at(-1)!), `${where}\nends in an element with no class, id or attribute after a :has(), so every such element is restyled whenever any :has() is checked`)
+      const outer = pseudoArguments(pseudoArguments(compound, "has").rest, "not").rest
+      if (!outer.match(/:root|[.#]?[a-z][\w-]*/gi)?.some(name => containers.includes(name))) return
+      // `.chat[data-talking]:not(:has(...))` is only searched while the chat carries that mark.
+      if (marks.some(mark => compound.split(":")[0].includes(mark))) return
+      assert.ok(subject, `${where}\nputs :has() on a page container that is not the element being styled, so every check searches the page for what to restyle`)
+      for (const argument of pseudoArguments(compound, "has").found.flatMap(list => splitTop(list, ","))) assert.match(argument, /^[>+~]/, `${where}\nsearches everything inside a page container; start the :has() argument with >, + or ~`)
+    })
+  }
+  assert.ok(checked, "finds the :has() rules to check")
 })
 
 /** Every block of declarations in the app's stylesheets, with its full selector (nesting written out). Strings are blanked. */
@@ -141,4 +262,14 @@ test("pseudo-elements carry what the reset for every element no longer gives the
     .flatMap(rule => rule.selectors.filter(selector => pseudoElement.test(selector)).map(selector => selector.split(/[\s>+~]/).at(-1)!))
   assert.ok(moving.includes(".talk-orb::before"), "finds the moving highlights of the Talk orb")
   for (const selector of moving) assert.ok(still?.selectors.includes(selector), `reduced motion stops ${selector}`)
+})
+
+// Regression for the details card: giving the workspace its position only while the card is open made every tap on
+// the card's button rework the paint of the whole conversation.
+test("opening the details card does not change how the workspace itself is positioned", () => {
+  const details = readFileSync(new URL("../src/components/details.css", import.meta.url), "utf8")
+  assert.match(details, /^\.workspace \{ position: relative; \}$/m, "the workspace is always positioned")
+  for (const css of [details, readFileSync(new URL("../src/mobile.css", import.meta.url), "utf8")]) {
+    for (const [, body] of css.matchAll(/\.workspace\.details-open \{([^}]*)\}/g)) assert.doesNotMatch(body, /\bposition:/)
+  }
 })
