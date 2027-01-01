@@ -157,7 +157,7 @@ it("recovers a dead writer's lock and only the last committed transaction", asyn
 it("classifies every MemoryStore field as durable data or runtime coordination", () => {
   const store = new MemoryStore()
   // A slice keeps its own data, and `detached` holds the saved fields of slices not yet asked for. Both are saved.
-  const runtime = new Set(["grantUpdates", "admissions", "sessionUpdates", "sessionListListeners", "webhookStarts", "directoryUpdates", "settingUpdates", "slices", "detached", "missedSessionDeletes"])
+  const runtime = new Set(["grantUpdates", "admissions", "sessionUpdates", "sessionListListeners", "webhookStarts", "directoryUpdates", "settingUpdates", "slices", "detached"])
   assert.deepEqual(Object.keys(store).filter(key => !runtime.has(key)).sort(), Object.keys(store.snapshot()).sort())
 })
 
@@ -269,29 +269,8 @@ it("tells a session-scoped slice when a session is deleted, even one nothing has
 
   const damaged = new MemoryStore()
   damaged.restore({ ...structuredClone(store.snapshot()), testMarks: [] })
-  const warn = t.mock.method(console, "warn", () => {})
-  assert.equal(await damaged.deleteSession("other"), true, "a slice that cannot load does not stop the session being deleted")
-  assert.equal(warn.mock.callCount(), 1)
-  assert.equal(await damaged.sessionExists("other"), false)
-
-  let unloadable = true
-  t.after(() => { unloadable = false })
-  const late = defineStoreSlice<Marks>({ ...marksSlice, id: "test-late-marks", memory: () => {
-    if (unloadable) throw new Error("not yet")
-    let testLateMarks = new Set<string>()
-    return {
-      snapshot: () => ({ testLateMarks }),
-      restore: snapshot => { testLateMarks = snapshot.testLateMarks as Set<string> },
-      sessionDeleted: sessionId => { testLateMarks.delete(sessionId) },
-      mark: async sessionId => { testLateMarks.add(sessionId) },
-      marked: async () => [...testLateMarks],
-    }
-  } })
-  const waiting = new MemoryStore()
-  waiting.restore({ ...structuredClone(store.snapshot()), testLateMarks: new Set(["other", "kept"]) })
-  await waiting.deleteSession("other")
-  unloadable = false
-  assert.deepEqual(await waiting.slice(late).marked(), ["kept"], "a slice that loads later is told then about the sessions it missed")
+  await assert.rejects(damaged.deleteSession("other"), /Invalid local store set/, "a slice that cannot load fails the delete")
+  assert.equal(await damaged.sessionExists("other"), true, "with nothing changed")
 
   refuseMarks = true
   t.after(() => { refuseMarks = false })
