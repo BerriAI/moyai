@@ -250,6 +250,19 @@ describe("review regressions, second round", () => {
     assert.deepEqual(rules("Dockerfile", `ARG IMG=x\nFROM \${IMG:+node${D}}`), [])
   })
 
+  it("resolves a commit default that names another variable", () => {
+    const script = [
+      `DEFAULT_COMMIT="${SHA}"`,
+      'COMMIT="${COMMIT:-$DEFAULT_COMMIT}"',
+      "",
+      'curl -fsSL -o a.tgz "https://github.com/o/r/archive/$COMMIT.tar.gz"',
+      "sha256sum -c a.tgz.sha256",
+      "tar -xzf a.tgz",
+    ].join("\n")
+    assert.deepEqual(rules("scripts/x.sh", script), [])
+    assert.deepEqual(rules("scripts/x.sh", script.replace(SHA, "v1.2.3")), ["4:mutable-download"])
+  })
+
   it("keeps a pinned global ARG default after a bare redeclaration inside a stage", () => {
     const text = [`ARG BASE=node${D}`, "FROM ${BASE} AS one", "ARG BASE", "RUN true", "FROM ${BASE} AS two"].join("\n")
     assert.deepEqual(rules("Dockerfile", text), [])

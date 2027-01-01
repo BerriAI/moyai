@@ -334,7 +334,11 @@ export function checkShellScript(file, text) {
   for (const unit of paragraphs(text)) {
     checkRemoteExec(unit, add)
     for (const m of unit.text.matchAll(ARCHIVE_URL)) {
-      const url = m[0].replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (all, name) => vars.get(name) ?? all)
+      // A default may itself name another variable (`${COMMIT:-$DEFAULT_COMMIT}`), so expand a few levels.
+      let url = m[0]
+      for (let depth = 0; depth < 4 && url.includes("$"); depth++) {
+        url = url.replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (all, name) => vars.get(name) ?? all)
+      }
       if (!/(?:^|[^0-9a-f])[0-9a-f]{40}(?![0-9a-f])/.test(url)) {
         add(lineOf(unit, m.index), "mutable-download", "archive download uses a mutable tag or branch; reference a 40-hex commit SHA")
       } else if (!CHECKSUM.test(unit.text.slice(m.index))) {
