@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { GatewaySettings } from "./settings.js"
@@ -158,7 +159,7 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
   ) {}
 
   async fetchSpend(params: GatewaySpendParams & { refresh?: boolean }): Promise<GatewaySpendResult> {
-    const gateway = await this.gatewayIdentity()
+    const gateway = await this.gatewayIdentity(params.userId)
     // Without a known gateway, or with request tags turned off, there is nothing safe to cache; read through.
     if (gateway === null) return this.loadSpend(params)
     if (!(await this.effectiveOptions()).gatewayRequestTagsEnabled) {
@@ -207,12 +208,19 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
   }
 
   /** Changes whenever the configured gateway or its saved credential changes, so cached spend is never reused across gateways. */
-  private async gatewayIdentity(): Promise<string | null> {
+  private async gatewayIdentity(userId?: string): Promise<string | null> {
+    // A replaced token keeps the connection revision, so the credential itself is part of the identity.
+    const fingerprint = (secret: string | undefined) => secret ? createHash("sha256").update(secret).digest("hex").slice(0, 16) : ""
     if (this.settings) {
       const connection = await this.settings.current().catch(() => null)
-      return connection ? `${connection.url}#${connection.revision ?? ""}` : null
+      if (!connection) return null
+      const personal = userId && connection.method === "personal-key"
+        ? await this.settings.personal(userId, connection).catch(() => null)
+        : null
+      return [connection.url, connection.revision ?? "", fingerprint(connection.token), personal ? fingerprint(personal.token) : ""].join("#")
     }
-    return this.config.litellmApiBase.trim() || null
+    const base = this.config.litellmApiBase.trim()
+    return base ? `${base}#${fingerprint(this.config.litellmApiKey)}` : null
   }
 
   private async loadSpend(params: GatewaySpendParams): Promise<GatewaySpendResult> {

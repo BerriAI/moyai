@@ -142,8 +142,13 @@ function sessionSizeBucket(spendUsd: number): UsageSessionSizeBucket {
   return "xl"
 }
 
+/** GitHub repositories are owner/name. GitLab ones carry their host: host/group/project. */
 function pullRequestUrl(pr: SessionPullRequest): string {
-  return `https://github.com/${pr.repository}/pull/${pr.prNumber}`
+  const segments = pr.repository.split("/")
+  const path = segments.map(encodeURIComponent).join("/")
+  return segments.length === 2
+    ? `https://github.com/${path}/pull/${pr.prNumber}`
+    : `https://${path}/-/merge_requests/${pr.prNumber}`
 }
 
 function toAnalyticsPullRequest(pr: SessionPullRequest): UsageAnalyticsPullRequest {
@@ -178,24 +183,30 @@ export class UsageAnalyticsService {
     private readonly now: () => Date = () => new Date(),
   ) {}
 
-  async getUsage(user: AuthUser, query: UsageAnalyticsQuery): Promise<UsageAnalyticsResponse> {
+  /** `acting` is an agent calling as the user. It never sees incognito sessions, as on the session routes. */
+  async getUsage(user: AuthUser, query: UsageAnalyticsQuery, acting = false): Promise<UsageAnalyticsResponse> {
     const canViewAll = can(user, "usage.view-all")
     const effectiveScope: UsageAnalyticsScope = canViewAll && query.scope === "all" ? "all" : "mine"
     const timeZone = resolveTimeZone(query.timeZone)
     const now = this.now()
     const window = buildDateWindow(query.days, now, timeZone)
-    // LiteLLM rolls spend up by UTC day. When UTC is already past the viewer's today, fetch that
-    // UTC day too and count it toward the viewer's today so in-progress spend isn't dropped.
+    // LiteLLM rolls spend up by UTC day and gives no finer grain, so a UTC day counts as the viewer's
+    // same-named day: spend within a zone offset of midnight lands one day off, at the range edges too.
+    // When UTC is already past the viewer's today, fetch that UTC day too and count it toward the
+    // viewer's today so in-progress spend isn't dropped.
     const utcToday = now.toISOString().slice(0, 10)
     const spendEndDate = utcToday > window.endDate ? utcToday : window.endDate
     const spendDateKey = (date: string) => (date > window.endDate ? window.endDate : date)
 
-    const [allScopedSessions, directoryUsers, teamAliases] = await Promise.all([
+    const [listedSessions, directoryUsers, teamAliases] = await Promise.all([
       this.store.listSessions(effectiveScope === "mine" ? user.id : undefined),
       canViewAll ? this.store.listUsers() : Promise.resolve<DirectoryUser[]>([]),
       readTeamAliases(this.store),
     ])
 
+    // Incognito sessions stay private to their owner. Their spend still counts in the untagged workspace total.
+    const allScopedSessions = listedSessions
+      .filter(session => !session.incognito || (!acting && session.userId === user.id))
     const filters = this.collectFilters(allScopedSessions, teamAliases)
     const sessionsById = new Map(allScopedSessions.map(session => [session.id, session]))
     const filteredSessions = allScopedSessions.filter(session => {
@@ -227,18 +238,7 @@ export class UsageAnalyticsService {
       return day >= window.previousStartDate && day <= window.previousEndDate
     })
 
-    const currentSessionIds = currentSessions.map(session => session.id)
-    const [pullRequests, runCounts] = await Promise.all([
-      this.store.listSessionPullRequests(currentSessionIds),
-      this.store.countRunsBySession(currentSessionIds),
-    ])
-
-    const prsBySession = new Map<string, SessionPullRequest[]>()
-    for (const pr of pullRequests) {
-      const bucket = prsBySession.get(pr.sessionId)
-      if (bucket) bucket.push(pr)
-      else prsBySession.set(pr.sessionId, [pr])
-    }
+    const currentSessionIds = new Set(currentSessions.map(session => session.id))
 
     const usersById = new Map<string, DirectoryUser>()
     // Single sign-on sessions are owned by a team-scoped sign-in ID, which the directory row lists in grantIds.
@@ -333,7 +333,25 @@ export class UsageAnalyticsService {
       addModelSpend(row.model, row.provider, row.spendUsd, row.totalTokens)
     }
 
-    const sessionRows: UsageAnalyticsSessionRow[] = currentSessions
+    // Older sessions that spent in the range get a row too, so user, harness and CSV costs add up to the total.
+    const rowSessions = filteredSessions.filter(session => currentSessionIds.has(session.id) || sessionSpend.has(session.id))
+    const rowSessionIds = rowSessions.map(session => session.id)
+    const [pullRequests, runCounts] = await Promise.all([
+      this.store.listSessionPullRequests(rowSessionIds),
+      this.store.countRunsBySession(rowSessionIds),
+    ])
+
+    // A pull request belongs to every session that published it, not only the latest one.
+    const prsBySession = new Map<string, SessionPullRequest[]>()
+    for (const pr of pullRequests) {
+      for (const sessionId of new Set([pr.sessionId, ...(pr.sessionIds ?? [])])) {
+        const bucket = prsBySession.get(sessionId)
+        if (bucket) bucket.push(pr)
+        else prsBySession.set(sessionId, [pr])
+      }
+    }
+
+    const sessionRows: UsageAnalyticsSessionRow[] = rowSessions
       .map(session => {
         const spend = sessionSpend.get(session.id)
         const prs = (prsBySession.get(session.id) ?? []).map(toAnalyticsPullRequest)
@@ -366,6 +384,8 @@ export class UsageAnalyticsService {
           prs,
           createdAt: session.createdAt,
           lastActiveAt: session.lastActiveAt,
+          createdInRange: currentSessionIds.has(session.id),
+          canOpen: session.userId === user.id,
         }
       })
       .sort((a, b) => b.spendUsd - a.spendUsd || b.createdAt.localeCompare(a.createdAt))
@@ -426,14 +446,21 @@ export class UsageAnalyticsService {
       }
     }
 
+    // Overall totals count a pull request once, even when several sessions published it.
+    const countedPrs = new Set<string>()
     for (const row of sessionRows) {
+      // An older session adds its spend in the range, but not to session or pull request counts.
+      const created = row.createdInRange
+      const rowPrs = created ? row.prs : []
       activeUsers.add(row.userId)
-      if (row.origin === "automation") automatedSessionsCount++
-      else if (row.origin === "bot") botSessionsCount++
-      else manualSessionsCount++
+      if (created) {
+        if (row.origin === "automation") automatedSessionsCount++
+        else if (row.origin === "bot") botSessionsCount++
+        else manualSessionsCount++
+      }
 
       const dayKey = createdDayBySession.get(row.id) ?? dateKeyInZone(row.createdAt, timeZone)
-      const dayPoint = dailyMap.get(dayKey)
+      const dayPoint = created ? dailyMap.get(dayKey) : undefined
       if (dayPoint) {
         dayPoint.sessionsCount++
         if (row.origin === "automation") dayPoint.automatedSessionsCount++
@@ -441,13 +468,16 @@ export class UsageAnalyticsService {
         else dayPoint.manualSessionsCount++
       }
 
-      if (row.prs.length > 0) sessionsWithPrCount++
+      if (rowPrs.length > 0) sessionsWithPrCount++
       let rowMerged = 0
-      for (const pr of row.prs) {
+      for (const pr of rowPrs) {
+        if (pr.status === "merged") rowMerged++
+        const key = `${pr.repository.toLowerCase()}#${pr.prNumber}`
+        if (countedPrs.has(key)) continue
+        countedPrs.add(key)
         prsCreatedCount++
         if (pr.status === "merged") {
           prsMergedCount++
-          rowMerged++
         } else if (pr.status === "clean") {
           prsCleanCount++
         } else if (pr.status === "closed") {
@@ -462,8 +492,8 @@ export class UsageAnalyticsService {
       }
 
       const featureRow = featureAgg.get(row.feature)!
-      featureRow.sessionsCount++
-      featureRow.prsCreatedCount += row.prs.length
+      if (created) featureRow.sessionsCount++
+      featureRow.prsCreatedCount += rowPrs.length
       featureRow.prsMergedCount += rowMerged
 
       const existingUser = userAgg.get(row.userId) ?? {
@@ -484,12 +514,12 @@ export class UsageAnalyticsService {
         sessionsBySize: emptySizeCounts(),
         mergedPrSessionsBySize: emptySizeCounts(),
       }
-      existingUser.sessionsCount++
-      existingUser.prsCreatedCount += row.prs.length
+      if (created) existingUser.sessionsCount++
+      existingUser.prsCreatedCount += rowPrs.length
       existingUser.prsMergedCount += rowMerged
       existingUser.spendUsd += row.spendUsd
       existingUser.totalTokens += row.totalTokens
-      existingUser.sessionsBySize[row.sizeBucket]++
+      if (created) existingUser.sessionsBySize[row.sizeBucket]++
       if (rowMerged > 0) existingUser.mergedPrSessionsBySize[row.sizeBucket]++
       userAgg.set(row.userId, existingUser)
 
@@ -503,11 +533,11 @@ export class UsageAnalyticsService {
         prsMergedCount: 0,
         costPerPrUsd: null,
       }
-      existingHarness.sessionsCount++
+      if (created) existingHarness.sessionsCount++
       existingHarness.runsCount += row.runsCount
       existingHarness.spendUsd += row.spendUsd
       existingHarness.totalTokens += row.totalTokens
-      existingHarness.prsCreatedCount += row.prs.length
+      existingHarness.prsCreatedCount += rowPrs.length
       existingHarness.prsMergedCount += rowMerged
       harnessAgg.set(row.harnessId, existingHarness)
 

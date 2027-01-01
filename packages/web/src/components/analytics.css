@@ -625,6 +625,17 @@
   display: block;
 }
 
+.an-session-title {
+  color: var(--ui-foreground);
+  font-weight: 500;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  display: block;
+}
+
 .an-session-link:hover {
   text-decoration: underline;
 }
