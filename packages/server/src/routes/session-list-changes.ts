@@ -13,31 +13,31 @@ export interface SessionListFrame {
   refetch?: true
 }
 
-/** Hashes each session's text and names the list by its content: the same sessions, folders and joined sessions
-    give the same stamp in any order. */
-function hashList(sessions: Iterable<[id: string, text: string]>, folders: string, shared: string) {
-  const hashes = new Map<string, string>()
-  const all = Buffer.alloc(32)
-  for (const [id, text] of sessions) {
-    const hash = createHash("sha256").update(text).digest()
-    for (let i = 0; i < 32; i++) all[i] ^= hash[i]
-    hashes.set(id, hash.toString("base64"))
-  }
-  return { hashes, stamp: createHash("sha256").update(all).update(folders).update("\n").update(shared).digest("base64") }
-}
+// A stamp names a list by its content: the viewer's own sessions as the list writes them out, then the folders
+// and what the list says about the sessions they joined.
+const stamped = (own: ReturnType<typeof createHash>, folders: string, shared: string) =>
+  own.update("\n").update(folders).update("\n").update(shared).digest("base64")
 
-/** The text of a whole list response. `stamp` names the viewer's own sessions as their stream does, so a page that
-    just read the list can tell it is the one its stream starts from. Each session is written out once, for the
+/** The bytes of a whole list response. `stamp` names the viewer's own sessions as their stream does, so a page that
+    just read the list can tell it is the one its stream starts from. Their sessions are written out once, for the
     response and for the stamp: a list can hold thousands. Without `shared` the response carries no stamp. */
 export function sessionListBody(
   list: { folders: SessionFolder[]; sessions: Session[]; sharedPending?: string[] }, viewerId: string, shared: string | undefined,
 ) {
+  // The viewer's own sessions lead the list. A list in any other order goes out whole and unnamed.
+  const joinedFrom = list.sessions.findIndex(session => session.userId !== viewerId)
+  const ownCount = joinedFrom < 0 ? list.sessions.length : joinedFrom
+  if (shared === undefined || list.sessions.slice(ownCount).some(session => session.userId === viewerId)) return Buffer.from(JSON.stringify(list))
   const folders = JSON.stringify(list.folders)
-  const texts = list.sessions.map(session => JSON.stringify(session))
-  const own = list.sessions.flatMap((session, index): [string, string][] => session.userId === viewerId ? [[session.id, texts[index]]] : [])
-  return `{"folders":${folders},"sessions":[${texts.join(",")}]`
-    + (shared === undefined ? "" : `,"stamp":${JSON.stringify(hashList(own, folders, shared).stamp)}`)
-    + (list.sharedPending ? `,"sharedPending":${JSON.stringify(list.sharedPending)}` : "") + "}"
+  const own = Buffer.from(JSON.stringify(ownCount === list.sessions.length ? list.sessions : list.sessions.slice(0, ownCount)))
+  const joined = ownCount === list.sessions.length ? undefined : Buffer.from(JSON.stringify(list.sessions.slice(ownCount)))
+  const stamp = stamped(createHash("sha256").update(own), folders, shared)
+  return Buffer.concat([
+    Buffer.from(`{"folders":${folders},"sessions":`),
+    // Two arrays written out apart become one: "[a,b" then "," then "c]".
+    ...(!joined ? [own] : ownCount ? [own.subarray(0, -1), Buffer.from(","), joined.subarray(1)] : [joined]),
+    Buffer.from(`,"stamp":${JSON.stringify(stamp)}${list.sharedPending ? `,"sharedPending":${JSON.stringify(list.sharedPending)}` : ""}}`),
+  ])
 }
 
 /** Follows what one connection has been sent, so each message carries what changed and not the whole list.
@@ -49,7 +49,15 @@ export function sessionListChanges() {
   let sentShared = ""
   return (sessions: Session[], details: SessionListDetails): SessionListFrame | null => {
     const folders = JSON.stringify(details.folders)
-    const { hashes: next, stamp } = hashList(sessions.map(session => [session.id, JSON.stringify(session)]), folders, details.shared)
+    const next = new Map<string, string>()
+    // Fed the same bytes a list response writes for these sessions, so both name the list alike.
+    const list = createHash("sha256").update("[")
+    for (const session of sessions) {
+      const text = JSON.stringify(session)
+      list.update(next.size ? "," : "").update(text)
+      next.set(session.id, createHash("sha256").update(text).digest("base64"))
+    }
+    const stamp = stamped(list.update("]"), folders, details.shared)
     const changed = sessions.filter(session => sent?.get(session.id) !== next.get(session.id))
     const removed = sent ? [...sent.keys()].filter(id => !next.has(id)) : []
     const first = !sent

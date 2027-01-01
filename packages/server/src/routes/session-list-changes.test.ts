@@ -7,7 +7,7 @@ const session = (id: string, more: Partial<Session> = {}) => ({ id, title: id, u
 const details = (more: { folders?: { id: string; name: string }[]; shared?: string } = {}) => ({ folders: [], shared: "[]", ...more })
 // The stamp a list response carries for the same content.
 const sessionListStamp = (sessions: Session[], { folders, shared }: ReturnType<typeof details>) =>
-  (JSON.parse(sessionListBody({ folders, sessions }, "me", shared)) as { stamp: string }).stamp
+  (JSON.parse(sessionListBody({ folders, sessions }, "me", shared).toString()) as { stamp: string }).stamp
 
 test("a connection is told what changed, not the whole list again", () => {
   const changes = sessionListChanges()
@@ -16,7 +16,7 @@ test("a connection is told what changed, not the whole list again", () => {
   const first = changes([a, b, c], details())
   // The viewer's list may predate the connection, so the first message only names the list it starts from.
   assert.deepEqual(first, { sessions: [], removed: [], stamp: first?.stamp, refetch: true })
-  assert.equal(first?.stamp, sessionListStamp([c, a, b], details()), "a list response with the same content has the same stamp, in any order")
+  assert.equal(first?.stamp, sessionListStamp([a, b, c], details()), "a list response with the same content has the same stamp")
 
   assert.equal(changes([a, b, c], details()), null, "nothing changed, so nothing is sent")
 
@@ -26,7 +26,7 @@ test("a connection is told what changed, not the whole list again", () => {
   assert.deepEqual(second?.removed, [])
   assert.equal(second?.refetch, undefined)
   assert.equal(second?.folders, undefined)
-  assert.equal(second?.stamp, sessionListStamp([a, running, c], details()))
+  assert.equal(second?.stamp, sessionListStamp([running, a, c], details()))
   assert.notEqual(second?.stamp, first?.stamp)
 
   const created = session("d")
@@ -63,15 +63,26 @@ test("each connection follows its own list", () => {
 })
 
 test("a list response is the same JSON as before, with the stamp of the viewer's own sessions", () => {
-  const mine = session("a", { title: 'Quote " and \\ and \n newline' }), theirs = session("b", { userId: "ada", sharedBy: "Ada" } as Partial<Session>)
+  const mine = session("a", { title: 'Quote " and \\ and \n newline, é and …' }), also = session("c")
+  const theirs = session("b", { userId: "ada", sharedBy: "Ada" } as Partial<Session>), other = session("d", { userId: "bo" })
   const folders = [{ id: "f1", name: "Billing" }]
-  const body = sessionListBody({ folders, sessions: [mine, theirs], sharedPending: ["c"] }, "me", "[]")
-  const { stamp, ...rest } = JSON.parse(body) as { stamp: string }
-  assert.deepEqual(rest, { folders, sessions: [mine, theirs], sharedPending: ["c"] })
+  const parsed = (sessions: Session[], shared?: string, sharedPending?: string[]) => {
+    const list = { folders, sessions, ...(sharedPending && { sharedPending }) }
+    const { stamp, ...rest } = JSON.parse(sessionListBody(list, "me", shared).toString()) as { stamp?: string }
+    assert.deepEqual(rest, list)
+    return stamp
+  }
   // A joined session is not part of the stamp: the viewer's stream never sends it.
-  assert.equal(stamp, sessionListStamp([mine], details({ folders })))
-  assert.equal(sessionListChanges()([mine], details({ folders }))?.stamp, stamp)
+  const stamp = parsed([mine, also, theirs, other], "[]", ["e"])
+  assert.equal(stamp, parsed([mine, also], "[]"))
+  assert.equal(sessionListChanges()([mine, also], details({ folders }))?.stamp, stamp)
+  assert.notEqual(parsed([mine], "[]"), stamp)
+  assert.notEqual(parsed([mine, also], '[["b"]]'), stamp)
+  // Only joined sessions, or none at all: the viewer's own list is empty either way.
+  assert.equal(parsed([theirs], "[]"), parsed([], "[]"))
+  assert.equal(sessionListChanges()([], details({ folders }))?.stamp, parsed([], "[]"))
 
-  // Without the joined sessions' key the list still goes out, unnamed.
-  assert.deepEqual(JSON.parse(sessionListBody({ folders: [], sessions: [mine] }, "me", undefined)), { folders: [], sessions: [mine] })
+  // Without the joined sessions' key, or in an order the stream would not name, the list still goes out, unnamed.
+  assert.equal(parsed([mine], undefined), undefined)
+  assert.equal(parsed([theirs, mine], "[]"), undefined)
 })
