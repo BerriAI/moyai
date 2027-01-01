@@ -13,7 +13,7 @@ import { TaskNotice, taskDuration } from "./TaskNotice"
 import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
 import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
-import { hasOtherSpeakers, stoppedReplies, transcriptRows, type HeadingRow, type TranscriptRow, type WorkRow } from "./transcriptRows"
+import { firstKeptRow, hasOtherSpeakers, stoppedReplies, transcriptRows, type HeadingRow, type TranscriptRow, type WorkRow } from "./transcriptRows"
 import { BotAvatar } from "./BotAvatar"
 import { ErrorNotice } from "./ManagementUI"
 import mark from "../assets/moyai-mark-184.png"
@@ -373,10 +373,12 @@ interface TranscriptProps {
   openArtifact?: string
   onOpenArtifact: (id: string) => void
   bot?: Bot
+  /** Everything loaded so far is on screen. Earlier history is only read after that. */
+  onDrawn?: () => void
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, yoloAllowed = true }: TranscriptProps) {
-  const { items, lastUserMessageId } = timeline
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, onDrawn, yoloAllowed = true }: TranscriptProps) {
+  const { items, lastUserMessageId, latestSeq } = timeline
   const shared = Boolean(session.sharedBy) || hasOtherSpeakers(items)
   // Other people in the chat already get names of their own.
   const headings = session.isBotChat === true && !shared
@@ -396,11 +398,11 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // arrives as one block.
   const before = React.useRef<{ rows: number; shown: TranscriptRow[] }>({ rows: rows.length, shown: [] })
   let held = false
-  if (rows.length - before.current.rows > EARLIER_ROWS) {
-    const drawn = new Set(before.current.shown.map(rowKey))
-    const kept = rows.findIndex(row => drawn.has(rowKey(row)))
+  if (rows.length > before.current.rows) {
+    const kept = firstKeptRow(before.current.shown, rows, rowKey)
     const above = kept < 0 ? Math.max(0, rows.length - LATEST_ROWS) : kept
-    held = above > start + EARLIER_ROWS
+    // Even one row is held back: a step is what keeps the place of a reader who scrolled up.
+    held = above > start
     if (held) start = above
   }
   // Pages next to each other share one grid, so the drawn part never starts inside such a run: a grid that
@@ -411,10 +413,18 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     before.current = { rows: rows.length, shown }
     if (held) setSkipped(start)
   })
+  // Reading earlier history competes with drawing what is already here, so it is asked for only once that is done.
+  // What counts is where this draw started: rows held back can still all be drawn, when a run of pages reaches the top.
+  const drawnAll = React.useRef(onDrawn)
+  React.useLayoutEffect(() => { drawnAll.current = onDrawn })
+  React.useEffect(() => {
+    if (!start) drawnAll.current?.()
+  }, [start, rows])
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
   const previousUserMessageId = React.useRef<string | undefined>(undefined)
+  const shownThrough = React.useRef(0)
   const [showJump, setShowJump] = React.useState(false)
   const pending = approvals.filter(a => a.status === "pending")
   const [artifactCache] = React.useState<ArtifactCache>(() => new Map())
@@ -518,10 +528,14 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   }, [skipped])
 
   React.useLayoutEffect(() => {
-    const sent = lastUserMessageId && lastUserMessageId !== previousUserMessageId.current
+    const changed = lastUserMessageId && lastUserMessageId !== previousUserMessageId.current
+    // Earlier history can hold the reader's last message when the part loaded first had none. Only a message
+    // newer than everything shown before was just sent.
+    const sent = changed && items.some(item => item.kind === "message" && item.event.id === lastUserMessageId && item.event.seq > shownThrough.current)
     previousUserMessageId.current = lastUserMessageId
+    shownThrough.current = latestSeq
     if (follow.current || sent) jump()
-  }, [items, lastUserMessageId, approvals, running, skipped])
+  }, [items, lastUserMessageId, latestSeq, approvals, running, skipped])
 
   // The place is marked once and kept while history arrives. Marking it again after every step would add each
   // step's rounding to the last, and the line being read would creep.
