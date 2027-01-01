@@ -83,6 +83,7 @@ describe("PluginHost loadAll", () => {
       "throws-in-setup": "export default api => { api.say('early'); throw new Error('boom in setup') }\n",
       "rejects-in-setup": "export default async api => { api.say('early'); throw new Error('async boom') }\n",
       "never-finishes": "export default api => { api.say('early'); return new Promise(() => {}) }\n",
+      "stalls-on-import": "await new Promise(() => {})\nexport default api => api.say('late')\n",
       "no-setup": "export const setup = () => {}\n",
       "syntax-error": "export default function (\n",
     }
@@ -103,6 +104,7 @@ describe("PluginHost loadAll", () => {
     assert.match(byId["throws-in-setup"]!.error!, /boom in setup/)
     assert.match(byId["rejects-in-setup"]!.error!, /async boom/)
     assert.match(byId["never-finishes"]!.error!, /did not finish within 100 ms/)
+    assert.match(byId["stalls-on-import"]!.error!, /did not finish within 100 ms/)
     assert.match(byId["no-setup"]!.error!, /must default-export a setup function/)
     assert.ok(byId["syntax-error"]!.error)
     assert.match(byId["repo-gone"]!.error!, /Failed to fetch plugin repo/)

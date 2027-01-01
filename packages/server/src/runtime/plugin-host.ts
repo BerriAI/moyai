@@ -29,6 +29,11 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** One repository can be written with or without a trailing slash or `.git`. */
+function repoKey(repoUrl: string): string {
+  return repoUrl.replace(/\/+$/, "").replace(/\.git$/, "")
+}
+
 const InstalledPluginsSchema = z.object({ plugins: z.array(InstalledMoyaiPluginSchema) })
 
 export interface PluginHostOptions {
@@ -92,7 +97,7 @@ export class PluginHost {
       const plugins = await this.read(tx)
       const index = plugins.findIndex(plugin => plugin.id === loaded.manifest.id)
       const existing = index >= 0 ? plugins[index] : undefined
-      if (existing && existing.repoUrl !== loaded.repoUrl) {
+      if (existing && repoKey(existing.repoUrl) !== repoKey(loaded.repoUrl)) {
         throw Object.assign(
           new Error(`Plugin '${existing.id}' is already installed from ${existing.repoUrl}. Remove it before installing another plugin with the same ID.`),
           { statusCode: 409 },
@@ -105,7 +110,8 @@ export class PluginHost {
         description: loaded.manifest.description,
         version: loaded.manifest.version,
         sdk: loaded.manifest.sdk,
-        repoUrl: loaded.repoUrl,
+        // A reinstall keeps the spelling the plugin was first installed with.
+        repoUrl: existing?.repoUrl ?? loaded.repoUrl,
         gitRef: loaded.gitRef,
         subpath: loaded.subpath,
         commitSha: loaded.commitSha,
@@ -120,13 +126,15 @@ export class PluginHost {
     })
   }
 
-  async remove(id: string): Promise<boolean> {
+  /** Removes the plugin and returns its record, or null when it was not installed. */
+  async remove(id: string): Promise<InstalledMoyaiPlugin | null> {
     return this.store.withSettingLock(MOYAI_PLUGINS_SETTING_KEY, async tx => {
       const plugins = await this.read(tx)
-      const remaining = plugins.filter(plugin => plugin.id !== id)
-      if (remaining.length === plugins.length) return false
+      const removed = plugins.find(plugin => plugin.id === id)
+      if (!removed) return null
+      const remaining = plugins.filter(plugin => plugin !== removed)
       await tx.putSetting(MOYAI_PLUGINS_SETTING_KEY, remaining.length > 0 ? { plugins: remaining } : null)
-      return true
+      return removed
     })
   }
 
@@ -181,18 +189,22 @@ export class PluginHost {
       throw new Error(`moyai-plugin.yaml has id '${loaded.manifest.id}', not '${plugin.id}'.`)
     }
     this.requireSdk(loaded)
-    const module = await import(pathToFileURL(loaded.entryPath!).href) as { default?: unknown }
-    const setup = module.default
-    if (typeof setup !== "function") {
-      throw new Error(`${loaded.manifest.entry} must default-export a setup function.`)
-    }
     const scope = this.apiFor(plugin)
+    // One deadline covers the import and the setup call: an entry that waits forever at module scope is skipped too.
+    const start = async (): Promise<void> => {
+      const module = await import(pathToFileURL(loaded.entryPath!).href) as { default?: unknown }
+      const setup = module.default
+      if (typeof setup !== "function") {
+        throw new Error(`${loaded.manifest.entry} must default-export a setup function.`)
+      }
+      await (setup as (api: unknown) => unknown)(scope.api)
+    }
     let timer: NodeJS.Timeout | undefined
     try {
       await Promise.race([
-        Promise.resolve().then(() => (setup as (api: unknown) => unknown)(scope.api)),
+        start(),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Setup did not finish within ${this.setupTimeoutMs} ms.`)), this.setupTimeoutMs)
+          timer = setTimeout(() => reject(new Error(`Import and setup did not finish within ${this.setupTimeoutMs} ms.`)), this.setupTimeoutMs)
         }),
       ])
     } finally {
