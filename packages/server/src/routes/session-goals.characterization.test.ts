@@ -11,10 +11,12 @@ import {
 // goal is only ever read back through goal_status, the session page, the
 // session list and the goal's pending check, never through the store's goal
 // methods, so a move between files or packages must leave every test green.
-// Time only moves where a test says so: checks are delivered and the watchdog
-// is run at a chosen instant through the fixture.
+// The clock stands still at START and only moves where a test says so: checks
+// are delivered and the watchdog is run at a chosen instant through the
+// fixture, so no assertion depends on how long a run takes.
 
 const DAY = 24 * 60 * 60 * 1000
+const START = Date.UTC(2026, 5, 15, 12)
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 
 const REMINDERS = {
@@ -38,6 +40,7 @@ const EVIDENCE = [
 ]
 
 async function fixture(t: TestContext) {
+  t.mock.timers.enable({ apis: ["Date"], now: START })
   const server = await testServer()
   t.after(server.close)
   const mcp = orchestrationMcp(server)
@@ -533,15 +536,18 @@ describe("session goals: budgets and the watchdog", () => {
     const f = await fixture(t)
     const { session, run } = await f.start()
     const created = await f.mcp.ok(run, "goal_create", { ...GOAL, maxHours: 1, intervalSeconds: 60 })
+    assert.equal(created.expiresAt, new Date(START + 60 * 60_000).toISOString())
     const reported = await f.mcp.ok(run, "goal_update", { status: "continue", note: "working" })
-    assert.deepEqual([reported.state, reported.expiresAt], ["active", created.expiresAt])
+    assert.deepEqual([reported.state, reported.expiresAt, reported.nextCheckAt], ["active", created.expiresAt, new Date(START + 60_000).toISOString()])
     await endTurn(f.server, run)
 
-    const [check] = await deliverDueWakes(f.server, session.id, new Date(Date.parse(reported.nextCheckAt) + 1000))
-    assert.ok(check.prompt.includes(`\n\nTime box: the owner asked for work until ${created.expiresAt}, 59 minutes from now. Criteria passing early does not end a time box.`), check.prompt)
+    // The time left is counted when the check is delivered, not when it was scheduled: here 61 seconds in.
+    t.mock.timers.setTime(START + 61_000)
+    const [check] = await deliverDueWakes(f.server, session.id, new Date())
+    assert.ok(check.prompt.includes(`\n\nTime box: the owner asked for work until ${created.expiresAt}, 58 minutes from now. Criteria passing early does not end a time box.`), check.prompt)
 
-    // Only the clock moves: the hour is up when this turn reports.
-    t.mock.timers.enable({ apis: ["Date"], now: Date.parse(created.expiresAt) })
+    // The hour is up when this turn reports.
+    t.mock.timers.setTime(Date.parse(created.expiresAt))
     const late = await f.mcp.ok(check.id, "goal_update", { status: "continue", note: "out of time" })
     assert.deepEqual([late.state, late.ticks, late.note, late.reminder], ["expired", 2, "out of time", REMINDERS.expired])
     assert.equal(await f.check(session.id), undefined)
