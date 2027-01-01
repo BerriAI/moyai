@@ -260,8 +260,9 @@ export class SessionDetailPrefetch<D> {
     })
   }
 
-  cancel(id: string) {
-    if (this.pending?.id === id) this.drop(true)
+  /** Stops the request made for this session, or whichever one is out when no session is named. */
+  cancel(id?: string) {
+    if (id === undefined || this.pending?.id === id) this.drop(true)
   }
 
   /** Hands over the request made for this session, once. From here it is the caller's and is never aborted. */
@@ -291,6 +292,18 @@ export function listedSessionToShow<S extends { id: string; botId?: string | nul
 ): S | undefined {
   const listed = sessions.find(session => session.id === id)
   return listed && !listed.botId && !listed.isBotChat && !listed.sharedBy ? listed : undefined
+}
+
+/**
+ * Whether the composer takes the answer's model: the list row shown first was
+ * behind the answer, and the person has not picked another model since.
+ */
+export function answerModelReplacesChoice(
+  shown: { id: string; modelId: string } | null,
+  answer: { id: string; modelId: string },
+  choice: { modelId: string },
+): boolean {
+  return shown?.id === answer.id && shown.modelId !== answer.modelId && choice.modelId === shown.modelId
 }
 
 /**

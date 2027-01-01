@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
 import {
-  appendSessionEvent, interruptedRunSettlement, listedSessionToShow, recordInterruptedRun, sessionAgrees, SessionDetailPrefetch, SessionTranscriptCache,
+  answerModelReplacesChoice, appendSessionEvent, interruptedRunSettlement, listedSessionToShow, recordInterruptedRun, sessionAgrees, SessionDetailPrefetch, SessionTranscriptCache,
   sessionStatusSettled, settleFinishedRun, settleSessionSnapshot, settleSessionStatus, transcriptCursor,
   type FinishedRunSettlement,
 } from "../src/sessionTranscript"
@@ -437,6 +437,12 @@ test("a press that becomes a scroll, or moves to another row, aborts its request
   assert.deepEqual(made.map(request => request.signal.aborted), [true, true, false])
   assert.equal(prefetch.take("a"), undefined)
   assert.ok(prefetch.take("b"))
+
+  // A press on a row that needs no request of its own names no session, and still ends the one left running.
+  prefetch.start("c")
+  prefetch.cancel()
+  assert.equal(made.at(-1)!.signal.aborted, true)
+  assert.equal(prefetch.take("c"), undefined)
   await tick()
 })
 
@@ -495,4 +501,13 @@ test("a list row agrees with an answer that says nothing new, and not with one t
   // Only what the answer states is compared, so a cleared field has to arrive as null, as the server sends it.
   assert.equal(sessionAgrees({ ...row, needsYou: "Pick one" }, { id: "a" }), true)
   assert.equal(sessionAgrees({ ...row, needsYou: "Pick one" }, { id: "a", needsYou: null }), false)
+})
+
+test("the answer's model replaces a list row's stale one, but never a model the person picked since", () => {
+  const row = { id: "a", modelId: "old" }
+  assert.equal(answerModelReplacesChoice(row, { id: "a", modelId: "new" }, { modelId: "old" }), true)
+  assert.equal(answerModelReplacesChoice(row, { id: "a", modelId: "new" }, { modelId: "picked" }), false)
+  assert.equal(answerModelReplacesChoice(row, { id: "a", modelId: "old" }, { modelId: "old" }), false)
+  assert.equal(answerModelReplacesChoice(row, { id: "b", modelId: "new" }, { modelId: "old" }), false)
+  assert.equal(answerModelReplacesChoice(null, { id: "a", modelId: "new" }, { modelId: "old" }), false)
 })

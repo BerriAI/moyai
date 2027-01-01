@@ -673,9 +673,11 @@ test("a row announces its session before the click: a mouse as it presses, a fin
     onDelete() {}, onTogglePin() {}, onAction() {}, onAcknowledge() {},
   }))))
   const row = container.querySelector<HTMLButtonElement>(".sidebar-session-link")!
+  let now = 1000
   const pointer = (type: string, pointerType: string, button = 0) => act(async () => {
     const event = new window.MouseEvent(type, { bubbles: true, button })
     Object.defineProperty(event, "pointerType", { value: pointerType })
+    Object.defineProperty(event, "timeStamp", { value: now })
     row.dispatchEvent(event)
   })
   // A mouse press is announced as it goes down, ahead of its click.
@@ -692,9 +694,16 @@ test("a row announces its session before the click: a mouse as it presses, a fin
   assert.deepEqual(calls, ["cancel:first"])
   calls.length = 0
   await pointer("pointerdown", "touch")
+  now += 80
   await pointer("pointerup", "touch")
   await act(async () => row.click())
   assert.deepEqual(calls, ["start:first", "open:first"])
+  // A finger that rested long enough to ask for the row's actions is not opening the session.
+  calls.length = 0
+  await pointer("pointerdown", "touch")
+  now += 460
+  await pointer("pointerup", "touch")
+  assert.deepEqual(calls, [])
 })
 
 test("phone rows say how long ago in a few characters", () => {

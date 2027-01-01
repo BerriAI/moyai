@@ -40,7 +40,7 @@ import {
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
-  listedSessionToShow, openCreatedSession, sessionAgrees, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionDetailPrefetch, SessionTranscriptCache, sessionStatusSettled,
+  answerModelReplacesChoice, listedSessionToShow, openCreatedSession, sessionAgrees, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionDetailPrefetch, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
@@ -278,15 +278,20 @@ function App({ account, onAccountChange }: {
   const sessionPress = React.useMemo(() => {
     const prefetch = new SessionDetailPrefetch((id: string, signal) => api.getSession(id, false, signal))
     return {
-      start: (id: string) => { if (id !== activeSessionIdRef.current && !transcriptCache.keep(id)) prefetch.start(id) },
+      // A press on a row that needs no full request still ends the one an earlier press left running.
+      start: (id: string) => id !== activeSessionIdRef.current && !transcriptCache.keep(id) ? prefetch.start(id) : prefetch.cancel(),
       cancel: (id: string) => prefetch.cancel(id),
       take: (id: string) => prefetch.take(id),
     }
   }, [transcriptCache])
   const sessionsRef = React.useRef(sessions)
   sessionsRef.current = sessions
-  // A session whose last load failed shows the error and Retry, not its kept transcript.
-  const failedSessionLoad = React.useRef<string | null>(null)
+  // Sessions whose last load failed show the error and Retry, not their kept transcript.
+  const failedSessionLoads = React.useRef(new Set<string>())
+  const activeSessionRef = React.useRef(activeSession)
+  activeSessionRef.current = activeSession
+  const sessionChoiceRef = React.useRef(sessionChoice)
+  sessionChoiceRef.current = sessionChoice
   const approvalTargetRef = React.useRef(approvalTarget)
   approvalTargetRef.current = approvalTarget
   const [sessionError, setSessionError] = React.useState("")
@@ -599,7 +604,7 @@ function App({ account, onAccountChange }: {
       cancelFrame: (handle) => cancelAnimationFrame(handle),
       onRemembered: () => {
         // A link to an approval waits for the answer, which is what lists the approval it points at.
-        const waits = failedSessionLoad.current === activeSessionId || approvalTargetRef.current?.sessionId === activeSessionId
+        const waits = failedSessionLoads.current.has(activeSessionId) || approvalTargetRef.current?.sessionId === activeSessionId
         const listed = waits ? undefined : listedSessionToShow(sessionsRef.current, activeSessionId)
         if (!listed) return false
         // The list's row shows the session at once. Runs and approvals are never kept, so they arrive with the request.
@@ -611,12 +616,15 @@ function App({ account, onAccountChange }: {
         return true
       },
       onLoaded: (detail) => {
-        if (failedSessionLoad.current === activeSessionId) failedSessionLoad.current = null
-        // The composer's model comes from the answer whenever the list row shown first was behind it.
+        failedSessionLoads.current.delete(activeSessionId)
+        // The composer's model comes from the answer when the list row shown first was behind it.
         const shown = shownFromList.current
-        if (shown?.id === detail.session.id && shown.modelId !== detail.session.modelId) initializedSessionSelection.current = null
+        if (answerModelReplacesChoice(shown, detail.session, sessionChoiceRef.current)) initializedSessionSelection.current = null
+        // A change made to the session while only its list row was shown may be newer than this answer, so a fresh one follows.
+        const edited = shown?.id === detail.session.id && activeSessionRef.current?.id === shown.id && activeSessionRef.current !== shown
         setSessionLoadError("")
         applySessionState(detail)
+        if (edited) void syncSession()
       },
       onMissingRuns: () => { void syncSession() },
       onTimeline: setTimeline,
@@ -676,7 +684,7 @@ function App({ account, onAccountChange }: {
           setSessionError(error.message)
           navigateSession(null, { replace: true, pendingSkill: pendingSkillRef.current })
         } else {
-          failedSessionLoad.current = activeSessionId
+          failedSessionLoads.current.add(activeSessionId)
           setActiveSession(current => current?.id === activeSessionId ? null : current)
           setSessionLoadError(error.message)
         }
