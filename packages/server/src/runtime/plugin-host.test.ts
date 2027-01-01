@@ -42,6 +42,14 @@ describe("PluginHost install list", () => {
       install({ "moyai-plugin.yaml": pluginManifest("future", { sdk: "^3.0.0" }), "index.mjs": GOOD_ENTRY }),
       (error: Error & { statusCode?: number }) => error.statusCode === 400 && /needs Moyai SDK \^3\.0\.0, but this server is 2\.0\.0/.test(error.message),
     )
+    // A SHA-256 repository gives a 64-character commit ID, which the loader could not fetch back at start.
+    const sha256 = new GitPluginLoader()
+    sha256.loadMoyaiPlugin = async input => ({ ...await new GitPluginLoader().loadMoyaiPlugin(input), commitSha: "a".repeat(64) })
+    const repo = makePluginRepo({ "moyai-plugin.yaml": pluginManifest("sha256"), "index.mjs": GOOD_ENTRY })
+    await assert.rejects(
+      new PluginHost(store, { ...ANY_SOURCE, loader: sha256 }).install({ repoUrl: repo.url }, "admin-1"),
+      (error: Error & { statusCode?: number }) => error.statusCode === 400 && /40-character/.test(error.message),
+    )
     assert.deepEqual(await host.list(), [])
     assert.equal(await store.getSetting(MOYAI_PLUGINS_SETTING_KEY), null)
   })

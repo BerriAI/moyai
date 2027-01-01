@@ -25,8 +25,13 @@ export interface MoyaiPluginApiScope {
   commit?: () => void | Promise<void>
 }
 
+// A plugin can throw anything, including a value that cannot be turned into text.
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  try {
+    return error instanceof Error ? error.message : String(error)
+  } catch {
+    return "The plugin threw a value that cannot be shown."
+  }
 }
 
 /** One repository can be written with or without a trailing slash or `.git`. */
@@ -93,6 +98,10 @@ export class PluginHost {
     }
     const loaded = await this.loader.loadMoyaiPlugin(input)
     this.requireSdk(loaded)
+    // The loader can only fetch a pin back by a 40-character commit ID, so a pin it could never load is refused here.
+    if (!/^[0-9a-f]{40}$/.test(loaded.commitSha)) {
+      throw Object.assign(new Error("Plugins can only be installed from repositories with 40-character (SHA-1) commit IDs."), { statusCode: 400 })
+    }
     return this.store.withSettingLock(MOYAI_PLUGINS_SETTING_KEY, async tx => {
       const plugins = await this.read(tx)
       const index = plugins.findIndex(plugin => plugin.id === loaded.manifest.id)
