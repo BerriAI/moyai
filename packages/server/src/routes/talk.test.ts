@@ -57,6 +57,8 @@ async function setup(t: TestContext, { models = listed, mint = 200, env = {}, ch
     long: { id: "long", userId: "user-dev", title: "A long one", status: "idle" },
     queue: { id: "queue", userId: "user-dev", title: "A long queue", status: "running" },
     woken: { id: "woken", userId: "user-dev", title: "Nightly report", status: "idle" },
+    stuck: { id: "stuck", userId: "user-dev", title: "Keeps failing", status: "idle" },
+    early: { id: "early", userId: "user-dev", title: "Just started", status: "idle" },
   }
   const wrote = (sessionId: string, seq: number, kind: SessionEvent["kind"], text: string, runId: string | null = null, more = {}): SessionEvent =>
     ({ id: `${sessionId}-${seq}`, sessionId, runId, seq, kind, payload: { text, ...more }, createdAt: "" })
@@ -80,12 +82,18 @@ async function setup(t: TestContext, { models = listed, mint = 200, env = {}, ch
   // A schedule started this session. The person wrote in it later.
   events.woken = [wrote("woken", 1, "user_message", "Run the nightly report.", "run-1", { scheduled: true, background: true }),
     wrote("woken", 2, "assistant_message", "The report is out.", "run-1"), wrote("woken", 3, "user_message", "add the error counts", "run-2")]
+  // An answer, then seven turns that got none. The session was made ready before its first request.
+  events.stuck = [wrote("stuck", 1, "sandbox_allocated", "ready"), wrote("stuck", 2, "user_message", "fix it", "run-1"), wrote("stuck", 3, "assistant_message", "Fixed once.", "run-1"),
+    ...Array.from({ length: 7 }, (_, at) => wrote("stuck", at + 4, "user_message", `retry ${at + 1}`, `run-${at + 2}`))]
+  events.early = [events.stuck[0], ...events.stuck.slice(-3)].map(event => ({ ...event, sessionId: "early" }))
   // Newest first, as the stores list them.
   const runs: Record<string, Run[]> = {
     mine: [turn("run-3", "queued"), turn("run-2", "running"), turn("run-1", "completed")],
     long: Array.from({ length: 10 }, (_, at) => turn(`run-${10 - at}`, "completed")),
     queue: Array.from({ length: 13 }, (_, at) => turn(`run-${13 - at}`, at > 10 ? "completed" : at === 10 ? "running" : "queued")),
     woken: [turn("run-2", "completed"), turn("run-1", "completed")],
+    stuck: Array.from({ length: 8 }, (_, at) => turn(`run-${8 - at}`, "completed")),
+    early: [turn("run-8", "completed"), turn("run-7", "completed"), turn("run-6", "completed")],
   }
   // Every session whose conversation, turns or pull requests were read to brief a call, and how many events that took.
   const briefed: string[] = []
@@ -109,6 +117,11 @@ async function setup(t: TestContext, { models = listed, mint = 200, env = {}, ch
     getUser: async () => null,
     findUserByGrant: async () => null,
     listRuns: async id => { briefed.push(id); return runs[id] ?? [] },
+    latestAnswers: async ids => new Map(ids.flatMap(id => {
+      briefed.push(id)
+      const text = events[id]?.findLast(event => event.kind === "assistant_message")?.payload.text
+      return typeof text === "string" ? [[id, text] as [string, string]] : []
+    })),
     turnStart: async (id, runId) => { briefed.push(id); return events[id]?.find(event => event.runId === runId && event.kind === "user_message") as { seq: number; mentions: unknown } | undefined },
     listEvents: async (id, after = 0, limit) => {
       briefed.push(id)
@@ -218,6 +231,24 @@ it("reads back to the turn being worked on, however many requests are queued beh
   assert.deepEqual(reads, [13, 11])
   const { instructions } = JSON.parse(seen[0].body.toString()).session as { instructions: string }
   assert.match(instructions, /^State: I am working right now on "ask 3"\. It is not finished\.\nQueued behind it, not started: "ask 4"; "ask 5"; "ask 6"$/m)
+})
+
+it("keeps the newest answer when the turns after it have none, and marks only real gaps", async t => {
+  const { talk, seen } = await setup(t)
+  const record = async (id: string) => {
+    assert.equal((await talk(id)).statusCode, 200)
+    const { instructions } = JSON.parse(seen.at(-2)!.body.toString()).session as { instructions: string }
+    return instructions.slice(instructions.lastIndexOf("<session_record>")).split("\n")
+  }
+  assert.deepEqual((await record("stuck")).slice(3, -1), [
+    "First request: fix it", "Recent conversation, oldest first:", "(Earlier conversation is left out.)",
+    "Me: Fixed once.", ...[2, 3, 4, 5, 6, 7].map(at => `Person: retry ${at}`),
+  ])
+  // Every turn of this one is read. Events before its first message are not conversation left out.
+  assert.deepEqual((await record("early")).slice(2, -1), [
+    "State: I am not working right now. The last request has no answer from me on record, so it may have failed or been stopped.",
+    "Recent conversation, oldest first:", "Person: retry 5", "Person: retry 6", "Person: retry 7",
+  ])
 })
 
 it("does not take a turn the platform started for the person's first request", async t => {

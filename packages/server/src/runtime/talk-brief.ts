@@ -7,6 +7,8 @@ export type TalkBriefInput = {
   events: Array<Pick<SessionEvent, "kind" | "payload"> & { runId?: string | null }>
   /** Whether `events` starts after the session did, so there is earlier conversation it does not hold. */
   partial?: boolean
+  /** The session's newest answer, when it is known. Used when `events` does not reach back to it. */
+  answer?: string
   /** The request that started the session, when it is known. `events` may not reach back that far. */
   first?: string
   /** The turns that have not finished, oldest first: the one being worked on and any queued behind it. */
@@ -39,6 +41,11 @@ const line = (text: unknown, max: number) => {
 /** Whether a `user_message` is a turn the platform started, such as a scheduled wake or a delegated result, and not something the person asked. */
 export const talkAutomatic = (payload: SessionEvent["payload"]) => payload.automatic === true || payload.scheduled === true || payload.background === true
 
+/** Whether an event is part of the conversation a brief is written from. */
+export const talkSaid = ({ kind, payload }: Pick<SessionEvent, "kind" | "payload">) =>
+  (kind === "user_message" || kind === "assistant_message" || kind === "talk_turn" || kind === "error")
+  && typeof (kind === "error" ? payload.message : payload.text) === "string"
+
 type Said = { who: "Person" | "Automatic" | "Me" | "Failed" | "Person (spoken)" | "Me (spoken)"; text: string; runId?: string | null }
 const QUEUED = 3
 
@@ -48,7 +55,7 @@ const QUEUED = 3
  * Everything a person or a tool wrote sits inside the fence, flattened to one line each.
  * The conversation is what `read_session` shows of a session: messages with words, and turns that failed.
  */
-export function talkBrief({ session, events, partial, first, runs = [], pullRequests = [] }: TalkBriefInput): string {
+export function talkBrief({ session, events, partial, answer: latest, first, runs = [], pullRequests = [] }: TalkBriefInput): string {
   const said = events.flatMap(({ kind, payload, runId }): Said[] => {
     const text = kind === "error" ? payload.message : payload.text
     if (typeof text !== "string" || !text.trim()) return []
@@ -58,14 +65,16 @@ export function talkBrief({ session, events, partial, first, runs = [], pullRequ
     if (kind === "user_message") return [{ who: talkAutomatic(payload) ? "Automatic" : "Person", text, runId }]
     return kind === "assistant_message" ? [{ who: "Me", text, runId }] : kind === "error" ? [{ who: "Failed", text, runId }] : []
   })
+  // An answer from before the events read still is the newest one, so it leads the conversation.
+  if (latest?.trim() && !said.some(entry => entry.who === "Me")) said.unshift({ who: "Me", text: latest })
   const asks = (entry: Said) => entry.who === "Person" || entry.who === "Automatic"
   const named = (entry?: Said) => !entry ? "a request"
     : `${entry.who === "Automatic" ? "an automatic follow-up, " : ""}"${line(entry.text, OLDER)}"`
   const requestOf = (run: { id: string }) => said.findLast(entry => entry.runId === run.id && asks(entry))
   // A request sent while another is running is in the conversation already, but it is queued, not being worked on.
   const busy = session.status === "running" || session.status === "allocating" || session.status === "waiting_approval"
-  // With nothing running yet, the oldest unfinished turn is the one about to start.
-  const active = runs.find(run => run.status !== "queued") ?? runs[0]
+  // While the session is busy and no turn has left the queue yet, the oldest is the one being started.
+  const active = runs.find(run => run.status !== "queued") ?? (busy ? runs[0] : undefined)
   const current = active ? requestOf(active) : busy ? said.findLast(asks) : undefined
   const queued = runs.filter(run => run !== active).flatMap(run => requestOf(run) ?? []).slice(0, QUEUED)
   const spoken = (entry: Said) => entry.who.endsWith("(spoken)")
@@ -74,6 +83,7 @@ export function talkBrief({ session, events, partial, first, runs = [], pullRequ
   const state = active?.status === "waiting_approval" || session.status === "waiting_approval"
     ? `I have stopped in the middle of ${named(current)} and am waiting for the person to approve or deny an action on their screen.`
     : active || busy ? `I am working right now on ${named(current)}. It is not finished.`
+      : queued.length ? "I am not working right now. The next request is queued and has not started."
       : !last ? "Nothing has been asked in this session yet."
       : last.who === "Me" ? "I am not working right now. My last answer below is where we are."
       : last.who === "Failed" ? "I am not working right now. My last turn failed, as the end of the conversation below shows."
@@ -81,7 +91,7 @@ export function talkBrief({ session, events, partial, first, runs = [], pullRequ
   const head = [
     `Session: ${line(session.title, 120) || "Untitled"}`,
     `State: ${state}`,
-    ...(queued.length ? [`Queued behind it, not started: ${queued.map(named).join("; ")}`] : []),
+    ...(queued.length ? [`Queued${active ? " behind it" : ""}, not started: ${queued.map(named).join("; ")}`] : []),
     ...(session.needsYou ? [`Waiting on the person for: ${line(session.needsYou, 200)}`] : []),
     ...pullRequests.slice(0, PULL_REQUESTS).map(pr => `Pull request ${pr.prNumber} in ${line(pr.repository, 80)}: ${line(pr.status, 20)}`),
   ]

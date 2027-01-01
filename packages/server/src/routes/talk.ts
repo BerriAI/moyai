@@ -8,7 +8,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { talkAutomatic, talkBrief } from "../runtime/talk-brief.js"
+import { talkAutomatic, talkBrief, talkSaid } from "../runtime/talk-brief.js"
 import { talkSession } from "../runtime/talk.js"
 
 const Offer = z.object({ sdp: z.string().min(1).max(20000) }).strict()
@@ -46,7 +46,7 @@ export async function keepTalkTurns(store: Pick<Store, "lastPublication">, event
  * What was said is kept in the session as `talk_turn` events, which are only ever shown.
  */
 export function registerTalkRoutes(
-  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting" | "initSetting" | "getUser" | "findUserByGrant" | "lastPublication" | "listEvents" | "listRuns" | "turnStart" | "listSessionPullRequests">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
+  app: FastifyInstance, config: AppConfig, store: Pick<Store, "getSession" | "getSetting" | "putSetting" | "initSetting" | "getUser" | "findUserByGrant" | "lastPublication" | "listEvents" | "listRuns" | "turnStart" | "latestAnswers" | "listSessionPullRequests">, gateway: Pick<LiteLLMGateway, "enabled" | "realtimeCall" | "transcribe" | "speechModels">,
   events: SessionEvents,
 ) {
   const limited = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }
@@ -101,18 +101,25 @@ export function registerTalkRoutes(
   // What the voice is told about the session it speaks for. Only the newest turns are read, however long the
   // session is, and a call never depends on it: one that cannot be read in time starts knowing only the title.
   const read = async (session: Session) => {
-    const [runs, opening, pullRequests] = await Promise.all([
+    const [runs, opening, pullRequests, answers] = await Promise.all([
       store.listRuns(session.id), store.listEvents(session.id, 0, FIRST_EVENTS), store.listSessionPullRequests([session.id]),
+      store.latestAnswers([session.id]),
     ])
     // Far enough back for the newest turns and for every turn that has not finished, so the one being worked on
     // is read even with a long queue behind it.
-    const oldest = runs[Math.max(BRIEF_TURNS - 1, runs.findLastIndex(run => !run.finishedAt))]
+    const back = Math.max(BRIEF_TURNS - 1, runs.findLastIndex(run => !run.finishedAt))
+    const oldest = runs[back]
     const from = oldest ? (await store.turnStart(session.id, oldest.id))?.seq ?? 1 : 1
     const events = from <= 1 && opening.length < FIRST_EVENTS ? opening : await store.listEvents(session.id, from - 1)
     // Left out when the session did not open with the person's own request, so a later one is never taken for it.
     const asked = opening.find(event => event.kind === "user_message" && !talkAutomatic(event.payload))?.payload.text
     return talkBrief({
-      session, events, pullRequests, partial: from > 1, first: typeof asked === "string" ? asked : undefined,
+      session, events, pullRequests,
+      // Earlier conversation exists when there are older turns, or words before the first turn that was read.
+      partial: back < runs.length - 1 || opening.some(event => event.seq < from && talkSaid(event)),
+      // The newest answer can be older than every turn read, when the turns after it have none.
+      answer: answers.get(session.id) || undefined,
+      first: typeof asked === "string" ? asked : undefined,
       // Newest first from the store. The brief wants the one being worked on before those queued behind it.
       runs: runs.filter(run => !run.finishedAt).reverse(),
     })

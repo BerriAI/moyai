@@ -44,8 +44,16 @@ it("names the request that is running, not a newer one queued behind it", () => 
   assert.match(text, /^State: I am working right now on "run the tests"\. It is not finished\.\nQueued behind it, not started: "then open a pr"; "and tell the team"$/m)
   assert.match(brief(events, { status: "waiting_approval" }, { runs: [{ id: "b", status: "waiting_approval" }, runs[1]] }),
     /^State: I have stopped in the middle of "run the tests" and am waiting .+\nQueued behind it, not started: "then open a pr"$/m)
-  // With nothing running yet, the oldest queued request is the one about to start, and the rest wait behind it.
-  assert.match(brief(events, { status: "idle" }, { runs: runs.slice(1) }), /^State: I am working right now on "then open a pr"\. It is not finished\.\nQueued behind it, not started: "and tell the team"$/m)
+  // While the session is busy and nothing has left the queue, the oldest queued request is the one being started.
+  assert.match(brief(events, { status: "running" }, { runs: runs.slice(1) }), /^State: I am working right now on "then open a pr"\. It is not finished\.\nQueued behind it, not started: "and tell the team"$/m)
+  // A session that is not working has nothing running: its queued requests are only queued.
+  for (const status of ["idle", "failed", "checkpointing"] as const) {
+    assert.match(brief(events, { status }, { runs: runs.slice(1) }), /^State: I am not working right now\. The next request is queued and has not started\.\nQueued, not started: "then open a pr"; "and tell the team"$/m)
+  }
+  // The newest answer is kept when the events read start after it.
+  const unanswered = brief([asked("try again", "x"), asked("and again", "y")], {}, { partial: true, answer: "I froze\nthe clock." })
+  assert.deepEqual(lines(unanswered).slice(3, -1), ["Recent conversation, oldest first:", "(Earlier conversation is left out.)", "Me: I froze the clock.", "Person: try again", "Person: and again"])
+  assert.ok(!brief(events, {}, { answer: "An older answer." }).includes("An older answer."))
   // A record that starts after the session did says so, even when everything read is shown.
   assert.ok(lines(brief(events, {}, { partial: true })).includes("(Earlier conversation is left out.)"))
   assert.ok(!lines(brief(events)).includes("(Earlier conversation is left out.)"))
