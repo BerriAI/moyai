@@ -329,8 +329,11 @@ function useHold(open: () => void) {
   }
 }
 
-/** Told when a press on a session's row is about to open it, and when that press is called off, so the session can load ahead of the click. */
-export const SessionPress = React.createContext<{ start: (id: string) => void; cancel: (id: string) => void } | null>(null)
+/**
+ * Told when a press on a session's row is about to open it, and when that press is called off, so the session
+ * can load ahead of the click. The app sets it while it is mounted.
+ */
+export const sessionPress: { current: { start: (id: string) => void; cancel: (id: string) => void } | null } = { current: null }
 
 const unseenDot = <span className="session-unseen" role="img" aria-label="Unread update" />
 
@@ -375,16 +378,15 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
   const [menuOpen, setMenuOpen] = React.useState(false)
   const { held, ...touch } = useHold(() => setMenuOpen(true))
   // A mouse press is already a choice. A finger may be starting a scroll or a hold, so a touch counts once it lifts as a tap.
-  const press = React.useContext(SessionPress)
   const pressedAt = React.useRef(0)
   return <div className="sidebar-session" data-tone={tone}>
     <button className="sidebar-session-link" {...(phone && touch)} onClick={() => { if (!held()) onOpen(session.id) }}
       onPointerDown={event => {
         pressedAt.current = event.timeStamp
-        if (event.pointerType === "mouse" && event.button === 0) press?.start(session.id)
+        if (event.pointerType === "mouse" && event.button === 0) sessionPress.current?.start(session.id)
       }}
-      onPointerUp={event => { if (event.pointerType !== "mouse" && event.timeStamp - pressedAt.current < HOLD_MS) press?.start(session.id) }}
-      onPointerCancel={() => press?.cancel(session.id)}
+      onPointerUp={event => { if (event.pointerType !== "mouse" && event.timeStamp - pressedAt.current < HOLD_MS) sessionPress.current?.start(session.id) }}
+      onPointerCancel={() => sessionPress.current?.cancel(session.id)}
       aria-current={selected === session.id ? "page" : undefined}
       title={[session.title, needsYou(session) && session.needsYou, preview, sessionStatus[session.status], day, clock].filter(Boolean).join(" · ")}>
       <span className="sidebar-session-heading">

@@ -56,6 +56,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - Nothing behind the open menu can be tapped, including alerts that float over the page. A tap outside the menu closes it.
 - Row controls meet a 44px touch target on coarse pointers or small screens.
 - A button, link, summary, menu item or board card shows a pressed tint on the frame after a finger lands on it, without waiting for the finger to lift or for the result. Inside a list that can scroll it waits 40 ms, a touch that becomes a scroll in that time never shows it, and one that becomes a scroll later clears it at once. A quick tap keeps the tint for at least 100 ms. A mouse keeps hover.
+- Opening or closing the details card over a long conversation changes only the card: the workspace around it keeps its own position, so the conversation under it is not painted again from scratch.
 - Row buttons carry explicit `aria-label`s including the session title; the selected session is marked with `aria-current="page"`.
 
 ## Loading the app
@@ -71,11 +72,11 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - A long conversation draws its latest messages first, then the earlier history in steps that do not block touches or typing.
 - Those steps start small and double while the page lays each one out in time, up to 24 rows, and shrink after a slow one, so a long conversation is not drawn again once for every six rows. History that lands above what is drawn while the conversation is open, such as a Slack thread once it is read, arrives in the same steps.
 - History arriving above keeps the view at the latest message, or at the reader's place once they have scrolled up. The place is kept when the page around the conversation moves it in the meantime.
-- A session's row asks for its session ahead of the click that opens it, one session at a time: a mouse as it presses, a finger as it lifts from a tap. A touch that scrolls or holds asks for nothing, and a request no click follows within two seconds is stopped.
-- A conversation kept from a recent visit draws from the list’s row and the kept messages once the tap has painted, without waiting for the server. Its running state and approvals follow with the server's answer, and a failed answer shows the error and Retry in its place. Bot chats, a teammate's session and a link to an approval wait for the answer. Up to two conversations are kept, each up to about eight million characters.
+- A session's row asks for its session ahead of the click that opens it, one session at a time: a mouse as it presses, a finger as it lifts from a tap. A touch that scrolls or holds asks for nothing, and a request no click follows within two seconds is stopped. Up to two conversations are kept for the way back, each up to about eight million characters, and opening one never pushes its own kept copy out.
 - A finished turn's steps, a group of tool calls and a tool call's output are each drawn when their row is first opened, and stay as they were left after that. Until then they are not in the page, so the browser's find does not reach them. A long turn shows its first steps with the tap and the rest right after.
 - A running turn keeps its steps in view, its current step says what it is doing, and an opened step follows its live output.
 - A finished reply or Slack message is parsed once. Opening its conversation again draws it without parsing, until about a million characters of newer ones have taken its place.
+- Going back to one of a person's own conversations that is still remembered draws it at once, from the transcript kept and the state its menu row shows, and the server's answer then corrects it. A session waiting on an approval, a Slack conversation, a bot chat and a session someone else shared wait for that answer.
 - A session started from Slack that was opened before draws its Slack messages with the rest of the conversation. Its thread is read again each time, and the conversation is drawn again only when that read found a change. The five threads opened most recently are kept, until Slack is linked or unlinked.
 - A person mentioned in a reply is named from the open Slack thread when the thread names them. Only someone it leaves out is asked for, once the thread's first page has arrived or failed.
 
@@ -107,6 +108,7 @@ Keep this in sync with changes; most items are covered by tests in `test/` and `
 - The URL is the single source of truth for navigation (active tab, session, and settings section); never mirror route state in React `useState` or hand-roll `window.history` sync.
 - Refreshing any page, reloading after a chunk error, or using browser back/forward restores the exact tab, session, or settings section.
 - Switching from a session to another tab (such as Skills or Settings) keeps the active session mounted via `React.Activity` so drafts and undo history survive until the user opens a different session.
+- Moving between sessions and pages does not check the sign-in again.
 - SSO redirects and session-expiry bounces save the full in-app route and restore it after sign-in instead of landing on Home.
 - OAuth callbacks (`?github=...`, `?slack=...`) normalize to their settings section URL and strip callback query parameters without breaking reload or back navigation.
 - All route parsing, formatting, and history navigation go through `src/routing/` backed by `react-router`.

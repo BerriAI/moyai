@@ -3,7 +3,7 @@ import test from "node:test"
 import { pacedFrames, type PacingClock } from "../src/streamPacing"
 import type { Run, SessionEvent } from "@moyai/shared"
 import {
-  appendSessionEvent, choiceAfterAnswer, interruptedRunSettlement, listedSessionToShow, recordInterruptedRun, sessionAgrees, SessionDetailPrefetch, SessionTranscriptCache,
+  appendSessionEvent, interruptedRunSettlement, recordInterruptedRun, SessionDetailPrefetch, SessionTranscriptCache,
   sessionStatusSettled, settleFinishedRun, settleSessionSnapshot, settleSessionStatus, transcriptCursor,
   type FinishedRunSettlement,
 } from "../src/sessionTranscript"
@@ -483,50 +483,6 @@ test("a press whose request failed leaves opening to ask again", async () => {
   assert.equal(made.length, 2)
   prefetch.cancel("a")
   await tick()
-})
-
-test("only a person's own plain session is shown from its list row", () => {
-  const sessions = [
-    { id: "own" },
-    { id: "bot", botId: "bot-1" },
-    { id: "bot-chat", isBotChat: true },
-    { id: "shared", sharedBy: "Ada" },
-  ]
-  assert.equal(listedSessionToShow(sessions, "own"), sessions[0])
-  for (const id of ["bot", "bot-chat", "shared", "unlisted"]) assert.equal(listedSessionToShow(sessions, id), undefined)
-})
-
-test("a list row agrees with an answer that says nothing new, and not with one that does", () => {
-  const row = { id: "a", status: "idle", title: "Fix it", goal: undefined, lastUserMessage: { at: "now", text: "Go" }, pullRequests: [] }
-  // The answer leaves out the list's own fields and spells a missing goal as null.
-  assert.equal(sessionAgrees(row, { id: "a", status: "idle", title: "Fix it", goal: null, sandboxEndpoint: null }), true)
-  assert.equal(sessionAgrees(row, { id: "a", status: "running", title: "Fix it" }), false)
-  assert.equal(sessionAgrees(row, { id: "a", status: "idle", title: "Fix it", goal: { state: "active" } }), false)
-  assert.equal(sessionAgrees(row, { id: "a", status: "idle", title: "Fix it", botPersonalTools: true }), false)
-  assert.equal(sessionAgrees({ ...row, goal: { state: "active" } }, { id: "a", goal: null }), false)
-  // Only what the answer states is compared, so a cleared field has to arrive as null, as the server sends it.
-  assert.equal(sessionAgrees({ ...row, needsYou: "Pick one" }, { id: "a" }), true)
-  assert.equal(sessionAgrees({ ...row, needsYou: "Pick one" }, { id: "a", needsYou: null }), false)
-})
-
-test("the answer's model replaces a list row's stale one, but never a model the person picked since", () => {
-  const row = { id: "a", harnessId: "h", modelId: "old" }
-  const fromRow = { harnessId: "h", modelId: "old" }
-  const answer = { id: "a", harnessId: "h", modelId: "new" }
-  assert.deepEqual(choiceAfterAnswer(fromRow, fromRow, row, answer), { harnessId: "h", modelId: "new" })
-  // Any pick is a new choice, even one that names the row's model again, so it is kept.
-  const picked = { harnessId: "h", modelId: "picked" }
-  assert.equal(choiceAfterAnswer(picked, fromRow, row, answer), picked)
-  const same = { ...fromRow }
-  assert.equal(choiceAfterAnswer(same, fromRow, row, answer), same)
-  // A harness the row had behind it is corrected the same way, and a pick made meanwhile is kept there too.
-  const moved = { ...answer, harnessId: "other" }
-  assert.deepEqual(choiceAfterAnswer(fromRow, fromRow, row, moved), { harnessId: "other", modelId: "new" })
-  assert.equal(choiceAfterAnswer(picked, fromRow, row, moved), picked)
-  // Nothing changes when the row was not behind or the answer is another session's.
-  assert.equal(choiceAfterAnswer(fromRow, fromRow, row, { ...answer, modelId: "old" }), fromRow)
-  assert.equal(choiceAfterAnswer(fromRow, fromRow, row, { ...answer, id: "b" }), fromRow)
-  assert.equal(choiceAfterAnswer(fromRow, null, row, answer), fromRow)
 })
 
 /** A main thread whose time only moves when the test says so. */

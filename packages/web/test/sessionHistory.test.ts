@@ -6,7 +6,7 @@ import { act, createElement, Profiler } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema, type Session, type SessionFolder } from "@moyai/shared"
-import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, SessionPress, shortTime, timeAgo } from "../src/components/SessionHistory"
+import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, sessionPress, shortTime, timeAgo } from "../src/components/SessionHistory"
 import { HomeActivity } from "../src/components/HomeActivity"
 import { boardTasks } from "../src/components/kanbanState"
 import { UnseenSessions } from "../src/desktop"
@@ -665,13 +665,13 @@ test("a row announces its session before the click: a mouse as it presses, a fin
   t.mock.property(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }, "IS_REACT_ACT_ENVIRONMENT", true)
   const container: HTMLElement = window.document.querySelector("main")!
   const root = createRoot(container)
-  t.after(async () => { await act(() => root.unmount()); window.close() })
+  t.after(async () => { sessionPress.current = null; await act(() => root.unmount()); window.close() })
   const calls: string[] = []
-  const press = { start: (id: string) => { calls.push(`start:${id}`) }, cancel: (id: string) => { calls.push(`cancel:${id}`) } }
-  await act(() => root.render(createElement(SessionPress.Provider, { value: press }, createElement(SessionHistory, {
+  sessionPress.current = { start: (id: string) => { calls.push(`start:${id}`) }, cancel: (id: string) => { calls.push(`cancel:${id}`) } }
+  await act(() => root.render(createElement(SessionHistory, {
     rows: historyRows([first], new Set()), selected: null, onOpen(id: string) { calls.push(`open:${id}`) },
     onDelete() {}, onTogglePin() {}, onAction() {}, onAcknowledge() {},
-  }))))
+  })))
   const row = container.querySelector<HTMLButtonElement>(".sidebar-session-link")!
   let now = 1000
   const pointer = (type: string, pointerType: string, button = 0) => act(async () => {

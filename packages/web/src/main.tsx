@@ -44,11 +44,11 @@ import { pacedFrames } from "./streamPacing"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
-  openCreatedSession, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionTranscriptCache, sessionStatusSettled,
+  openCreatedSession, openSessionTranscript, recordInterruptedRun, applySavedChange, fromSlack, keepSessionChoice, messageModel, refreshSessionSnapshot, rememberedSessionRow, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
-import { choiceAfterAnswer, listedSessionToShow, sessionAgrees, SessionDetailPrefetch } from "./sessionTranscript"
-import { SessionPress } from "./components/SessionHistory"
+import { SessionDetailPrefetch } from "./sessionTranscript"
+import { sessionPress } from "./components/SessionHistory"
 import { defaultRoute, routeTabId, useAppRoute, type AppRoute, type SettingsRoute, type SettingsSection } from "./routing"
 import { NavTabView } from "./builtInTabs"
 import { navTab } from "./navTab"
@@ -170,6 +170,8 @@ function App({ account, onAccountChange }: {
   const homeFolderId = homeProject === null ? null
     : folders.some(folder => folder.id === homeProject) ? homeProject : defaultProject
   const [sessions, setSessions] = React.useState<Session[]>([])
+  const sessionsRef = React.useRef(sessions)
+  sessionsRef.current = sessions
   // Navigating away also discards any skill waiting for this chat's editor.
   const [retainedSessionId, setRetainedSessionId] = React.useState<string | null>(
     () => (route.tab === "sessions" ? route.sessionId : null),
@@ -239,6 +241,8 @@ function App({ account, onAccountChange }: {
     navigate({ tab: "sessions", sessionId: id }, options)
   }, [navigate])
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
+  const activeSessionRef = React.useRef(activeSession)
+  activeSessionRef.current = activeSession
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
     const selected = activeSession?.id === activeSessionId ? activeSession : sessions.find(s => s.id === activeSessionId)
@@ -260,6 +264,8 @@ function App({ account, onAccountChange }: {
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
   const slackSessions = useSlackSessions(sessions, activeSessionId)
+  const slackSessionsRef = React.useRef(slackSessions)
+  slackSessionsRef.current = slackSessions
   const { project, changed, names: slackNames, channelName, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
     activeSessionId, Boolean(activeSessionId && (slackSessions.has(activeSessionId)
       || (activeSession?.id === activeSessionId && activeSession.sharedBy))),
@@ -351,22 +357,20 @@ function App({ account, onAccountChange }: {
     setProfileFailure(undefined)
   }
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
-  // A press on a row asks for its session before the click that opens it. The open session and one kept from a visit need no full request.
-  const sessionPress = React.useMemo(() => {
-    const prefetch = new SessionDetailPrefetch((id: string, signal) => api.getSession(id, false, signal))
-    return {
-      // A press on a row that needs no full request still ends the one an earlier press left running.
-      start: (id: string) => id !== activeSessionIdRef.current && !transcriptCache.keep(id) ? prefetch.start(id) : prefetch.cancel(),
-      cancel: (id: string) => prefetch.cancel(id),
-      take: (id: string) => prefetch.take(id),
+  // A row about to be opened asks for its session before the click lands. The open session and one kept from a
+  // visit need no full request, and a press on either still ends the request an earlier press left running.
+  const sessionPrefetch = React.useMemo(() => new SessionDetailPrefetch((id: string, signal) => api.getSession(id, false, signal)), [accountId])
+  React.useEffect(() => {
+    const press = {
+      start: (id: string) => id !== activeSessionIdRef.current && !transcriptCache.keep(id) ? sessionPrefetch.start(id) : sessionPrefetch.cancel(),
+      cancel: (id: string) => sessionPrefetch.cancel(id),
     }
-  }, [transcriptCache])
-  const sessionsRef = React.useRef(sessions)
-  sessionsRef.current = sessions
-  // Sessions whose last load failed show the error and Retry, not their kept transcript.
-  const failedSessionLoads = React.useRef(new Set<string>())
-  const approvalTargetRef = React.useRef(approvalTarget)
-  approvalTargetRef.current = approvalTarget
+    sessionPress.current = press
+    return () => {
+      sessionPrefetch.cancel()
+      if (sessionPress.current === press) sessionPress.current = null
+    }
+  }, [transcriptCache, sessionPrefetch])
   const [sessionError, setSessionError] = React.useState("")
   const pinningSessionsRef = React.useRef(new Set<string>())
   const [feedbackNotice, setFeedbackNotice] = React.useState("")
@@ -383,7 +387,9 @@ function App({ account, onAccountChange }: {
   const preferenceCatalogStatus = draftChoice ? undefined : personalDefaultStatus
   const awaitingPersonalDefault = !activeSessionId && preferenceCatalogStatus === "loading"
   const modelFor = (harness: string) => modelForHarness(models, harness)
+  const openSession = activeSession?.id === activeSessionId ? activeSession : null
   const setSelectedHarness = (harness: string) => {
+    keepSessionChoice(initializedSessionSelection, openSession)
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
     else setDraftChoice(selectDraftHarness(models, harness, draft))
   }
@@ -392,6 +398,7 @@ function App({ account, onAccountChange }: {
       await switchSessionHarness(activeSession.harnessId, modelId)
       return
     }
+    keepSessionChoice(initializedSessionSelection, openSession)
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
     else setDraftChoice(current => ({ ...current, modelId }))
   }
@@ -409,9 +416,13 @@ function App({ account, onAccountChange }: {
       return
     }
     const { session } = await api.setSessionEffort(activeSessionId, reasoningEffort)
-    supersedeFirstAnswer(session.id)
-    setActiveSession(current => current && current.id === session.id
-      ? { ...current, reasoningEffort: session.reasoningEffort } : current)
+    // Saved as the newest revision, so a snapshot requested before the save cannot put the old level back.
+    // Whatever else that snapshot carried is asked for again. A save that lands after its session was left
+    // changes nothing here, and the session now open keeps loading undisturbed.
+    const saved = applySavedChange(() => activeSessionIdRef.current === session.id, sessionRefreshRef, appliedSessionRevision, () =>
+      setActiveSession(current => current && current.id === session.id
+        ? { ...current, reasoningEffort: session.reasoningEffort } : current))
+    if (saved) void refreshAfterSessionChange(session.id)
   }
   React.useEffect(() => {
     const desktop = window.matchMedia("(min-width: 721px)")
@@ -432,33 +443,11 @@ function App({ account, onAccountChange }: {
   // acknowledges them or the session view resets. Every snapshot funnels
   // through here so no fetch path can apply one unsettled.
   const settledRuns = React.useRef(new Map<string, FinishedRunSettlement>())
-  // The list row shown for a kept transcript until its request answers, the composer choice it set,
-  // and whether that first answer is still on its way.
-  const shownFromList = React.useRef<Session | null>(null)
-  const choiceFromList = React.useRef<SessionDefaults | null>(null)
-  const awaitingFirstAnswer = React.useRef(false)
-  // The answer a session shown from its list row still waits for was asked before any change made meanwhile. Making
-  // the change the newer revision keeps that answer from applying over it, and the view then asks for a fresh one.
-  const supersedeFirstAnswer = React.useCallback((sessionId: string) => {
-    if (shownFromList.current?.id === sessionId && awaitingFirstAnswer.current) appliedSessionRevision.current = ++sessionRefreshRef.current
-  }, [])
   const applySessionState = React.useCallback((fresh: { session: Session; runs: Run[]; approvals: Approval[] }, revision = 0) => {
     const detail = settleSessionSnapshot(fresh, settledRuns.current, revision)
     // A refresh often returns what is already shown. Keeping what it did not change keeps the view from redrawing.
-    // The list row shown for a kept transcript holds fields the answer leaves out, so it is kept when the answer agrees with it.
-    setActiveSession(current => current && current === shownFromList.current && sessionAgrees(current, detail.session)
-      ? current : keepSame<Session | null>(current, detail.session))
-    // The first answer corrects a harness or model the list row had behind it, unless the person has picked since.
-    // After that the row's choice is an ordinary one.
-    const fromRow = choiceFromList.current
-    const shown = shownFromList.current
-    if (fromRow && shown?.id === detail.session.id) {
-      choiceFromList.current = null
-      initializeSessionChoice(initializedSessionSelection, detail.session, () => {})
-      setSessionChoice(current => choiceAfterAnswer(current, fromRow, shown, detail.session))
-    } else {
-      initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
-    }
+    setActiveSession(current => keepSame<Session | null>(current, detail.session))
+    initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
     setRuns(current => keepSame(current, detail.runs))
     const pending = detail.approvals.filter(a => !decidedApprovals.current.has(a.id))
     setApprovals(current => keepSame(current, pending))
@@ -633,13 +622,6 @@ function App({ account, onAccountChange }: {
 
   React.useEffect(() => {
     appliedSessionRevision.current = ++sessionRefreshRef.current
-    // A list row's choice that never met its answer, after a failed load or a view that closed first, is not a
-    // settled one, so the next answer or row sets the choice again.
-    if (awaitingFirstAnswer.current) initializedSessionSelection.current = null
-    // What an earlier view showed from its list row says nothing about this one.
-    shownFromList.current = null
-    choiceFromList.current = null
-    awaitingFirstAnswer.current = false
     decidedApprovals.current.clear()
     settledRuns.current.clear()
     transcriptRef.current = null
@@ -656,6 +638,7 @@ function App({ account, onAccountChange }: {
     setSessionError("")
     setStreamState("connecting")
     let cancelled = false
+    let shownEarly = false
     let lastActiveRun: string | null = null
     let wasReconnecting = false
     let expectFinishedRunId: string | null = null
@@ -714,40 +697,40 @@ function App({ account, onAccountChange }: {
       cache: transcriptCache,
       initial: initial?.session.id === activeSessionId ? initial : undefined,
       revision: { issued: sessionRefreshRef, applied: appliedSessionRevision },
-      getSession: (id, metadataOnly) => (!metadataOnly && sessionPress.take(id)) || api.getSession(id, metadataOnly),
+      getSession: (id, metadataOnly) => (!metadataOnly && sessionPrefetch.take(id)) || api.getSession(id, metadataOnly),
       subscribe: subscribeSessionEvents,
       requestFrame: frames.request,
       cancelFrame: frames.cancel,
-      onRemembered: () => {
-        // A link to an approval waits for the answer, which is what lists the approval it points at.
-        const waits = failedSessionLoads.current.has(activeSessionId) || approvalTargetRef.current?.sessionId === activeSessionId
-        const listed = waits ? undefined : listedSessionToShow(sessionsRef.current, activeSessionId)
-        if (!listed) return false
-        // The list's row shows the session at once. Runs and approvals are never kept, so they arrive with the request.
-        shownFromList.current = listed
-        choiceFromList.current = null
-        awaitingFirstAnswer.current = true
-        setActiveSession(listed)
-        initializeSessionChoice(initializedSessionSelection, listed, choice => {
-          choiceFromList.current = choice
-          setSessionChoice(choice)
-        })
-        setRuns([])
-        setApprovals([])
-        return true
-      },
       onLoaded: (detail) => {
-        failedSessionLoads.current.delete(activeSessionId)
-        awaitingFirstAnswer.current = false
         setSessionLoadError("")
         applySessionState(detail)
       },
-      onMissingRuns: () => {
-        // The request answered, even where a newer revision kept its metadata from applying.
-        failedSessionLoads.current.delete(activeSessionId)
-        awaitingFirstAnswer.current = false
-        void syncSession()
+      onRemembered: (events) => {
+        // A session that is already on screen keeps what it shows until its metadata arrives.
+        const row = activeSessionRef.current?.id === activeSessionId ? undefined : rememberedSessionRow(
+          sessionsRef.current, activeSessionId, accountId, slackSessionsRef.current.has(activeSessionId) || fromSlack(events))
+        if (!row) return false
+        shownEarly = true
+        setActiveSession(row)
+        // The row can be behind on the model, so the metadata still makes the first lasting choice,
+        // unless the person picks one before it arrives.
+        initializedSessionSelection.current = null
+        setSessionChoice({ harnessId: row.harnessId, modelId: row.modelId })
+        // Approvals still listed belong to the session that was open before.
+        setApprovals([])
+        // The answer often lands while this first draw is still rendering, and applying it then would put a second
+        // full render in front of the paint. Two frames let the draw reach the screen. A tab that is not drawing
+        // frames gets its metadata after a short wait instead.
+        return new Promise<void>(resolve => {
+          if (document.hidden) return resolve()
+          const timer = window.setTimeout(resolve, 500)
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            window.clearTimeout(timer)
+            resolve()
+          }))
+        })
       },
+      onMissingRuns: () => { void syncSession() },
       onTimeline: setTimeline,
       onEvent: (evt) => {
         changed(evt)
@@ -805,9 +788,9 @@ function App({ account, onAccountChange }: {
           setSessionError(error.message)
           navigateSession(null, { replace: true, pendingSkill: pendingSkillRef.current })
         } else {
-          failedSessionLoads.current.add(activeSessionId)
-          setActiveSession(current => current?.id === activeSessionId ? null : current)
           setSessionLoadError(error.message)
+          // The error and its Retry take the place of a session shown early, as they do on a first visit.
+          if (shownEarly) setActiveSession(current => current?.id === activeSessionId ? null : current)
         }
         void refreshSessions().catch(() => {})
       },
@@ -822,7 +805,7 @@ function App({ account, onAccountChange }: {
       if (activeSessionIdRef.current) transcriptCache.keep(activeSessionIdRef.current)
       transcript.close()
     }
-  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, sessionPress, changed])
+  }, [activeSessionId, sessionLoadAttempt, applySessionState, dismissApproval, navigateSession, refreshSessions, transcriptCache, sessionPrefetch, changed, accountId])
 
   React.useEffect(() => {
     transcriptRef.current?.present(project)
@@ -872,7 +855,10 @@ function App({ account, onAccountChange }: {
       else if (activeSession?.isBotChat || profile.harnessId !== selectedHarness) {
         const session = await switchSessionHarness(profile.harnessId, profile.modelId, isCurrent)
         if (session) sessionId = session.id
-      } else setSessionChoice(profile)
+      } else {
+        keepSessionChoice(initializedSessionSelection, openSession)
+        setSessionChoice(profile)
+      }
       if (isCurrent() && (activeSessionIdRef.current === activeSessionId || activeSessionIdRef.current === sessionId)) {
         setAppliedProfile({ accountId, sessionId, name })
       }
@@ -1043,7 +1029,7 @@ function App({ account, onAccountChange }: {
       const sessionId = activeSessionId
       await submitSessionMessage(sessionId, () =>
         shared ? api.sendMessage(sessionId, prompt)
-          : api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads, undefined, pendingEffort))
+          : api.sendMessage(sessionId, prompt, messageModel(initializedSessionSelection, activeSession?.isBotChat, selectedModel), mentions, uploads, undefined, pendingEffort))
     }
   }
 
@@ -1107,12 +1093,11 @@ function App({ account, onAccountChange }: {
   }, [activeSession, listed])
 
   const handleGoalChange = React.useCallback((sessionId: string, goal: SessionGoal | null) => {
-    supersedeFirstAnswer(sessionId)
     setActiveSession(current => current && current.id === sessionId ? { ...current, goal } : current)
     setSessions(current => current.map(item =>
       item.id === sessionId ? { ...item, goal: goal && goal.state in goalStateLabel ? goal : undefined } : item,
     ))
-  }, [supersedeFirstAnswer])
+  }, [])
   const unseen = useDesktopApp(sessions, activeTab === "sessions" ? activeSessionId : null, {
     newSession: () => navigateSession(null),
     showSessions: () => {
@@ -1126,7 +1111,7 @@ function App({ account, onAccountChange }: {
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
-    <SlackSessions.Provider value={slackSessions}><SlackNames.Provider value={slackNames}><UnseenSessions.Provider value={unseen}><SessionPress.Provider value={sessionPress}><div className="app">
+    <SlackSessions.Provider value={slackSessions}><SlackNames.Provider value={slackNames}><UnseenSessions.Provider value={unseen}><div className="app">
       <AppSidebar
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : sessionsCollapsed}
@@ -1384,7 +1369,6 @@ function App({ account, onAccountChange }: {
           <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}
             gateway={account?.gatewayConnected === undefined ? undefined : {
               connected: account.gatewayConnected,
-              modelsUrl: appRouteUrl({ tab: "settings", section: "session-preferences" }),
               ...(canManageGateway && { settingsUrl: appRouteUrl({ tab: "settings", section: "gateway" }) }),
               // Only accounts mode keeps the gateway connection in Settings; elsewhere it is deployment configuration.
               ...(canManageGateway && account.mode === "accounts" && {
@@ -1473,7 +1457,7 @@ function App({ account, onAccountChange }: {
         }} />
         </React.Suspense>
       </main>
-    </div></SessionPress.Provider></UnseenSessions.Provider></SlackNames.Provider></SlackSessions.Provider>
+    </div></UnseenSessions.Provider></SlackNames.Provider></SlackSessions.Provider>
   )
 }
 
