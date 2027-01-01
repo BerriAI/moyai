@@ -55,7 +55,7 @@ import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, m
 import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { useSpeech } from "./components/Speech"
 import { useTalk } from "./components/Talk"
-import { runStartupFetches } from "./startup"
+import { afterStartupList, runStartupFetches } from "./startup"
 import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
@@ -483,9 +483,10 @@ function App({ account, onAccountChange }: {
         if (accountId && !sorted.length) setModelError(NO_MODELS)
       }),
     ])
+    const startupList = refreshSessions(() => !cancelled)
     void runStartupFetches(
       catalog,
-      refreshSessions(() => !cancelled),
+      startupList,
       (error) => {
         if (cancelled || reloads !== modelReloads.current) return
         setModelLoadFailed(true)
@@ -514,7 +515,7 @@ function App({ account, onAccountChange }: {
       retryDelayMs = Math.min(retryDelayMs * 2, 10_000)
       retryTimer = window.setTimeout(syncSessionsFromStream, delay)
     }
-    const syncSessionsFromStream = () => {
+    const syncSessionsFromStream = afterStartupList(startupList, () => {
       if (cancelled) return
       clearRetry()
       const requiredGeneration = recentSessionsGeneration.current + 1
@@ -529,7 +530,7 @@ function App({ account, onAccountChange }: {
           scheduleRetry(requiredGeneration)
         },
       )
-    }
+    })
     const unsubscribeSessions = typeof EventSource === "undefined"
       ? undefined
       : subscribeSessions(syncSessionsFromStream)
