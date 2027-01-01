@@ -277,9 +277,21 @@ export function useTalk(options: TalkOptions) {
         else current.hold = hold
         // A hold that is muted sends nothing it has kept either.
         if (hold) hold.track.enabled = !current.muted
-        // A hold that has already let go, because the line came up just now, leaves the microphone's own track.
-        if (current.hold) await send(current.hold.track).catch(() => send(track))
-        else await send(track)
+        const kept = current.hold
+        if (kept) {
+          // The microphone's own track takes over once nothing is kept any more: everything was sent, or the hold
+          // stopped, which can be before the line is up. The hold is only closed once that track is on the line,
+          // since until then the hold's track is what carries the person.
+          void kept.live.then(async () => {
+            if (call.current !== current) return
+            await send(track)
+            try { kept.close() } catch {}
+            if (current.hold === kept) current.hold = undefined
+            setState(now => ({ ...now, kept: false }))
+          }).catch(() => {})
+          // A hold whose track cannot join the line is closed, which hands over to the microphone's own.
+          await send(kept.track).catch(() => kept.close())
+        } else await send(track)
         if (call.current !== current) return
         setState(now => ({ ...now, mic: true, kept: Boolean(current.hold) }))
         // Some browsers only play a voice that arrived before the microphone once there is one.
@@ -331,14 +343,6 @@ export function useTalk(options: TalkOptions) {
         // A line that comes up while the hold is being made gets the microphone at once, not when the hold is ready.
         if (making && track) void send(track).catch(() => {})
         if (!hold) return greet()
-        // The microphone's own track takes over once everything kept has been sent. The hold is only closed when it
-        // has, since until then the hold's track is what carries the person.
-        void hold.live.then(async () => {
-          if (call.current !== current) return
-          if (track) await send(track)
-          try { hold.close() } catch {}
-          if (current.hold === hold) current.hold = undefined
-        }).catch(() => {})
         // It lets go once its track is on the line, so the start of what it kept is not played to nobody. Someone
         // who has already spoken is answered, not greeted over. A hold that does not say is not waited for.
         void sent.catch(() => {}).then(() => Promise.race([hold.release(), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 250))]))

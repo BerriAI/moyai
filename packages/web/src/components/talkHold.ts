@@ -16,10 +16,13 @@ export function talkHoldProcessor() {
     // Counted in samples since the start. What lies between them is still to be sent.
     let read = 0, write = 0
     let phase: "holding" | "draining" | "live" = "holding"
-    // Speech heard while holding: how much, where it began and last was, and its level summed over that time.
-    let loud = 0, onset = 0, last = 0, sum = 0
-    // While draining: the level under which a block is a pause, how long the pause has lasted, and the time spent behind.
-    let quiet = 0, still = 0, behind = 0
+    // Speech heard while holding: how much, where it began and where it last was.
+    let loud = 0, onset = 0, last = 0
+    // The level under which a block is a pause. It is the same while holding and while catching up, so nothing that
+    // counted as said is later skipped as silence, however softly the person goes on.
+    const quiet = 0.01
+    // While draining: how long the pause has lasted, and the time spent behind.
+    let still = 0, behind = 0
     const level = (from: number, length: number) => {
       let power = 0
       for (let i = from; i < from + length; i++) power += ring[i % cap] ** 2
@@ -33,7 +36,7 @@ export function talkHoldProcessor() {
       // counts as spoken too, so a greeting is not said over the rest of the word.
       port.postMessage({ spoke: kept })
       phase = kept ? "draining" : "live"
-      if (kept) read = Math.max(read, onset - preroll), quiet = sum / loud / 3
+      if (kept) read = Math.max(read, onset - preroll)
       else port.postMessage({ live: true })
     }
     return (input: Float32Array | undefined, output: Float32Array) => {
@@ -46,11 +49,11 @@ export function talkHoldProcessor() {
       if (phase === "holding") {
         if (!input) return
         const heard = level(write - n, n)
-        if (heard > 0.01) {
+        if (heard > quiet) {
           if (!loud) onset = write - n
-          loud += n, sum += heard * n, last = write
+          loud += n, last = write
         // A click or a cough long ago is not the start of a sentence.
-        } else if (loud < enough && write - last > rate / 2) loud = sum = 0
+        } else if (loud < enough && write - last > rate / 2) loud = 0
         return
       }
       // A pause is skipped to catch up. It is listened for a little ahead of what is sent and only skipped once it

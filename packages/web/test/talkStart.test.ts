@@ -688,6 +688,22 @@ it("gives the line the microphone's own track once the hold is live, and closes 
   assert.deepEqual(peer.channel.sent, [])
 })
 
+it("goes back to the microphone's own track when the hold stops before the line is up", async t => {
+  const { page, mic, peer, hold, kept } = await holding(t)
+  // The browser stopped the audio the hold runs on, so it keeps nothing any more.
+  await page.step(() => hold.say({ live: true }))
+  assert.deepEqual(peer.replaced, [kept, mic.tracks[0]])
+  assert.equal(kept.stopped, true)
+  assert.equal(mic.tracks[0].stopped, false)
+  // Nothing is being kept, so it does not say it is listening until the line is up.
+  assert.notEqual(page.word(), "Listening")
+
+  await page.step(() => page.posts[0].answer())
+  await page.open(peer)
+  assert.equal(page.word(), "Listening")
+  assert.equal(greetings(peer.channel).length, 1)
+})
+
 it("does not keep a microphone that arrives after the line is up", async t => {
   const page = await scene(t, { hold: true })
   await page.tap()

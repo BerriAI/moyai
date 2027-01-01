@@ -158,6 +158,16 @@ it("keeps the newest 15 seconds when more than that is held", () => {
   assert.deepEqual(out, range(out[0], out[0] + call.rate))
 })
 
+it("sends words said more softly than the first ones, not skipping them as a pause", () => {
+  const call = hold()
+  call.feed(0.5, () => 0.5)
+  call.release()
+  // They go on talking, much more quietly, then stop.
+  const out = call.feed(1, () => 0.03).concat(call.feed(3, silence))
+  assert.equal(out.filter(sample => sample > 0.02 && sample < 0.04).length, call.rate)
+  assert.ok(call.live)
+})
+
 it("does not count words it no longer holds, when the line took longer than it keeps", () => {
   const call = hold()
   call.feed(1, speech)
