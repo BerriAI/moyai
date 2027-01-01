@@ -265,7 +265,7 @@ async function scene(t: TestContext, first: Props) {
   function Harness(props: Props) {
     hook.talk = useTalk({
       busy: false, needsApproval: false, ...props, allowed: true, onStop: async () => {},
-      onSend: async message => { sends.push(message) },
+      onSend: async message => { sends.push(message); return props.sessionId }, onKeep: async () => undefined,
     })
     return null
   }
