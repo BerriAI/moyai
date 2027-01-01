@@ -215,6 +215,7 @@ const DiffLines = React.memo(function DiffLines({ diff }: { diff: FileDiff }) {
   React.useEffect(() => layOutBlocksWhenIdle(lines.current!.querySelectorAll(".diff-block")), [diff])
   return (
     <div ref={lines} className="workspace-diff" style={{ "--diff-columns": diffColumns(diff) } as React.CSSProperties}>
+      <div className="diff-width" />
       {diff.hunks.map((hunk, index) => (
         <React.Fragment key={index}>
           <div className="diff-hunk">{hunk.header}</div>

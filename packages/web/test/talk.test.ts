@@ -155,11 +155,16 @@ it("no rule styles an unnamed element after :has()", () => {
       if (prelude.trim().startsWith("@")) continue
       for (const selector of splitSelectors(prelude)) {
         const subject = afterHas(selector)
-        if (subject !== undefined && !/[.#[]|^[a-z]/i.test(lastCompound(subject))) unnamed.push(`${sheet.pathname.split("/").at(-1)}: ${selector.trim()}`)
+        if (subject !== undefined && !/[.#[]|(?:^|\s)[a-z]/i.test(lastCompound(subject))) unnamed.push(`${sheet.pathname.split("/").at(-1)}: ${selector.trim()}`)
       }
     }
   }
   assert.deepEqual(unnamed, [])
+  const named = (selector: string) => { const subject = afterHas(selector); return subject === undefined || /[.#[]|(?:^|\s)[a-z]/i.test(lastCompound(subject)) }
+  for (const selector of [".home:has(.talk-stage) .home-content > :not(.talk-stage, .home-prompt)", ".a:has(.b) *", ".a:has(.b) ~ :first-child",
+    ":where(.home:has(.talk-stage)) .home-content > :not(.home-prompt)", ".a:has(> .b):hover + :not(.c)::before"]) assert.equal(named(selector), false, selector)
+  for (const selector of [".a:has(.b)", ".a:has(.b) :is(h1, h2)", ".a:has(.b) > :where(li):not(.c)", ".a:not(:has(.b))", ".a:has(.b):not(:has(.c)) .d",
+    ".a:has(~ .b > .c) + :is(.d, .e)", ".a:has(.b) [data-x]", ".a:has(.b) span:not(.c)"]) assert.equal(named(selector), true, selector)
 })
 
 /** Splits a selector list at its top-level commas. */
@@ -174,27 +179,35 @@ function splitSelectors(prelude: string) {
   return [...selectors, prelude.slice(start)]
 }
 
-/** What follows the last top-level :has(), when a combinator follows it. */
+/** What follows the compound that holds a :has(), at any depth, when a combinator follows it. */
 function afterHas(selector: string) {
-  let depth = 0, end = -1
+  let depth = 0, inside = false, end = -1
   for (let at = 0; at < selector.length; at++) {
-    if (selector[at] === "(") { if (!depth && selector.slice(0, at).endsWith(":has")) end = -2; depth++ }
-    else if (selector[at] === ")") { depth--; if (!depth && end === -2) end = at + 1 }
+    if (selector[at] === "(") { if (selector.slice(0, at).endsWith(":has")) inside = true; depth++ }
+    else if (selector[at] === ")") { depth--; if (!depth && inside) { end = at + 1; inside = false } }
   }
   if (end < 0) return undefined
   // The rest of the compound that holds :has() is not a later element.
-  const rest = selector.slice(end).replace(/^(?:[^\s>+~(]|\([^)]*\))*/, "")
-  return rest.trim() ? rest : undefined
+  let rest = end
+  for (let open = 0; rest < selector.length; rest++) {
+    if (selector[rest] === "(") open++
+    else if (selector[rest] === ")") open--
+    else if (!open && /[\s>+~]/.test(selector[rest])) break
+  }
+  return selector.slice(rest).trim() ? selector.slice(rest) : undefined
 }
 
-/** The last compound selector, without what its negations and other functions hold. */
+/** The last compound selector, keeping what :is() and :where() hold and dropping what :not() holds. */
 function lastCompound(selector: string) {
-  let flat = "", depth = 0, negated = 0
-  for (let at = 0; at < selector.length; at++) {
-    const char = selector[at]
-    if (char === "(") { depth++; if (!negated && flat.endsWith(":not")) negated = depth; continue }
-    if (char === ")") { if (negated === depth) negated = 0; depth--; continue }
-    if (!negated) flat += depth ? char.replace(/[\s>+~]/, "") : char
+  let compound = "", depth = 0, negated = 0
+  for (const char of selector.trim()) {
+    if (char === "(") { depth++; if (!negated && compound.endsWith(":not")) negated = depth; compound += " "; continue }
+    if (char === ")") { if (negated === depth) negated = 0; depth--; compound += " "; continue }
+    if (negated) continue
+    // A combinator outside every function starts the next compound.
+    if (!depth && /[\s>+~]/.test(char)) { if (compound.trim()) compound = ""; continue }
+    compound += depth && /[\s>+~,]/.test(char) ? " " : char
   }
-  return flat.trim().split(/[\s>+~]+/).at(-1)!.replace(/::?[a-z-]+/gi, "")
+  // Pseudo-classes and pseudo-elements name nothing: a class, an id, an attribute or a tag does.
+  return compound.replace(/::?[a-z-]+/gi, " ")
 }

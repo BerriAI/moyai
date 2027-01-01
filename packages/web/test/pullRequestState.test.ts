@@ -119,7 +119,7 @@ test("a GitLab repository on a single-label host is still GitLab", () => {
   assert.equal(pullRequestUrl({ repository: "localhost/group/project", number: 4 }), "https://localhost/group/project/-/merge_requests/4")
 })
 
-test("a pull request's description is drawn when it is opened, not with the overview", async t => {
+test("a pull request's overview does not wait for its description", async t => {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   const cleanup: (() => unknown)[] = [() => window.close()]
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
@@ -150,18 +150,21 @@ test("a pull request's description is drawn when it is opened, not with the over
   const description = window.document.querySelector(".pull-request-description") as HTMLDetailsElement
   assert.equal(description.open, false)
   assert.equal(description.querySelector("summary")?.textContent?.trim(), "Description")
-  assert.equal(description.querySelector(".markdown"), null, "a collapsed description is not drawn")
+  assert.equal(description.querySelector(".markdown"), null, "the overview is drawn without the collapsed description")
   await act(async () => {
     description.open = true
     description.dispatchEvent(new window.Event("toggle"))
   })
-  assert.equal(description.querySelector(".markdown h2")?.textContent, "Why")
-  // Closing it again keeps what was drawn.
-  await act(async () => {
-    description.open = false
-    description.dispatchEvent(new window.Event("toggle"))
-  })
-  assert.equal(description.querySelector(".markdown h2")?.textContent, "Why")
+  assert.equal(description.querySelector(".markdown h2")?.textContent, "Why", "opening it draws it at once")
   await act(async () => root.render(createElement(Overview, { details: { ...details, bodyHtml: "" } })))
   assert.equal(description.querySelector("p")?.textContent, "No description.")
+
+  // Left closed, it is drawn in the first quiet moment, so it opens at once and find in page reaches it.
+  const later = createRoot(window.document.body.appendChild(window.document.createElement("div")))
+  cleanup.push(() => act(async () => later.unmount()))
+  await act(async () => later.render(createElement(Overview, { details })))
+  const closed = window.document.querySelectorAll(".pull-request-description")[1]
+  assert.equal(closed.querySelector(".markdown"), null)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
+  assert.equal(closed.querySelector(".markdown h2")?.textContent, "Why")
 })

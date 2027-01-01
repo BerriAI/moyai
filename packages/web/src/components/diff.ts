@@ -106,8 +106,6 @@ export function diffColumns(diff: FileDiff): number {
   let widest = 0
   for (const hunk of diff.hunks) {
     for (const { text } of hunk.lines) {
-      // No line shorter than the widest so far can beat it, since a character is at least one column.
-      if (text.length * 8 <= widest) continue
       let columns = 0
       for (let at = 0; at < text.length; at++) {
         const code = text.charCodeAt(at)

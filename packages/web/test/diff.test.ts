@@ -114,9 +114,9 @@ it("lays out and paints only the diff blocks near the screen, at a size known be
   const block = /\.diff-block \{([^}]*)\}/.exec(css)?.[1]
   assert.ok(block, "workspace.css styles the diff block")
   assert.match(block, /content-visibility: auto/)
-  assert.match(block, /contain-intrinsic-block-size: auto calc\(var\(--diff-lines\) \* 20px\)/, "a block reserves 20px for each of its lines")
-  assert.match(block, /width: max\(100%, calc\(var\(--diff-columns\) \* 1ch \+ 96px\)\)/, "every block is as wide as the widest line")
+  assert.match(block, /contain-intrinsic-block-size: calc\(var\(--diff-lines\) \* 20px\)/, "a block reserves 20px for each of its lines")
   assert.match(block, /min-width: fit-content/, "a block is never narrower than its own lines, which would clip them")
+  assert.match(css, /\.diff-width \{ width: calc\(var\(--diff-columns\) \* 1ch \+ 96px\); \}/, "the diff is as wide as its widest line before that line is drawn")
   assert.match(css, /\.workspace-diff, \.workspace-code \{[^}]*line-height: 20px/, "the reserved height matches the line height")
 })
 
@@ -144,4 +144,19 @@ it("lays out the blocks off screen one at a time in quiet moments, and stops whe
   layOutBlocksWhenIdle([{ firstElementChild: null }], step => { queue.push(step) })
   assert.equal(queue.length, 1, "an empty file asks for nothing")
   queue.shift()!()
+})
+
+it("draws a diff as blocks that say how many lines they hold and how wide the file is", async t => {
+  const { createServer } = await import("vite")
+  const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true, hmr: false }, appType: "custom" })
+  t.after(() => server.close())
+  const { DiffView } = await server.ssrLoadModule("/components/WorkspacePanel.tsx") as typeof import("../src/components/WorkspacePanel")
+  const { createElement } = await import("react")
+  const { renderToStaticMarkup } = await import("react-dom/server")
+  const patch = ["@@ -1,2 +1,60 @@", " first", ...Array.from({ length: 59 }, (_, index) => `+line ${index}`), "@@ -9 +70 @@", "-a much longer line than the others", ""].join("\n")
+  const markup = renderToStaticMarkup(createElement(DiffView, { diff: parseUnifiedDiff(patch) }))
+  assert.match(markup, /class="workspace-diff" style="--diff-columns:34"><div class="diff-width"><\/div>/)
+  assert.deepEqual([...markup.matchAll(/class="diff-block" style="--diff-lines:(\d+)"/g)].map(match => Number(match[1])), [50, 10, 1])
+  assert.equal(markup.match(/class="diff-hunk"/g)?.length, 2)
+  assert.equal(markup.match(/class="diff-line /g)?.length, 61)
 })

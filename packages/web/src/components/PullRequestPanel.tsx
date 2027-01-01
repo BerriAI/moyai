@@ -154,8 +154,19 @@ export function Overview({ details }: { details: PullRequestDetails }) {
   const images = React.useMemo(() => descriptionImages(details.bodyHtml), [details.bodyHtml])
   const dialog = React.useRef<HTMLDialogElement>(null)
   const [preview, setPreview] = React.useState<{ src: string; alt: string }>()
-  // A long description is thousands of elements. It stays collapsed, so it is drawn when first opened.
+  // A long description is thousands of elements and stays collapsed, so the overview does not wait for it.
+  // It is drawn in the first quiet moment after, or at once when it is opened before that.
   const [described, setDescribed] = React.useState(false)
+  React.useEffect(() => {
+    if (described) return
+    const draw = () => setDescribed(true)
+    if (!window.requestIdleCallback) {
+      const timer = window.setTimeout(draw, 200)
+      return () => window.clearTimeout(timer)
+    }
+    const idle = window.requestIdleCallback(draw, { timeout: 2000 })
+    return () => window.cancelIdleCallback(idle)
+  }, [described])
   const { label, Icon } = states[details.state]
   const failed = details.checks?.filter(check => check.state === "failed") ?? []
   return <div className="workspace-body pull-request-overview">
