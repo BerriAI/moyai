@@ -3621,6 +3621,35 @@ describe("ACP process reuse", () => {
     assert.equal((await messages()).at(-1)?.pid, prompts[0].pid)
   })
 
+  it("resumes in the original checkout when a second checkout moves the turn to the workspace root", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    const other = join(workspace, "repositories", "example", "other-project")
+    await mkdir(other, { recursive: true })
+    execFileSync("git", ["init", "--quiet", repo])
+    const req = { ...request(), env: { ACP_TEST_LOG: log, ACP_TEST_SESSION_DIRECTORY: repo } }
+    const repoPrompt = [
+      `Moyai workspace root: ${workspace} (separate from the repository working directory).`,
+      `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspace, ".moyai/handoff-context.md")}, ${join(workspace, ".moyai/repositories.json")}, and ${join(workspace, "repositories/<owner>/<name>")}).`,
+      "Keep the current working directory for commands within the checked-out repository.",
+    ].join("\n") + `\n\n${req.prompt}`
+    const nativeSessionId = await turn(bridge, req, workspace, repoPrompt)
+    assert.equal((await messages()).findLast(line => line.method === "session/new")?.setupCwd, repo)
+
+    execFileSync("git", ["init", "--quiet", other])
+    const offset = (await messages()).length
+    // The conversation stays in its checkout, so the prompt keeps the workspace root note.
+    await turn(bridge, { ...req, runId: "second-clone", nativeSessionId }, workspace, repoPrompt)
+    const calls = (await messages()).slice(offset)
+    const resumes = calls.filter(line => line.method === "session/resume")
+    assert.deepEqual(resumes.map(line => line.setupCwd), [workspace, repo])
+    assert.deepEqual(resumes.map(line => line.nativeId), [nativeSessionId, nativeSessionId])
+    assert.equal(calls.filter(line => line.method === "session/new").length, 0)
+    assert.equal(calls.filter(line => line.method === "session/prompt").length, 1)
+  })
+
   it("does not resume in a directory outside the workspace that a refusal names", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
