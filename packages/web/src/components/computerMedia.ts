@@ -1,13 +1,6 @@
 import type { ComputerMedia } from "@moyai/shared"
 import { defaultUrlTransform, type UrlTransform } from "react-markdown"
-
-export function mediaUrl(sessionId: string, item: ComputerMedia) {
-  return `/api/sessions/${sessionId}/computer/media/${item.id}`
-}
-
-export function mediaName(item: ComputerMedia) {
-  return item.id + (item.kind === "recording" ? ".mp4" : ".png")
-}
+import { mediaName, mediaUrl } from "./mediaFile"
 
 // A markdown image may point at a workspace file. Serve it through the session's
 // workspace image route, which sniffs the bytes and only returns small images.

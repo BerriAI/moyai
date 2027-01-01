@@ -63,6 +63,8 @@ export type MoyaiApiDenial = {
 const MAX_RUN_API_DENIALS = 128
 
 const transcriptFields = ["harnessName", "title", "status", "taskId", "name", "callId", "sourceRunId", "text", "message"]
+/** How the error of a run that a before("turn") hook blocked starts. Such a run is left out of later transcripts. */
+export const blockedTurnError = "Turn blocked by "
 type TranscriptEntry = Pick<SessionEvent, "kind" | "payload">
 type TranscriptContext = { events: TranscriptEntry[]; truncated: boolean }
 
@@ -2003,6 +2005,8 @@ export class PostgresStore implements Store {
         LEFT JOIN runs context
           ON event.kind = 'user_message' AND context.id = event.payload->>'contextRunId'
         WHERE event.session_id = ${sessionId}
+          AND NOT EXISTS (SELECT 1 FROM runs blocked WHERE blocked.id = event.run_id AND blocked.status = 'failed'
+            AND starts_with(blocked.error, ${blockedTurnError}))
           AND NOT (kind = 'user_message' AND payload ? 'contextRunId' AND payload ? 'source'
             AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = event.payload->>'contextRunId' AND (
               r.status = 'completed' OR EXISTS (SELECT 1 FROM session_events s WHERE s.run_id = r.id
@@ -3433,6 +3437,8 @@ export class MemoryStore implements Store {
     for (let i = (mode === "history" ? events.length : Math.min(before - 1, events.length)) - 1; i >= 0; i--) {
       const { kind, payload, runId, seq } = events[i]
       if (!visible.has(kind)) continue
+      const of = runId ? this.runs.get(runId) : undefined
+      if (of?.status === "failed" && of.error?.startsWith(blockedTurnError)) continue
       if (mode === "history" ? (runId ? !priorRuns.has(runId) : seq >= before) || !payload.text
         : mode === "handoff" ? runId !== null || (kind === "assistant_delta" && payload.handoffCompleted === true)
         : kind === "assistant_delta" && completed?.has(runId)) continue
