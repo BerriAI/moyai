@@ -396,7 +396,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     const node = viewport.current
     if (node) {
       node.scrollTop = node.scrollHeight
-      landed.current = node.scrollTop
+      // A hidden conversation has no height, and so nowhere to rest.
+      landed.current = node.clientHeight ? node.scrollTop : Infinity
     }
     follow.current = true
     setShowJump(false)
