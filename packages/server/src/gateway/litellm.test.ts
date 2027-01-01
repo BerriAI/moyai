@@ -866,6 +866,44 @@ describe("gateway MCP metadata cache", () => {
     assert.equal(await gateway.connectedMcpScope("user-3", "rev-1", "docs"), "docs")
   })
 
+  it("fails a connector visibility lookup that never settles and starts a new one for the next caller", { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    let stall = true
+    let lookups = 0
+    const login = {
+      connectorRequest: async (_userId: string, path: string) => {
+        if (path === "/v1/mcp/server") {
+          lookups++
+          // Credential work ahead of the request takes no abort signal.
+          if (stall) await new Promise<never>(() => {})
+          return Response.json([{ server_id: "docs", alias: "docs" }])
+        }
+        if (path === "/v1/mcp/user-env-vars/status") return Response.json([])
+        return new Response("not found", { status: 404 })
+      },
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+
+    const first = gateway.connectedMcpScope("user-1", "rev-1", "docs")
+    const joined = gateway.connectedMcpScope("user-1", "rev-1", "docs")
+    const outcomes = Promise.allSettled([first, joined])
+    await setImmediate()
+    assert.equal(lookups, 1, "the second caller joins the pending lookup")
+    t.mock.timers.tick(9_999)
+    await setImmediate()
+    assert.equal(lookups, 1)
+    t.mock.timers.tick(1)
+    for (const outcome of await outcomes) {
+      assert.equal(outcome.status, "rejected")
+      assert.match(String((outcome as PromiseRejectedResult).reason), /MCP registry timed out/)
+    }
+
+    stall = false
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs"), "docs",
+      "a caller after the deadline must not join the stalled lookup")
+    assert.equal(lookups, 2)
+  })
+
   it("keeps connectors whose access token expired, which the gateway renews on use", async () => {
     const oauth = { auth_type: "oauth2", oauth2_flow: "authorization_code" }
     const login = {

@@ -181,6 +181,9 @@ function policyFor(model?: ModelCapabilities, effort?: ReasoningEffort | null): 
   if (policy.maxOutputTokens || policy.reasoningEffort || policy.adaptiveThinking) return policy
 }
 
+// A healthy lookup takes well under a second. Harnesses give up on tool discovery after 30.
+const MCP_SCOPE_LOOKUP_TIMEOUT_MS = 10_000
+
 export class LiteLLMGateway {
   botKnowledge?: import("./bot-knowledge.js").BotKnowledge
   readonly skills: SkillsHub
@@ -756,7 +759,16 @@ export class LiteLLMGateway {
     const key = JSON.stringify([userId, revision, requested ?? null])
     const pending = this.pendingMcpScopes.get(key)
     if (pending) return pending
-    const lookup = this.loadConnectedMcpScope(userId, revision, requested)
+    // Each gateway request in the lookup has its own limit, but the credential
+    // work ahead of it does not. Callers that share a lookup must not wait on
+    // one that never settles, so it fails here and the next caller starts anew.
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const lookup = Promise.race([
+      this.loadConnectedMcpScope(userId, revision, requested),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("AI gateway MCP registry timed out")), MCP_SCOPE_LOOKUP_TIMEOUT_MS)
+      }),
+    ]).finally(() => clearTimeout(timer))
     this.pendingMcpScopes.set(key, lookup)
     try {
       return await lookup
