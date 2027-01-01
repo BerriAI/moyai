@@ -38,16 +38,19 @@ const channel = `(?:none|${number}(?:%|deg|grad|rad|turn)?)`
 const hexColor = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i
 // No nested functions, so var(), url() and color-mix() never get through.
 const functionColor = new RegExp(String.raw`^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\(\s*${channel}(?:\s*[,/\s]\s*${channel}){2,3}\s*\)$`, "i")
-const family = String.raw`(?:"[\w .-]+"|[a-z][\w-]*(?: [a-z][\w-]*)*)`
-const fontList = new RegExp(String.raw`^${family}(?:\s*,\s*${family})*$`, "i")
+// A family is a double-quoted name or one made of bare words, in any script.
+const word = String.raw`-?[\p{L}_][\p{L}\p{N}_-]*`
+const family = String.raw`(?:"[\p{L}\p{N} ._'-]+"|${word}(?: ${word})*)`
+const fontList = new RegExp(String.raw`^${family}(?:\s*,\s*${family})*$`, "u")
+// Bare, these reset the property instead of naming a family, which breaks the `font` shorthand that reads the token.
+const cssWide = new Set(["inherit", "initial", "unset", "revert", "revert-layer", "default"])
 const radius = /^(?:0|\d{1,2}(?:\.\d+)?px)$/
-
-// The patterns keep a value inside its declaration. The browser then confirms it is a colour it can paint.
-const paintable = (value: string) => typeof CSS === "undefined" || CSS.supports("color", value)
+// The patterns keep a value inside its declaration. The browser then confirms it can use the value.
+const supported = (property: string, value: string) => typeof CSS === "undefined" || CSS.supports(property, value)
 
 const valid: Record<Kind, (value: string) => boolean> = {
-  color: (value) => value.length <= 64 && (hexColor.test(value) || functionColor.test(value)) && paintable(value),
-  font: (value) => value.length <= 200 && fontList.test(value),
+  color: (value) => value.length <= 64 && (hexColor.test(value) || functionColor.test(value)) && supported("color", value),
+  font: (value) => value.length <= 200 && fontList.test(value) && !value.split(",").some((name) => cssWide.has(name.trim().toLowerCase())) && supported("font-family", value),
   radius: (value) => radius.test(value) && parseFloat(value) <= 24,
 }
 const expected: Record<Kind, string> = {

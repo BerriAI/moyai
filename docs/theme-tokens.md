@@ -48,20 +48,22 @@ The defaults and where each colour is used are in the [visual direction](../pack
 | `--ui-overlay` | colour | Scrim behind dialogs |
 | `--ui-font` | font list | Text |
 | `--ui-font-mono` | font list | Code, paths, branches, commands |
-| `--ui-radius` | radius | Rows, toggles and buttons |
+| `--ui-radius` | radius | Rows, menu items, inputs and cards that read it. See the note below |
 
 ## Allowed values
 
 | Value | Accepted | Examples |
 | --- | --- | --- |
 | colour | A hex colour, or one `rgb()`, `rgba()`, `hsl()`, `hsla()`, `hwb()`, `lab()`, `lch()`, `oklab()` or `oklch()` function made of plain numbers, percentages, angles or `none` | `#f06`, `#ff006680`, `rgb(255 0 102 / .5)`, `oklch(62% 0.25 12)` |
-| font list | Comma-separated family names. Put a name in double quotes when it contains a dot or a word that starts with a digit | `"Inter", system-ui, sans-serif` |
+| font list | Comma-separated family names, in any script. Put a name in double quotes when it contains a dot, an apostrophe or a word that starts with a digit. A bare `inherit`, `initial`, `unset`, `revert`, `revert-layer` or `default` is refused | `"Inter", system-ui, sans-serif`, `-apple-system, "Segoe UI", sans-serif` |
 | radius | `0`, or pixels from `0px` to `24px` | `4px` |
 
-Colour names, `var()`, `url()`, `calc()`, `color-mix()` and any other nested function are refused. The font list only names families, so a plugin that wants a web font must get it onto the page some other way.
+Colour names, `var()`, `url()`, `calc()`, `color-mix()` and any other nested function are refused. In a browser, a colour or font list must also pass `CSS.supports()`. The font list only names families, so a plugin that wants a web font must get it onto the page some other way.
 
 ## Not themeable
 
-These are refused as unknown tokens: `--ui-gutter`, `--ui-page-width`, `--ui-reading-width`, `--ui-topbar-height`, `--ui-details-width`, `--ui-control-height` and `--ui-shadow`. The sizes change with screen width and touch input, and an override would break those rules. The Tailwind `--color-*` and `--radius-*` variables follow the `--ui-*` tokens and are not set directly.
+These are refused as unknown tokens: `--ui-gutter`, `--ui-page-width`, `--ui-reading-width`, `--ui-topbar-height`, `--ui-details-width`, `--ui-control-height` and `--ui-shadow`. The sizes change with screen width and touch input, and an override would break those rules.
+
+The Tailwind `--color-*` variables follow the `--ui-*` colour tokens, so shared components such as `Button` and `Badge` pick up colour overrides. The Tailwind `--radius-*` sizes are fixed and do not follow `--ui-radius`: corners drawn with `rounded-md`, `rounded-lg` and the like, including the shared `Button`, keep their size. Neither set can be passed to `ui.theme()`.
 
 Keep the [visual direction](../packages/web/ui/DESIGN.md) in mind when picking colours: text must stay readable on the surfaces behind it, in both appearances.

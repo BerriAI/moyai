@@ -137,6 +137,8 @@ test("unknown tokens and unsafe values are refused and change nothing", () => {
     ]) refuse({ "--ui-accent": value }, /--ui-accent must be/)
     refuse({ "--ui-font": '"Inter"; } body { display: none' }, /--ui-font must be/)
     refuse({ "--ui-font": 'Inter, url(https://example.com/x)' }, /--ui-font must be/)
+    // Bare CSS-wide keywords name no family and would break the `font` shorthand that reads the token.
+    for (const value of ["inherit", "Inter, inherit", "initial, sans-serif", "unset", "revert", "REVERT-LAYER", "default", "--ui-danger", "Inter,, serif", '"Inter\\"']) refuse({ "--ui-font": value }, /--ui-font must be/)
     refuse({ "--ui-radius": "400px" }, /--ui-radius must be/)
     refuse({ "--ui-radius": "calc(1px + 1px)" }, /--ui-radius must be/)
     // One bad value refuses the whole call, including the values that were fine.
@@ -159,6 +161,34 @@ test("every accepted colour, font and radius form reaches the page unchanged", (
     assert.equal(token("--ui-font-mono"), "JetBrains Mono, ui-monospace, monospace")
     assert.equal(token("--ui-radius"), "0")
     remove()
+    // System font names, names in other scripts, and quoted names with an apostrophe or the word "inherit".
+    for (const value of ['-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif', "\u6e38\u30b4\u30b7\u30c3\u30af, \"Noto Sans JP\", sans-serif", `"Baskerville's Old Face", serif`, '"inherit", serif']) {
+      const removeFont = ui.theme({ "--ui-font": value })
+      assert.equal(token("--ui-font"), value)
+      removeFont()
+    }
+  })
+})
+
+test("a value the browser cannot use is refused even when its shape is allowed", () => {
+  withApp(({ token, document }) => {
+    loadShippedTheme(document)
+    const globals = globalThis as unknown as Record<string, unknown>
+    const asked: string[] = []
+    // Stands in for the browser, which knows `rgb(1 / 2 / 3)` is not a colour. "Broken Font" plays a font list it rejects.
+    globals.CSS = { supports: (property: string, value: string) => { asked.push(property); return value !== "rgb(1 / 2 / 3)" && value !== "Broken Font" } }
+    try {
+      const remove = ui.theme({ "--ui-accent": "#ff0066", "--ui-font": "Inter, sans-serif" })
+      assert.deepEqual(asked, ["color", "font-family"])
+      assert.throws(() => ui.theme({ "--ui-muted": "#fff", "--ui-accent": "rgb(1 / 2 / 3)" }), /--ui-accent must be/)
+      assert.throws(() => ui.theme({ "--ui-font": "Broken Font" }), /--ui-font must be/)
+      // The refused calls left the earlier override and the other tokens as they were.
+      assert.equal(token("--ui-accent"), "#ff0066")
+      assert.equal(token("--ui-muted"), "#9a9eab")
+      assert.equal(token("--ui-font"), "Inter, sans-serif")
+      remove()
+      assert.equal(token("--ui-accent"), "#8794ff")
+    } finally { delete globals.CSS }
   })
 })
 
