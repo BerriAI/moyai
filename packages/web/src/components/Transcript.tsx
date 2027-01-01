@@ -539,8 +539,11 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
         // A hidden conversation has no height, and reads as resting at the end wherever the reader left it.
         if (!node.clientHeight) return
         mark()
-        if (node.scrollHeight - node.scrollTop - node.clientHeight < 48) landed.current = node.scrollTop
-        else if (node.scrollTop < landed.current - 1) landed.current = Infinity
+        // The view rests where it is while it is at the end, or was resting and has not moved up. Moving up is
+        // leaving, even by a little: a reply that keeps growing would otherwise pull a slow drag back before it
+        // got clear, and again each time the finger wobbled. Dense screens lose a pixel or two to rounding.
+        const atEnd = node.scrollHeight - node.scrollTop - node.clientHeight <= 2
+        landed.current = atEnd || node.scrollTop >= landed.current - 1 ? node.scrollTop : Infinity
         follow.current = landed.current !== Infinity
         setShowJump(!follow.current)
       }}>

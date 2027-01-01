@@ -90,11 +90,15 @@ it("never starts the harness when a before(\"turn\") hook throws, and tells afte
   assert.deepEqual(ended.map(turn => turn.result), [{ status: "failed", text: 'Turn blocked by hook "guard": no secrets in prompts' }])
 })
 
-it("blocks a turn whose hooks leave no prompt", async () => {
+it("blocks a turn whose hooks leave no prompt, or instructions that are not a list of strings", async () => {
   const { fake, moyai, run } = setup([{ steps: ["unreachable"] }])
-  moyai.before("turn", turn => ({ ...turn, prompt: "  " }))
+  const remove = moyai.before("turn", turn => ({ ...turn, prompt: "  " }))
 
   await assert.rejects(collect(run("go")), /they left no prompt/)
+  remove()
+  moyai.before("turn", turn => ({ ...turn, instructions: "Be brief." as unknown as string[] }))
+  await assert.rejects(collect(run("go")), /instructions must be a list of strings/)
+
   assert.deepEqual(fake.requests(), [])
 })
 
@@ -153,7 +157,8 @@ it("gives the hook what earlier updates said about a tool call when the request 
     ],
   }])
   const seen: unknown[] = []
-  moyai.before("tool", tool => { seen.push(tool) })
+  // Editing the input in place must not change what the second request shows.
+  moyai.before("tool", tool => { seen.push(structuredClone(tool)); (tool.input as { path: string }).path = "/" })
 
   await collect(run("clean up"))
 
