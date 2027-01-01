@@ -117,7 +117,9 @@ export function settledStatus({ status, checkpointAfterFailure }: Pick<Session, 
 export function rowState(session: Session, sent: Date, now = Date.now()): { tone: RowTone; label: string } {
   const status = settledStatus(session)
   switch (status) {
-    case "allocating": case "running": return { tone: "working", label: "Working" }
+    case "allocating": return { tone: "working", label: "Working" }
+    // While it runs, the row says what the agent is doing right now instead of only that it is busy.
+    case "running": return { tone: "working", label: session.activity || "Working" }
     case "waiting_approval": return { tone: "attention", label: "Needs approval" }
     case "failed": return { tone: "failed", label: "Failed" }
     case "archived": return { tone: "quiet", label: "Archived" }
