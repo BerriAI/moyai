@@ -63,6 +63,18 @@ function importProblem(name, allowed, packageDir, file, specifier) {
   return APP_DEPENDENCY.test(dependency) ? `${dependency} belongs to an app or plugin` : undefined
 }
 
+// A dependency is judged by its name and by what it installs, so an alias such
+// as "client": "npm:@slack/web-api@^8" or a path into another package cannot hide it.
+function dependencyProblem(name, allowed, packageDir, manifestPath, dependency, spec) {
+  const byName = importProblem(name, allowed, packageDir, manifestPath, dependency)
+  if (byName) return byName
+  if (/^(file|link):/.test(spec)) return `"${spec}" installs from a local path; depend on a package by name instead`
+  if (!spec.startsWith("npm:")) return undefined
+  const target = spec.slice("npm:".length).replace(/(?!^)@[^/]*$/, "")
+  const byTarget = importProblem(name, allowed, packageDir, manifestPath, target)
+  return byTarget ? `it is an alias for ${target}; ${byTarget}` : undefined
+}
+
 /** Returns one line per forbidden import under `<root>/packages/{core,durable}`. */
 export function findBoundaryViolations(root) {
   const violations = []
@@ -74,8 +86,8 @@ export function findBoundaryViolations(root) {
     if (existsSync(manifestPath)) {
       const manifest = JSON.parse(readFileSync(manifestPath, "utf8"))
       for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
-        for (const dependency of Object.keys(manifest[field] ?? {})) {
-          const problem = importProblem(name, allowed, packageDir, manifestPath, dependency)
+        for (const [dependency, spec] of Object.entries(manifest[field] ?? {})) {
+          const problem = dependencyProblem(name, allowed, packageDir, manifestPath, dependency, String(spec))
           if (problem) report(manifestPath, `${field} lists "${dependency}": ${problem}`)
         }
       }

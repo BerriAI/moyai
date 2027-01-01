@@ -30,7 +30,7 @@ test("imports that point down are allowed", () => {
     violationsFor({
       "packages/core/src/index.ts": 'import { readFile } from "node:fs/promises"\nimport { z } from "zod"\nimport type { Run } from "@moyai/shared"\nexport * from "./run.js"\n',
       "packages/core/src/run.ts": "export {}\n",
-      "packages/durable/package.json": JSON.stringify({ dependencies: { "@moyai/core": "*", pg: "^8.0.0" } }),
+      "packages/durable/package.json": JSON.stringify({ dependencies: { "@moyai/core": "*", pg: "^8.0.0", zod3: "npm:zod@^3.24.2" } }),
       "packages/durable/src/index.ts": 'import "@moyai/core"\nimport "@moyai/shared/mcp-http"\nimport "@moyai/runner"\nimport "./sessions/team-aliases.js"\n'
     }),
     []
@@ -52,6 +52,9 @@ const forbidden = {
   "a local Teams folder": ["packages/core/src/index.ts", 'import "./teams/index.js"\n'],
   "app code that nothing imports yet": ["packages/durable/src/slack/events.ts", "export {}\n"],
   "an app dependency in package.json": ["packages/core/package.json", JSON.stringify({ dependencies: { "@slack/web-api": "^8.0.0" } })],
+  "an aliased app dependency in package.json": ["packages/durable/package.json", JSON.stringify({ dependencies: { client: "npm:@slack/web-api@^8.0.0" } })],
+  "an aliased app package in package.json": ["packages/core/package.json", JSON.stringify({ devDependencies: { up: "npm:@moyai/server" } })],
+  "a local path dependency in package.json": ["packages/core/package.json", JSON.stringify({ dependencies: { up: "file:../server" } })],
   "durable listed as a core dependency": ["packages/core/package.json", JSON.stringify({ dependencies: { "@moyai/durable": "*" } })]
 }
 
