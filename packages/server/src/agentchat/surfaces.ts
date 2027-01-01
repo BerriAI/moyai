@@ -12,6 +12,12 @@ export const chatSurfaces: Record<ChatSurfaceId, AgentChatDefinition> = {
   teams: teamsDefinition,
 }
 
+/** The definition of the surface a turn's source came from, if it came from one. */
+export function chatSurface(source: unknown): AgentChatDefinition | undefined {
+  const kind = source && typeof source === "object" && "kind" in source ? source.kind : undefined
+  return typeof kind === "string" && Object.hasOwn(chatSurfaces, kind) ? chatSurfaces[kind as ChatSurfaceId] : undefined
+}
+
 /** Surface-specific reply rules appended after the shared chat instructions. */
 export function chatReplyStyle(kind: string, context: ReplyContext): string[] {
   return chatSurfaces[kind as ChatSurfaceId]?.replyStyle(context) ?? []
