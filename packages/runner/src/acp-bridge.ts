@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { rmSync, writeFileSync } from "node:fs"
-import { access, constants, rm } from "node:fs/promises"
-import { delimiter, join, resolve } from "node:path"
+import { rm } from "node:fs/promises"
+import { join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
@@ -32,7 +32,7 @@ import { refusedSessionDirectory, repositoryCwd } from "./session-directory.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import { invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
-import { harnessForCommand, harnessInvocation } from "./harness-launch.js"
+import { addedHarnessEnv, addedHarnessSecrets, harnessForCommand, harnessInvocation, harnessLaunch, isExecutableAvailable, type AddedHarnesses } from "./harness-launch.js"
 import {
   codexContextConfig, generatedPiAgentDirectory, harnessIdEnvironment, harnessPrewarmProfile, harnessSpawnEnvironment, openCodeModelId, piModelId,
   usesOpenCodeConfig, type HarnessProfile,
@@ -910,7 +910,7 @@ function asksPermission(req: Pick<AcpTurn, "harness" | "permissionMode">) {
 function spawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string,
   gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, moyaiGateway: boolean, ask = false,
-  localHarnessAuth = false, relay = false,
+  localHarnessAuth = false, relay = false, added?: AddedHarnesses,
 ): NodeJS.ProcessEnv {
   // The runner's own NODE_ENV (production in deployments) must not reach workloads,
   // where it changes build and dependency behavior; only an explicit override sets it.
@@ -919,7 +919,7 @@ function spawnEnvironment(
   const env = { ...inherited, ...overrides }
   // Catalog defaults (harnesses.json) apply only where neither the turn nor the runner sets a value,
   // so prewarm and claim environments always match.
-  const defaults = Object.fromEntries(Object.entries(harnessDefaults(harness.id).env)
+  const defaults = Object.fromEntries(Object.entries({ ...addedHarnessEnv(harness.id, added), ...harnessDefaults(harness.id).env })
     .filter(([name]) => !overrides[name] && !process.env[name]))
   if (localHarnessAuth) {
     // The existing CLI's HOME, credentials, provider and selected model remain its own.
@@ -990,11 +990,11 @@ function receivesHttpMcp(entry: { capabilities?: AgentCapabilities; piAgentDirec
 
 function relaySpawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string, relay: AcpRelaySession,
-  ask = false,
+  ask = false, added?: AddedHarnesses,
 ): NodeJS.ProcessEnv {
   const gateway = relay.gatewayUrl
   const env = spawnEnvironment(harness, computer, overrides, model, gateway, "<RUNNER_RELAY>",
-    gateway.slice(0, -3), "<RUNNER_RELAY>", true, ask, false, true)
+    gateway.slice(0, -3), "<RUNNER_RELAY>", true, ask, false, true, added)
   env.MOYAI_LITELLM_BASE_URL = new URL("/v1", gateway).href
   env.MOYAI_LITELLM_API_KEY = relay.scriptKey
   return env
@@ -1287,6 +1287,7 @@ export class AcpBridge {
   private readonly promptTimeoutMs: number
   private readonly earlyAttachTurnWaitMs: number
   private readonly toolUpdateIntervalMs: number
+  private readonly harnesses?: AddedHarnesses
   private closed = false
   private readonly pendingDisposals = new Set<Promise<void>>()
   private readonly disposingEntries = new Map<LiveProcess, string | undefined>()
@@ -1310,7 +1311,10 @@ export class AcpBridge {
     promptTimeoutMs?: number
     toolUpdateIntervalMs?: number
     earlyAttachTurnWaitMs?: number
+    /** Harnesses added with moyai.harness(). A turn may launch them as well as the built-in ones. */
+    harnesses?: AddedHarnesses
   } = {}) {
+    this.harnesses = options.harnesses
     this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
     const idleMs = options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS
     this.idleMs = positiveInteger(idleMs, 5 * 60_000)
@@ -1476,7 +1480,7 @@ export class AcpBridge {
   async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal, waitFor?: readonly string[]): Promise<boolean> {
     if (this.closed || this.processes.size || this.prepared.size || this.disposingEntries.size) return false
     const candidates = DEFAULT_HARNESSES.filter(harness => PREWARM_MODELS.has(harness.id))
-    const available = await Promise.all(candidates.map(harness => isCommandAvailable(harness.command)))
+    const available = await Promise.all(candidates.map(harness => isExecutableAvailable(harnessInvocation(harness.command)?.executable)))
     const cwd = await repositoryCwd(workspaceDir)
     const relayBase = await this.relay.listen()
     signal.throwIfAborted()
@@ -1507,7 +1511,7 @@ export class AcpBridge {
     if (req.localHarnessAuth || !req.nativeSessionId || !harnessForCommand(req.harness.command)?.reusable
       || !stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1")
       || this.closed || this.prepared.size || this.processes.size || this.disposingEntries.size) return
-    const [cwd, available] = await Promise.all([repositoryCwd(resolve(workspaceDir)), isCommandAvailable(req.harness.command)])
+    const [cwd, available] = await Promise.all([repositoryCwd(resolve(workspaceDir)), isExecutableAvailable(harnessLaunch(req.harness, this.harnesses)?.executable)])
     if (!available || signal.aborted || this.closed) return
     const relayBase = await this.relay.listen()
     if (signal.aborted || this.closed || this.prepared.size || this.processes.size || this.disposingEntries.size) return
@@ -1530,7 +1534,7 @@ export class AcpBridge {
     try {
       entry = this.spawnProcess(harness, cwd, (relay, git) => {
         const gatewayUrl = relay!.gatewayUrl
-        env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, relay!))
+        env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, relay!, false, this.harnesses))
         if (!restore) profile = harnessPrewarmProfile(harness.command, env, model, gatewayUrl)
         const spawnEnv = restore ? { ...env, MOYAI_SESSION_ID: restore.sessionId }
           : profile ? { ...env, ...profile.env } : env
@@ -1668,7 +1672,7 @@ export class AcpBridge {
         const expectedEnvironment = () => {
           const expected = withoutGitHubCredentials(relaySpawnEnvironment(
             req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!,
-            asksPermission(req),
+            asksPermission(req), this.harnesses,
           ))
           if (req.harness.command === "codex-acp") {
             expected.CODEX_CONFIG = codexContextConfig(expected.CODEX_CONFIG, req.modelId)
@@ -1790,7 +1794,7 @@ export class AcpBridge {
     fingerprint: string, directGatewayKey: string | undefined, sessionId: string | null,
     relayBase?: string, gitWorkspaceRoot?: string,
   ): LiveProcess {
-    const invocation = harnessInvocation(harness.command)
+    const invocation = harnessLaunch(harness, this.harnesses)
     if (!invocation || !isDeepStrictEqual(harness.args, invocation.args)) {
       throw new Error("Harness launch configuration is not in the allowlist")
     }
@@ -1954,7 +1958,8 @@ export class AcpBridge {
     const key = JSON.stringify([workspaceRoot, req.sessionId, req.writerEpoch,
       req.attribution["x-moyai-user-id"], req.attribution["x-moyai-team-id"]])
     const cached = this.processes.get(key)
-    if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
+    const launch = harnessLaunch(req.harness, this.harnesses)
+    if (launch && (cached?.command === req.harness.command || await isExecutableAvailable(launch.executable))) {
       const cwd = await repositoryCwd(workspaceRoot)
       if (harnessForCommand(req.harness.command)?.reusable || req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret)
@@ -2070,9 +2075,9 @@ export class AcpBridge {
         const environment = (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => {
           const env = {
             ...(useGatewayRelay
-              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!, asksPermission(req))
+              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!, asksPermission(req), this.harnesses)
               : spawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId,
-                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req), localHarnessAuth)),
+                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req), localHarnessAuth, false, this.harnesses)),
             MOYAI_SESSION_ID: req.sessionId,
             ...personalEnv,
             ...(turnScoped ? { MOYAI_RUN_ID: req.runId } : {}),
@@ -2111,7 +2116,7 @@ export class AcpBridge {
           })
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
-          const relaySecrets = [relaySecret, entry.relay?.scriptKey]
+          const relaySecrets = [relaySecret, entry.relay?.scriptKey, ...addedHarnessSecrets(req.harness.id, this.harnesses)]
           for (const secret of relaySecrets) if (secret) addSecret?.(secret)
           entry.redactStderr = withRedactedSecrets(relaySecrets, () =>
             AsyncLocalStorage.bind((text: string) => redactRunnerText(text)),
@@ -3114,19 +3119,4 @@ export class AcpBridge {
 
     emit({ type: "complete", text: fullText, blankFinal: Boolean(fullText) && !hasVisibleText(fullText) })
   }
-}
-
-async function isCommandAvailable(cmd: string): Promise<boolean> {
-  const invocation = harnessInvocation(cmd)
-  if (!invocation) return false
-  const pathDirs = (process.env.PATH ?? "").split(delimiter).filter(Boolean)
-  for (const dir of pathDirs) {
-    try {
-      await access(join(dir, invocation.executable), constants.X_OK)
-      return true
-    } catch {
-      // continue checking PATH
-    }
-  }
-  return false
 }

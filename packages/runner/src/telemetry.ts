@@ -43,6 +43,14 @@ export function withRedactedSecrets<T>(
   return secretStore.run({ initial, issued: inherited?.issued ?? new Set() }, fn)
 }
 
+const SECRET_ENV_KEY_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH|DATABASE_URL|DB_URL)/i
+
+/** Whether an environment variable holds a value to hide, judged by its name. */
+export function isEnvironmentSecret(key: string, value: string | undefined): value is string {
+  return SECRET_ENV_KEY_RE.test(key) && typeof value === "string"
+    && value.length >= 4 && !/^(true|false)$/i.test(value)
+}
+
 export function addRedactedSecret(secret: string): void {
   if (secret.length >= 4) secretStore.getStore()?.issued.add(secret)
 }

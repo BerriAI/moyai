@@ -2,6 +2,21 @@
 
 Start with the task someone came to do. On Home, that is writing a prompt. In a session, it is reading the answer or deciding whether to allow an action. In Settings, it is finding the right scope and changing one thing.
 
+## Rules for every change
+
+These hold on every surface. A person or an agent building UI here follows them without being asked, and a reviewer checks them.
+
+1. **Sizes come from the scales.** Text, weight, spacing, radius, control height and duration are tokens from the [scales](ui/DESIGN.md#scales), and colors are `--ui-*` tokens. `npm run test -w @moyai/web` fails when a stylesheet gains an off-scale value.
+2. **Reuse before you write.** Take headings, fields, rows, dialogs, empty states and errors from [ManagementUI](src/components/ManagementUI.tsx) and buttons, inputs and badges from [ui/components](ui/components/ui). If a pattern is missing, add it there once. Do not restyle a shared component from a page's stylesheet.
+3. **One heading ladder.** A page title is 20px semibold and appears once. A section title is 14px semibold. A description is 13px muted and at most about 64 characters wide. Nothing else is a heading.
+4. **Every control has every state.** Rest, hover, focus-visible, pressed, disabled and, where it applies, selected and loading. A disabled button is `--ui-secondary` with muted text, never a dimmed primary. Hover and selection never change a font weight, so nothing shifts.
+5. **Things line up.** Content on one surface shares a left edge and a column width. Controls in one row share a height and a baseline. Numbers that change or sit in a column use tabular figures.
+6. **Targets are big enough.** 28px or more for an icon button with a pointer and 44px on touch, reaching past the glyph when it is smaller. Icon-only buttons have a tooltip and an `aria-label`.
+7. **Waiting is quiet, then clear.** Show nothing for the first 200ms, then a spinner or a skeleton the size of what is coming, kept for at least 300ms so it does not flash. A button that started something keeps its label and shows progress in place.
+8. **Empty, failed and locked states are designed.** Empty is one muted sentence and one action, compact when it sits inside a form. A failure is shown once, beside what failed, with a way to retry. A setting someone else controls stays visible and says who controls it.
+9. **State never rides on color alone.** Pair it with a word or an icon, and use the same words everywhere: Working, Needs you, Failed, Ready.
+10. **Look at it before calling it done.** Open the real app in dark and light at 1440 by 900 and at a phone width, with real content: a long name, an empty list, a failure. Attach the screenshots to the pull request.
+
 ## Layout
 
 Use the [shared navigation](src/components/Sidebar.tsx) and [theme](ui/theme.css), and follow the [visual direction](ui/DESIGN.md). A 56px rail holds destinations, with appearance directly above Settings. The adjacent `SidebarPane` holds sessions or settings. Reuse its header, collapse button and `sidebar-link` rows. Each list can collapse independently. Use a book for Skills and a gear for Settings.
@@ -40,8 +55,8 @@ At 720px and below, move navigation into the drawer. Adapt each panel to its ava
 
 - Use `--ui-canvas` for the workspace, `--ui-subtle` for the side pane and `--ui-secondary` for inputs. Leave space between groups. Keep shadows for floating controls.
 - Give hover and selection distinct tones with `--ui-hover` and `--ui-selection`. Reserve blue for focus, links, active icons and mentions. Pair semantic color with a word, icon or diff sign.
-- Use Geist for text and Geist Mono for code, commands and paths. Use 14px for titles, messages and controls, 12px for bylines and times, 11px for section labels. Use sentence case.
-- Use an 8px control radius, 8–12px between related controls and 24–28px between sections. The shared gutter scales with the viewport.
+- Use Geist for text and Geist Mono for code, commands and paths. Use 14px for titles, messages and controls, 13px for descriptions, 12px for bylines and counts, 11px for section labels and row times. Use sentence case.
+- Use an 8px control radius, 8–12px between related controls and 24–32px between sections. The shared gutter scales with the viewport. Every step is in the [scales](ui/DESIGN.md#scales).
 
 ## Build a page
 
