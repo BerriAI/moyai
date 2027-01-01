@@ -5,7 +5,6 @@ import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import type { MemorySlice, SliceMethods, SliceOperation, StoreSlice } from "./slice.js"
-import { outcomesSlice } from "../plugins/outcomes/store.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -19,9 +18,6 @@ import {
   type Automation,
   type Bot,
   type Connection,
-  type Outcome,
-  type OutcomeData,
-  type OutcomePost,
   type LocalHandoff,
   type SandboxPlugin,
   type UserRole,
@@ -343,21 +339,6 @@ export interface Store {
   getBot(id: string): Promise<Bot | null>
   botInUse(id: string): Promise<boolean>
   deleteBot(id: string): Promise<boolean>
-
-  // Outcomes
-  listOutcomes(ownerId?: string): Promise<Outcome[]>
-  getOutcome(id: string): Promise<Outcome | null>
-  upsertOutcome(outcome: Outcome): Promise<Outcome>
-  deleteOutcome(id: string): Promise<boolean>
-  getOutcomeData(id: string): Promise<OutcomeData | null>
-  // Runs under a row lock so concurrent tool calls never drop each other's writes.
-  /**
-   * Changes an outcome's data under its lock. `claim` names a piece of work: `fresh` is
-   * true only the first time that name is seen, and is saved together with the change.
-   */
-  updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string): Promise<OutcomeData | null>
-  addOutcomePost(post: OutcomePost): Promise<OutcomePost>
-  listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]>
 
   // Automations
   upsertAutomation(auto: Automation, expectedRevision?: string): Promise<Automation | null>
@@ -2135,19 +2116,6 @@ export class PostgresStore implements Store {
     return res.length > 0
   }
 
-  // Outcome storage lives in plugins/outcomes. These stay until every caller asks it directly.
-  private get outcomes() { return this.slice(outcomesSlice) }
-  listOutcomes(ownerId?: string) { return this.outcomes.listOutcomes(ownerId) }
-  getOutcome(id: string) { return this.outcomes.getOutcome(id) }
-  upsertOutcome(outcome: Outcome) { return this.outcomes.upsertOutcome(outcome) }
-  deleteOutcome(id: string) { return this.outcomes.deleteOutcome(id) }
-  getOutcomeData(id: string) { return this.outcomes.getOutcomeData(id) }
-  updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string) {
-    return this.outcomes.updateOutcomeData(id, update, claim)
-  }
-  addOutcomePost(post: OutcomePost) { return this.outcomes.addOutcomePost(post) }
-  listOutcomePosts(outcomeId: string, limit: number, before?: string) { return this.outcomes.listOutcomePosts(outcomeId, limit, before) }
-
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     return this.db.transaction(async tx => {
       const { id, ownerId, createdAt, lastRunAt, lastRunSessionId, lastRunStatus, lastRunError, lastStartError, ...settings } = a
@@ -3470,18 +3438,6 @@ export class MemoryStore implements Store {
   async deleteBot(id: string): Promise<boolean> {
     return this.bots.delete(id)
   }
-
-  // Outcome storage lives in plugins/outcomes. These stay until every caller asks it directly.
-  listOutcomes(ownerId?: string) { return this.slice(outcomesSlice).listOutcomes(ownerId) }
-  getOutcome(id: string) { return this.slice(outcomesSlice).getOutcome(id) }
-  upsertOutcome(outcome: Outcome) { return this.slice(outcomesSlice).upsertOutcome(outcome) }
-  deleteOutcome(id: string) { return this.slice(outcomesSlice).deleteOutcome(id) }
-  getOutcomeData(id: string) { return this.slice(outcomesSlice).getOutcomeData(id) }
-  updateOutcomeData(id: string, update: (data: OutcomeData, fresh: boolean) => OutcomeData, claim?: (data: OutcomeData) => string) {
-    return this.slice(outcomesSlice).updateOutcomeData(id, update, claim)
-  }
-  addOutcomePost(post: OutcomePost) { return this.slice(outcomesSlice).addOutcomePost(post) }
-  listOutcomePosts(outcomeId: string, limit: number, before?: string) { return this.slice(outcomesSlice).listOutcomePosts(outcomeId, limit, before) }
 
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     const current = this.automations.get(a.id)
