@@ -1,0 +1,70 @@
+# Run a turn with `@moyai/core`
+
+`@moyai/core` runs one agent turn in your own process. It starts a harness, sends it a prompt and streams back what the harness does. It needs no Moyai server.
+
+> **Core alone gives you no sandbox and no crash recovery.** The harness runs as you, in the folder you name, with your files, credentials and network. Core allows every tool call the harness asks permission for. If your process or the harness dies, the turn is lost and nothing resumes it. Sessions, the sandbox, credentials and recovery come from the Moyai server.
+
+The package lives in this repository at `packages/core` and is not published to npm yet.
+
+## Run one turn
+
+```ts
+import { Moyai } from "@moyai/core"
+
+const moyai = new Moyai({ gateway: "https://litellm.example.com", apiKey: process.env.LITELLM_API_KEY })
+
+moyai.harness({
+  id: "my-agent",
+  launch: { executable: "my-agent-acp", args: [] },
+  env: { MY_AGENT_LOG_LEVEL: "warn" },
+})
+
+const { events } = moyai.run({
+  harness: "my-agent",
+  model: "claude-sonnet-5-5",
+  prompt: "Fix the failing test",
+  workspace: process.cwd(),
+})
+
+for await (const event of events) {
+  if (event.type === "update" && event.update.sessionUpdate === "agent_message_chunk" && event.update.content.type === "text") {
+    process.stdout.write(event.update.content.text)
+  }
+  if (event.type === "done") console.log(`\n${event.stopReason}`)
+}
+```
+
+- **Harness.** Any program that speaks the [Agent Client Protocol](https://agentclientprotocol.com) over stdio. Core starts `launch.executable` with `launch.args` in `workspace`. `env` holds defaults: a variable already set in your own environment wins.
+- **Gateway.** Core passes `gateway` and `apiKey` to the harness as `MOYAI_LITELLM_BASE_URL` and `MOYAI_LITELLM_API_KEY`. A harness that reads other variables needs them in `env` or in your environment. A `Moyai` created with `{ server }` cannot `run()`: the server runs its own turns.
+- **Model.** Core selects `model` through the harness's ACP model option. A harness that has no way to take a model keeps its own default.
+- **Events.** Each `update` event carries one ACP session update exactly as the harness sent it. The last event is `done` with the stop reason. The turn starts when you start reading `events`; leaving the loop early stops the harness.
+- **Errors.** `run()` throws for a harness that was never added. Reading `events` throws if the harness cannot start, exits early or fails the prompt. An early exit names the harness and includes the end of its stderr.
+
+## Test without a model
+
+`@moyai/core/testing` exports a fake harness that replays scripted ACP turns. It is a real ACP process, launched the same way as any other harness, so your tests exercise the real path with no model and no network.
+
+```ts
+import { Moyai } from "@moyai/core"
+import { fakeHarness } from "@moyai/core/testing"
+
+const fake = fakeHarness({
+  turns: [
+    { steps: ["Reading the file. ", { sessionUpdate: "tool_call", toolCallId: "call-1", title: "Read README.md", status: "completed" }, "Done."] },
+    { steps: ["partial answer"], error: "model overloaded" },
+  ],
+})
+
+const moyai = new Moyai({ gateway: "http://127.0.0.1:4000", apiKey: "unused" }).harness(fake)
+const { events } = moyai.run({ harness: "fake", model: "any", prompt: "Summarise the README", workspace: process.cwd() })
+for await (const event of events) { /* assert on the events */ }
+
+fake.requests() // what the harness was asked: launch, initialize, session/new, session/set_model, session/prompt, permission
+```
+
+- A step is an ACP session update. A plain string is shorthand for an agent message chunk.
+- `{ requestPermission: { toolCall, options } }` asks the client for permission, and the answer is recorded under `permission`.
+- `stopReason` defaults to `end_turn`. `error` fails the prompt after the steps.
+- Each `run()` plays the next turn. A run past the last turn fails.
+
+A runnable example is at [`packages/core/examples/fake-turn.mjs`](../packages/core/examples/fake-turn.mjs).
