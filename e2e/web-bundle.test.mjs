@@ -43,10 +43,11 @@ const plain = path => posix.basename(path).replace(/-[\w-]{8}(\.\w+)$/, "$1")
 /** What the build weighs, and which of its files a browser requests for index.html before the app runs any code of its own. */
 async function measure() {
   const html = readFileSync(join(dist, "index.html"), "utf8")
-  const tags = [...html.matchAll(/<(script|link)\b[^>]*>/g)].map(([tag, name]) => ({
-    name, rel: /\brel="([^"]*)"/.exec(tag)?.[1], module: /\btype="module"/.test(tag),
-    path: /\b(?:src|href)="\/([^"]+\.(?:js|css))"/.exec(tag)?.[1],
-  })).filter(tag => tag.path && (tag.name === "script" || tag.rel === "stylesheet" || tag.rel === "modulepreload"))
+  // The build writes this page, so reading its tags by pattern is enough: nothing here decides what is safe to show.
+  const tags = [...html.matchAll(/<([a-z]+)\s[^>]*>/gi)].map(([tag, name]) => ({
+    name: name.toLowerCase(), rel: /\srel="([^"]*)"/i.exec(tag)?.[1], module: /\stype="module"/i.test(tag),
+    path: /\s(?:src|href)="\/([^"]+\.(?:js|css))"/i.exec(tag)?.[1],
+  })).filter(tag => tag.path && (tag.name === "script" || (tag.name === "link" && (tag.rel === "stylesheet" || tag.rel === "modulepreload"))))
   const first = new Set(tags.map(tag => tag.path))
   // The browser also fetches what a script imports by name before running it. An `import()` waits until the app asks.
   for (const path of first) {
