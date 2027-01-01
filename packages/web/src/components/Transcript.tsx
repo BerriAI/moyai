@@ -356,14 +356,17 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // it moved on screen is how far the view has to follow.
   const body = React.useRef<HTMLDivElement>(null)
   const place = React.useRef<{ row: Element; top: number }>(undefined)
+  // Measured from the conversation's own box. The page around it can move it without drawing it again, as a notice
+  // closing above it does, and that must not be taken for history arriving.
+  const offset = (row: Element) => row.getBoundingClientRect().top - (viewport.current?.getBoundingClientRect().top ?? 0)
   const mark = () => {
     const row = skipped ? body.current?.firstElementChild : undefined
-    place.current = row ? { row, top: row.getBoundingClientRect().top } : undefined
+    place.current = row ? { row, top: offset(row) } : undefined
   }
   React.useLayoutEffect(() => {
     const node = viewport.current
     const held = place.current
-    if (node && held?.row.isConnected && !follow.current) node.scrollTop += held.row.getBoundingClientRect().top - held.top
+    if (node && held?.row.isConnected && !follow.current) node.scrollTop += offset(held.row) - held.top
   }, [skipped])
 
   React.useLayoutEffect(() => {
