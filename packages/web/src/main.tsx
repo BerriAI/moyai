@@ -1397,6 +1397,9 @@ window.addEventListener("hashchange", () => {
   if (parseSlackReturn(location.hash.slice(1))) location.reload()
 })
 
+// A session link needs the transcript, so its code is requested before the app first draws, not after.
+if (location.pathname.startsWith("/sessions/")) void loadTranscript().catch(() => {})
+
 const slackFragment = location.hash.slice(1)
 const slackReturn = readSlackReturn(slackFragment)
 // The private token must not stay in the address bar.
