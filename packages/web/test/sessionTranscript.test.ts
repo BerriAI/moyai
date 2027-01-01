@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
 import {
-  answerModelReplacesChoice, appendSessionEvent, interruptedRunSettlement, listedSessionToShow, recordInterruptedRun, sessionAgrees, SessionDetailPrefetch, SessionTranscriptCache,
+  appendSessionEvent, choiceAfterAnswer, interruptedRunSettlement, listedSessionToShow, recordInterruptedRun, sessionAgrees, SessionDetailPrefetch, SessionTranscriptCache,
   sessionStatusSettled, settleFinishedRun, settleSessionSnapshot, settleSessionStatus, transcriptCursor,
   type FinishedRunSettlement,
 } from "../src/sessionTranscript"
@@ -504,10 +504,18 @@ test("a list row agrees with an answer that says nothing new, and not with one t
 })
 
 test("the answer's model replaces a list row's stale one, but never a model the person picked since", () => {
-  const row = { id: "a", modelId: "old" }
-  assert.equal(answerModelReplacesChoice(row, { id: "a", modelId: "new" }, { modelId: "old" }), true)
-  assert.equal(answerModelReplacesChoice(row, { id: "a", modelId: "new" }, { modelId: "picked" }), false)
-  assert.equal(answerModelReplacesChoice(row, { id: "a", modelId: "old" }, { modelId: "old" }), false)
-  assert.equal(answerModelReplacesChoice(row, { id: "b", modelId: "new" }, { modelId: "old" }), false)
-  assert.equal(answerModelReplacesChoice(null, { id: "a", modelId: "new" }, { modelId: "old" }), false)
+  const row = { id: "a", harnessId: "h", modelId: "old" }
+  const fromRow = { harnessId: "h", modelId: "old" }
+  const answer = { id: "a", harnessId: "h", modelId: "new" }
+  assert.deepEqual(choiceAfterAnswer(fromRow, fromRow, row, answer), { harnessId: "h", modelId: "new" })
+  // Any pick is a new choice, even one that names the row's model again, so it is kept.
+  const picked = { harnessId: "h", modelId: "picked" }
+  assert.equal(choiceAfterAnswer(picked, fromRow, row, answer), picked)
+  const same = { ...fromRow }
+  assert.equal(choiceAfterAnswer(same, fromRow, row, answer), same)
+  // Nothing changes when the row was not behind, the answer is another session's, or the harness moved.
+  assert.equal(choiceAfterAnswer(fromRow, fromRow, row, { ...answer, modelId: "old" }), fromRow)
+  assert.equal(choiceAfterAnswer(fromRow, fromRow, row, { ...answer, id: "b" }), fromRow)
+  assert.equal(choiceAfterAnswer(fromRow, fromRow, row, { ...answer, harnessId: "other" }), fromRow)
+  assert.equal(choiceAfterAnswer(fromRow, null, row, answer), fromRow)
 })

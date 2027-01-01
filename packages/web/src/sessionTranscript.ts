@@ -295,15 +295,20 @@ export function listedSessionToShow<S extends { id: string; botId?: string | nul
 }
 
 /**
- * Whether the composer takes the answer's model: the list row shown first was
- * behind the answer, and the person has not picked another model since.
+ * The composer's choice once the answer for a session shown from its list row
+ * arrives. The answer's model replaces the row's when the row was behind it,
+ * unless the person has picked since: `fromRow` is the very choice the row set,
+ * so any pick, which makes a new one, is kept. A changed harness is left to
+ * `initializeSessionChoice`.
  */
-export function answerModelReplacesChoice(
-  shown: { id: string; modelId: string } | null,
-  answer: { id: string; modelId: string },
-  choice: { modelId: string },
-): boolean {
-  return shown?.id === answer.id && shown.modelId !== answer.modelId && choice.modelId === shown.modelId
+export function choiceAfterAnswer<C extends { harnessId: string; modelId: string }>(
+  current: C,
+  fromRow: C | null,
+  shown: { id: string; harnessId: string; modelId: string } | null,
+  answer: { id: string; harnessId: string; modelId: string },
+): C | { harnessId: string; modelId: string } {
+  const behind = shown?.id === answer.id && shown.harnessId === answer.harnessId && shown.modelId !== answer.modelId
+  return behind && current === fromRow ? { harnessId: answer.harnessId, modelId: answer.modelId } : current
 }
 
 /**

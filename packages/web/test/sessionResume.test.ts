@@ -703,6 +703,27 @@ test("a kept transcript draws before the request answers when the session is alr
   assert.deepEqual(cache.take("A")?.map(e => e.seq), [1, 2, 3])
 })
 
+test("a change made while a kept transcript waits for its answer keeps that answer from applying over it", async () => {
+  const server = { A: [message("A", 1)] }
+  let refreshes = 0
+  const h = harness(server, undefined, () => { refreshes++ })
+  const cache = new SessionTranscriptCache()
+  cache.remember("A", [...server.A])
+  const release = h.hold()
+  const view = h.open("A", cache, undefined, undefined, () => true)
+  h.flushFrames()
+  h.flushFrames()
+  // The person changes the session, which the app applies as a revision newer than the request still out.
+  h.revision.applied.current = ++h.revision.issued.current
+  release()
+  await settle()
+  // The older answer is not applied. A fresh one is asked for, and the stream still opens after the kept events.
+  assert.deepEqual(h.log, ["remembered", "timeline:1", "subscribe:A:1"])
+  assert.equal(h.loaded.length, 0)
+  assert.equal(refreshes, 1)
+  view.close()
+})
+
 test("a kept transcript waits for the request when the caller cannot show the session yet", async () => {
   const server = { A: [message("A", 1)], B: [message("B", 1)] }
   const h = harness(server)

@@ -40,7 +40,7 @@ import {
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
   applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, interruptibleRunId, isTerminalRunEvent,
-  answerModelReplacesChoice, listedSessionToShow, openCreatedSession, sessionAgrees, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionDetailPrefetch, SessionTranscriptCache, sessionStatusSettled,
+  choiceAfterAnswer, listedSessionToShow, openCreatedSession, sessionAgrees, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionDetailPrefetch, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
@@ -288,10 +288,6 @@ function App({ account, onAccountChange }: {
   sessionsRef.current = sessions
   // Sessions whose last load failed show the error and Retry, not their kept transcript.
   const failedSessionLoads = React.useRef(new Set<string>())
-  const activeSessionRef = React.useRef(activeSession)
-  activeSessionRef.current = activeSession
-  const sessionChoiceRef = React.useRef(sessionChoice)
-  sessionChoiceRef.current = sessionChoice
   const approvalTargetRef = React.useRef(approvalTarget)
   approvalTargetRef.current = approvalTarget
   const [sessionError, setSessionError] = React.useState("")
@@ -336,6 +332,9 @@ function App({ account, onAccountChange }: {
       return
     }
     const { session } = await api.setSessionEffort(activeSessionId, reasoningEffort)
+    // The answer a session shown from its list row still waits for was asked before this change. Making the change
+    // the newer revision keeps that answer from applying over it, and the view then asks for a fresh one.
+    if (shownFromList.current?.id === session.id && awaitingFirstAnswer.current) appliedSessionRevision.current = ++sessionRefreshRef.current
     setActiveSession(current => current && current.id === session.id
       ? { ...current, reasoningEffort: session.reasoningEffort } : current)
   }
@@ -360,13 +359,23 @@ function App({ account, onAccountChange }: {
   // acknowledges them or the session view resets. Every snapshot funnels
   // through here so no fetch path can apply one unsettled.
   const settledRuns = React.useRef(new Map<string, FinishedRunSettlement>())
-  // The list row shown for a kept transcript until its request answers.
+  // The list row shown for a kept transcript until its request answers, the composer choice it set,
+  // and whether that first answer is still on its way.
   const shownFromList = React.useRef<Session | null>(null)
+  const choiceFromList = React.useRef<SessionDefaults | null>(null)
+  const awaitingFirstAnswer = React.useRef(false)
   const applySessionState = React.useCallback((fresh: { session: Session; runs: Run[]; approvals: Approval[] }, revision = 0) => {
     const detail = settleSessionSnapshot(fresh, settledRuns.current, revision)
     // An answer that agrees with the list row already on screen, with nothing running or pending, changes no state and draws nothing again.
     setActiveSession(current => current && current === shownFromList.current && sessionAgrees(current, detail.session) ? current : detail.session)
     initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
+    // The first answer corrects a model the list row had behind it, then the row's choice is an ordinary one.
+    const fromRow = choiceFromList.current
+    const shown = shownFromList.current
+    if (fromRow && shown?.id === detail.session.id) {
+      choiceFromList.current = null
+      setSessionChoice(current => choiceAfterAnswer(current, fromRow, shown, detail.session))
+    }
     setRuns(current => current.length === 0 && detail.runs.length === 0 ? current : detail.runs)
     const pending = detail.approvals.filter(a => !decidedApprovals.current.has(a.id))
     setApprovals(current => current.length === 0 && pending.length === 0 ? current : pending)
@@ -525,6 +534,7 @@ function App({ account, onAccountChange }: {
 
   React.useEffect(() => {
     appliedSessionRevision.current = ++sessionRefreshRef.current
+    awaitingFirstAnswer.current = false
     decidedApprovals.current.clear()
     settledRuns.current.clear()
     transcriptRef.current = null
@@ -609,24 +619,27 @@ function App({ account, onAccountChange }: {
         if (!listed) return false
         // The list's row shows the session at once. Runs and approvals are never kept, so they arrive with the request.
         shownFromList.current = listed
+        choiceFromList.current = null
+        awaitingFirstAnswer.current = true
         setActiveSession(listed)
-        initializeSessionChoice(initializedSessionSelection, listed, setSessionChoice)
+        initializeSessionChoice(initializedSessionSelection, listed, choice => {
+          choiceFromList.current = choice
+          setSessionChoice(choice)
+        })
         setRuns([])
         setApprovals([])
         return true
       },
       onLoaded: (detail) => {
         failedSessionLoads.current.delete(activeSessionId)
-        // The composer's model comes from the answer when the list row shown first was behind it.
-        const shown = shownFromList.current
-        if (answerModelReplacesChoice(shown, detail.session, sessionChoiceRef.current)) initializedSessionSelection.current = null
-        // A change made to the session while only its list row was shown may be newer than this answer, so a fresh one follows.
-        const edited = shown?.id === detail.session.id && activeSessionRef.current?.id === shown.id && activeSessionRef.current !== shown
+        awaitingFirstAnswer.current = false
         setSessionLoadError("")
         applySessionState(detail)
-        if (edited) void syncSession()
       },
-      onMissingRuns: () => { void syncSession() },
+      onMissingRuns: () => {
+        awaitingFirstAnswer.current = false
+        void syncSession()
+      },
       onTimeline: setTimeline,
       onEvent: (evt) => {
         changed(evt)
