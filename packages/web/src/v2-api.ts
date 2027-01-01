@@ -483,8 +483,9 @@ export const api = {
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
   /** Trades a WebRTC offer for the voice model's answer. Without a session the call starts one. */
-  talkTurns: (id: string, turns: TalkTurn[]) =>
-    req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}/talk/turns`, { method: "POST", body: JSON.stringify({ turns }) }),
+  talkTurns: (id: string, turns: TalkTurn[], keepalive = false) =>
+    // Sent as the call ends, which can be as the page closes.
+    req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}/talk/turns`, { method: "POST", body: JSON.stringify({ turns }), keepalive }),
   talk: (id: string | undefined, sdp: string) =>
     req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }) }),
   sendNow: async (sessionId: string, activeRunId: string, queuedRunId: string) => {

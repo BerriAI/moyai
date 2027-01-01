@@ -303,7 +303,10 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     }
     // What was said in a voice call, read back as the messages it was: the person's words and the voice's replies.
     if (kind === "talk_turn") {
-      if (payload.role === "user") return <article key={id} className="message user-message" aria-label="You, spoken" tabIndex={0}>
+      // The call was the session owner's, so someone it is shared with sees their name on it, as on a typed message.
+      const author = session.sharedBy
+      if (payload.role === "user") return <article key={id} className={author ? "message shared-message" : "message user-message"} aria-label={`${author ?? "You"}, spoken`} tabIndex={0}>
+        {author && <strong>{author}</strong>}
         <MessageText text={text} mentions={undefined} />
         <MessageTime at={event.createdAt} />
       </article>

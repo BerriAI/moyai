@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { it } from "node:test"
 import { TALK_SEND, TALK_STOP, type SessionEvent } from "@moyai/shared"
 import { createSessionTimeline, sessionTimeline } from "../src/components/sessionTimeline"
-import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, talkSaid, talkSettled, unheardTurns, type Said } from "../src/components/talkEvents"
+import { finishedTurns, latestAnswer, talkActions, talkAnswer, talkNote, talkReplies, talkSaid, talkSent, talkSettled, unheardTurns, type Said } from "../src/components/talkEvents"
 import { transcriptRows } from "../src/components/transcriptRows"
 
 const call = (name: string, args: string, call_id = "call-1") =>
@@ -151,49 +151,77 @@ it("keeps the turns of a copied session apart", () => {
 const hear = (events: object[], said: Said[] = []) => events.reduce(talkSaid, said)
 const committed = (item_id: string) => ({ type: "input_audio_buffer.committed", item_id })
 const heard = (item_id: string, transcript: string) => ({ type: "conversation.item.input_audio_transcription.completed", item_id, transcript })
+const begun = (id = "r1") => ({ type: "response.created", response: { id } })
 const voice = (item_id: string, delta: string, response_id = "r1") => ({ type: "response.output_audio_transcript.delta", item_id, delta, response_id })
 const replied = (id = "r1", output: object[] = []) => ({ type: "response.done", response: { id, output } })
+const send = { type: "function_call", name: TALK_SEND, arguments: JSON.stringify({ message: "Run the auth tests" }), call_id: "c1" }
+const kept = (said: Said[], all = false) => talkSettled(said, all).turns.map(turn => turn.text)
 
 it("keeps a call's turns in the order they were said, though the person's words are written down late", () => {
   // The voice has answered in full before the words it answers are ready.
-  const said = hear([committed("u1"), voice("a1", "I pass "), voice("a1", "requests on."), replied(), heard("u1", " What can you do? ")])
+  const said = hear([committed("u1"), begun(), voice("a1", "I pass "), voice("a1", "requests on."), replied(), heard("u1", " What can you do? ")])
   assert.deepEqual(talkSettled(said), { rest: [], turns: [
     { id: "u1", role: "user", text: "What can you do?" }, { id: "a1", role: "assistant", text: "I pass requests on." }] })
 })
 
 it("holds a turn back until the ones before it are ready, and takes what there is when the call ends", () => {
-  const said = hear([voice("a0", "Hello.", "r0"), replied("r0"), committed("u1"), voice("a1", "Sure", "r1")])
+  const said = hear([begun("r0"), voice("a0", "Hello.", "r0"), replied("r0"), committed("u1"), begun(), voice("a1", "Sure")])
   // The greeting is done. The person's words are not written down yet, so the reply after them waits too.
   const first = talkSettled(said)
   assert.deepEqual(first.turns, [{ id: "a0", role: "assistant", text: "Hello." }])
   assert.deepEqual(first.rest.map(turn => turn.id), ["u1", "a1"])
-  assert.deepEqual(talkSettled(first.rest).turns, [])
+  assert.deepEqual(kept(first.rest), [])
   // Hung up mid-reply: the half-said reply is kept, and the words that never arrived are not made up.
   assert.deepEqual(talkSettled(first.rest, true), { turns: [{ id: "a1", role: "assistant", text: "Sure" }], rest: [] })
   // Written down but not answered yet: it waits, since the reply may turn it into a request.
   const waiting = hear([heard("u1", "Run the tests")], first.rest)
-  assert.deepEqual(talkSettled(waiting).turns, [])
-  assert.deepEqual(talkSettled(hear([replied("r1")], waiting)).turns.map(turn => turn.text), ["Run the tests", "Sure"])
+  assert.deepEqual(kept(waiting), [])
+  assert.deepEqual(kept(hear([replied()], waiting)), ["Run the tests", "Sure"])
 })
 
 it("does not keep a request twice: the message the agent was sent stands for the words that asked for it", () => {
-  const send = { type: "function_call", name: TALK_SEND, arguments: JSON.stringify({ message: "Run the auth tests" }), call_id: "c1" }
-  const said = hear([voice("a0", "Hello.", "r0"), replied("r0"), committed("u1"), heard("u1", "Hi"), voice("a1", "Hi.", "r1"), replied("r1"),
-    committed("u2"), voice("a2", "On it.", "r2"), replied("r2", [send]), heard("u2", "Can you run the auth tests?")])
-  assert.deepEqual(talkSettled(said).turns.map(turn => turn.text), ["Hello.", "Hi", "Hi.", "On it."])
+  const said = hear([begun("r0"), voice("a0", "Hello.", "r0"), replied("r0"), committed("u1"), heard("u1", "Hi"), begun(), voice("a1", "Hi."), replied(),
+    committed("u2"), begun("r2"), voice("a2", "On it.", "r2"), replied("r2", [send]), heard("u2", "Can you run the auth tests?")])
+  // While the request is on its way nothing after it is kept, so the order holds whichever way it goes.
+  assert.deepEqual(kept(said), ["Hello.", "Hi", "Hi."])
+  assert.deepEqual(kept(talkSent(said, "c1", true)), ["Hello.", "Hi", "Hi.", "On it."])
+  // A request that could not be sent is in the session as no message, so the words that asked for it stay.
+  assert.deepEqual(kept(talkSent(said, "c1", false)), ["Hello.", "Hi", "Hi.", "Can you run the auth tests?", "On it."])
+  // A call that ends while the request is on its way keeps the rest, and the request's words wait for its answer.
+  const over = talkSettled(said, true)
+  assert.deepEqual(over.turns.map(turn => turn.text), ["Hello.", "Hi", "Hi.", "On it."])
+  assert.deepEqual(kept(talkSent(over.rest, "c1", false), true), ["Can you run the auth tests?"])
+  assert.deepEqual(kept(talkSent(over.rest, "c1", true), true), [])
   // A call the model got wrong sends nothing, so the words stay.
-  const refused = hear([committed("u1"), heard("u1", "Run it"), voice("a1", "Sorry?"), replied("r1", [{ ...send, arguments: "{}" }])])
-  assert.deepEqual(talkSettled(refused).turns.map(turn => turn.text), ["Run it", "Sorry?"])
+  const refused = hear([committed("u1"), heard("u1", "Run it"), begun(), voice("a1", "Sorry?"), replied("r1", [{ ...send, arguments: "{}" }])])
+  assert.deepEqual(kept(refused), ["Run it", "Sorry?"])
+})
+
+it("knows which reply answers words said over the voice, so an interruption that asks for work is kept once", () => {
+  // The person cuts in while the first reply is still going. That reply ending says nothing about their new words.
+  const cut = hear([committed("u1"), heard("u1", "How is it going?"), begun(), voice("a1", "It is still"), committed("u2"), replied(),
+    heard("u2", "Stop, just fix the login bug")])
+  assert.deepEqual(kept(cut), ["How is it going?", "It is still"])
+  const sent = hear([begun("r2"), voice("a2", "On it.", "r2"), replied("r2", [send])], cut)
+  assert.deepEqual(kept(talkSent(sent, "c1", true)), ["How is it going?", "It is still", "On it."])
 })
 
 it("drops silence, noise and a failed transcription instead of keeping an empty turn", () => {
   const said = hear([committed("u1"), committed("u1"), committed("u2"), committed("u3"), heard("u1", "  "),
     { type: "conversation.item.input_audio_transcription.failed", item_id: "u2" }, heard("u3", "Still there?"), heard("unknown", "Never committed"),
-    voice("a1", ""), { type: "response.output_audio_transcript.done", item_id: "a2", transcript: "No deltas" }, replied()])
+    begun(), voice("a1", ""), { type: "response.output_audio_transcript.done", item_id: "a2", transcript: "No deltas" }, replied()])
   assert.deepEqual(talkSettled(said).turns, [{ id: "u3", role: "user", text: "Still there?" }])
   // The final transcript replaces deltas that were cut off.
-  const whole = hear([voice("a1", "All tes"), { type: "response.output_audio_transcript.done", item_id: "a1", transcript: "All tests pass." }, replied()])
-  assert.deepEqual(talkSettled(whole).turns.map(turn => turn.text), ["All tests pass."])
+  const whole = hear([begun(), voice("a1", "All tes"), { type: "response.output_audio_transcript.done", item_id: "a1", transcript: "All tests pass." }, replied()])
+  assert.deepEqual(kept(whole), ["All tests pass."])
+})
+
+it("gives up on words that are never written down, so they do not hold back the rest of the call", () => {
+  const stuck = hear([committed("u1"), begun(), voice("a1", "Sorry?"), replied()])
+  // One reply later they may still arrive.
+  assert.deepEqual(kept(stuck), [])
+  const later = hear([committed("u2"), heard("u2", "Run the tests"), begun("r2"), voice("a2", "Sure.", "r2"), replied("r2")], stuck)
+  assert.deepEqual(kept(later), ["Sorry?", "Run the tests", "Sure."])
 })
 
 const spokenEvent = (seq: number, id: string, role: string, text: string): SessionEvent =>
@@ -223,4 +251,19 @@ it("shows a call's turns in the transcript once, in order, on the right side, wi
   const rows = transcriptRows(timeline, { shared: false })
   assert.deepEqual(rows.map(row => row.kind === "message" ? row.text : row.kind),
     ["Hello.", "What can you do?", "Run the auth tests", "On it.", "work", "All 12 pass.", "They all pass."])
+})
+
+it("leaves the agent's answer whole when something is said while it is still being written", () => {
+  const at = "2026-01-01T00:00:00.000Z"
+  const run = (seq: number, kind: SessionEvent["kind"], payload: Record<string, unknown>): SessionEvent =>
+    ({ id: `evt-${seq}`, sessionId: "s", runId: "run-1", seq, kind, payload, createdAt: at })
+  const timeline = createSessionTimeline([
+    run(1, "user_message", { text: "Fix the login bug" }), run(2, "assistant_delta", { text: "The fix is in place and " }),
+    spokenEvent(3, "u1", "user", "How is it going?"), spokenEvent(4, "a1", "assistant", "Nearly there."),
+    run(5, "assistant_delta", { text: "all tests pass." }), run(6, "assistant_message", { text: "The fix is in place and all tests pass." }),
+  ]).snapshot()
+  assert.deepEqual(transcriptRows(timeline, { shared: false }).map(row => row.kind === "message" ? row.text : row.kind),
+    ["Fix the login bug", "The fix is in place and all tests pass.", "How is it going?", "Nearly there."])
+  // And the voice reads out the whole answer, once.
+  assert.deepEqual(finishedTurns(timeline.items).map(turn => turn.text), ["The fix is in place and all tests pass."])
 })

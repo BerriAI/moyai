@@ -295,7 +295,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const turn = TalkTurnSchema.safeParse(payload)
       if (!turn.success || spoken.has(turn.data.id)) return false
       spoken.add(turn.data.id)
-      insert(messageKey(event.id), { kind: "message", event, text: turn.data.text })
+      // Placed without becoming the tail: the agent can be mid-answer, and its next words still join that answer.
+      items.set(messageKey(event.id), { kind: "message", event, text: turn.data.text })
       return true
     }
     if (kind === "task_result") {
