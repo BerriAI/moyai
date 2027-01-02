@@ -396,6 +396,23 @@ UPDATE sessions SET incognito = TRUE, pinned = pinned OR id LIKE 'sess-dot-%' WH
   payload JSONB NOT NULL
 )`,
 `CREATE INDEX IF NOT EXISTS session_goals_state ON session_goals(state)`,
+// One row per person, session and direction: asking the same person again replaces their row.
+`CREATE TABLE IF NOT EXISTS session_notifications (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  recipient_id TEXT NOT NULL,
+  recipient_name TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  actor_name TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('asked', 'replied')),
+  event_seq INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  read_at TIMESTAMPTZ,
+  answered_at TIMESTAMPTZ,
+  UNIQUE (session_id, recipient_id, actor_id, kind)
+)`,
+`CREATE INDEX IF NOT EXISTS session_notifications_recipient ON session_notifications(recipient_id, created_at DESC)`,
 `CREATE TABLE IF NOT EXISTS session_attachments (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   reference TEXT NOT NULL,

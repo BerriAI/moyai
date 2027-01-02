@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
 import { trace } from "@opentelemetry/api"
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyRequest } from "fastify"
 import type { ServerResponse } from "node:http"
 import { z } from "zod"
 import {
@@ -49,6 +49,8 @@ import { keepTalkTurns } from "./talk.js"
 import { goalStore } from "../plugins/goals/store.js"
 import { botStore } from "../plugins/bots/store.js"
 import { sessionThumbnail } from "./session-thumbnail.js"
+import { askedInto, postComment } from "../plugins/notifications/comments.js"
+import { notificationStore } from "../plugins/notifications/store.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -112,6 +114,18 @@ const participantRoutes = new Set([
   "PATCH /api/sessions/:id",
   "POST /api/sessions/:id/messages",
   "POST /api/sessions/:id/feedback",
+])
+
+// What someone asked into a session can do with it: read the conversation, and reply to its owner.
+const askedRoutes = new Set([
+  "GET /api/sessions/:id",
+  "GET /api/sessions/:id/events",
+  "GET /api/sessions/:id/history",
+  "GET /api/sessions/:id/images/:name",
+  "GET /api/sessions/:id/media/:name",
+  "GET /api/sessions/:id/uploads/:fileId",
+  "GET /api/sessions/:id/artifacts/:artifactId",
+  "POST /api/sessions/:id/messages",
 ])
 
 export function registerSessionRoutes(
@@ -186,6 +200,8 @@ export function registerSessionRoutes(
   })
   // Slack channel members may open a session whose thread they can steer.
   const isParticipant = async (user: AuthUser, session: Session) => Boolean(await slack?.participant(user, session))
+  // Someone the owner mentioned may open the session they were asked into. An agent acting as them may not.
+  const isAsked = async (user: AuthUser, session: Session, request: FastifyRequest) => !actingUser(request) && askedInto(store, user, session)
   // All operations on a session, including replay, switching and approvals, use its owner's grant.
   app.addHook("preHandler", async (request, reply) => {
     const path = request.routeOptions.url
@@ -199,8 +215,10 @@ export function registerSessionRoutes(
     if (session && session.incognito && (actingUser(request) || session.userId !== user.id)) {
       return reply.status(404).send({ error: "Session not found" })
     }
-    if (session && session.userId !== user.id && participantRoutes.has(`${request.method === "HEAD" ? "GET" : request.method} ${path}`)
-      && await isParticipant(user, session)) return
+    const route = `${request.method === "HEAD" ? "GET" : request.method} ${path}`
+    const otherTeamUpload = path.endsWith("/uploads/:fileId") && session && session.teamId !== user.teamId
+    if (session && session.userId !== user.id && askedRoutes.has(route) && !otherTeamUpload && await isAsked(user, session, request)) return
+    if (session && session.userId !== user.id && participantRoutes.has(route) && await isParticipant(user, session)) return
     if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
       return reply.status(404).send({ error: "Session not found" })
     }
@@ -564,7 +582,8 @@ export function registerSessionRoutes(
     if (tail === null) return reply.code(400).send({ error: `Tail must be a whole number from 1 to ${MAX_EVENT_PAGE}` })
     const eventsAfter = tail === undefined ? 0 : Math.max(0, session.latestEventSeq - tail)
     const shared = session.userId !== user.id
-    const [events, runs, approvals, policy, goal, handoffs] = await Promise.all([
+    const asked = shared && await isAsked(user, session, request)
+    const [events, runs, approvals, policy, goal, handoffs, asks] = await Promise.all([
       metadataOnly ? [] : store.listEvents(id, eventsAfter),
       // The event snapshot may predate a just-queued run or be omitted entirely.
       store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
@@ -572,12 +591,15 @@ export function registerSessionRoutes(
       BotPolicy.load(store, session),
       goalStore(store).sessionGoal(id),
       shared ? undefined : store.listLocalHandoffs(id),
+      // Who was asked in and who has answered, for the owner and for the people asked.
+      shared && !asked ? undefined : notificationStore(store).sessionAsks(id),
     ])
     return {
       session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal),
         ...(shared && { ...await sharedFields(session), pinned: undefined }) },
       // Only the owner can decide an approval.
       events, approvals: shared ? [] : approvals, runs,
+      ...(asks?.length && { asks }),
       ...(tail !== undefined && !metadataOnly && { eventsAfter }),
       ...(handoffs && { localHandoffs: handoffs.map(handoff => ({ ...handoff, url: orchestrator.localHandoffUrl(id, handoff.runId) })) }),
     }
@@ -831,6 +853,14 @@ export function registerSessionRoutes(
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const target = await store.getSession(id)
+    // A message that names teammates, or comes from one of them, is a comment between people. The agent does not run.
+    if (target && (input.people?.length || (target.userId !== user.id && await isAsked(user, target, request)))) {
+      // Asking someone in is the person's own choice. An agent acting as them cannot do it for them.
+      if (actingUser(request)) return reply.code(403).send({ error: "Only a person can ask a teammate into a session." })
+      if (uploads || input.mentions?.length) return reply.code(400).send({ error: "A message to a teammate carries text only, without files or tools." })
+      const comment = await postComment(store, orchestrator, user, target, { ...input, operationKey: input.operationKey })
+      return reply.status(202).send(comment ? { comment } : { deduplicated: true })
+    }
     if (target && target.userId !== user.id) {
       if (uploads || input.mentions?.length) {
         return reply.code(400).send({ error: "Attach files and tools in the Slack thread. Only text can be sent here." })
@@ -996,7 +1026,8 @@ export function registerSessionRoutes(
     const heartbeat = setInterval(() => {
       if (!reply.raw.writableEnded) reply.raw.write(heartbeatFrame(request))
       // Leaving the channel, unlinking or an owner's revoke ends a participant's stream.
-      if (session.userId !== user.id) void isParticipant(user, session).then(allowed => { if (!allowed) reply.raw.end() }, () => {})
+      if (session.userId !== user.id) void isAsked(user, session, request).then(asked => asked || isParticipant(user, session))
+        .then(allowed => { if (!allowed) reply.raw.end() }, () => {})
     }, 15_000)
 
     reply.raw.on("close", () => {

@@ -60,6 +60,7 @@ import { registerUploads } from "./routes/uploads.js"
 import { registerPublications } from "./routes/publications.js"
 import { createPreviewServer, registerPreviewLink } from "./routes/preview.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
+import { registerNotificationRoutes } from "./routes/notifications.js"
 import { PostHogFeedback } from "./posthog-feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
@@ -404,6 +405,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPostHogSettingsRoutes(app, config, postHogFeedback)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, chats, slack, postHogFeedback)
+  registerNotificationRoutes(app, config, store)
   registerCredentialRoutes(app, config, orchestrator.credentials)
   registerUploads(app, config, store)
   registerPublications(app, config, store, orchestrator)
