@@ -57,6 +57,8 @@ for (const backend of ["memory", "postgres"]) {
     t.after(async () => {
       try {
         await pool?.query("DELETE FROM session_events WHERE session_id = ANY($1)", [[id, other]])
+        await pool?.query("DELETE FROM session_tool_use WHERE session_id = ANY($1)", [[id, other]])
+        await pool?.query("DELETE FROM session_tool_use_progress WHERE session_id = ANY($1)", [[id, other]])
         await pool?.query("DELETE FROM sessions WHERE id = ANY($1)", [[id, other]])
       } finally { await store.close() }
     })
@@ -86,6 +88,15 @@ for (const backend of ["memory", "postgres"]) {
       { sessionId: id, kind: "tool_call", name: tool, day, count: 2 },
       { sessionId: id, kind: "skill_loaded", name: "ydrive", day, count: 2 },
     ])
+    // Counts keep up with a session that goes on: a new call is added, an update to a counted call is not.
+    await store.appendEvent(id, null, "tool_call", { callId: "b", name: "Renamed", input: {}, details: { kind: "execute" } })
+    await store.appendEvent(id, null, "tool_call", { callId: "e", name: "Bash", input: {} })
+    assert.deepEqual(sort(await store.countToolUse([id], since, "UTC")), [
+      { sessionId: id, kind: "tool_call", name: "Bash", day, count: 2 },
+      { sessionId: id, kind: "tool_call", name: tool, day, count: 2 },
+      { sessionId: id, kind: "skill_loaded", name: "ydrive", day, count: 2 },
+    ])
+    assert.deepEqual(await Promise.all([1, 2, 3].map(() => store.countToolUse([id, other], since, "UTC").then(rows => rows.length))), [4, 4, 4])
     assert.deepEqual(await store.countToolUse([], since, "UTC"), [])
     assert.equal((await store.countToolUse([id, other], since, "UTC")).length, 4)
     assert.deepEqual(await store.countToolUse([id, other], new Date(Date.now() + 3_600_000), "UTC"), [], "nothing since a later time")
