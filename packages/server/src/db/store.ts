@@ -469,6 +469,11 @@ async function bootstrapSchema(pool: pg.Pool): Promise<void> {
   const client = await pool.connect()
   try {
     await client.query("SELECT pg_advisory_lock(hashtextextended('moyai:schema-bootstrap', 0))")
+    // An interrupted CREATE INDEX CONCURRENTLY leaves an invalid index that IF NOT EXISTS
+    // would skip forever. Drop it concurrently so the rebuild below can run without
+    // locking out writes to runs.
+    const invalid = await client.query("SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('runs_started_at') AND NOT indisvalid")
+    if (invalid.rowCount) await client.query("DROP INDEX CONCURRENTLY IF EXISTS runs_started_at")
     for (const statement of BOOTSTRAP_STATEMENTS) await client.query(statement)
   } finally {
     // Discard the connection; closing it also releases the session advisory lock.
