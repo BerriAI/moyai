@@ -1284,7 +1284,7 @@ export class SessionOrchestrator {
           ...(!input.parentSessionId && bot && { incognito: bot.incognito ?? false }),
           harnessId: bot?.harnessId ?? automation?.harnessId,
           blueprintId: bot?.blueprintId ?? automation?.blueprintId,
-          modelId: bot ? bot.modelId : automation?.modelId ?? undefined,
+          ...(bot ? { modelId: bot.modelId } : { modelId: automation?.modelId ?? undefined, reasoningEffort: automation?.reasoningEffort ?? undefined }),
           ...input.child,
         }, store)),
         taskKey: key, automationId: automation?.id ?? null,
