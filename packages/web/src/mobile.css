@@ -149,6 +149,11 @@
     .message { font-size: 16px; line-height: 1.6; }
     .user-message { max-width: 85%; padding: 11px 16px; line-height: 1.5; }
     .session-activity, .turn-work, .working, .task-notice { font-size: 14px; }
+    /* Small controls in an answer reach 44px: the code header is one touch row, and the round buttons grow past their edge. */
+    .code-block-header { min-height: 44px; padding-block: 0; }
+    .code-copy { justify-content: center; width: 44px; height: 44px; }
+    .composer-mic { position: relative; }
+    :is(.jump-to-latest, .composer-mic)::after { content: ""; position: absolute; inset: -4px; }
     .approval-request { gap: 14px; padding: 16px; font-size: 15px; }
     /* The top bar already says it needs approval. */
     .approval-status { display: none; }
@@ -276,7 +281,9 @@
     .composer-menu-label { padding: 16px 12px 6px; color: var(--ui-muted); font-size: 13px; font-weight: 500; }
     .composer-menu p { padding: 8px 12px; color: var(--ui-danger); font-size: 14px; }
     .setup-panes { flex: 0 1 380px; margin-inline: -8px; }
-    .setup-harnesses button { font-size: 15px; }
+    /* No harness name breaks inside a word: the column fits the longest word beside its logo and check. */
+    .setup-harnesses { flex-basis: 48%; }
+    .setup-harnesses button { gap: var(--ui-space-4); padding-inline: var(--ui-space-4); font-size: var(--ui-text-lg); }
   }
 }
 @keyframes menu-in { from { transform: translateX(-100%); } }

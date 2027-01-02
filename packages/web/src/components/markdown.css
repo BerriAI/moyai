@@ -38,6 +38,8 @@
 .markdown th { font-weight: 560; color: var(--ui-muted); }
 .markdown :is(th, td):not([align]) { text-align: left; }
 .markdown td { border-top: 1px solid var(--ui-border); }
+/* A path or name in a cell stays whole while the table has room, and breaks only when it alone is wider than the column. */
+.markdown :is(th, td) code { overflow-wrap: break-word; }
 
 /* GFM task lists. */
 .markdown li:has(> input[type="checkbox"]), .markdown li:has(> p > input[type="checkbox"]) { list-style: none; }
