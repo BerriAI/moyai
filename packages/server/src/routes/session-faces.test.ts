@@ -105,6 +105,18 @@ for (const backend of ["memory", "postgres"]) it(`a session names the teammates 
     assert.equal((await detail(joined.id, acting)).joinedBy, undefined)
   })
 
+  // When who joined cannot be read, the session is still listed and opened, with no faces and no error.
+  const read = store.sessionGuests.bind(store)
+  store.sessionGuests = async () => { throw new Error("down") }
+  try {
+    const listed = await list()
+    assert.ok(listed.some(row => row.id === joined.id))
+    assert.equal(faces(listed, joined.id), undefined)
+    assert.equal((await detail(joined.id)).joinedBy, undefined)
+  } finally {
+    store.sessionGuests = read
+  }
+
   // The names are computed, never stored: a client cannot set them.
   const forged = await app.inject({ method: "PATCH", url: `/api/sessions/${alone.id}`, payload: { joinedBy: ["Mallory"] } })
   assert.equal(forged.statusCode, 400)
