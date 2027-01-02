@@ -761,21 +761,78 @@ describe("gateway MCP connector OAuth endpoints", () => {
     assert.equal(paths[0], "/v1/mcp/server/linear%2F1/oauth-user-credential/status")
   })
 
-  it("signs the browser in to the gateway, then returns it to authorization for the state cookie", async () => {
-    const login = loginFor(path => {
-      assert.ok(path.endsWith("/oauth-user-credential/status"))
-      return Response.json({ has_credential: false })
+  const authorizeParams = { redirectUri: "https://app.example/cb", state: "state-1", codeChallenge: "challenge" }
+
+  it("sends the browser straight to the provider with the link the gateway returns for this user", async () => {
+    const requests: Array<{ path: string; init: RequestInit }> = []
+    const login = loginFor((path, init) => {
+      requests.push({ path, init })
+      return Response.json({ authorization_url: "https://provider.example/authorize?state=handle" })
     })
-    const gateway = new LiteLLMGateway(config, login)
-    const params = { redirectUri: "https://app.example/cb", state: "state-1", codeChallenge: "challenge" }
-    const signIn = new URL(await gateway.mcpAuthorizeLocation("user-1", "linear-1", params))
-    assert.equal(signIn.origin + signIn.pathname, "https://gateway.example/prefix/sso/key/generate")
-    const returnTo = signIn.searchParams.get("return_to")!
-    assert.match(returnTo, /^\/prefix\//)
-    const url = new URL(returnTo, signIn)
-    assert.equal(url.pathname, "/prefix/v1/mcp/server/oauth/linear-1/authorize")
-    assert.equal(url.searchParams.get("state"), "state-1")
-    assert.equal(url.searchParams.get("code_challenge_method"), "S256")
+    const location = await new LiteLLMGateway(config, login).mcpAuthorizeLocation("user-1", "linear/1", authorizeParams)
+    assert.equal(location, "https://provider.example/authorize?state=handle")
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0]!.path, "/v1/mcp/server/oauth/linear%2F1/authorize")
+    assert.equal(requests[0]!.init.method, "POST")
+    assert.deepEqual(JSON.parse(String(requests[0]!.init.body)), {
+      redirect_uri: "https://app.example/cb",
+      state: "state-1",
+      code_challenge: "challenge",
+    })
+  })
+
+  it("uses the gateway sign-in when the link would return the browser to an address only this server can reach", async () => {
+    for (const [callback, direct] of [["https://gateway.example/callback", true], ["http://litellm.internal:4000/callback", false]] as const) {
+      const login = loginFor((path, init) => init.method === "POST"
+        ? Response.json({ authorization_url: "https://provider.example/authorize?state=handle", callback_url: callback })
+        : Response.json({ has_credential: false }))
+      const location = new URL(await new LiteLLMGateway(config, login).mcpAuthorizeLocation("user-1", "linear-1", authorizeParams))
+      assert.equal(location.origin, direct ? "https://provider.example" : "https://gateway.example")
+      assert.equal(location.pathname, direct ? "/authorize" : "/prefix/sso/key/generate")
+    }
+  })
+
+  for (const status of [400, 404, 405, 503]) {
+    it(`falls back to the gateway sign-in when the gateway cannot return the link (${status})`, async () => {
+      const login = loginFor((path, init) => {
+        if (init.method === "POST") return new Response("unavailable", { status })
+        assert.ok(path.endsWith("/oauth-user-credential/status"))
+        return Response.json({ has_credential: false })
+      })
+      const signIn = new URL(await new LiteLLMGateway(config, login).mcpAuthorizeLocation("user-1", "linear-1", authorizeParams))
+      assert.equal(signIn.origin + signIn.pathname, "https://gateway.example/prefix/sso/key/generate")
+      const returnTo = signIn.searchParams.get("return_to")!
+      assert.match(returnTo, /^\/prefix\//)
+      const url = new URL(returnTo, signIn)
+      assert.equal(url.pathname, "/prefix/v1/mcp/server/oauth/linear-1/authorize")
+      assert.equal(url.searchParams.get("state"), "state-1")
+      assert.equal(url.searchParams.get("code_challenge_method"), "S256")
+    })
+  }
+
+  it("never falls back to the browser route when the gateway refuses this user or returns a bad link", async () => {
+    const answers = [
+      new Response("forbidden", { status: 403 }),
+      Response.json({ authorization_url: "javascript:alert(1)" }),
+      Response.json({}),
+    ]
+    for (const answer of answers) {
+      const paths: string[] = []
+      const login = loginFor(path => {
+        paths.push(path)
+        return answer
+      })
+      await assert.rejects(
+        new LiteLLMGateway(config, login).mcpAuthorizeLocation("user-1", "linear-1", authorizeParams),
+        (error: { statusCode?: number }) => error.statusCode === 502,
+      )
+      assert.deepEqual(paths, ["/v1/mcp/server/oauth/linear-1/authorize"])
+    }
+    const expired = loginFor(() => new Response("expired", { status: 401 }))
+    await assert.rejects(
+      new LiteLLMGateway(config, expired).mcpAuthorizeLocation("user-1", "linear-1", authorizeParams),
+      SignInRequired,
+    )
   })
 
   it("scopes a connector wake to MCP without enabling other interactive capabilities", async () => {

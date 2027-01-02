@@ -41,6 +41,14 @@ export const McpAuthStatusSchema = z.object({
 })
 export type McpAuthStatus = z.infer<typeof McpAuthStatusSchema>
 
+const McpAuthorizationUrlSchema = z.object({
+  authorization_url: z.string().refine(value => {
+    const protocol = URL.parse(value)?.protocol
+    return protocol === "https:" || protocol === "http:"
+  }),
+  callback_url: z.string().optional(),
+})
+
 export const McpOAuthTokenSchema = z.object({
   access_token: z.string().min(1),
   refresh_token: z.string().nullish(),
@@ -982,11 +990,50 @@ export class LiteLLMGateway {
   }
 
   /**
-   * The browser must visit the gateway itself to receive its OAuth state cookie, and that page needs a gateway
-   * session. Go through the gateway's sign-in, which returns there without a prompt when the identity provider
-   * already knows this person.
+   * Where the browser goes to approve the connector. The gateway hands the provider's own page to a caller
+   * holding this person's gateway credential, so the browser never needs a gateway session. Gateways without
+   * that API, or without the shared store it keeps sign-in state in, still need the browser to collect a
+   * state cookie from them, which takes a gateway sign-in first.
    */
   async mcpAuthorizeLocation(userId: string, serverId: string, params: {
+    redirectUri: string
+    state: string
+    codeChallenge: string
+  }): Promise<string> {
+    const path = `/v1/mcp/server/oauth/${encodeURIComponent(serverId)}/authorize`
+    const response = await this.connectorRequest(userId, path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        redirect_uri: params.redirectUri,
+        state: params.state,
+        code_challenge: params.codeChallenge,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (response.status === 401) throw new SignInRequired()
+    if (response.ok) {
+      const parsed = McpAuthorizationUrlSchema.safeParse(await response.json().catch(() => null))
+      if (!parsed.success) {
+        throw Object.assign(new Error("The gateway returned an unusable connector sign-in link."), { statusCode: 502 })
+      }
+      // The gateway builds its callback from the address this server called it on. When that is not the
+      // address the browser uses, the provider would send the browser somewhere it cannot reach.
+      const callback = parsed.data.callback_url === undefined ? undefined : URL.parse(parsed.data.callback_url)?.origin
+      const root = await this.gatewayUiRoot()
+      if (parsed.data.callback_url === undefined || !root || callback === URL.parse(root)?.origin) {
+        return parsed.data.authorization_url
+      }
+      return this.mcpAuthorizeThroughGatewaySignIn(userId, serverId, params)
+    }
+    await response.body?.cancel()
+    if (![400, 404, 405, 503].includes(response.status)) {
+      throw Object.assign(new Error("The gateway refused to start the connector sign-in."), { statusCode: 502 })
+    }
+    return this.mcpAuthorizeThroughGatewaySignIn(userId, serverId, params)
+  }
+
+  private async mcpAuthorizeThroughGatewaySignIn(userId: string, serverId: string, params: {
     redirectUri: string
     state: string
     codeChallenge: string
