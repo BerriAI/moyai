@@ -13,13 +13,15 @@ function count(row: Record<string, unknown> | undefined, key: string): number {
  * Reads exact values for the window [since, until) from the deployment's own Postgres.
  *
  * MCP and skills use is a latest-use timestamp, so it has no upper bound: any use at or
- * after `since` counts. With `consumeUsage`, the timestamps it read are deleted (only if
- * unchanged), so each use is reported by exactly one heartbeat and a use recorded while
- * this runs is left for the next one.
+ * after `since` counts, unless it is no later than the stamp already reported for that
+ * product (`reported`). The stamps it read are written to `seen`, so the caller can save
+ * them as the new `reported` and each use is reported by exactly one heartbeat.
  */
+export type UsageStamps = Record<string, string>
+
 export async function collectHeartbeat(
   client: Query, deploymentId: string, version: string, since: Date, until: Date,
-  { consumeUsage = false, lateUsage = false }: { consumeUsage?: boolean; lateUsage?: boolean } = {},
+  { lateUsage = false, reported = {}, seen }: { lateUsage?: boolean; reported?: UsageStamps; seen?: UsageStamps } = {},
 ): Promise<HeartbeatPayload> {
   // One pooled client cannot run queries in parallel, so these run in order.
   const activity = (await client.query(
@@ -35,16 +37,16 @@ export async function collectHeartbeat(
     [[USAGE_KEYS.mcp, USAGE_KEYS.skills]],
   )
   // A throttled use is written up to one write interval after it happened, so it can land
-  // after the window it belongs to was claimed. With `lateUsage` (the previous window was
-  // collected with `consumeUsage`, which deleted every stamp it saw), looking back that far
-  // only picks up such late uses, never one already reported.
+  // after the window it belongs to was claimed. With `lateUsage` (the previous window saved
+  // the stamps it reported), looking back that far only picks up such late uses: a stamp no
+  // later than the one already reported is never counted again. Stamps are kept, not
+  // deleted, so a delayed write from another replica can't bring back an older use.
   const earliest = since.getTime() - (lateUsage ? USAGE_WRITE_INTERVAL_MS : 0)
-  const usedSince = (key: string) => usage.rows.some(row => row.key === key && Date.parse(row.at) >= earliest)
-  if (consumeUsage) {
-    for (const row of usage.rows) {
-      await client.query("DELETE FROM app_settings WHERE key = $1 AND value->>'at' = $2", [row.key, row.at])
-    }
-  }
+  const usedSince = (key: string) => usage.rows.some(row => {
+    const at = Date.parse(row.at)
+    return row.key === key && at >= earliest && !(at <= Date.parse(reported[key] ?? ""))
+  })
+  if (seen) for (const row of usage.rows) if (Number.isFinite(Date.parse(row.at))) seen[row.key] = row.at
   const users = (await client.query(`SELECT count(*) AS n FROM users WHERE NOT disabled`)).rows[0]
   const pulls = (await client.query(`SELECT count(*) AS n FROM session_pull_requests WHERE updated_at >= $1 AND updated_at < $2`, [since, until])).rows[0]
   const automations = (await client.query(`SELECT count(*) AS n FROM automations`)).rows[0]

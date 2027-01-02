@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import type pg from "pg"
-import { collectHeartbeat } from "./collector.js"
+import { collectHeartbeat, type UsageStamps } from "./collector.js"
 import type { HeartbeatPayload } from "./payload.js"
 import { prunePageUsage } from "./pages.js"
 import { TELEMETRY_SETTINGS_KEY } from "./settings.js"
@@ -41,6 +41,8 @@ interface HeartbeatState {
   windowEnd?: string
   /** Claimed event not yet accepted by PostHog; resent until it is. */
   pending?: PendingEvent
+  /** Latest MCP and skills use stamps already reported, by settings key. */
+  usageReported?: UsageStamps
 }
 
 type Client = Pick<pg.PoolClient, "query" | "release">
@@ -120,17 +122,21 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
     } else {
       const until = new Date(now.getTime() - SETTLE_MS)
       const since = windowStart(state, until, stateRow ? new Date(stateRow.updated_at) : undefined)
+      const usageReported: UsageStamps = { ...state.usageReported }
       const payload = await collectHeartbeat(client, state.deploymentId, options.version, since, until, {
-        consumeUsage: true,
-        // Only a window that follows one collected by this code had its stamps cleared.
+        // Only a window that follows one collected by this code knows which stamps it reported.
         lateUsage: Boolean(state.windowEnd),
+        reported: state.usageReported,
+        seen: usageReported,
       })
       // Days before `until`'s are now in this event, so they are no longer needed.
       await prunePageUsage(client, until)
       const uuid = randomUUID()
       const { api_key: _key, ...event } = payload.toCaptureEvent("", now, uuid)
       pending = { day, event: { ...event, uuid } }
-      await saveState(client, { deploymentId: state.deploymentId, firstSeenAt: state.firstSeenAt, lastSentDay: day, windowEnd: until.toISOString(), pending })
+      await saveState(client, {
+        deploymentId: state.deploymentId, firstSeenAt: state.firstSeenAt, lastSentDay: day, windowEnd: until.toISOString(), pending, usageReported,
+      })
       await client.query("COMMIT")
     }
   } catch (error) {

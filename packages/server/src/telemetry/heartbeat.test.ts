@@ -247,6 +247,8 @@ describe("usage heartbeat", () => {
       await store.putSetting(USAGE_KEYS.mcp, { at: "2025-06-02T11:55:00.000Z" })
       now = at("2025-06-02T12:00:00Z")
       assert.ok(await sendHeartbeat(pool, options))
+      // Another replica's delayed write lands an older use that the first window already covered.
+      await store.putSetting(USAGE_KEYS.mcp, { at: "2025-06-02T11:49:00.000Z" })
       // The next UTC day's check lands only 12.5 hours later.
       now = at("2025-06-03T00:30:00Z")
       assert.ok(await sendHeartbeat(pool, options))
