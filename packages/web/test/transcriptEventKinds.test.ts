@@ -936,4 +936,26 @@ test("a visit that came for one comment rests on it once it is drawn, and Remove
   await press("Remove")
   await press("Remove")
   assert.deepEqual(removed, ["u2"])
+
+  // Someone asked in can fork from the comment that asked, and from no other row. The owner has no such action.
+  none(container, ".comment-fork")
+  const forks: Array<[number, string]> = []
+  let fails = true
+  const reply = event("comment", { text: "On it.", author: { id: "u2", name: "Tin" } }, 6, null)
+  await show([asking, ...later, reply], {
+    onRemoveAsk: undefined, session: { ...session, sharedBy: "Ishaan", askedIn: true },
+    onFork: async (seq, key) => { forks.push([seq, key]); if (fails) throw new Error("offline") },
+  })
+  const fork = () => [...container.querySelectorAll<HTMLButtonElement>(".comment-fork button")]
+  assert.deepEqual(fork().map(button => [words(button), button.closest("article")!.id]), [["Fork from here", `comment-${asking.seq}`]])
+  await act(async () => fork()[0].click())
+  assert.equal(words(one(container, '.comment-fork [role="alert"]')), "Couldn’t fork. Try again.")
+  // Trying again is the same press, so the server can find the session the first try may have made.
+  fails = false
+  await act(async () => fork()[0].click())
+  none(container, '.comment-fork [role="alert"]')
+  assert.deepEqual(forks.map(([seq]) => seq), [asking.seq, asking.seq])
+  assert.equal(forks[0][1], forks[1][1])
+  await act(async () => fork()[0].click())
+  assert.notEqual(forks[2][1], forks[0][1])
 })

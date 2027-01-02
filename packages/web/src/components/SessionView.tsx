@@ -173,6 +173,8 @@ interface SessionViewProps {
   asks?: AskedPerson[]
   /** Takes one person's invitation back. Given to the session's owner. */
   onRemoveAsk?: (userId: string) => Promise<void>
+  /** Starts the reader's own session from a comment. Given to someone asked in. */
+  onFork?: (seq: number, operationKey: string) => Promise<void>
   onViewBots: () => void
   onOpenAutomations?: () => void
   /** Opens the phone menu at a group of the session list. */
@@ -279,7 +281,7 @@ export function SessionView({
   streamState = "open",
   onReconnectStream,
   onSelectSession,
-  initialApprovalId, openOn, asks, onRemoveAsk,
+  initialApprovalId, openOn, asks, onRemoveAsk, onFork,
   onViewBots, onOpenAutomations, onOpenMenu,
   onOpenOutcome,
   pendingSkill,
@@ -905,7 +907,7 @@ export function SessionView({
                 onOpenTab={selectTab} openArtifact={artifact}
                 onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} bot={botChat.bot} yoloAllowed={yoloAllowed}
                 onDrawn={onTranscriptDrawn && (() => onTranscriptDrawn(session.id))}
-                asks={asks} onRemoveAsk={onRemoveAsk} openOn={openOn} />}
+                asks={asks} onRemoveAsk={onRemoveAsk} onFork={onFork} openOn={openOn} />}
           <div className="composer-wrap">
             {backlogDraft && <section className="backlog-draft" aria-label="Saved draft">
               <div className="backlog-draft-header">

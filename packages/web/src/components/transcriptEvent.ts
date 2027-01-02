@@ -35,6 +35,8 @@ export interface TranscriptView {
   openedSeq?: number
   /** Takes one person's invitation back. Given to the session's owner. */
   onRemoveAsk?: (userId: string) => Promise<void>
+  /** Starts the reader's own session from a comment. Given to someone asked in. */
+  onFork?: (seq: number, operationKey: string) => Promise<void>
 }
 
 export interface EventProps<Row extends TranscriptRow = TranscriptRow> {

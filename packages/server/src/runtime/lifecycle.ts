@@ -349,7 +349,7 @@ function checkpointSkipReason(error: unknown): string | undefined {
   if ((error as { statusCode?: number } | null)?.statusCode === 409) return "workspace_busy"
 }
 
-const transcriptKinds: readonly SessionEventKind[] = [
+export const transcriptKinds: readonly SessionEventKind[] = [
   "generated_image", "shared_file", "gateway_artifact",
   "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "talk_turn", "tool_call", "tool_result",
   "task_started", "task_result", "status", "error", "harness_switched",
@@ -4353,9 +4353,7 @@ export class SessionOrchestrator {
    * and wraps the prompt so the new harness reads that context before answering.
    */
   private async buildHarnessHandoff(
-    session: Session,
-    run: Run,
-    before: number,
+    session: Session, run: Run, before: number,
   ): Promise<{ prompt: string; workspaceFiles: Record<string, string>; priorContext?: "handoff" }> {
     // Any chat that switched harness in place, including one from the removed Dot feature, still has its handoff due.
     const previousBotHarness = await this.store.pendingBotChatHandoff(session.id, before)
@@ -4368,7 +4366,9 @@ export class SessionOrchestrator {
 
     const sourceHarness = this.harnesses.get(source.harnessId)
     const sourceHarnessName = sourceHarness?.name ?? source.harnessId
-    const statePaths = sourceHarness?.nativeStatePaths ?? []
+    // A fork of a teammate's session starts in a workspace of its own, with none of their harness's state.
+    const forked = "userId" in source && source.userId !== session.userId
+    const statePaths = forked ? [] : sourceHarness?.nativeStatePaths ?? []
     const { events, truncated } = await this.store.recentTranscript(
       session.id, before, handoffKinds, contextCharLimit, previousBotHarness ? "in-place-handoff" : "handoff",
     )
@@ -4465,7 +4465,7 @@ export class SessionOrchestrator {
 
     const injectedPrompt = [
       `[Moyai Harness Handoff]`,
-      `This session was switched from a previous ${sourceHarnessName} session (id: ${source.id}).`,
+      `This session was ${forked ? "forked from a teammate's" : "switched from a previous"} ${sourceHarnessName} session (id: ${source.id}).`,
       `The full prior conversation transcript is saved at \`${handoffPath}\` at the workspace root${stateNote}.`,
       ``,
       `Prior conversation (context for continuing the work; follow the current request if it changes direction):`,

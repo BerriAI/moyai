@@ -405,7 +405,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPostHogSettingsRoutes(app, config, postHogFeedback)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, chats, slack, postHogFeedback)
-  registerNotificationRoutes(app, config, store)
+  registerNotificationRoutes(app, config, store, orchestrator)
   registerCredentialRoutes(app, config, orchestrator.credentials)
   registerUploads(app, config, store)
   registerPublications(app, config, store, orchestrator)

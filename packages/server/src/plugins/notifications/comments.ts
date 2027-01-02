@@ -16,7 +16,7 @@ export class CommentRefused extends Error {
 
 // How much of a comment its notification line carries. The whole comment stays in the transcript.
 const PREVIEW_LENGTH = 280
-const preview = (text: string) => text.replace(/\s+/g, " ").trim().slice(0, PREVIEW_LENGTH).replace(/[\uD800-\uDBFF]$/, "")
+export const preview = (text: string) => text.replace(/\s+/g, " ").trim().slice(0, PREVIEW_LENGTH).replace(/[\uD800-\uDBFF]$/, "")
 
 /**
  * The ID notifications know a person by: their directory row, whichever of their sign-ins they came in with.

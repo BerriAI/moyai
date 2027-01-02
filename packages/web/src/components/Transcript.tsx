@@ -15,7 +15,7 @@ import type { SlackMessageView } from "./slackTimeline"
 import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
 import { firstKeptRow, hasOtherSpeakers, stoppedReplies, transcriptRows, type HeadingRow, type TranscriptRow, type WorkRow } from "./transcriptRows"
 import { BotAvatar } from "./BotAvatar"
-import { ErrorNotice } from "./ManagementUI"
+import { ErrorNotice, useQuietWait } from "./ManagementUI"
 import mark from "../assets/moyai-mark-184.png"
 import { Button } from "@/components/ui/button"
 import { linkedArtifact, tabHref, workspaceTab, type ArtifactTab } from "./artifactTabs"
@@ -331,7 +331,7 @@ event("spoken", message("talk_turn"), ({ row: { event, text }, view: { session, 
   </article>
 })
 // A message between people. It always says who wrote it, since the owner and everyone asked in read the same row.
-event("comment", message("comment"), ({ row: { event, text }, view: { asks, openedSeq, onRemoveAsk } }) => {
+event("comment", message("comment"), ({ row: { event, text }, view: { asks, openedSeq, onRemoveAsk, onFork } }) => {
   const { author, people } = event.payload as Partial<CommentPayload>
   const name = author?.name || "A teammate"
   const asked = [...new Map((people ?? []).map(person => [person.userId, person])).values()]
@@ -345,6 +345,7 @@ event("comment", message("comment"), ({ row: { event, text }, view: { asks, open
       ? <ul className="comment-asks" aria-label="People asked">{current.map(person =>
         <AskedLine key={person.userId} person={person} answered={asks.get(person.userId)!.answered} onRemove={onRemoveAsk} />)}</ul>
       : <small>Asked {listNames.format(asked.map(person => person.name))}</small>)}
+    {onFork && asked.length > 0 && <ForkAction seq={event.seq} onFork={onFork} />}
     <MessageTime at={event.createdAt} />
   </article>
 })
@@ -370,6 +371,24 @@ function AskedLine({ person, answered, onRemove }: { person: MentionedPerson; an
     </span>}
     {failed && <span role="alert">Couldn’t remove. Try again.</span>}
   </li>
+}
+/** Lets someone asked in carry on by themselves: a session of their own with the conversation up to this comment. */
+function ForkAction({ seq, onFork }: { seq: number; onFork: (seq: number, operationKey: string) => Promise<void> }) {
+  const [busy, setBusy] = React.useState(false)
+  const [failed, setFailed] = React.useState(false)
+  // One key for this button until it works, so trying again after a lost answer opens the session already made.
+  const key = React.useRef<string>(undefined)
+  const waiting = useQuietWait(busy)
+  return <p className="comment-asks comment-fork">
+    <Button type="button" variant="link" size="xs" disabled={busy} title="Start your own session with the conversation up to this message"
+      onClick={() => {
+        setBusy(true)
+        setFailed(false)
+        onFork(seq, key.current ??= crypto.randomUUID()).then(() => { key.current = undefined }, () => setFailed(true)).finally(() => setBusy(false))
+      }}>Fork from here</Button>
+    {waiting && <span role="status">Starting your session…</span>}
+    {failed && <span role="alert">Couldn’t fork. Try again.</span>}
+  </p>
 }
 event("task", message("task_started", "task_result"), ({ row: { event, taskStartedAt }, view: { sessions, onSelectSession } }) => {
   const taskId = String(event.payload.taskId)
@@ -422,11 +441,12 @@ interface TranscriptProps {
   /** Who was asked into the session and who has answered. */
   asks?: AskedPerson[]
   onRemoveAsk?: (userId: string) => Promise<void>
+  onFork?: (seq: number, operationKey: string) => Promise<void>
   /** The comment to open on, in place of the latest message. */
   openOn?: { seq: number }
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, onDrawn, yoloAllowed = true, asks, onRemoveAsk, openOn }: TranscriptProps) {
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, onDrawn, yoloAllowed = true, asks, onRemoveAsk, onFork, openOn }: TranscriptProps) {
   const { items, lastUserMessageId, latestSeq } = timeline
   // Which comment last asked each person. Kept as one string while nothing in it changes, so text streaming in
   // below does not hand every row a new list.
@@ -506,13 +526,14 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   React.useLayoutEffect(() => { openTab.current = onOpenTab })
   const openFile = React.useCallback<OpenFile>((file, opener) => openTab.current(workspaceTab(file), opener), [])
   // The handlers as they are now, read when one is used, so a row drawn earlier never calls an old one.
-  const latest = React.useRef({ onSelectSession, onSendNow, onRemoveAsk })
-  React.useLayoutEffect(() => { latest.current = { onSelectSession, onSendNow, onRemoveAsk } })
+  const latest = React.useRef({ onSelectSession, onSendNow, onRemoveAsk, onFork })
+  React.useLayoutEffect(() => { latest.current = { onSelectSession, onSendNow, onRemoveAsk, onFork } })
   const [handlers] = React.useState(() => ({
     onOpenTab: (tab: ArtifactTab, opener: HTMLElement) => openTab.current(tab, opener),
     onSelectSession: (id: string) => latest.current.onSelectSession(id),
     onSendNow: (running: string, queued: string) => latest.current.onSendNow?.(running, queued),
     onRemoveAsk: async (userId: string) => { await latest.current.onRemoveAsk?.(userId) },
+    onFork: async (seq: number, operationKey: string) => { await latest.current.onFork?.(seq, operationKey) },
   }))
   // The computer is polled while a session runs and hands over a new list each time. The same captures keep the
   // list already in use, so a poll alone draws nothing again.
@@ -523,7 +544,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // streaming in below does not draw the history above it again on every chunk. `around` is everything in the
   // view that a row can read and that is not a handler. Any change there draws every row anew.
   const around = [session, sessions, captures, bot, harnessNames, running, activeRunId, Boolean(onSendNow),
-    followUpRuns?.map(run => run.id).join(" "), openArtifact, new Date().toDateString(), asked, openedSeq, Boolean(onRemoveAsk)]
+    followUpRuns?.map(run => run.id).join(" "), openArtifact, new Date().toDateString(), asked, openedSeq, Boolean(onRemoveAsk), Boolean(onFork)]
   const drawn = React.useRef<{ around: unknown[]; rows: WeakMap<TranscriptRow, { node: React.ReactNode; by: unknown; live: boolean; stopped: boolean }> }>(undefined)
   if (!drawn.current || drawn.current.around.some((value, index) => value !== around[index])) drawn.current = { around, rows: new WeakMap() }
   // Held by this render's rows, so a turn that draws its steps later still files them with the view they were drawn from.
@@ -682,7 +703,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     session, sessions, bot, media: captures, running, active, activeRunId, followUpRuns, harnessNames, stopped, artifactCache, openArtifact,
     render: renderRow, onOpenFile: openFile, onOpenTab: handlers.onOpenTab, onOpenArtifact, onSelectSession: handlers.onSelectSession,
     onSendNow: onSendNow && handlers.onSendNow,
-    asks: asked, openedSeq, onRemoveAsk: onRemoveAsk && handlers.onRemoveAsk,
+    asks: asked, openedSeq, onRemoveAsk: onRemoveAsk && handlers.onRemoveAsk, onFork: onFork && handlers.onFork,
   }
   function renderRow(item: TranscriptRow, index: number, items: TranscriptRow[]): React.ReactNode {
     const Row = eventSlot(item)?.component

@@ -1342,6 +1342,7 @@ export class PostgresStore implements Store {
 
   async participatedSessions(userId: string, limit: number) {
     // A harness switch moves the conversation to a linked session, which keeps its participants.
+    // A fork that someone asked in made is theirs alone, so a link is followed only to the same owner's session.
     const pinned = sql`COALESCE((SELECT member.pinned FROM session_members member
       WHERE member.user_id = ${userId} AND member.session_id = ${sessionsTable.id}), FALSE)`
     const sessions = await this.sidebarSessions(and(ne(sessionsTable.userId, userId), sql`${sessionsTable.id} IN (
@@ -1351,6 +1352,7 @@ export class PostgresStore implements Store {
         SELECT session_id FROM session_members WHERE user_id = ${userId}
         UNION
         SELECT next.id FROM sessions next JOIN joined ON next.linked_from_session_id = joined.id
+          JOIN sessions origin ON origin.id = joined.id AND origin.user_id = next.user_id
       ) SELECT id FROM joined)`), limit, pinned)
     const pins = await this.db.execute<{ id: string }>(sql`SELECT session_id AS id FROM session_members WHERE user_id = ${userId} AND pinned`)
     const own = new Set(pins.rows.map(row => row.id))
@@ -2995,7 +2997,8 @@ export class MemoryStore implements Store {
     const joined = new Set([...this.runs.values()].filter(run => run.initiatorUserId === userId).map(run => run.sessionId))
     for (const id of pins.keys()) joined.add(id)
     for (const id of joined) {
-      for (const session of this.sessions.values()) if (session.linkedFromSessionId === id) joined.add(session.id)
+      const owner = this.sessions.get(id)?.userId
+      for (const session of this.sessions.values()) if (session.linkedFromSessionId === id && session.userId === owner) joined.add(session.id)
     }
     return this.sidebarSessions((await this.listSessions())
       .filter(session => session.userId !== userId && joined.has(session.id))
