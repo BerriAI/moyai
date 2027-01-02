@@ -281,9 +281,9 @@
     .composer-menu-label { padding: 16px 12px 6px; color: var(--ui-muted); font-size: 13px; font-weight: 500; }
     .composer-menu p { padding: 8px 12px; color: var(--ui-danger); font-size: 14px; }
     .setup-panes { flex: 0 1 380px; margin-inline: -8px; }
-    /* Harness names stay whole: the column is wide enough for the longest one beside its logo and check. */
+    /* No harness name breaks inside a word: the column fits the longest word beside its logo and check. */
     .setup-harnesses { flex-basis: 48%; }
-    .setup-harnesses button { gap: 8px; padding-inline: 8px; font-size: 16px; }
+    .setup-harnesses button { gap: var(--ui-space-4); padding-inline: var(--ui-space-4); font-size: var(--ui-text-lg); }
   }
 }
 @keyframes menu-in { from { transform: translateX(-100%); } }
