@@ -1824,10 +1824,14 @@ export class PostgresStore implements Store {
     // Reading every tool call's payload on each page load took seconds, so each session's new events
     // are folded into session_tool_use first and the counts come from there. Events are only ever
     // appended, so a session is current once its progress reaches its latest event.
+    // A deleted session keeps its events but has no row to say where they end, so they are asked.
     const pending = sql`
-      SELECT s.id, s.latest_event_seq AS head, COALESCE(p.seq, 0) AS done
-      FROM sessions s LEFT JOIN session_tool_use_progress p ON p.session_id = s.id
-      WHERE s.id = ANY(${ids}::text[]) AND s.latest_event_seq > COALESCE(p.seq, 0)`
+      SELECT id, head, done FROM (
+        SELECT t.id, COALESCE(p.seq, 0) AS done, COALESCE(s.latest_event_seq,
+          (SELECT max(seq) FROM session_events WHERE session_id = t.id), 0) AS head
+        FROM (SELECT DISTINCT unnest(${ids}::text[]) AS id) t
+        LEFT JOIN sessions s ON s.id = t.id LEFT JOIN session_tool_use_progress p ON p.session_id = t.id
+      ) progress WHERE head > done`
     const behind = await this.db.execute<{ behind: boolean }>(sql`SELECT EXISTS (${pending}) AS behind`)
     if (behind.rows[0]?.behind) await this.db.transaction(async tx => {
       // One writer at a time: two folding the same calls in different orders could deadlock.

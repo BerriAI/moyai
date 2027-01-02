@@ -21,6 +21,8 @@ it("keeps a deleted session's tool calls, skill loads and run in Postgres", { sk
   t.after(async () => {
     try {
       await pool.query("DELETE FROM session_events WHERE session_id = $1", [id])
+      await pool.query("DELETE FROM session_tool_use WHERE session_id = $1", [id])
+      await pool.query("DELETE FROM session_tool_use_progress WHERE session_id = $1", [id])
       await pool.query("DELETE FROM runs WHERE session_id = $1", [id])
       await pool.query("DELETE FROM sessions WHERE id = $1", [id])
     } finally { await store.close() }
@@ -46,6 +48,11 @@ it("keeps a deleted session's tool calls, skill loads and run in Postgres", { sk
   assert.deepEqual(rows, [
     { kind: "tool_call", name: "mcp__litellm__linear-list_issues", userId, harnessId: "codex", dated: true },
     { kind: "skill_loaded", name: "ydrive", userId, harnessId: "codex", dated: true },
+  ])
+  // Never counted while the session existed, and still countable.
+  const counted = await store.countToolUse([id, id], new Date(0), "UTC")
+  assert.deepEqual(counted.map(row => [row.kind, row.name, row.count]).sort(), [
+    ["skill_loaded", "ydrive", 1], ["tool_call", "mcp__litellm__linear-list_issues", 1],
   ])
 })
 
