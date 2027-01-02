@@ -15,6 +15,13 @@
   width: 36px; height: 36px; border-radius: 10px;
 }
 .rail-button span, .mobile-menu { display: none; }
+/* Unread notifications: the one count the navigation carries. */
+.nav-count { font-size: var(--ui-text-xs); font-weight: var(--ui-weight-medium); font-variant-numeric: tabular-nums; line-height: 16px; color: var(--ui-foreground); }
+.rail-button .nav-count, .mobile-menu .nav-count {
+  display: block; position: absolute; top: 0; right: 0; min-width: 16px; padding: 0 var(--ui-space-2); border-radius: var(--ui-radius-full);
+  background: var(--ui-background); box-shadow: 0 0 0 1px var(--ui-border); text-align: center;
+}
+.mobile-places .nav-count { margin-left: auto; }
 .rail-button:hover, .account-menu:hover, .sidebar-rail .moyai-brand:hover { background: var(--ui-hover); color: var(--ui-foreground); }
 .rail-button[aria-current] { color: var(--ui-accent); background: var(--ui-selection); }
 .rail-tooltip { z-index: 1020; color: var(--ui-primary-foreground); background: var(--ui-primary); border-radius: 7px; padding: 5px 9px; font-size: 12px; font-weight: 500; }

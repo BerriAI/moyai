@@ -108,6 +108,8 @@
 .markdown :is(.slack-channel, .slack-user) { padding: 1px 5px; border-radius: 5px; background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: var(--ui-accent); font-weight: 500; text-decoration: none; white-space: nowrap; }
 .markdown .slack-channel:hover { text-decoration: underline; }
 .shared-message > strong { display: block; margin-bottom: 3px; font-size: 12px; font-weight: 550; color: var(--ui-muted); }
+.comment-message { white-space: pre-wrap; }
+.comment-message > small { display: block; margin-top: var(--ui-space-2); font-size: var(--ui-text-xs); color: var(--ui-muted); }
 .user-message {
   position: relative;
   align-self: flex-end; max-width: 80%; white-space: pre-wrap; padding: 10px 14px;

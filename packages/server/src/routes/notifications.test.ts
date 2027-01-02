@@ -121,6 +121,8 @@ for (const backend of ["memory", "postgres"]) {
     const opened = await call(tin, "GET", `/api/sessions/${session.id}`)
     assert.equal(opened.statusCode, 200, opened.body)
     assert.equal(opened.json().session.sharedBy, "Ishaan Jaffer")
+    assert.equal(opened.json().session.askedIn, true)
+    assert.equal((await call(ishaan, "GET", `/api/sessions/${session.id}`)).json().session.askedIn, undefined)
     assert.deepEqual(opened.json().events.map((event: SessionEvent) => event.kind), ["comment"])
     assert.deepEqual(opened.json().asks, [{ userId: moe.id, name: "Moe", answered: false }, { userId: tin.id, name: "Tin", answered: false }])
     assert.deepEqual(opened.json().approvals, [])

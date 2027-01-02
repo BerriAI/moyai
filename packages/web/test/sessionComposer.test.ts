@@ -244,7 +244,7 @@ test("Customizations opens from the sidebar footer, not the main navigation", as
 
   const main = container.querySelector('nav[aria-label="Main navigation"]')!
   assert.deepEqual([...main.querySelectorAll(".rail-button")].map(button => button.getAttribute("aria-label")),
-    ["Sessions", "Bots", "Automations"])
+    ["Sessions", "Bots", "Automations", "Notifications"])
   assert.deepEqual([...container.querySelectorAll("footer .rail-button")].map(button => button.getAttribute("aria-label")),
     ["Customizations"])
   const entry = container.querySelector<HTMLButtonElement>('footer button[aria-label="Customizations"]')
@@ -310,7 +310,7 @@ test("the mobile drawer offers every destination and does not raise the keyboard
 
   const drawer = window.document.querySelector(".mobile-sidebar")!
   const places = [...drawer.querySelectorAll<HTMLButtonElement>(".mobile-places button")]
-  assert.deepEqual(places.map(button => button.textContent), ["New session", "Bots", "Automations", "Board", "Customizations"])
+  assert.deepEqual(places.map(button => button.textContent), ["New session", "Bots", "Automations", "Notifications", "Board", "Customizations"])
   assert.equal(drawer.querySelector(".mobile-places [aria-current]")?.textContent, "Board")
   assert.ok(drawer.querySelector('[aria-label="Search sessions"]'), "the session list is there on the board too")
   assert.notEqual(window.document.activeElement?.tagName, "INPUT")
@@ -2655,6 +2655,54 @@ test("a failed send puts its words back in the mention editor", async t => {
   assert.deepEqual(draft.get().message, { text: "ask @github now", mentions: [{ kind: "connector", name: "github", start: 4 }] })
   assert.equal(v.container.querySelectorAll(".transcript .user-message").length, 0)
   assert.equal(v.alert(), "No connection.")
+})
+
+test("a message that names a teammate asks them in: it is not sent to the agent or drawn as a prompt", async t => {
+  const v = await mentionScenario(t)
+  const draft = new ComposerDraft()
+  const tin = { name: "Tin Nguyen", email: "tin@example.test" }
+  draft.setMessage({ text: "  @Tin Nguyen can you check this?", mentions: [], people: [{ ...tin, start: 2 }] })
+  const submit = t.mock.fn(async () => {})
+  const ask = t.mock.fn(async (_text: string, _people: { start: number; email: string }[]) => {})
+  await act(() => v.preloadPromptInput())
+  await v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft, onSubmitPrompt: submit, onAskPeople: ask })
+  const editor = v.form().querySelector<HTMLElement>("[contenteditable]")!
+  assert.equal(editor.textContent, "  @Tin Nguyen can you check this?")
+  assert.equal(editor.querySelector(".inline-mention")?.textContent, "@Tin Nguyen")
+  await v.send()
+  // The name's place is counted from the first word, as the server reads it.
+  assert.deepEqual(ask.mock.calls.map(call => call.arguments), [["@Tin Nguyen can you check this?", [{ email: tin.email, start: 0 }]]])
+  assert.equal(submit.mock.callCount(), 0)
+  assert.equal(draft.get().message.text, "")
+  assert.equal(v.container.querySelectorAll(".transcript .user-message").length, 0)
+
+  // With a connector or a file it is refused before it leaves, and the words stay.
+  draft.setMessage({ text: "@Tin Nguyen see @github", mentions: [{ kind: "connector", name: "github", start: 16 }], people: [{ ...tin, start: 0 }] })
+  await v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft, onSubmitPrompt: submit, onAskPeople: ask })
+  await v.send()
+  assert.equal(v.alert(), "A message to a teammate carries text only, without files or tools.")
+  assert.equal(ask.mock.callCount(), 1)
+  assert.equal(draft.get().message.text, "@Tin Nguyen see @github")
+
+  // What the server refuses is said under the composer, and the words stay.
+  draft.setMessage({ text: "@Tin Nguyen again", mentions: [], people: [{ ...tin, start: 0 }] })
+  ask.mock.mockImplementation(async () => { throw new Error("That person cannot be asked into this session.") })
+  await v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft, onSubmitPrompt: submit, onAskPeople: ask })
+  await v.send()
+  assert.equal(v.alert(), "That person cannot be asked into this session.")
+  assert.equal(draft.get().message.text, "@Tin Nguyen again")
+  assert.equal(submit.mock.callCount(), 0)
+})
+
+test("where people cannot be asked in, a teammate's name in a kept draft is sent as plain words to the agent", async t => {
+  const v = await mentionScenario(t)
+  const draft = new ComposerDraft()
+  draft.setMessage({ text: "@Tin Nguyen hello", mentions: [], people: [{ name: "Tin Nguyen", email: "tin@example.test", start: 0 }] })
+  const submit = t.mock.fn(async () => {})
+  await act(() => v.preloadPromptInput())
+  await v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft, onSubmitPrompt: submit })
+  await v.send()
+  assert.equal(submit.mock.calls[0].arguments[0 as never], "@Tin Nguyen hello")
 })
 
 test("each session keeps its own unsent text and files while another is open", async t => {
@@ -5214,4 +5262,63 @@ test("a session marks a call in progress itself, so looking for an approval cost
   await render(false, session, [], undefined, [session], { talk: { ...talk!, on: false, phase: "off" } as typeof talk })
   assert.ok(container.querySelector(".chat:not([data-talking])"))
   assert.equal(container.querySelector(".chat .talk-stage"), null)
+})
+
+/** Types @ti into a composer whose editor then arrives, and waits for the directory to answer. */
+async function askingForTin(t: TestContext, props: Record<string, unknown>) {
+  const v = await mentionScenario(t)
+  await editorFocusRequests(t)
+  const asked: string[] = []
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    const url = new URL(String(input instanceof Request ? input.url : input), "http://localhost")
+    if (url.pathname === "/api/people") {
+      asked.push(url.searchParams.get("q") ?? "")
+      return Response.json({ people: [{ name: "Tin Nguyen", email: "tin@example.test" }] })
+    }
+    return Response.json({ mcps: [], bots: [], installed: false, available: false })
+  })
+  await v.render(false, v.a, [], undefined, [], { ...v.mentions, ...props })
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await v.type("@ti")
+  plain.setSelectionRange(3, 3)
+  const editor = (await v.editor())!
+  await act(async () => {
+    editor.dispatchEvent(new v.window.FocusEvent("focusin", { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 250))
+  })
+  const tin = [...v.window.document.querySelectorAll<HTMLElement>('[role="option"]')].find(option => option.textContent?.includes("Tin Nguyen"))
+  return { v, editor, asked, tin }
+}
+
+test("@ and a name offers teammates where people can be asked in, and a picked one is kept with the draft", async t => {
+  const draft = new ComposerDraft()
+  const { v, editor, asked, tin } = await askingForTin(t, { composerDraft: draft, onAskPeople: async () => {} })
+  assert.deepEqual(asked, ["ti"])
+  assert.ok(tin, "the teammate is offered")
+  assert.match(tin.textContent!, /tin@example\.test/)
+  await act(async () => tin.dispatchEvent(new v.window.MouseEvent("mousedown", { bubbles: true, cancelable: true })))
+  await act(async () => tin.click())
+  assert.equal(editor.querySelector(".inline-mention")?.textContent, "@Tin Nguyen")
+  assert.deepEqual(draft.get().message.people, [{ name: "Tin Nguyen", email: "tin@example.test", start: 0 }])
+  assert.deepEqual(draft.get().message.mentions, [])
+})
+
+test("where nobody can be asked in, @ offers no teammates and the directory is never read", async t => {
+  const { editor, asked, tin } = await askingForTin(t, {})
+  assert.ok(editor.getAttribute("aria-controls"), "the picker is open")
+  assert.deepEqual(asked, [])
+  assert.equal(tin, undefined)
+})
+
+test("someone asked into a session sees its conversation, without the Slack mark or its owner's workspace", async t => {
+  const v = await draftScenario(t)
+  const shared = { ...v.a, sharedBy: "Tin Nguyen" }
+  await v.render(false, shared)
+  assert.ok(v.container.querySelector('.session-heading [aria-label="Slack"]'), "a session reached through Slack keeps its mark")
+  // The workspace is up, and its card would read the checkout as the owner.
+  await v.render(false, { ...shared, askedIn: true, sandboxId: "sandbox-1", status: "idle" })
+  assert.equal(v.container.querySelector('.session-heading [aria-label="Slack"]'), null)
+  assert.equal(v.container.querySelector(".session-details"), null)
+  assert.match(v.container.querySelector(".session-heading")!.textContent!, /Tin Nguyen/)
 })

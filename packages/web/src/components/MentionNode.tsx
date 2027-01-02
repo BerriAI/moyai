@@ -1,15 +1,15 @@
 import React from "react"
 import { $createRangeSelection, $getRoot, $isElementNode, $isTextNode, $setSelection, DecoratorNode, type NodeKey } from "lexical"
-import { mentionText, type Mention, type MentionRef } from "@moyai/shared"
-import { InlineMention, type MessageDraft } from "./Mention"
+import type { Mention } from "@moyai/shared"
+import { InlineMention, refText, type DraftRef, type MessageDraft } from "./Mention"
 
 // The editor treats the icon and label as one unit for movement, undo and
 // deletion. Plain-text copy and the harness prompt retain the / or @ prefix.
 export class MentionNode extends DecoratorNode<React.ReactNode> {
   static getType() { return "moyai-mention" }
   static clone(node: MentionNode) { return new MentionNode(node.item, node.__key) }
-  constructor(readonly item: MentionRef, key?: NodeKey) { super(key) }
-  getTextContent() { return mentionText(this.item) }
+  constructor(readonly item: DraftRef, key?: NodeKey) { super(key) }
+  getTextContent() { return refText(this.item) }
   isInline() { return true }
   createDOM() {
     const span = document.createElement("span")
@@ -21,13 +21,14 @@ export class MentionNode extends DecoratorNode<React.ReactNode> {
 }
 
 /** Fill an empty editor with a draft from $readDraft. */
-export function $writeDraft({ text, mentions }: MessageDraft) {
+export function $writeDraft({ text, mentions, people = [] }: MessageDraft) {
   const end = $getRoot().selectEnd()
   let cursor = 0
-  for (const { start, ...item } of mentions) {
+  const held = [...mentions, ...people.map(person => ({ kind: "person" as const, ...person }))].sort((a, b) => a.start - b.start)
+  for (const { start, ...item } of held) {
     end.insertRawText(text.slice(cursor, start))
     end.insertNodes([new MentionNode(item)])
-    cursor = start + mentionText(item).length
+    cursor = start + refText(item).length
   }
   end.insertRawText(text.slice(cursor))
 }
@@ -72,12 +73,17 @@ export function $selectDraft(anchor: number, focus: number) {
 export function $readDraft(): MessageDraft {
   let text = ""
   const mentions: Mention[] = []
+  const people: NonNullable<MessageDraft["people"]> = []
   for (const block of $getRoot().getChildren()) {
     if (text) text += "\n"
     for (const node of $isElementNode(block) ? block.getChildren() : [block]) {
-      if (node instanceof MentionNode) mentions.push({ ...node.item, start: text.length })
+      if (node instanceof MentionNode) {
+        const { item } = node
+        if (item.kind === "person") people.push({ name: item.name, email: item.email, start: text.length })
+        else mentions.push({ ...item, start: text.length })
+      }
       text += node.getTextContent()
     }
   }
-  return { text, mentions }
+  return { text, mentions, ...(people.length && { people }) }
 }

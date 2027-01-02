@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, gatewayUsageUrl, modelAvailableForHarness, resolveSessionPreference } from "@moyai/shared"
-import type { Approval, GatewaySettingsView, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef, TalkTurn } from "@moyai/shared"
+import type { Approval, GatewaySettingsView, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, PersonMention, SkillRef, TalkTurn } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./desktop.css"
@@ -52,6 +52,7 @@ import { afterPaint, SessionDetailPrefetch } from "./sessionTranscript"
 import { sessionPress } from "./components/SessionHistory"
 import { defaultRoute, routeTabId, useAppRoute, type AppRoute, type SettingsRoute, type SettingsSection } from "./routing"
 import { NavTabView } from "./builtInTabs"
+import { NotificationCount, unreadLabel, useNotifications } from "./components/useNotifications"
 import { navTab } from "./navTab"
 import { appRouteUrl, canManageWorkspaceApp, type ConnectionProvider, type WorkspaceApps } from "./appRoute"
 import { usePageUsage } from "./pageUsage"
@@ -93,6 +94,7 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
 
 // Pages behind a tab load when the tab first opens, so a cold load of Home or a session does not carry them.
 const KanbanBoard = lazyChunk(() => import("./components/KanbanBoard").then(module => module.KanbanBoard))
+const NotificationsPage = lazyChunk(() => import("./components/NotificationsPage").then(module => module.NotificationsPage))
 const AutomationsPage = lazyChunk(() => import("./components/AutomationsPage").then(module => module.AutomationsPage))
 // The library draws Markdown as soon as it opens, so it arrives with the renderer.
 const ArtifactLibrary = lazyChunk(() => Promise.all([import("./components/ArtifactLibrary"), loadMarkdown()]).then(([module]) => module.ArtifactLibrary))
@@ -119,11 +121,12 @@ const initialDefaults = { harnessId: "claude-code", modelId: "anthropic/claude-f
 const defaultBoardScope: BoardScope = { kind: "all" }
 
 /* Reads the menu's state itself, so a tap on it renders this button and the menu, not the whole app. */
-function MenuButton({ attention }: { attention: boolean }) {
+function MenuButton({ attention, unread }: { attention: boolean; /** Unread notifications, as the menu's Notifications line counts them. */ unread: number }) {
   const { open } = useMobileMenu()
-  return <button type="button" aria-label="Open menu" aria-expanded={open} onClick={() => openMobileMenu()}>
+  return <button type="button" aria-label={unreadLabel("Open menu", unread)} aria-expanded={open} onClick={() => openMobileMenu()}>
     <Menu size={20} aria-hidden />
     {attention && <span className="mobile-menu-dot" role="img" aria-label="A session needs you" />}
+    <NotificationCount count={unread} />
   </button>
 }
 
@@ -206,6 +209,8 @@ function App({ account, onAccountChange }: {
   React.useEffect(() => { if (activeSessionId) void loadTranscript().catch(() => {}) }, [activeSessionId])
   const activeSessionIdRef = React.useRef(activeSessionId)
   const composerDrafts = useComposerDrafts()
+  // One read for the tab's count and the Notifications page.
+  const notifications = useNotifications(Boolean(account))
   const creationGeneration = React.useRef(0)
   // Counts the times the person left a composer, so a send can tell whether they are still there.
   const composerExits = React.useRef(0)
@@ -291,7 +296,7 @@ function App({ account, onAccountChange }: {
   slackSessionsRef.current = slackSessions
   const { project, changed, names: slackNames, channelName, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
     activeSessionId, Boolean(activeSessionId && (slackSessions.has(activeSessionId)
-      || (activeSession?.id === activeSessionId && activeSession.sharedBy))),
+      || (activeSession?.id === activeSessionId && activeSession.sharedBy && !activeSession.askedIn))),
     account?.id,
   )
   // A session refresh started before a decision may still list it as pending.
@@ -1142,6 +1147,15 @@ function App({ account, onAccountChange }: {
     }
   }
 
+  // A message that names teammates asks them into this session. The server records it as a comment and starts no run,
+  // and the comment reaches the conversation on the session's own event stream.
+  const handleAskPeople = async (text: string, people: PersonMention[]) => {
+    if (activeSessionId) await api.askPeople(activeSessionId, text, people)
+  }
+  // People are asked into a person's own chat with the agent: not a teammate's session, an incognito chat or a bot's.
+  const canAskPeople = Boolean(account && activeSession && activeSession.id === activeSessionId && !activeSession.sharedBy
+    && !activeSession.incognito && !activeSession.botId && !activeSession.isBotChat && !activeSession.taskKey)
+
   // Asked again after an admin names a model or the gateway connection changes.
   const [speechRevision, setSpeechRevision] = React.useState(0)
   const speech = useSpeech(accountId, speechRevision)
@@ -1313,7 +1327,7 @@ function App({ account, onAccountChange }: {
       />
       <main className="main">
         <div className="mobile-menu">
-          <MenuButton attention={sessions.some(needsYou)} />
+          <MenuButton attention={sessions.some(needsYou)} unread={notifications.unread} />
         </div>
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
@@ -1400,6 +1414,7 @@ function App({ account, onAccountChange }: {
             incognito={incognito}
             onChangeIncognito={setIncognito}
             onSubmitPrompt={handleSubmitPrompt}
+            onAskPeople={canAskPeople ? handleAskPeople : undefined}
             onQueueSession={async (prompt, from) => {
               // The follow-up keeps everything chosen for the session it came from, its privacy above all.
               await api.createSession({
@@ -1500,6 +1515,7 @@ function App({ account, onAccountChange }: {
             void refreshSessions().catch(() => {})
           }}
           onRunStarted={() => void refreshSessions().catch(() => {})} />,
+        notifications: () => <NotificationsPage notifications={notifications} onOpenSession={({ sessionId }) => navigateSession(sessionId)} />,
         artifacts: route => <ArtifactLibrary route={route} navigate={navigate} />,
         customizations: route => (
           <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}

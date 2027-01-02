@@ -10,8 +10,8 @@ export type TranscriptRow = Item | WorkRow | HeadingRow | { kind: "byline"; id: 
 
 const isPrompt = (item: Item) => item.kind === "message" && item.event.kind === "user_message"
 const isAnswer = (item: Item) => item.kind === "message" && item.event.kind === "assistant_message"
-/** Said aloud in a call, by the person or by the voice. It stands on its own row, as a prompt does. */
-const isSpoken = (item: Item) => item.kind === "message" && item.event.kind === "talk_turn"
+/** Said aloud in a call, or written by one person to another. It is no part of a turn and stands on its own row, as a prompt does. */
+const isSpoken = (item: Item) => item.kind === "message" && (item.event.kind === "talk_turn" || item.event.kind === "comment")
 const isStep = (item: Item) => item.kind === "activity"
   || (item.kind === "message" && (item.event.kind === "assistant_segment" || item.event.kind === "assistant_delta"))
 

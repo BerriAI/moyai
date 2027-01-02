@@ -26,6 +26,7 @@ import { anyBotNeedsYou } from "./botWorkState"
 import { SlackSessions } from "./SlackThread"
 import { SlackSyncDialog } from "./SlackSyncDialog"
 import { mobileTabs, railTabs } from "../builtInTabs"
+import { NotificationCount, unreadLabel, useNotifications } from "./useNotifications"
 import "./sidebar.css"
 
 /* Holds the shared minute clock while the pointer is over the list, so rows don't relabel or regroup mid-click.
@@ -110,13 +111,16 @@ function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onO
   </>
 }
 
-function RailButton({ label, active, attention, onClick, children }: {
-  label: string; active?: boolean; attention?: boolean; onClick: () => void; children: React.ReactNode
+function RailButton({ label, active, attention, count = 0, onClick, children }: {
+  label: string; active?: boolean; attention?: boolean
+  /** Unread notifications, on the Notifications tab alone. */
+  count?: number
+  onClick: () => void; children: React.ReactNode
 }) {
   return <Tooltip.Root>
     <Tooltip.Trigger asChild>
-      <button className="rail-button" onClick={onClick} aria-label={attention ? `${label}, needs you` : label} aria-current={active ? "page" : undefined}>
-        {children}<span>{label}</span>{attention && <i className="rail-attention" aria-hidden />}
+      <button className="rail-button" onClick={onClick} aria-label={attention ? `${label}, needs you` : unreadLabel(label, count)} aria-current={active ? "page" : undefined}>
+        {children}<span>{label}</span>{attention && <i className="rail-attention" aria-hidden />}<NotificationCount count={count} />
       </button>
     </Tooltip.Trigger>
     <Tooltip.Portal><Tooltip.Content className="rail-tooltip" side="right" sideOffset={8}>{label}</Tooltip.Content></Tooltip.Portal>
@@ -229,6 +233,8 @@ export function Sidebar({
   // Bots and their work live under Bots, never in this list.
   const personal = React.useMemo(() => personalSessions(sessions), [sessions])
   const botAsking = React.useMemo(() => anyBotNeedsYou(sessions), [sessions])
+  // The same read as the Notifications page, so the tab and the page never disagree.
+  const { unread } = useNotifications(Boolean(account))
   const [allBotSessions, setAllBotSessions] = React.useState(false)
   const rows = React.useMemo(() => historyRows(personal, slack), [personal, slack])
   const results = React.useMemo(() => filterHistoryRows(rows, term), [rows, term])
@@ -315,8 +321,8 @@ export function Sidebar({
   const paneStyle = paneWidth ? { width: paneWidth } : undefined
   // An open bot chat is a session, but it belongs to Bots.
   const shownTab = botChat ? "bots" : activeTab
-  const place = (label: string, Icon: typeof SquarePen, active: boolean, onClick: () => void, attention = false, key = label) =>
-    <button key={key} type="button" onClick={onClick} aria-label={attention ? `${label}, needs you` : undefined} aria-current={active ? "page" : undefined}><Icon size={20} aria-hidden />{label}{attention && <i className="rail-attention" aria-hidden />}</button>
+  const place = (label: string, Icon: typeof SquarePen, active: boolean, onClick: () => void, attention = false, key = label, count = 0) =>
+    <button key={key} type="button" onClick={onClick} aria-label={attention ? `${label}, needs you` : count ? unreadLabel(label, count) : undefined} aria-current={active ? "page" : undefined}><Icon size={20} aria-hidden />{label}{attention && <i className="rail-attention" aria-hidden />}<NotificationCount count={count} /></button>
   const searchRow = <div className="sidebar-search-row">
     <label className="sidebar-link sidebar-search">
       <Search size={14} />
@@ -393,7 +399,7 @@ export function Sidebar({
             <House size={18} />
           </RailButton>
           {railTabs("main").map(({ id, label, icon: Icon }) =>
-            <RailButton key={id} label={label} attention={id === "bots" && botAsking} active={shownTab === id}
+            <RailButton key={id} label={label} attention={id === "bots" && botAsking} count={id === "notifications" ? unread : 0} active={shownTab === id}
               onClick={() => onSelectTab(id)}>
               <Icon size={18} />
             </RailButton>)}
@@ -453,7 +459,7 @@ export function Sidebar({
           {!term && <nav aria-label="Main navigation" className="mobile-places">
             {place("New session", SquarePen, activeTab === "sessions" && !activeSessionId, () => open(null))}
             {mobileTabs().map(({ id, label, icon }) =>
-              place(label, icon, shownTab === id, () => onSelectTab(id), id === "bots" && botAsking, id))}
+              place(label, icon, shownTab === id, () => onSelectTab(id), id === "bots" && botAsking, id, id === "notifications" ? unread : 0))}
           </nav>}
           {botChat ? <div className="bot-sidebar">{botPane}</div> : <nav aria-label="Sessions" className="recent-sessions">{sessionList}</nav>}
         </div>

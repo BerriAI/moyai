@@ -14,10 +14,11 @@ export function sessionDetailRows(session: Session, sessions: Session[], compute
   const children = session.isBotChat ? [] : sessions.filter(item => item.parentSessionId === session.id)
     .sort((a, b) => (b.lastUserMessage?.at ?? b.createdAt).localeCompare(a.lastUserMessage?.at ?? a.createdAt))
   const desktop = computer.supported && computer.state?.available
-  const showWorkspace = !session.isBotChat || session.botPersonalTools === true
+  // Someone asked into a session reads its conversation, not its owner's workspace.
+  const showWorkspace = !session.askedIn && (!session.isBotChat || session.botPersonalTools === true)
   const workspace = showWorkspace && Boolean(session.sandboxId)
   const workspaceReady = workspace && canUseSessionGit(session.status)
-  const pause = Boolean(session.sandboxId) && session.status === "idle"
+  const pause = !session.askedIn && Boolean(session.sandboxId) && session.status === "idle"
   const changes = showWorkspace && files.length > 0
   if (!desktop && !workspace && !pause && !changes && !children.length) return null
   return { children, desktop, workspace, workspaceReady, pause, changes }

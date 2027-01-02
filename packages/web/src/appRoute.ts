@@ -30,6 +30,7 @@ export type AppRoute =
   | { tab: "board"; scope: BoardScope; q: string; harnessId: string | null }
   | { tab: "bots"; outcomeId: string | null }
   | AutomationRoute
+  | { tab: "notifications" }
   | ArtifactRoute
   | CustomizationRoute
   | SettingsRoute
@@ -53,6 +54,7 @@ export function defaultRoute(tab: string): AppRoute {
     case "board": return { tab, scope: { kind: "all" }, q: "", harnessId: null }
     case "bots": return { tab, outcomeId: null }
     case "automations": return { tab, automationId: null, q: "" }
+    case "notifications": return { tab }
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "customizations": return { tab, section: "knowledge", q: "" }
     case "settings": return { tab, section: "profile" }
@@ -162,6 +164,7 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
     case "skills": return skillRoute(segment, q)
   }
   if (!segment) switch (page) {
+    case "notifications": return { tab: page }
     case "board": {
       const folderId = params.get("project")
       const view = params.get("view")

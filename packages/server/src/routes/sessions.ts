@@ -582,6 +582,8 @@ export function registerSessionRoutes(
     const eventsAfter = tail === undefined ? 0 : Math.max(0, session.latestEventSeq - tail)
     const shared = session.userId !== user.id
     const asked = shared && await isAsked(user, session, request)
+    // Someone also in the session's Slack thread keeps that view of it.
+    const askedIn = asked && !await isParticipant(user, session)
     const [events, runs, approvals, policy, goal, handoffs, asks] = await Promise.all([
       metadataOnly ? [] : store.listEvents(id, eventsAfter),
       // The event snapshot may predate a just-queued run or be omitted entirely.
@@ -595,7 +597,7 @@ export function registerSessionRoutes(
     ])
     return {
       session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal),
-        ...(shared && { ...await sharedFields(session), pinned: undefined }) },
+        ...(shared && { ...await sharedFields(session), pinned: undefined }), ...(askedIn && { askedIn }) },
       // Only the owner can decide an approval.
       events, approvals: shared ? [] : approvals, runs,
       ...(asks?.length && { asks }),

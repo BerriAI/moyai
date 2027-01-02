@@ -51,6 +51,7 @@ async function openApp(t: TestContext, path: string, { mode, me, folders = [] }:
       case "/api/models": return json({ models: [] })
       case "/api/speech": return json({ talk: false, dictation: false })
       case "/api/usage/page": return json({ counted: true })
+      case "/api/notifications": return json({ notifications: [], unread: 0 })
       default: return json({ error: "Not found" }, 404)
     }
   }
@@ -153,7 +154,7 @@ test("each tab's URL shows that tab's page, names it in the title and marks it i
   const app = await openApp(t, "/", admin)
   assert.equal(app.url(), "/")
   assert.equal(app.page(), "home")
-  assert.deepEqual(app.rail(), ["Sessions", "Bots", "Automations", "Customizations"])
+  assert.deepEqual(app.rail(), ["Sessions", "Bots", "Automations", "Notifications", "Customizations"])
   assert.deepEqual(app.railCurrent(), ["Sessions"])
 
   for (const [path, url, page, heading, current, title] of [
@@ -163,6 +164,7 @@ test("each tab's URL shows that tab's page, names it in the title and marks it i
     ["/bots?outcome=out_1", "/bots?outcome=out_1", "management-panel outcomes-panel", undefined, "Bots", "Bots"],
     ["/outcomes/out_1", "/bots?outcome=out_1", "management-panel outcomes-panel", undefined, "Bots", "Bots"],
     ["/automations", "/automations", "management-panel automations-page", "Automations", "Automations", "Automations"],
+    ["/notifications", "/notifications", "management-panel notifications-page", "Notifications", "Notifications", "Notifications"],
     ["/artifacts", "/artifacts", "artifact-library", undefined, null, "Artifacts"],
     ["/customizations", "/customizations/knowledge", "customizations-layout", "Knowledge", "Customizations", "Customizations"],
     ["/customizations/mcp", "/customizations/mcp", "customizations-layout", "MCPs", "Customizations", "Customizations"],
@@ -317,7 +319,7 @@ test("an admin sees every settings group, and People & access only where the wor
 test("with nobody signed in, every tab still opens, Settings shows nothing and Knowledge asks for an account", { timeout: 120_000 }, async t => {
   const app = await openApp(t, "/settings/gateway", { mode: "dev", me: null })
   // No account menu to open Settings from; the theme toggle takes its place.
-  assert.deepEqual(app.rail(), ["Sessions", "Bots", "Automations", "Dark mode", "Customizations"])
+  assert.deepEqual(app.rail(), ["Sessions", "Bots", "Automations", "Notifications", "Dark mode", "Customizations"])
   assert.equal(app.document.querySelector(".sidebar-rail .account-menu"), null)
   // The settings URL is kept as it is and no page is drawn for it.
   await app.settled(() => app.url() === "/settings/gateway" && app.page() === "", "Settings stays empty")

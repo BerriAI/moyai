@@ -56,6 +56,8 @@ export class ComposerDraft {
       const restored = !emptied ? typed : !typed.text ? message : {
         text: `${message.text}\n${typed.text}`,
         mentions: [...message.mentions, ...typed.mentions.map(item => ({ ...item, start: item.start + message.text.length + 1 }))],
+        // The message that was tapped held no teammates: one that names them is never sent this way.
+        ...(typed.people && { people: typed.people.map(item => ({ ...item, start: item.start + message.text.length + 1 })) }),
       }
       this.update(held => ({
         sends: held.sends.filter(item => item.key !== send.key), message: restored,

@@ -5,10 +5,12 @@ import { BotAvatar } from "./BotAvatar"
 import { useHomeBots } from "./BotsPanel"
 
 /** On a phone, one + holds everything that can go into a message, so the composer row stays short. */
-export function ComposerMenu({ disabled, onAttach, onInsert, bots }: {
+export function ComposerMenu({ disabled, onAttach, onInsert, mention, bots }: {
   disabled: boolean; onAttach(): void
-  /** Types the trigger that opens the skill or connector picker. */
+  /** Types the trigger that opens the skill picker, or the one for connectors and teammates. */
   onInsert?(trigger: "/" | "@"): void
+  /** What @ is offered as, where it offers more than connectors. */
+  mention?: string | false
   bots?: ReactNode
 }) {
   const [open, setOpen] = useState(false)
@@ -22,7 +24,7 @@ export function ComposerMenu({ disabled, onAttach, onInsert, bots }: {
         <DropdownMenu.Item onSelect={onAttach}><Paperclip size={20} />Attach files</DropdownMenu.Item>
         {onInsert && <>
           <DropdownMenu.Item onSelect={() => onInsert("/")}><BookOpen size={20} />Use a skill</DropdownMenu.Item>
-          <DropdownMenu.Item onSelect={() => onInsert("@")}><AtSign size={20} />Mention a connector</DropdownMenu.Item>
+          <DropdownMenu.Item onSelect={() => onInsert("@")}><AtSign size={20} />{mention || "Mention a connector"}</DropdownMenu.Item>
         </>}
         {bots}
       </DropdownMenu.Content>

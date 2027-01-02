@@ -20,6 +20,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/settings/connections?provider=microsoft-teams&view=workspace", { tab: "settings", section: "connections", provider: "microsoft-teams", workspace: true }],
     ["/settings/connections?provider=onepassword&view=workspace", { tab: "settings", section: "connections", provider: "onepassword", workspace: true }],
     ["/automations", { tab: "automations", automationId: null, q: "" }],
+    ["/notifications", { tab: "notifications" }],
     ["/automations/auto%2F1?q=daily", { tab: "automations", automationId: "auto/1", q: "daily" }],
     ["/artifacts", { tab: "artifacts", artifactId: null, q: "" }],
     ["/artifacts/page%201?q=plan", { tab: "artifacts", artifactId: "page 1", q: "plan" }],

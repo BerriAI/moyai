@@ -1,12 +1,12 @@
 import React from "react"
 import { ArrowDown, Check, ChevronRight, Copy, Download, FileText, Globe, LoaderCircle } from "lucide-react"
-import type { Approval, Bot, ComputerMedia, HarnessEntry, Session, SessionEventKind } from "@moyai/shared"
+import type { Approval, Bot, CommentPayload, ComputerMedia, HarnessEntry, Session, SessionEventKind } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
 import { ImagePreview } from "./ImagePreview"
 import { Markdown } from "./Markdown"
 import { StreamingMarkdown } from "./StreamingMarkdown"
-import { MessageText } from "./Mention"
+import { CommentText, MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
 import { Disclosure, SessionActivity, type OpenFile } from "./SessionActivity"
 import { TaskNotice, taskDuration } from "./TaskNotice"
@@ -219,6 +219,8 @@ function SharedMedia({ url, kind, filename, text, label = filename }: {
   </figure>
 }
 
+const listNames = new Intl.ListFormat("en", { style: "long", type: "conjunction" })
+
 type MessageRow = Extract<TranscriptRow, { kind: "message" }>
 const row = <Kind extends TranscriptRow["kind"]>(kind: Kind) =>
   (item: TranscriptRow): item is Extract<TranscriptRow, { kind: Kind }> => item.kind === kind
@@ -328,6 +330,18 @@ event("spoken", message("talk_turn"), ({ row: { event, text }, view: { session, 
     <div className="response-actions"><CopyResponse text={text} /><MessageTime at={event.createdAt} /></div>
   </article>
 })
+// A message between people. It always says who wrote it, since the owner and everyone asked in read the same row.
+event("comment", message("comment"), ({ row: { event, text } }) => {
+  const { author, people } = event.payload as Partial<CommentPayload>
+  const name = author?.name || "A teammate"
+  const asked = [...new Set((people ?? []).map(person => person.name))]
+  return <article className="message shared-message comment-message" aria-label={`${name}, to teammates`} tabIndex={0}>
+    <strong>{name}</strong>
+    <CommentText text={text} people={people} />
+    {asked.length > 0 && <small>Asked {listNames.format(asked)}</small>}
+    <MessageTime at={event.createdAt} />
+  </article>
+})
 event("task", message("task_started", "task_result"), ({ row: { event, taskStartedAt }, view: { sessions, onSelectSession } }) => {
   const taskId = String(event.payload.taskId)
   return <TaskNotice event={event} startedAt={taskStartedAt}
@@ -431,8 +445,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const pending = approvals.filter(a => a.status === "pending")
   const [artifactCache] = React.useState<ArtifactCache>(() => new Map())
   // A published page can land while its tool is still running. Keep that activity live.
-  // So can something said in a voice call, which is no part of the agent's turn.
-  const last = items.filter(item => item.kind !== "page" && !(item.kind === "message" && item.event.kind === "talk_turn")).at(-1)
+  // So can something said in a voice call or written to a teammate, which is no part of the agent's turn.
+  const last = items.filter(item => item.kind !== "page" && !(item.kind === "message" && (item.event.kind === "talk_turn" || item.event.kind === "comment"))).at(-1)
   const live = running && !pending.length
   const active = selectLiveActivity(last, live, queued, compactionStartedAt)
   const streaming = last?.kind === "message" && last.event.kind === "assistant_delta"

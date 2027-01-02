@@ -234,6 +234,42 @@ test("what was said in a voice call is drawn as the reader's message and a reply
   none(shared, "article.user-message")
 })
 
+kinds("comment")
+test("a message to teammates is drawn under its writer's name, with who it asked, and is no part of the agent's turn", () => {
+  const long = "Bartholomew Featherstonehaugh-Cholmondeley"
+  const written = event("comment", {
+    text: `@${long} and @Moe can you check the retry path?`, author: { id: "user-1", name: "Ishaan Jaffer" },
+    people: [{ id: "u2", name: long, start: 0 }, { id: "u3", name: "Moe", start: long.length + 6 }],
+  }, 3, null)
+  const body = draw([written])
+  const comment = one(body, "article.comment-message")
+  assert.equal(comment.className, "message shared-message comment-message")
+  assert.equal(comment.getAttribute("aria-label"), "Ishaan Jaffer, to teammates")
+  assert.equal(words(one(comment, "strong")), "Ishaan Jaffer")
+  // Each person asked is set apart in the words, and named in full underneath.
+  assert.deepEqual([...comment.querySelectorAll(".inline-mention")].map(words), ["@" + long, "@Moe"])
+  assert.equal(words(one(comment, "small")), `Asked ${long} and Moe`)
+  assert.equal(one(comment, "time.message-time").getAttribute("datetime"), ISO(3))
+  assert.equal(comment.textContent?.includes("can you check the retry path?"), true)
+  // It is never drawn as the reader's own prompt, and the agent is not shown working on it.
+  none(body, "article.user-message")
+  none(body, ".working")
+
+  // A name that no longer sits where the comment says is left as plain words.
+  const moved = draw([event("comment", { text: "hello @Moe", author: { id: "u1", name: "Ada" }, people: [{ id: "u3", name: "Moe", start: 2 }] }, 1, null)])
+  none(moved, ".inline-mention")
+  assert.equal(words(one(moved, "article.comment-message small")), "Asked Moe")
+  // A comment without its words draws nothing.
+  assert.equal(draw([event("comment", { author: { id: "u1", name: "Ada" } }, 1, null)]).children.length, 0)
+})
+
+test("a message to teammates written while the agent works does not stand in for the agent's latest step", () => {
+  const written = event("comment", { text: "@Moe look", author: { id: "user-1", name: "Ishaan" }, people: [{ id: "u3", name: "Moe", start: 0 }] }, 3, null)
+  const stepping = draw([started(1), event("tool_call", { callId: "c1", name: "Read" }, 2), written], { running: true, activeRunId: "run-1" })
+  one(stepping, ".session-activity")
+  none(stepping, ".working")
+})
+
 test("something said while the agent works does not stand in for the agent's latest step", () => {
   const spoken = event("talk_turn", { id: "item-9", role: "assistant", text: "Still working." }, 3, null)
   const stepping = draw([started(1), event("tool_call", { callId: "c1", name: "Read" }, 2), spoken], { running: true, activeRunId: "run-1" })
@@ -668,9 +704,7 @@ test("a harness switch is drawn as a quiet note with its message, or a default o
 const silent: SessionEventKind[] = ["conversation_changed", "approval_request", "approval_decision", "approval_expired",
   "sandbox_allocated", "sandbox_checkpointed", "sandbox_checkpoint_failed", "sandbox_released", "sandbox_resumed", "skill_loaded",
   // Kept from a voice call. Nothing draws it yet.
-  "talk_turn",
-  // A message between people. Stored by the server, and not drawn until the web part that shows it.
-  "comment"]
+  "talk_turn"]
 kinds(...silent)
 test("approval, sandbox and conversation bookkeeping events draw nothing in the transcript", () => {
   for (const kind of silent) {
