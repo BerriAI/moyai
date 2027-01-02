@@ -86,7 +86,13 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
   })
   const bytes = Buffer.concat([Buffer.alloc(1024 * 1024 - 1, 65), Buffer.from("🗿 notes")])
   assert.equal((await upload("incomplete.md", bytes.subarray(0, 1024 * 1024))).statusCode, 400)
-  for (const name of ["photo.png", "file.zip", "payload.exe"]) assert.equal((await upload(name, bytes)).statusCode, 400)
+  for (const name of ["photo.png", "file.zip", "report.pdf"]) assert.equal((await upload(name, bytes)).statusCode, 400)
+  // Any other type is kept as an opaque download.
+  for (const name of ["spec.docx", "payload.exe", "Makefile"]) {
+    const other = await upload(name, bytes)
+    assert.equal(other.statusCode, 201, other.body)
+    assert.equal((await app.inject({ method: "DELETE", url: `/api/uploads/${other.json().id}`, headers: owner })).statusCode, 200)
+  }
   assert.equal((await upload("large.md", bytes, { ...owner, "content-length": String(MAX_UPLOAD_BYTES + 1) })).statusCode, 400)
   const removed = (await upload("notes.md", bytes)).json().id
   assert.equal((await app.inject({ method: "DELETE", url: `/api/uploads/${removed}`, headers: owner })).statusCode, 200)
