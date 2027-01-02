@@ -2219,7 +2219,7 @@ describe("platform tools catalog and conversational automations", () => {
     assert.deepEqual(await start("effort", pick), ["high", "high"])
     assert.deepEqual(await start("default-effort", { modelId: pick.modelId }), [null, null])
     assert.deepEqual(await start("workspace-model", { reasoningEffort: "low" }), ["low", "low"])
-    const bot = await store.upsertBot(BotSchema.parse({
+    const bot = await botStore(store).upsertBot(BotSchema.parse({
       id: "bot-effort", name: "Effort", ownerId: "alice", harnessId: "claude-code", modelId: "bot-model", createdAt: now, updatedAt: now,
     }))
     assert.deepEqual(await start("effort-bot", { ...pick, botId: bot.id }, bot), [null, null])
