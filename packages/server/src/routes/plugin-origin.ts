@@ -1,6 +1,6 @@
 import { realpath, readFile, stat } from "node:fs/promises"
 import { extname, join, sep } from "node:path"
-import Fastify, { type FastifyInstance } from "fastify"
+import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify"
 import fastifyRateLimit from "@fastify/rate-limit"
 import { pluginFrameSdk, pluginPageHeaders } from "@moyai/shared"
 import { applicationOrigin } from "../auth/auth.js"
@@ -25,7 +25,7 @@ const contentTypes: Record<string, string> = {
 // Plain path segments only, none starting with a dot: no "..", no hidden file, nothing encoded.
 const plainPath = /^(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$/
 
-type Plugins = Pick<PluginRegistry, "loadedIfInstalled">
+type Plugins = Pick<PluginRegistry, "loadedIfInstalled" | "loadedPlugin">
 
 /** Why no plugin panel can be shown on this server, or null when the operator has set a plugin domain. */
 export function pluginPanelsOff(config: AppConfig): string | null {
@@ -69,18 +69,25 @@ export async function createPluginOriginServer(
 
   // Added before the limiter, so a refused request carries the policy too.
   app.addHook("onRequest", async (_request, reply) => { reply.headers(headers) })
-  // Counted per plugin host and per address, so one plugin's traffic never locks another plugin out.
+  // The plugin a request is for, by its host name. Empty for any other host.
+  const pluginOf = (request: FastifyRequest) => {
+    const hostname = request.hostname.toLowerCase()
+    const id = hostname.endsWith(suffix) ? hostname.slice(0, -suffix.length) : ""
+    return /^[a-z0-9][a-z0-9-]{1,62}$/.test(id) ? id : ""
+  }
+  // Counted per plugin and per address, so one plugin's traffic never locks another plugin out. Only a plugin this
+  // server loaded has a count of its own. Every other host name shares one, so made-up names cannot add counters
+  // and push a real one out of the limiter's memory.
   await app.register(fastifyRateLimit, {
-    max: requestsPerMinute, timeWindow: "1 minute", keyGenerator: request => `${request.hostname.toLowerCase()} ${request.ip}`,
+    max: requestsPerMinute, timeWindow: "1 minute",
+    keyGenerator: request => `${plugins.loadedPlugin(pluginOf(request)) ? pluginOf(request) : ""} ${request.ip}`,
   })
   app.route({
     method: ["GET", "HEAD"], url: "/*",
     handler: async (request, reply) => {
-      const hostname = request.hostname.toLowerCase()
-      const id = hostname.endsWith(suffix) ? hostname.slice(0, -suffix.length) : ""
+      const id = pluginOf(request)
       const path = request.url.split("?", 1)[0]!
-      const plugin = /^[a-z0-9][a-z0-9-]{1,62}$/.test(id) && contentTypes[extname(path)] && plainPath.test(path)
-        ? await framedPlugin(plugins, grants, id) : null
+      const plugin = id && contentTypes[extname(path)] && plainPath.test(path) ? await framedPlugin(plugins, grants, id) : null
       if (!plugin) return reply.code(404).send()
       if (path === PLUGIN_SDK_PATH) return reply.type(contentTypes[".js"]!).send(sdk)
       // Only a panel's page and the files beside or below it are public: plain names, of a kind a page loads.

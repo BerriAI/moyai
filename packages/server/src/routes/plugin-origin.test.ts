@@ -143,7 +143,7 @@ it("a link is served only when the file it leads to is public too, and the serve
   assert.equal((await page("/web/entry.js")).statusCode, 404, "a link to the server's module")
 })
 
-it("limits requests for each plugin host apart, and the refusal carries the policy", async t => {
+it("limits requests for each loaded plugin apart, and the refusal carries the policy", async t => {
   const { server, store, approve } = await start({ MOYAI_PLUGIN_DOMAIN: "plugins.example.test" })
   t.after(() => server.close())
   assert.equal(PLUGIN_REQUESTS_PER_MINUTE, 6000)
@@ -156,7 +156,10 @@ it("limits requests for each plugin host apart, and the refusal carries the poli
   const refused = await ask("notes.plugins.example.test")
   assert.equal(refused.statusCode, 429)
   assert.equal(refused.headers["content-security-policy"], pluginContentPolicy(ui))
-  assert.equal((await ask("other.plugins.example.test")).statusCode, 404, "another plugin's host has a count of its own")
+  // Host names that are no loaded plugin share one count, so made-up names cannot add counters without end.
+  for (const name of ["a1", "b2", "c3"]) assert.equal((await ask(`${name}.plugins.example.test`)).statusCode, 404, name)
+  assert.equal((await ask("d4.plugins.example.test")).statusCode, 429)
+  assert.equal((await ask("evil.example")).statusCode, 429)
 })
 
 it("refuses a plugin domain that contains the Moyai UI or overlaps the preview domain", async () => {
