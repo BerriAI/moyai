@@ -38,6 +38,9 @@ type ActiveTurn = {
   onModelRequest?: () => (() => void) | undefined
   discoveryOnly?: boolean
   blockedMcp?: Map<string, GatewayMcpAuthFailure>
+  // Servers that answered tools/list, or refused a request, and a wake-up for whoever waits on them.
+  mcpSettled?: Set<string>
+  onMcpSettled?: () => void
   lastGatewayError?: GatewayError
   modelDenied?: GatewayError
   modelGate?: { holds: number; ready: AbortController }
@@ -250,6 +253,21 @@ export class AcpRelaySession {
       gateway, mcp: new Map(servers.map(server => [server.name, {
         url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
       }])), sessions: new Map(), traceHeaders, onActivity, onModelRequest, discoveryOnly, abort, signal: AbortSignal.any([abort.signal, signal]),
+    }
+  }
+
+  // Waits until the harness has listed the tools of every named server this turn, or a server
+  // refused it, for at most ms. A harness that connects its servers after the session starts
+  // would otherwise take the first prompt before their tools exist.
+  async mcpListed(names: string[], ms: number, signal: AbortSignal): Promise<void> {
+    const turn = this.active
+    if (!turn) return
+    const stop = AbortSignal.any([AbortSignal.timeout(ms), signal, turn.signal])
+    while (!stop.aborted && names.some(name => !turn.mcpSettled?.has(name))) {
+      await new Promise<void>(resolve => {
+        turn.onMcpSettled = resolve
+        stop.addEventListener("abort", () => resolve(), { once: true })
+      })
     }
   }
 
@@ -510,6 +528,12 @@ export class AcpRelaySession {
         sendModelDenial(reply, model, turn.modelDenied)
         return
       }
+    }
+    if (name && (rpc === "tools/list" || !response.ok)) {
+      reply.once("close", () => {
+        (turn.mcpSettled ??= new Set()).add(name)
+        turn.onMcpSettled?.()
+      })
     }
     const failure = name ? mcpAuthFailure(endpoint, response) : undefined
     if (failure) {
