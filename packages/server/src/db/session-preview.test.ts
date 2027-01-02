@@ -118,6 +118,12 @@ for (const backend of ["memory", "postgres"]) {
     await store.appendEvent(id, null, "user_message", { automatic: true, text: "CI finished" })
     assert.equal(await activity(), null)
     told(3)
+
+    // A harness can report a bare command as the title, without structured details.
+    await store.appendEvent(id, null, "tool_call", { callId: "4", name: "grep -rn TODO src" })
+    assert.equal(await activity(), "Search")
+    await store.appendEvent(id, null, "tool_call", { callId: "5", name: "git -C repo status" })
+    assert.equal(await activity(), "Tool")
   })
 }
 
