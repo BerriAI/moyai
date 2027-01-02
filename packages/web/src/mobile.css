@@ -81,7 +81,7 @@
     /* Home: what needs you up top, a full-size message box at the bottom. */
     .home { padding: 0 16px max(16px, env(safe-area-inset-bottom)); overflow: auto; }
     .home .home-content { display: flex; flex-direction: column; flex: 1 0 auto; margin: 0 auto; }
-    .home-content h1 { align-self: start; margin: clamp(68px, 13dvh, 108px) 8px 24px; font-size: 30px; }
+    .home-content h1 { align-self: start; margin: clamp(68px, 13dvh, 108px) 8px 24px; font-size: var(--ui-text-2xl); }
     .home-prompt { margin-top: auto; }
     .home .home-content > :last-child { order: 1; margin: 0 8px 8px; }
     .home-prompt { order: 2; position: sticky; bottom: 0; z-index: 1; }
@@ -93,9 +93,9 @@
     .home-ask strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; line-height: 22px; font-weight: 500; }
     .home-ask time { color: var(--ui-muted); font-size: 13px; }
     .home-ask small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; }
-    .home-activity .home-more { display: flex; align-items: center; gap: 10px; min-height: 48px; padding-block: 0; color: var(--ui-muted); font-size: 15px; }
+    .home-activity .home-more { display: flex; align-items: center; gap: var(--ui-space-4); min-height: 48px; padding-block: 0; color: var(--ui-muted); font-size: var(--ui-text-lg); }
     .home-more svg { margin-left: auto; }
-    .home-more[data-tone="working"]::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ui-accent); }
+    .home-more[data-tone="working"]::before { content: ""; width: 6px; height: 6px; border-radius: var(--ui-radius-full); background: var(--ui-accent); }
     .incognito-controls { top: 8px; }
     .home .incognito-intro { align-self: center; margin: auto 8px; padding: 60px 0 24px; }
     .home .incognito-intro h1 { margin: 0 0 12px; }
@@ -103,7 +103,7 @@
     .incognito-intro ~ .home-prompt { margin-top: 0; }
     .incognito-footnote { margin-top: 12px; font-size: 13px; }
     .incognito-menu small { font-size: 13px; line-height: 18px; }
-    .home .session-access { margin-left: -9px; }
+    .home .session-access { margin-left: calc(-1 * var(--ui-space-4)); }
     .session-access button { font-size: 14px; }
 
     /* Composer. On Home it is always open; in a session it rests on one line until tapped. */

@@ -69,7 +69,8 @@
 
 @media (max-width: 720px) {
   .talk-button, .home > .talk-button { width: 44px; height: 44px; }
-  .home > .talk-button { top: 4px; right: 8px; }
+  /* The same 8px from the top as the menu button and the incognito control, so the three share a row. */
+  .home > .talk-button { top: var(--ui-space-4); right: var(--ui-space-4); }
   .home:has(> .talk-button) > .incognito-controls { right: 56px; }
   .talk-stage[data-size=large] { --orb: clamp(96px, 28dvh, 240px); }
   /* On a phone the orb is at the middle of the screen, on Home and in a session. The space above it is what puts
