@@ -546,6 +546,12 @@ test("use short tool names and keep arguments out of the title", () => {
   assert.equal(toolLabel("cat /tmp/missing.txt"), "Read file")
   assert.equal(toolLabel("Computer · browser"), "Computer · browser")
   assert.equal(toolLabel('{"title":"internal details"}'), "Tool")
+  assert.equal(toolLabel("search-files"), "Search files")
+  assert.equal(toolLabel("list projects"), "List projects")
+  assert.equal(toolLabel("mcp__my-server__get_item"), "Mcp my server get item")
+  assert.equal(toolLabel("mcp__slack___lookup"), "Slack  lookup")
+  const commands = ["grep -rn TODO src", "rg -n foo", "ls -la", "git -C repo status"]
+  assert.deepEqual(rows(commands.map(name => event("tool_call", { callId: name, name }))), [["Search", "Search", "List files", "Tool"]])
 })
 
 test("subscribeSessionEvents reports connecting, open, reconnecting, and closed states", () => {
