@@ -18,6 +18,7 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { createSandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const snapshots = new URL("./prompt-snapshots/", import.meta.url)
 
@@ -64,7 +65,7 @@ describe("instructions assembled for a turn", () => {
     })
     sessions = new SessionOrchestrator(config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config))
     const now = "2026-01-01T00:00:00.000Z"
-    await store.upsertBot(BotSchema.parse({
+    await botStore(store).upsertBot(BotSchema.parse({
       id: "bot-triage", ownerId: owner, name: "Triage", systemPrompt: "Triage new issues.", createdAt: now, updatedAt: now,
     }))
   })

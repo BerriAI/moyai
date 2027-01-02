@@ -44,6 +44,7 @@ import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { registerStaticWeb } from "./static-web.js"
 import { getMoyaiMetrics, recordRunTiming } from "./telemetry.js"
+import { botStore } from "./plugins/bots/store.js"
 
 it("serves readiness without connecting the Temporal worker until the pool controller is ready", async t => {
   const config = loadConfig({
@@ -1936,7 +1937,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const { session: regular } = created.json()
     const now = new Date().toISOString()
     const bot = BotSchema.parse({ id: "review-bot", ownerId: regular.userId, name: "Reviewer", createdAt: now, updatedAt: now })
-    await server.store.upsertBot(bot)
+    await botStore(server.store).upsertBot(bot)
     const task = await server.orchestrator.startTask({ userId: regular.userId, bot, prompt: "Start work" })
     assert.ok(task)
     const { session, run } = task

@@ -29,6 +29,7 @@ import { deliverSlackReply, formatSlackReply, respondToInteraction, SlackWorkspa
 import { watchTurn } from "./turn-watch.js"
 import { SlackThreadEvents, threadMessage } from "./thread.js"
 import { goalStore } from "../plugins/goals/store.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -1692,7 +1693,7 @@ test("a resumed named mention uses the original bot and thread", async t => {
   const announce = t.mock.method(workspace, "announceLink", () => {})
   const settings = (await receiver.current())!
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-1256", ownerId: user.id, name: "Docs Bot", harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   const key = `slack:managed:${settings.installation}:${bot.id}`
@@ -1719,7 +1720,7 @@ test("a managed bot's link confirmation is delivered by its own app, or not at a
   t.after(() => workspace.close())
   const settings = (await workspace.current())!
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-4242", ownerId: user.id, name: "Docs Bot", harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   const box = new SecretBox(config.sessionSecret)
@@ -4545,7 +4546,7 @@ test("a merged bot session PR gets its check mark from the bot's own app", async
   const { store, receiver, workspace, starts, confirm } = await pendingLink(t)
   const settings = (await receiver.current())!
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-1257", ownerId: user.id, name: "Docs Bot", harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   const key = `slack:managed:${settings.installation}:${bot.id}`

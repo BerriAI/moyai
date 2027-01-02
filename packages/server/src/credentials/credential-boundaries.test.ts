@@ -13,6 +13,7 @@ import { CredentialBroker } from "./broker.js"
 import { adminMcpSession, GatewayCredentials } from "./gateway.js"
 import { activeCredentialGrant, automationCreator, humanRunPrincipal, runPrincipal, unexpiredGrant, type CredentialGrant } from "./grants.js"
 import { SlackCredentials, type TurnActor } from "./slack.js"
+import { botStore } from "../plugins/bots/store.js"
 
 // Characterization tests for issue #2114: they pin whose credentials a turn may
 // use, when an issued grant stops working, and that the sandbox is handed
@@ -191,7 +192,7 @@ describe("whose credentials a run may use", () => {
     const automation = (await store.upsertAutomation(AutomationSchema.parse({
       id: "auto-1", name: "Nightly", ownerId: "alice", triggerType: "cron", cronExpression: "0 9 * * *", prompt: "work", createdAt: now, updatedAt: now,
     })))!
-    const bot = (await store.upsertBot(BotSchema.parse({ id: "bot-1", name: "Helper", ownerId: "alice", visibility: "organization", createdAt: now, updatedAt: now })))!
+    const bot = (await botStore(store).upsertBot(BotSchema.parse({ id: "bot-1", name: "Helper", ownerId: "alice", visibility: "organization", createdAt: now, updatedAt: now })))!
     const task = await session({ automationId: automation.id, taskKey: "task-1" })
     const admitted = await run(task, { operationKey: "task-1", initiatorSource: "automation" })
     assert.equal((await automationCreator(store, admitted, task))?.id, "alice")

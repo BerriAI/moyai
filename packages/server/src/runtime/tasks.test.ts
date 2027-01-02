@@ -9,6 +9,7 @@ import { SessionOrchestrator } from "./lifecycle.js"
 import { WarmEndpointPoolProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 import { admitTask } from "./tasks.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const owner = "owner"
 const teammate = "teammate"
@@ -25,8 +26,8 @@ async function setup() {
   })
   const author = bot(owner)
   const specialist = bot(owner)
-  await store.upsertBot(author)
-  await store.upsertBot(specialist)
+  await botStore(store).upsertBot(author)
+  await botStore(store).upsertBot(specialist)
   const base = await sessions.createSession({ userId: owner, botId: author.id })
   const session = (overrides: Partial<Session>) =>
     store.createSession({ ...base, id: `sess-${randomUUID()}`, ...overrides })
@@ -85,8 +86,8 @@ describe("admitTask cross-bot delegation", () => {
     // even then the shared chat may not route work across bots.
     const now = new Date().toISOString()
     const theirs = BotSchema.parse({ id: randomUUID(), ownerId: teammate, name: "Theirs", createdAt: now, updatedAt: now })
-    await store.upsertBot(theirs)
-    await store.upsertBot({ ...author, visibility: "organization", updatedAt: author.updatedAt })
+    await botStore(store).upsertBot(theirs)
+    await botStore(store).upsertBot({ ...author, visibility: "organization", updatedAt: author.updatedAt })
     const sharedChat = await session({ isBotChat: true, userId: teammate })
     await refused({
       userId: teammate, bot: theirs, parentSessionId: sharedChat.id,
@@ -103,7 +104,7 @@ describe("admitTask cross-bot delegation", () => {
     await refused({ userId: owner, bot: specialist, parentSessionId: base.id, prompt: "go" }, 403)
     // A bot with no task capacity cannot be delegated from.
     const capped = BotSchema.parse({ ...author, id: randomUUID(), maxChildSessions: 0 })
-    await store.upsertBot(capped)
+    await botStore(store).upsertBot(capped)
     const cappedThread = await session({ botId: capped.id })
     await refused({
       userId: owner, bot: specialist, parentSessionId: cappedThread.id,
