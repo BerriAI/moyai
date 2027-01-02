@@ -34,17 +34,19 @@ function serviceError(statusCode: number, message: string, field?: string): Erro
   return Object.assign(new Error(message), { statusCode, field })
 }
 
+const OutcomeTimezoneSchema = z.string().trim().min(1).refine(isValidTimezone, "Enter a valid IANA timezone, for example America/Los_Angeles.")
+
 export const OutcomeCreateSchema = z.object({
   statement: z.string().trim().min(1, "Describe the outcome.").max(OUTCOME_LIMITS.statement),
   botId: z.string().min(1, "Choose a bot."),
-  timezone: z.string().trim().min(1).refine(isValidTimezone, "Enter a valid IANA timezone, for example America/Los_Angeles.").default("UTC"),
+  timezone: OutcomeTimezoneSchema.default("UTC"),
 }).strict()
 
 export const OutcomeUpdateSchema = z.object({
   statement: z.string().trim().min(1).max(OUTCOME_LIMITS.statement),
   state: OutcomeStateSchema,
   cronExpression: z.string().trim().min(1),
-  timezone: z.string().trim().min(1),
+  timezone: OutcomeTimezoneSchema,
 }).partial().strict()
 
 export const DefineMetricInput = OutcomeMetricSchema.pick({
