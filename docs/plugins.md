@@ -114,6 +114,7 @@ curl -s -X PUT http://localhost:8787/api/admin/plugins/prompt-check/permissions 
 - The list replaces the earlier approval. Send `[]` to approve nothing.
 - Only a permission in the manifest can be approved. Anything else gets `400`.
 - An approval is for one pinned commit. After installing a newer commit the plugin has nothing approved, and it cannot be approved until the server has restarted and loaded it (`409` before that), so the admin approves the manifest that is running.
+- Removing a plugin drops its approval. Installing it again, even at the same commit, starts with nothing approved.
 - Each approval is written to the server log with the admin, the commit and the list.
 
 **Installs and removals take effect when the server restarts.** Every replica then loads the same pinned commit, so replicas never disagree about which plugins are running. Restart all replicas after a change.

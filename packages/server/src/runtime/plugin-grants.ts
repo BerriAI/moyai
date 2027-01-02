@@ -13,10 +13,14 @@ const GrantSchema = z.object({
 })
 const GrantsSchema = z.object({ grants: z.record(z.string(), GrantSchema) })
 
-type Pinned = Pick<InstalledMoyaiPlugin, "repoUrl" | "subpath" | "commitSha">
+type Pinned = Pick<InstalledMoyaiPlugin, "repoUrl" | "subpath" | "commitSha" | "installedAt">
 
-/** One install: a repository, a folder in it and a commit. An approval belongs to exactly one. */
-const pinOf = (plugin: Pinned) => JSON.stringify([plugin.repoUrl, plugin.subpath, plugin.commitSha])
+/**
+ * One install: a repository, a folder in it, a commit, and when the plugin was first installed. An approval
+ * belongs to exactly one. The install time is kept across updates and is new after a removal, so an approval
+ * written late, for a plugin that has since been removed, never matches the same commit installed again.
+ */
+const pinOf = (plugin: Pinned) => JSON.stringify([plugin.repoUrl, plugin.subpath, plugin.commitSha, plugin.installedAt])
 
 /**
  * The permissions an admin approved for each installed plugin. Nothing is approved by default, and an
@@ -54,6 +58,16 @@ export class PluginGrants {
       await tx.putSetting(MOYAI_PLUGIN_GRANTS_SETTING_KEY, { grants })
     })
     return kept
+  }
+
+  /** Drops what was approved for a plugin, so installing it again, even at the same commit, starts with nothing approved. */
+  async forget(id: string): Promise<void> {
+    await this.store.withSettingLock(MOYAI_PLUGIN_GRANTS_SETTING_KEY, async tx => {
+      const { grants } = await this.read(tx)
+      if (!(id in grants)) return
+      delete grants[id]
+      await tx.putSetting(MOYAI_PLUGIN_GRANTS_SETTING_KEY, { grants })
+    })
   }
 
   private async read(store: Store): Promise<z.infer<typeof GrantsSchema>> {
