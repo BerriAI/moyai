@@ -25,7 +25,8 @@ export function applyEdit(bot: Bot, patch: Partial<Bot>, owner: boolean, updated
   return edit && !same({ ...next, ...edit }, next) ? next : { ...next, workspaceEdit: null }
 }
 
-function verifiedEmail(account: DirectoryUser) {
+/** The email of an account that can sign in and has proven it owns the address. */
+export function verifiedEmail(account: DirectoryUser) {
   if (account.disabled || !(account.passwordHash || account.emailVerified)) return
   return account.email.trim().toLowerCase()
 }

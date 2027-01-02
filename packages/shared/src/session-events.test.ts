@@ -37,6 +37,7 @@ const KINDS = [
   "harness_switched",
   "status",
   "error",
+  "comment",
 ] as const satisfies readonly SessionEventKind[]
 
 function event(overrides: Record<string, unknown> = {}) {

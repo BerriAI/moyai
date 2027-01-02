@@ -154,8 +154,11 @@ type PreviewOptions = { userAuthored?: boolean }
 type SidebarMessage = NonNullable<Session["lastUserMessage"]> & { slackTs?: string }
 
 function eventUpdatesActivity(kind: SessionEventKind, payload: Record<string, unknown>) {
-  return kind !== "sandbox_checkpoint_failed" && !(kind === "status" && payload.code === "checkpoint_abandoned")
+  return !quietEvent(kind) && kind !== "sandbox_checkpoint_failed" && !(kind === "status" && payload.code === "checkpoint_abandoned")
 }
+
+/** A comment between people leaves the session's place in its owner's list alone. The Notifications tab is where it shows. */
+const quietEvent = (kind: SessionEventKind) => kind === "comment"
 
 /**
  * What the sidebar row says the agent is doing. A tool names its step when it starts, and any new message clears it.
@@ -1760,7 +1763,7 @@ export class PostgresStore implements Store {
     const result = await this.db.execute(sql`
       WITH next AS (
         UPDATE sessions s SET latest_event_seq = s.latest_event_seq + 1,
-          ${activity} updated_at = now() ${preview} ${changed} ${shown}
+          ${activity} updated_at = ${quietEvent(kind) ? sql`s.updated_at` : sql`now()`} ${preview} ${changed} ${shown}
         FROM (SELECT id, activity FROM sessions WHERE id = ${sessionId} FOR UPDATE) prior
         WHERE s.id = prior.id
         RETURNING s.latest_event_seq, s.user_id, prior.activity AS was
@@ -3287,7 +3290,7 @@ export class MemoryStore implements Store {
     session.latestEventSeq += 1
     const now = new Date().toISOString()
     if (eventUpdatesActivity(kind, payload)) session.lastActiveAt = now
-    session.updatedAt = now
+    if (!quietEvent(kind)) session.updatedAt = now
     const evt: SessionEvent = {
       id: `evt-${randomUUID()}`,
       sessionId,

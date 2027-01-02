@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
+import { PersonMentions } from "./people-mentions.js"
 import { PermissionModeSchema, RuntimeProfileSchema } from "./catalog.js"
 import { ReasoningEffortSchema } from "./model-policy.js"
 import { UploadIds } from "./uploads.js"
@@ -206,6 +207,7 @@ export const SessionEventKindSchema = z.enum([
   "harness_switched",
   "status",
   "error",
+  "comment",
 ])
 export type SessionEventKind = z.infer<typeof SessionEventKindSchema>
 
@@ -264,6 +266,8 @@ export type CreateSessionInput = z.infer<typeof CreateSessionInputSchema>
 export const SendMessageInputSchema = z.object({
   content: z.string().min(1),
   mentions: Mentions.optional(),
+  /** Teammates to ask in. A message that names any is a comment for them, and the agent does not run. */
+  people: PersonMentions.optional(),
   modelId: z.string().optional(),
   reasoningEffort: ReasoningEffortSchema.optional(),
   operationKey: z.string().optional(),
