@@ -116,6 +116,8 @@ const ConfigSchema = z.object({
   host: z.string().default("0.0.0.0"),
   publicUrl: z.string().default("http://localhost:8787"),
   previewDomain: z.string().toLowerCase().regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/).optional(),
+  /** Third-party plugin panels are served from `<plugin id>.<this domain>`. Unset, no panel is served or shown. */
+  pluginDomain: z.string().toLowerCase().regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/).optional(),
   internalUrl: z.string().default("http://localhost:8787"),
   databaseUrl: z.string().trim().optional(),
   databasePoolMax: z.coerce.number().int().min(2).default(10),
@@ -298,6 +300,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     host: env.HOST,
     publicUrl: env.MOYAI_PUBLIC_URL,
     previewDomain: env.MOYAI_PREVIEW_DOMAIN?.trim() || undefined,
+    pluginDomain: env.MOYAI_PLUGIN_DOMAIN?.trim() || undefined,
     internalUrl: env.MOYAI_INTERNAL_URL?.trim() || env.MOYAI_PUBLIC_URL || undefined,
     databaseUrl: env.DATABASE_URL,
     databasePoolMax: env.MOYAI_DATABASE_POOL_MAX?.trim() || undefined,

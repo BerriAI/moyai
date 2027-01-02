@@ -32,8 +32,9 @@ export interface LoadedGitMoyaiPlugin {
   subpath: string | null
   commitSha: string
   manifest: MoyaiPluginManifest
-  /** The kept checkout and the entry module inside it. Null unless the caller asked to keep the checkout. */
+  /** The kept checkout, and the plugin folder and entry module inside it. Null unless the caller asked to keep the checkout. */
   checkoutDir: string | null
+  pluginDir: string | null
   entryPath: string | null
 }
 
@@ -193,6 +194,7 @@ export class GitPluginLoader {
         manifest,
         // Both paths have links resolved, so the entry is always textually inside the checkout.
         checkoutDir: keep ? rootReal : null,
+        pluginDir: keep ? pluginDir : null,
         entryPath: keep ? entryPath : null,
       }
     })
