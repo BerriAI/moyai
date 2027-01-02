@@ -93,6 +93,8 @@ function eventCount(value: string, max: number) {
 }
 
 // What a participant can do with someone else's session. Everything else stays with its owner.
+const GUEST_NAME_TTL_MS = 60_000
+const MAX_GUEST_NAMES = 2_000
 const participantRoutes = new Set([
   "GET /api/sessions/:id",
   "GET /api/sessions/:id/events",
@@ -158,11 +160,45 @@ export function registerSessionRoutes(
     const waking = new Set(await Promise.resolve().then(() => store.sessionsWakingParent(working.map(session => session.id))).catch(() => []))
     return sessions.map(session => waking.has(session.id) ? { ...session, wakesParent: true } : session)
   }
+  // Who an id is, remembered briefly: the list is rebuilt on every change, for every open tab, and names seldom change.
+  // Nobody by that id is `undefined`. A lookup that failed is `null`, and is asked again next time.
+  const people = new Map<string, { at: number; found: Promise<{ id: string; name: string } | undefined | null> }>()
+  const person = (id: string) => {
+    const known = people.get(id)
+    if (known && Date.now() - known.at < GUEST_NAME_TTL_MS) return known.found
+    const found = findDirectoryUser(store, id).then(user => user ? { id: user.id, name: user.name || user.email } : undefined,
+      () => { people.delete(id); return null })
+    if (people.size >= MAX_GUEST_NAMES) people.clear()
+    people.set(id, { at: Date.now(), found })
+    return found
+  }
+  // The teammates who joined a session, named for its owner alone: someone who only joined it does not learn who else did.
+  // An incognito session names nobody, and neither does an id the directory does not know.
+  // A list without them is still worth sending.
+  async function attachGuests(user: Pick<AuthUser, "id">, sessions: Session[]): Promise<Session[]> {
+    const own = sessions.filter(session => session.userId === user.id && !session.incognito)
+    if (!own.length) return sessions
+    const guests = await Promise.resolve().then(() => store.sessionGuests(own.map(session => session.id))).catch(() => new Map<string, string[]>())
+    if (!guests.size) return sessions
+    const shown = new Set(own.map(session => session.id))
+    const owner = await person(user.id)
+    // Without knowing who the owner is, one of their own sign-in ids could be drawn as a teammate. Show nobody instead.
+    if (owner === null) return sessions
+    return Promise.all(sessions.map(async session => {
+      const ids = shown.has(session.id) && guests.get(session.id)
+      if (!ids) return session
+      // Someone who signs in two ways holds two ids and is still one person, and the owner's other id is the owner.
+      const people = new Map((await Promise.all(ids.map(person))).filter(found => found?.name).map(found => [found!.id, found!.name]))
+      if (owner) people.delete(owner.id)
+      const joinedBy = [...people.values()].sort((a, b) => a.localeCompare(b))
+      return joinedBy.length ? { ...session, joinedBy } : session
+    }))
+  }
   // Name the owner, and leave out how they organize their own sidebar.
   async function sharedFields(session: Session): Promise<Partial<Session>> {
     const owner = await findDirectoryUser(store, session.userId)
     return { sharedBy: owner?.name || owner?.email || "a teammate",
-      folderId: null, boardStage: null, needsYou: null, nextSteps: null, activity: null, proof: null, backlogDraft: null }
+      folderId: null, boardStage: null, needsYou: null, nextSteps: null, activity: null, proof: null, backlogDraft: null, joinedBy: undefined }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
   async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: string[] }> {
@@ -298,16 +334,18 @@ export function registerSessionRoutes(
     // A client the stream told which rows changed asks for those alone, and only those are read: the stream
     // speaks for the person's own sessions, and their list can hold thousands.
     const { ids } = request.query as { ids?: string }
+    // Names are for the person reading the list, not for an agent acting as them.
+    const attachFaces = (sessions: Session[]) => actingUser(request) ? sessions : attachGuests(user, sessions)
     if (typeof ids === "string") {
       const wanted = await store.listSessions(user.id, { sidebar: true, ids: [...new Set(ids.split(","))].slice(0, MAX_SIGNALLED_ROWS) })
-      const sessions = await attachReports(await attachCheckIns(user, await attachGoals(wanted.filter(session => !session.incognito || !actingUser(request)))))
+      const sessions = await attachFaces(await attachReports(await attachCheckIns(user, await attachGoals(wanted.filter(session => !session.incognito || !actingUser(request))))))
       return { partial: true, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
     }
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
-      .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id)))))
+    const sessions = await attachFaces(await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
+      .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id))))))
     const rows = sessions.map(session => ({ ...session, sandboxEndpoint: null }))
     const body = JSON.stringify({ folders, sessions: rows,
       // Slack was slow about these. The client asks again shortly.
@@ -411,7 +449,7 @@ export function registerSessionRoutes(
           }
           if (closed || reply.raw.writableEnded) return
           // A snapshot without goals, check-ins or report-back flags is still worth sending.
-          const sessions = await attachReports(await attachCheckIns(user, await attachGoals(next.sessions).catch(() => next.sessions)))
+          const sessions = await attachGuests(user, await attachReports(await attachCheckIns(user, await attachGoals(next.sessions).catch(() => next.sessions))))
           sendSse(signals ? changedRows(sessions, next.rest) : { sessions })
         }
       } finally {
@@ -573,8 +611,9 @@ export function registerSessionRoutes(
       goalStore(store).sessionGoal(id),
       shared ? undefined : store.listLocalHandoffs(id),
     ])
+    const [named] = shared || actingUser(request) ? [session] : await attachGuests(user, [session])
     return {
-      session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal),
+      session: { ...named, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal),
         ...(shared && { ...await sharedFields(session), pinned: undefined }) },
       // Only the owner can decide an approval.
       events, approvals: shared ? [] : approvals, runs,

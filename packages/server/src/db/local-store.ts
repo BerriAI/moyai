@@ -34,6 +34,7 @@ const operations = {
   moveSession: "write",
   listSessions: "read",
   participatedSessions: "read",
+  sessionGuests: "read",
   pinSession: "write",
   searchSessions: "read",
   hideBotSessions: "write",

@@ -13,3 +13,12 @@ html[data-theme="light"] .moyai-brand-mark-light { display: block; }
   color: var(--ui-foreground); font-size: 12px; font-weight: 580; letter-spacing: -.02em;
 }
 img.initials { object-fit: cover; }
+/* Teammates in a session: overlapping initials, each ringed in the surface behind it so the overlap reads. */
+.faces { display: inline-flex; align-items: center; flex: none; color: var(--ui-muted); }
+.faces .initials {
+  width: var(--ui-space-8); height: var(--ui-space-8); border: 1px solid var(--ui-canvas);
+  font-size: var(--ui-text-2xs); font-weight: var(--ui-weight-medium); letter-spacing: 0;
+}
+.faces .initials + .initials { margin-left: calc(-1 * var(--ui-space-2)); }
+.faces-more { margin-left: var(--ui-space-2); font-size: var(--ui-text-xs); font-variant-numeric: tabular-nums; }
+.faces[data-compact] .initials { width: var(--ui-space-6); height: var(--ui-space-6); border-color: var(--ui-subtle); }

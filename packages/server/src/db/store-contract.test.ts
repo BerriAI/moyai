@@ -284,6 +284,35 @@ for (const backend of backends) {
         assert.equal(await store.pinSession(randomUUID(), guest, true), false)
       })
 
+      it("lists the people who joined a session, and never its owner or an agent's own turns", async () => {
+        const session = await newSession()
+        const quiet = await newSession({ userId: session.userId })
+        const [pinner, speaker, teams] = ["a-pinner", "b-speaker", "c-teams"].map(name => `${name}-${randomUUID()}`)
+        assert.deepEqual([...await store.sessionGuests([session.id, quiet.id])], [])
+        assert.deepEqual([...await store.sessionGuests([])], [])
+
+        await store.pinSession(session.id, pinner, false)
+        await store.pinSession(session.id, session.userId, true)
+        await newRun(session.id, { initiatorUserId: session.userId, initiatorSource: "web" })
+        for (const _ of [1, 2]) await newRun(session.id, { initiatorUserId: speaker, initiatorSource: "slack" })
+        await newRun(session.id, { initiatorUserId: teams, initiatorSource: "teams" })
+        // A scheduled or delegated turn runs for someone without them having come here.
+        for (const initiatorSource of ["automation", "delegation", "connector", "system"] as const) {
+          await newRun(session.id, { initiatorUserId: `machine-${initiatorSource}`, initiatorSource })
+        }
+        await newRun(session.id, { initiatorUserId: null, initiatorSource: "slack" })
+        assert.deepEqual([...await store.sessionGuests([quiet.id, session.id, randomUUID()])], [[session.id, [pinner, speaker, teams]]])
+
+        // A harness switch moves the conversation to a linked session, which keeps its participants.
+        const switched = await newSession({ userId: session.userId, linkedFromSessionId: session.id })
+        const again = await newSession({ userId: session.userId, linkedFromSessionId: switched.id })
+        const late = `d-late-${randomUUID()}`
+        await newRun(again.id, { initiatorUserId: late, initiatorSource: "web" })
+        assert.deepEqual([...await store.sessionGuests([again.id, session.id])].sort(([a], [b]) => a.localeCompare(b)), [
+          [again.id, [pinner, speaker, teams, late]], [session.id, [pinner, speaker, teams]],
+        ].sort(([a], [b]) => String(a).localeCompare(String(b))))
+      })
+
       it("deletes a session once, with its events and images", async () => {
         const session = await newSession()
         await append(session.id, null, "user_message", { text: "hello" })
