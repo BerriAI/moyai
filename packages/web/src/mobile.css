@@ -223,6 +223,14 @@
     .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) .management-heading-description { margin-top: 0; padding-block: 11px; }
     .customizations-layout .panel-content > .management-heading:first-child:has(p) > .management-heading-actions > [data-size="icon"]:only-child { width: 44px; height: 44px; }
     .settings-content { gap: 28px; }
+    /* Connected apps: the name and details keep the row's width, and the actions sit under them. */
+    .connection-row:has(.mcp-connection-details) { flex-wrap: wrap; align-items: flex-start; }
+    .connection-row:has(.mcp-connection-details) > .connection-copy { flex-basis: calc(100% - 33px); }
+    .connection-row:has(.mcp-connection-details) > [data-slot="button"] { min-height: 44px; }
+    .connection-row:has(.mcp-connection-details) > .connection-copy + [data-slot="button"] { margin-left: 33px; }
+    .mcp-connection-details summary { padding-block: 12px; }
+    .mcp-connection-details { margin-top: 0; }
+    .mcp-connection-details code { font-size: 13px; }
     /* Blueprint and pool details read at the phone detail size, image names included. */
     .execution-badge, .management-row-copy p.execution-facts, .execution-facts code { font-size: 13px; }
     :is(.settings-location + .management-heading, .settings-location + * > .management-heading:first-child) h1 { position: absolute; clip-path: inset(50%); }
