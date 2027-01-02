@@ -179,11 +179,10 @@ export class SlackSteering {
       || saved.owner.teamId !== session.teamId))) return false
     if (owner.allowOrganization) return true
     // A grant counts only while it still lets its person in: made under the owner's current link and policy, to the
-    // Slack identity that person still has.
+    // Slack link that person still has. Read from what is stored, as opening a session is, so nobody's sign-in is renewed.
     for (const [participantId, entry] of Object.entries(saved?.access ?? {})) {
       if (!entry.id || entry.ownerLinkId !== owner.linkId || entry.policyId !== owner.policyId) continue
-      const participant = await this.otherProfile(installation, participantId).catch(() => undefined)
-      if (participant && participant.linkId === entry.linkId) return true
+      if (await this.messages.profileId(installation, participantId) === entry.linkId) return true
     }
     return false
   }
