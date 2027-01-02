@@ -4659,6 +4659,13 @@ describe("ACP process reuse", () => {
       ["WebFetch", "web_fetch.failed", content("Request to https://rate-limited.example/timeout was refused")],
       ["WebFetch", "web_fetch.failed", content("Unexpected response")],
       ["WebFetch", undefined, { ...content("The server returned HTTP 404 Not Found."), status: "completed" }],
+      // OpenCode names the same built-in tools in lowercase.
+      ["read", "read.not_found", content("File not found: /workspace/missing.jpg")],
+      ["read", "read.failed", {}],
+      ["websearch", "web_search.network_error", content("fetch failed")],
+      ["websearch", "web_search.failed", content("Unexpected response")],
+      ["webfetch", "web_fetch.timeout", content("timeout of 60000ms exceeded")],
+      ["read", undefined, { ...content("File not found"), status: "completed" }],
       ["TaskStop", "task_stop.not_running", content("Task b1 is not running (status: completed)")],
       ["TaskStop", "task_stop.not_found", { rawOutput: "No task found with ID: " + privateInput }],
       ["TaskStop", "task_stop.failed", content("Unexpected response")],
