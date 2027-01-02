@@ -33,6 +33,7 @@ import {
   searchUsageSessions,
   showMoreRows,
   sortUsageSessions,
+  usageBody,
   usageCache,
   usageQueryKey,
   visibleCount,
@@ -399,8 +400,11 @@ function StackedSpendChart({
 export default function UsageAnalyticsPanel({
   onOpenSession,
   gatewayUsageUrl,
+  accountId,
 }: {
   onOpenSession: (sessionId: string) => void
+  /** Who is signed in. What the page holds from one account is never shown to another. */
+  accountId?: string
   /** The gateway's own usage dashboard, filtered to Moyai traffic, for detail this page leaves out. */
   gatewayUsageUrl?: string
 }) {
@@ -419,11 +423,12 @@ export default function UsageAnalyticsPanel({
   const queryKey = usageQueryKey({ days, scope, feature, teamId, harnessId, timeZone: VIEWER_TIME_ZONE })
   // What is on screen and the query it answers, which is not always the one selected: the last answer stays up
   // while the next one loads.
-  const [view, setView] = useState<{ key: string; data: UsageAnalyticsResponse } | null>(() => {
-    const held = usageCache.get(queryKey)
-    return held ? { key: queryKey, data: held } : null
+  const viewer = accountId ?? ""
+  const [view, setView] = useState<{ viewer: string; key: string; data: UsageAnalyticsResponse } | null>(() => {
+    const held = usageCache.get(viewer, queryKey)
+    return held ? { viewer, key: queryKey, data: held } : null
   })
-  const data = view?.data ?? null
+  const data = view?.viewer === viewer ? view.data : null
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -439,8 +444,8 @@ export default function UsageAnalyticsPanel({
     const seq = ++requestSeqRef.current
 
     // An answer already held for this query is shown at once, then checked against the server.
-    const held = forceRefresh ? undefined : usageCache.get(queryKey)
-    if (held) setView(shown => shown?.data === held ? shown : { key: queryKey, data: held })
+    const held = forceRefresh ? undefined : usageCache.get(viewer, queryKey)
+    if (held) setView(shown => shown?.data === held ? shown : { viewer, key: queryKey, data: held })
     setRefreshing(forceRefresh)
     setLoading(true)
     setError(null)
@@ -455,8 +460,8 @@ export default function UsageAnalyticsPanel({
         refresh: forceRefresh,
       }, controller.signal)
       if (seq !== requestSeqRef.current) return
-      usageCache.set(queryKey, response)
-      setView({ key: queryKey, data: response })
+      usageCache.set(viewer, queryKey, response)
+      setView({ viewer, key: queryKey, data: response })
       if (!response.scope.canViewAll && scope === "all") setScope("mine")
     } catch (err) {
       if ((err as { name?: string })?.name === "AbortError" || seq !== requestSeqRef.current) return
@@ -467,7 +472,7 @@ export default function UsageAnalyticsPanel({
         setRefreshing(false)
       }
     }
-  }, [days, scope, feature, teamId, harnessId, queryKey])
+  }, [days, scope, feature, teamId, harnessId, queryKey, viewer])
 
   useEffect(() => {
     void load(false)
@@ -510,7 +515,7 @@ export default function UsageAnalyticsPanel({
   if (rowWindow.key !== rowWindowKey) setRowWindow({ key: rowWindowKey, count: ROW_STEP })
   const rowsShown = visibleCount(rowWindow, rowWindowKey)
   const showMore = () => setRowWindow(held => showMoreRows(held, rowWindowKey))
-  const showLoading = useQuietWait(loading && !data)
+  const body = usageBody(data !== null, useQuietWait(loading && !data))
   // Refresh shows its own progress on the button. The note takes the date range's place, so nothing moves.
   const updating = useQuietWait(loading && !refreshing && !!data)
 
@@ -664,9 +669,8 @@ export default function UsageAnalyticsPanel({
         )}
 
 
-        {!data ? showLoading && (
-          <div className="an-loading" role="status">Loading usage analytics...</div>
-        ) : (
+        {body === "loading" && <div className="an-loading" role="status">Loading usage analytics...</div>}
+        {body === "data" && data && (
           <>
             <section className="an-card an-hero-card" aria-label="Spend by software factory area">
               <div className="an-hero-top">

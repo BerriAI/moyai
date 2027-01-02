@@ -83,18 +83,30 @@ export function usageQueryKey(query: UsageQuery): string {
  */
 export const USAGE_CACHE_LIMIT = 6
 
-/** The last response for each query, least recently used dropped first. */
+/**
+ * The last response for each query, least recently used dropped first. Everything held belongs to one viewer:
+ * reading or writing as another drops it all first, so signing in as someone else without a page reload never
+ * shows them what the last account saw.
+ */
 export function createUsageCache<Response = UsageAnalyticsResponse>(limit = USAGE_CACHE_LIMIT) {
   const entries = new Map<string, Response>()
+  let owner: string | undefined
+  const claim = (viewer: string) => {
+    if (viewer === owner) return
+    entries.clear()
+    owner = viewer
+  }
   return {
-    get(key: string): Response | undefined {
+    get(viewer: string, key: string): Response | undefined {
+      claim(viewer)
       const held = entries.get(key)
       if (held === undefined) return undefined
       entries.delete(key)
       entries.set(key, held)
       return held
     },
-    set(key: string, response: Response): void {
+    set(viewer: string, key: string, response: Response): void {
+      claim(viewer)
       entries.delete(key)
       entries.set(key, response)
       for (const oldest of entries.keys()) {
@@ -107,6 +119,15 @@ export function createUsageCache<Response = UsageAnalyticsResponse>(limit = USAG
 
 /**
  * Held in memory only, for as long as the page is open. It names other people and what they spent, so it is
- * never written to storage, and signing out reloads the page, which drops it.
+ * never written to storage.
  */
 export const usageCache = createUsageCache()
+
+/**
+ * What the page draws under its filters. The first load's line, once shown, stays for its minimum time even
+ * when the answer has arrived, so it never flashes.
+ */
+export function usageBody(hasData: boolean, loadingShown: boolean): "loading" | "nothing" | "data" {
+  if (loadingShown) return "loading"
+  return hasData ? "data" : "nothing"
+}

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { UsageAnalyticsSessionRow } from "@moyai/shared"
 import {
-  createUsageCache, ROW_STEP, searchUsageSessions, showMoreRows, sortUsageSessions, usageQueryKey, visibleCount,
+  createUsageCache, ROW_STEP, searchUsageSessions, showMoreRows, sortUsageSessions, usageBody, usageQueryKey, visibleCount,
   type RowWindow, type UsageQuery,
 } from "../src/usageView.js"
 
@@ -70,13 +70,31 @@ test("each filter is part of the query's key", () => {
 
 test("the cache keeps the newest answer per query and drops the one used longest ago", () => {
   const cache = createUsageCache<string>(3)
-  cache.set("a", "a1")
-  cache.set("b", "b1")
-  cache.set("c", "c1")
-  cache.set("a", "a2")
-  assert.equal(cache.get("a"), "a2")
-  assert.equal(cache.get("b"), "b1")
-  cache.set("d", "d1")
-  assert.equal(cache.get("c"), undefined, "c was neither read nor written since a and b")
-  assert.deepEqual(["a", "b", "d"].map(key => cache.get(key)), ["a2", "b1", "d1"])
+  cache.set("ada", "a", "a1")
+  cache.set("ada", "b", "b1")
+  cache.set("ada", "c", "c1")
+  cache.set("ada", "a", "a2")
+  assert.equal(cache.get("ada", "a"), "a2")
+  assert.equal(cache.get("ada", "b"), "b1")
+  cache.set("ada", "d", "d1")
+  assert.equal(cache.get("ada", "c"), undefined, "c was neither read nor written since a and b")
+  assert.deepEqual(["a", "b", "d"].map(key => cache.get("ada", key)), ["a2", "b1", "d1"])
+})
+
+test("nothing one account loaded is handed to the next one", () => {
+  const cache = createUsageCache<string>()
+  cache.set("ada", "30d", "everyone's spend")
+  assert.equal(cache.get("grace", "30d"), undefined)
+  assert.equal(cache.get("ada", "30d"), undefined, "asking as grace dropped it, so ada loads again too")
+  cache.set("ada", "30d", "everyone's spend")
+  cache.set("grace", "7d", "grace's spend")
+  assert.equal(cache.get("grace", "30d"), undefined)
+  assert.equal(cache.get("grace", "7d"), "grace's spend")
+})
+
+test("the first load's line stays up for its minimum time even after the answer arrives", () => {
+  assert.equal(usageBody(false, false), "nothing", "the first 200ms")
+  assert.equal(usageBody(false, true), "loading")
+  assert.equal(usageBody(true, true), "loading", "shown less than 300ms ago")
+  assert.equal(usageBody(true, false), "data")
 })
