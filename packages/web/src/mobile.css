@@ -58,6 +58,8 @@
     .mobile-sidebar .sidebar-session-heading { flex: 1; min-width: 0; }
     .mobile-sidebar .sidebar-session .session-title { font-weight: 450; color: var(--ui-foreground); }
     .mobile-sidebar .session-byline { flex: none; max-width: 40%; }
+    /* A row that says what it made needs more of the line than one word does. The name gives up the room. */
+    .mobile-sidebar .session-byline:has(.session-state[data-tone="finished"]) { max-width: 55%; }
     .mobile-sidebar .session-byline > :not(.session-state, .session-prs) { display: none; }
     /* The pull request icon sits before the state, so times stay in one column down the right edge. */
     .mobile-sidebar .session-byline { gap: 8px; }

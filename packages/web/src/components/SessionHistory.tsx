@@ -133,6 +133,26 @@ function SessionProof({ sessionId, proof }: { sessionId: string; proof: string }
   </span>
 }
 
+const madeNouns = [["pictures", "picture"], ["videos", "video"], ["files", "file"], ["artifacts", "artifact"]] as const
+const counted = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`
+
+/**
+ * What a finished row says its session made: what it showed, attached or published since it was last asked, as the server counted it.
+ * With none of those it names the session's pull requests instead, which merge after the turn that opened them.
+ * A row has room for two kinds. `full` names every one, for the row's tooltip.
+ */
+export function madeLabel({ made, pullRequests }: Pick<Session, "made" | "pullRequests">, full = false): string {
+  const parts = madeNouns.flatMap(([key, noun]) => made?.[key] ? [counted(made[key], noun)] : [])
+  if (parts.length) return full || parts.length <= 2 ? parts.join(", ") : `${parts.slice(0, 2).join(", ")} and more`
+  const state = pullRequestState(pullRequests)
+  if (!pullRequests || !state || state === "closed") return ""
+  const inState = pullRequests.filter(pr => pr.status === state)
+  const nouns = new Set(inState.map(pr => changeNoun(pr.repository)))
+  // Two hosts at once are "pull requests", as the row's icon already calls them.
+  const noun = nouns.size === 1 ? `${[...nouns][0]}s` : "pull requests"
+  return `${inState.length === 1 ? noun.slice(0, -1) : `${inState.length} ${noun}`} ${prStates[state].label}`
+}
+
 /** One word and a color per row so in-progress, blocked and finished work stand apart at a glance. */
 export function rowState(session: Session, sent: Date, now = Date.now()): { tone: RowTone; label: string } {
   return toneAndLabel(session, now, sent)
@@ -164,7 +184,10 @@ function toneAndLabel(session: Session, now: number, sent?: Date): { tone: RowTo
   // No recorded events means it never ran. A harness-switch fork records a status event on creation,
   // so it only counts once someone has prompted it.
   const ran = session.latestEventSeq > 0 && !(session.linkedFromSessionId && !session.lastUserMessage)
-  if (status === "idle" && ran && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
+  if (status === "idle" && ran && now - lastActive < FINISHED_WINDOW_MS) {
+    const made = madeLabel(session)
+    return { tone: "finished", label: made ? `Done · ${made}` : "Finished" }
+  }
   return { tone: "quiet", label: sent ? timeAgo(sent, now) : "" }
 }
 
@@ -451,7 +474,8 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
       onPointerUp={event => { if (event.pointerType !== "mouse" && event.timeStamp - pressedAt.current < HOLD_MS) sessionPress.current?.start(session.id) }}
       onPointerCancel={() => sessionPress.current?.cancel(session.id)}
       aria-current={selected === session.id ? "page" : undefined}
-      title={[session.title, needsYou(session) && session.needsYou, preview, sessionStatus[session.status], day, clock].filter(Boolean).join(" · ")}>
+      title={[session.title, needsYou(session) && session.needsYou, preview, sessionStatus[session.status],
+        tone === "finished" && madeLabel(session, true), day, clock].filter(Boolean).join(" · ")}>
       <span className="sidebar-session-heading">
         {child && tone === "working" && <LoaderCircle className="session-spinner" size={13} aria-hidden />}
         <span className="session-title">{title}</span>{linked}

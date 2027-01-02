@@ -37,6 +37,7 @@ export const sessionsTable = pgTable("sessions", {
   nextSteps: jsonb("next_steps").$type<string[]>(),
   activity: text("activity"),
   proof: text("proof"),
+  made: jsonb("made").$type<NonNullable<Session["made"]>>(),
   // The run whose tool named the activity, so that run finishing clears it and a later run's is left alone.
   activityRunId: text("activity_run_id"),
   backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
@@ -337,6 +338,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS next_steps JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS activity TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS proof TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS made JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS activity_run_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
