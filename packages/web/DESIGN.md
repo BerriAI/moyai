@@ -38,6 +38,8 @@ At 720px and below, move navigation into the drawer. Adapt each panel to its ava
 
 - Each page has one top row: the menu button, its title, then its main action. There is no bottom tab bar.
 - Customizations puts the AI Gateway's logo and status where that main action would be, and its four sections on one line under the title. Each section then starts the way any page does: its name with its main action opposite, search, then the list. A knowledge entry is its text, one line for where it is saved, its access and its age, then its one checkbox.
+- A title in the top row is not repeated below it. A Settings page keeps its `h1` for screen readers only, Usage included. A search field that takes the title's place sits on the same 44px row as the menu button.
+- Filters are touch sized: a select is 44px high with 16px text, so iOS does not zoom, and a segmented control's buttons are 40px inside its 2px frame.
 - The drawer is one column: search, destinations, then sessions on one line each. The group names the state, so a row adds only a dot, a word or a short time. Hold a row for its actions.
 - Home shows up to two sessions that need the user and a count of running ones. Its message box stays full size at the bottom.
 - In a session the composer rests on one line until tapped. The details card is the only top bar button and opens Files, Computer, pull requests and artifacts.

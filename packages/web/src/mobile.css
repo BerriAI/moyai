@@ -259,7 +259,7 @@
     .management-check:has(code) { display: block; line-height: 24px; }
     .management-check input:has(~ code, ~ * code) { margin-right: 9px; vertical-align: -2px; }
     /* Artifacts and Board put their controls beside the menu button too. */
-    .artifact-list > :first-child { margin-left: 48px; }
+    .artifact-list > :first-child { margin: var(--ui-space-4) var(--ui-space-5) var(--ui-space-4) calc(var(--ui-space-10) + var(--ui-space-4)); }
     .kanban-panel, .kanban-header, .kanban-toolbar, .kanban-board-scroll { background: var(--ui-canvas); }
     .kanban-header { flex-wrap: nowrap; min-height: 60px; padding: 8px 12px 8px 56px; gap: 4px; }
     .kanban-heading { flex: 1; gap: 0; }

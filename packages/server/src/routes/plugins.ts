@@ -8,8 +8,10 @@ import type { PluginRegistry } from "../runtime/plugin-registry.js"
 
 const ApprovePermissionsInputSchema = z.object({ approved: z.array(z.string()).max(32) }).strict()
 
+// The install time is part of it: a plugin removed and installed again, even at the same commit, is a new install
+// that no process has loaded until it restarts. So no replica still running the old one reports or approves the new.
 const sameInstall = (a: InstalledMoyaiPlugin, b: InstalledMoyaiPlugin) =>
-  a.id === b.id && a.repoUrl === b.repoUrl && a.subpath === b.subpath && a.commitSha === b.commitSha
+  a.id === b.id && a.repoUrl === b.repoUrl && a.subpath === b.subpath && a.commitSha === b.commitSha && a.installedAt === b.installedAt
 
 function requireAdmin(user: ReturnType<typeof getRequestUser>): { ok: true; id: string } | { ok: false; status: number; error: string } {
   if (!user) return { ok: false, status: 401, error: "Not authenticated" }
@@ -84,6 +86,8 @@ export function registerPluginRoutes(
   app.delete<{ Params: { id: string } }>("/api/admin/plugins/:id", async (request, reply) => {
     const auth = requireAdmin(getRequestUser(request, config))
     if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
+    // The approval goes first: if the removal then fails, the plugin is left with less, never with a stale approval.
+    await grants?.forget(request.params.id)
     const removed = await plugins.remove(request.params.id)
     if (removed) {
       logChange("Moyai plugin removed", auth.id, removed)
