@@ -56,15 +56,17 @@ for (const backend of ["memory", "postgres"]) it(`a session names the teammates 
     return Object.keys(rest).length ? (await store.updateSession(created.id, rest))! : created
   }
   const now = new Date().toISOString()
-  const person = (id: string, name: string, email = `${id}@example.test`) => store.createUser({
-    id, name, email, role: "member", teamId: null, passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null })
+  const person = (id: string, name: string, email = `${id}@example.test`, grantIds: string[] = []) => store.createUser({
+    id, name, email, role: "member", teamId: null, passwordHash: null, disabled: false, sessionEpoch: 0, grantIds, createdAt: now, lastSignInAt: null })
   const speaks = (sessionId: string, initiatorUserId: string, initiatorSource: "web" | "slack" | "automation" = "slack") =>
     store.createRun(RunSchema.parse({ id: randomUUID(), sessionId, operationKey: randomUUID(), status: "completed", prompt: "p",
       harnessId: "codex", modelId: "m", writerEpoch: 0, initiatorUserId, initiatorSource, startedAt: now, finishedAt: now }))
-  await person("zed", "Zed Young")
+  await person("zed", "Zed Young", undefined, ["zed-sso"])
   await person("ana", "Ana Lee")
   await person("nameless", "", "noname@example.test")
   await person("robot", "Robot")
+  // One person with two sign-in ids, and the owner's own second id.
+  await person("user-dev", "Moyai Developer", "dev@moyai.local", ["dev-sso"])
 
   const joined = await session()
   const alone = await session()
@@ -72,6 +74,8 @@ for (const backend of ["memory", "postgres"]) it(`a session names the teammates 
   const theirs = await session({ userId: "ana" })
   await speaks(joined.id, "zed")
   await speaks(joined.id, "user-dev", "web")
+  await speaks(joined.id, "zed-sso")
+  await speaks(joined.id, "dev-sso")
   await speaks(joined.id, "robot", "automation")
   await store.pinSession(joined.id, "ana", false)
   await store.pinSession(joined.id, "nameless", true)

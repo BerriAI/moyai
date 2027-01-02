@@ -93,6 +93,8 @@ function eventCount(value: string, max: number) {
 }
 
 // What a participant can do with someone else's session. Everything else stays with its owner.
+const GUEST_NAME_TTL_MS = 60_000
+const MAX_GUEST_NAMES = 2_000
 const participantRoutes = new Set([
   "GET /api/sessions/:id",
   "GET /api/sessions/:id/events",
@@ -158,6 +160,19 @@ export function registerSessionRoutes(
     const waking = new Set(await Promise.resolve().then(() => store.sessionsWakingParent(working.map(session => session.id))).catch(() => []))
     return sessions.map(session => waking.has(session.id) ? { ...session, wakesParent: true } : session)
   }
+  // Who an id is, remembered briefly: the list is rebuilt on every change, for every open tab, and names seldom change.
+  const people = new Map<string, { at: number; found: Promise<{ id: string; name: string } | undefined> }>()
+  const person = (id: string) => {
+    const known = people.get(id)
+    if (known && Date.now() - known.at < GUEST_NAME_TTL_MS) return known.found
+    const found = findDirectoryUser(store, id).then(user => {
+      const name = user?.name || user?.email
+      return user && name ? { id: user.id, name } : undefined
+    }, () => { people.delete(id); return undefined })
+    if (people.size >= MAX_GUEST_NAMES) people.clear()
+    people.set(id, { at: Date.now(), found })
+    return found
+  }
   // The teammates who joined a session, named for its owner alone: someone who only joined it does not learn who else did.
   // An incognito session names nobody, and neither does an id the directory does not know.
   // A list without them is still worth sending.
@@ -166,16 +181,15 @@ export function registerSessionRoutes(
     if (!own.length) return sessions
     const guests = await Promise.resolve().then(() => store.sessionGuests(own.map(session => session.id))).catch(() => new Map<string, string[]>())
     if (!guests.size) return sessions
-    const names = new Map<string, Promise<string | undefined>>()
-    const named = (id: string) => {
-      if (!names.has(id)) names.set(id, findDirectoryUser(store, id).then(person => person?.name || person?.email || undefined, () => undefined))
-      return names.get(id)!
-    }
     const shown = new Set(own.map(session => session.id))
+    const owner = await person(user.id)
     return Promise.all(sessions.map(async session => {
       const ids = shown.has(session.id) && guests.get(session.id)
       if (!ids) return session
-      const joinedBy = (await Promise.all(ids.map(named))).filter(name => name !== undefined).sort((a, b) => a.localeCompare(b))
+      // Someone who signs in two ways holds two ids and is still one person, and the owner's other id is the owner.
+      const people = new Map((await Promise.all(ids.map(person))).filter(found => found !== undefined).map(found => [found.id, found.name]))
+      if (owner) people.delete(owner.id)
+      const joinedBy = [...people.values()].sort((a, b) => a.localeCompare(b))
       return joinedBy.length ? { ...session, joinedBy } : session
     }))
   }
