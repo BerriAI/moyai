@@ -262,6 +262,11 @@ export interface Store {
    * The caller checks current access.
    */
   participatedSessions(userId: string, limit: number): Promise<Session[]>
+  /**
+   * The other side of `participatedSessions`: for each of these sessions, the ids of the people who pinned it or messaged it
+   * themselves (from the web, Slack or Teams) and do not own it, in id order. A session nobody joined is left out. The caller decides who may see them.
+   */
+  sessionGuests(sessionIds: string[]): Promise<Map<string, string[]>>
   /** Pins a session in one person's sidebar. Pinning or unpinning someone else's session also joins it. */
   pinSession(id: string, userId: string, pinned: boolean): Promise<boolean>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
@@ -1347,6 +1352,30 @@ export class PostgresStore implements Store {
     const pins = await this.db.execute<{ id: string }>(sql`SELECT session_id AS id FROM session_members WHERE user_id = ${userId} AND pinned`)
     const own = new Set(pins.rows.map(row => row.id))
     return sessions.map(session => ({ ...session, pinned: own.has(session.id) }))
+  }
+
+  async sessionGuests(sessionIds: string[]) {
+    const guests = new Map<string, string[]>()
+    if (!sessionIds.length) return guests
+    // A harness switch moves the conversation to a linked session, which keeps its participants.
+    const { rows } = await this.db.execute<{ sessionId: string; userId: string }>(sql`
+      WITH RECURSIVE chain AS (
+        SELECT id AS root, id, user_id AS owner, linked_from_session_id AS previous FROM sessions
+        WHERE id = ANY(${sql.param(sessionIds)}::text[])
+        UNION
+        SELECT chain.root, earlier.id, chain.owner, earlier.linked_from_session_id FROM sessions earlier
+        JOIN chain ON earlier.id = chain.previous
+      )
+      SELECT DISTINCT chain.root AS "sessionId", guest.user_id AS "userId" FROM chain
+      JOIN LATERAL (
+        SELECT user_id FROM session_members WHERE session_id = chain.id
+        UNION
+        SELECT initiator_user_id FROM runs WHERE session_id = chain.id AND initiator_user_id IS NOT NULL
+          AND initiator_source IN ('web', 'slack', 'teams')
+      ) guest ON guest.user_id <> chain.owner
+      ORDER BY 1, 2`)
+    for (const row of rows) guests.set(row.sessionId, [...guests.get(row.sessionId) ?? [], row.userId])
+    return guests
   }
 
   async pinSession(id: string, userId: string, pinned: boolean) {
@@ -2966,6 +2995,29 @@ export class MemoryStore implements Store {
       .filter(session => session.userId !== userId && joined.has(session.id))
       .map(session => ({ ...session, pinned: pins.get(session.id) === true }))
       .sort((a, b) => Number(b.pinned) - Number(a.pinned)).slice(0, limit))
+  }
+  async sessionGuests(sessionIds: string[]) {
+    const joined = new Map<string, Set<string>>()
+    const join = (sessionId: string, userId: string) => joined.set(sessionId, (joined.get(sessionId) ?? new Set()).add(userId))
+    for (const [userId, pins] of this.memberPins) for (const sessionId of pins.keys()) join(sessionId, userId)
+    for (const run of this.runs.values()) {
+      if (run.initiatorUserId && ["web", "slack", "teams"].includes(run.initiatorSource ?? "")) join(run.sessionId, run.initiatorUserId)
+    }
+    const guests = new Map<string, string[]>()
+    for (const id of sessionIds) {
+      const session = this.sessions.get(id)
+      if (!session) continue
+      const ids = new Set<string>()
+      const seen = new Set<string>()
+      for (let at: Session | undefined = session; at && !seen.has(at.id);
+        at = at.linkedFromSessionId ? this.sessions.get(at.linkedFromSessionId) : undefined) {
+        seen.add(at.id)
+        for (const userId of joined.get(at.id) ?? []) ids.add(userId)
+      }
+      ids.delete(session.userId)
+      if (ids.size) guests.set(id, [...ids].sort())
+    }
+    return guests
   }
   async pinSession(id: string, userId: string, pinned: boolean) {
     const session = this.sessions.get(id)

@@ -389,6 +389,26 @@ test("sessions on the same pull request cluster under the most recent one", () =
   assert.doesNotMatch(flat, /session-children/)
 })
 
+test("a session its owner was joined in shows those teammates as faces, and any other row shows none", () => {
+  const render = (session: Session) => renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([session], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  }))
+  assert.doesNotMatch(render({ ...first, id: "alone" }), /class="faces"/)
+  assert.doesNotMatch(render({ ...first, id: "empty", joinedBy: [] }), /class="faces"/)
+
+  const one = render({ ...first, id: "one", joinedBy: ["Ana Lee"] })
+  assert.match(one, /<span class="faces" data-compact="true" role="img" aria-label="Joined by Ana Lee" title="Joined by Ana Lee">/)
+  assert.match(one, /<span class="initials" aria-hidden="true">A<\/span>/)
+  assert.doesNotMatch(one, /faces-more/)
+
+  const many = render({ ...first, id: "many", joinedBy: ["Ana Lee", "Ben Ortiz", "Cam Diaz", "Dee Park", "Eli Roth"] })
+  assert.equal(many.match(/class="initials"/g)?.length, 3)
+  assert.match(many, /aria-label="Joined by Ana Lee, Ben Ortiz, Cam Diaz and 2 more" title="Joined by Ana Lee, Ben Ortiz, Cam Diaz, Dee Park, Eli Roth"/)
+  assert.match(many, /<span class="faces-more" aria-hidden="true">\+2<\/span>/)
+  // Faces decorate a row that is already there: no unread dot comes with them.
+  assert.doesNotMatch(many, /session-unseen/)
+})
+
 test("a teammate's session names who started it", () => {
   const shared = { ...first, id: "shared", title: "Fix billing", sharedBy: "Olivia Owner" }
   const markup = renderToStaticMarkup(createElement(SessionHistory, {

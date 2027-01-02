@@ -51,6 +51,7 @@ import { GitHubSessionAccess } from "./GitHubAccess"
 import { IncognitoBadge, IncognitoControls, IncognitoIntro, type IncognitoMode } from "./Incognito"
 import { ComposerBots, ComposerMenu } from "./ComposerMenu"
 import { HomeActivity } from "./HomeActivity"
+import { Faces } from "../faces"
 import { usePhone } from "../phone"
 import { timing } from "../timing"
 import { loadMarkdown } from "./LazyMarkdown"
@@ -794,6 +795,7 @@ export function SessionView({
           {slackChannelName && <span className="session-channel" title={`#${slackChannelName}`}>#{slackChannelName}</span>}
           {botChat.bot && !botChat.owner && <span className="bot-owner">Shared with you</span>}
           {session.sharedBy && <span className="bot-owner">Started by {session.sharedBy}</span>}
+          {session.joinedBy && <Faces names={session.joinedBy} />}
           {(phone || !running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
             <SessionStatus status={isQueued ? "queued" : session.status} />}
           {streamState === "reconnecting" && (

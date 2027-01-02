@@ -158,11 +158,32 @@ export function registerSessionRoutes(
     const waking = new Set(await Promise.resolve().then(() => store.sessionsWakingParent(working.map(session => session.id))).catch(() => []))
     return sessions.map(session => waking.has(session.id) ? { ...session, wakesParent: true } : session)
   }
+  // The teammates who joined a session, named for its owner alone: someone who only joined it does not learn who else did.
+  // An incognito session names nobody, and neither does an id the directory does not know.
+  // A list without them is still worth sending.
+  async function attachGuests(user: Pick<AuthUser, "id">, sessions: Session[]): Promise<Session[]> {
+    const own = sessions.filter(session => session.userId === user.id && !session.incognito)
+    if (!own.length) return sessions
+    const guests = await Promise.resolve().then(() => store.sessionGuests(own.map(session => session.id))).catch(() => new Map<string, string[]>())
+    if (!guests.size) return sessions
+    const names = new Map<string, Promise<string | undefined>>()
+    const named = (id: string) => {
+      if (!names.has(id)) names.set(id, findDirectoryUser(store, id).then(person => person?.name || person?.email || undefined, () => undefined))
+      return names.get(id)!
+    }
+    const shown = new Set(own.map(session => session.id))
+    return Promise.all(sessions.map(async session => {
+      const ids = shown.has(session.id) && guests.get(session.id)
+      if (!ids) return session
+      const joinedBy = (await Promise.all(ids.map(named))).filter(name => name !== undefined).sort((a, b) => a.localeCompare(b))
+      return joinedBy.length ? { ...session, joinedBy } : session
+    }))
+  }
   // Name the owner, and leave out how they organize their own sidebar.
   async function sharedFields(session: Session): Promise<Partial<Session>> {
     const owner = await findDirectoryUser(store, session.userId)
     return { sharedBy: owner?.name || owner?.email || "a teammate",
-      folderId: null, boardStage: null, needsYou: null, nextSteps: null, activity: null, proof: null, backlogDraft: null }
+      folderId: null, boardStage: null, needsYou: null, nextSteps: null, activity: null, proof: null, backlogDraft: null, joinedBy: undefined }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
   async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: string[] }> {
@@ -298,16 +319,18 @@ export function registerSessionRoutes(
     // A client the stream told which rows changed asks for those alone, and only those are read: the stream
     // speaks for the person's own sessions, and their list can hold thousands.
     const { ids } = request.query as { ids?: string }
+    // Names are for the person reading the list, not for an agent acting as them.
+    const attachFaces = (sessions: Session[]) => actingUser(request) ? sessions : attachGuests(user, sessions)
     if (typeof ids === "string") {
       const wanted = await store.listSessions(user.id, { sidebar: true, ids: [...new Set(ids.split(","))].slice(0, MAX_SIGNALLED_ROWS) })
-      const sessions = await attachReports(await attachCheckIns(user, await attachGoals(wanted.filter(session => !session.incognito || !actingUser(request)))))
+      const sessions = await attachFaces(await attachReports(await attachCheckIns(user, await attachGoals(wanted.filter(session => !session.incognito || !actingUser(request))))))
       return { partial: true, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
     }
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
-      .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id)))))
+    const sessions = await attachFaces(await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
+      .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id))))))
     const rows = sessions.map(session => ({ ...session, sandboxEndpoint: null }))
     const body = JSON.stringify({ folders, sessions: rows,
       // Slack was slow about these. The client asks again shortly.
@@ -411,7 +434,7 @@ export function registerSessionRoutes(
           }
           if (closed || reply.raw.writableEnded) return
           // A snapshot without goals, check-ins or report-back flags is still worth sending.
-          const sessions = await attachReports(await attachCheckIns(user, await attachGoals(next.sessions).catch(() => next.sessions)))
+          const sessions = await attachGuests(user, await attachReports(await attachCheckIns(user, await attachGoals(next.sessions).catch(() => next.sessions))))
           sendSse(signals ? changedRows(sessions, next.rest) : { sessions })
         }
       } finally {
@@ -573,8 +596,9 @@ export function registerSessionRoutes(
       goalStore(store).sessionGoal(id),
       shared ? undefined : store.listLocalHandoffs(id),
     ])
+    const [named] = shared || actingUser(request) ? [session] : await attachGuests(user, [session])
     return {
-      session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal),
+      session: { ...named, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal),
         ...(shared && { ...await sharedFields(session), pinned: undefined }) },
       // Only the owner can decide an approval.
       events, approvals: shared ? [] : approvals, runs,
