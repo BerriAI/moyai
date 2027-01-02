@@ -108,10 +108,23 @@ export function usePluginPanels() {
   const panels = useQuery({
     queryKey: ["plugin-panels"], queryFn: ({ signal }) => readPanels(signal), staleTime: 60 * 1000, retry: false, refetchOnWindowFocus: "always",
   })
+  const holds = React.useRef(new Map<string, () => void>())
   React.useEffect(() => {
-    const releases = (panels.data ?? []).map(hold)
-    return () => releases.forEach(release => release())
-  }, [panels.data])
+    // A read that failed says nothing about what is approved now, so nothing stays on the strength of an older one.
+    const listed = new Map((panels.isError ? [] : panels.data ?? []).map(panel => [JSON.stringify(panel), panel]))
+    // A panel whose listing is unchanged keeps its registration, and so its frame and whatever is in it. One that
+    // left, or whose listing changed, goes first, so the changed one can take its place under the same id.
+    for (const [key, release] of holds.current) {
+      if (listed.has(key)) continue
+      release()
+      holds.current.delete(key)
+    }
+    for (const [key, panel] of listed) if (!holds.current.has(key)) holds.current.set(key, hold(panel))
+  }, [panels.data, panels.isError])
+  React.useEffect(() => () => {
+    for (const release of holds.current.values()) release()
+    holds.current.clear()
+  }, [])
 }
 
 // More than one caller can be mounted at once. A panel stays on the slot until the last of them lets go.

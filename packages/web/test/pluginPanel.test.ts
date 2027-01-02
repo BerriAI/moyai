@@ -116,9 +116,13 @@ test("the app registers the panels the server lists, and drops them when it goes
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
   const listed = [{ ...notes, id: "notes" }, { plugin: "", id: "x", title: "No plugin", entry: "https://x.plugins.example/x.html", requested: [], approved: [] }]
   const requests: string[] = []
+  const backend = { down: false }
   const globals = {
     window, document: window.document, location: window.location, IS_REACT_ACT_ENVIRONMENT: true,
-    fetch: async (input: unknown) => { requests.push(String(input)); return new Response(JSON.stringify({ panels: listed })) },
+    fetch: async (input: unknown) => {
+      requests.push(String(input))
+      return backend.down ? new Response(JSON.stringify({ error: "down" }), { status: 503 }) : new Response(JSON.stringify({ panels: listed }))
+    },
   }
   for (const [key, value] of Object.entries(globals)) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key)
@@ -143,6 +147,11 @@ test("the app registers the panels the server lists, and drops them when it goes
     await act(async () => { root.render(React.createElement(QueryClientProvider, { client }, React.createElement(View))) })
     return root
   }
+  /** Leaves the tab and comes back, then waits for what that should change. */
+  const refocus = async (done: () => boolean) => {
+    await act(async () => { focusManager.setFocused(false); focusManager.setFocused(true) })
+    for (let i = 0; i < 200 && !done(); i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  }
   const first = await mountView()
   for (let i = 0; i < 200 && !ids().length; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
   assert.deepEqual(requests, ["/api/plugin-panels"])
@@ -156,6 +165,25 @@ test("the app registers the panels the server lists, and drops them when it goes
   listed.push({ ...notes, id: "notes" })
   await act(async () => { focusManager.setFocused(false); focusManager.setFocused(true) })
   for (let i = 0; i < 200 && !ids().length; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.deepEqual(ids(), ["plugin:acme-notes:notes"])
+  // Another panel joins the list. The one that did not change keeps its registration, and so its frame.
+  const kept = sessionSidePanel.get("plugin:acme-notes:notes")
+  listed.push({ ...notes, id: "more", title: "More" })
+  await refocus(() => ids().length === 2)
+  assert.deepEqual(ids(), ["plugin:acme-notes:notes", "plugin:acme-notes:more"])
+  assert.equal(sessionSidePanel.get("plugin:acme-notes:notes"), kept)
+  // Its approval changes: that one is replaced, under the same id.
+  listed[0] = { ...notes, id: "notes", approved: [] }
+  await refocus(() => sessionSidePanel.get("plugin:acme-notes:notes") !== kept)
+  assert.deepEqual(ids().sort(), ["plugin:acme-notes:more", "plugin:acme-notes:notes"])
+  // The list cannot be read. An older answer is not proof of what is approved now, so nothing stays.
+  backend.down = true
+  await refocus(() => !ids().length)
+  assert.deepEqual(ids(), [], "a failed read leaves nothing registered")
+  backend.down = false
+  listed.length = 0
+  listed.push({ ...notes, id: "notes" })
+  await refocus(() => ids().length === 1)
   assert.deepEqual(ids(), ["plugin:acme-notes:notes"])
   // Two holders can be mounted at once. The panel stays until the last one goes.
   const second = await mountView()
