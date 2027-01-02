@@ -34,6 +34,7 @@ import "./components/github-access.css"
 import "./components/settings.css"
 import { SessionOpening } from "./components/SessionOpening"
 import { loadTranscript, preloadPromptInput, preloadTranscriptWhenIdle, SessionView } from "./components/SessionView"
+import { usePluginPanels } from "./components/PluginPanel"
 import type { IncognitoMode } from "./components/Incognito"
 import { useComposerDrafts } from "./components/composerDraft"
 import { activeOrQueuedRunId } from "./components/composerState"
@@ -129,6 +130,9 @@ function MenuButton({ attention }: { attention: boolean }) {
 function App({ account, onAccountChange }: {
   account?: GatewayAccount; onAccountChange: AccountUpdate
 }) {
+  // Third-party panels the server lists join the session side panel. Read once for the app, not per session.
+  // The session view follows the slot, so it shows a panel when the list arrives and drops it when it goes.
+  usePluginPanels()
   const workspaceApps = React.useMemo(() => workspaceAppsFor(account?.role, account?.permissions),
     [account?.role, account?.permissions])
   // The mention editor is a chunk of its own. Fetched while the session loads, it is in the composer's first draw.

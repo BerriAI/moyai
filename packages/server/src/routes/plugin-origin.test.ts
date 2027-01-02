@@ -15,6 +15,7 @@ import type { SandboxProvider } from "../runtime/opensandbox.js"
 import { PluginGrants } from "../runtime/plugin-grants.js"
 import { PluginRegistry } from "../runtime/plugin-registry.js"
 import type { CheckpointStorage } from "../runtime/storage.js"
+import { registerStaticWeb } from "../static-web.js"
 import { createPluginOriginServer, PLUGIN_REQUESTS_PER_MINUTE } from "./plugin-origin.js"
 
 afterEach(removeTempDirs)
@@ -56,6 +57,7 @@ it("with no plugin domain, no plugin page is served anywhere and the admin is to
   assert.equal(server.pluginOrigin, undefined)
   const listed = (await server.app.inject({ url: "/api/admin/plugins" })).json()
   assert.equal(listed.panels.served, false)
+  assert.deepEqual((await server.app.inject({ url: "/api/plugin-panels" })).json(), { panels: [] }, "nothing is registered without a plugin domain")
   assert.match(listed.panels.message, /MOYAI_PLUGIN_DOMAIN is not set, so no plugin panel is served or shown/)
   // The app's own server never serves a plugin file, whatever host the request names.
   for (const host of ["moyai.example.test", "notes.plugins.example.test"]) {
@@ -71,10 +73,18 @@ it("serves an approved plugin's panel from its own origin, under the plugin poli
   t.after(() => server.close())
   assert.equal((await server.app.inject({ url: "/api/admin/plugins" })).json().panels.served, true)
 
+  const panels = async () => (await server.app.inject({ url: "/api/plugin-panels" })).json().panels
+  assert.deepEqual(await panels(), [], "no panel is listed before an admin approves the slot")
   assert.equal((await page("/web/panel.html")).statusCode, 404, "nothing is served before an admin approves the slot")
   await approve(["session.read.meta"])
   assert.equal((await page("/web/panel.html")).statusCode, 404, "a data permission alone does not open the slot")
   await approve(["ui.slot:session.sidePanel", "session.read.meta"])
+
+  assert.deepEqual(await panels(), [{
+    plugin: "notes", id: "notes", title: "Review notes", entry: "https://notes.plugins.example.test/web/panel.html",
+    requested: ["ui.slot:session.sidePanel", "session.read.meta"], approved: ["ui.slot:session.sidePanel", "session.read.meta"],
+  }])
+  assert.doesNotMatch(JSON.stringify(await panels()), /token|cookie|secret/i)
 
   const html = await page("/web/panel.html?x=1", undefined, { cookie: "moyai_session=abc; readable=1", authorization: "Bearer abc" })
   assert.equal(html.statusCode, 200, html.body)
@@ -110,6 +120,7 @@ it("serves an approved plugin's panel from its own origin, under the plugin poli
   // Taking the approval back, or removing the plugin, stops the page at once.
   await approve([])
   assert.equal((await page("/web/panel.html")).statusCode, 404)
+  assert.deepEqual(await panels(), [])
   await approve(["ui.slot:session.sidePanel"])
   assert.equal((await page("/web/panel.html")).statusCode, 200)
   assert.equal((await server.app.inject({ method: "DELETE", url: "/api/admin/plugins/notes" })).statusCode, 200)
@@ -188,4 +199,18 @@ it("the session cookie is host-only, so a browser never sends it to the plugin d
     const text = readFileSync(join(src, name), "utf8")
     if (/setCookie\(|cookieOptions/.test(text)) assert.doesNotMatch(text, /\bdomain\s*:/, `${name} sets a cookie and names a domain`)
   }
+})
+
+it("the app page may frame the plugin domain only when one is set", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "moyai-web-"))
+  writeFileSync(join(dir, "index.html"), "<!doctype html>")
+  const policy = async (preview?: string, plugin?: string) => {
+    const app = Fastify()
+    t.after(() => app.close())
+    await registerStaticWeb(app, dir, preview, undefined, plugin)
+    return (await app.inject({ url: "/" })).headers["content-security-policy"]
+  }
+  assert.equal(await policy(), "frame-src 'none'")
+  assert.equal(await policy(undefined, "plugins.example.test"), "frame-src https://*.plugins.example.test")
+  assert.equal(await policy("preview.example.test", "plugins.example.test"), "frame-src https://*.preview.example.test https://*.plugins.example.test")
 })

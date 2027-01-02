@@ -39,3 +39,21 @@ test("slots keep separate entries", () => {
   one.register({ id: "files" })
   assert.deepEqual(two.list(), [])
 })
+
+test("a slot tells its listeners when an entry is added or removed, and not after they stop", () => {
+  const slot = createSlot<{ id: string }>("test.slot")
+  let calls = 0
+  const stop = slot.subscribe(() => { calls++ })
+  const empty = slot.list()
+  assert.equal(slot.list(), empty, "the list is the same array until the slot changes")
+  const remove = slot.register({ id: "files" })
+  assert.equal(calls, 1)
+  assert.notEqual(slot.list(), empty)
+  remove()
+  assert.equal(calls, 2)
+  remove()
+  assert.equal(calls, 2, "removing twice changes nothing")
+  stop()
+  slot.register({ id: "media" })
+  assert.equal(calls, 2)
+})

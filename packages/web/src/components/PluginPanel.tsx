@@ -1,9 +1,11 @@
 import React from "react"
 import { PanelRight, ShieldCheck, X } from "lucide-react"
+import { useQuery } from "@tanstack/react-query"
 import { Button } from "@/components/ui/button"
 import {
   connectPluginFrame, grantedPermissions, pluginData, pluginFrameSandbox, pluginFrameUrl, type PluginDataPermission,
 } from "../pluginFrame"
+import { api } from "../v2-api"
 import { sessionSidePanel, type SessionSidePanelProps } from "./sessionSidePanel"
 
 /** A third-party panel for the `session.sidePanel` slot, as the plugin loader describes it. */
@@ -82,4 +84,59 @@ export function registerFramedPanel(panel: FramedPanel) {
     available: () => true,
     Panel: props => <PluginPanel {...props} panel={panel} />,
   })
+}
+
+const text = (value: unknown) => typeof value === "string" ? value : ""
+const names = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
+
+async function readPanels(signal?: AbortSignal): Promise<FramedPanel[]> {
+  const body = await api.pluginPanels(signal)
+  return (Array.isArray(body.panels) ? body.panels as Record<string, unknown>[] : []).map(panel => ({
+    plugin: text(panel.plugin), id: text(panel.id), title: text(panel.title), entry: text(panel.entry),
+    requested: names(panel.requested), approved: names(panel.approved),
+  })).filter(panel => panel.plugin && panel.id && panel.title && panel.entry)
+}
+
+/**
+ * Puts every panel the server lists on the `session.sidePanel` slot while the caller is mounted. The server
+ * lists only panels of plugins an admin approved, and none at all without a plugin domain. If the list
+ * cannot be read, nothing is registered.
+ */
+export function usePluginPanels() {
+  // Read again every time the window gets focus, whatever the app's default: an approval an admin took back, for
+  // the slot or for one kind of data, must not outlive the next look at an open tab.
+  const panels = useQuery({
+    queryKey: ["plugin-panels"], queryFn: ({ signal }) => readPanels(signal), staleTime: 60 * 1000, retry: false, refetchOnWindowFocus: "always",
+  })
+  const holds = React.useRef(new Map<string, () => void>())
+  React.useEffect(() => {
+    // A read that failed says nothing about what is approved now, so nothing stays on the strength of an older one.
+    const listed = new Map((panels.isError ? [] : panels.data ?? []).map(panel => [JSON.stringify(panel), panel]))
+    // A panel whose listing is unchanged keeps its registration, and so its frame and whatever is in it. One that
+    // left, or whose listing changed, goes first, so the changed one can take its place under the same id.
+    for (const [key, release] of holds.current) {
+      if (listed.has(key)) continue
+      release()
+      holds.current.delete(key)
+    }
+    for (const [key, panel] of listed) if (!holds.current.has(key)) holds.current.set(key, hold(panel))
+  }, [panels.data, panels.isError])
+  React.useEffect(() => () => {
+    for (const release of holds.current.values()) release()
+    holds.current.clear()
+  }, [])
+}
+
+// More than one caller can be mounted at once. A panel stays on the slot until the last of them lets go.
+const held = new Map<string, { count: number; remove: () => void }>()
+function hold(panel: FramedPanel) {
+  const key = JSON.stringify(panel)
+  const entry = held.get(key) ?? { count: 0, remove: registerFramedPanel(panel) }
+  entry.count++
+  held.set(key, entry)
+  return () => {
+    if (--entry.count) return
+    held.delete(key)
+    entry.remove()
+  }
 }

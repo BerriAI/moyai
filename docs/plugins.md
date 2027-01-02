@@ -46,7 +46,7 @@ entry: index.mjs
 | `permissions` | no | What the plugin asks for, as a list of the names in the [plugin security model](plugin-security.md#4-manifest-permissions), such as `ui.slot:session.sidePanel` and `session.read.meta`. A `net.fetch:` host is a public name such as `https://api.example.com`, not an IP address. An unknown name or one listed twice refuses the plugin. |
 | `web.panels` | no | Panels the plugin draws in the browser. Each has a `slot` (only `session.sidePanel` today), an `id`, a `title` of up to 40 characters, and a `page`: a `.html` file at a plain path inside the plugin folder. The manifest must also list `ui.slot:<slot>`. |
 
-Listing a permission grants nothing. An admin has to approve each one (see below). Approving `ui.slot:session.sidePanel` lets the plugin's page be served from the plugin domain; the app does not show the panel yet. A manifest cannot ask to be trusted; a third-party panel always runs in a sandboxed frame unless an admin opts the plugin in.
+Listing a permission grants nothing. An admin has to approve each one (see below). A manifest cannot ask to be trusted; a third-party panel always runs in a sandboxed frame unless an admin opts the plugin in.
 
 The manifest is checked strictly. A missing field, an unknown field, a wrong type, or an entry path that leaves the plugin folder refuses the plugin.
 
@@ -137,6 +137,7 @@ MOYAI_PLUGIN_DOMAIN=plugins.example.com     # the notes plugin is then at https:
 - Only a panel's page and the files beside or below it are public. A page at `web/panel.html` opens `web/`. A page at the top of the plugin folder is served alone, with none of the files beside it, so keep a panel and its scripts in a folder of their own. The manifest, hidden files and the server entry are never served, even if the entry sits in a panel's folder. A link is served only when the file it leads to is public too. Everything else in a panel's folder can be read by anyone who can reach the plugin domain, so keep server code and private files out of it.
 - Every response carries the plugin policy from the [security model](plugin-security.md): the page is sandboxed even when opened in a tab, only Moyai may frame it, and it can load only its own files. Load Moyai's script first with `<script src="/moyai-plugin.js"></script>`, then your own. Your script can be a classic script or a browser module.
 - One address can make 6000 requests a minute to one plugin's host. After that it gets `429` until the minute ends. Behind a proxy every visitor comes from the proxy's address and shares that number, which is why it is this large.
+- The web app reads `GET /api/plugin-panels` and shows a row under Plugins in the session details card for each listed panel. The panel opens beside the chat in a sandboxed frame, with Moyai's own toolbar saying what the plugin can read. It is sent only the data for permissions that are both in the manifest and approved; today that is `session.read.meta`.
 
 ## When a plugin is broken
 

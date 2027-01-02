@@ -109,3 +109,87 @@ test("the details card has a row for each titled panel, and the row opens it", {
   await act(async () => row.click())
   assert.deepEqual(opened, ["notes"])
 })
+
+test("the app registers the panels the server lists, and drops them when it goes", { timeout: 20000 }, async t => {
+  const { window } = new JSDOM('<div id="root"></div>', { url: "https://moyai.example/sessions/s1" })
+  const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
+  t.after(async () => { for (const close of cleanup.reverse()) await close() })
+  const listed = [{ ...notes, id: "notes" }, { plugin: "", id: "x", title: "No plugin", entry: "https://x.plugins.example/x.html", requested: [], approved: [] }]
+  const requests: string[] = []
+  const backend = { down: false }
+  const globals = {
+    window, document: window.document, location: window.location, IS_REACT_ACT_ENVIRONMENT: true,
+    fetch: async (input: unknown) => {
+      requests.push(String(input))
+      return backend.down ? new Response(JSON.stringify({ error: "down" }), { status: 503 }) : new Response(JSON.stringify({ panels: listed }))
+    },
+  }
+  for (const [key, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+    cleanup.push(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key))
+  }
+  const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true, hmr: false }, appType: "custom" })
+  cleanup.push(() => server.close())
+  const { usePluginPanels } = await server.ssrLoadModule("/components/PluginPanel.tsx") as typeof import("../src/components/PluginPanel")
+  const { sessionSidePanel } = await server.ssrLoadModule("/components/sessionSidePanel.ts") as typeof import("../src/components/sessionSidePanel")
+  const { QueryClient, QueryClientProvider, focusManager } = await import("@tanstack/react-query")
+  const { createRoot } = await import("react-dom/client")
+  const ids = () => sessionSidePanel.list().map(entry => entry.id).filter(id => id.startsWith("plugin:"))
+  const View = () => { usePluginPanels(); return null }
+  // The app's own defaults, which turn focus refetches off.
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, networkMode: "always" } } })
+  // A failed check must not leave a mounted view or the query cache's timers holding the process open.
+  cleanup.push(() => client.clear())
+  const mountView = async () => {
+    const root = createRoot(document.querySelector("#root")!.appendChild(document.createElement("div")))
+    cleanup.push(() => act(async () => root.unmount()))
+    await act(async () => { root.render(React.createElement(QueryClientProvider, { client }, React.createElement(View))) })
+    return root
+  }
+  /** Leaves the tab and comes back, then waits for what that should change. */
+  const refocus = async (done: () => boolean) => {
+    await act(async () => { focusManager.setFocused(false); focusManager.setFocused(true) })
+    for (let i = 0; i < 200 && !done(); i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  }
+  const first = await mountView()
+  for (let i = 0; i < 200 && !ids().length; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.deepEqual(requests, ["/api/plugin-panels"])
+  assert.deepEqual(ids(), ["plugin:acme-notes:notes"], "a listing without a plugin name is dropped")
+  // Coming back to the tab reads the list again, so an approval an admin took back does not stay in an open tab.
+  listed.length = 0
+  await act(async () => { focusManager.setFocused(false); focusManager.setFocused(true) })
+  for (let i = 0; i < 200 && ids().length; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.deepEqual(requests, ["/api/plugin-panels", "/api/plugin-panels"])
+  assert.deepEqual(ids(), [], "a panel the server no longer lists leaves the slot")
+  listed.push({ ...notes, id: "notes" })
+  await act(async () => { focusManager.setFocused(false); focusManager.setFocused(true) })
+  for (let i = 0; i < 200 && !ids().length; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.deepEqual(ids(), ["plugin:acme-notes:notes"])
+  // Another panel joins the list. The one that did not change keeps its registration, and so its frame.
+  const kept = sessionSidePanel.get("plugin:acme-notes:notes")
+  listed.push({ ...notes, id: "more", title: "More" })
+  await refocus(() => ids().length === 2)
+  assert.deepEqual(ids(), ["plugin:acme-notes:notes", "plugin:acme-notes:more"])
+  assert.equal(sessionSidePanel.get("plugin:acme-notes:notes"), kept)
+  // Its approval changes: that one is replaced, under the same id.
+  listed[0] = { ...notes, id: "notes", approved: [] }
+  await refocus(() => sessionSidePanel.get("plugin:acme-notes:notes") !== kept)
+  assert.deepEqual(ids().sort(), ["plugin:acme-notes:more", "plugin:acme-notes:notes"])
+  // The list cannot be read. An older answer is not proof of what is approved now, so nothing stays.
+  backend.down = true
+  await refocus(() => !ids().length)
+  assert.deepEqual(ids(), [], "a failed read leaves nothing registered")
+  backend.down = false
+  listed.length = 0
+  listed.push({ ...notes, id: "notes" })
+  await refocus(() => ids().length === 1)
+  assert.deepEqual(ids(), ["plugin:acme-notes:notes"])
+  // Two holders can be mounted at once. The panel stays until the last one goes.
+  const second = await mountView()
+  assert.deepEqual(ids(), ["plugin:acme-notes:notes"])
+  await act(async () => first.unmount())
+  assert.deepEqual(ids(), ["plugin:acme-notes:notes"])
+  await act(async () => second.unmount())
+  assert.deepEqual(ids(), [])
+})

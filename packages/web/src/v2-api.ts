@@ -607,6 +607,8 @@ export const api = {
   joinBotSlackChannel: (id: string, channel: string) => req<{ ok: boolean }>(
     `/api/bots/${encodeURIComponent(id)}/slack/channels`, { method: "POST", body: JSON.stringify({ channel }) }),
   listBots: (scope?: "mine") => req<{ bots: Bot[] }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
+  /** The third-party panels the server allows on the session side panel. Checked by the caller, so typed loosely. */
+  pluginPanels: (signal?: AbortSignal) => req<{ panels?: unknown }>("/api/plugin-panels", { signal }),
   sharingGroups: (signal?: AbortSignal) => req<SharingGroups>("/api/sharing-groups", { signal }),
   catalogScopes: (signal?: AbortSignal) => req<CatalogScopes>("/api/catalog/scopes", { signal }),
   people: (q: string) => req<{ people: WorkspacePerson[] }>(`/api/people?q=${encodeURIComponent(q)}`),
