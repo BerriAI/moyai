@@ -37,10 +37,14 @@ At 720px and below, move navigation into the drawer. Adapt each panel to its ava
 [mobile.css](src/mobile.css) holds the phone layout in one 720px media query, and `usePhone` covers the few places that need different controls. Keep the colors, radii and hairlines, but do not carry over desktop density: use 16px text, 13–14px details, 48px rows and 24px gutters. Show fewer things rather than smaller ones.
 
 - Each page has one top row: the menu button, its title, then its main action. There is no bottom tab bar.
+- A title in the top row is not repeated below it. A Settings page keeps its `h1` for screen readers only, Usage included. A search field that takes the title's place sits on the same 44px row as the menu button.
+- Filters are touch sized: a select is 44px high with 16px text, so iOS does not zoom, and a segmented control's buttons are 40px inside its 2px frame.
 - The drawer is one column: search, destinations, then sessions on one line each. The group names the state, so a row adds only a dot, a word or a short time. Hold a row for its actions.
 - Home shows up to two sessions that need the user and a count of running ones. Its message box stays full size at the bottom.
 - In a session the composer rests on one line until tapped. The details card is the only top bar button and opens Files, Computer, pull requests and artifacts.
 - The + button holds files, skills, connectors and, on Home, bots. Pickers and dialogs rise from the bottom edge.
+- A control drawn smaller than 44px still takes a 44px touch. Give it a 44px box when it has a row of its own, such as the copy button in a code block's header. Extend it with an `::after` when it floats, such as the jump-to-latest and microphone buttons.
+- A name never breaks inside a word. A path or identifier in a table cell or header stays whole and the table scrolls when it cannot fit. The harness column of the model picker fits its longest word beside the logo and the check, so a two-word name such as GitHub Copilot may take two lines at 360px.
 - A finger on a control tints it with 8% of the text color on the next frame, before the tap's result is ready. Inside a list that scrolls it waits 40 ms first, so most scrolls do not flash a row. [press.ts](src/press.ts) does this for every button, link, summary and menu item; add `data-pressable` to anything else that opens on a tap, and `data-press-parent` to a control inside it that only repeats it, such as a card's title. Do not style `:active` for touch: the browser applies it too late to be seen.
 
 ## Session chrome

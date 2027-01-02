@@ -38,6 +38,9 @@ type ActiveTurn = {
   onModelRequest?: () => (() => void) | undefined
   discoveryOnly?: boolean
   blockedMcp?: Map<string, GatewayMcpAuthFailure>
+  // Servers whose tools/list was answered or whose credential was refused, and a wake-up for whoever waits on them.
+  mcpSettled?: Set<string>
+  onMcpSettled?: () => void
   lastGatewayError?: GatewayError
   modelDenied?: GatewayError
   modelGate?: { holds: number; ready: AbortController }
@@ -253,6 +256,21 @@ export class AcpRelaySession {
     }
   }
 
+  // Waits until the harness has listed the tools of every named server this turn, or the
+  // server's credential was refused, for at most ms. A harness that connects its servers after
+  // the session starts would otherwise take the first prompt before their tools exist.
+  async mcpListed(names: string[], ms: number, signal: AbortSignal): Promise<void> {
+    const turn = this.active
+    if (!turn) return
+    const stop = AbortSignal.any([AbortSignal.timeout(Math.ceil(ms)), signal, turn.signal])
+    while (!stop.aborted && names.some(name => !turn.mcpSettled?.has(name))) {
+      await new Promise<void>(resolve => {
+        turn.onMcpSettled = resolve
+        stop.addEventListener("abort", () => resolve(), { once: true })
+      })
+    }
+  }
+
   setTraceHeaders(headers: Record<string, string>): void {
     if (this.active) this.active.traceHeaders = headers
   }
@@ -406,8 +424,13 @@ export class AcpRelaySession {
     let rpcId: unknown
     let artifact = false
     let shareArtifact = false
+    const settleMcp = () => {
+      (turn.mcpSettled ??= new Set()).add(name)
+      turn.onMcpSettled?.()
+    }
     const blockMcp = (failure: GatewayMcpAuthFailure) => {
       (turn.blockedMcp ??= new Map()).set(name, failure)
+      settleMcp()
       sendMcpAuthFailure(reply, failure, rpc, rpcId, artifact, shareArtifact)
     }
     if (name) {
@@ -511,6 +534,9 @@ export class AcpRelaySession {
         return
       }
     }
+    // Other requests can fail while a server is still connecting: a GET for its event stream
+    // is often refused, and a harness retries a failed initialize.
+    if (name && rpc === "tools/list") reply.once("close", settleMcp)
     const failure = name ? mcpAuthFailure(endpoint, response) : undefined
     if (failure) {
       await response.body?.cancel()

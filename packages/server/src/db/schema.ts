@@ -162,6 +162,7 @@ export const automationsTable = pgTable("automations", {
   conditionScript: text("condition_script"),
   harnessId: text("harness_id").notNull().default("claude-code"),
   modelId: text("model_id"),
+  reasoningEffort: text("reasoning_effort").$type<Automation["reasoningEffort"]>(),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   maxConcurrency: integer("max_concurrency").notNull().default(1),
   enabled: boolean("enabled").notNull().default(true),
@@ -496,7 +497,10 @@ UPDATE sessions SET incognito = TRUE, pinned = pinned OR id LIKE 'sess-dot-%' WH
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS reasoning_effort TEXT`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS relay_activity_expires_at TIMESTAMPTZ`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_user_id TEXT`,
-`CREATE INDEX IF NOT EXISTS runs_started_at ON runs (started_at)`,
+// CONCURRENTLY so upgrading a deployment with a large runs table doesn't block new turns.
+// Bootstrap runs each statement in its own implicit transaction, which CONCURRENTLY needs.
+// bootstrapSchema drops an invalid copy left by an interrupted build before this runs.
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS runs_started_at ON runs (started_at)`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS ttfr_observations JSONB NOT NULL DEFAULT '[]'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS github_permission_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
@@ -684,6 +688,7 @@ END $tz$`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS webhook_token TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS condition_script TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS model_id TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS reasoning_effort TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS team_ids TEXT[] NOT NULL DEFAULT '{}'`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS organization_id TEXT`,

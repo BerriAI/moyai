@@ -30,12 +30,12 @@ import { configuredRelay, configuredServer } from "./relay.js"
 import { agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { refusedSessionDirectory, repositoryCwd } from "./session-directory.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
-import { invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
+import { builtinToolErrorClass, invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
 import { addedHarnessEnv, addedHarnessSecrets, harnessForCommand, harnessInvocation, harnessLaunch, isExecutableAvailable, type AddedHarnesses } from "./harness-launch.js"
 import {
   codexContextConfig, generatedPiAgentDirectory, harnessIdEnvironment, harnessPrewarmProfile, harnessSpawnEnvironment, openCodeModelId, piModelId,
-  usesOpenCodeConfig, type HarnessProfile,
+  receivesHttpMcp, usesOpenCodeConfig, withOpenCodeMcp, type HarnessProfile,
 } from "./harness-spawn.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
@@ -517,13 +517,8 @@ function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) 
 }
 
 function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
-  if (name === "Read" || name === "WebSearch" || name === "WebFetch" || name === "TaskStop") {
-    for (const text of signals) {
-      const errorClass = readBuiltinToolErrorClass(name, text)
-      if (errorClass) return errorClass
-    }
-    return name === "Read" ? "read.failed" : name === "WebSearch" ? "web_search.failed" : name === "WebFetch" ? "web_fetch.failed" : "task_stop.failed"
-  }
+  const builtin = builtinToolErrorClass(name, signals)
+  if (builtin) return builtin
   const raw = update.rawOutput
   for (const blocks of [update.content, field(raw, "content"), field(field(raw, "result"), "content")]) {
     if (!Array.isArray(blocks)) continue
@@ -980,12 +975,6 @@ function writePiMcpServers(directory: string, servers: McpServer[]) {
     url: server.url, headers: Object.fromEntries(server.headers.map(header => [header.name, header.value])), timeout: 900,
   }]] : []))
   writeFileSync(join(directory, "mcp.json"), JSON.stringify({ mcpServers }), { mode: agentFileMode })
-}
-
-// pi-acp advertises mcpCapabilities.http as false, yet Pi reads the turn's servers from the
-// generated agent directory's mcp.json, so MCP guidance and the reply check must count it.
-function receivesHttpMcp(entry: { capabilities?: AgentCapabilities; piAgentDirectory?: string }): boolean {
-  return Boolean(entry.capabilities?.mcpCapabilities?.http || entry.piAgentDirectory)
 }
 
 function relaySpawnEnvironment(
@@ -2054,7 +2043,8 @@ export class AcpBridge {
         const acpTraceHeaders = traceHeaders()
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
-        const needsRelay = useGatewayRelay || (!turnScoped && upstreamMcp.length)
+        const openCodeConfigured = usesOpenCodeConfig(req.harness.command, req.env)
+        const needsRelay = useGatewayRelay || (upstreamMcp.length > 0 && (!turnScoped || openCodeConfigured))
         const leaseGit = (!turnScoped || req.harness.command === "hermes" || Boolean(req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY)) && hasGitCredentials
 
         let isOpenAiDirect = false
@@ -2073,7 +2063,7 @@ export class AcpBridge {
             : req.gatewayApiKey
 
         const environment = (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => {
-          const env = {
+          const env = withOpenCodeMcp({
             ...(useGatewayRelay
               ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!, asksPermission(req), this.harnesses)
               : spawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId,
@@ -2083,7 +2073,7 @@ export class AcpBridge {
             ...(turnScoped ? { MOYAI_RUN_ID: req.runId } : {}),
             ...(turnScoped && acpTraceHeaders.traceparent ? { TRACEPARENT: acpTraceHeaders.traceparent } : {}),
             ...(turnScoped && acpTraceHeaders.tracestate ? { TRACESTATE: acpTraceHeaders.tracestate } : {}),
-          }
+          }, openCodeConfigured && relay ? relay.localMcp(upstreamMcp) : [])
           return git ? git.environment(env) : withGitHubCredentials(env, req.env, githubFiles)
         }
 
@@ -2640,7 +2630,7 @@ export class AcpBridge {
                     )
                   }
                 }
-                const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
+                const mcpServers = !caps.mcpCapabilities?.http || (openCodeConfigured && entry.relay) ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
                 if (entry.piAgentDirectory) writePiMcpServers(entry.piAgentDirectory, entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp)
                 const setup = {
                   cwd, mcpServers,
@@ -2742,6 +2732,12 @@ export class AcpBridge {
                   await createNewSession()
                   recoveringNativeSession = !promptHasContext && req.history.length > 0
                 }
+                // OpenCode connects the servers in its config after the session starts. Give them half the
+                // setup budget, without counting it against OpenCode itself, then go on without the slow ones.
+                if (openCodeConfigured && entry.relay) {
+                  requestTimer?.refresh()
+                  await entry.relay.mcpListed(upstreamMcp.map(server => server.name), this.setupTimeoutMs / 2, signal)
+                }
                 const model = options?.find(option => option.category === "model")
                 const hermesGatewayModel = req.harness.command === "hermes" && (moyaiGateway || taggedDirectGateway) &&
                   /^(?:anthropic\/)?claude-/.test(req.modelId) ? `custom:${req.modelId}` : undefined
@@ -2750,7 +2746,6 @@ export class AcpBridge {
                 const modelInOptions = Boolean(
                   model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId),
                 )
-                const openCodeConfigured = usesOpenCodeConfig(req.harness.command, req.env)
                 const modelAlreadySelected =
                   !useCodexCatalog && model?.type === "select" && (hermesGatewayModel
                     ? adoptedPreparedSession && useGatewayRelay && !modelChanged &&

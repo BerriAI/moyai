@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { ReasoningEffortSchema } from "@moyai/shared"
 
 /** Shared by the in-session orchestration tools and the external management tools. */
 export const createAutomationInput = {
@@ -18,6 +19,7 @@ export const createAutomationInput = {
   botId: z.string().trim().min(1).nullable().optional().describe("Optional enabled bot ID to run the automation with."),
   harnessId: z.string().trim().min(1).optional().describe("Harness for each run, e.g. 'claude-code' or 'codex' (default: this session's harness, or the default harness outside a session). Ignored with botId, since a bot brings its own."),
   modelId: z.string().trim().min(1).max(512).nullable().optional().describe("Gateway model ID for each run (default: the workspace default model). Ignored with botId, since a bot brings its own."),
+  reasoningEffort: ReasoningEffortSchema.nullable().optional().describe("Reasoning effort for each run's model (default: the model's own default). Ignored with botId, since a bot brings its own."),
   maxConcurrency: z.number().int().min(1).optional().describe("Max concurrent runs (default 1)."),
   enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
 }
@@ -40,6 +42,7 @@ export const updateAutomationInput = {
   botId: z.string().trim().min(1).nullable().optional(),
   harnessId: z.string().trim().min(1).optional().describe("Harness for each run. Ignored while a bot is set."),
   modelId: z.string().trim().min(1).max(512).nullable().optional().describe("Gateway model ID for each run. Null uses the workspace default model. Ignored while a bot is set."),
+  reasoningEffort: ReasoningEffortSchema.nullable().optional().describe("Reasoning effort for each run's model. Null uses the model's default. Ignored while a bot is set."),
   maxConcurrency: z.number().int().min(1).optional(),
   enabled: z.boolean().optional(),
   expectedUpdatedAt: z.string().optional().describe("The updatedAt list_automations returned. Needed when changing what someone else's automation does."),

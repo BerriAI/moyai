@@ -307,6 +307,27 @@ describe("automation management", () => {
     assert.equal((await patch({ modelId: " " })).statusCode, 400)
   })
 
+  it("stores a reasoning effort, keeps it on other edits, and clears it with null", async t => {
+    const { app, store, close } = setup()
+    t.after(close)
+    const create = (payload: object) => app.inject({ method: "POST", url: "/api/automations", payload: {
+      name: "Sweep", prompt: "Review tickets", cronExpression: "0 9 * * *", ...payload,
+    } })
+    assert.equal((await create({})).json().automation.reasoningEffort, null)
+    const created = await create({ modelId: "anthropic/claude-opus-5-5", reasoningEffort: "high" })
+    assert.equal(created.statusCode, 201)
+    const { id, reasoningEffort } = created.json().automation
+    assert.equal(reasoningEffort, "high")
+    const patch = (payload: object) => app.inject({ method: "PATCH", url: `/api/automations/${id}`, payload })
+    assert.equal((await patch({ name: "Renamed" })).json().automation.reasoningEffort, "high")
+    assert.equal((await patch({ reasoningEffort: "max" })).json().automation.reasoningEffort, "max")
+    assert.equal((await store.getAutomation(id))?.reasoningEffort, "max")
+    assert.equal((await patch({ reasoningEffort: null })).statusCode, 200)
+    assert.equal((await store.getAutomation(id))?.reasoningEffort, null)
+    assert.equal((await create({ reasoningEffort: "extreme" })).statusCode, 400)
+    assert.equal((await patch({ reasoningEffort: "extreme" })).statusCode, 400)
+  })
+
   it("still edits an automation whose saved harness no longer exists", async t => {
     const { app, store, close } = setup()
     t.after(close)

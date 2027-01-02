@@ -191,7 +191,7 @@
     "space": 1,
     "colour": 3,
     "duration": 5,
-    "font-weight": 2
+    "font-weight": 1
   },
   "src/components/workspace.css": {
     "duration": 1,
@@ -207,7 +207,7 @@
   },
   "src/mobile.css": {
     "space": 39,
-    "font-size": 17,
+    "font-size": 16,
     "radius": 3,
     "font-weight": 4,
     "duration": 2

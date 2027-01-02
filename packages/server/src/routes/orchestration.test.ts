@@ -2107,6 +2107,14 @@ describe("platform tools catalog and conversational automations", () => {
       id: created.automation.id, harnessId: "codex", modelId: "openai/gpt-test",
     })).result)
     assert.deepEqual([picked.automation.harnessId, picked.automation.modelId], ["codex", "openai/gpt-test"])
+    const effort = parseJson((await call("run-alice", undefined, "update_automation", {
+      id: created.automation.id, reasoningEffort: "high",
+    })).result)
+    assert.equal(effort.automation.reasoningEffort, "high")
+    const cleared = parseJson((await call("run-alice", undefined, "update_automation", {
+      id: created.automation.id, reasoningEffort: null,
+    })).result)
+    assert.equal(cleared.automation.reasoningEffort, null)
 
     // Background caller can list, but mutation tools are not registered.
     const listedBg = parseJson((await call("run-bg", undefined, "list_automations")).result)
@@ -2192,6 +2200,29 @@ describe("platform tools catalog and conversational automations", () => {
       id: "bot-pair", name: "Pair", ownerId: "alice", harnessId: "claude-code", modelId: "bot-model", createdAt: now, updatedAt: now,
     }))
     assert.deepEqual(await start("with-bot", { ...pick, botId: bot.id }, bot), ["claude-code", "bot-model", "claude-code", "bot-model"])
+  })
+
+  it("starts an automation's run at its reasoning effort, the model default when unset, and the bot's when a bot runs it", async (t) => {
+    const { store, orchestrator, close } = await fixture()
+    t.after(close)
+    const now = new Date().toISOString()
+    const start = async (id: string, patch: object, bot?: Bot) => {
+      const automation = AutomationSchema.parse({
+        id, name: id, ownerId: "alice", triggerType: "cron", cronExpression: "0 9 * * *", prompt: "Go", createdAt: now, updatedAt: now, ...patch,
+      })
+      await store.upsertAutomation(automation)
+      const task = await orchestrator.startTask({ automation, bot, userId: "alice", prompt: "Go" })
+      assert.ok(task)
+      return [task.session.reasoningEffort, task.run.reasoningEffort ?? null]
+    }
+    const pick = { harnessId: "claude-code", modelId: "anthropic/claude-opus-5-5", reasoningEffort: "high" }
+    assert.deepEqual(await start("effort", pick), ["high", "high"])
+    assert.deepEqual(await start("default-effort", { modelId: pick.modelId }), [null, null])
+    assert.deepEqual(await start("workspace-model", { reasoningEffort: "low" }), ["low", "low"])
+    const bot = await botStore(store).upsertBot(BotSchema.parse({
+      id: "bot-effort", name: "Effort", ownerId: "alice", harnessId: "claude-code", modelId: "bot-model", createdAt: now, updatedAt: now,
+    }))
+    assert.deepEqual(await start("effort-bot", { ...pick, botId: bot.id }, bot), [null, null])
   })
 
   it("classifies moyai_api calls that throw before any HTTP response with a failed terminal", async (t) => {
