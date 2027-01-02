@@ -65,6 +65,7 @@ import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerSandboxRoutes } from "./routes/sandboxes.js"
 import { registerPluginRoutes } from "./routes/plugins.js"
+import { PluginGrants } from "./runtime/plugin-grants.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
 import { createMcpOAuth, registerManagementMcp, mcpCallbacks } from "./routes/management-mcp.js"
@@ -572,7 +573,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     allowSource: deps.allowPluginSource ?? (repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl)),
     apiFor: plugin => plugins.scope(plugin.id),
   })
-  registerPluginRoutes(app, config, pluginRegistry, () => pluginRegistry.loaded(), id => plugins.removeHooks(id))
+  const pluginGrants = new PluginGrants(store)
+  registerPluginRoutes(app, config, pluginRegistry, () => pluginRegistry.loaded(), id => plugins.removeHooks(id), pluginGrants)
   await pluginRegistry.loadAll()
   pluginsLoaded()
   await startRecovery?.()
