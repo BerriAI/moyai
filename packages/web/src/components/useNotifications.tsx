@@ -25,12 +25,20 @@ export function useNotifications(accountId?: string, enabled = true) {
   const markRead = React.useCallback((ids?: string[]) => {
     // One at a time, in the order asked: an earlier answer arriving late would make later lines unread again.
     const write = writes.current.catch(() => {}).then(async () => {
-      if (shown.current !== accountId) return
+      // The page may change account at any wait below. From then on this mark is nobody's: it is not sent,
+      // its answer is not kept, and its failure is not shown to the next person.
+      const left = () => shown.current !== accountId
+      if (left()) return
       // A read still under way would answer with the lines as they were, and put the count back.
       await client.cancelQueries({ queryKey: key })
-      // The server refuses the mark when the sign-in has changed in another tab since this page was drawn.
-      const answer = await api.markNotificationsRead(ids, accountId)
-      if (shown.current === accountId) client.setQueryData<SessionNotifications>(key, answer)
+      if (left()) return
+      try {
+        // The server refuses the mark when the sign-in has changed in another tab since this page was drawn.
+        const answer = await api.markNotificationsRead(ids, accountId)
+        if (!left()) client.setQueryData<SessionNotifications>(key, answer)
+      } catch (error) {
+        if (!left()) throw error
+      }
     })
     writes.current = write
     return write

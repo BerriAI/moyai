@@ -17,7 +17,7 @@ const line = (change: Partial<SessionNotification>): SessionNotification => ({
 const listOf = (notifications: SessionNotification[]): SessionNotifications => ({ notifications, unread: notifications.filter(item => !item.read).length })
 
 /** The Notifications page and the tab's count, both on the one read the app gives them. */
-async function mount(t: TestContext, initial: SessionNotification[], options: { fail?: () => boolean; failRead?: boolean; holdRead?: (ids?: string[]) => Promise<void> | undefined } = {}) {
+async function mount(t: TestContext, initial: SessionNotification[], options: { fail?: () => boolean; failRead?: boolean; holdRead?: (ids?: string[]) => Promise<void> | undefined; refuseRead?: () => boolean } = {}) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/notifications", pretendToBeVisual: true })
   const cleanup: (() => unknown)[] = [() => window.close()]
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
@@ -31,6 +31,7 @@ async function mount(t: TestContext, initial: SessionNotification[], options: { 
       held = held.map(item => !body.ids || body.ids.includes(item.id) ? { ...item, read: true } : item)
       const answer = listOf(held)
       await options.holdRead?.(body.ids)
+      if (options.refuseRead?.()) return Response.json({ error: "You are signed in as someone else now. Reload the page." }, { status: 409 })
       return Response.json(answer)
     }
     requests.push({ path })
@@ -195,4 +196,19 @@ test("a mark still waiting its turn when the account changes is never sent for t
   assert.deepEqual(view.requests.filter(request => request.body).map(request => request.body), [{ ids: ["n1"], reader: "user-1" }])
   assert.equal(view.count(), "1")
   assert.equal(view.lines()[0].dataset.unread, "true")
+})
+
+test("a mark refused after the account changed says nothing to the next account", { timeout: 20000 }, async t => {
+  let release = () => {}
+  const held = new Promise<void>(resolve => { release = resolve })
+  let refuse = false
+  const view = await mount(t, [line({ id: "n1" })], { holdRead: () => held, refuseRead: () => refuse })
+  await act(async () => view.lines()[0].click())
+  await view.switchAccount("user-2", [line({ id: "n9", sessionTitle: "The next account's own line" })])
+  await view.until(() => view.page().includes("The next account's own line"))
+  refuse = true
+  await act(async () => release())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+  assert.equal(view.page().includes("signed in as someone else"), false)
+  assert.equal(view.count(), "1")
 })
