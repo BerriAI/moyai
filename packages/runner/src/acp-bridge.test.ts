@@ -78,7 +78,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
     await Promise.all((params.mcpServers ?? []).filter(server => server.type === "http").map(server => postMcp(server.url, "initialize", 30_000)))
     const configured = process.env.ACP_TEST_OPENCODE_MCP === "1" ? JSON.parse(process.env.OPENCODE_CONFIG_CONTENT).mcp?.servers ?? {} : {}
     for (const [name, server] of Object.entries(configured)) {
-      void postMcp(server.url, "initialize", 30_000).then(() => postMcp(server.url, "tools/list", 30_000))
+      void postMcp(server.url, "initialize", 30_000)
+        .then(() => fetch(server.url, { headers: { accept: "text/event-stream" }, signal: AbortSignal.timeout(30_000) }).then(response => response.text()))
+        .then(() => postMcp(server.url, "tools/list", 30_000))
         .then(listed => fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({ method: "opencode/mcp", name, listed }) + "\\n"))
     }
   }
@@ -1204,9 +1206,13 @@ describe("ACP process reuse", () => {
     assert.equal(config.mcp, undefined)
   })
 
-  it("keeps an OpenCode conversation starting and resuming while one of the turn's MCP servers never answers", async t => {
+  for (const { name, stall } of [
+    { name: "keeps an OpenCode conversation starting and resuming while one of the turn's MCP servers never answers", stall: true },
+    { name: "prompts OpenCode only after a server that first refuses its event stream has listed its tools", stall: false },
+  ]) it(name, async t => {
     // Shorter than the 30 s OpenCode waits on a server passed over ACP, as the 20 s default is.
-    const bridge = new AcpBridge({ setupTimeoutMs: 3000 })
+    // Odd, so the share of it the servers get is not a whole number of milliseconds.
+    const bridge = new AcpBridge({ setupTimeoutMs: 3001 })
     t.after(() => bridge.close())
     const harness = DEFAULT_HARNESSES.find(harness => harness.id === "opencode")!
     const executable = join(root, harness.command)
@@ -1214,11 +1220,12 @@ describe("ACP process reuse", () => {
     t.after(() => rm(executable))
     const log = join(root, "opencode-mcp.log")
     const authorizations: Array<string | undefined> = []
-    // Slow enough that a prompt sent as soon as the session exists would beat its tools.
+    // Slow enough that a prompt sent as soon as the session exists, or as soon as the server
+    // refuses the event stream OpenCode asks for before listing tools, would beat its tools.
     const upstream = createServer((request, response) => {
       authorizations.push(request.headers.authorization)
-      request.resume().on("end", () => setTimeout(() => response.writeHead(200, { "content-type": "application/json" })
-        .end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } })), 200))
+      request.resume().on("end", () => setTimeout(() => request.method === "GET" ? response.writeHead(405).end()
+        : response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } })), 200))
     })
     const stalled = createServer(() => {})
     await Promise.all([upstream, stalled].map(server => new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))))
@@ -1227,8 +1234,9 @@ describe("ACP process reuse", () => {
     const req = { ...request(), harness, modelId: "openai/gpt-5.1", env: { ACP_TEST_LOG: log, ACP_TEST_OPENCODE_MCP: "1" },
       additionalServers: {
         deploys: { url: `http://127.0.0.1:${port(upstream)}/mcp`, token: "deploy-token" },
-        stalled: { url: `http://127.0.0.1:${port(stalled)}/mcp`, token: "stalled-token" },
+        ...(stall && { stalled: { url: `http://127.0.0.1:${port(stalled)}/mcp`, token: "stalled-token" } }),
       } }
+    await rm(log, { force: true })
     const nativeSessionId = await turn(bridge, req)
     await turn(bridge, { ...req, runId: "second", nativeSessionId })
 
@@ -1245,7 +1253,7 @@ describe("ACP process reuse", () => {
       assert.deepEqual(setup.mcpNames, [])
       const config = JSON.parse(setup.openCodeConfig)
       assert.equal(config.model, "moyai/openai/gpt-5.1")
-      assert.deepEqual(Object.keys(config.mcp.servers), ["deploys", "stalled"])
+      assert.deepEqual(Object.keys(config.mcp.servers), stall ? ["deploys", "stalled"] : ["deploys"])
       assert.equal(config.mcp.servers.deploys.type, "remote")
       assert.match(config.mcp.servers.deploys.url, /^http:\/\/127\.0\.0\.1:\d+\/[^/]+\/mcp\/deploys$/)
       // The relay keeps the credentials; OpenCode's shell can read its own config.
