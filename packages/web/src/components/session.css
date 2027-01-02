@@ -135,12 +135,13 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .media-actions > .media-cheer { margin-left: 0; }
 .media-actions > .media-cheer-failed { flex-basis: 100%; }
 .media-cheer { transition: background-color var(--ui-duration-fast) var(--ui-ease-out), color var(--ui-duration-fast) var(--ui-ease-out); }
-.media-cheer:is(:active, [data-pressed]) { background: var(--ui-selection); color: var(--ui-foreground); }
+/* A finger gets the shared press tint from press.ts. A mouse press is styled here. */
+@media (hover: hover) and (pointer: fine) {
+  .media-cheer:active { background: var(--ui-selection); color: var(--ui-foreground); }
+}
 .media-cheer[aria-pressed="true"] { background: var(--ui-selection); color: var(--ui-foreground); }
 .media-cheer[aria-pressed="true"]:hover { background: var(--ui-hover); }
-.media-cheer[aria-disabled="true"] { opacity: .5; cursor: default; }
-.media-cheer[aria-disabled="true"]:hover { background: transparent; color: var(--ui-muted); }
-.media-cheer[aria-pressed="true"][aria-disabled="true"]:hover { background: var(--ui-selection); color: var(--ui-foreground); }
+.media-cheer[aria-disabled="true"]:is(*, :hover, :active) { background: var(--ui-secondary); color: var(--ui-muted); cursor: default; }
 .media-cheer-failed { margin-top: var(--ui-space-3); color: var(--ui-danger); font-size: var(--ui-text-sm); }
 .media-cheer-failed:empty { display: none; }
 .media-cheers {
