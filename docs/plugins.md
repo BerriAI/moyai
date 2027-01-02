@@ -46,7 +46,7 @@ entry: index.mjs
 | `permissions` | no | What the plugin asks for, as a list of the names in the [plugin security model](plugin-security.md#4-manifest-permissions), such as `ui.slot:session.sidePanel` and `session.read.meta`. A `net.fetch:` host is a public name such as `https://api.example.com`, not an IP address. An unknown name or one listed twice refuses the plugin. |
 | `web.panels` | no | Panels the plugin draws in the browser. Each has a `slot` (only `session.sidePanel` today), an `id`, a `title` of up to 40 characters, and a `page`: a `.html` file at a plain path inside the plugin folder. The manifest must also list `ui.slot:<slot>`. |
 
-Listing a permission grants nothing. The server checks `permissions` and `web` when it reads the manifest and does not act on them yet: there is no approval step and no panel is served or drawn. A manifest cannot ask to be trusted; a third-party panel always runs in a sandboxed frame unless an admin opts the plugin in.
+Listing a permission grants nothing. An admin has to approve each one (see below), and until a later release serves panels, an approval is only recorded. A manifest cannot ask to be trusted; a third-party panel always runs in a sandboxed frame unless an admin opts the plugin in.
 
 The manifest is checked strictly. A missing field, an unknown field, a wrong type, or an entry path that leaves the plugin folder refuses the plugin.
 
@@ -100,6 +100,21 @@ curl -s -X DELETE http://localhost:8787/api/admin/plugins/prompt-check
 `repoUrl` is a full `https://` URL at or under one of the allowed sources. `gitRef` (a branch, tag or commit) and `subpath` are optional. A repository outside the allowed sources gets `403`, and a source that redirects is refused.
 
 Install checks the manifest, the `sdk` range against the server's version, and that the entry file exists. It does not run the plugin. It records the repository and the exact commit.
+
+### Approve what a plugin asks for
+
+`GET /api/admin/plugins` shows `permissions.requested`, from the manifest of the commit this server loaded, and `permissions.approved`. `requested` is `null` when the server has not loaded that commit or skipped the plugin: what it asks for is then unknown. Nothing is approved by default.
+
+```bash
+curl -s -X PUT http://localhost:8787/api/admin/plugins/prompt-check/permissions \
+  -H "content-type: application/json" \
+  -d '{ "approved": ["ui.slot:session.sidePanel", "session.read.meta"] }'
+```
+
+- The list replaces the earlier approval. Send `[]` to approve nothing.
+- Only a permission in the manifest can be approved. Anything else gets `400`.
+- An approval is for one pinned commit. After installing a newer commit the plugin has nothing approved, and it cannot be approved until the server has restarted and loaded it (`409` before that), so the admin approves the manifest that is running.
+- Each approval is written to the server log with the admin, the commit and the list.
 
 **Installs and removals take effect when the server restarts.** Every replica then loads the same pinned commit, so replicas never disagree about which plugins are running. Restart all replicas after a change.
 

@@ -8,6 +8,7 @@ import {
   type InstallMoyaiPluginInput,
   type InstalledMoyaiPlugin,
   type MoyaiPluginLoadReport,
+  type MoyaiPluginManifest,
 } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { GitPluginLoader, type LoadedGitMoyaiPlugin } from "./git-plugin-loader.js"
@@ -77,6 +78,12 @@ export interface PluginRegistryOptions {
   log?: (message: string) => void
 }
 
+/** A plugin this process loaded: the install record it loaded and the manifest at that commit. */
+export interface LoadedMoyaiPlugin {
+  plugin: InstalledMoyaiPlugin
+  manifest: MoyaiPluginManifest
+}
+
 /**
  * The record of Moyai plugins an admin installed from Git, and the loader for them. Nothing is
  * fetched or imported until one is installed. A plugin that fails at any step is skipped and reported.
@@ -95,6 +102,7 @@ export class PluginRegistry {
   private readonly reports = new Map<string, MoyaiPluginLoadReport>()
   private readonly checkouts: string[] = []
   private records: readonly InstalledMoyaiPlugin[] = []
+  private readonly loadedPlugins = new Map<string, LoadedMoyaiPlugin>()
   private loading: Promise<unknown> | undefined
 
   constructor(private readonly store: Store, options: PluginRegistryOptions = {}) {
@@ -115,6 +123,11 @@ export class PluginRegistry {
   /** The installed records this process loaded from, so a report is matched to the record it describes. */
   loaded(): readonly InstalledMoyaiPlugin[] {
     return this.records
+  }
+
+  /** The plugin as this process loaded it, or null if it was skipped or not tried. */
+  loadedPlugin(id: string): LoadedMoyaiPlugin | null {
+    return this.loadedPlugins.get(id) ?? null
   }
 
   async list(): Promise<InstalledMoyaiPlugin[]> {
@@ -224,6 +237,7 @@ export class PluginRegistry {
       try {
         if ("error" in result) throw result.error
         await this.activate(plugin, result.loaded)
+        this.loadedPlugins.set(plugin.id, { plugin, manifest: result.loaded.manifest })
         report = { id: plugin.id, status: "loaded", commitSha: plugin.commitSha }
       } catch (error) {
         report = { id: plugin.id, status: "failed", commitSha: plugin.commitSha, error: errorMessage(error) }
