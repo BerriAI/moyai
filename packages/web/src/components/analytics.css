@@ -84,10 +84,6 @@
 }
 
 .an-range-label {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--ui-space-2) var(--ui-space-5);
   font-size: var(--ui-text-xs);
   font-variant-numeric: tabular-nums;
   color: var(--ui-muted);

@@ -511,6 +511,8 @@ export default function UsageAnalyticsPanel({
   const rowsShown = visibleCount(rowWindow, rowWindowKey)
   const showMore = () => setRowWindow(held => showMoreRows(held, rowWindowKey))
   const showLoading = useQuietWait(loading && !data)
+  // Refresh shows its own progress on the button. The note takes the date range's place, so nothing moves.
+  const updating = useQuietWait(loading && !refreshing && !!data)
 
   const toggleUserSort = (key: UserSortKey) => {
     if (userSortBy === key) setUserSortDir(d => d === "desc" ? "asc" : "desc")
@@ -642,8 +644,9 @@ export default function UsageAnalyticsPanel({
 
           {data && (
             <span className="an-range-label">
-              <WaitingNote busy={loading && !refreshing}>Updating</WaitingNote>
-              {formatShortDate(data.range.startDate)} - {formatShortDate(data.range.endDate)} ({timeZoneLabel(data.range.timeZone ?? "UTC")})
+              {updating
+                ? <WaitingNote>Updating</WaitingNote>
+                : `${formatShortDate(data.range.startDate)} - ${formatShortDate(data.range.endDate)} (${timeZoneLabel(data.range.timeZone ?? "UTC")})`}
             </span>
           )}
         </div>

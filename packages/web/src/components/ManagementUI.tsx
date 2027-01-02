@@ -109,9 +109,8 @@ export function useQuietWait(busy: boolean): boolean {
   return shown
 }
 
-/** Says that what is on screen is being fetched again. It stays out of the way of a fetch that answers fast. */
-export function WaitingNote({ busy, children }: { busy: boolean; children: React.ReactNode }) {
-  if (!useQuietWait(busy)) return null
+/** Says that what is on screen is being fetched again. Show it once `useQuietWait` says to. */
+export function WaitingNote({ children }: { children: React.ReactNode }) {
   return <span className="management-waiting" role="status"><LoaderCircle size={14} className="spinning" aria-hidden />{children}</span>
 }
 
