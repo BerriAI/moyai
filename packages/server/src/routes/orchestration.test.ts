@@ -848,7 +848,8 @@ describe("control plane orchestration MCP", () => {
     await activeRun(store, caller.id, "run-caller")
     const send = async (sessionId: string) => {
       const count = turns.length
-      const sent = parseJson((await call("run-caller", undefined, "send_message", { sessionId, prompt: "Open the PR" })).result)
+      // The owner's turn has to accept a start without access; see the refusal test below.
+      const sent = parseJson((await call("run-caller", undefined, "send_message", { sessionId, prompt: "Open the PR", allowWithoutOwnerAccess: true })).result)
       assert.equal(sent.delivery, "started")
       for (let i = 0; i < 250 && turns.length === count; i++) await new Promise(r => setTimeout(r, 20))
       assert.equal(turns.length, count + 1)
@@ -881,6 +882,77 @@ describe("control plane orchestration MCP", () => {
     assert.ok(inside.turn.orchestration)
     assert.doesNotMatch(inside.turn.prompt, /without the owner's access/)
     assert.equal(inside.sent.notice, undefined)
+  })
+
+  it("refuses, before starting anything, a message from the owner's turn that would run without the owner's access", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const userId = "user-dev"
+    const caller = await orchestrator.createSession({ userId, title: "Slack DM" })
+    await activeRun(store, caller.id, "run-owner")
+    const send = async (runId: string, sessionId: string, extra: object = {}) =>
+      (await call(runId, undefined, "send_message", { sessionId, prompt: "Drive the PR to merged", ...extra })).result!
+
+    // The same owner's automation run and a child of another of their sessions.
+    const automated = await orchestrator.createSession({ userId, title: "[Auto] Nightly self-improvement" })
+    await store.updateSession(automated.id, { automationId: "auto-nightly", taskKey: "task-nightly" })
+    const coordinator = await orchestrator.createSession({ userId, title: "Coordinator" })
+    const worker = await orchestrator.createSession({ userId, parentSessionId: coordinator.id })
+
+    for (const target of [automated, worker]) {
+      const refused = await send("run-owner", target.id)
+      assert.equal(refused.isError, true)
+      const body = parseJson(refused)
+      assert.match(body.error, /Not started/)
+      assert.match(body.error, /without the owner's access/)
+      assert.match(body.message, /allowWithoutOwnerAccess/)
+      // Nothing was queued, so there is no turn to interrupt.
+      assert.equal((await store.listRuns(target.id)).length, 0)
+    }
+    assert.match(parseJson(await send("run-owner", automated.id)).error, /automation run/)
+    // A child is reached through the top of its tree, which the error names, however deep the child is.
+    const nested = await orchestrator.createSession({ userId, parentSessionId: worker.id })
+    for (const target of [worker, nested]) {
+      assert.ok(parseJson(await send("run-owner", target.id)).message.includes(`session ${coordinator.id}, the top of its tree`))
+    }
+    // No route is named when the top of the tree would be refused too.
+    const automatedChild = await orchestrator.createSession({ userId, parentSessionId: automated.id })
+    const noRoute = parseJson(await send("run-owner", automatedChild.id))
+    assert.doesNotMatch(noRoute.message, /top of its tree/)
+    assert.match(noRoute.message, /ask the owner to message that session directly/)
+
+    // The route the error names works: the parent's turn passes the owner's access to its child.
+    const relayed = parseJson(await send("run-owner", coordinator.id))
+    assert.equal(relayed.delivery, "started")
+    assert.equal(relayed.notice, undefined)
+    // No sandbox runs that turn here, so a running one is staged with the marks the server recorded for it.
+    const start = (await store.turnStart(coordinator.id, relayed.run.id))!
+    assert.equal((start.taskOrigin as { agentStarted?: boolean }).agentStarted, true)
+    await activeRun(store, coordinator.id, "run-coordinator")
+    await store.appendEvent(coordinator.id, "run-coordinator", "user_message", {
+      text: "Drive the PR to merged", taskOrigin: start.taskOrigin, interactive: start.interactive, background: start.background,
+    })
+    const viaParent = parseJson(await send("run-coordinator", worker.id))
+    assert.equal(viaParent.delivery, "started")
+    assert.equal(viaParent.notice, undefined)
+    assert.equal(await githubPrincipal(store, (await store.getRun(viaParent.run.id))!), userId)
+    const viaTop = parseJson(await send("run-coordinator", nested.id))
+    assert.equal(viaTop.notice, undefined)
+    assert.equal(await githubPrincipal(store, (await store.getRun(viaTop.run.id))!), userId)
+
+    // Work that needs none of the owner's tools can still be sent on purpose, without gaining access.
+    const accepted = parseJson(await send("run-owner", automated.id, { allowWithoutOwnerAccess: true }))
+    assert.equal(accepted.delivery, "started")
+    assert.match(accepted.notice, /without the owner's access/)
+    assert.equal(await githubPrincipal(store, (await store.getRun(accepted.run.id))!), null)
+
+    // A retry under the key of a message that was already sent is not reported as refused.
+    const keyed = { operationKey: "drive-pr-1" }
+    const first = parseJson(await send("run-owner", automated.id, { ...keyed, allowWithoutOwnerAccess: true }))
+    const retried = await send("run-owner", automated.id, keyed)
+    assert.doesNotMatch(JSON.stringify(parseJson(retried)), /Not started/)
+    assert.equal((await store.listRuns(automated.id)).filter(run => run.id === first.run.id).length, 1)
   })
 
   it("reports each turn the parent starts in a plain child back to the parent", async (t) => {
@@ -1231,8 +1303,8 @@ describe("control plane orchestration MCP", () => {
     const session = async () => (await orchestrator.createSession({ userId, title: "Other" })).id
     const caller = await orchestrator.createSession({ userId, title: "Caller" })
     await activeRun(store, caller.id, "run-owner")
-    const send = async (sessionId: string) => {
-      const sent = parseJson((await call("run-owner", undefined, "send_message", { sessionId, prompt: "Audit the repo" })).result)
+    const send = async (sessionId: string, extra: object = {}) => {
+      const sent = parseJson((await call("run-owner", undefined, "send_message", { sessionId, prompt: "Audit the repo", ...extra })).result)
       assert.equal(sent.delivery, "started")
       return (await store.getRun(sent.run.id))!
     }
@@ -1247,7 +1319,7 @@ describe("control plane orchestration MCP", () => {
     // An automation's session keeps the automation's own access.
     const automated = await session()
     await store.updateSession(automated, { automationId: "auto-other", taskKey: "task-other" })
-    assert.equal(await githubPrincipal(store, await send(automated)), null)
+    assert.equal(await githubPrincipal(store, await send(automated, { allowWithoutOwnerAccess: true })), null)
 
     // Someone else steered this turn, so it cannot reach the owner's other sessions at all.
     const other = await session()

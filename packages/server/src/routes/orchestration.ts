@@ -12,6 +12,7 @@ import type { AppConfig } from "../config.js"
 import type { MoyaiApiDenial, Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
+import { steeringOperationId } from "../runtime/steering.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import { AgentDiscoveryFailed, AgentNotAccessible, listGatewayAgents, sendAgentMessage } from "../gateway/agents.js"
 import { A2AGatewayError, sendGatewayDelegation, signDelegation, type A2AGatewayOptions } from "../gateway/a2a-gateway.js"
@@ -942,8 +943,9 @@ export function registerOrchestration(
         prompt: z.string().trim().min(1).describe("Message or steering direction to send."),
         steerIfRunning: z.boolean().optional().describe("Attempt live mid-turn steering when running (default true)."),
         operationKey: z.string().trim().min(1).max(200).optional().describe("Optional idempotency key."),
+        allowWithoutOwnerAccess: z.boolean().optional().describe("Start the turn even when it would run without the owner's access. Set it only after send_message refused for that reason and the work needs none of the owner's tools."),
       },
-    }, async ({ sessionId, prompt, steerIfRunning = true, operationKey }) => {
+    }, async ({ sessionId, prompt, steerIfRunning = true, operationKey, allowWithoutOwnerAccess = false }) => {
       if (sessionId === caller.id) {
         return textResult({ error: "Cannot send a message to the calling session itself." }, "orchestration.invalid_target")
       }
@@ -976,6 +978,7 @@ export function registerOrchestration(
         // Steering is bound to the run that was checked, so a marked turn that
         // starts in between cannot receive this message.
         const activeRunId = steerIfRunning && interactive ? (await store.openTurn(target.id))?.run.id : undefined
+        let steerOutcome: string | undefined
         if (activeRunId && await mayInject(target, activeRunId)) {
           const steered = await orchestrator.steerWebTurn({
             expectedRunId: activeRunId,
@@ -993,6 +996,30 @@ export function registerOrchestration(
               run: { id: steered.activeRun.id, status: steered.activeRun.status },
             })
           }
+          steerOutcome = steered?.outcome
+        }
+        // The owner's own turn can do this work itself or send it by a route
+        // that keeps the owner's access, so a turn that would start without
+        // it is refused here, before anything is queued. The boundary stays:
+        // automation runs, tasks and other sessions' children get no access.
+        // A message that may already have reached the session under this key
+        // is left to the start below, which never sends it twice.
+        const steeringId = steeringOperationId(target.id, key)
+        const maybeSent = steerOutcome === "uncertain" || (!!operationKey && (
+          !!await store.getGatewayGrant(steeringId) || await store.hasWebhookDelivery(steeringId)
+          || !!await store.findRunByOperationKey(target.id, key)))
+        if (reportToParent.ownerTurn === true && !inSubtree && !ownerMessage && !target.botId && !allowWithoutOwnerAccess && !maybeSent) {
+          // The top of the target's tree can pass access down to it when it is one of the owner's own chats.
+          let top = target
+          for (let parent: Session | undefined; top.parentSessionId && (parent = owned.find(s => s.id === top.parentSessionId));) top = parent
+          const relay = top.id !== target.id && !top.parentSessionId && await orchestrator.keepsOwnerAccess(store, top) ? top.id : undefined
+          return textResult({
+            error: `Not started. A turn in this session would run without the owner's access, so it would have no ${ownerTools(target)}${target.unpersonalized ? "" : ", and no connectors"}. `
+              + `Access passes only to the owner's own chats and to sessions created under this one, and this session is ${target.automationId ? "an automation run" : target.parentSessionId ? "a child of another session" : "a task session"}.`,
+            message: "If the work needs those tools, "
+              + (relay ? `send the request to session ${relay}, the top of its tree, which can pass the owner's access down to it, or ` : "")
+              + "ask the owner to message that session directly. To send work that needs none of them, call send_message again with allowWithoutOwnerAccess: true.",
+          }, "orchestration.scope_denied")
         }
         const started = await orchestrator.startWebTurn({
           sessionId: target.id,
