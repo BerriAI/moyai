@@ -8,6 +8,7 @@ import { GatewayLogin } from "./gateway/login.js"
 import { GitHubAccess } from "./github.js"
 import { createServer } from "./index.js"
 import { WarmEndpointPoolProvider } from "./runtime/opensandbox.js"
+import { botStore } from "./plugins/bots/store.js"
 
 const devConfig = { MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }
 const rule = 'Watch GitHub issues in example/project when opened, labeled with label "bug"'
@@ -74,9 +75,9 @@ test("signed issue deliveries start background tasks from bot instructions witho
   await addBot(rule.replace("project", "other"))
   await addBot(rule.replace("bug", "enhancement"))
   const disabled = await addBot(rule)
-  await store.upsertBot({ ...disabled, enabled: false })
+  await botStore(store).upsertBot({ ...disabled, enabled: false })
   const noTasks = await addBot(rule)
-  await store.upsertBot({ ...noTasks, maxChildSessions: 0 })
+  await botStore(store).upsertBot({ ...noTasks, maxChildSessions: 0 })
   assert.equal((await send("unconfigured")).statusCode, 503)
   await github.connections.saveWebhookSecret(secret)
   assert.equal((await send("invalid-signature", {}, "wrong")).statusCode, 401)
@@ -180,7 +181,7 @@ test("redelivery starts a task after the owner signs back into LiteLLM", async t
     id: owner.subject ?? owner.id, email: owner.email, name: owner.name, role: "member", teamId: owner.teamId,
     passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [owner.id], createdAt: now, lastSignInAt: now,
   })
-  await store.upsertBot(BotSchema.parse({ id: "triage", ownerId: owner.id, name: "Triage", systemPrompt: rule, createdAt: now, updatedAt: now }))
+  await botStore(store).upsertBot(BotSchema.parse({ id: "triage", ownerId: owner.id, name: "Triage", systemPrompt: rule, createdAt: now, updatedAt: now }))
   await store.updateGatewayGrant(owner.id, async () => null)
 
   const first = await send("signed-out")

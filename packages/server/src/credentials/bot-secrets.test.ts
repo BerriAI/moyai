@@ -6,6 +6,7 @@ import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { CredentialBroker } from "./broker.js"
 import { githubPrincipal, runPrincipal } from "./grants.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const botSecret = "made-up-bot-value"
 const ownerSecret = "made-up-owner-value"
@@ -22,7 +23,7 @@ async function fixture(authMode = "accounts") {
       passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null,
     })
   }
-  const bot = await store.upsertBot(BotSchema.parse({ id: "bot-1", name: "Reporter", ownerId: "owner", visibility: "organization", createdAt: now, updatedAt: now }))
+  const bot = await botStore(store).upsertBot(BotSchema.parse({ id: "bot-1", name: "Reporter", ownerId: "owner", visibility: "organization", createdAt: now, updatedAt: now }))
   const automation = await store.upsertAutomation(AutomationSchema.parse({
     id: "auto-1", name: "Nightly", ownerId: "owner", botId: bot.id, triggerType: "cron", cronExpression: "0 9 * * *",
     prompt: "report", createdAt: now, updatedAt: now,
@@ -94,7 +95,7 @@ test("nobody else's turn holds a bot's secrets", async () => {
   assert.equal((await held(ownersTask, await run(ownersTask, { operationKey: "from-elsewhere" }))).API_KEY, undefined, "a task from outside the owner's chats with it")
 
   const chat = await session({ isBotChat: true })
-  await store.upsertBot({ ...bot, id: "bot-2", name: "Deployer" })
+  await botStore(store).upsertBot({ ...bot, id: "bot-2", name: "Deployer" })
   await broker.botSecrets.change("bot-2", "DEPLOY_KEY", "made-up-other-bot-value")
   for (const from of [chat, thread]) {
     const handed = await session({ botId: "bot-2", parentSessionId: from.id, taskKey: `handed-${from.id}` })
@@ -132,11 +133,11 @@ test("a run whose automation, bot or owner stopped being valid holds nothing", a
   await check({}, "the automation no longer runs this bot")
   await store.upsertAutomation(automation)
 
-  await store.upsertBot({ ...bot, enabled: false })
+  await botStore(store).upsertBot({ ...bot, enabled: false })
   await check({}, "the bot is archived")
-  await store.upsertBot({ ...bot, ownerId: "teammate" })
+  await botStore(store).upsertBot({ ...bot, ownerId: "teammate" })
   await check({}, "the bot belongs to someone else")
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
 
   const chat = await session({ isBotChat: true })
   const timer = await run(chat, {}, { background: true, interactive: true })
@@ -163,12 +164,12 @@ test("a run whose work someone else wrote holds the bot's secrets, and its owner
     assert.deepEqual(await held(on, turn), { API_KEY: botSecret })
     const reply = await run(on)
     assert.equal(await runPrincipal(store, reply), othersWork ? null : "owner")
-    await store.upsertBot({ ...bot, enabled: false })
+    await botStore(store).upsertBot({ ...bot, enabled: false })
     assert.equal(await runPrincipal(store, reply), othersWork ? null : "owner", "the same while its bot is archived")
-    await store.upsertBot(bot)
+    await botStore(store).upsertBot(bot)
     assert.deepEqual(await held(on, reply), othersWork ? {} : { MINE: ownerSecret })
     assert.deepEqual(await broker.submittedSecrets(reply), [ownerSecret, botSecret], "a turn that began with them stays covered")
-    await store.upsertBot({ ...bot, githubIdentity: "owner" })
+    await botStore(store).upsertBot({ ...bot, githubIdentity: "owner" })
     assert.equal(await githubPrincipal(store, turn), othersWork ? null : "owner", "nor their GitHub, had they switched the bot to it since")
   }
 })

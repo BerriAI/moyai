@@ -10,6 +10,7 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { WarmEndpointPoolProvider, type SandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
@@ -35,10 +36,10 @@ it("queues distinct messages that both observed an unstarted child", { skip: !da
   t.after(async () => {
     try {
       for (const id of ids.reverse()) await store.deleteSession(id)
-      await store.deleteBot(bot.id)
+      await botStore(store).deleteBot(bot.id)
     } finally { await store.close() }
   })
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   const parent = await sessions.createSession({ userId, botId: bot.id, isBotChat: true })
   ids.push(parent.id)
   const { harnessId, blueprintId, modelId } = parent
@@ -74,7 +75,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
     const cleanup: { sessions: string[]; bots: string[] } = { sessions: [], bots: [] }
     t.after(async () => {
       for (const id of cleanup.sessions.reverse()) await store.deleteSession(id)
-      for (const id of cleanup.bots) await store.deleteBot(id)
+      for (const id of cleanup.bots) await botStore(store).deleteBot(id)
       await store.close()
     })
     const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: String(durable), MOYAI_CHECKPOINT_STORAGE: "local" })
@@ -130,7 +131,7 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       const userId = randomUUID()
       const now = new Date().toISOString()
       const bot = BotSchema.parse({ id: randomUUID(), ownerId: userId, name: "Reviewer", createdAt: now, updatedAt: now })
-      await store.upsertBot(bot)
+      await botStore(store).upsertBot(bot)
       cleanup.bots.push(bot.id)
       const parent = await sessions.createSession({ userId, botId: bot.id, isBotChat: true })
       cleanup.sessions.push(parent.id)
