@@ -42,6 +42,9 @@ a.customizations-gateway:hover { background: var(--ui-hover); }
   }
   .customizations-gateway-title { gap: 0; }
   .customizations-gateway-title > span, .customizations-gateway > svg { display: none; }
+  /* Not connected is the longest status, so it stands without the wordmark and leaves the title its room. */
+  .customizations-gateway-title:has(+ small[data-connected="false"]) { display: none; }
+  .customizations-nav header, .customizations-nav h2 { min-width: 0; }
   /* Connect already says there is no gateway yet. */
   .customizations-gateway small:has(+ .customizations-gateway-action) { display: none; }
 }
