@@ -329,6 +329,83 @@ for (const backend of ["memory", "postgres"]) {
     assert.equal((await call(tinSso, "GET", `/api/sessions/${session.id}`)).statusCode, 404)
   })
 
+  it(`${backend}: someone asked in forks from the comment into a session of their own`, options, async t => {
+    const { store, person, call, chat, ask, say, notifications, listed } = await serve(t, backend)
+    const [ishaan, tin, moe, bystander] = await Promise.all(["Ishaan Jaffer", "Tin", "Moe", "Bystander"].map(name => person(name)))
+    const session = await chat(ishaan, "Billing retry failure")
+    await store.appendEvent(session.id, null, "user_message", { text: "why does the retry fail?" })
+    await store.appendEvent(session.id, null, "assistant_message", { text: "The token expires first." })
+    await store.appendEvent(session.id, null, "harness_switched", { linkedSessionId: "sess-other", targetHarnessId: "codex" })
+    const asking = (await ask(ishaan, session, [tin, moe], "can you take the token part?")).json().comment as SessionEvent
+    await store.appendEvent(session.id, null, "assistant_message", { text: "written after the comment" })
+    const reply = (await say(tin, session, "on it")).json().comment as SessionEvent
+    const before = (await store.getSession(session.id))!
+    const fork = (seq: number, operationKey = randomUUID(), as = tin, headers?: Record<string, string>) =>
+      call(as, "POST", `/api/sessions/${session.id}/fork`, { seq, operationKey }, headers)
+
+    const key = randomUUID()
+    const made = await fork(asking.seq, key)
+    assert.equal(made.statusCode, 201, made.body)
+    const mine = made.json().session as Session
+    assert.deepEqual(
+      [mine.userId, mine.teamId, mine.linkedFromSessionId, mine.title, mine.parentSessionId, mine.latestCheckpointKey, mine.sandboxId, mine.status],
+      [tin.id, tin.teamId, session.id, "Billing retry failure", null, null, null, "idle"])
+    // The conversation up to the comment and nothing after it, then one line that says where it came from.
+    const copied = await store.listEvents(mine.id)
+    assert.deepEqual(copied.map(event => [event.kind, event.runId, event.payload.text ?? event.payload.message]), [
+      ["user_message", null, "why does the retry fail?"],
+      ["assistant_message", null, "The token expires first."],
+      ["comment", null, "@Tin @Moe can you take the token part?"],
+      ["status", null, "Forked from Ishaan Jaffer’s session “Billing retry failure”. Ishaan Jaffer asked: “@Tin @Moe can you take the token part?”"],
+    ])
+    // The first turn of the fork is handed that conversation, as a harness switch hands its own.
+    const handed = await store.recentTranscript(mine.id, mine.latestEventSeq + 1, ["user_message", "assistant_message", "status"], 10_000, "handoff")
+    assert.deepEqual(handed.events.map(event => event.payload.text ?? event.payload.message), copied.filter(event => event.kind !== "comment")
+      .map(event => event.payload.text ?? event.payload.message))
+
+    // It is in their own list and nobody else's, and the owner's session is as it was.
+    assert.deepEqual(await listed(tin), [mine.id])
+    assert.deepEqual(await listed(ishaan), [session.id])
+    assert.deepEqual(await listed(moe), [])
+    for (const other of [ishaan, moe, bystander]) {
+      assert.equal((await call(other, "GET", `/api/sessions/${mine.id}`)).statusCode, 404)
+      assert.deepEqual((await store.participatedSessions(other.id, 50)).map(one => one.id), [])
+    }
+    assert.deepEqual(await store.getSession(session.id), before)
+    assert.deepEqual(await notifications(ishaan).then(list => list.notifications.map(line => line.eventSeq)), [reply.seq])
+    assert.equal((await call(tin, "GET", `/api/sessions/${mine.id}`)).json().session.askedIn, undefined)
+
+    // The same press sent again finds that session. A new press makes another.
+    const again = await fork(asking.seq, key)
+    assert.deepEqual([again.statusCode, again.json().session.id], [201, mine.id])
+    assert.equal((await store.listEvents(mine.id)).length, 4)
+    const second = await fork(asking.seq)
+    assert.notEqual(second.json().session.id, mine.id)
+    assert.equal((await listed(tin)).length, 2)
+
+    // Only from a comment that asked people in, and only by someone it asked.
+    for (const seq of [1, reply.seq, 999]) {
+      const refused = await fork(seq)
+      assert.deepEqual([refused.statusCode, refused.json().error], [400, "Fork from a message that asked people in."])
+    }
+    assert.equal((await call(tin, "POST", `/api/sessions/${session.id}/fork`, { seq: asking.seq })).statusCode, 400)
+    assert.equal((await fork(asking.seq, randomUUID(), ishaan)).statusCode, 403)
+    assert.equal((await fork(asking.seq, randomUUID(), bystander)).statusCode, 404)
+    assert.equal((await injectAsUser(tin, headers => fork(asking.seq, randomUUID(), tin, headers))).statusCode, 404)
+    assert.equal((await injectAsUser(ishaan, headers => fork(asking.seq, randomUUID(), ishaan, headers))).statusCode, 403)
+    assert.equal((await call(ishaan, "DELETE", `/api/sessions/${session.id}/asks/${tin.id}`)).statusCode, 200)
+    assert.equal((await fork(asking.seq)).statusCode, 404)
+    // What they forked while asked in stays theirs.
+    assert.equal((await call(tin, "GET", `/api/sessions/${mine.id}`)).statusCode, 200)
+    await store.updateSession(session.id, { incognito: true })
+    assert.equal((await fork(asking.seq, randomUUID(), moe)).statusCode, 404)
+    assert.equal((await listed(tin)).length, 2)
+    assert.deepEqual(await listed(moe), [])
+    // Deleting the owner's session leaves the fork.
+    await store.deleteSession(session.id)
+    assert.equal((await call(tin, "GET", `/api/sessions/${mine.id}`)).statusCode, 200)
+  })
+
   it(`${backend}: removing someone, deleting the session or making it incognito ends their access and their notification`, options, async t => {
     const { store, person, call, chat, ask, say, notifications } = await serve(t, backend)
     const [ishaan, tin, moe] = await Promise.all(["Ishaan", "Tin", "Moe"].map(name => person(name)))

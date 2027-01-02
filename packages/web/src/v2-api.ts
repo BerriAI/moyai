@@ -548,6 +548,9 @@ export const api = {
   /** Takes back one person's invitation to a session. Answers with who is still asked in. */
   removeAsk: (sessionId: string, userId: string) =>
     req<{ asks: AskedPerson[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/asks/${encodeURIComponent(userId)}`, { method: "DELETE" }),
+  /** Gives someone asked in a session of their own, carrying the conversation up to the comment at `seq`. */
+  forkFromComment: (sessionId: string, seq: number, operationKey: string) =>
+    req<{ session: Session }>(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, { method: "POST", body: JSON.stringify({ seq, operationKey }) }),
   /** The signed-in person's Notifications tab: who asked them into a session, and who replied to what they asked. */
   notifications: (signal?: AbortSignal) => req<SessionNotifications>("/api/notifications", { signal }),
   /** Marks these lines read, or every line when none are named, for `reader` alone. Answers with the list as it is now. */

@@ -116,7 +116,7 @@ const participantRoutes = new Set([
   "POST /api/sessions/:id/feedback",
 ])
 
-// What someone asked into a session can do with it: read the conversation, and reply to its owner.
+// What someone asked into a session can do with it: read the conversation, reply to its owner, and fork it for themselves.
 const askedRoutes = new Set([
   "GET /api/sessions/:id",
   "GET /api/sessions/:id/events",
@@ -126,6 +126,7 @@ const askedRoutes = new Set([
   "GET /api/sessions/:id/uploads/:fileId",
   "GET /api/sessions/:id/artifacts/:artifactId",
   "POST /api/sessions/:id/messages",
+  "POST /api/sessions/:id/fork",
 ])
 
 export function registerSessionRoutes(

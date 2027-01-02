@@ -1175,6 +1175,14 @@ function App({ account, onAccountChange }: {
     const saved = applySavedChange(() => activeSessionIdRef.current === sessionId, sessionRefreshRef, appliedSessionRevision, () => setAsks(asks))
     if (saved) void refreshAfterSessionChange(sessionId).catch(() => {})
   }
+  // Someone asked in starts a session of their own from a comment. It opens in their own list, and the owner's is untouched.
+  const handleFork = async (seq: number, operationKey: string) => {
+    const sessionId = activeSessionId
+    if (!sessionId) return
+    const { session } = await api.forkFromComment(sessionId, seq, operationKey)
+    void refreshSessions().catch(() => {})
+    if (activeSessionIdRef.current === sessionId) navigateSession(session.id)
+  }
   // People are asked into a person's own chat with the agent: not a teammate's session, an incognito chat or a bot's.
   const canAskPeople = Boolean(account && activeSession && activeSession.id === activeSessionId && !activeSession.sharedBy
     && !activeSession.incognito && !activeSession.botId && !activeSession.isBotChat && !activeSession.taskKey)
@@ -1422,6 +1430,7 @@ function App({ account, onAccountChange }: {
             initialApprovalId={route.tab === "sessions" && approvalTarget?.sessionId === activeSessionId ? approvalTarget?.id : undefined}
             openOn={route.tab === "sessions" && commentTarget?.sessionId === activeSessionId ? commentTarget : undefined}
             asks={asks} onRemoveAsk={canAskPeople ? handleRemoveAsk : undefined}
+            onFork={activeSession?.id === activeSessionId && activeSession?.askedIn ? handleFork : undefined}
             onSkillInserted={() => setPendingSkillState(null)}
             mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.sharedBy && (activeSession ? takesSkills(activeSession) : Boolean(activeSessionId) || incognito !== "unpersonalized"))}
             onOpenSlackSettings={openSlackSettings}

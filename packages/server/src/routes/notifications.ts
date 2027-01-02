@@ -4,8 +4,17 @@ import type { SessionNotifications } from "@moyai/shared"
 import { actingUser, getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { personId } from "../plugins/notifications/comments.js"
+import { forkFromComment } from "../plugins/notifications/fork.js"
 import { notificationStore } from "../plugins/notifications/store.js"
+
+const ForkInput = z.object({
+  /** The comment to fork from. The fork carries the conversation up to and including it. */
+  seq: z.number().int().positive(),
+  /** One per press of the button, so a request sent again finds the fork it already made. */
+  operationKey: z.string().min(1).max(100),
+}).strict()
 
 const ReadInput = z.object({
   ids: z.array(z.string().min(1).max(100)).min(1).max(200).optional(),
@@ -18,7 +27,7 @@ const ReadInput = z.object({
  * Every route answers for the signed-in person alone, and never for an agent acting as them.
  * Register after the session routes, whose hook keeps `/api/sessions/:id/...` to the session's owner.
  */
-export function registerNotificationRoutes(app: FastifyInstance, config: AppConfig, store: Store): void {
+export function registerNotificationRoutes(app: FastifyInstance, config: AppConfig, store: Store, orchestrator: SessionOrchestrator): void {
   const notifications = notificationStore(store)
   const rateLimit = { config: { rateLimit: { max: 240, timeWindow: "1 minute" } } }
   const reader = (request: Parameters<typeof getRequestUser>[0]) => actingUser(request) ? null : getRequestUser(request, config)
@@ -53,5 +62,16 @@ export function registerNotificationRoutes(app: FastifyInstance, config: AppConf
     })
     if (!asks) return reply.status(404).send({ error: "Nobody by that name was asked in." })
     return { ok: true, asks }
+  })
+
+  // Someone asked in takes the conversation, up to the comment that asked, into a session of their own.
+  // The session routes' hook has checked that they were asked in, and refuses an agent acting as them.
+  app.post<{ Params: { id: string } }>("/api/sessions/:id/fork", { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (request, reply) => {
+    const user = reader(request)
+    if (!user) return reply.status(getRequestUser(request, config) ? 403 : 401).send({ error: "Only a signed-in person can fork a session." })
+    const source = await store.getSession(request.params.id)
+    if (!source) return reply.status(404).send({ error: "Session not found" })
+    const session = await forkFromComment(store, orchestrator, user, source, ForkInput.parse(request.body))
+    return reply.status(201).send({ session: { ...session, sandboxEndpoint: null } })
   })
 }
