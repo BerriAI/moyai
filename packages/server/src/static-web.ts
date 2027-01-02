@@ -42,7 +42,9 @@ function varyByEncoding(reply: FastifyReply) {
   reply.header("vary", vary ? `${vary}, Accept-Encoding` : "Accept-Encoding")
 }
 
-export async function registerStaticWeb(app: FastifyInstance, dir: string, previewDomain?: string, shared?: PostgresWebAssets) {
+export async function registerStaticWeb(app: FastifyInstance, dir: string, previewDomain?: string, shared?: PostgresWebAssets, pluginDomain?: string) {
+  // The app page may frame previews and plugin panels, each only on the domain the operator set for it.
+  const frames = [previewDomain, pluginDomain].filter(Boolean).map(domain => `https://*.${domain}`).join(" ") || "'none'"
   const root = resolve(dir)
   const files = new Set((await readdir(root, { recursive: true, withFileTypes: true }))
     .filter(entry => entry.isFile())
@@ -105,7 +107,7 @@ export async function registerStaticWeb(app: FastifyInstance, dir: string, previ
     if (!encoding) return reply.code(406).send({ error: "No acceptable content encoding" })
 
     if (file.endsWith(".html")) {
-      reply.header("content-security-policy", `frame-src ${previewDomain ? `https://*.${previewDomain}` : "'none'"}`)
+      reply.header("content-security-policy", `frame-src ${frames}`)
     }
     reply.header("cache-control", file.endsWith(".html") ? "no-cache" : fingerprintedAsset.test(file)
       ? immutable : "public, max-age=0")

@@ -25,7 +25,7 @@ const contentTypes: Record<string, string> = {
 // Plain path segments only, none starting with a dot: no "..", no hidden file, nothing encoded.
 const plainPath = /^(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$/
 
-type Plugins = Pick<PluginRegistry, "loadedIfInstalled" | "loadedPlugin">
+type Plugins = Pick<PluginRegistry, "loadedIfInstalled" | "loadedPlugin" | "list">
 
 /** Why no plugin panel can be shown on this server, or null when the operator has set a plugin domain. */
 export function pluginPanelsOff(config: AppConfig): string | null {
@@ -33,14 +33,46 @@ export function pluginPanelsOff(config: AppConfig): string | null {
     : "MOYAI_PLUGIN_DOMAIN is not set, so no plugin panel is served or shown. Plugin panels need a domain of their own and are never served from the Moyai address."
 }
 
+/** The origin one plugin's pages are served from. Each plugin has its own. */
+export function pluginOrigin(config: AppConfig, id: string): string | null {
+  return config.pluginDomain ? `https://${id}.${config.pluginDomain}` : null
+}
+
 /**
  * The plugin whose panel may be shown right now, or null. It must be loaded by this process, still
  * installed at that same commit, declare a panel, and have its side panel slot approved by an admin.
  */
-export async function framedPlugin(plugins: Plugins, grants: PluginGrants, id: string): Promise<(LoadedMoyaiPlugin & { dir: string }) | null> {
+export async function framedPlugin(plugins: Plugins, grants: PluginGrants, id: string): Promise<(LoadedMoyaiPlugin & { dir: string; approved: string[] }) | null> {
   const loaded = await plugins.loadedIfInstalled(id)
   if (!loaded?.dir || !loaded.manifest.web?.panels.length) return null
-  return (await grants.approved(loaded.plugin)).includes("ui.slot:session.sidePanel") ? { ...loaded, dir: loaded.dir } : null
+  const approved = await grants.approved(loaded.plugin)
+  return approved.includes("ui.slot:session.sidePanel") ? { ...loaded, dir: loaded.dir, approved } : null
+}
+
+/** One panel the web app may draw: where its page is, what its manifest asks for and what an admin approved. */
+export interface PluginPanelListing {
+  plugin: string
+  id: string
+  title: string
+  entry: string
+  requested: string[]
+  approved: string[]
+}
+
+/** Every panel that may be shown right now. Empty when there is no plugin domain: nothing is registered then. */
+export async function listPluginPanels(config: AppConfig, plugins: Plugins, grants: PluginGrants): Promise<PluginPanelListing[]> {
+  if (!config.pluginDomain) return []
+  const panels: PluginPanelListing[] = []
+  for (const installed of await plugins.list()) {
+    const framed = await framedPlugin(plugins, grants, installed.id)
+    for (const panel of framed?.manifest.web?.panels ?? []) {
+      panels.push({
+        plugin: installed.id, id: panel.id, title: panel.title, entry: `${pluginOrigin(config, installed.id)}/${panel.page}`,
+        requested: framed!.manifest.permissions ?? [], approved: framed!.approved,
+      })
+    }
+  }
+  return panels
 }
 
 /**

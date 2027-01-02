@@ -5,7 +5,7 @@ import { getRequestUser } from "../auth/auth.js"
 import { z } from "zod"
 import type { PluginGrants } from "../runtime/plugin-grants.js"
 import type { PluginRegistry } from "../runtime/plugin-registry.js"
-import { pluginPanelsOff } from "./plugin-origin.js"
+import { listPluginPanels, pluginPanelsOff } from "./plugin-origin.js"
 
 const ApprovePermissionsInputSchema = z.object({ approved: z.array(z.string()).max(32) }).strict()
 
@@ -58,6 +58,13 @@ export function registerPluginRoutes(
         return { ...plugin, load: running ? plugins.report(plugin.id) : null, permissions: { requested, approved: approvedFor?.(plugin) ?? [] } }
       }),
     }
+  })
+
+  // What the web app draws in the session side panel. Any signed-in person may read it: it names pages and
+  // permissions, never data. Outside /api/plugins/, which belongs to the plugins' own routes.
+  app.get("/api/plugin-panels", async (request, reply) => {
+    if (!getRequestUser(request, config)) return reply.status(401).send({ error: "Not authenticated" })
+    return { panels: grants ? await listPluginPanels(config, plugins, grants) : [] }
   })
 
   // An admin approves what a plugin may have, one pinned commit at a time. Only what its manifest asks for can be approved.

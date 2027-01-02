@@ -109,3 +109,45 @@ test("the details card has a row for each titled panel, and the row opens it", {
   await act(async () => row.click())
   assert.deepEqual(opened, ["notes"])
 })
+
+test("the app registers the panels the server lists, and drops them when it goes", { timeout: 20000 }, async t => {
+  const { window } = new JSDOM('<div id="root"></div>', { url: "https://moyai.example/sessions/s1" })
+  const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
+  t.after(async () => { for (const close of cleanup.reverse()) await close() })
+  const listed = [{ ...notes, id: "notes" }, { plugin: "", id: "x", title: "No plugin", entry: "https://x.plugins.example/x.html", requested: [], approved: [] }]
+  const requests: string[] = []
+  const globals = {
+    window, document: window.document, location: window.location, IS_REACT_ACT_ENVIRONMENT: true,
+    fetch: async (input: unknown) => { requests.push(String(input)); return new Response(JSON.stringify({ panels: listed })) },
+  }
+  for (const [key, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+    cleanup.push(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key))
+  }
+  const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true, hmr: false }, appType: "custom" })
+  cleanup.push(() => server.close())
+  const { usePluginPanels } = await server.ssrLoadModule("/components/PluginPanel.tsx") as typeof import("../src/components/PluginPanel")
+  const { sessionSidePanel } = await server.ssrLoadModule("/components/sessionSidePanel.ts") as typeof import("../src/components/sessionSidePanel")
+  const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query")
+  const { createRoot } = await import("react-dom/client")
+  const ids = () => sessionSidePanel.list().map(entry => entry.id).filter(id => id.startsWith("plugin:"))
+  const View = () => React.createElement("p", null, String(usePluginPanels()))
+  const client = new QueryClient()
+  const mountView = async () => {
+    const root = createRoot(document.querySelector("#root")!.appendChild(document.createElement("div")))
+    await act(async () => { root.render(React.createElement(QueryClientProvider, { client }, React.createElement(View))) })
+    return root
+  }
+  const first = await mountView()
+  for (let i = 0; i < 200 && !ids().length; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.deepEqual(requests, ["/api/plugin-panels"])
+  assert.deepEqual(ids(), ["plugin:acme-notes:notes"], "a listing without a plugin name is dropped")
+  // Two holders can be mounted at once. The panel stays until the last one goes.
+  const second = await mountView()
+  assert.deepEqual(ids(), ["plugin:acme-notes:notes"])
+  await act(async () => first.unmount())
+  assert.deepEqual(ids(), ["plugin:acme-notes:notes"])
+  await act(async () => second.unmount())
+  assert.deepEqual(ids(), [])
+})
