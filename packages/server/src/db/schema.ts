@@ -597,6 +597,21 @@ WHERE kind = 'preview_published'`,
 `CREATE INDEX IF NOT EXISTS session_events_publications ON session_events (session_id, seq)
 WHERE kind IN ('artifact_published', 'preview_published')`,
 `DROP TABLE IF EXISTS session_feedback`,
+// The first event of each tool call and skill load, without its payload, so Usage counts calls
+// without reading transcripts. countToolUse fills it in; session_tool_use_progress holds the last
+// event folded in per session. Like the events, rows outlive their session.
+`CREATE TABLE IF NOT EXISTS session_tool_use (
+  session_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (session_id, kind, call_id)
+)`,
+`CREATE TABLE IF NOT EXISTS session_tool_use_progress (
+  session_id TEXT PRIMARY KEY,
+  seq INTEGER NOT NULL
+)`,
 `CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
