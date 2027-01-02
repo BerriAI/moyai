@@ -17,6 +17,7 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { withSpan } from "../telemetry.js"
 import { actAsGitHubApp, githubToolErrorResult, githubToolFailure, registerGitHubTools } from "./github-tools.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "DatabaseError", "DrizzleQueryError"])
 const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
@@ -169,7 +170,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         ? "This turn is handoff-only for GitHub pull requests. To request approval from the original requester, pass asOriginalRequester: true and an explicit baseBranch."
         : Array.isArray(grant.repositories) && grant.repositories.length === 0
           ? "No GitHub repositories are granted on this turn, so open_pull_request calls will be rejected."
-          : "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session. If it keeps failing, write your unpushed commits to a patch (git format-patch --stdout <base>..HEAD > work.patch) and attach_file it before you finish, so a parent session or the user can apply it instead of redoing the work.",
+          : "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session. If it keeps failing, write your unpushed commits to a patch (git format-patch --stdout <base>..HEAD > work.patch) and attach_file it before you finish, so a parent session or the user can apply it instead of redoing the work. format-patch leaves out merge commits, so when your commits include one, attach a bundle instead (git bundle create work.bundle <base>..HEAD).",
       inputSchema: {
         ...openPullRequestInputSchema,
         baseBranch: openPullRequestInputSchema.baseBranch.describe(grant.handoffOnly
@@ -197,7 +198,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         }
         // Only grants issued before repository scoping omitted this field.
         const scope = grant.handoffOnly ? "handoff-only" : grant.repositories ?? "legacy"
-        const result = await sessions.openPullRequestFromRun(run, parsed.data, scope)
+        const result = await sessions.git.pullRequests.openFromRun(run, parsed.data, scope)
         if ("code" in result) {
           span.setAttribute("moyai.pull_request.failure_reason", result.code)
           span.setAttribute("moyai.pull_request.error_class", "CredentialHandoffRequired")
@@ -245,7 +246,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
 
     // Available only to bot chats with sub-task delegation configured.
     if (run.initiatorUserId === parent.userId && parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {
-      const bot = await store.getBot(parent.botId)
+      const bot = await botStore(store).getBot(parent.botId)
       // Only the bot's owner may change what the bot remembers, and only on turns
       // the owner authored: wake turns carry untrusted event text.
       if (bot?.enabled && bot.ownerId === parent.userId && !run.operationKey.startsWith(wakePrefix)) {
@@ -261,12 +262,12 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
             // Compare-and-swap on the saved text: a concurrent save from Edit bot
             // or bot setup must not be silently overwritten by an older merge.
             const result = await store.withTaskLock(bot.id, null, async tx => {
-              const existing = await tx.getBot(bot.id)
+              const existing = await botStore(tx).getBot(bot.id)
               if (!existing?.enabled || existing.ownerId !== parent.userId) return null
               const saved = existing.systemPrompt.trim()
               if (saved !== replaces.trim()) return { conflict: saved }
               const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
-              return tx.upsertBot(BotSchema.parse(applyEdit(existing, { systemPrompt: instructions, ...(description && { description }) }, true, updatedAt)))
+              return botStore(tx).upsertBot(BotSchema.parse(applyEdit(existing, { systemPrompt: instructions, ...(description && { description }) }, true, updatedAt)))
             })
             if (!result) return { isError: true, content: [{ type: "text", text: "This bot is unavailable." }] }
             if ("conflict" in result) {

@@ -3,8 +3,9 @@ import { z } from "zod"
 import type { Store } from "../db/store.js"
 import type { DelegatedGatewayLogin } from "./login.js"
 import type { GatewaySettings } from "./settings.js"
-import { isDirectProvider } from "./identity.js"
+import { isDirectProvider } from "@moyai/core"
 import { AccountError } from "../auth/accounts.js"
+import { botStore } from "../plugins/bots/store.js"
 
 type Connection = NonNullable<Awaited<ReturnType<GatewaySettings["current"]>>>
 type Registry = {
@@ -72,7 +73,7 @@ export class BotKnowledge {
       return data
     }
     const key = registryKey(connection)
-    const bots = await this.store.listBots()
+    const bots = await botStore(this.store).listBots()
     if (!bots.some(bot => bot.enabled) && !await this.store.getGatewayGrant(key)) return
     const status = await send("/memory/settings")
     if (!z.object({ enabled: z.literal(true) }).safeParse(status).success) return
@@ -92,7 +93,7 @@ export class BotKnowledge {
       const registry = this.login.open<Registry>(key, previous)
       if (!registry) throw unavailable()
       const { agents, reader } = registry
-      const current = await tx.listBots()
+      const current = await botStore(tx).listBots()
       const active = current.filter(bot => bot.enabled)
       const changed = current.filter(bot => agents[bot.id]?.name !== bot.name && (bot.enabled || agents[bot.id]))
       const removed = Object.keys(agents).filter(id => !current.some(bot => bot.id === id))

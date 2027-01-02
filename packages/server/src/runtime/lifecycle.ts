@@ -2,13 +2,13 @@ import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:cryp
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
 import type { ChatSurfaceId } from "../agentchat/types.js"
+import { chatSurface } from "../agentchat/surfaces.js"
 import { context, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import { adminMcpSession } from "../credentials/gateway.js"
 import { CredentialBroker } from "../credentials/broker.js"
-import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
-import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
+import { delegatedAutomationCreator, githubPrincipal, runPrincipal } from "../credentials/grants.js"
 import {
   CHECKPOINT_ARCHIVE_DEADLINE_EXCEEDED,
   CHECKPOINT_UPLOAD_MARGIN_MS,
@@ -23,7 +23,6 @@ import {
   RunnerStreamEventSchema,
   RunnerGitCheckoutMismatch,
   RunnerGitPushConflictReason,
-  RunnerGitRebaseResult,
   type Blueprint,
   type Bot,
   type HarnessEntry,
@@ -32,7 +31,6 @@ import {
   type RunnerStreamEvent,
   type Run,
   type Session,
-  type OpenSessionPullRequest,
   SESSION_GIT_PATCH_LIMITS,
   canUseSessionGit,
   SESSION_GIT_TIMEOUTS,
@@ -59,7 +57,7 @@ import {
   workspacePreparationPayload,
   type Mention,
   type WorkloadIdentityDenial,
-  NATIVE_DEFAULT_MODEL, currentOutcome, missingOutcomePrompt, outcomePrompt, primaryMetric, sharedCountPrompt,
+  NATIVE_DEFAULT_MODEL, missingOutcomePrompt, outcomePrompt, sharedCountPrompt,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import { gatewayDefaultModel, localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
@@ -80,10 +78,12 @@ import { GitHubAccess, GitHubAccessError, GitHubToolGuidanceError, localHandoffI
 import { findDirectoryUser } from "../auth/accounts.js"
 import { proxyTeamId } from "../auth/auth.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
-import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
-import { slackContinuation } from "../slack/turn-watch.js"
+import { SecretBox, workspaceDirection, workspaceInputs, type AuthoredMessage } from "../workspace/messages.js"
+import { workspaceReply } from "../workspace/reply.js"
+import type { TurnActor, WorkspaceTools } from "../workspace/tools.js"
+import { chatContinuation } from "../agentchat/surfaces.js"
 import { SessionWakes, ownerTools, sessionKeepsAccess, wakeKeepsAccess, type SessionWake } from "./session-wakes.js"
-import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
+import { GoalManager, liveGoals } from "./goals.js"
 import { configuredProviders } from "../git-providers/index.js"
 import { GitRouter } from "../git-providers/router.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
@@ -92,15 +92,17 @@ import { canUseBot } from "./bot-access.js"
 import { knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt, knowledgeUnavailablePrompt } from "../routes/knowledge.js"
 import { readKnowledgeSkips, responsePreferencePrompt } from "../response-preferences.js"
 import { learnsFromTurn, voicePrompt } from "./voice.js"
-import { BotPolicy } from "./bot-policy.js"
+import { BotPolicy, botStore } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
+import { afterTurn, beforeTurn, steeringAllowed, type TurnHooks } from "./turn-hooks.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import {
   assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses, readHarnessPolicy,
   readYoloAllowed, YoloDisabledError, type HarnessSubject,
 } from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
+import { currentBotOutcome } from "./outcomes.js"
 
 interface NewSession extends HarnessSubject {
   title?: string
@@ -123,12 +125,6 @@ interface NewSession extends HarnessSubject {
   acting?: boolean
   permissionMode?: Session["permissionMode"]
   conversation?: { key: string; loginRevision?: string; openingMessageId?: string }
-}
-
-export interface AuthoredMessage {
-  text: string
-  source: Record<string, string>
-  files?: { id: string; name?: string }[]
 }
 
 /** Shared sessions in one sidebar. Each one costs an access check. */
@@ -186,8 +182,6 @@ type RunFinalization = [
     inAttempt?: boolean
   },
 ]
-
-type PullRequestScope = string[] | "legacy" | "handoff-only"
 
 interface Recovery {
   workerId: string
@@ -356,7 +350,7 @@ function checkpointSkipReason(error: unknown): string | undefined {
 
 const transcriptKinds: readonly SessionEventKind[] = [
   "generated_image", "shared_file", "gateway_artifact",
-  "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "tool_call", "tool_result",
+  "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "talk_turn", "tool_call", "tool_result",
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
 const handoffKinds: readonly SessionEventKind[] = [
@@ -501,7 +495,7 @@ interface EventWatchState {
 interface SessionListWatcher {
   closed: boolean
   lastSentJson: string | null
-  receive: (sessions: Session[]) => void
+  receive: (sessions: Session[], rest: string) => void
   onError: (error: unknown) => void
 }
 
@@ -539,8 +533,10 @@ export class SessionOrchestrator {
   readonly pullRequestEvents: PullRequestEvents
   /** Repository-keyed git provider calls (GitHub, plus any other configured provider). */
   readonly git: GitRouter
-  /** Set by the Slack integration to mark merged PRs in their session's thread. */
+  /** Set by a chat surface to mark merged PRs in their session's conversation. */
   onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
+  /** Runs before("turn") and after("turn") hooks. Unset, turns behave as if no hook exists. */
+  turnHooks?: TurnHooks
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
   readonly goals: GoalManager
@@ -564,7 +560,16 @@ export class SessionOrchestrator {
       throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
     }
     this.box = new SecretBox(config.sessionSecret)
-    this.git = new GitRouter(github, configuredProviders(config, store))
+    this.git = new GitRouter(github, configuredProviders(config, store), {
+      store,
+      credentials: () => this.credentials.github,
+      gitStatus: (session, path) => this.gitStatus(session, path),
+      gitRequest: (session, path, init, onPushConflict) => this.gitRequest(session, path, init, onPushConflict),
+      trackPullRequest: (session, input, url) => this.pullRequestEvents.trackPullRequest(session, input, url),
+      emitEvent: (sessionId, runId, kind, payload) => this.emitEvent(sessionId, runId, kind, payload),
+      notifyCredentialHandoff: (session, original, message) => this.notifyCredentialHandoff?.(session, original, message),
+      busy: () => new SessionBusy(),
+    })
     this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools, this.git.registry)
     this.wakes = new SessionWakes(store, this.git, (tx, session, wake) => this.enqueueWake(tx, session, wake))
     this.goals = new GoalManager(store, { onChange: userId => this.sessionWatches.get(userId)?.wake() })
@@ -675,7 +680,7 @@ export class SessionOrchestrator {
   // same user share one watcher and one DB read per notification burst.
   watchSessions(
     userId: string,
-    receive: (sessions: Session[]) => void,
+    receive: (sessions: Session[], rest: string) => void,
     onError: (error: unknown) => void,
   ): () => void {
     const state = this.getSessionWatch(userId)
@@ -782,18 +787,19 @@ export class SessionOrchestrator {
         // Sessions this person joined wake the client too. Its request checks access before listing them.
         const joined = await this.store.participatedSessions(state.userId, PARTICIPATED_LIMIT)
         const joinedIds = new Set(joined.map(session => session.id))
-        const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
+        const goals = (await liveGoals(this.store))
           .filter(goal => goal.userId === state.userId || joinedIds.has(goal.sessionId))
           .map(goal => [goal.sessionId, goal.updatedAt])
         // A timer that is set, moved or cancelled changes what the list says about a quiet session.
         // The list keeps streaming if they cannot be read.
         const wakes = (await Promise.resolve().then(() => this.store.sessionWakes({ userId: state.userId })).catch(() => []))
           .map(wake => [wake.id, wake.dueAt])
-        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals,
-          joined.map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt]), wakes])
+        const joinedRows = joined.map(({ id, title, status, pinned, updatedAt, pullRequests }) => [id, title, status, pinned, updatedAt, pullRequests])
+        const rest = JSON.stringify([await this.store.listFolders(state.userId), goals, joinedRows, wakes])
+        const json = JSON.stringify(sessions) + rest
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
-          this.deliverSessionsToWatcher(state, watcher, sessions, json)
+          this.deliverSessionsToWatcher(state, watcher, sessions, json, rest)
         }
       }
     } catch (error) {
@@ -813,11 +819,10 @@ export class SessionOrchestrator {
   private deliverSessionsToWatcher(
     state: SessionListWatchState,
     watcher: SessionListWatcher,
-    sessions: Session[],
-    json: string,
+    sessions: Session[], json: string, rest: string,
   ): void {
     try {
-      watcher.receive(sessions)
+      watcher.receive(sessions, rest)
       watcher.lastSentJson = json
     } catch (error) {
       this.failSessionWatcher(state, watcher, error)
@@ -1033,7 +1038,7 @@ export class SessionOrchestrator {
     }
   }
 
-  private async emitEvent(
+  async emitEvent(
     sessionId: string,
     runId: string | null,
     kind: SessionEventKind,
@@ -1083,7 +1088,7 @@ export class SessionOrchestrator {
         } else if (params.isBotChat && params.botId) {
           const botId = params.botId
           session = await this.store.withTaskLock(botId, null, async tx => {
-            const bot = await tx.getBot(botId)
+            const bot = await botStore(tx).getBot(botId)
             if (!bot || !await canUseBot(tx, bot, params.userId, effectiveTeamId)) throw taskError(404, "Bot not found")
             if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
             // Checked under the lock that turning incognito on also takes. The kept chat can be incognito from an earlier setting.
@@ -1128,7 +1133,7 @@ export class SessionOrchestrator {
       params = { ...params, permissionMode: "ask" }
     }
     // Whatever an incognito chat or bot starts is incognito too, unless the caller already settled it.
-    if (parent?.incognito || (params.botId && (await store.getBot(params.botId))?.incognito)) {
+    if (parent?.incognito || (params.botId && (await botStore(store).getBot(params.botId))?.incognito)) {
       if (params.acting) throw taskError(404, "Session not found")
       params = { ...params, incognito: params.incognito ?? true }
     }
@@ -1187,7 +1192,7 @@ export class SessionOrchestrator {
   // first message goes through startTask under the same bot lock as immediate work.
   async prepareBotChild(parent: Session, bot: Bot, child: NonNullable<TaskRequest["child"]>, operationKey?: string) {
     return this.store.withTaskLock(bot.id, null, async tx => {
-      const current = await tx.getBot(bot.id)
+      const current = await botStore(tx).getBot(bot.id)
       if (current?.ownerId !== parent.userId) throw taskError(404, "Bot not found")
       if (!current?.enabled || !current.maxChildSessions || parent.botId !== bot.id) {
         throw taskError(409, "This bot cannot start background tasks.")
@@ -1390,7 +1395,7 @@ export class SessionOrchestrator {
     await assertHarnessEnabled(store, session.harnessId, this.harnessSubject(session), this.config)
     let modelId = params.modelId ?? session.modelId
     if (session.isBotChat && session.botId) {
-      const bot = await store.getBot(session.botId)
+      const bot = await botStore(store).getBot(session.botId)
       if (!bot || !await canUseBot(store, bot, session.userId, session.teamId)) throw taskError(404, "Bot not found")
       if (!bot?.enabled) throw taskError(409, "This bot is unavailable.")
       // A resumed native conversation stays with the harness that created it.
@@ -1493,7 +1498,7 @@ export class SessionOrchestrator {
     if (session?.taskKey && session.parentSessionId && session.botId && !session.automationId) {
       let initial = await this.store.findRunByOperationKey(session.id, session.taskKey)
       if (!initial) {
-        const bot = await this.store.getBot(session.botId)
+        const bot = await botStore(this.store).getBot(session.botId)
         if (!bot?.enabled) throw taskError(409, "Bot unavailable.")
         const { ownerDelegation, ...turn } = params
         const result = await this.startTask({
@@ -1519,7 +1524,7 @@ export class SessionOrchestrator {
     let queuedLoginRevision: string | undefined
     const principal = params.initiator ? params.initiator.userId : params.userId
     if (this.durable && this.gateway.login && params.interactive && principal) {
-      if (params.message?.source.kind !== "slack") {
+      if (!chatSurface(params.message?.source)?.senderLogin) {
         const { revision, queuedRevision } = await this.gateway.login.account(principal, params.loginRevision, "queue")
         params = { ...params, loginRevision: params.loginRevision ?? revision }
         queuedLoginRevision = queuedRevision
@@ -1597,11 +1602,11 @@ export class SessionOrchestrator {
         // A running run with no trace was claimed pre-execution and never
         // started, so its pickup is still the execution start.
         await tx.updateRun(run.id, { status: "running", ...((run.status === "queued" || !run.traceId) && { executingAt: new Date().toISOString() }) })
-        // A message queued behind another turn cleared needsYou when it was sent, but that turn may have set it again.
+        // A message queued behind another turn cleared needsYou and nextSteps when it was sent, but that turn may have set them again.
         const answered = run.status === "queued" && (await tx.turnStart(session.id, run.id))?.userAuthored === true
         await tx.updateSession(session.id, {
           status: session.sandboxId ? "running" : "allocating",
-          ...(answered && { needsYou: null }),
+          ...(answered && { needsYou: null, nextSteps: null }),
           ...(session.status === "checkpointing" && { checkpointStartedAt: null }),
         })
         if (run.status === "queued") await this.record(tx, session.id, run.id, "status", { status: "running" })
@@ -1811,7 +1816,7 @@ export class SessionOrchestrator {
   }
 
   async steerTurn(input: Direction) {
-    return steer(this.store, this.box, input, async (session, runId) => {
+    return steer(this.store, this.box, { ...input, turnHooks: this.turnHooks }, async (session, runId) => {
       const key = this.steeringKey(session, runId)
       if (!key) return
       const { endpoint, headers } = await this.runner(session)
@@ -1839,7 +1844,7 @@ export class SessionOrchestrator {
     if (effort !== (turn.run.reasoningEffort ?? null) || effort !== (session.reasoningEffort ?? null)) return
     const outcome = await steer(
       this.store, this.box,
-      { ...params, initiatorUserId: params.userId, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id },
+      { ...params, initiatorUserId: params.userId, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id, turnHooks: this.turnHooks },
       async (session, runId) => {
         const key = this.steeringKey(session, runId)
         if (!key) return
@@ -1897,81 +1902,6 @@ export class SessionOrchestrator {
     }
     throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status,
       response.status === 401 ? "runner_unauthorized" : undefined)
-  }
-
-  private async pushSessionBranch(
-    session: Session,
-    input: OpenSessionPullRequest,
-    options: { run?: Run; mode?: "linked-user" | "user-or-app"; allowRebase?: boolean; assertActive?: () => Promise<void>; span?: ReturnType<typeof trace.getActiveSpan> } = {},
-  ): Promise<string> {
-    const maxRebaseRetries = options.allowRebase === false ? 0 : 2
-    let commit = input.commit
-    for (let attempt = 0; attempt <= maxRebaseRetries; attempt++) {
-      await options.assertActive?.()
-      const current = await this.store.getSession(session.id)
-      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
-        if (!options.run) throw new SessionBusy()
-        throw new GitHubAccessError("Session workspace changed before push. Try again.", 409, "workspace_changed_before_push")
-      }
-      if (!options.run && !canUseSessionGit(current.status)) throw new SessionBusy()
-      let conflictReason: RunnerGitPushConflictReason | undefined
-      let pushError: unknown
-      try {
-        await this.gitRequest(session, "/git/push", {
-          method: "POST",
-          body: JSON.stringify({
-            sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-            repository: input.repository, branch: input.branch, commit,
-            relay: await this.credentials.github.gitPushRelay(session, { ...input, commit }, options.run, options.mode),
-            readCapability: (await this.credentials.github.gitReadRelay(session, input.repository, options.run)).capability,
-            ...(options.run ? { runId: options.run.id } : {}),
-          }),
-        }, (reason, mismatch) => {
-          conflictReason = reason
-          if (mismatch) options.span?.setAttribute("moyai.pull_request.checkout_mismatch", mismatch)
-        })
-        return commit
-      } catch (error) {
-        if (conflictReason !== "non_fast_forward" || attempt >= maxRebaseRetries) {
-          if (conflictReason) options.span?.setAttribute("moyai.pull_request.push_reason", conflictReason)
-          throw error
-        }
-        pushError = error
-      }
-      await options.assertActive?.()
-      const beforeRebase = await this.store.getSession(session.id)
-      if (!beforeRebase || beforeRebase.sandboxId !== session.sandboxId || beforeRebase.writerEpoch !== session.writerEpoch) {
-        if (!options.run) throw new SessionBusy()
-        throw new GitHubAccessError("Session workspace changed before rebase. Try again.", 409, "workspace_changed_before_push")
-      }
-      if (!options.run && !canUseSessionGit(beforeRebase.status)) throw new SessionBusy()
-      let rebased: unknown
-      try {
-        rebased = await this.gitRequest(session, "/git/rebase", {
-          method: "POST",
-          body: JSON.stringify({
-            sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-            repository: input.repository, branch: input.branch, commit,
-            relay: await this.credentials.github.gitReadRelay(session, input.repository, options.run),
-            ...(options.run ? { runId: options.run.id } : {}),
-          }),
-        }, reason => { options.span?.setAttribute("moyai.pull_request.push_reason", reason) })
-      } catch (rebaseError) {
-        // Older runners without /git/rebase return 404 with no repository error; preserve the original non-fast-forward conflict.
-        if (rebaseError instanceof GitHubAccessError && rebaseError.statusCode === 404 && !rebaseError.message.includes("repository")) {
-          options.span?.setAttribute("moyai.pull_request.push_reason", "non_fast_forward")
-          throw pushError
-        }
-        throw rebaseError
-      }
-      const parsed = RunnerGitRebaseResult.safeParse(rebased)
-      if (!parsed.success) {
-        throw new GitHubAccessError("The session workspace returned an invalid rebase response.", 502, "invalid_rebase_response")
-      }
-      commit = parsed.data.commit
-      options.span?.setAttribute("moyai.pull_request.rebased", true)
-    }
-    return commit
   }
 
   async gitStatus(session: Session, path?: string): Promise<SessionGitStatus> {
@@ -2097,83 +2027,7 @@ export class SessionOrchestrator {
     } catch { /* The runner is unreachable or the client left. */ }
   }
 
-  async openPullRequest(session: Session, input: OpenSessionPullRequest) {
-    const { repositories } = await this.gitStatus(session, input.path)
-    const repo = repositories.find(item => item.path === input.path)
-    if (!repo || repo.repository !== input.repository || repo.branch !== input.branch || repo.lastCommit?.id !== input.commit) {
-      throw new GitHubAccessError("The checkout changed or is not active. Refresh its Git status and try again.", 409)
-    }
-    let pushedCommit = input.commit
-    const opened = await this.git.openSessionPullRequest(session.userId, input, async () => {
-      pushedCommit = await this.pushSessionBranch(session, input)
-    })
-    await this.pullRequestEvents.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})
-    return opened
-  }
-
-  /**
-   * Agent-initiated PR path: called from the open_pull_request MCP tool during an active run.
-   * Does not require idle/failed session status — the agent IS the running turn.
-   * Fences: sandbox and writer epoch must match the run's binding; session must have an active sandbox.
-   */
-  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest & { asOriginalRequester?: false }): Promise<{ url: string }>
-  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest, scope?: PullRequestScope): Promise<{ url: string } | { code: "credential_handoff_required"; actionId: string }>
-  async openPullRequestFromRun(run: Run, input: OpenSessionPullRequest, scope?: PullRequestScope) {
-    const span = trace.getActiveSpan()
-    span?.setAttribute("moyai.pull_request.stage", "prepare")
-    const session = await this.store.getSession(run.sessionId)
-    if (!session || !session.sandboxId || !session.sandboxEndpoint) {
-      throw new GitHubAccessError("Session workspace is not active.", 409, "workspace_inactive")
-    }
-    if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
-      throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409, "workspace_changed")
-    }
-    if (!run.initiatorUserId || run.initiatorSource === "delegation" || (run.initiatorSource === "automation" && !await githubPrincipal(this.store, run))) throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403, "automation_initiator")
-    const binding = { runId: run.id, sessionId: session.id, userId: run.initiatorUserId,
-      writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires: Date.parse(run.startedAt) + RUN_CREDENTIAL_TTL_MS, renews: true as const }
-    const assertActive = async () => {
-      if (!await activeCredentialGrant(this.store, binding)) throw new GitHubAccessError("This turn is no longer active.", 403, "turn_inactive")
-    }
-    await assertActive()
-    if (Array.isArray(scope) && !scope.some(repo => repo.toLowerCase() === input.repository.toLowerCase())) {
-      throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403, "repo_outside_grant")
-    }
-    if (scope === "legacy" && input.handoffId) throw new GitHubToolGuidanceError("Start a fresh turn to approve a repository-scoped handoff.", 403, "legacy_handoff_grant")
-    if (input.asOriginalRequester && !input.handoffId) {
-      const original = await this.credentials.github.originalRequester(session.id)
-      if (!original?.initiatorUserId) throw new GitHubAccessError("The original requester could not be verified.", 403, "original_requester_unverified")
-      if (original.initiatorUserId !== run.initiatorUserId) {
-        if (scope === "legacy") throw new GitHubToolGuidanceError("Start a fresh turn to request a repository-scoped handoff.", 403, "legacy_handoff_grant")
-        if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422, "handoff_missing_base_branch")
-        const action = await this.credentials.github.requestPullRequestHandoff(run, original, input)
-        if (!action.pending) throw new GitHubAccessError("This handoff is invalid or already used.", 403, "handoff_invalid")
-        const message = `To approve opening the pull request for ${input.repository} (${input.branch} → ${input.baseBranch}, ${input.commit}), the original requester must send a fresh message: approve pr ${action.id}`
-        if (action.created) {
-          await this.emitEvent(session.id, run.id, "status", { code: "credential_handoff_required", message })
-        }
-        await this.notifyCredentialHandoff?.(session, original, message).catch(() => {})
-        return { code: "credential_handoff_required" as const, actionId: action.id }
-      }
-    }
-    if (scope === "handoff-only") throw new GitHubToolGuidanceError("This turn can only request a handoff to the original requester. Retry with asOriginalRequester: true and an explicit baseBranch.", 403, "handoff_only_turn")
-    const approvedHandoff = Boolean(input.handoffId)
-    if (input.handoffId) {
-      const consumed = await this.credentials.github.consumePullRequest(run, input.handoffId, input)
-      if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403, "handoff_invalid")
-      input = consumed
-    }
-    const mode = scope === "legacy" ? "linked-user" : "user-or-app"
-    let pushedCommit = input.commit
-    const opened = await this.credentials.github.openPullRequest(run, { ...input, updateExisting: true }, async () => {
-      await assertActive()
-      span?.setAttribute("moyai.pull_request.stage", "push")
-      pushedCommit = await this.pushSessionBranch(session, input, { run, mode, allowRebase: !approvedHandoff, assertActive, span })
-      span?.setAttribute("moyai.pull_request.stage", "publish")
-    }, assertActive, mode)
-    if (run.initiatorUserId === session.userId) await this.pullRequestEvents.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})
-    return opened
-  }
-
+  /** Set by the Slack integration to tell the original requester a pull request needs their approval. */
   notifyCredentialHandoff?: (session: Session, original: Run, message: string) => Promise<void>
 
   private async assertTurnOwnership(
@@ -2317,16 +2171,12 @@ export class SessionOrchestrator {
 
   /** What a bot's turn is told about its outcome. Only its owner is asked to help choose one. */
   private async botOutcomePrompt(session: Session, run: Run, ownerChat: boolean) {
-    const bot = session.botId ? await this.store.getBot(session.botId) : null
+    const bot = session.botId ? await botStore(this.store).getBot(session.botId) : null
     if (!bot?.enabled) return
-    const outcomes = (await this.store.listOutcomes(bot.ownerId)).filter(outcome => outcome.botId === bot.id)
-    const outcome = currentOutcome(outcomes)
-    if (outcome) {
-      const metric = primaryMetric(await this.store.getOutcomeData(outcome.id) ?? { metrics: [], dashboards: [] })
-      return bot.ownerId === session.userId ? outcomePrompt(outcome, metric) : sharedCountPrompt(metric)
-    }
+    const { any, outcome, metric } = await currentBotOutcome(this.store, bot)
+    if (outcome) return bot.ownerId === session.userId ? outcomePrompt(outcome, metric) : sharedCountPrompt(metric)
     // A paused or finished outcome was the owner's choice, so don't ask again.
-    return !outcomes.length && ownerChat && session.isBotChat
+    return !any && ownerChat && session.isBotChat
       && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
       ? missingOutcomePrompt : undefined
   }
@@ -2343,9 +2193,8 @@ export class SessionOrchestrator {
     return this.runtime().blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
   }
 
-  // Early tool-first progress belongs to turns a person is watching: the web
-  // composer, or a chat conversation that streams messages (Slack and other
-  // agentchat DMs and threads). Wakes and task follow-ups stay silent.
+  // Early tool-first progress belongs to turns a person is watching: the web composer, or a chat
+  // conversation that streams messages (agentchat DMs and threads). Wakes and task follow-ups stay silent.
   private turnProgressDeadline(run: Run, reply: { streamMessages?: boolean } | undefined) {
     return (run.initiatorSource === "web" || reply?.streamMessages)
       && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
@@ -2369,6 +2218,7 @@ export class SessionOrchestrator {
     const nativeEnv = usesExistingHarness(this.config, run.harnessId) ? this.localHarnessEnv : undefined
     if (nativeEnv) for (const [key, value] of Object.entries(nativeEnv)) if (/KEY|TOKEN|SECRET|PASSWORD/.test(key)) secrets.push(value)
     const userId = await runPrincipal(this.store, run)
+    const hooked = await beforeTurn(this.turnHooks, run)
     const { teamId, interactive } = actor
     const { history, mentions, before, source, uploads, delegateMcp, agentStarted } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
@@ -2396,9 +2246,8 @@ export class SessionOrchestrator {
     // the same connector access as the session that spawned them.
     const inheritedMcp = !taskMcp && !allowTools && delegateMcp
       && !session.taskKey && !!session.parentSessionId && !session.botId
-    const slackSource = source as { kind?: string; connectorId?: string } | undefined
-    const connectorId = run.initiatorSource === "connector" && !interactive && !session.botId && slackSource?.kind === "slack"
-      && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
+    const connectorId = run.initiatorSource === "connector" && !interactive && !session.botId && chatSurface(source)?.connectorWakes
+      && run.operationKey.startsWith(wakePrefix) ? (source as { connectorId?: string }).connectorId : undefined
     // Whose memory and preferences shape this turn. Agent-started turns have no human sender.
     const personalSender = agentStarted || session.unpersonalized ? null : userId
     const steeringKey = (source && !session.botId) || allowTools ? this.steeringKey(session, run.id) : undefined
@@ -2410,7 +2259,7 @@ export class SessionOrchestrator {
     const [workspace, granted, handoff, knowledgeLookup, preferences, memories] = await Promise.all([
       withPreSubmitSpan("build_request.slack_auth", () =>
         withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () =>
-          session.unpersonalized ? undefined : this.credentials.slack.forTurn(session, run, actor, source))),
+          session.unpersonalized ? undefined : this.credentials.forTurn(session, run, actor, source, secrets))),
       withPreSubmitSpan("build_request.gateway_access", () =>
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
@@ -2420,7 +2269,7 @@ export class SessionOrchestrator {
           connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : inheritedMcp || delegatedAutomation ? "inherited" : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
-        this.buildHarnessHandoff(session, run, before)),
+        this.buildHarnessHandoff(session, hooked.run, before)),
       !session.unpersonalized && (interactive || taskMcp || (policy && userId)) && (policy || !session.botId)
         ? withPreSubmitSpan("build_request.knowledge_access", () =>
           knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined))
@@ -2457,7 +2306,6 @@ export class SessionOrchestrator {
       userId: userId ?? "moyai-system", teamId: this.gateway.login ? access.teamId : teamId,
       sessionId, runId: run.id, harnessId: harness.id, traceparent, tracestate: currentTracestate(),
     })
-    if (workspace?.slackToken) secrets.push(workspace.slackToken)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
     // OAuth changes the tool catalog even when the adapter still sees the same "litellm" server.
     const scope = connectorId ? { connectorId, runId: run.id } : manual
@@ -2473,7 +2321,7 @@ export class SessionOrchestrator {
       ? (tools.length <= 2048 ? `The bot's current LiteLLM MCP tools are ${tools}. ` : "")
         + "For connector requests, look up the selected tool with ToolSearch when available."
       : undefined
-    const reply = this.credentials.slack.reply(source)
+    const reply = workspaceReply(source)
     const progressDeadline = this.turnProgressDeadline(run, reply)
     const connectorHint = [selection, discovery, reply?.instructions, workspace?.instructions].filter(Boolean).join("\n\n")
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
@@ -2603,7 +2451,7 @@ export class SessionOrchestrator {
         revision: access.gatewayMcpToken ? access.gatewayRevision : undefined,
       }) : undefined
     if (orchestration) secrets.push(orchestration.token)
-    const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
+    const peerAcp = userId && steeringAllowed(this.turnHooks) ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.allowsTestServices ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
@@ -2674,7 +2522,7 @@ export class SessionOrchestrator {
           ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them. Include a one-line description of the job whenever it changes. When they ask for something on a schedule, use create_automation, not schedule_task, so it shows on their Automations page."
           : undefined,
         await this.botOutcomePrompt(session, run, policy?.isPrivateChat === true && userId === session.userId),
-        accessHint, cloudAccessHint, handoffHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
+        accessHint, cloudAccessHint, handoffHint, pendingHint, connectorHint, session.workspaceRestartNotice, hooked.instructions, handoff.prompt,
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, harnessSettings: await harnessSettingsFor(this.store, harness.id),
@@ -2702,7 +2550,7 @@ export class SessionOrchestrator {
         ...nativeEnv,
       },
     })
-    return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: Object.keys(bundle.credentials.personalSecrets).length > 0 }
+    return { body, admissionScope, restoreUrl, progressDeadline, hasPersonalSecrets: bundle.hasPersonalSecrets }
   }
 
   // Secret-backed QA test services reach only turn requests of enabled,
@@ -2770,8 +2618,7 @@ export class SessionOrchestrator {
         span.end()
       }
     }
-    if (store instanceof PostgresStore) store.afterCommit(record)
-    else record()
+    store.afterCommit(record)
   }
 
   private async finishRun(store: Store, ...[run, status, text, {
@@ -2780,15 +2627,11 @@ export class SessionOrchestrator {
     const { sessionId } = run
     const failed = status === "failed"
     const adapter = failed ? acpSetupTimeoutAdapter(text) : undefined
-    if (adapter) {
-      // Count only a finalization that commits, so a rolled-back and retried run is counted once.
-      const record = () => {
-        getMoyaiMetrics().acpSetupTimeouts.add(1, { harness: run.harnessId, adapter })
-        console.warn(`ACP adapter setup timed out: sessionId=${sessionId} runId=${run.id} harness=${run.harnessId} adapter=${adapter}`)
-      }
-      if (store instanceof PostgresStore) store.afterCommit(record)
-      else record()
-    }
+    // Count only a finalization that commits, so a rolled-back and retried run is counted once.
+    if (adapter) store.afterCommit(() => {
+      getMoyaiMetrics().acpSetupTimeouts.add(1, { harness: run.harnessId, adapter })
+      console.warn(`ACP adapter setup timed out: sessionId=${sessionId} runId=${run.id} harness=${run.harnessId} adapter=${adapter}`)
+    })
     const terminal = status === "completed"
       ? await store.appendEvent(sessionId, run.id, "assistant_message", {
         text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
@@ -2833,6 +2676,8 @@ export class SessionOrchestrator {
     // e.g. an ACP setup timeout surfaced through a runner error event.
     const classified = failed ? classifyTerminalFailure(text) : undefined
     this.recordRunOutcome(store, run, status, failed ? (classified !== "unknown" ? classified : failureReason) : undefined, inAttempt)
+    this.credentials.turnEnded(store, run)
+    afterTurn(this.turnHooks, store, run, status, text)
     return queued
   }
 
@@ -2916,7 +2761,7 @@ export class SessionOrchestrator {
       const settled = (text: string) => text.replace(/&#?\w*$/, "")
       const secrets = recovery?.submitted ? await this.credentials.submittedSecrets(run) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
-      let hasPersonalSecrets = false
+      let hasPersonalSecrets = this.credentials.holdsSealed(run)
       let progressDeadline: number | undefined
       // A resumed turn cannot tell whether the original request carried personal
       // secrets, so it assumes so whenever the principal has any.
@@ -3172,7 +3017,7 @@ export class SessionOrchestrator {
           // dropped secret-bearing deltas, so replayed ones are recorded.
           resumedWithSecrets = secrets.length > 0
           const prompt = await this.store.turnStart(sessionId, run.id)
-          progressDeadline = this.turnProgressDeadline(run, this.credentials.slack.reply(prompt?.source ?? undefined))
+          progressDeadline = this.turnProgressDeadline(run, workspaceReply(prompt?.source ?? undefined))
         }
         return { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody }
       }
@@ -4210,9 +4055,13 @@ export class SessionOrchestrator {
   }
 
   private async enqueueWake(tx: Store, session: Session, wake: SessionWake) {
+    if (wake.goalId) {
+      const timeBox = await this.goals.timeBox(tx, session.id)
+      if (timeBox) wake = { ...wake, prompt: `${wake.prompt}\n\n${timeBox}` }
+    }
     const personal = await this.keepsOwnerAccess(tx, session)
     const scheduled = await wakeKeepsAccess(tx, session, wake)
-    const continuation = wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, wake.prompt) : undefined
+    const continuation = wake.slack ? await chatContinuation(tx, this.box, session, wake.originRunId, wake.prompt) : undefined
     if (wake.slack && !continuation) return
     if (wake.connectorId) {
       if (!personal || session.botId || !wake.slack || !continuation?.ownerTools ||
@@ -4271,7 +4120,7 @@ export class SessionOrchestrator {
     if (parent.status === "checkpointing" || await store.hasUnfinishedRun(parent.id)) return
     const result = await store.pendingTaskFollowup(parent.id)
     if (!result) return
-    if (parent.isBotChat && parent.botId && !(await store.getBot(parent.botId))?.enabled) return
+    if (parent.isBotChat && parent.botId && !(await botStore(store).getBot(parent.botId))?.enabled) return
     const { operationKey, parentRunId, authorized } = result.followup as { operationKey: string; parentRunId?: string; authorized?: boolean }
     // The owner asked for this work in their own turn, so the result resumes it
     // with that turn's access, like a timer they set there. The result text is
@@ -4283,7 +4132,7 @@ export class SessionOrchestrator {
     const owned = origin?.sessionId === parent.id && origin.initiatorUserId === parent.userId
     // An authorized Slack result also replays the owner's own request from that
     // turn, as a timer wake does, so the recipients they chose there still apply.
-    const continuation = await slackContinuation(store, this.box, parent, parentRunId,
+    const continuation = await chatContinuation(store, this.box, parent, parentRunId,
       owned && origin.initiatorSource === "slack" ? "Continue after the delegated task result." : undefined)
     const source = owned
       ? origin.initiatorSource === "web" && !continuation ? "web" as const
@@ -4460,7 +4309,7 @@ export class SessionOrchestrator {
       if (current.userId !== params.userId || current.botId !== source.botId) throw taskError(404, "Session not found")
       await assertHarnessEnabled(store, harness.id, this.harnessSubject(current), this.config)
       if (!source.botId) return
-      const bot = await store.getBot(source.botId)
+      const bot = await botStore(store).getBot(source.botId)
       if (!bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
         throw taskError(404, "Bot not found")
       }

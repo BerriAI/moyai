@@ -3,6 +3,7 @@ import type { Automation, Bot, Mention, Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { ChatSurfaceId } from "../agentchat/types.js"
 import { BotPolicy } from "./bot-policy.js"
+import { botStore } from "../plugins/bots/store.js"
 
 export interface TaskRequest {
   uploads?: string[]
@@ -114,7 +115,7 @@ export async function admitTask(store: Store, input: TaskRequest): Promise<TaskA
     if (await store.countTasks({ automationId: current.id }) >= current.maxConcurrency) return "concurrency"
   }
   if (bot) {
-    const current = await store.getBot(bot.id)
+    const current = await botStore(store).getBot(bot.id)
     if (current?.ownerId !== input.userId) throw taskError(404, "Bot not found")
     // Before the version check: pausing changes the bot, and a paused occurrence is a skip, not a failure.
     if (input.scheduled && current?.enabled && current.schedulePaused) return "rejected"

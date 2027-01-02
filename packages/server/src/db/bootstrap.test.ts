@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { it, type TestContext } from "node:test"
 import pg from "pg"
 import { PostgresStore } from "./store.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
@@ -60,6 +61,17 @@ async function assertNoBootstrapDeadlocks(pool: pg.Pool) {
   assert.equal(deadlocks, 0, "PostgreSQL detected a deadlock (40P01) during schema bootstrap")
 }
 
+it("finds one session's approvals without reading every session's", { skip: !databaseUrl }, async t => {
+  const { pool } = await isolatedDatabase(t)
+  await pool.query(`INSERT INTO approvals (id, session_id, run_id, tool_name, summary)
+    SELECT 'approval-' || n, 'sess-' || (n % 500), 'run', 'Bash', 'Run a command' FROM generate_series(1, 5000) n`)
+  await pool.query("ANALYZE approvals")
+  const { rows } = await pool.query<{ "QUERY PLAN": string }>("EXPLAIN SELECT * FROM approvals WHERE session_id = 'sess-7'")
+  const plan = rows.map(row => row["QUERY PLAN"]).join("\n")
+  assert.match(plan, /approvals_session/)
+  assert.doesNotMatch(plan, /Seq Scan/)
+})
+
 it("drops the legacy session feedback table when upgrading", { skip: !databaseUrl }, async t => {
   const { pool, connectionString } = await isolatedDatabase(t)
   assert.equal((await pool.query("SELECT to_regclass('session_feedback') AS legacy")).rows[0].legacy, null)
@@ -86,7 +98,7 @@ it("drops retired tools from outcome check-ins, keeps their owner's edits, and l
     assert.equal(prompts.edited, "You own this outcome.")
     assert.equal(prompts.other, prompt, "only an outcome's own check-in changes")
     await pool.query("INSERT INTO outcomes (id, owner_id, bot_id, statement) VALUES ('o2', 'owner', 'bot', 'Answer')")
-    assert.equal((await upgraded.getOutcome("o2"))?.cronExpression, null)
+    assert.equal((await outcomeStore(upgraded).getOutcome("o2"))?.cronExpression, null)
   } finally {
     await upgraded.close()
   }

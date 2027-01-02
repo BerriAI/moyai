@@ -1,5 +1,6 @@
 import type {
   Approval,
+  GatewayModelCatalogView, GatewayModelInput, GatewayModelsView, GatewayProviderInput,
   RoleInputBody,
   RoleView,
   Automation,
@@ -9,7 +10,7 @@ import type {
   Bot,
   BotChatAccessChange,
   BotReach,
-  WorkspacePerson, SharingGroups,
+  WorkspacePerson, SharingGroups, CatalogScopes,
   BotSlackAccess,
   BotSlackDirectory,
   BotSlackOption,
@@ -63,6 +64,10 @@ import type {
   SessionGitChanges,
   SessionGitStatus,
   SessionWorkspaceFile,
+  UsageAnalyticsDays,
+  UsageAnalyticsFeature,
+  UsageAnalyticsResponse,
+  UsageAnalyticsScope,
   SessionWorkspaceListing,
   SessionEvent,
   SlackProfileLinkPreview,
@@ -87,7 +92,9 @@ import type {
   SkillDraft,
   SkillPage,
   SkillPublication,
+  TalkTurn,
 } from "@moyai/shared"
+import { takeBootRequest } from "./bootRequests"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 /** Providers other than GitHub, which share one settings card and set of routes. */
@@ -116,6 +123,13 @@ export interface ModelItem {
   provider: string
   /** True for LiteLLM auto routers, which pick the underlying model per request. */
   isAutoRouter?: boolean
+}
+
+export interface SpeechSettingsView {
+  talkModel: string | null
+  dictationModel: string | null
+  /** The models used while a field is blank. Null when the gateway lists none. */
+  found: { talk: string | null; dictation: string | null }
 }
 
 export interface TelemetrySettingsView {
@@ -177,11 +191,36 @@ export class ApiError extends Error {
   }
 }
 
+// The checkouts each session last reported. The details card reads them before Files opens, so Files can ask for
+// the changes at once instead of waiting for the list a second time.
+const knownCheckouts = new Map<string, { asked: number; repositories: SessionGitStatus["repositories"] }>()
+let checkoutReads = 0
+
+/** A workspace that is briefly not ready answers 409. One more try a moment later usually finds it ready. */
+async function onceMoreWhenUnready<T>(load: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  try {
+    return await load()
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 409) throw error
+    signal?.throwIfAborted()
+    await new Promise(resolve => setTimeout(resolve, 250))
+    signal?.throwIfAborted()
+    return load()
+  }
+}
+
 // One key per set of attached files, so resending a message never sends them twice.
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  return (await send(path, init)).json() as Promise<T>
+}
+
+/** `conditional` lets a request that names what the caller already holds come back as a 304. */
+async function send(path: string, init?: RequestInit, conditional = false): Promise<Response> {
+  // A read the page already started while this script was downloading is not sent twice.
+  const early = init?.method === undefined && init?.body === undefined ? takeBootRequest(path) : undefined
+  const res = (early && await early) ?? await fetch(path, {
     cache: "no-store",
     ...init,
     headers: {
@@ -189,13 +228,20 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   })
+  if (res.status === 401) heldSessionList = undefined
   if (res.status === 401 && !signingOut) window.dispatchEvent(new Event("moyai-session-ended"))
-  if (!res.ok) {
+  if (!res.ok && !(conditional && res.status === 304)) {
     const body = await res.json().catch(() => ({}))
     throw new ApiError((body as { error?: string }).error ?? `Request failed (${res.status})`, res.status)
   }
-  return res.json() as Promise<T>
+  return res
 }
+
+type SessionList = { sessions: Session[]; folders: SessionFolder[]; sharedPending?: string[] }
+// The last whole list the server sent, with its tag. An unchanged list comes back as a 304, not as the list again.
+// It is dropped when the sign-in ends, so one person's list is not kept for the next.
+let heldSessionList: { etag: string; list: SessionList } | undefined
+let sessionRowsServed = true
 
 function slackChanged<T>(result: T) {
   window.dispatchEvent(new Event("moyai-slack-changed"))
@@ -205,6 +251,9 @@ function slackChanged<T>(result: T) {
 export function startBacklogTask(sessionId: string, draft: NonNullable<Session["backlogDraft"]>, modelId?: string, reasoningEffort?: ReasoningEffort) {
   return api.sendMessage(sessionId, draft.content, modelId, draft.mentions, undefined, `board-start-${sessionId}`, reasoningEffort)
 }
+
+/** The events a conversation opens with. The earlier ones load after its latest messages are drawn. */
+const LATEST_EVENTS = 100
 
 export const api = {
   knowledge: (params: URLSearchParams, signal: AbortSignal) =>
@@ -219,6 +268,8 @@ export const api = {
   changeSecret: (name: string, value: string | null) =>
     req<{ ok: true }>("/api/settings/secrets", { method: "PUT", body: JSON.stringify({ name, value }) }),
   authConfig: (signal?: AbortSignal) => req<AuthOptions>("/api/auth/config", { signal }),
+  /** Who is signed in, read again while the app is open. A login that ended is sent to sign-in, as for any other request. */
+  me: (signal?: AbortSignal) => req<Record<string, unknown> & { user: object }>("/api/me", { signal }),
   setup: (body: { name: string; email: string; password: string }) =>
     req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST", body: JSON.stringify(body) }),
   claimAdmin: () => req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST" }),
@@ -364,7 +415,8 @@ export const api = {
   }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean }>("/api/harnesses"),
-  models: () => req<{ models: ModelItem[] }>("/api/models"),
+  /** `fresh` skips the server's short model list cache, for right after the gateway's models change. */
+  models: (fresh = false) => req<{ models: ModelItem[] }>(fresh ? "/api/models?fresh=1" : "/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
 
   listSkills: (query: string, offset: number, signal: AbortSignal) =>
@@ -384,25 +436,48 @@ export const api = {
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
     req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
-  listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[]; sharedPending?: string[] }>("/api/sessions"),
-  getSession: (id: string, metadataOnly = false) =>
-    req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
-      `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
-    ),
-  sessionGit: async (id: string, signal?: AbortSignal) => {
-    const load = () => req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal })
-    try {
-      return await load()
-    } catch (error) {
-      if (!(error instanceof ApiError) || error.status !== 409) throw error
-      signal?.throwIfAborted()
-      await new Promise(resolve => setTimeout(resolve, 250))
-      signal?.throwIfAborted()
-      return load()
-    }
+  listSessions: async (): Promise<SessionList> => {
+    const held = heldSessionList
+    const res = await send("/api/sessions", held && { headers: { "if-none-match": held.etag } }, true)
+    if (res.status === 304 && held) return held.list
+    const list = await res.json() as SessionList
+    const etag = res.headers.get("etag")
+    heldSessionList = etag ? { etag, list } : undefined
+    return list
   },
-  sessionGitChanges: (id: string, path: string, signal?: AbortSignal) =>
-    req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }),
+  /**
+   * Only the named rows of the list. A server that predates this sends the whole list, without `partial`.
+   * Once it has, rows are not asked for again, so that server is not sent two whole-list requests per change.
+   */
+  listSessionRows: async (ids: readonly string[]): Promise<{ sessions: Session[]; partial?: boolean }> => {
+    if (!sessionRowsServed) return { sessions: [] }
+    const rows = await req<{ sessions: Session[]; partial?: boolean }>(`/api/sessions?ids=${ids.map(encodeURIComponent).join(",")}`)
+    sessionRowsServed = rows.partial === true
+    return rows
+  },
+  // A conversation opens on its latest events, enough to fill a few screens. `eventsAfter` is the cursor they
+  // start after: above 0 there is earlier history, which getSessionHistory reads a page at a time.
+  getSession: (id: string, metadataOnly = false, signal?: AbortSignal) =>
+    req<{ session: Session; events: SessionEvent[]; eventsAfter?: number; runs: Run[]; approvals: Approval[] }>(
+      `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : `?tail=${LATEST_EVENTS}`}`, { signal },
+    ),
+  getSessionHistory: (id: string, before: number, limit: number, signal?: AbortSignal) =>
+    req<{ events: SessionEvent[]; eventsAfter: number }>(`/api/sessions/${encodeURIComponent(id)}/history?before=${before}&limit=${limit}`, { signal }),
+  sessionGit: async (id: string, signal?: AbortSignal) => {
+    const load = async () => {
+      const asked = ++checkoutReads
+      const status = await req<SessionGitStatus>(`/api/sessions/${id}/git`, { signal })
+      // The card and Files can read at the same time. An answer to the earlier question must not replace a later one.
+      if ((knownCheckouts.get(id)?.asked ?? 0) < asked) knownCheckouts.set(id, { asked, repositories: status.repositories })
+      return status
+    }
+    return onceMoreWhenUnready(load, signal)
+  },
+  /** The checkouts from the last Git status read for this session, if there were any. They can be out of date. */
+  knownCheckouts: (id: string) => knownCheckouts.get(id)?.repositories.length ? knownCheckouts.get(id)!.repositories : undefined,
+  // Files asks for the changes beside the checkouts, not after them, so this read meets an unready workspace too.
+  sessionGitChanges: (id: string, path: string, signal?: AbortSignal) => onceMoreWhenUnready(() =>
+    req<SessionGitChanges>(`/api/sessions/${id}/git/changes?${new URLSearchParams({ path })}`, { signal }), signal),
   sessionGitPatch: async (id: string, path: string, file: string, from?: string, signal?: AbortSignal) => {
     const res = await fetch(`/api/sessions/${id}/git/patch?${new URLSearchParams({ path, file, ...(from === undefined ? {} : { from }) })}`, { signal })
     if (!res.ok) {
@@ -438,9 +513,17 @@ export const api = {
     operationKey?: string
     incognito?: boolean
     unpersonalized?: boolean
+    talk?: TalkTurn[]
   }, uploads?: MessageFiles) => req<{ session: Session; run: Run | null; event: SessionEvent | null }>("/api/sessions", { method: "POST", body: JSON.stringify({ ...body, ...uploads }) }),
   computer: (id: string, command?: ComputerAction) =>
     req<ComputerState>(`/api/sessions/${encodeURIComponent(id)}/computer`, command && { method: "POST", body: JSON.stringify(command) }),
+  speech: () => req<{ talk: boolean; dictation: boolean; talkUsed?: boolean }>("/api/speech"),
+  /** Turns one recording into text. */
+  dictate: (recording: Blob) =>
+    req<{ text: string }>("/api/dictation", { method: "POST", body: recording, headers: { "content-type": recording.type || "audio/webm" } }),
+  speechSettings: () => req<SpeechSettingsView>("/api/admin/settings/speech"),
+  saveSpeechSettings: (body: { talkModel: string | null; dictationModel: string | null }) =>
+    req<SpeechSettingsView>("/api/admin/settings/speech", { method: "PUT", body: JSON.stringify(body) }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setSessionPinned: (id: string, pinned: boolean) =>
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ pinned }) }),
@@ -464,6 +547,12 @@ export const api = {
   },
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
+  /** Trades a WebRTC offer for the voice model's answer. Without a session the call starts one. */
+  talkTurns: (id: string, turns: TalkTurn[], keepalive = false) =>
+    // Sent as the call ends, which can be as the page closes.
+    req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}/talk/turns`, { method: "POST", body: JSON.stringify({ turns }), keepalive }),
+  talk: (id: string | undefined, sdp: string, signal?: AbortSignal) =>
+    req<{ sdp: string }>(id ? `/api/sessions/${encodeURIComponent(id)}/talk` : "/api/talk", { method: "POST", body: JSON.stringify({ sdp }), signal }),
   sendNow: async (sessionId: string, activeRunId: string, queuedRunId: string) => {
     const { ok } = await req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/send-now`, {
       method: "POST",
@@ -519,6 +608,7 @@ export const api = {
     `/api/bots/${encodeURIComponent(id)}/slack/channels`, { method: "POST", body: JSON.stringify({ channel }) }),
   listBots: (scope?: "mine") => req<{ bots: Bot[] }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
   sharingGroups: (signal?: AbortSignal) => req<SharingGroups>("/api/sharing-groups", { signal }),
+  catalogScopes: (signal?: AbortSignal) => req<CatalogScopes>("/api/catalog/scopes", { signal }),
   people: (q: string) => req<{ people: WorkspacePerson[] }>(`/api/people?q=${encodeURIComponent(q)}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
@@ -603,6 +693,7 @@ export const api = {
     req<{ name?: string }>(`/api/integrations/slack/channels/${encodeURIComponent(id)}`, { signal }),
   slackUser: (id: string, signal: AbortSignal) =>
     req<{ name?: string }>(`/api/integrations/slack/users/${encodeURIComponent(id)}`, { signal }),
+  slackAvatar: () => req<{ avatarUrl?: string }>("/api/integrations/slack/avatar"),
   slackThread: (id: string, signal: AbortSignal, cursor?: string, oldest?: string) => {
     const query = new URLSearchParams()
     if (cursor) query.set("cursor", cursor)
@@ -638,50 +729,197 @@ export const api = {
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
   saveConnectorOAuthClient: (serverId: string, client: { clientId: string; clientSecret: string }) =>
     req<{ saved: true }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/oauth-client`, { method: "PUT", body: JSON.stringify(client) }),
+  gatewayModels: () => req<GatewayModelsView>("/api/integrations/gateway-models"),
+  gatewayModelCatalog: (provider: string) =>
+    req<GatewayModelCatalogView>(`/api/integrations/gateway-model-catalog?provider=${encodeURIComponent(provider)}`),
+  addGatewayProvider: (body: GatewayProviderInput) =>
+    req<{ saved: true }>("/api/integrations/gateway-providers", { method: "POST", body: JSON.stringify(body) }),
+  removeGatewayProvider: (name: string) =>
+    req<{ deleted: true }>(`/api/integrations/gateway-providers/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  addGatewayModel: (body: GatewayModelInput) =>
+    req<{ saved: true }>("/api/integrations/gateway-models", { method: "POST", body: JSON.stringify(body) }),
+  removeGatewayModel: (id: string) =>
+    req<{ deleted: true }>(`/api/integrations/gateway-models/${encodeURIComponent(id)}`, { method: "DELETE" }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
   createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>
     req<{ connection: Connection }>("/api/connections", { method: "POST", body: JSON.stringify(body) }),
   deleteConnection: (id: string) => req<{ ok: boolean }>(`/api/connections/${id}`, { method: "DELETE" }),
+  getUsageAnalytics: (
+    params: {
+      days?: UsageAnalyticsDays
+      scope?: UsageAnalyticsScope
+      feature?: UsageAnalyticsFeature
+      teamId?: string
+      harnessId?: string
+      timeZone?: string
+      refresh?: boolean
+    } = {},
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams()
+    if (params.days) query.set("days", String(params.days))
+    if (params.scope) query.set("scope", params.scope)
+    if (params.feature) query.set("feature", params.feature)
+    if (params.teamId) query.set("teamId", params.teamId)
+    if (params.harnessId) query.set("harnessId", params.harnessId)
+    if (params.timeZone) query.set("timeZone", params.timeZone)
+    if (params.refresh) query.set("refresh", "1")
+    const suffix = query.toString() ? `?${query.toString()}` : ""
+    return req<UsageAnalyticsResponse>(`/api/analytics/usage${suffix}`, { signal })
+  },
 }
 
 export type StreamState = "connecting" | "open" | "reconnecting" | "closed"
 
-export function subscribeSessions(
-  onSessions: (sessions: Session[]) => void,
+// The server sends a heartbeat this often. Two missed in a row mean the connection is dead.
+const STREAM_HEARTBEAT_MS = 15_000
+const STREAM_SILENCE_MS = 2 * STREAM_HEARTBEAT_MS + 5_000
+// A page that was put aside is handed the frames it missed a moment after it returns, so silence is judged after that.
+const STREAM_SETTLE_MS = 1_500
+// A connection attempt still unanswered after this long is on a network that is not answering.
+const STREAM_CONNECT_MS = 10_000
+
+/**
+ * An EventSource that comes back as soon as the device can reach the server again. Left alone, the browser
+ * waits out its own three second timer after a drop and never retries a stream the server refused, so a phone
+ * that returns from the background or changes network shows stale work for seconds, or until a reload.
+ * `url` is read on every connection, so a stream with a cursor resumes after the last event it received.
+ */
+function followStream(
+  url: () => string,
+  onData: (data: string) => void,
   onStateChange?: (state: StreamState) => void,
 ): () => void {
   let closedByCaller = false
   let openedOnce = false
-  onStateChange?.("connecting")
-  const es = new EventSource("/api/sessions/stream")
-  es.onopen = () => {
+  let dropped = false
+  let startedAt = 0
+  // When the server last proved the connection alive. Only a server that sends heartbeats can go quiet:
+  // `pings` says the server has sent one on some connection, `pinged` that it has on this one.
+  let heardAt = 0
+  let pings = false
+  let pinged = false
+  let watch: ReturnType<typeof setTimeout> | undefined
+  let settle: ReturnType<typeof setTimeout> | undefined
+  let es: EventSource
+  const connect = () => {
     if (closedByCaller) return
-    openedOnce = true
-    onStateChange?.("open")
-  }
-  es.onerror = () => {
-    if (closedByCaller) return
-    if (es.readyState === EventSource.CLOSED) {
-      onStateChange?.("closed")
-    } else if (openedOnce || es.readyState === EventSource.CONNECTING) {
-      onStateChange?.("reconnecting")
+    const source = new EventSource(url())
+    es = source
+    dropped = false
+    pinged = false
+    startedAt = heardAt = Date.now()
+    source.onopen = () => {
+      if (closedByCaller || source !== es) return
+      openedOnce = true
+      dropped = false
+      heardAt = Date.now()
+      onStateChange?.("open")
+    }
+    source.addEventListener("ping", () => {
+      if (closedByCaller || source !== es) return
+      pings = pinged = true
+      heardAt = Date.now()
+      // Armed by the first heartbeat, so a server that sends none is never taken for a dead connection.
+      watchSilence()
+    })
+    source.onerror = () => {
+      if (closedByCaller || source !== es) return
+      dropped = true
+      if (source.readyState === EventSource.CLOSED) {
+        onStateChange?.("closed")
+      } else if (openedOnce || source.readyState === EventSource.CONNECTING) {
+        onStateChange?.("reconnecting")
+      }
+    }
+    source.onmessage = (msg) => {
+      if (closedByCaller || source !== es) return
+      heardAt = Date.now()
+      onData(msg.data)
     }
   }
-  es.onmessage = (msg) => {
-    if (closedByCaller) return
+  const page = typeof window !== "undefined" && typeof window.addEventListener === "function" && window.document ? window : undefined
+  const hidden = () => page?.document.visibilityState === "hidden"
+  // A connection can die without an error, as when a phone changes network: the server then goes quiet.
+  const silent = () => pings && es.readyState === EventSource.OPEN && Date.now() - heardAt > STREAM_SILENCE_MS
+  const replace = () => {
+    clearTimeout(settle)
+    settle = undefined
+    es.close()
+    onStateChange?.("reconnecting")
+    connect()
+  }
+  // Silence alone is judged a moment later: the frames a page missed while it was put aside arrive first,
+  // and a connection they arrive on is alive.
+  const suspect = () => {
+    if (closedByCaller || hidden() || !silent() || settle !== undefined) return
+    settle = setTimeout(() => {
+      settle = undefined
+      if (closedByCaller || hidden() || !silent()) return
+      // A connection that never sent a heartbeat may be to a server that sends none. It is replaced this
+      // once, and the next one is not judged until it has sent one.
+      if (!pinged) pings = false
+      replace()
+    }, STREAM_SETTLE_MS)
+  }
+  // Looks again at the moment the silence would be too long, not on a fixed beat, so a dead connection is
+  // replaced as soon as it can be known to be dead. Past that moment it looks again a heartbeat later.
+  const watchSilence = () => {
+    if (watch !== undefined || closedByCaller) return
+    const left = heardAt + STREAM_SILENCE_MS - Date.now()
+    watch = setTimeout(() => {
+      watch = undefined
+      suspect()
+      watchSilence()
+    }, left >= 0 ? left + 1 : STREAM_HEARTBEAT_MS)
+  }
+  // The page is in front again or the network is back: a stream that dropped, was refused, was closed by the
+  // browser without an error, or is still trying to connect long after it should have, reconnects now.
+  const wake = () => {
+    if (closedByCaller || hidden()) return
+    const connecting = es.readyState === EventSource.CONNECTING && Date.now() - startedAt > STREAM_CONNECT_MS
+    if (dropped || connecting || es.readyState === EventSource.CLOSED) replace()
+    else suspect()
+  }
+  onStateChange?.("connecting")
+  connect()
+  page?.addEventListener("online", wake)
+  page?.addEventListener("pageshow", wake)
+  page?.document.addEventListener("visibilitychange", wake)
+  return () => {
+    closedByCaller = true
+    clearTimeout(watch)
+    clearTimeout(settle)
+    page?.removeEventListener("online", wake)
+    page?.removeEventListener("pageshow", wake)
+    page?.document.removeEventListener("visibilitychange", wake)
+    es.close()
+  }
+}
+
+/**
+ * Follows the session list. Each change names the rows that changed, or null when the whole list has to
+ * be loaded again. A server that predates signals sends the whole list in every frame, which reads as null.
+ */
+export function subscribeSessions(
+  /** The rows that changed, with the new and the removed ones beside them, or null for the whole list. */
+  onChanged: (ids: string[] | null, also?: { added: string[]; removed: string[] }) => void,
+  onStateChange?: (state: StreamState) => void,
+): () => void {
+  // `rows=1` says this page can place a new row and drop a removed one, so those are named too.
+  // A server that predates it sends the whole-list signal for them, as before.
+  return followStream(() => "/api/sessions/stream?signal=1&ping=1&rows=1", (text) => {
     try {
-      const data = JSON.parse(msg.data) as { sessions?: unknown }
-      if (Array.isArray(data?.sessions)) onSessions(data.sessions as Session[])
+      const data = JSON.parse(text) as { sessions?: unknown; changed?: unknown; added?: unknown; removed?: unknown }
+      const ids = (value: unknown): value is string[] => Array.isArray(value) && value.every(id => typeof id === "string")
+      if (ids(data?.changed)) onChanged(data.changed, { added: ids(data.added) ? data.added : [], removed: ids(data.removed) ? data.removed : [] })
+      else if (data?.changed === "all" || Array.isArray(data?.sessions)) onChanged(null)
     } catch {
       // ignore malformed frames
     }
-  }
-  return () => {
-    closedByCaller = true
-    es.close()
-  }
+  }, onStateChange)
 }
 
 export function subscribeSessionEvents(
@@ -690,33 +928,15 @@ export function subscribeSessionEvents(
   onEvent: (evt: SessionEvent) => void,
   onStateChange?: (state: StreamState) => void,
 ): () => void {
-  let closedByCaller = false
-  let openedOnce = false
-  onStateChange?.("connecting")
-  const es = new EventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events?afterSeq=${afterSeq}`)
-  es.onopen = () => {
-    if (closedByCaller) return
-    openedOnce = true
-    onStateChange?.("open")
-  }
-  es.onerror = () => {
-    if (closedByCaller) return
-    if (es.readyState === EventSource.CLOSED) {
-      onStateChange?.("closed")
-    } else if (openedOnce || es.readyState === EventSource.CONNECTING) {
-      onStateChange?.("reconnecting")
-    }
-  }
-  es.onmessage = (msg) => {
-    if (closedByCaller) return
+  // A connection opened here starts after the last event this one delivered, so nothing is replayed or skipped.
+  let cursor = afterSeq
+  return followStream(() => `/api/sessions/${encodeURIComponent(sessionId)}/events?afterSeq=${cursor}&ping=1`, (text) => {
     try {
-      onEvent(JSON.parse(msg.data) as SessionEvent)
+      const evt = JSON.parse(text) as SessionEvent
+      if (typeof evt.seq === "number" && evt.seq > cursor) cursor = evt.seq
+      onEvent(evt)
     } catch {
       // ignore
     }
-  }
-  return () => {
-    closedByCaller = true
-    es.close()
-  }
+  }, onStateChange)
 }

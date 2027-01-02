@@ -7,6 +7,7 @@ import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { createServer } from "../index.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const owner = "user-dev"
@@ -181,6 +182,11 @@ it("lets an incognito bot reach all of its own sessions and nothing else reach t
   assert.deepEqual(await names(secretChat.id), ["Plain", "Secret"])
   const refused = await call(ordinary.id, "orchestration", "delegate_to_bot", { botId: secret.id, prompt: "What do you remember?" })
   assert.equal(refused.error, "Bot not found or disabled.")
+  // The refusal is final and points at list_bots, so the agent does not repeat the same id.
+  assert.equal(refused.retryable, false)
+  assert.match(refused.message, /Do not retry this botId\. Call list_bots/)
+  const unknown = await call(ordinary.id, "orchestration", "delegate_to_bot", { botId: "stampbot", prompt: "Review" })
+  assert.deepEqual(unknown, refused)
 
   // Another bot's work for an incognito bot stays hidden from that other bot's own chats.
   const task = await orchestrator.startTask({ userId: owner, teamId: "team-default", parentSessionId: secretChat.id, parentRunId: `run-${secretChat.id}`, bot: plain, prompt: "Help" })
@@ -273,7 +279,7 @@ it("runs a bot's new standalone work by its current setting", async t => {
   const { store, orchestrator, api, call } = await fixture(t)
   const { bot } = (await api("POST", "/api/bots", { name: "Notes", incognito: true })).json()
   const start = async () => {
-    const task = await orchestrator.startTask({ userId: owner, teamId: "team-default", bot: (await store.getBot(bot.id))!, prompt: "Report" })
+    const task = await orchestrator.startTask({ userId: owner, teamId: "team-default", bot: (await botStore(store).getBot(bot.id))!, prompt: "Report" })
     return (await store.getSession(task!.session.id))!
   }
   const before = await start()

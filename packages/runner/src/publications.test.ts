@@ -20,7 +20,9 @@ test("send_file streams workspace images and videos to the run's chat, and leave
   const uploads: { metadata: Record<string, unknown>; bytes: Buffer; headers: Record<string, unknown> }[] = []
   let status = 201
   api.addContentTypeParser("application/vnd.moyai.media", (_, stream, done) => done(null, stream))
-  api.post("/api/internal/publications/:runId", async (_, reply) => reply.code(201).send())
+  const attachedUrl = "https://moyai.example.test/sessions/s-1#panel=artifact%3A7d0b6a52-3f0c-4f57-9d0a-0c3f3f1f9a11"
+  let attachedBody: object | undefined = { id: "7d0b6a52-3f0c-4f57-9d0a-0c3f3f1f9a11", url: attachedUrl }
+  api.post("/api/internal/publications/:runId", async (_, reply) => reply.code(201).send(attachedBody))
   api.post("/api/internal/publications/:runId/media", async (request, reply) => {
     assert.equal((request.params as { runId: string }).runId, "run-1")
     const length = Number(request.headers["x-moyai-upload-length"])
@@ -56,6 +58,10 @@ test("send_file streams workspace images and videos to the run's chat, and leave
   const slack = await connect({ slackFiles: true })
   // In a Slack-linked turn, Slack's send_file shows media in both places.
   assert.deepEqual((await slack.client.listTools()).tools.map(tool => tool.name), ["attach_file"])
+  // The Slack reader gets nothing from attach_file, so its result points at the tool that does reach them.
+  const slackAttached = ((await slack.client.callTool({ name: "attach_file", arguments: { path: "notes.md" } })).content as { text: string }[])[0].text
+  assert.ok(slackAttached.includes(`Link: ${attachedUrl}`), slackAttached)
+  assert.match(slackAttached, /reads in Slack, also upload the file there with send_file\./)
   await slack.client.close()
   await publications.end()
 
@@ -82,7 +88,26 @@ test("send_file streams workspace images and videos to the run's chat, and leave
       "the file or one of its directories is readable only by its owner. " +
       "Run chmod a+r on the file (and chmod a+rx on any private parent directory inside the workspace), then try again.")
   }
-  assert.match(await attach("notes.md"), /^Attached in the Moyai web chat only\. It was not posted to Slack/)
+  // A path outside the workspace is refused with what does work: send_file for a saved capture, a workspace copy for the rest.
+  const outside = `Moyai tool error: publication.invalid_path\nattach_file only takes a file inside the workspace (${workspace}). ` +
+    "For a desktop capture saved in this sandbox, call send_file with its path. Copy any other file into the workspace first, then attach the copy."
+  for (const path of ["/tmp/moyai-desktop-x/captures/clip.mp4", "../notes.md"]) assert.equal(await attach(path), outside)
+  // A path that is inside the workspace but not a usable file path keeps the short refusal.
+  for (const path of [workspace, "a\\b.md"]) assert.equal(await attach(path), "Moyai tool error: publication.invalid_path\nChoose a file inside the workspace.")
+  // The result carries a link the reply can use, and says a Slack reader has only that link on this turn.
+  const attached = await attach("notes.md")
+  assert.ok(attached.startsWith(`Attached in the Moyai web chat only. Link: ${attachedUrl} It was not posted to Slack or any other chat app. Include this link in your reply`), attached)
+  assert.match(attached, /reads in Slack, the file did not reach them and no Slack file tool is available on this turn, so the link is how they open it\./)
+  assert.match(attached, /Never say a file is attached without the link/)
+  assert.match((await client.listTools()).tools.find(tool => tool.name === "attach_file")!.description!, /The result gives a link to the attached file: include it in your reply/)
+  // An older server, or a link that is not a web address, still attaches: the result then says where the file is.
+  for (const body of [undefined, { id: "x", url: "javascript:alert(1)" }]) {
+    attachedBody = body
+    const unlinked = await attach("notes.md")
+    assert.match(unlinked, /^Attached in the Moyai web chat only, in this session's side panel\. It was not posted to Slack/)
+    assert.doesNotMatch(unlinked, /javascript|Link:|the link/)
+    assert.match(unlinked, /no Slack file tool is available on this turn, so tell them to open this session in the Moyai web app\. Never tell them it is attached there\.$/)
+  }
   const shown = await call({ path: "chart.png", text: "Weekly signups" })
   assert.equal(shown.isError, false, JSON.stringify(shown))
   assert.match(JSON.stringify(shown), /inline in the Moyai web chat only, as an image\. It was not posted to Slack/)

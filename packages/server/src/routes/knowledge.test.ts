@@ -14,9 +14,11 @@ import { Knowledge, knowledgeFor } from "../gateway/knowledge.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired, type DelegatedGatewayLogin } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
-import { readKnowledgeSkips, writeKnowledgeSkip } from "../response-preferences.js"
+import { readKnowledgeSkips, readResponsePreference, responsePreferencePrompt, writeKnowledgeSkip, writeResponsePreference } from "../response-preferences.js"
+import { wakePrefix } from "../runtime/tasks.js"
 import { SecretBox } from "../workspace/messages.js"
 import { KNOWLEDGE_DIR, knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt, knowledgeUnavailablePrompt, registerKnowledge } from "./knowledge.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false" })
 const bot = BotSchema.parse({
@@ -155,17 +157,17 @@ it("backfills once, preserves the agent through renames, and updates only the de
   }
   const box = new SecretBox(randomUUID())
   const registry = new BotKnowledge(store, settings, box)
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   await assert.rejects(registry.sync())
   await Promise.all([registry.sync(), registry.forBot(bot.id)])
-  await store.upsertBot({ ...bot, name: "Renamed" })
+  await botStore(store).upsertBot({ ...bot, name: "Renamed" })
   await registry.sync()
   const grant = await registry.forBot(bot.id)
   assert.equal(grant.id, agent.scope_id)
   await grant.request("/v1/memory", {})
   assert.equal(registrations, 1)
   assert.ok(!(await store.listGatewayGrants("bot-memory:"))[0].encrypted.includes(issued))
-  await store.deleteBot(bot.id)
+  await botStore(store).deleteBot(bot.id)
   await registry.sync()
   assert.ok(deleted)
   await assert.rejects(() => registry.forBot(bot.id))
@@ -203,7 +205,7 @@ it("provisions bot memory with the deployment credential when the saved connecti
     return Response.json({ agent_id: agent.scope_id, agent_name: body.agent_name })
   }
   const registry = new BotKnowledge(store, settings, new SecretBox(randomUUID()))
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   const grant = await registry.forBot(bot.id)
   assert.equal(grant.id, agent.scope_id)
   await grant.request("/v1/memory", {})
@@ -274,7 +276,7 @@ it("withholds the knowledge connector from delegated bot task runs", async () =>
   gateway.botKnowledge = { forBot: async () => ({
     id: agent.scope_id, request: async () => page([agent]),
   }) } as unknown as BotKnowledge
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   const session = await store.createSession(SessionSchema.parse({
     id: "session-delegated", title: "", userId: "owner", botId: bot.id, taskKey: "task", sandboxId: "box",
     harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
@@ -312,7 +314,7 @@ it("reads the owner's team memory in a bot's automation only while the work is t
   } as unknown as DelegatedGatewayLogin)
   gateway.botKnowledge = { forBot: async () => ({ id: agent.scope_id, request: async () => page([agent]) }) } as unknown as BotKnowledge
   registerKnowledge(app, config, gateway, store)
-  const owned = await store.upsertBot({ ...bot, ownerId: "owner" })
+  const owned = await botStore(store).upsertBot({ ...bot, ownerId: "owner" })
   const now = new Date().toISOString()
   await store.createUser({ id: "owner", email: "owner@example.test", name: "Owner", role: "member", teamId: null, passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null })
   const automation = AutomationSchema.parse({ id: "auto", name: "Nightly", ownerId: "owner", botId: owned.id, triggerType: "cron", prompt: "work", createdAt: now, updatedAt: now })
@@ -355,7 +357,7 @@ it("names why a turn starts without memory instead of looking unconfigured", asy
     connectorRequest: async () => memory(),
   } as unknown as DelegatedGatewayLogin
   const gateway = new LiteLLMGateway(config, login)
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   const session = await store.createSession(SessionSchema.parse({
     id: "session-reason", title: "", userId: "owner", botId: bot.id, isBotChat: true, sandboxId: "box",
     harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
@@ -424,7 +426,7 @@ it("binds the four MCP tools to the current bot, principal and active turn", asy
     },
   }) } as unknown as BotKnowledge
   registerKnowledge(app, config, gateway, store)
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   const session = await store.createSession(SessionSchema.parse({
     id: "session", title: "", userId: "peer", botId: bot.id, isBotChat: true, sandboxId: "box",
     harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
@@ -481,11 +483,33 @@ it("binds the four MCP tools to the current bot, principal and active turn", asy
   outage = undefined
   const rejected = (await call("tools/call", { name: "search_knowledge", arguments: { scope_id: "anything" } })).json().result
   assert.ok(rejected.content[0].text.startsWith("Moyai tool error: knowledge.invalid_arguments\n"), rejected.content[0].text)
-  await store.upsertBot({ ...bot, visibility: "private" })
-  assert.equal((await call("tools/call", save)).statusCode, 403)
-  await store.upsertBot(bot)
-  await store.updateSession(session.id, { writerEpoch: 1 })
-  assert.equal((await call("tools/list")).statusCode, 403)
+  // Every mid-turn refusal is the same empty 403 to the agent, so the span says which one it was.
+  const refused = async (method: string, params = {}) => {
+    const recorded: Record<string, unknown> = {}
+    const span = t.mock.method(trace, "getActiveSpan", () => ({
+      setAttribute(key: string, value: unknown) { recorded[key] = value },
+      setAttributes(values: Record<string, unknown>) { Object.assign(recorded, values) },
+    }))
+    const response = await call(method, params)
+    span.mock.restore()
+    assert.equal(response.statusCode, 403)
+    assert.equal(response.body, "")
+    return recorded
+  }
+  await botStore(store).upsertBot({ ...bot, visibility: "private" })
+  assert.deepEqual(await refused("tools/call", save), { "moyai.knowledge.outcome": "not_offered" })
+  await botStore(store).upsertBot(bot)
+  const account = login.account
+  login.account = async () => { throw new SignInRequired() }
+  assert.deepEqual(await refused("tools/call", save), { "moyai.knowledge.outcome": "sign_in_required" })
+  login.account = async () => { throw new Error("socket hang up") }
+  assert.deepEqual(await refused("tools/call", save), { "moyai.knowledge.outcome": "unreachable" })
+  login.account = account
+  assert.equal((await call("tools/list")).statusCode, 200)
+  await store.updateSession(session.id, { botId: null })
+  assert.deepEqual(await refused("tools/list"), { "moyai.knowledge.outcome": "bot_changed" })
+  await store.updateSession(session.id, { botId: bot.id, writerEpoch: 1 })
+  assert.deepEqual(await refused("tools/list"), { "moyai.knowledge.outcome": "grant_inactive" })
 })
 
 it("saves to the person's team by default and personal when the gateway lists no such team", async () => {
@@ -605,7 +629,7 @@ it("keeps team knowledge out of the turns of a person who turned it off", async 
   gateway.botKnowledge = { forBot: async () => ({
     id: agent.scope_id, request: async () => page([agent], [{ ...fact, ...agent, value: "Bot fact." }]),
   }) } as unknown as BotKnowledge
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   registerKnowledge(app, config, gateway, store)
   const session = await store.createSession(SessionSchema.parse({
     id: "session", title: "", userId: "owner", teamId: team.scope_id, sandboxId: "box",
@@ -781,4 +805,73 @@ it("moves a fact to another space by saving a copy there and removing the origin
   await assert.rejects(() => knowledge.change(fact.memory_id, "new", "team", team.scope_id), { statusCode: 502, message: /both spaces/ })
   assert.deepEqual(written().map(([method, path]) => [method, path]), [["POST", "/v1/memory"], ["DELETE", "/v1/memory/fact/" + fact.memory_id]])
   await assert.rejects(() => knowledge.change(fact.memory_id, "new", undefined, team.scope_id), { statusCode: 400 })
+})
+
+it("lets a person make a preference always on from a message they typed in their own chat", async t => {
+  const app = Fastify()
+  t.after(() => app.close())
+  const store = new MemoryStore()
+  const gateway = new LiteLLMGateway(config, {
+    account: async (id: string) => ({ user: { id, teamId: null }, revision: "one" }),
+    connectorRequest: async () => page([personal]),
+  } as unknown as DelegatedGatewayLogin)
+  registerKnowledge(app, config, gateway, store)
+  const session = await store.createSession(SessionSchema.parse({
+    id: "session", title: "", userId: "owner", sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  }))
+  const turn = async (id: string, operationKey: string, taskOrigin?: object) => {
+    const run = await store.createRun(RunSchema.parse({
+      id, initiatorUserId: "owner", initiatorSource: "web", sessionId: session.id, sandboxId: "box",
+      writerEpoch: 0, prompt: "", operationKey, status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
+    }))
+    await store.appendEvent(session.id, run.id, "user_message", { text: "hello", taskOrigin })
+    const access = await knowledgeAccess(config, store, gateway, session, run)
+    assert.ok(access && "token" in access)
+    return async (method: string, params = {}) => (await app.inject({
+      method: "POST", url: new URL(access.url).pathname,
+      headers: { authorization: "Bearer " + access.token, accept: "application/json, text/event-stream" },
+      payload: { jsonrpc: "2.0", id: 1, method, params },
+    })).json().result
+  }
+  const names = async (call: Awaited<ReturnType<typeof turn>>) => (await call("tools/list")).tools.map((tool: { name: string }) => tool.name)
+  const typed = await turn("run-typed", "message-1")
+  assert.ok((await names(typed)).includes("set_always_on"))
+  const set = async (content: string, on?: boolean) => {
+    const result = await typed("tools/call", { name: "set_always_on", arguments: { content, on } })
+    return result.isError ? result.content[0].text as string : JSON.parse(result.content[0].text)
+  }
+
+  await writeResponsePreference(store, "owner", "Lead with the verdict.")
+  assert.deepEqual(await set("Drive every fix\nto a merged PR."), { ok: true, always_on: true, changed: true })
+  // It lands where the turn prompt reads standing preferences from, after what the person wrote themselves.
+  assert.equal(await readResponsePreference(store, "owner"), "Lead with the verdict.\nDrive every fix to a merged PR.")
+  assert.match(await responsePreferencePrompt(store, "owner") ?? "", /Standing preferences saved by the person[^\n]*\nLead with the verdict\.\nDrive every fix to a merged PR\.$/)
+  assert.deepEqual(await set("Drive every fix to a merged PR."), { ok: true, always_on: true, changed: false })
+  assert.equal(await readResponsePreference(store, "owner"), "Lead with the verdict.\nDrive every fix to a merged PR.")
+
+  // One that does not fit changes nothing and says so.
+  assert.deepEqual(await set("x".repeat(2000)), { ok: true, always_on: true, changed: true })
+  assert.match(await set("y".repeat(2000)), /^Moyai tool error: knowledge\.invalid_arguments\n.*4000 characters/s)
+  assert.doesNotMatch(await readResponsePreference(store, "owner") ?? "", /yyy/)
+  assert.deepEqual(await set("x".repeat(2000), false), { ok: true, always_on: false, changed: true })
+
+  assert.deepEqual(await set("Drive every fix to a merged PR.", false), { ok: true, always_on: false, changed: true })
+  assert.deepEqual(await set("Never set.", false), { ok: true, always_on: false, changed: false })
+  assert.equal(await readResponsePreference(store, "owner"), "Lead with the verdict.")
+  assert.deepEqual(await set("Lead with the verdict.", false), { ok: true, always_on: false, changed: true })
+  assert.equal(await readResponsePreference(store, "owner"), null)
+
+  // A line typed in Settings is found whatever its spacing or length, and the lines around it keep theirs.
+  const long = "z".repeat(2500)
+  await writeResponsePreference(store, "owner", `Use  short\treplies.\nKeep  this  one.\n${long}`)
+  assert.deepEqual(await set("Use short replies."), { ok: true, always_on: true, changed: false })
+  assert.deepEqual(await set("Use short replies.", false), { ok: true, always_on: false, changed: true })
+  assert.deepEqual(await set(long, false), { ok: true, always_on: false, changed: true })
+  assert.equal(await readResponsePreference(store, "owner"), "Keep  this  one.")
+  await writeResponsePreference(store, "owner", null)
+
+  // Text the person did not type cannot leave a standing instruction behind: a wake, or a turn another agent started.
+  assert.ok(!(await names(await turn("run-wake", wakePrefix + "later"))).includes("set_always_on"))
+  assert.ok(!(await names(await turn("run-agent", "message-2", { agentStarted: true }))).includes("set_always_on"))
 })

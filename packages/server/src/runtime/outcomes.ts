@@ -19,6 +19,16 @@ import {
 } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { isValidTimezone, type AutomationService } from "./automation-service.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
+import { botStore } from "../plugins/bots/store.js"
+
+/** The outcome a bot is working on for its owner with its primary metric, and whether the owner ever chose one. */
+export async function currentBotOutcome(store: Pick<Store, "slice">, bot: { id: string; ownerId: string }) {
+  const outcomes = (await outcomeStore(store).listOutcomes(bot.ownerId)).filter(outcome => outcome.botId === bot.id)
+  const outcome = currentOutcome(outcomes)
+  const metric = outcome && primaryMetric(await outcomeStore(store).getOutcomeData(outcome.id) ?? { metrics: [], dashboards: [] })
+  return { any: outcomes.length > 0, outcome, metric }
+}
 
 function serviceError(statusCode: number, message: string, field?: string): Error & { statusCode: number; field?: string } {
   return Object.assign(new Error(message), { statusCode, field })
@@ -61,18 +71,18 @@ export class OutcomeService {
   ) {}
 
   private async owned(ownerId: string, id: string): Promise<Outcome> {
-    const outcome = await this.store.getOutcome(id)
+    const outcome = await outcomeStore(this.store).getOutcome(id)
     if (!outcome || outcome.ownerId !== ownerId) throw serviceError(404, "Outcome not found")
     return outcome
   }
 
   async list(ownerId: string): Promise<OutcomeSummary[]> {
-    const [outcomes, bots] = await Promise.all([this.store.listOutcomes(ownerId), this.store.listBots()])
+    const [outcomes, bots] = await Promise.all([outcomeStore(this.store).listOutcomes(ownerId), botStore(this.store).listBots()])
     const names = new Map(bots.map(bot => [bot.id, bot.name]))
     return Promise.all(outcomes.map(async outcome => {
       const [data, posts] = await Promise.all([
-        this.store.getOutcomeData(outcome.id),
-        this.store.listOutcomePosts(outcome.id, 1),
+        outcomeStore(this.store).getOutcomeData(outcome.id),
+        outcomeStore(this.store).listOutcomePosts(outcome.id, 1),
       ])
       const metric = data ? primaryMetric(data) : undefined
       return {
@@ -90,7 +100,7 @@ export class OutcomeService {
   async create(ownerId: string, body: unknown): Promise<Outcome> {
     const parsed = OutcomeCreateSchema.safeParse(body)
     if (!parsed.success) throw serviceError(400, parsed.error.issues[0]?.message ?? "Check the outcome.")
-    const bot = await this.store.getBot(parsed.data.botId)
+    const bot = await botStore(this.store).getBot(parsed.data.botId)
     if (!bot || bot.ownerId !== ownerId) throw serviceError(404, "Bot not found")
     if (!bot.enabled) throw serviceError(400, "Choose an available bot.")
     const now = new Date().toISOString()
@@ -109,10 +119,10 @@ export class OutcomeService {
     })
     // One bot, one outcome: checked and saved under the lock set() takes, so two requests can't both create one.
     return this.store.withTaskLock(bot.id, null, async tx => {
-      if (currentOutcome((await tx.listOutcomes(ownerId)).filter(o => o.botId === bot.id))) {
+      if (currentOutcome((await outcomeStore(tx).listOutcomes(ownerId)).filter(o => o.botId === bot.id))) {
         throw serviceError(409, "This bot already has an outcome. Change it in the bot's chat.")
       }
-      return tx.upsertOutcome(outcome)
+      return outcomeStore(tx).upsertOutcome(outcome)
     })
   }
 
@@ -130,7 +140,7 @@ export class OutcomeService {
         enabled: next.state === "active",
       })
     }
-    return this.store.upsertOutcome(next)
+    return outcomeStore(this.store).upsertOutcome(next)
   }
 
   async remove(ownerId: string, id: string): Promise<void> {
@@ -140,7 +150,7 @@ export class OutcomeService {
         if (error?.statusCode !== 404) throw error
       })
     }
-    await this.store.deleteOutcome(id)
+    await outcomeStore(this.store).deleteOutcome(id)
   }
 
   async runNow(ownerId: string, id: string, teamId?: string | null) {
@@ -152,9 +162,9 @@ export class OutcomeService {
   async detail(ownerId: string, id: string, sessions: Session[]): Promise<OutcomeDetail> {
     const outcome = await this.owned(ownerId, id)
     const [data, feed, bot, automation] = await Promise.all([
-      this.store.getOutcomeData(id),
-      this.store.listOutcomePosts(id, 100),
-      this.store.getBot(outcome.botId),
+      outcomeStore(this.store).getOutcomeData(id),
+      outcomeStore(this.store).listOutcomePosts(id, 100),
+      botStore(this.store).getBot(outcome.botId),
       outcome.automationId ? this.store.getAutomation(outcome.automationId) : null,
     ])
     return {
@@ -169,14 +179,14 @@ export class OutcomeService {
 
   /** The bot's current outcome. */
   async forBot(ownerId: string, botId: string): Promise<Outcome | null> {
-    return currentOutcome((await this.store.listOutcomes(ownerId)).filter(o => o.botId === botId)) ?? null
+    return currentOutcome((await outcomeStore(this.store).listOutcomes(ownerId)).filter(o => o.botId === botId)) ?? null
   }
 
   // The outcome a session of the owner's works on: the one whose schedule
   // started it (or an ancestor), otherwise the bot's current one.
   async forSession(caller: Session): Promise<Outcome | null> {
     if (!caller.botId) return null
-    const outcomes = (await this.store.listOutcomes(caller.userId)).filter(o => o.botId === caller.botId)
+    const outcomes = (await outcomeStore(this.store).listOutcomes(caller.userId)).filter(o => o.botId === caller.botId)
     let session: Session | null = caller
     for (let depth = 0; session && depth < 10; depth++) {
       const match = session.automationId ? outcomes.find(o => o.automationId === session!.automationId) : undefined
@@ -190,12 +200,12 @@ export class OutcomeService {
   async set(ownerId: string, botId: string, input: z.infer<typeof SetOutcomeInput>) {
     // One bot, one outcome: two chats setting it at once must not create two.
     const outcome = await this.store.withTaskLock(botId, null, async tx => {
-      const bot = await tx.getBot(botId)
+      const bot = await botStore(tx).getBot(botId)
       if (!bot?.enabled || bot.ownerId !== ownerId) throw serviceError(404, "Bot not found")
       const now = new Date().toISOString()
-      const current = currentOutcome((await tx.listOutcomes(ownerId)).filter(o => o.botId === botId))
+      const current = currentOutcome((await outcomeStore(tx).listOutcomes(ownerId)).filter(o => o.botId === botId))
       const timezone = input.timezone ?? current?.timezone ?? "UTC"
-      return tx.upsertOutcome(OutcomeSchema.parse(current
+      return outcomeStore(tx).upsertOutcome(OutcomeSchema.parse(current
         ? { ...current, statement: input.statement, timezone, updatedAt: now }
         : { id: `outcome-${randomUUID()}`, ownerId, botId, statement: input.statement, timezone, createdAt: now, updatedAt: now }))
     })
@@ -215,7 +225,7 @@ export class OutcomeService {
       if (metric.kind !== "count") throw serviceError(400, `"${metric.id}" is a reading, not a count. Save its current value with record_metric.`, "id")
       return metric
     }
-    const data = await this.store.updateOutcomeData(outcome.id, (data, fresh) => {
+    const data = await outcomeStore(this.store).updateOutcomeData(outcome.id, (data, fresh) => {
       const metric = target(data)
       const today = (metric.points.find(point => point.date === day)?.value ?? 0) + (fresh ? amount : 0)
       result = { counted: fresh, day, today }
@@ -227,7 +237,7 @@ export class OutcomeService {
   }
 
   async state(outcome: Outcome, recent = 12) {
-    const data = await this.store.getOutcomeData(outcome.id) ?? { metrics: [], dashboards: [] }
+    const data = await outcomeStore(this.store).getOutcomeData(outcome.id) ?? { metrics: [], dashboards: [] }
     return {
       outcome: { id: outcome.id, statement: outcome.statement, state: outcome.state, createdAt: outcome.createdAt },
       today: outcomeDay(outcome.timezone),
@@ -237,7 +247,7 @@ export class OutcomeService {
 
   async defineMetric(outcome: Outcome, input: z.infer<typeof DefineMetricInput>) {
     const now = new Date().toISOString()
-    return this.store.updateOutcomeData(outcome.id, data => {
+    return outcomeStore(this.store).updateOutcomeData(outcome.id, data => {
       const current = data.metrics.find(m => m.id === input.id)
       if (!current && data.metrics.length >= OUTCOME_LIMITS.metrics) throw serviceError(400, `An outcome can have at most ${OUTCOME_LIMITS.metrics} metrics.`, "id")
       const metric = OutcomeMetricSchema.parse({ ...current, ...input, points: current?.points ?? [], updatedAt: now })
@@ -251,7 +261,7 @@ export class OutcomeService {
   async recordMetric(outcome: Outcome, input: z.infer<typeof RecordMetricInput>) {
     const now = new Date().toISOString()
     let count = 0
-    const data = await this.store.updateOutcomeData(outcome.id, data => {
+    const data = await outcomeStore(this.store).updateOutcomeData(outcome.id, data => {
       const metric = data.metrics.find(m => m.id === input.id)
       if (!metric) throw serviceError(400, `Define metric "${input.id}" first with define_metric.`, "id")
       const points = mergePoints(metric.points, input.points)

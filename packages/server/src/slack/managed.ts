@@ -15,6 +15,7 @@ import { slackClient, slackTimeout } from "./client.js"
 import { isLocalTeammate, localTeammate } from "./thread.js"
 import type { SlackSettings, SlackWorkspace } from "./workspace.js"
 import { avatarPng, avatarSignature, validAvatarSignature, type SlackAuthorship } from "./avatar.js"
+import { botStore } from "../plugins/bots/store.js"
 
 type Owner = Pick<AuthUser, "id" | "teamId">
 type Manager = { token: string; linkId: string; manifestRead?: boolean }
@@ -125,7 +126,7 @@ export class ManagedApps {
   async delivery(installation: string, botId: string) {
     const app = await this.get(installation, botId)
     if (!app?.botToken) return
-    const bot = await this.store.getBot(botId)
+    const bot = await botStore(this.store).getBot(botId)
     return { token: app.botToken, author: this.authorship(installation, bot, app), filesEnabled: !!app.filesEnabled }
   }
 
@@ -149,7 +150,7 @@ export class ManagedApps {
     const settings = await this.workspace.current()
     if (settings?.installation !== installation || !settings.botToken || !settings.workspaceId
       || !this.publicUrl.startsWith("https://")) return false
-    const bot = await this.store.getBot(botId)
+    const bot = await botStore(this.store).getBot(botId)
     if (!bot?.enabled) return false
     const owner = await this.store.getUser(bot.ownerId)
     if (!owner || owner.disabled) return false
@@ -179,7 +180,7 @@ export class ManagedApps {
     const settings = await this.workspace.current()
     if (!settings?.botToken) return
     const { installation } = settings
-    const bot = await this.store.getBot(botId)
+    const bot = await botStore(this.store).getBot(botId)
     if (!bot?.enabled || !validAvatarSignature(signature, avatarSignature(this.sessionSecret, installation, bot))) return
     const app = await this.get(installation, botId)
     if (!app?.botToken) return
@@ -197,7 +198,7 @@ export class ManagedApps {
     const { installation } = settings
     const app = await this.get(installation, id)
     if (!app?.botToken || app.botUserId !== source.botUserId) return
-    const bot = await this.store.getBot(id)
+    const bot = await botStore(this.store).getBot(id)
     if (!bot?.enabled || bot.incognito || !await this.admit(settings, app, bot, session, source.senderId)) return
     const sender = await this.workspace.messages.linkedSender(installation, session, source.senderId)
     if (!sender || sender.linkId !== source.linkId || !await this.workspace.messages.ownsConversation(
@@ -208,7 +209,7 @@ export class ManagedApps {
 
   // An archived bot does nothing in Slack, but its owner can still see and change who it is shared with.
   private async ownedBot(user: Owner, botId: string, { archived = false } = {}) {
-    const bot = await this.store.getBot(botId)
+    const bot = await botStore(this.store).getBot(botId)
     if (!bot || (!bot.enabled && !archived) || bot.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
     return bot
   }

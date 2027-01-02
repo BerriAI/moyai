@@ -1,4 +1,27 @@
-.customizations-layout { display: flex; flex: 1; min-width: 0; min-height: 0; }
+.customizations-layout, .customizations-page { display: flex; flex: 1; min-width: 0; min-height: 0; }
+.customizations-page { flex-direction: column; }
+
+/* The LiteLLM wordmark, sized to sit on a line of text. */
+.customizations-gateway img { height: 13px; width: auto; flex: none; }
+
+.customizations-gateway {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 10px;
+  margin-top: auto; padding: 10px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius);
+  color: var(--ui-foreground); font-size: 13px; text-decoration: none;
+}
+a.customizations-gateway:hover { background: var(--ui-hover); }
+.customizations-gateway > svg { color: var(--ui-muted); }
+.customizations-gateway-title { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; }
+.customizations-gateway small { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ui-muted); }
+.customizations-gateway small::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--ui-warning); }
+.customizations-gateway small[data-connected="true"]::before { background: var(--ui-success); }
+.customizations-gateway-action { color: var(--ui-accent); font-weight: 550; }
+
+.customizations-connect { display: grid; gap: 22px; }
+.customizations-connect header { display: grid; gap: 8px; justify-items: start; }
+.customizations-connect header img { height: 22px; width: auto; margin-bottom: 6px; }
+.customizations-connect h2 { font-size: 20px; font-weight: 600; letter-spacing: -.02em; }
+.customizations-connect header p { color: var(--ui-muted); line-height: 1.55; max-width: 65ch; }
 
 @media (max-width: 720px) {
   .customizations-layout { flex-direction: column; }
@@ -8,4 +31,5 @@
   }
   .customizations-nav header { width: 100%; margin-bottom: 0; }
   .customizations-nav .sidebar-link { width: auto; min-height: 44px; }
+  .customizations-gateway { width: 100%; min-height: 44px; margin-top: 6px; }
 }

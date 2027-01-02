@@ -70,6 +70,8 @@ test("private artifact snapshots and HTTP/WS previews use the owner and current 
   const artifact = await server.app.inject({ method: "POST", url, headers, payload })
   assert.equal(artifact.statusCode, 201, artifact.body)
   const artifactUrl = `/api/sessions/${id}/artifacts/${artifact.json().id}`
+  // attach_file hands this link to the agent: the session in the web app, opened on the attached file.
+  assert.equal(artifact.json().url, `${origin}/sessions/${id}#panel=artifact%3A${artifact.json().id}`)
   assert.equal((await server.app.inject({ url: artifactUrl, headers: other })).statusCode, 404)
   assert.equal((await server.app.inject({ url: artifactUrl, headers: owner })).body, "# Snapshot")
   const empty = await server.app.inject({ method: "POST", url, headers, payload: { ...payload, path: "docs/empty.md", content: "" } })

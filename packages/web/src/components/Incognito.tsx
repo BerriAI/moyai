@@ -1,4 +1,6 @@
 import { DropdownMenu } from "radix-ui"
+import { MenuTrigger } from "./MenuTrigger"
+import { PageBehind } from "./PageBehind"
 import { Check, ChevronDown, type LucideProps } from "lucide-react"
 
 /** What an incognito chat may use. Chosen before the first message and fixed after it. */
@@ -32,9 +34,9 @@ export function IncognitoIcon({ size = 16, filled, ...props }: Pick<LucideProps,
 export function IncognitoControls({ mode, onChange }: { mode?: IncognitoMode; onChange: (mode?: IncognitoMode) => void }) {
   return <div className="incognito-controls">
     {mode && <DropdownMenu.Root>
-      <DropdownMenu.Trigger className="incognito-mode">
+      <MenuTrigger className="incognito-mode">
         {modes.find(item => item.value === mode)?.label}<ChevronDown size={14} aria-hidden />
-      </DropdownMenu.Trigger>
+      </MenuTrigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content className="menu incognito-menu" align="end" sideOffset={4} collisionPadding={8}>
           <DropdownMenu.RadioGroup value={mode} onValueChange={value => onChange(value as IncognitoMode)}>
@@ -43,6 +45,7 @@ export function IncognitoControls({ mode, onChange }: { mode?: IncognitoMode; on
               <DropdownMenu.ItemIndicator className="filter-menu-check"><Check size={16} aria-hidden /></DropdownMenu.ItemIndicator>
             </DropdownMenu.RadioItem>)}
           </DropdownMenu.RadioGroup>
+          <PageBehind scrim />
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>}

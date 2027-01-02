@@ -8,6 +8,7 @@ import { MemoryStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import type { AllocatedSandbox, PoolStatus, SandboxProvider } from "./opensandbox.js"
+import { botStore } from "../plugins/bots/store.js"
 
 function blockedSandboxProvider() {
   let rejectAllocate!: (err: Error) => void
@@ -43,7 +44,7 @@ it("delegated bot task runs carry a delegation initiator that is not a human pri
   t.after(unblock)
 
   const timestamp = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-stamp", name: "Stampbot", ownerId: "user-owner", harnessId: "codex",
     modelId: "selected-model", blueprintId: "portable-default", githubIdentity: "app",
     createdAt: timestamp, updatedAt: timestamp,
@@ -80,7 +81,7 @@ it("bot tasks not explicitly delegated by the owner carry no initiator", async t
   t.after(unblock)
 
   const timestamp = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-issue", name: "Issue bot", ownerId: "user-owner", harnessId: "codex",
     modelId: "selected-model", blueprintId: "portable-default", githubIdentity: "app",
     createdAt: timestamp, updatedAt: timestamp,

@@ -9,6 +9,7 @@ import { BotPolicy, type BotSessionKind } from "./bot-policy.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { WarmEndpointPoolProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const owner = "owner"
 const teammate = "teammate"
@@ -23,7 +24,7 @@ async function setup() {
   const bot = BotSchema.parse({
     id: randomUUID(), ownerId: owner, name: "What If", visibility: "organization", createdAt: now, updatedAt: now,
   })
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   const automation = AutomationSchema.parse({ id: "automation-1", name: "Nightly", ownerId: owner, botId: bot.id, triggerType: "cron", prompt: "work", createdAt: now, updatedAt: now })
   await store.upsertAutomation(automation)
   const base = await sessions.createSession({ userId: owner, botId: bot.id })
@@ -70,7 +71,7 @@ describe("BotPolicy", () => {
       ["non-chat bot session opened by a teammate", await session({ userId: teammate })],
     ]
     for (const [name, value] of cases) assert.equal(await BotPolicy.load(store, value), undefined, name)
-    await store.upsertBot({ ...bot, enabled: false, updatedAt: new Date(Date.now() + 1000).toISOString() })
+    await botStore(store).upsertBot({ ...bot, enabled: false, updatedAt: new Date(Date.now() + 1000).toISOString() })
     assert.equal(await BotPolicy.load(store, base), undefined, "disabled bot")
   })
 
@@ -152,7 +153,7 @@ describe("BotPolicy", () => {
       const policy = await BotPolicy.load(store, on)
       return [bot.id, "another-bot", undefined].map(id => policy?.canUseGatewayFor(id))
     })), [[true, false, false], [true, true, true]])
-    await store.upsertBot({ ...bot, mcpAccess: "all" })
+    await botStore(store).upsertBot({ ...bot, mcpAccess: "all" })
     assert.deepEqual((await BotPolicy.load(store, again))?.mcpSelection, [], "a bot widened meanwhile lends it nothing more")
     assert.equal((await BotPolicy.load(store, mine))?.mcpSelection, "all")
   })

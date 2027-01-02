@@ -1,0 +1,29 @@
+.provider-logo {
+  display: inline-grid; place-items: center; flex: none; overflow: hidden;
+  border-radius: 8px; background: #fff; color: #1f2328; box-shadow: inset 0 0 0 1px rgb(0 0 0 / .08);
+  font-size: 13px; font-weight: 650;
+}
+.provider-logo img { width: 72%; height: 72%; object-fit: contain; }
+.gateway-providers { display: grid; gap: 12px; }
+.gateway-provider { border: 1px solid var(--ui-border); border-radius: 14px; padding: 14px 16px; display: grid; gap: 10px; }
+.gateway-provider-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.gateway-provider-head > div { flex: 1 1 160px; min-width: 0; display: grid; gap: 2px; }
+.gateway-provider-head strong { font-size: 15px; font-weight: 580; letter-spacing: -.015em; }
+.gateway-provider-head small, .gateway-model-row small { color: var(--ui-muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.gateway-model-rows { display: grid; }
+.gateway-model-row { display: flex; align-items: center; gap: 12px; padding: 7px 0; border-top: 1px solid var(--ui-border); }
+.gateway-model-row > div { flex: 1; min-width: 0; display: grid; gap: 1px; }
+.gateway-model-row code { font-size: 13px; overflow-wrap: anywhere; }
+.gateway-key-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--ui-muted); font-size: 12.5px; }
+.gateway-catalog { max-height: min(340px, 42dvh); overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--ui-border); border-radius: 12px; padding: 4px 12px; }
+.gateway-catalog .management-check { min-height: 34px; font-size: 13.5px; }
+.gateway-catalog .management-check span { overflow-wrap: anywhere; }
+.gateway-catalog .management-check small { margin-left: auto; color: var(--ui-muted); font-size: 12px; white-space: nowrap; }
+.gateway-provider-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 8px; }
+.gateway-provider-grid button {
+  display: flex; align-items: center; gap: 9px; padding: 8px 10px; border-radius: 10px; text-align: left;
+  border: 1px solid var(--ui-border); font-size: 13px; min-width: 0;
+}
+.gateway-provider-grid button span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gateway-provider-grid button[aria-pressed=true] { border-color: var(--ui-accent); box-shadow: 0 0 0 1px var(--ui-accent); }
+.gateway-provider-grid button:hover { background: var(--ui-secondary); }

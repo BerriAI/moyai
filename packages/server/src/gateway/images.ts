@@ -33,6 +33,7 @@ const imageEditors = new Set([
 ])
 
 type Request = (path: string, init: RequestInit) => Promise<Response>
+type ListedModel = ImageCapabilities & { id: string }
 
 const isWildcard = (deployment: Deployment) =>
   deployment.model_name.includes("*") || deployment.litellm_params?.model?.includes("*")
@@ -58,9 +59,8 @@ function verifyImageDeployments(request: Request, infoPath: string, ids: Set<str
   )]))
 }
 
-// Look up capabilities only when the tool is called. Some gateways expose
-// Responses tools on the chat deployment without a separate image model.
-async function imageModel(request: Request, chat: string, requested: string | undefined, edit: boolean) {
+// Some gateways expose Responses tools on the chat deployment without a separate image model.
+async function imageModel(request: Request, chat: string, requested: string | undefined, operation: "generate" | "edit" | "either") {
   const lookup = (path: string) => request(path, { signal: AbortSignal.timeout(4000) })
   // Some inference gateways serve only the versioned routes.
   let infoPath = "/model/info"
@@ -83,6 +83,29 @@ async function imageModel(request: Request, chat: string, requested: string | un
     !info?.blocked && (info?.mode === "responses" ||
       info?.supported_endpoints?.some(path => path === "/v1/responses" || path === "/responses")))
   if (!requested && hosted) return
+
+  // /model/info can contain deployments invisible to this identity. Intersect
+  // with the caller's own list, preserving the order returned by the gateway.
+  const response = await lookup("/v1/models")
+  if (!response.ok) {
+    await response.body?.cancel()
+    throw new ImageError(response.status >= 400 ? response.status : 502, "catalog")
+  }
+  const { data: models } = await response.json() as { data: ListedModel[] }
+  const select = (edit: boolean) => directImageModel(request, infoPath, info.ok, deployments, models, requested, edit)
+  if (operation !== "either") return select(operation === "edit")
+  try {
+    return await select(false)
+  } catch (error) {
+    if (!(error instanceof ImageError && error.reason === "no_model")) throw error
+    return select(true)
+  }
+}
+
+async function directImageModel(
+  request: Request, infoPath: string, hasDeploymentInfo: boolean, deployments: Deployment[],
+  models: ListedModel[], requested: string | undefined, edit: boolean,
+) {
   const endpoint = edit ? "/images/edits" : "/images/generations"
   const supportsEndpoint = (paths: string[]) => paths.includes(endpoint) || paths.includes("/v1" + endpoint)
   const wildcardIds = new Set(deployments.filter(isWildcard).map(d => d.model_info?.id))
@@ -96,20 +119,12 @@ async function imageModel(request: Request, chat: string, requested: string | un
     return supportsEndpoint(info.supported_endpoints)
   })
 
-  // /model/info can contain deployments invisible to this identity. Intersect
-  // with the caller's own list, preserving the order returned by the gateway.
-  const response = await lookup("/v1/models")
-  if (!response.ok) {
-    await response.body?.cancel()
-    throw new ImageError(response.status >= 400 ? response.status : 502, "catalog")
-  }
-  const models = (await response.json() as { data: Array<ImageCapabilities & { id: string }> }).data
   const eligible = models.filter(({ id, mode, blocked, supported_endpoints }) => {
     if (!id || blocked || id === "default" || id.includes("*") || (requested && id !== requested)) return false
     // LiteLLM includes per-size price keys alongside callable models.
     if (/(?:^|\/)\d+-x-\d+\//.test(id)) return false
     if (supported_endpoints?.length && !supportsEndpoint(supported_endpoints)) return false
-    if (info.ok) return candidates.some(d => d.model_name === id)
+    if (hasDeploymentInfo) return candidates.some(d => d.model_name === id)
     if (mode !== "image_generation") return false
     if (!edit || supported_endpoints?.length) return true
     return imageEditors.has(id.replace(/^openai\//, ""))
@@ -164,6 +179,22 @@ async function imageModel(request: Request, chat: string, requested: string | un
     throw new ImageError(403, "no_model")
   } finally {
     unused.abort()
+  }
+}
+
+export async function checkImageModelEligibility(
+  login: DelegatedGatewayLogin, access: LoginRef, chat: string, headers = new Headers(), timeoutMs = 8000,
+): Promise<boolean | undefined> {
+  const deadline = AbortSignal.timeout(timeoutMs)
+  const request: Request = (path, init) => login.request(access.userId, path, {
+    ...init, headers, signal: init.signal ? AbortSignal.any([deadline, init.signal]) : deadline,
+  }, access.revision)
+  try {
+    await imageModel(request, chat, undefined, "either")
+    return true
+  } catch (error) {
+    if (error instanceof ImageError && error.reason === "no_model") return false
+    return undefined
   }
 }
 
@@ -229,7 +260,7 @@ export async function generateImage(
       if (!image) throw new ImageError(400, "invalid_reference")
       return { ...image, base64 }
     })
-    const direct = await imageModel(request, chat, image_model, references.length > 0).catch(error => {
+    const direct = await imageModel(request, chat, image_model, references.length ? "edit" : "generate").catch(error => {
       if (error instanceof SignInRequired || error instanceof ImageError) throw error
       if (error instanceof DOMException && error.name === "TimeoutError") throw new ImageError(504, "catalog_timeout")
       throw new ImageError(502, "catalog")

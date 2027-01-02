@@ -26,9 +26,16 @@ export function AccountQueries({ children }: { children: React.ReactNode }) {
     const refresh = () => {
       void client.invalidateQueries({ queryKey: ["slack-channel"] })
       void client.invalidateQueries({ queryKey: ["slack-user"] })
+      void client.invalidateQueries({ queryKey: ["slack-avatar"] })
     }
+    // One read answers everything that shows the bot list, however many places are showing it.
+    const refreshBots = () => void client.invalidateQueries({ queryKey: ["bots"] })
     window.addEventListener("moyai-slack-changed", refresh)
-    return () => window.removeEventListener("moyai-slack-changed", refresh)
+    window.addEventListener("moyai:bots-updated", refreshBots)
+    return () => {
+      window.removeEventListener("moyai-slack-changed", refresh)
+      window.removeEventListener("moyai:bots-updated", refreshBots)
+    }
   }, [client])
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>
 }

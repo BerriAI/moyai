@@ -10,6 +10,7 @@ import { SessionOrchestrator } from "./lifecycle.js"
 import { WarmEndpointPoolProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 import { SessionWakes } from "./session-wakes.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const database = process.env.MOYAI_TEST_DATABASE_URL
 
@@ -61,7 +62,7 @@ it("skips recurring runs while the bot's schedule is paused and keeps one-time t
   const sessions = fixture(store)
   const now = new Date("2027-03-12T15:00:00Z")
   const bot = BotSchema.parse({ id: "scout", name: "Scout", ownerId: "alex", createdAt: now.toISOString(), updatedAt: now.toISOString() })
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   const session = await sessions.createSession({ userId: "alex", botId: bot.id })
   const run = await store.createRun({
     id: randomUUID(), sessionId: session.id, operationKey: randomUUID(), status: "running",
@@ -74,20 +75,20 @@ it("skips recurring runs while the bot's schedule is paused and keeps one-time t
   await wakes.schedule(session, run, "daily", { cron: "0 17 * * *" }, now)
   await wakes.schedule(session, run, "once", { at: "2027-03-12T18:00:00Z" }, now)
   await store.updateRun(run.id, { finishedAt: now.toISOString(), status: "completed" })
-  await store.upsertBot({ ...bot, schedulePaused: true })
+  await botStore(store).upsertBot({ ...bot, schedulePaused: true })
   await wakes.tick(new Date("2027-03-12T19:00:00Z"))
   assert.deepEqual(started, ["once"])
   const left = await store.sessionWakes({ sessionId: session.id })
   assert.deepEqual(left.map(wake => [wake.prompt, wake.dueAt]), [["daily", "2027-03-13T17:00:00.000Z"]])
-  await store.upsertBot({ ...bot, schedulePaused: false })
+  await botStore(store).upsertBot({ ...bot, schedulePaused: false })
   await wakes.tick(new Date("2027-03-13T17:00:00Z"))
   assert.deepEqual(started, ["once", "daily"])
 
   // Due while the chat is busy and paused: gone, not run late after a resume.
-  await store.upsertBot({ ...bot, schedulePaused: true })
+  await botStore(store).upsertBot({ ...bot, schedulePaused: true })
   await store.updateRun(run.id, { finishedAt: null, status: "running" })
   await wakes.tick(new Date("2027-03-14T17:00:00Z"))
-  await store.upsertBot({ ...bot, schedulePaused: false })
+  await botStore(store).upsertBot({ ...bot, schedulePaused: false })
   await store.updateRun(run.id, { finishedAt: now.toISOString(), status: "completed" })
   await wakes.tick(new Date("2027-03-14T18:00:00Z"))
   assert.deepEqual(started, ["once", "daily"])

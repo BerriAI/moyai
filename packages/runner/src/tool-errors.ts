@@ -37,6 +37,10 @@ const waitErrorClasses = ["wait.invalid_watch_input", "wait.watch_capacity", "wa
 export type WaitErrorClass = typeof waitErrorClasses[number]
 const waitClasses = new Set<string>(waitErrorClasses)
 
+const voiceErrorClasses = ["voice.unavailable", "voice.cancelled"] as const
+export type VoiceErrorClass = typeof voiceErrorClasses[number]
+const voiceClasses = new Set<string>(voiceErrorClasses)
+
 const skillsErrorClasses = [
   "skills.access_denied", "skills.not_found", "skills.rate_limited", "skills.hub_unavailable",
   "skills.archive_invalid", "skills.load_failed", "skills.invalid_name",
@@ -99,7 +103,7 @@ export function readBrowserFailure(text: string, errorClass: string) {
 
 const computerErrorClasses = [
   "computer.desktop_busy", "computer.desktop_acquire_failed", "computer.desktop_action_failed",
-  "computer.capture_failed", "computer.capture_network_error", "computer.cancelled", "computer.browser_timeout",
+  "computer.capture_failed", "computer.capture_network_error", "computer.narration_unavailable", "computer.cancelled", "computer.browser_timeout",
   "computer.browser_action_failed", "computer.handoff_failed",
   "computer.desktop_observation_required", "computer.handoff_pending", "computer.desktop_closed",
   "computer.desktop_app_unavailable", "computer.desktop_state_required", "computer.desktop_invalid_arguments",
@@ -107,7 +111,7 @@ const computerErrorClasses = [
 export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
 
-type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
+type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass | VoiceErrorClass |
   typeof slackAvatarErrorClasses[number] | BrowserErrorClass | SkillsErrorClass | OnePasswordErrorClass | PublicationErrorClass
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
@@ -117,6 +121,8 @@ const toolClasses = new Map([
   ["images: generate_image", imageClasses],
   ["mcp__wait__wait_for_task", waitClasses],
   ["wait: wait_for_task", waitClasses],
+  ["mcp__voice__speak", voiceClasses],
+  ["voice: speak", voiceClasses],
   ["mcp__slack_files__send_file", slackFileClasses],
   ["slack_files: send_file", slackFileClasses],
   ["mcp__moyai__github_pr_checks", githubChecksClasses],
@@ -162,7 +168,7 @@ for (const feature of Object.values(PLATFORM_TOOLS_CATALOG.features)) {
 }
 
 // The user or the end of the turn stopped these calls. The tool did not fail.
-const cancelledClasses = new Set<string>(["computer.cancelled", "onepassword.cancelled", "image.cancelled", "wait.watch_cancelled"])
+const cancelledClasses = new Set<string>(["computer.cancelled", "onepassword.cancelled", "image.cancelled", "wait.watch_cancelled", "voice.cancelled"])
 
 export function isCancelledToolClass(errorClass: string | undefined) {
   return !!errorClass && cancelledClasses.has(errorClass)
@@ -282,7 +288,7 @@ export function invalidArgumentFields(text: string) {
   return fields.length ? fields.join("; ") : undefined
 }
 
-export function readBuiltinToolErrorClass(name: "Read" | "WebSearch" | "TaskStop", text: string) {
+export function readBuiltinToolErrorClass(name: "Read" | "WebSearch" | "WebFetch" | "TaskStop", text: string) {
   if (name === "TaskStop") {
     // The harness refuses to stop a background task that already ended or that
     // it no longer tracks. Nothing was left running, but the call did fail.
@@ -296,6 +302,18 @@ export function readBuiltinToolErrorClass(name: "Read" | "WebSearch" | "TaskStop
     if (/\b(?:EACCES|EPERM|permission denied|access denied)\b/i.test(text)) return "read.permission_denied"
     if (/\b(?:file too large|file (?:is )?too (?:large|big)|exceeds (?:the )?maximum allowed (?:size|tokens?))\b/i.test(text)) return "read.too_large"
     if (/\b(?:EINVAL|invalid (?:arguments?|parameters?|input|offset|limit)|validation (?:error|failed))\b/i.test(text)) return "read.invalid_arguments"
+  } else if (name === "WebFetch") {
+    // A system error code names the failure exactly, so it wins over any wording.
+    if (/\b(?:ETIMEDOUT|ESOCKETTIMEDOUT)\b/.test(text)) return "web_fetch.timeout"
+    if (/\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH)\b/.test(text)) return "web_fetch.network_error"
+    // The error text can repeat the requested URL or host. Drop them so a host
+    // such as "timeout.example" cannot choose the class.
+    const words = text.replace(/\b[a-z][a-z\d+.-]*:\/\/\S*/gi, " ").replace(/\b(?:[a-z\d-]+\.)+[a-z][a-z\d-]*\S*/gi, " ")
+    if (/\b(?:HTTP(?:\/\d(?:\.\d)?)? (?:status )?429|status code 429|rate[ -]limit(?:ed|ing)?|too many requests)\b/i.test(words)) return "web_fetch.rate_limited"
+    if (/\b(?:timed out|timeout|deadline exceeded)\b/i.test(words)) return "web_fetch.timeout"
+    if (/\b(?:network error|fetch failed|failed to (?:fetch|connect)|socket hang up|connection (?:refused|reset|closed|failed))\b/i.test(words)) return "web_fetch.network_error"
+    if (/\b(?:unable to (?:fetch from|verify if domain)|(?:domain|host|url) (?:is )?(?:blocked|not allowed)|blocked by)\b/i.test(words)) return "web_fetch.blocked"
+    if (/\b(?:invalid (?:arguments?|parameters?|input|url)|validation (?:error|failed)|url (?:is )?required)\b/i.test(words)) return "web_fetch.invalid_arguments"
   } else {
     if (/\b(?:HTTP(?:\/\d(?:\.\d)?)? (?:status )?429|rate[ -]limit(?:ed|ing)?|too many requests|quota exceeded)\b/i.test(text)) return "web_search.rate_limited"
     if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return "web_search.timeout"

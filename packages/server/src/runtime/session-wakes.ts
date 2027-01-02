@@ -6,6 +6,7 @@ import type { SessionPullRequest, Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
 import { BotPolicy } from "./bot-policy.js"
 import { ownerFollowupKey } from "./tasks.js"
+import { botStore } from "../plugins/bots/store.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
 export class SessionWakeError extends Error {
@@ -366,7 +367,7 @@ export class SessionWakes {
       const session = await this.store.getSession(row.sessionId)
       if (!session) return
       // A paused schedule skips its occurrence even while the chat is busy, so it can't run late after a resume.
-      const paused = row.cron && session.botId && (await this.store.getBot(session.botId))?.schedulePaused
+      const paused = row.cron && session.botId && (await botStore(this.store).getBot(session.botId))?.schedulePaused
       if ((!paused && await this.store.hasUnfinishedRun(session.id)) || this.stopping) return
       // Never hold a database lock during a GitHub request. Recheck local
       // eligibility under the lock even if GitHub is unreachable.
@@ -377,7 +378,7 @@ export class SessionWakes {
       const dispatch = await this.store.withSession(session.id, async (tx, current) => {
         const wake = (await tx.sessionWakes({ sessionId: current.id })).find(w => w.id === row.id)
         if (!wake?.dueAt || wake.dueAt !== row.dueAt || wake.pending?.[0]?.deliveryId !== row.pending?.[0]?.deliveryId) return
-        const bot = current.botId ? await tx.getBot(current.botId) : null
+        const bot = current.botId ? await botStore(tx).getBot(current.botId) : null
         if (current.status === "archived" || current.userId !== wake.userId || current.teamId !== wake.teamId ||
           (pr && pr.state !== "open") || (current.botId && !bot?.enabled)) {
           return tx.removeWake(current.id, wake.id)

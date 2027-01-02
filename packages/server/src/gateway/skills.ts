@@ -5,6 +5,7 @@ import { AccountError } from "../auth/accounts.js"
 import { SkillName, mentionText, skillNameFromTitle, type Mention, type Skill, type SkillDetail, type SkillDraft, type SkillPage, type SkillPublication, type SkillRef } from "@moyai/shared"
 import { buildSkillArchive, pluginSkillArchive, readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
+import { readGatewayErrorText } from "@moyai/core"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "./login.js"
 
 const root = "/skill-hub/skills"
@@ -74,6 +75,13 @@ const metadata = z.object({
   return { skill, pluginDigest }
 })
 const page = z.object({ skills: z.array(z.unknown()), next_offset: z.number().int().nonnegative().nullable() })
+function archiveErrorDetail(body: string): unknown {
+  try {
+    return (JSON.parse(body) as { detail?: unknown } | null)?.detail
+  } catch {
+    return undefined
+  }
+}
 
 class HubError extends Error {
   constructor(readonly statusCode: number, message: string) { super(message) }
@@ -106,12 +114,13 @@ export class SkillsHub {
     path: string,
     read: (response: Response, span: Span) => Promise<T>,
     action: SkillAction,
+    skillName?: string,
   ): Promise<T> {
     if (!this.login) throw new HubError(403, "Sign in with a linked LiteLLM account to use skills.")
     const login = this.login
     return withSpan(
       "moyai.gateway.skills",
-      { "moyai.skills.action": action, "moyai.user_id": auth.userId },
+      { "moyai.skills.action": action, "moyai.skills.name": skillName, "moyai.user_id": auth.userId },
       async (span) => {
         let upstream = false
         let responseStatus: number | undefined
@@ -127,7 +136,16 @@ export class SkillsHub {
           span.setAttribute("http.response.status_code", response.status)
           if (response.ok) return await read(response, span)
           responseStatus = response.status
-          await response.body?.cancel()
+          if (response.status === 404 && action === "archive") {
+            const body = await readGatewayErrorText(response.body)
+            const detail = archiveErrorDetail(body)
+            if (typeof detail === "string" && /no stored .*archive/i.test(detail)) {
+              span.setAttributes({ "error.type": "SkillArchiveMissing", "moyai.gateway.error_source": "upstream", "moyai.gateway.error_status": 422 })
+              throw new HubError(422, "This skill has no downloadable SKILL.md in LiteLLM.")
+            }
+          } else {
+            await response.body?.cancel()
+          }
           // A Hub-specific denial must not sign the user out of the entire app.
           if (response.status === 401 || response.status === 403) throw new HubError(403, "Your LiteLLM account doesn’t have access to these skills.")
           if (response.status === 404) throw new HubError(404, action === "search" ? "Skills Hub is unavailable on this gateway." : "This skill is no longer available.")
@@ -179,7 +197,7 @@ export class SkillsHub {
         throw new HubError(422, "This skill has no downloadable SKILL.md in LiteLLM.")
       }
       return { skill, pluginDigest }
-    }, "lookup")
+    }, "lookup", name)
   }
 
   private async verify(auth: LoginRef, ref: SkillRef) {
@@ -210,7 +228,7 @@ export class SkillsHub {
 
   private async download(auth: LoginRef, { skill, pluginDigest }: { skill: Skill; pluginDigest?: string }, expected?: string) {
     const path = pluginDigest ? `/claude-code/plugins/${skill.name}/archive/${pluginDigest}.zip` : `${root}/${skill.name}/archive`
-    let zip = await this.get(auth, path, readSkillZip, "archive")
+    let zip = await this.get(auth, path, readSkillZip, "archive", skill.name)
     // A grant may have been revoked or a new version published while queued.
     const latest = await this.verify(auth, skill)
     if (latest.pluginDigest !== pluginDigest) throw changed()
@@ -238,7 +256,7 @@ export class SkillsHub {
     body.set("file", new Blob([new Uint8Array(buildSkillArchive({ "SKILL.md": instructions }))], { type: "application/zip" }), `${name}.zip`)
     const outcome = await withSpan(
       "moyai.gateway.skills",
-      { "moyai.skills.action": "publish", "moyai.user_id": auth.userId },
+      { "moyai.skills.action": "publish", "moyai.skills.name": name, "moyai.user_id": auth.userId },
       async (span): Promise<{ ok: true; publication: SkillPublication } | { ok: false; status: number; message: string }> => {
         let upstream = false
         let response: Response

@@ -5,6 +5,7 @@ import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import { registeredBots } from "./agents.js"
 import type { GatewaySettings } from "./settings.js"
 import type { Store } from "../db/store.js"
+import { botStore } from "../plugins/bots/store.js"
 
 export const A2A_GATEWAY_OPTIONS_KEY = "a2a_gateway_options"
 export const DEFAULT_AGENT_TEMPLATE = "moyai-{botId}"
@@ -66,7 +67,7 @@ export class A2AGatewayOptions {
 
   async localAgents() {
     const { agentTemplate } = await this.view()
-    const [ids, bots] = await Promise.all([this.registeredBots(), this.store.listBots()])
+    const [ids, bots] = await Promise.all([this.registeredBots(), botStore(this.store).listBots()])
     // Match the gateway routing name, not the editable display name on its card.
     const templates = new Set([agentTemplate, DEFAULT_AGENT_TEMPLATE, ...await previousTemplates(this.store)])
     const names = new Map<string, string>()

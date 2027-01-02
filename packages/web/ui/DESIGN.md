@@ -34,9 +34,11 @@ A dense, quiet workspace for watching agents work. Near-black (dark) or white (l
 | `--ui-warning` | `#fbbf24` | `#b45309` | Needs the user: approval, review |
 | `--ui-danger` | `#f87171` | `#b91c1c` | Failed, diff deletions |
 
-`#0117be` is the LiteLLM brand blue. Dark mode lifts it to `#8794ff` for text and dots so it passes contrast on near-black, and uses `#3a4cff` for fills. Do not introduce other blues, purples or gradients.
+`#0117be` is the LiteLLM brand blue. Dark mode lifts it to `#8794ff` for text and dots so it passes contrast on near-black, and uses `#3a4cff` for fills. Do not introduce other blues, purples or gradients. The one gradient is the Talk orb, and it is made of these same blues: brand at the top, through primary, to accent.
 
 Status colors always travel with a word or icon. Color alone never carries state.
+
+Plugins can override these tokens at runtime with `ui.theme()`. The tokens it accepts are listed in [Theme tokens](../../../docs/theme-tokens.md); a token added to `theme.css` must be added there or marked as fixed.
 
 ## Type
 
@@ -55,13 +57,30 @@ Geist for text, Geist Mono for code, paths, branches and commands. Base is `400 
 | Diff and code blocks | 12 / 20 mono | 400 | foreground |
 | Diff hunk header | 11 | 400 | foreground at 50% |
 
-Never bold for emphasis in chrome. Headings inside agent answers may be 600. No uppercase labels.
+Never bold for emphasis in chrome. Headings inside agent answers may be 600. No uppercase labels. Sizes and weights come from the [scales](#scales) below.
 
-## Shape and spacing
+## Scales
 
-- Radii: rows, toggles and buttons 8px (`--ui-radius`); docked-panel tabs 6px; rail buttons 10px; details card 14px; composer 16px; user bubble `14px 14px 4px 14px` (the small corner points at the sender); send button, avatars and status dots are circles.
-- Spacing scale: 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24px. Related controls sit 2–8px apart; turns in the transcript 18px apart; sections 24px apart.
-- Icons: lucide, 16px in rows and toggles, 14px in docked-panel toolbars, 18px in the rail. Stroke stays default. Icons are muted and take foreground color on hover.
+Every size in the app is a step on one of these scales. The steps are tokens in [theme.css](theme.css). Write the token, not the number: `font-size: var(--ui-text-sm)`, not `font-size: 13px`. A value between two steps is a mistake, so pick the nearer step. [design-scale.test.ts](../test/design-scale.test.ts) counts off-scale values in every stylesheet and fails when a file gains one.
+
+| Scale | Tokens | Steps | Use |
+| --- | --- | --- | --- |
+| Text | `--ui-text-2xs` `xs` `sm` `md` `lg` `xl` `2xl` | 11, 12, 13, 14, 16, 20, 28px | 11 section labels and row times. 12 bylines, counts, tabs. 13 secondary text, descriptions, dense rows. 14 body, titles, controls. 16 phone text and headings inside an answer. 20 page titles. 28 the Home heading only |
+| Weight | `--ui-weight-regular` `medium` `semibold` | 400, 500, 600 | 400 body. 500 titles, labels, controls. 600 page titles, section titles and headings inside an answer |
+| Line height | `--ui-leading-tight` `normal` `relaxed` | 1.25, 1.5, 1.65 | Tight for headings and single-line rows, normal for chrome, relaxed for message bodies |
+| Space | `--ui-space-1` to `--ui-space-10` | 2, 4, 6, 8, 12, 16, 20, 24, 32, 48px | Gaps, padding and margins. 2 to 8 inside a control or between related controls, 12 to 16 inside a group, 24 to 32 between sections, 48 around a page |
+| Radius | `--ui-radius-xs` `sm`, `--ui-radius`, `--ui-radius-lg` `xl` `full` | 4, 6, 8, 12, 16, 999px | 4 inline code and chips. 6 tabs in docked panels. 8 rows, buttons, inputs. 12 cards, groups, popovers. 16 the composer. 999 pills, avatars, dots |
+| Control height | `--ui-control-sm` `md`, `--ui-control-height` | 28, 32, 36px | 28 icon buttons and toolbar controls. 32 rows (`--ui-row-height`) and compact buttons. 36 form controls, 44 on touch |
+| Duration | `--ui-duration-fast`, `--ui-duration`, `--ui-duration-slow` | 120, 160, 200ms | 120 hover and pressed fills. 160 popovers and menus. 200 panels and dialogs. Ease with `--ui-ease-out` |
+| Layer | `--ui-z-sticky` `popover` `overlay` `toast` | 10, 50, 100, 1000 | Sticky rows, menus and popovers, dialogs and scrims, toasts |
+
+A nested corner is the outer radius minus the padding between the two edges, so a 12px group with 4px padding holds 8px rows. The user bubble keeps its one small corner, which points at the sender.
+
+Icons are lucide: 16px in rows and toggles, 14px in docked-panel toolbars, 18px in the rail. Stroke stays default. Icons are muted and take foreground color on hover.
+
+Stylesheets written before the scales still hold other values, such as 12.5px text, a 550 weight or a 10px radius. Each file's count is recorded in [design-scale-baseline.json](../test/design-scale-baseline.json) and may only go down. When you touch a rule, move its values onto the scale and lower the record.
+
+Some measurements further down this page predate the scales too: the 18px between turns, the `10px 14px` bubble padding, the 14px corners on the details card and the user bubble, the 10px rail buttons and the 17px rail gap. They describe what ships today, not what to copy. New work takes the nearest step, and the measurement here changes in the same pull request as the component.
 
 ## Layout sizes
 
@@ -97,6 +116,7 @@ Each session row:
 
 1. The title, 14/20 medium, one line with ellipsis, and the time right-aligned in 11px muted. Every row starts with this line so titles align regardless of source.
 2. A 12px muted byline below: the source first when there is one (Slack mark, bot, repo), then the status as a 6px dot plus the word (`Running` in accent, `Needs approval` in warning, `Failed` in danger). A sleeping session with a timer set is not finished: it says `Checks back in 10 minutes`, or the clock time or day when that is further off, in accent like working. Omit the line when there is no source and the session is simply ready.
+3. When the session has shown a picture or a video, a 32px square still of the latest one at the right edge, spanning both lines, with a hairline border and a 4px corner. A video shows a muted play mark instead. It is decoration, so it has no label of its own, it gives way to the row's actions on hover and focus, and it is left out on touch screens and at phone width, where those actions are always shown.
 
 The full last message stays in the row tooltip rather than a preview line, so row heights stay uniform.
 
@@ -130,7 +150,8 @@ Sections, each with 6px padding and a hairline between them:
 
 1. **Sandbox**: Computer (chevron), Files (chevron), Pause sandbox.
 2. **Git**: `repo / branch` (repo muted, branch foreground, ellipsis) with a muted trailing state like `Dirty · ↑2`; Open PR (or Update PR) in accent, the only blue in the card; Changes with a trailing file count.
-3. **Child sessions**: an 11px label with a running count, then one row per child: harness logo with an 8px status dot on its corner, title, and a muted trailing status word.
+3. **Plugins**: one row per third-party panel an admin approved: a puzzle icon, the panel's title, and a chevron. The row opens the panel as a docked panel. The section is absent when there is none.
+4. **Child sessions**: an 11px label with a running count, then one row per child: harness logo with an 8px status dot on its corner, title, and a muted trailing status word.
 
 Rows are 32px: 16px muted icon, 10px gap, label, trailing value in 12px muted tabular numbers. Hover `--ui-hover`. The card hides whenever a docked panel opens.
 
@@ -138,13 +159,15 @@ Rows are 32px: 16px muted icon, 10px gap, label, trailing value in 12px muted ta
 
 Canvas background with a 1px hairline left border; no card, no radius. A 44px toolbar holds small tabs (26px high, 12px medium, 6px radius, selected on `--ui-selection`) and 28px muted icon buttons (expand, close, refresh) on the right. Expanding a panel removes the border and takes the full workspace.
 
+A third-party plugin's panel is a docked panel too. Its toolbar is Moyai's: the panel's title in medium weight, a 12px muted Sandboxed label with a shield icon whose tooltip says what the plugin can read, then expand and close. A hairline under the toolbar separates it from the frame, and everything below that line is the plugin's.
+
 **Files and diff**: a 28px context line (repo and branch in 12px, foreground repo name, refresh on the right). File rows are 32px and sticky while scrolling their hunks: chevron, a status letter chip (`M` warning, `A` success, `D` danger, tinted at low alpha), the path in mono, and `+n −n` counts in 11px mono on the right. Hover adds a 3px inset edge on the left. Diff blocks sit on a faint well (canvas mixed 3% toward foreground), 8px radius, 12/20 mono. Hunk headers are a slightly stronger tint, 11px. Added and removed lines get a 16% tint of success or danger plus a 2px inset edge in the full color; gutter signs take the same color.
 
 **Computer**: the toolbar title in 13px medium, then capture and control icons. The stage runs edge to edge on a faint well; the remote screen is centered with no frame. Recording shows a small danger dot with the word "Recording".
 
 ## Motion
 
-Keep it short and functional: 120–160ms ease-out for hover and pressed fills, 180ms for panels sliding in. No bounce, no animated gradients. Respect `prefers-reduced-motion`.
+Keep it short and functional, with the three durations in the [scales](#scales): 120ms for hover and pressed fills, 160ms for menus and popovers, 200ms for panels and dialogs, all with `--ui-ease-out`. Animate `transform` and `opacity` only, and name the properties: never `transition: all`. A menu or popover grows from its trigger. Something opened from the keyboard, or used many times a minute such as moving through a list, does not animate. No bounce, no animated gradients. Respect `prefers-reduced-motion`.
 
 ## LiteLLM touches
 
@@ -163,6 +186,7 @@ The brand shows up through restraint, not decoration:
 - Bordered text buttons in the top bar. Session actions belong in the details card.
 - Shadows on static cards, buttons or list rows.
 - Large type. Nothing in the session view is above 14px except headings inside an agent's answer.
+- A value that is not a step of a [scale](#scales), or a color written as a number outside theme.css.
 - Decorating empty space. An empty state is one short muted sentence and one action.
 
 ## Review a change against this doc

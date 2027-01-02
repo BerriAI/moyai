@@ -34,6 +34,11 @@ export const sessionsTable = pgTable("sessions", {
   status: text("status").notNull().default("idle"),
   boardStage: text("board_stage").$type<BoardStage>(),
   needsYou: text("needs_you"),
+  nextSteps: jsonb("next_steps").$type<string[]>(),
+  activity: text("activity"),
+  proof: text("proof"),
+  // The run whose tool named the activity, so that run finishing clears it and a later run's is left alone.
+  activityRunId: text("activity_run_id"),
   backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
   nativeSessionId: text("native_session_id"),
   sandboxId: text("sandbox_id"),
@@ -76,6 +81,7 @@ export const runsTable = pgTable(
     finishedAt: timestamp("finished_at", { withTimezone: true }),
     ttfrObservations: jsonb("ttfr_observations").$type<string[]>().notNull().default([]),
     githubPermissionDenials: jsonb("github_permission_denials").$type<Record<string, string>>().notNull().default({}),
+    slackChannelDenials: jsonb("slack_channel_denials").$type<Record<string, string>>().notNull().default({}),
     moyaiApiDenials: jsonb("moyai_api_denials").notNull().default({}),
   },
   (t) => [uniqueIndex("runs_session_op_idx").on(t.sessionId, t.operationKey)],
@@ -329,6 +335,10 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS board_stage TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS needs_you TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS next_steps JSONB`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS activity TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS proof TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS activity_run_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
@@ -483,6 +493,7 @@ UPDATE sessions SET incognito = TRUE, pinned = pinned OR id LIKE 'sess-dot-%' WH
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS ttfr_observations JSONB NOT NULL DEFAULT '[]'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS github_permission_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS slack_channel_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS moyai_api_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS executing_at TIMESTAMPTZ`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
@@ -596,6 +607,8 @@ WHERE kind IN ('artifact_published', 'preview_published')`,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `ALTER TABLE approvals ADD COLUMN IF NOT EXISTS always BOOLEAN NOT NULL DEFAULT FALSE`,
+// Opening a session lists its approvals. The table holds every session's, so it is found by session.
+`CREATE INDEX IF NOT EXISTS approvals_session ON approvals (session_id)`,
 `CREATE TABLE IF NOT EXISTS bots (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,

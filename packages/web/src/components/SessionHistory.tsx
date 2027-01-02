@@ -1,14 +1,18 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Slack, Star, Trash2 } from "lucide-react"
+import { MenuTrigger } from "./MenuTrigger"
+import { PageBehind } from "./PageBehind"
+import { Check, ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link, Link2, LoaderCircle, Pencil, Pin, Play, Slack, Star, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { UnseenSessions } from "../desktop"
 import { archiveAfterDays, archiveAfterMs, subscribeArchiveAfter } from "../archivePreference"
 import { usePhone } from "../phone"
 import { sessionPath } from "../sessionRoute"
+import { revealSidebarOpen, setSidebarOpen, sidebarOpen, subscribeSidebarOpen } from "../sidebarOpenState"
 import { sessionStatus } from "./SessionStatus"
 import { IncognitoIcon } from "./Incognito"
 import { MuteAction, MutedBell } from "./Notifications"
+import { changeNoun, changeNumber } from "./pullRequestState"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" })
@@ -111,11 +115,41 @@ export function settledStatus({ status, checkpointAfterFailure }: Pick<Session, 
   return checkpointAfterFailure ? "failed" : "idle"
 }
 
+/** The picture or video a session last showed, small enough to sit in its row. A video has no still, so it shows a play mark. */
+function SessionProof({ sessionId, proof }: { sessionId: string; proof: string }) {
+  // A still that fails to load is tried twice more, so a dropped request does not hide it for good.
+  const [attempt, setAttempt] = React.useState(0)
+  const [missing, setMissing] = React.useState(false)
+  React.useEffect(() => {
+    if (!missing || attempt >= 2) return
+    const timer = setTimeout(() => { setAttempt(attempt + 1); setMissing(false) }, 5000 * (attempt + 1))
+    return () => clearTimeout(timer)
+  }, [missing, attempt])
+  if (missing) return null
+  if (/\.(mp4|webm)$/.test(proof)) return <span className="session-proof" aria-hidden><Play size={14} /></span>
+  return <span className="session-proof" aria-hidden>
+    <img src={`/api/sessions/${encodeURIComponent(sessionId)}/thumbnails/${proof}`} alt="" loading="lazy" decoding="async" key={attempt}
+      onError={() => setMissing(true)} />
+  </span>
+}
+
 /** One word and a color per row so in-progress, blocked and finished work stand apart at a glance. */
 export function rowState(session: Session, sent: Date, now = Date.now()): { tone: RowTone; label: string } {
+  return toneAndLabel(session, now, sent)
+}
+
+/** The tone alone. Grouping asks it of every session on the list, and a label's relative time is slow to format. */
+function rowTone(session: Session, now: number): RowTone {
+  return toneAndLabel(session, now).tone
+}
+
+/** Without `sent` the labels that format a time are left empty. */
+function toneAndLabel(session: Session, now: number, sent?: Date): { tone: RowTone; label: string } {
   const status = settledStatus(session)
   switch (status) {
-    case "allocating": case "running": return { tone: "working", label: "Working" }
+    case "allocating": return { tone: "working", label: "Working" }
+    // While it runs, the row says what the agent is doing right now instead of only that it is busy.
+    case "running": return { tone: "working", label: session.activity || "Working" }
     case "waiting_approval": return { tone: "attention", label: "Needs approval" }
     case "failed": return { tone: "failed", label: "Failed" }
     case "archived": return { tone: "quiet", label: "Archived" }
@@ -125,13 +159,13 @@ export function rowState(session: Session, sent: Date, now = Date.now()): { tone
   if (goal === "blocked") return { tone: "attention", label: goalStateLabel.blocked }
   if (goal === "active" || goal === "verifying") return { tone: "working", label: goalStateLabel[goal] }
   if (goal === "paused") return { tone: "quiet", label: "Goal paused" }
-  if (session.checkInAt) return { tone: "waiting", label: checkInLabel(session.checkInAt, now) }
+  if (session.checkInAt) return { tone: "waiting", label: sent ? checkInLabel(session.checkInAt, now) : "" }
   const lastActive = Date.parse(session.lastActiveAt)
   // No recorded events means it never ran. A harness-switch fork records a status event on creation,
   // so it only counts once someone has prompted it.
   const ran = session.latestEventSeq > 0 && !(session.linkedFromSessionId && !session.lastUserMessage)
   if (status === "idle" && ran && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
-  return { tone: "quiet", label: timeAgo(sent, now) }
+  return { tone: "quiet", label: sent ? timeAgo(sent, now) : "" }
 }
 
 function displayTitle(title: string, slack: boolean, preview: string) {
@@ -189,11 +223,24 @@ export function sessionBotId(session: Session, sessions: Session[]) {
   return session.botId ?? rootOf(session, new Map(sessions.map(item => [item.id, item]))).botId ?? undefined
 }
 
+/** The bot each session works for, left out when it has none. Asking `sessionBotId` about every session
+    indexes the whole list once per session, so anything that needs them all reads them here, from one index. */
+export function sessionBotIds(sessions: Session[]) {
+  const byId = new Map(sessions.map(session => [session.id, session]))
+  const bots = new Map<Session, string>()
+  for (const session of sessions) {
+    const botId = session.botId ?? rootOf(session, byId).botId
+    if (botId != null) bots.set(session, botId)
+  }
+  return bots
+}
+
 /** What the left bar lists under a bot: everything it did that is off the personal list, except the chat itself. */
 export function botSessions(botId: string | undefined, sessions: Session[]) {
   if (!botId) return []
   const personal = new Set(personalSessions(sessions))
-  return sessions.filter(session => !session.isBotChat && !personal.has(session) && sessionBotId(session, sessions) === botId)
+  const bots = sessionBotIds(sessions)
+  return sessions.filter(session => !session.isBotChat && !personal.has(session) && bots.get(session) === botId)
 }
 
 /** This person's existing chat with a bot. An archived bot cannot start one, but its old chat still opens. */
@@ -201,25 +248,42 @@ export function botChat(botId: string, sessions: Session[]) {
   return sessions.find(session => session.isBotChat && session.botId === botId && !session.sharedBy)
 }
 
+function historyRow(session: Session, isSlack: boolean) {
+  const message = session.lastUserMessage
+  const sent = new Date(message?.at ?? session.createdAt)
+  const text = message?.text ?? ""
+  const title = session.titleEdited ? session.title : displayTitle(session.title, isSlack, text)
+  // An automatic title is usually just the beginning of the first message.
+  const shown = title.replace(/…$/, "").replace(/\s+/g, " ").trim()
+  const preview = text.startsWith(shown) || readableTitle(text, 200).startsWith(shown) ? "" : text
+  return { session, isSlack, title, preview, sent, day: date.format(sent), clock: time.format(sent) }
+}
+
+type Row = ReturnType<typeof historyRow>
+
+/** The row last built for each session object. Cleaning a title and formatting its times is the slow part of a
+    list, a list update keeps the object of every session that did not change, and the sidebar, Home and the
+    board all list the same ones. A row also depends on whether its session came from Slack, and one is kept for the last answer. Rows are shared, so nothing may write to one. */
+const builtRows = new WeakMap<Session, Row>()
+
+/** What a search looks through on each row, lowercased when the row is built and not again for every key typed. */
+const searchText = new WeakMap<Row, string[]>()
+const searchTextOf = ({ session, title }: Row) => [session.title, title, session.lastUserMessage?.text ?? ""].map(value => value.toLowerCase())
+
 export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
   return sessions.map(session => {
-    const message = session.lastUserMessage
-    const sent = new Date(message?.at ?? session.createdAt)
     const isSlack = Boolean(session.sharedBy) || slack.has(session.id)
-    const text = message?.text ?? ""
-    const title = session.titleEdited ? session.title : displayTitle(session.title, isSlack, text)
-    // An automatic title is usually just the beginning of the first message.
-    const shown = title.replace(/…$/, "").replace(/\s+/g, " ").trim()
-    const preview = text.startsWith(shown) || readableTitle(text, 200).startsWith(shown) ? "" : text
-    return { session, isSlack, title, preview, sent, day: date.format(sent), clock: time.format(sent) }
+    let row = builtRows.get(session)
+    if (row?.isSlack !== isSlack) {
+      builtRows.set(session, row = historyRow(session, isSlack))
+      searchText.set(row, searchTextOf(row))
+    }
+    return row
   }).sort((a, b) => b.sent.getTime() - a.sent.getTime() || a.session.id.localeCompare(b.session.id))
 }
 
-type Row = ReturnType<typeof historyRows>[number]
-
 export function filterHistoryRows(rows: Row[], term: string) {
-  return term ? rows.filter(({ session, title }) =>
-    [session.title, title, session.lastUserMessage?.text ?? ""].some(value => value.toLowerCase().includes(term))) : rows
+  return term ? rows.filter(row => (searchText.get(row) ?? searchTextOf(row)).some(value => value.includes(term))) : rows
 }
 
 export type OrganizationAction =
@@ -265,14 +329,28 @@ type Actions = {
   onAction(action: OrganizationAction): void
 }
 
-function ActionsMenu({ name, children, open, onOpenChange }: {
+function ActionsMenu({ name, children, open: chosen, onOpenChange }: {
   name: string; children: React.ReactNode; open?: boolean; onOpenChange?(open: boolean): void
 }) {
-  return <DropdownMenu.Root open={open} onOpenChange={onOpenChange}>
-    <DropdownMenu.Trigger className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></DropdownMenu.Trigger>
+  const [own, setOwn] = React.useState(false)
+  const open = chosen ?? own
+  const change = onOpenChange ?? setOwn
+  // Every row has a menu and few are ever opened, so a row starts with only the button. The menu itself is built on first use.
+  const [used, setUsed] = React.useState(open)
+  if (open && !used) setUsed(true)
+  if (!used) return <button type="button" className="session-actions" aria-haspopup="menu" aria-expanded={false} aria-label={`Actions for ${name}`}
+    onClick={() => change(true)}
+    onKeyDown={event => {
+      if (event.key !== "Enter" && event.key !== " " && event.key !== "ArrowDown") return
+      event.preventDefault()
+      change(true)
+    }}><Ellipsis size={16} /></button>
+  return <DropdownMenu.Root open={open} onOpenChange={change}>
+    <MenuTrigger className="session-actions" aria-label={`Actions for ${name}`}><Ellipsis size={16} /></MenuTrigger>
     <DropdownMenu.Portal>
       <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
         {children}
+        <PageBehind scrim />
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
   </DropdownMenu.Root>
@@ -280,6 +358,8 @@ function ActionsMenu({ name, children, open, onOpenChange }: {
 
 /** How far a resting finger may drift before a hold counts as a scroll. */
 const HOLD_SLOP = 10
+/** How long a finger rests before the press is a hold for the row's actions, not a tap. */
+const HOLD_MS = 450
 
 /** Press and hold, or right-click, for a row's actions. iOS sends no contextmenu event, so a timer covers touch. */
 function useHold(open: () => void) {
@@ -293,7 +373,7 @@ function useHold(open: () => void) {
     fired.current = false
     stop()
     from.current = { x: touch.clientX, y: touch.clientY }
-    timer.current = window.setTimeout(() => { fired.current = true; open() }, 450)
+    timer.current = window.setTimeout(() => { fired.current = true; open() }, HOLD_MS)
   }
   const move = (event: React.TouchEvent) => {
     const touch = event.touches[0]
@@ -311,6 +391,12 @@ function useHold(open: () => void) {
     },
   }
 }
+
+/**
+ * Told when a press on a session's row is about to open it, and when that press is called off, so the session
+ * can load ahead of the click. The app sets it while it is mounted.
+ */
+export const sessionPress: { current: { start: (id: string) => void; cancel: (id: string) => void } | null } = { current: null }
 
 const unseenDot = <span className="session-unseen" role="img" aria-label="Unread update" />
 
@@ -345,12 +431,25 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
   const prs = session.pullRequests?.length ?? 0
   const prState = pullRequestState(session.pullRequests)
   const PrIcon = prState ? prStates[prState].Icon : GitPullRequest
+  // One pull request is named by its number, so the icon alone says which it is and where it stands.
+  const [onlyPr] = session.pullRequests ?? []
+  const prLabel = prState && (prs === 1 && onlyPr
+    ? `${changeNoun(onlyPr.repository)} ${changeNumber(onlyPr.repository, onlyPr.prNumber)} ${prStates[prState].label}`
+    : `${prs} pull requests, ${prStates[prState].label}`)
   const linked = session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />
   const phone = usePhone()
   const [menuOpen, setMenuOpen] = React.useState(false)
   const { held, ...touch } = useHold(() => setMenuOpen(true))
+  // A mouse press is already a choice. A finger may be starting a scroll or a hold, so a touch counts once it lifts as a tap.
+  const pressedAt = React.useRef(0)
   return <div className="sidebar-session" data-tone={tone}>
     <button className="sidebar-session-link" {...(phone && touch)} onClick={() => { if (!held()) onOpen(session.id) }}
+      onPointerDown={event => {
+        pressedAt.current = event.timeStamp
+        if (event.pointerType === "mouse" && event.button === 0) sessionPress.current?.start(session.id)
+      }}
+      onPointerUp={event => { if (event.pointerType !== "mouse" && event.timeStamp - pressedAt.current < HOLD_MS) sessionPress.current?.start(session.id) }}
+      onPointerCancel={() => sessionPress.current?.cancel(session.id)}
       aria-current={selected === session.id ? "page" : undefined}
       title={[session.title, needsYou(session) && session.needsYou, preview, sessionStatus[session.status], day, clock].filter(Boolean).join(" · ")}>
       <span className="sidebar-session-heading">
@@ -363,12 +462,12 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
         <time className="session-state" data-tone={tone} data-short={shortTime(sent, now)} dateTime={session.lastUserMessage?.at ?? session.createdAt}
           aria-label={`${label}. ${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{label}</time>
         {session.sharedBy && <span className="session-owner" title={`Started by ${session.sharedBy}`}>Started by {session.sharedBy}</span>}
-        {prState && <span className="session-prs" data-state={prState}
-          aria-label={`${prs} pull request${prs === 1 ? "" : "s"}, ${prStates[prState].label}`}>
+        {prState && <span className="session-prs" data-state={prState} aria-label={prLabel} title={prLabel} role="img" data-count={prs}>
           <PrIcon size={12} aria-hidden />{prs}</span>}
         {session.incognito && !child && <span className="session-source"><IncognitoIcon size={12} aria-label="Incognito" /></span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
       </span>
+      {!phone && session.proof && <SessionProof key={session.proof} sessionId={session.id} proof={session.proof} />}
     </button>
     {!phone && asking.length > 0 && <button className="sidebar-session-ack" aria-label={`Acknowledge: ${title}`} title="Acknowledge"
       onClick={() => onAcknowledge(asking)}><Check size={15} aria-hidden /></button>}
@@ -394,8 +493,17 @@ function SessionRow({ row, child, nested = [], selected, onOpen, onDelete, onTog
   </div>
 }
 
-function FolderGroup({ folder, rows, matches, chosen, onToggleDefault, automationNames, ...actions }: Actions & {
-  automationNames?: ReadonlyMap<string, string>
+/** Whether one collapsible shows its contents: the user's saved choice, else its default. `showing` names what
+    inside reveals it (the open session, a filter's choice); closing it by hand around that holds until it changes. */
+function useOpen(key: string, fallback: boolean, showing?: string | null): [open: boolean, toggle: () => void] {
+  const read = () => sidebarOpen(key)
+  const open = React.useSyncExternalStore(subscribeSidebarOpen, read, read) ?? fallback
+  React.useEffect(() => { if (showing) revealSidebarOpen(key, showing) }, [key, showing])
+  return [open, () => setSidebarOpen(key, !open, showing)]
+}
+
+function FolderGroup({ folder, rows, matches, chosen, onToggleDefault, automationNames, firstRows, ...actions }: Actions & {
+  automationNames?: ReadonlyMap<string, string>; firstRows?: number
   folder: SessionFolder; rows: Row[]; onToggleDefault?(folder: SessionFolder): void
   /** Combined filter applied to the project's contents, so a Started by or Where choice narrows here too. */
   matches?(row: Row): boolean
@@ -404,15 +512,14 @@ function FolderGroup({ folder, rows, matches, chosen, onToggleDefault, automatio
 }) {
   const unseen = React.useContext(UnseenSessions)
   const active = rows.some(row => row.session.id === actions.selected)
-  const [open, setOpen] = React.useState(active || Boolean(chosen))
-  React.useEffect(() => { if (active) setOpen(true) }, [active, actions.selected])
-  React.useEffect(() => { if (chosen) setOpen(true) }, [chosen])
+  const [open, toggle] = useOpen(`folder:${folder.id}`, active || Boolean(chosen),
+    [chosen && "filter", active && actions.selected].filter(Boolean).join(" "))
   // The header count and unread dot describe what the section will show, mirroring how DayGroups filters families.
   const { recent: families, descendants } = groupFamilies(rows, false, !matches)
   const shown = matches ? families.filter(matches).flatMap(head => [head, ...descendants(head.session.id)]) : rows
   return <>
     <div className="sidebar-session">
-      <button className="sidebar-link folder-link" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button className="sidebar-link folder-link" aria-expanded={open} onClick={toggle}>
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<Folder size={15} />
         <span title={folder.name}>{folder.name}</span>
         {folder.isDefault && <Star size={12} aria-label="Default project" />}
@@ -428,7 +535,7 @@ function FolderGroup({ folder, rows, matches, chosen, onToggleDefault, automatio
       </ActionsMenu>
     </div>
     {open && <div className="folder-history">
-      {shown.length ? <DayGroups rows={rows} unlabeled matches={matches} automationNames={automationNames} {...actions} />
+      {shown.length ? <DayGroups rows={rows} unlabeled scope={`folder:${folder.id}`} matches={matches} automationNames={automationNames} firstRows={firstRows} {...actions} />
         : <p>{rows.length ? "Nothing in this project matches the filter." : "Choose “Move to project” on a session to add it here."}</p>}
     </div>}
   </>
@@ -446,6 +553,9 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
   // Sessions that touch the same pull request belong together: the most recent one leads the cluster.
   const prHeads = new Map<string, string>()
   const related = new Set<string>()
+  // Each top-level row with its place in `recent`, so a row on a shared pull request finds its heads without scanning the list.
+  const tops = new Map<string, { row: Row; place: number }>()
+  let placed = 0
   for (const row of rows) {
     if (!flat && row.session.pinned && !needsYou(row.session)) {
       pinned.push(row)
@@ -461,8 +571,9 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
     // The most recent head leads: rows arrive newest first, whatever order the pull requests are listed in.
     const heads = new Set(keys.flatMap(key => prHeads.get(key) ?? []).filter(id => id !== row.session.id))
     // Automation runs only join someone's own session: with each other they stay separate, so each automation's group counts them all.
-    const [headId, ...otherHeads] = heads.size ? recent.flatMap(head =>
-      heads.has(head.session.id) && !(row.session.automationId && head.session.automationId) ? [head.session.id] : []) : []
+    const [headId, ...otherHeads] = [...heads].flatMap(id => tops.get(id) ?? [])
+      .filter(head => !(row.session.automationId && head.row.session.automationId))
+      .sort((a, b) => a.place - b.place).map(head => head.row.session.id)
     if (headId) {
       if (!children.has(headId)) children.set(headId, [])
       // A row linked to several clusters joins them: the other heads, with their rows, move under the first.
@@ -470,6 +581,7 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
         const at = recent.findIndex(head => head.session.id === other)
         if (at < 0) continue
         children.get(headId)!.push(...recent.splice(at, 1))
+        tops.delete(other)
         related.add(other)
         for (const [key, id] of prHeads) if (id === other) prHeads.set(key, headId)
       }
@@ -480,6 +592,7 @@ function groupFamilies(rows: Row[], flat?: boolean, cluster = true) {
       continue
     }
     for (const key of keys) if (!prHeads.has(key)) prHeads.set(key, row.session.id)
+    tops.set(row.session.id, { row, place: placed++ })
     recent.push(row)
   }
   // Grandchildren flatten into the nearest top-level ancestor's group, one indent deep.
@@ -530,8 +643,12 @@ export function filterableRows(rows: Row[], folders: SessionFolder[]): Row[] {
   return [...groups.values(), recent].flatMap(section => groupFamilies(section, false, false).recent)
 }
 
-export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, inProject, openFolder, onToggleDefault, automationNames, ...actions }: Actions & {
+const NO_FOLDERS: SessionFolder[] = []
+
+export function SessionHistory({ rows, folders = NO_FOLDERS, flat, unlabeled, matches, inProject, openFolder, onToggleDefault, automationNames, firstRows, ...actions }: Actions & {
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
+  /** How many rows each list draws before the rest, where a screen shows fewer than usual. */
+  firstRows?: number
   /** Current automation names by id, which head each automation's group of runs. */
   automationNames?: ReadonlyMap<string, string>
   /** Leaves out the group heading of a flat list that already has its own. */
@@ -547,47 +664,60 @@ export function SessionHistory({ rows, folders = [], flat, unlabeled, matches, i
 }) {
   // The project facet is about where each session is filed, so it narrows per session before families nest:
   // a matching child stands alone when its parent is pinned, filed elsewhere, or filtered out. Search ignores it.
-  const shown = !flat && inProject ? rows.filter(inProject) : rows
-  if (flat) return <DayGroups rows={shown} flat unlabeled={unlabeled} {...actions} />
-  const { pinned, groups, recent } = splitFolders(shown, folders)
+  const shown = React.useMemo(() => !flat && inProject ? rows.filter(inProject) : rows, [rows, flat, inProject])
+  // The sections keep their rows between renders, so each regroups only when the list itself changes.
+  const split = React.useMemo(() => flat ? undefined : splitFolders(shown, folders), [shown, folders, flat])
+  if (!split) return <DayGroups rows={shown} flat unlabeled={unlabeled} firstRows={firstRows} {...actions} />
+  const { pinned, groups, recent } = split
   return <>
-    {pinned.length > 0 && <DayGroups rows={pinned} automationNames={automationNames} {...actions} />}
+    {pinned.length > 0 && <DayGroups rows={pinned} automationNames={automationNames} firstRows={firstRows} {...actions} />}
     {folders.map(folder => <FolderGroup key={folder.id} folder={folder} rows={groups.get(folder.id)!} matches={matches}
-      chosen={folder.id === openFolder} onToggleDefault={onToggleDefault} automationNames={automationNames} {...actions} />)}
-    <DayGroups rows={recent} matches={matches} automationNames={automationNames} {...actions} />
+      chosen={folder.id === openFolder} onToggleDefault={onToggleDefault} automationNames={automationNames} firstRows={firstRows} {...actions} />)}
+    <DayGroups rows={recent} matches={matches} automationNames={automationNames} firstRows={firstRows} {...actions} />
   </>
 }
 
-/** Small families stay expanded; larger ones start collapsed unless the open session is inside. */
-const AUTO_OPEN_CHILDREN = 3
+/** The rows a list draws before the rest: more than a screen shows. */
+const FIRST_ROWS = 20
+
+/** The same for the phone menu, whose rows are taller and start below the places: a phone shows about ten. */
+export const PHONE_FIRST_ROWS = 12
+
 /** Long child lists render in pages so hundreds of children don't flood the sidebar. */
 const CHILD_PAGE = 20
 
-/** Whether a family shows its rows: an explicit user choice wins; blocked work always surfaces, however big the family. */
-export function familyOpen(choice: boolean | undefined, active: boolean, working: number, blocked: number, size: number) {
-  return choice ?? (active || blocked > 0 || (working > 0 && size <= AUTO_OPEN_CHILDREN))
+/** Whether a family shows its rows: an explicit user choice wins; otherwise it stays collapsed unless the open
+    session is inside. Live and blocked work shows in the toggle summary and the family's group, not by unfolding. */
+export function familyOpen(choice: boolean | undefined, active: boolean) {
+  return choice ?? active
 }
 
-function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: Actions & {
+/** Child groups by parent session id, kept with the sidebar's other open and closed choices so they outlive the list.
+    A group that opened on its own stays open for the page; only a toggle by hand is saved. */
+const familyChoices = { current: {
+  get: (id: string) => sidebarOpen(`family:${id}`),
+  set: (id: string, _open: true) => revealSidebarOpen(`family:${id}`),
+} }
+
+function ChildGroup({ parent, rows, kind = "child", ...rowProps }: Actions & {
   parent: Row; rows: Row[]; kind?: "child" | "related"
-  /** User toggle choices, held by the list so they survive the family moving between groups. */
-  openChoices?: React.MutableRefObject<Map<string, boolean>>
 }) {
-  const now = useMinuteClock() // The toggle summary and auto-expansion follow each row's live state.
+  const now = useMinuteClock() // The toggle summary follows each row's live state.
   const [, rerender] = React.useReducer((n: number) => n + 1, 0)
-  const localChoices = React.useRef(new Map<string, boolean>())
-  const choices = openChoices ?? localChoices
+  React.useEffect(() => subscribeSidebarOpen(rerender), []) // A choice can also change in another tab.
+  const choices = familyChoices
   const unseen = React.useContext(UnseenSessions)
   const active = rows.some(row => row.session.id === rowProps.selected)
-  // Finished and idle families tuck away so a big fan-out doesn't flood the list;
-  // a small family with live or blocked work stays visible, expanding when the work turns live later.
-  const tones = rows.map(row => rowState(row.session, row.sent, now).tone)
+  // Families start tucked away so a fan-out doesn't flood the list; the toggle says what is inside.
+  const tones = rows.map(row => rowTone(row.session, now))
   const working = tones.filter(tone => tone === "working").length
   const blocked = tones.filter(tone => tone === "attention" || tone === "failed").length
   const asking = rows.filter(row => needsYou(row.session)).length
-  const open = familyOpen(choices.current.get(parent.session.id), active, working, blocked, rows.length)
+  // Approvals, failures and blocked goals are stuck without counting as "needs you", so the summary names them apart.
+  const stuck = rows.filter((row, index) => (tones[index] === "attention" || tones[index] === "failed") && !needsYou(row.session)).length
+  const open = familyOpen(choices.current.get(parent.session.id), active)
   React.useEffect(() => {
-    // Auto-expansion sticks: a family never collapses itself when its work goes quiet, only on the user's toggle.
+    // Auto-expansion sticks: a family never collapses itself when the user opens another session, only on their toggle.
     if (open && choices.current.get(parent.session.id) === undefined) choices.current.set(parent.session.id, true)
   }, [open, parent.session.id])
   // Blocked rows lead so the one child that is stuck is never buried pages deep in a big fan-out.
@@ -597,21 +727,19 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
     : rows
   const [limit, setLimit] = React.useState(CHILD_PAGE)
   React.useEffect(() => {
-    // Opening a session inside the family overrides an earlier collapse.
-    if (active && choices.current.get(parent.session.id) === false) {
-      choices.current.delete(parent.session.id)
-      rerender()
-    }
-  }, [active, rowProps.selected])
+    // Opening a session inside the family overrides an earlier collapse, unless that collapse was around this session.
+    if (active && rowProps.selected) revealSidebarOpen(`family:${parent.session.id}`, rowProps.selected)
+  }, [active, rowProps.selected, parent.session.id])
   const activeIndex = ordered.findIndex(row => row.session.id === rowProps.selected)
   const shown = ordered.slice(0, Math.max(limit, activeIndex + 1))
   // Clustering is transitive through shared pull requests, so the label claims the link, not one PR.
   const label = `${rows.length} ${kind} session${rows.length === 1 ? "" : "s"}`
     + (kind === "related" ? " · linked PRs" : "")
     + (working ? ` · ${working} working` : "") + (asking ? ` · ${asking} need${asking === 1 ? "s" : ""} you` : "")
+    + (stuck ? ` · ${stuck} blocked` : "")
   return <div className="session-children" role="group" aria-label={`${kind === "related" ? "Related" : "Child"} sessions of ${parent.session.title}`}>
     <button className="session-children-toggle" aria-expanded={open}
-      onClick={() => { choices.current.set(parent.session.id, !open); rerender() }}>
+      onClick={() => setSidebarOpen(`family:${parent.session.id}`, !open, active ? rowProps.selected : undefined)}>
       {open ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}{label}
       {!open && rows.some(row => unseen.has(row.session.id)) && unseenDot}
     </button>
@@ -625,15 +753,15 @@ function ChildGroup({ parent, rows, kind = "child", openChoices, ...rowProps }: 
 
 /** Long-quiet work the UI tucks away everywhere: archived by status, or idle with no timer past the
     configured window (Settings → Auto-archive after; a quiet family leaves Recent for the closed Archive section). */
-export function autoArchived(session: Session, sent: Date, now = Date.now(), afterMs = archiveAfterMs()) {
+export function autoArchived(session: Session, now = Date.now(), afterMs = archiveAfterMs()) {
   if (session.status === "archived") return true
   if (session.pinned || afterMs === null) return false
-  return rowState(session, sent, now).tone === "quiet" && now - Date.parse(session.lastActiveAt) > afterMs
+  return rowTone(session, now) === "quiet" && now - Date.parse(session.lastActiveAt) > afterMs
 }
 
 /** A turn paused on an approval is still in progress, as on the board. */
-function inProgress({ session, sent }: Row, now: number) {
-  return session.status === "waiting_approval" || rowState(session, sent, now).tone === "working"
+function inProgress({ session }: Row, now: number) {
+  return session.status === "waiting_approval" || rowTone(session, now) === "working"
 }
 
 /** Families with work running and nothing waiting on the user, wherever the list files them. */
@@ -644,14 +772,13 @@ export function workingFamilies(rows: Row[], now = Date.now()) {
 }
 
 /** One automation's runs within a section. Opening a run inside reveals the group; a later collapse by hand sticks. */
-function AutomationGroup({ name, count, startOpen, selected, unread, children }: {
-  name: string; count: number; startOpen: boolean; selected?: string; unread: boolean; children: React.ReactNode
+function AutomationGroup({ name, count, openKey, startOpen, selected, unread, children }: {
+  name: string; count: number; openKey: string; startOpen: boolean; selected?: string; unread: boolean; children: React.ReactNode
 }) {
-  const [open, setOpen] = React.useState(startOpen || Boolean(selected))
-  React.useEffect(() => { if (selected) setOpen(true) }, [selected])
+  const [open, toggle] = useOpen(openKey, startOpen || Boolean(selected), selected)
   return <>
     <div className="sidebar-session">
-      <button className="sidebar-session-link" aria-expanded={open} title={name} onClick={() => setOpen(!open)}>
+      <button className="sidebar-session-link" aria-expanded={open} title={name} onClick={toggle}>
         <span className="sidebar-session-heading automation-heading">
           <span className="session-title">{name}</span><small>{count}</small>
           {open ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
@@ -663,34 +790,54 @@ function AutomationGroup({ name, count, startOpen, selected, unread, children }:
   </>
 }
 
-function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProps }: Actions & {
-  rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean; automationNames?: ReadonlyMap<string, string>
+/** One labelled section of the list. Search results have their own choice, so a closed Recent cannot hide them.
+    A closed section draws none of its rows: the Archive can hold every session a person ever started. */
+function Section({ label, count, flat, children }: { label: string; count: number; flat?: boolean; children(): React.ReactNode }) {
+  // The Archive starts closed: long-inactive families are kept, not shown.
+  const [open, toggle] = useOpen(`group:${flat ? "Search" : label}`, label !== "Archive")
+  return <details className="session-day" data-group={label} open={open}
+    // The browser has already toggled; an event that only echoes a render changes nothing.
+    onToggle={event => { if (event.currentTarget.open !== open) toggle() }}>
+    <summary>{label}<small>{count}</small><ChevronDown size={12} aria-hidden /></summary>
+    {open && children()}
+  </details>
+}
+
+function DayGroups({ rows, flat, unlabeled, scope, matches, automationNames, firstRows = FIRST_ROWS, ...rowProps }: Actions & {
+  rows: Row[]; flat?: boolean; unlabeled?: boolean; matches?(row: Row): boolean; automationNames?: ReadonlyMap<string, string>; firstRows?: number
+  /** Names an unlabeled list, such as a project's, so its groups keep their own open or closed choices. */
+  scope?: string
 }) {
   const now = useMinuteClock() // A family moves between groups as its state changes, on the shared clock.
   const unseen = React.useContext(UnseenSessions)
-  React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays) // Regroup when the window changes.
-  // User expand/collapse choices outlive a family moving between the groups below.
-  const openChoices = React.useRef(new Map<string, boolean>())
-  // While a filter is active, related pull-request sessions stay unclustered so each match shows on its own.
-  const { pinned, recent: families, descendants, related } = groupFamilies(rows, flat, !matches)
-  // A family is judged by the session that started it, so a child follows its parent in or out.
-  const recent = matches ? families.filter(matches) : families
-  // Families that need the user and live families lead so the list answers "what needs me?" before "what happened?".
-  const asking: Row[] = []
-  const working: Row[] = []
-  const rest: Row[] = []
-  const archived: Row[] = []
-  for (const row of recent) {
-    // Nested work counts too: a quiet head whose child needs the user or is running surfaces with it.
-    const family = flat || unlabeled ? [] : [row, ...descendants(row.session.id)]
-    if (family.some(member => needsYou(member.session))) asking.push(row)
-    else if (family.some(member => inProgress(member, now))) working.push(row)
-    // A family whose work ended long ago archives itself, children and all, so Recent stays short.
-    // The open session or an unread update keeps a family out of the Archive; a timer or recent activity keeps a member live.
-    else if (family.length && !family.some(member => member.session.id === rowProps.selected || unseen.has(member.session.id))
-      && family.every(member => autoArchived(member.session, member.sent, now))) archived.push(row)
-    else rest.push(row)
-  }
+  const archiveAfter = React.useSyncExternalStore(subscribeArchiveAfter, archiveAfterDays, archiveAfterDays) // Regroup when the window changes.
+  const { selected } = rowProps
+  // Grouping reads every session on the list, the closed Archive included, so it is redone only for a new list,
+  // minute, selection, unread set or archive window, and not each time the page around the list renders.
+  const { pinned, recent, descendants, related, asking, working, rest, archived } = React.useMemo(() => {
+    // While a filter is active, related pull-request sessions stay unclustered so each match shows on its own.
+    const { pinned, recent: families, descendants, related } = groupFamilies(rows, flat, !matches)
+    // A family is judged by the session that started it, so a child follows its parent in or out.
+    const recent = matches ? families.filter(matches) : families
+    // Families that need the user and live families lead so the list answers "what needs me?" before "what happened?".
+    const asking: Row[] = []
+    const working: Row[] = []
+    const rest: Row[] = []
+    const archived: Row[] = []
+    for (const row of recent) {
+      // Nested work counts too: a quiet head whose child needs the user or is running surfaces with it.
+      const family = flat || unlabeled ? [] : [row, ...descendants(row.session.id)]
+      if (family.some(member => needsYou(member.session))) asking.push(row)
+      else if (family.some(member => inProgress(member, now))) working.push(row)
+      // A family whose work ended long ago archives itself, children and all, so Recent stays short.
+      // The open session or an unread update keeps a family out of the Archive; a timer or recent activity keeps a member live.
+      else if (family.length && !family.some(member => member.session.id === selected || unseen.has(member.session.id))
+        && family.every(member => autoArchived(member.session, now))) archived.push(row)
+      else rest.push(row)
+    }
+    return { pinned, recent, descendants, related, asking, working, rest, archived }
+  // autoArchived reads the archive window itself, so the window is listed for a change of it to regroup.
+  }, [rows, flat, unlabeled, matches, now, unseen, selected, archiveAfter])
   // A deleted automation is no longer listed, but its runs were titled after it. Agents can retitle a run, so any run may hold the name.
   const automationName = (id: string) => automationNames?.get(id)
     ?? rows.find(row => row.session.automationId === id && row.session.title.startsWith("[Auto] "))?.session.title.slice("[Auto] ".length)
@@ -706,15 +853,22 @@ function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProp
     const nested = descendants(row.session.id)
     return <React.Fragment key={row.session.id}>
       <SessionRow row={row} nested={nested} child={flat && Boolean(row.session.parentSessionId)} {...rowProps} />
-      {nested.length > 0 && <ChildGroup parent={row} rows={nested} openChoices={openChoices}
+      {nested.length > 0 && <ChildGroup parent={row} rows={nested}
         kind={nested.every(item => related.has(item.session.id)) ? "related" : "child"} {...rowProps} />}
     </React.Fragment>
   }
   // A run that leads someone's own session on the same pull request stays out, so that session is not tucked away with it.
   const automationOf = (row: Row) => flat || descendants(row.session.id).some(member => related.has(member.session.id) && !member.session.automationId)
     ? undefined : row.session.automationId
-  /** Lists families in order, gathering an automation's repeated runs where its newest one sits. */
-  const list = (items: Row[], startOpen = false) => {
+  // A long list draws its first screenful at once and the rest right after, so opening it is not held up by rows out of view.
+  let room = React.useDeferredValue(Infinity, firstRows)
+  const take = (items: Row[]) => {
+    const drawn = Math.min(items.length, room)
+    room -= drawn
+    return drawn
+  }
+  /** Lists the first `drawn` families in order, gathering an automation's repeated runs where its newest one sits. */
+  const list = (items: Row[], drawn: number, section = scope, startOpen = false) => {
     const runs = new Map<string, Row[]>()
     for (const row of items) {
       const id = automationOf(row)
@@ -722,25 +876,28 @@ function DayGroups({ rows, flat, unlabeled, matches, automationNames, ...rowProp
       if (!runs.has(id)) runs.set(id, [])
       runs.get(id)!.push(row)
     }
-    return items.map(row => {
+    return items.slice(0, drawn).map(row => {
       const id = automationOf(row)
       const group = id ? runs.get(id)! : []
       if (!id || group.length < 2) return family(row)
       if (group[0] !== row) return null
       const members = group.flatMap(run => [run, ...descendants(run.session.id)]).map(member => member.session.id)
-      return <AutomationGroup key={`automation:${id}`} name={automationName(id)} count={group.length} startOpen={startOpen}
+      return <AutomationGroup key={`automation:${id}`} name={automationName(id)} count={group.length}
+        // One automation can have a group in several sections at once, each opened or closed on its own.
+        openKey={`automation:${id}:${section}`} startOpen={startOpen}
         selected={members.find(member => member === rowProps.selected)} unread={members.some(member => unseen.has(member))}>
         {group.map(run => family({ ...run, title: run.title.replace(/^\[Auto\] /, "") }))}
       </AutomationGroup>
     })
   }
-  if (unlabeled) return <>{list([...pinned, ...recent])}</>
-  return <>{groups.map(([label, items]) => (
-    // The Archive starts closed: long-inactive families are kept, not shown.
-    <details className="session-day" data-group={label} key={label} open={label !== "Archive" || undefined}>
-      <summary>{label}<small>{items.length}</small><ChevronDown size={12} aria-hidden /></summary>
+  if (unlabeled) return <>{list([...pinned, ...recent], take([...pinned, ...recent]))}</>
+  return <>{groups.map(([label, items]) => {
+    // A closed section draws nothing until it is opened, and then all of it, so it takes no share of the first screenful.
+    const open = sidebarOpen(`group:${flat ? "Search" : label}`) ?? label !== "Archive"
+    const drawn = open ? take(items) : items.length
+    return <Section key={label} label={label} count={items.length} flat={flat}>
       {/* Repeated runs only tuck away once they are history: what needs the user, is running or was pinned stays in view. */}
-      {list(items, label !== "Recent" && label !== "Archive")}
-    </details>
-  ))}</>
+      {() => list(items, drawn, label, label !== "Recent" && label !== "Archive")}
+    </Section>
+  })}</>
 }

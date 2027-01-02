@@ -5,7 +5,7 @@ import { can } from "../auth/roles.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
-import { stripTrailingSlashes } from "../gateway/url.js"
+import { stripTrailingSlashes } from "@moyai/core"
 import { serveAttachment } from "../slack/files.js"
 import { slackInteractionBodyLimit } from "../slack/profiles.js"
 import { slackDecision, type SlackEventTelemetry } from "../slack/telemetry.js"
@@ -13,6 +13,7 @@ import { BotSlackAccess, BotSlackDirectory, BotSlackSetup, managerCallback, slac
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
 import { captureWebhookBodies, isRecord, slackSignatureVerifier } from "./integrations.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const oauthStateCookie = "moyai_slack_oauth_state"
 const revision = z.string().uuid()
@@ -192,12 +193,12 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       reply.header("cache-control", "no-store")
       const user = getRequestUser(request, config)!
       if (slack) return slack.managed.status(user, request.params.id, request.query.checkOnly === "true")
-      if ((await store?.getBot(request.params.id))?.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
+      if ((store && await botStore(store).getBot(request.params.id))?.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
       return { available: false }
     })
     routes.post<{ Params: { id: string } }>(botSlack, async (request, reply) => {
       if (!slack) {
-        if ((await store?.getBot(request.params.id))?.ownerId !== getRequestUser(request, config)!.id) {
+        if ((store && await botStore(store).getBot(request.params.id))?.ownerId !== getRequestUser(request, config)!.id) {
           throw new WorkspaceError("Bot unavailable.", 404)
         }
         throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
@@ -323,6 +324,10 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     routes.get<{ Params: { id: string } }>("/api/integrations/slack/users/:id", async (request, reply) => {
       reply.header("cache-control", "no-store")
       return { name: await slack.mentionedUserName(getRequestUser(request, config)!, request.params.id) }
+    })
+    routes.get("/api/integrations/slack/avatar", async (request, reply) => {
+      reply.header("cache-control", "no-store")
+      return { avatarUrl: await slack.viewerAvatar(getRequestUser(request, config)!) }
     })
     routes.get("/api/integrations/slack/threads/:id/files/:messageId/:fileId", (request, reply) => {
       const { id, messageId, fileId } = request.params as Record<string, string>

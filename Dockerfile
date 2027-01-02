@@ -34,13 +34,15 @@ RUN curl -fsSL --retry 3 https://storage.googleapis.com/antigravity-public/antig
 FROM node AS prod-deps
 WORKDIR /app
 COPY package.json package-lock.json ./
+COPY packages/core/package.json ./packages/core/
+COPY packages/durable/package.json ./packages/durable/
 COPY packages/shared/package.json ./packages/shared/
 COPY packages/runner/package.json ./packages/runner/
 COPY packages/server/package.json ./packages/server/
 COPY packages/web/package.json ./packages/web/
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --omit=dev --no-audit --no-fund --maxsockets=8 --fetch-timeout=60000 \
-      -w @moyai/shared -w @moyai/runner -w @moyai/server && \
+      -w @moyai/core -w @moyai/durable -w @moyai/shared -w @moyai/runner -w @moyai/server && \
     cd packages/server && \
     binary="$(node -p 'require("@temporalio/core-bridge/common.js").getPrebuiltPath()')" && \
     target="$(dirname "$binary")" && \
@@ -144,11 +146,15 @@ ENV MOYAI_ISOLATE_HARNESS=true
 COPY packages/runner/src/computer/terminal.py /usr/local/lib/moyai-terminal.py
 ENV MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
 COPY --from=prod-deps /app/package.json /app/package-lock.json ./
+COPY --from=prod-deps /app/packages/core/package.json ./packages/core/
+COPY --from=prod-deps /app/packages/durable/package.json ./packages/durable/
 COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/
 COPY --from=prod-deps /app/packages/runner/package.json ./packages/runner/
 COPY --from=prod-deps /app/packages/server/package.json ./packages/server/
 COPY --from=prod-deps /app/packages/server/node_modules ./packages/server/node_modules
 COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=builder /app/packages/core/dist ./packages/core/dist
+COPY --from=builder /app/packages/durable/dist ./packages/durable/dist
 COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
 COPY --from=builder /app/packages/runner/dist ./packages/runner/dist
 COPY --from=builder /app/packages/server/dist ./packages/server/dist

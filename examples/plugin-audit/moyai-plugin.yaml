@@ -1,0 +1,8 @@
+apiVersion: moyai.ai/v1
+kind: MoyaiPlugin
+id: audit
+name: Audit log and bash policy
+description: Writes one audit row after each turn and blocks risky bash commands before they run.
+version: 0.1.0
+sdk: ^2.0.0
+entry: index.mjs

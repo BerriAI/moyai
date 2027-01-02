@@ -276,6 +276,12 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id, error: { code: -32002, message: "Resource not found" } })
       return
     }
+    const sessionDirectory = process.env.ACP_TEST_SESSION_DIRECTORY
+    if (method === "session/resume" && sessionDirectory && params.cwd !== sessionDirectory) {
+      send({ id, error: { code: -32602, message: "Invalid params: session " + params.sessionId + " does not belong to cwd: " + params.cwd,
+        data: { sessionId: params.sessionId, cwd: params.cwd, directory: sessionDirectory } } })
+      return
+    }
     mcp = params.mcpServers?.find(server => ["litellm", "slack"].includes(server.name))?.url
     const configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
@@ -1025,12 +1031,15 @@ describe("ACP process reuse", () => {
     t.after(() => app.close())
     const req = request()
     const address = await app.listen({ host: "127.0.0.1", port: 0 })
-    for (const mode of ["baseline", "candidate"] as const) {
+    // The deadline is a clock time, so the modes are chosen to need no measured wait: one already due, one that may
+    // fall before or after the first tool call, and one the turn finishes long before.
+    const deadlines = { baseline: undefined, due: 0, candidate: 100, late: 60_000 }
+    for (const mode of ["baseline", "due", "candidate", "late"] as const) {
       const start = Date.now()
       const response = await fetch(address + "/turns", {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ ...req, runId: mode, prompt: "tool-first replay",
-          progressDeadline: mode === "candidate" ? start + 100 : undefined }),
+          progressDeadline: deadlines[mode] === undefined ? undefined : start + deadlines[mode] }),
         signal: AbortSignal.timeout(5_000),
       })
       assert.equal(response.status, 200)
@@ -1053,12 +1062,16 @@ describe("ACP process reuse", () => {
       }
       assert.equal(events.filter(event => event.type === "tool_call").length, 107)
       const statuses = events.filter(event => event.type === "status")
-      assert.deepEqual(statuses, mode === "baseline" ? [] : [
+      assert.deepEqual(statuses, mode === "baseline" || mode === "late" ? [] : [
         { type: "status", code: "long_wait", message: "I’m reading files." },
       ])
-      if (mode === "candidate") {
-        assert.ok(events.indexOf(statuses[0]) < events.findIndex(event => event.type === "delta" && event.text === "Done."))
-        assert.ok(firstReply! >= 100)
+      if (statuses.length) {
+        const notice = events.indexOf(statuses[0])
+        const firstToolCall = events.findIndex(event => event.type === "tool_call" && event.name !== "ToolSearch")
+        assert.ok(notice < events.findIndex(event => event.type === "delta" && event.text === "Done."))
+        // A due deadline is reported with the first tool call. A later one is never reported before it.
+        if (mode === "due") assert.equal(notice, firstToolCall + 1)
+        else assert.ok(notice > firstToolCall)
       }
       assert.equal(events.at(-1)?.type, "complete")
       t.diagnostic(`${mode}: first tool ${firstTool} ms, first visible-reply event ${firstReply} ms`)
@@ -3588,6 +3601,80 @@ describe("ACP process reuse", () => {
     assert.equal(setup?.setupCwd, workspace)
   })
 
+  it("resumes where the conversation started when the harness refuses it in the new checkout", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    const req = { ...request(), env: { ACP_TEST_LOG: log, ACP_TEST_SESSION_DIRECTORY: workspace } }
+    const nativeSessionId = await turn(bridge, req, workspace)
+    assert.ok(nativeSessionId)
+
+    execFileSync("git", ["init", "--quiet", repo])
+    const offset = (await messages()).length
+    // The conversation stays in the workspace root, so the prompt carries no separate-checkout note.
+    await turn(bridge, { ...req, runId: "after-clone", nativeSessionId }, workspace)
+    const calls = (await messages()).slice(offset)
+    const resumes = calls.filter(line => line.method === "session/resume")
+    assert.deepEqual(resumes.map(line => line.setupCwd), [repo, workspace])
+    assert.deepEqual(resumes.map(line => line.nativeId), [nativeSessionId, nativeSessionId])
+    assert.equal(calls.filter(line => line.method === "session/new").length, 0)
+    const prompts = calls.filter(line => line.method === "session/prompt")
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0].nativeId, nativeSessionId)
+
+    await turn(bridge, { ...req, runId: "warm", nativeSessionId }, workspace)
+    assert.equal((await messages()).at(-1)?.pid, prompts[0].pid)
+  })
+
+  it("resumes in the original checkout when a second checkout moves the turn to the workspace root", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    const other = join(workspace, "repositories", "example", "other-project")
+    await mkdir(other, { recursive: true })
+    execFileSync("git", ["init", "--quiet", repo])
+    const req = { ...request(), env: { ACP_TEST_LOG: log, ACP_TEST_SESSION_DIRECTORY: repo } }
+    const repoPrompt = [
+      `Moyai workspace root: ${workspace} (separate from the repository working directory).`,
+      `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspace, ".moyai/handoff-context.md")}, ${join(workspace, ".moyai/repositories.json")}, and ${join(workspace, "repositories/<owner>/<name>")}).`,
+      "Keep the current working directory for commands within the checked-out repository.",
+    ].join("\n") + `\n\n${req.prompt}`
+    const nativeSessionId = await turn(bridge, req, workspace, repoPrompt)
+    assert.equal((await messages()).findLast(line => line.method === "session/new")?.setupCwd, repo)
+
+    execFileSync("git", ["init", "--quiet", other])
+    const offset = (await messages()).length
+    // The conversation stays in its checkout, so the prompt keeps the workspace root note.
+    await turn(bridge, { ...req, runId: "second-clone", nativeSessionId }, workspace, repoPrompt)
+    const calls = (await messages()).slice(offset)
+    const resumes = calls.filter(line => line.method === "session/resume")
+    assert.deepEqual(resumes.map(line => line.setupCwd), [workspace, repo])
+    assert.deepEqual(resumes.map(line => line.nativeId), [nativeSessionId, nativeSessionId])
+    assert.equal(calls.filter(line => line.method === "session/new").length, 0)
+    assert.equal(calls.filter(line => line.method === "session/prompt").length, 1)
+  })
+
+  it("does not resume in a directory outside the workspace that a refusal names", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    const req = { ...request(), env: { ACP_TEST_LOG: log, ACP_TEST_SESSION_DIRECTORY: root } }
+    const nativeSessionId = await turn(bridge, req, workspace)
+
+    execFileSync("git", ["init", "--quiet", repo])
+    const offset = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    await assert.rejects(bridge.runTurn({ ...req, runId: "after-clone", nativeSessionId }, workspace,
+      new AbortController().signal, event => events.push(event)), /does not belong to cwd/)
+    const resumes = (await messages()).slice(offset).filter(line => line.method === "session/resume")
+    assert.deepEqual(resumes.map(line => line.setupCwd), [repo])
+  })
+
   it("rebinds a gateway-relayed Claude conversation to the sole checkout without reinitializing", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -4117,6 +4204,13 @@ describe("ACP process reuse", () => {
         terminal: { content: content(output("Moyai tool error: onepassword.access_denied\n1Password access was denied for this turn (HTTP 403).")) } },
       { name: "mcp__onepassword__list_onepassword", reason: "onepassword.lookup_failed", errorClass: "onepassword.lookup_failed", httpStatus: undefined,
         terminal: { content: content(output("Moyai tool error: onepassword.lookup_failed\nCould not retrieve the requested 1Password data.")) } },
+      { name: "mcp__litellm__litellm_publish_artifact", reason: "artifact.upstream_error", errorClass: "artifact.upstream_error", httpStatus: 504,
+        terminal: { content: content(output("Moyai tool error: artifact.upstream_error\nLiteLLM could not complete this MCP request (HTTP 504). " +
+          "The publish may or may not have completed, and it was not retried.")) } },
+      { name: "litellm: litellm_publish_files", reason: "artifact.rate_limited", errorClass: "artifact.rate_limited", httpStatus: 429,
+        terminal: { content: content("```\n" + output("Moyai tool error: artifact.rate_limited\nLiteLLM could not complete this MCP request (HTTP 429).") + "\n```") } },
+      { name: "mcp__litellm__litellm_publish_artifact", reason: "artifact.upstream_error", errorClass: "artifact.upstream_error", httpStatus: undefined,
+        terminal: { content: content(output("The page could not be stored. Ask the gateway admin to check artifact storage.")) } },
       { name: "slack_files: send_file", reason: "tool call failed", errorClass: "mcp.tool_failed",
         detail: "Connector did not provide a safe error detail",
         terminal: { content: content(output("Moyai tool error: github.checks_not_found\nNot available.")) } },
@@ -4481,6 +4575,17 @@ describe("ACP process reuse", () => {
       ["WebSearch", "web_search.invalid_arguments", content("Invalid query")],
       ["WebSearch", "web_search.rate_limited", {}, { output: "Received HTTP status 429 for " + privateInput }],
       ["WebSearch", "web_search.failed", content("Unexpected response")],
+      ["WebFetch", "web_fetch.network_error", { rawOutput: "getaddrinfo ENOTFOUND " + privateInput }],
+      ["WebFetch", "web_fetch.timeout", content("timeout of 60000ms exceeded")],
+      ["WebFetch", "web_fetch.rate_limited", content("Request failed with status code 429")],
+      ["WebFetch", "web_fetch.blocked", content("Unable to verify if domain is safe to fetch")],
+      ["WebFetch", "web_fetch.invalid_arguments", content("Invalid URL")],
+      // Words in the requested host or URL do not choose the class.
+      ["WebFetch", "web_fetch.network_error", content("getaddrinfo ENOTFOUND timeout.example")],
+      ["WebFetch", "web_fetch.timeout", content("connect ETIMEDOUT rate-limited.example:443")],
+      ["WebFetch", "web_fetch.failed", content("Request to https://rate-limited.example/timeout was refused")],
+      ["WebFetch", "web_fetch.failed", content("Unexpected response")],
+      ["WebFetch", undefined, { ...content("The server returned HTTP 404 Not Found."), status: "completed" }],
       ["TaskStop", "task_stop.not_running", content("Task b1 is not running (status: completed)")],
       ["TaskStop", "task_stop.not_found", { rawOutput: "No task found with ID: " + privateInput }],
       ["TaskStop", "task_stop.failed", content("Unexpected response")],

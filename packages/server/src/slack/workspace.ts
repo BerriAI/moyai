@@ -32,6 +32,7 @@ import type { AgentChatReceipt, AgentChatReply, ConversationRef } from "../agent
 import { slackDefinition } from "./definition.js"
 import { signInBlocks, slackBlocks } from "./cards.js"
 import { postWithTables, slackTableBlocks } from "./tables.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
@@ -89,6 +90,8 @@ interface SlackProfileLink {
   workspaceId: string
   slackUserId: string
   interactive?: boolean
+  /** Set when a managed bot offered the link, so the confirmation comes from that bot's own app. */
+  botId?: string
   nonce: string
   expiresAt: number
 }
@@ -346,12 +349,15 @@ const listedTtlMs = 60_000
 const unlistedTtlMs = 10_000
 const listedPassMs = 5_000
 const listedDeadlineMs = 2_000
+const profileTtlMs = 10 * 60_000
+const keptProfiles = 5_000
 const chunk = <T>(items: T[], size: number) =>
   Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size))
 
 export class SlackWorkspace extends AgentChatSurface {
   private readonly listed = new Map<string, { allowed: boolean; until: number }>()
   private readonly listing = new Map<string, Promise<void>>()
+  private readonly people = new Map<string, { found: ReturnType<typeof lookupSlackUser>; until: number }>()
   readonly managed: ManagedApps
   private readonly threads: SlackThreadEvents
   private readonly notices: SlackNotices
@@ -424,7 +430,18 @@ export class SlackWorkspace extends AgentChatSurface {
     const settings = await this.current()
     if (!settings?.botToken) return []
     const bindings = await this.messages.conversations(settings.installation, owner)
-    return bindings.filter(binding => !binding.conversationId.startsWith("bot-")).map(binding => binding.sessionId)
+    // A bot session's thread is read through the bot's own Slack app, so it is listed only while that app is installed.
+    const installed = new Map<string, Promise<boolean>>()
+    const readable = (conversationId: string) => {
+      if (!conversationId.startsWith("bot-")) return true
+      const botId = conversationId.split("/")[0]
+      if (!installed.has(botId)) {
+        installed.set(botId, this.managed.get(settings.installation, botId).then(app => Boolean(app?.botToken && app.botUserId)))
+      }
+      return installed.get(botId)!
+    }
+    const listed = await Promise.all(bindings.map(binding => readable(binding.conversationId)))
+    return bindings.filter((_, index) => listed[index]).map(binding => binding.sessionId)
   }
 
   // The Slack thread that shares this session's web messages, while Slack is still connected and the session still holds it:
@@ -664,12 +681,21 @@ export class SlackWorkspace extends AgentChatSurface {
     if (!binding) return null
     const [channel, threadTs] = binding.conversationId.slice(prefix.length).split("/")
     if (!channel || !threadTs) return null
+    // A top-level DM binding stores "dm" in the thread slot. It is not a Slack timestamp.
     // A bot's message ids carry its id first, so the timestamp is the last part.
     const openingTs = binding.openingMessageId?.split(":").at(-1)
     return {
-      installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId,
+      installation: settings.installation, workspaceId: settings.workspaceId, channel,
+      ...(threadTs !== "dm" && { threadTs }), senderId: binding.senderId,
       ...(openingTs && { openingTs }),
     }
+  }
+
+  /** The bot's own Slack app, which delivers and reads its conversations. */
+  private async managedBotClient(installation: string, botId: string) {
+    const app = await this.managed.get(installation, botId)
+    if (!app?.botToken) throw new WorkspaceError("This bot’s Slack app is disconnected.", 409)
+    return slackClient(app.botToken)
   }
 
   isActiveThread(installation: string, channel: string, threadTs: string) {
@@ -697,44 +723,80 @@ export class SlackWorkspace extends AgentChatSurface {
     }
   }
 
+  // A thread asks for the same people on every page and every time it is opened, and names
+  // and pictures rarely change. Each one is asked of Slack once and kept for a few minutes.
+  private person(installation: string, token: string, slackUserId: string) {
+    const key = `${installation}:${slackUserId}`
+    const kept = this.people.get(key)
+    if (kept && kept.until > Date.now()) return kept.found
+    const entry = { found: lookupSlackUser(token, slackUserId), until: Date.now() + profileTtlMs }
+    this.people.delete(key)
+    this.people.set(key, entry)
+    for (const oldest of this.people.keys()) {
+      if (this.people.size <= keptProfiles) break
+      this.people.delete(oldest)
+    }
+    // Slack may have been slow or limiting, so a lookup that found no name is asked again next time.
+    void entry.found.then(({ displayName }) => displayName, () => undefined).then(name => {
+      if (!name && this.people.get(key) === entry) this.people.delete(key)
+    })
+    return entry.found
+  }
+
   async readThread(
-    session: Pick<Session, "id" | "userId" | "teamId">, cursor?: string, oldest?: string, viewerId?: string,
+    session: Pick<Session, "id" | "userId" | "teamId" | "botId">, cursor?: string, oldest?: string, viewerId?: string,
   ): Promise<SlackThreadPage> {
-    const thread = await this.threadFor(session)
+    let thread = await this.threadFor(session)
+    // A bot session's thread lives where the bot's own Slack app was invited,
+    // and the workspace app may not be a member there. Read it through the
+    // bot's app, under the same requester-membership and binding checks.
+    const managedBotId = !thread && session.botId ? session.botId : undefined
+    if (managedBotId) thread = await this.managedThreadFor(session)
     const settings = await this.current()
-    if (!thread || !settings?.botUserId || thread.installation !== settings.installation) {
+    const app = managedBotId && thread ? await this.managed.get(thread.installation, managedBotId) : undefined
+    const botUserId = managedBotId ? app?.botUserId : settings?.botUserId
+    if (!thread || !settings?.botUserId || !botUserId || thread.installation !== settings.installation) {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
     const { installation, channel, threadTs, senderId } = thread
-    const { botUserId } = settings
-    const sharing = await this.webSync(session)
-    let webMessages = Boolean(sharing)
+    const sharing = managedBotId ? undefined : await this.webSync(session)
+    // The room check only decides whether web messages are shared. It asks Slack twice in a row, so it
+    // runs beside the membership check and the read below, and is awaited where its answer is used.
+    let shares = Promise.resolve(Boolean(sharing))
     if (sharing?.startedInWorkspace && !sharing.sync.target.channel.startsWith("D")) {
       const { sync, startedInWorkspace } = sharing
-      webMessages = await this.botClient(sync.installation)
+      shares = this.botClient(sync.installation)
         .then(bot => canSyncTo(bot, startedInWorkspace, sync.target.senderId, sync.target.channel)).catch(() => true)
     }
     // A participant's web messages always go through the thread.
-    const base = {
-      channel, senderId, botUserId, ...(viewerId && { viewerId }),
-      ...((webMessages || viewerId) && { webMessages: true }),
-      ...((viewerId || (webMessages && sharing?.startedInWorkspace)) && { webAnswers: true }),
+    const base = async () => {
+      const webMessages = await shares
+      return {
+        channel, senderId, botUserId, ...(viewerId && { viewerId }),
+        ...((webMessages || viewerId) && { webMessages: true }),
+        ...((viewerId || (webMessages && sharing?.startedInWorkspace)) && { webAnswers: true }),
+      }
     }
     const readerId = viewerId ?? senderId
     // Never read the bot DM history. It can contain private linking codes.
-    if (!threadTs || channel.startsWith("D")) return { ...base, messages: [] }
-    const token = await this.activeBotToken(installation)
+    if (!threadTs || channel.startsWith("D")) return { ...await base(), messages: [] }
+    const token = managedBotId ? app?.botToken : await this.activeBotToken(installation)
     if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
     const client = slackClient(token)
     await checkMembership(client, channel, senderId)
-    if (!cursor) await this.threads.watch(installation, channel, threadTs, session.id, senderId)
+    // A managed thread's events never feed the timeline, so there is nothing to watch.
+    if (!cursor && !managedBotId) await this.threads.watch(installation, channel, threadTs, session.id, senderId)
     // Only a full read needs the header's channel name. Membership is already checked, and a failure just omits it.
     const channelName = cursor || oldest ? undefined
       : client.conversations.info({ channel }).then(({ channel: room }) => room?.is_mpim ? undefined : room?.name, () => undefined)
     const page = await replyPage(client, channel, threadTs, botUserId, cursor, undefined, oldest)
+    // A managed app installed before users:read cannot read profiles. Names are a
+    // workspace-wide read that needs no channel membership, so the workspace app
+    // supplies them. They are optional: a failed token refresh only omits them.
+    const profileToken = managedBotId ? await this.activeBotToken(installation).catch(() => null) : token
     const profiles = new Map<string, ReturnType<typeof lookupSlackUser>>()
     const resolve = (id: string) => {
-      if (!profiles.has(id)) profiles.set(id, lookupSlackUser(token, id))
+      if (!profiles.has(id)) profiles.set(id, profileToken ? this.person(installation, profileToken, id) : Promise.resolve({}))
       return profiles.get(id)!
     }
     for (const message of page.messages) {
@@ -759,12 +821,15 @@ export class SlackWorkspace extends AgentChatSurface {
     }
     // The thread is ready, so a slow name may hold it up only briefly.
     const name = channelName && await Promise.race([channelName, delay(750)])
+    // The room check is Slack I/O too, so its answer is in hand before the last access check.
+    const shared = await base()
     // A reconnect, unlink or team change during Slack I/O invalidates the result.
+    const conversation = managedBotId ? managedConversation(managedBotId, channel, threadTs) : `${channel}:${threadTs}`
     if ((await this.current())?.installation !== installation ||
-        !await this.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)) {
+        !await this.messages.ownsConversation(installation, senderId, conversation, session)) {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
-    return { ...base, ...(name && { channelName: name }), threadTs, messages: page.messages, nextCursor: page.nextCursor,
+    return { ...shared, ...(name && { channelName: name }), threadTs, messages: page.messages, nextCursor: page.nextCursor,
       ...(Object.keys(users).length ? { users } : {}), ...(Object.keys(avatars).length ? { avatars } : {}) }
   }
 
@@ -787,12 +852,23 @@ export class SlackWorkspace extends AgentChatSurface {
     const { installation } = settings
     if (!await this.messages.storedLinkedSender(installation, { userId: viewer.id, teamId: viewer.teamId })) return undefined
     const token = await this.activeBotToken(installation)
-    return token ? (await lookupSlackUser(token, slackUserId)).displayName : undefined
+    return token ? (await this.person(installation, token, slackUserId)).displayName : undefined
+  }
+
+  /** The viewer's own Slack profile picture, when they have linked their Slack profile. */
+  async viewerAvatar(viewer: Pick<AuthUser, "id" | "teamId">) {
+    const settings = await this.current()
+    if (!settings?.botToken) return undefined
+    const { installation } = settings
+    const sender = await this.messages.storedLinkedSender(installation, { userId: viewer.id, teamId: viewer.teamId })
+    if (!sender) return undefined
+    const token = await this.activeBotToken(installation)
+    return token ? (await this.person(installation, token, sender.senderId)).avatarUrl : undefined
   }
 
   async attachmentSource(viewer: Pick<AuthUser, "id" | "teamId">, sessionId: string, messageId: string, fileId: string) {
     const missing = () => new WorkspaceError("Slack attachment not found.", 404)
-    const binding = async () => {
+    const binding = async (): Promise<SlackThread & { managedBotId?: string }> => {
       const session = await this.store.getSession(sessionId)
       if (!session || session.status === "archived") throw missing()
       if (!ownedBy(session, viewer)) {
@@ -801,10 +877,14 @@ export class SlackWorkspace extends AgentChatSurface {
         return access.thread
       }
       const thread = await this.threadFor(session)
-      if (!thread) throw missing()
-      return thread
+      if (thread) return thread
+      // A bot session's files were shared with the bot's own Slack app. The
+      // workspace app may not see that channel or the file at all.
+      const managed = session.botId ? await this.managedThreadFor(session) : null
+      if (!managed) throw missing()
+      return { ...managed, managedBotId: session.botId ?? undefined }
     }
-    const { channel, threadTs, senderId, installation } = await binding()
+    const { channel, threadTs, senderId, installation, managedBotId } = await binding()
     const direct = channel.startsWith("D")
     if (direct) {
       // Never enumerate a private chat. Only the owner's signed inputs to this
@@ -819,11 +899,14 @@ export class SlackWorkspace extends AgentChatSurface {
     return {
       sessionId, installation, attachments: this.store.attachments,
       resolve: async () => {
-        const bot = await this.botClient(installation)
+        const bot = managedBotId
+          ? await this.managedBotClient(installation, managedBotId)
+          : await this.botClient(installation)
         if (!direct) await checkMembership(bot, channel, senderId)
         const current = await binding()
         if (current.installation !== installation || current.senderId !== senderId ||
-            current.channel !== channel || current.threadTs !== threadTs) throw missing()
+            current.channel !== channel || current.threadTs !== threadTs ||
+            current.managedBotId !== managedBotId) throw missing()
         return { channel, threadTs, bot }
       },
     }
@@ -846,10 +929,13 @@ export class SlackWorkspace extends AgentChatSurface {
     })
     if (!cursor && !oldest) {
       const turns: Record<string, string> = {}
-      const prefix = `${page.channel}:`
+      // A bot session's Slack turns carry the managed message key.
+      const prefixes = [`${page.channel}:`, ...(session.botId ? [`${session.botId}:${page.channel}:`] : [])]
       for (const run of await this.store.listRuns(session.id)) {
+        const prefix = prefixes.find(candidate => run.operationKey.startsWith(candidate))
+        if (!prefix) continue
         const ts = run.operationKey.slice(prefix.length)
-        if (run.operationKey.startsWith(prefix) && /^\d+\.\d+$/.test(ts)) turns[ts] = run.id
+        if (/^\d+\.\d+$/.test(ts)) turns[ts] = run.id
       }
       page.turns = turns
     }
@@ -993,9 +1079,10 @@ export class SlackWorkspace extends AgentChatSurface {
     if (!session || session.status === "archived") return
     const managed = session.botId ? await this.managedThreadFor(session) : null
     const thread = managed ?? await this.threadFor(session)
-    if (!thread?.threadTs) return
     // Moyai can be tagged partway down a thread. Sessions started elsewhere and synced here use the root.
-    const timestamp = thread.openingTs ?? thread.threadTs
+    // A bot's top-level DM has no thread, so its opening message takes the mark.
+    const timestamp = thread?.openingTs ?? thread?.threadTs
+    if (!thread || !timestamp || (!managed && !thread.threadTs)) return
     // A bot session's thread belongs to the bot's own Slack app, so it reacts itself.
     const app = managed && session.botId ? await this.managed.delivery(thread.installation, session.botId) : undefined
     if (managed && !app) return
@@ -1143,7 +1230,10 @@ export class SlackWorkspace extends AgentChatSurface {
     const event = slackRequestEvent(request)
     if (resume) slackDecision(event, "stored", "waiting_for_link")
     // Separately installed bots have no interactivity endpoint. Older links also used plain text.
-    const data: SlackProfileLink = { ...pending, installation, workspaceId, slackUserId: userId, interactive: !managed }
+    const data: SlackProfileLink = {
+      ...pending, installation, workspaceId, slackUserId: userId, interactive: !managed,
+      ...(request.managedBotId && { botId: request.managedBotId }),
+    }
     const payload = Buffer.from(JSON.stringify(data)).toString("base64url")
     const url = new URL(`${this.publicUrl}/`)
     url.hash = `slack_profile_link=${payload}.${this.profileLinkSignature(payload)}`
@@ -1183,7 +1273,7 @@ export class SlackWorkspace extends AgentChatSurface {
     if (confirmation) {
       const { resuming, responseUrl } = confirmation
       if (responseUrl) this.replaceSignInPrompt(responseUrl, resuming)
-      else if (!data.interactive) this.announceLink(data.installation, data.slackUserId)
+      else if (!data.interactive) this.announceLink(data.installation, data.slackUserId, undefined, data.botId)
       return { ...base, resuming }
     }
     const botToken = await this.activeBotToken(data.installation).catch(() => null)
@@ -1196,9 +1286,13 @@ export class SlackWorkspace extends AgentChatSurface {
       .catch(() => console.warn("Slack sign-in confirmation failed"))
   }
 
-  announceLink(installation: string, slackUserId: string, text = "✅ You’re successfully connected to Moyai.") {
-    void this.activeBotToken(installation)
-      .then(botToken => botToken && this.deliver(botToken, { channel: slackUserId, senderId: slackUserId }, text))
+  announceLink(installation: string, slackUserId: string, text = "✅ You’re successfully connected to Moyai.", managedBotId?: string) {
+    // A link a managed bot offered is confirmed by that bot's own app, never the
+    // workspace app: the person may only ever have talked to the bot.
+    void (managedBotId
+      ? this.managed.delivery(installation, managedBotId)
+      : this.activeBotToken(installation).then(token => token ? { token, author: undefined } : undefined))
+      .then(identity => identity && this.deliver(identity.token, { channel: slackUserId, senderId: slackUserId }, text, undefined, undefined, identity.author))
       .catch(() => console.warn("Slack link confirmation failed"))
   }
 
@@ -1252,15 +1346,22 @@ export class SlackWorkspace extends AgentChatSurface {
   }
 
   async notifyCredentialHandoff(session: Session, original: Run, message: string) {
-    const thread = await this.threadFor(session)
+    let thread = await this.threadFor(session)
+    // A bot session's conversation belongs to the bot's own Slack app: check
+    // membership and deliver the notice through it, not the workspace app.
+    const managedBotId = !thread && session.botId ? session.botId : undefined
+    if (managedBotId) thread = await this.managedThreadFor(session)
     if (!thread || !original.initiatorUserId) return
     const source = (await this.store.turnStart(session.id, original.id))?.source as Record<string, string> | undefined
     const userId = source?.kind === "slack" ? source.senderId : thread.senderId
     const profile = await this.messages.linkedSender(thread.installation, { userId: original.initiatorUserId, teamId: session.teamId }, userId)
     if (!profile || !userId) return
-    const bot = await this.botClient(thread.installation)
+    const bot = managedBotId
+      ? await this.managedBotClient(thread.installation, managedBotId)
+      : await this.botClient(thread.installation)
     if (!thread.channel.startsWith("D")) await checkMembership(bot, thread.channel, userId)
-    await this.notifyRequester(thread.installation, { channel: thread.channel, threadTs: thread.threadTs, senderId: userId }, message)
+    await this.notifyRequester(thread.installation,
+      { channel: thread.channel, threadTs: thread.threadTs, senderId: userId }, message, undefined, managedBotId)
   }
 
   private async notifyRequester(
@@ -1681,7 +1782,7 @@ export class SlackWorkspace extends AgentChatSurface {
     if (request.managedBotId) {
       const { installation, workspaceId } = settings
       const id = request.managedBotId
-      const bot = await this.store.getBot(id)
+      const bot = await botStore(this.store).getBot(id)
       const app = await this.managed.get(installation, id)
       if (!bot?.enabled || bot.incognito || !workspaceId || !app?.botToken || !app.botUserId || (!direct && !threadTs)) {
         return slackDecision(event, "ignored", "managed_app_unavailable")

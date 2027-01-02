@@ -24,6 +24,7 @@ async function setup(t: TestContext, origin?: string) {
   const server = new McpServer({ name: "slack", version: "1.0.0" })
   registerSearch(server, {
     binding: { botUserId: "UBOT" }, fromSlack: Boolean(origin), origin: origin ? { channel: origin } : undefined,
+    readChannel: (_channel, action) => action(),
     async channel(id) {
       if (!shared.has(id) || (origin?.startsWith("C") && id === "G1")) throw new WorkspaceError("Channel access denied.", 403)
       return bot
@@ -278,6 +279,7 @@ test("search requires a channel in its schema when the conversation has none to 
     const server = new McpServer({ name: "slack", version: "1.0.0" })
     registerSearch(server, {
       binding: { botUserId: "UBOT" }, fromSlack: Boolean(origin), origin: origin ? { channel: origin } : undefined,
+      readChannel: (_channel, action) => action(),
       async channel() { throw new WorkspaceError("Channel access denied.", 403) },
     })
     const client = new Client({ name: "test", version: "1.0.0" })

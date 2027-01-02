@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { createHmac, randomUUID } from "node:crypto"
+import { get, type IncomingMessage } from "node:http"
 import { Readable } from "node:stream"
 import { test } from "node:test"
 import Fastify from "fastify"
@@ -8,7 +9,7 @@ import { ATTACHMENT_PROMPT, BotSchema, RunSchema, type Session } from "@moyai/sh
 import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError, WebClient, type KnownBlock } from "@slack/web-api"
 import { SlackNotices } from "./notices.js"
 import { postWebMessage } from "./sync.js"
-import { signSessionToken } from "../auth/auth.js"
+import { getRequestUser, signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { GatewayLogin, SignInRequired } from "../gateway/login.js"
@@ -27,6 +28,8 @@ import { slackCommandHelp, type SlackEffortCatalog, type SlackModelCatalog, type
 import { deliverSlackReply, formatSlackReply, respondToInteraction, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
 import { watchTurn } from "./turn-watch.js"
 import { SlackThreadEvents, threadMessage } from "./thread.js"
+import { goalStore } from "../plugins/goals/store.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -1690,7 +1693,7 @@ test("a resumed named mention uses the original bot and thread", async t => {
   const announce = t.mock.method(workspace, "announceLink", () => {})
   const settings = (await receiver.current())!
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-1256", ownerId: user.id, name: "Docs Bot", harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   const key = `slack:managed:${settings.installation}:${bot.id}`
@@ -1704,11 +1707,43 @@ test("a resumed named mention uses the original bot and thread", async t => {
   }, settings, bot.id)
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(await confirm(), true)
-  assert.deepEqual(announce.mock.calls.map(call => call.arguments), [[settings.installation, "U2"]])
+  // The confirmation is addressed to the bot's own app, which offered the link.
+  assert.deepEqual(announce.mock.calls.map(call => call.arguments), [[settings.installation, "U2", undefined, bot.id]])
   assert.equal(starts.length, 1)
   assert.equal(starts[0].message?.source.threadTs, "1700.101")
   assert.equal(starts[0].message?.source.botUserId, "U42")
   assert.equal((await store.getSession(starts[0].sessionId))?.botId, bot.id)
+})
+
+test("a managed bot's link confirmation is delivered by its own app, or not at all", async t => {
+  const { store, workspace, delivered } = await setup()
+  t.after(() => workspace.close())
+  const settings = (await workspace.current())!
+  const now = new Date().toISOString()
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
+    id: "bot-4242", ownerId: user.id, name: "Docs Bot", harnessId: "codex", createdAt: now, updatedAt: now,
+  }))
+  const box = new SecretBox(config.sessionSecret)
+  const key = `slack:managed:${settings.installation}:${bot.id}`
+  await store.updateGatewayGrant(key, async () => box.seal(key, {
+    botUserId: "U42", appId: "A42", signingSecret: "s", botToken: "test-managed", name: bot.name,
+  }))
+  const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)) }
+  workspace.announceLink(settings.installation, "U2", undefined, bot.id)
+  await settle()
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].botToken, "test-managed")
+  assert.deepEqual(delivered[0].target, { channel: "U2", senderId: "U2" })
+  assert.match(delivered[0].text, /successfully connected/)
+  // Without the bot's app the confirmation is skipped, never sent by the workspace app.
+  await store.updateGatewayGrant(key, async () => null)
+  workspace.announceLink(settings.installation, "U2", undefined, bot.id)
+  await settle()
+  assert.equal(delivered.length, 1)
+  // A link the workspace app offered still confirms through it.
+  workspace.announceLink(settings.installation, "U2")
+  await settle()
+  assert.equal(delivered.at(-1)?.botToken, "bot-oauth-token")
 })
 
 test("only the latest Slack task resumes when mentions finish out of order", async t => {
@@ -3977,6 +4012,92 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.equal(await workspace.isActiveThread(installation, "C1", root), false)
 })
 
+test("opening a Slack thread checks the room beside the read and asks for each person once", async t => {
+  const { send, signIn, link, workspace, starts } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const root = "1700.100"
+  await send(slackEvent("run checks", "channel", "U2", { ts: root }))
+  const id = starts[0].sessionId
+  // Every Slack call waits for the next round, so the rounds count how long a reader waits on Slack.
+  const waiting: Array<() => void> = []
+  const asked: string[] = []
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    asked.push(method)
+    await new Promise<void>(resolve => waiting.push(resolve))
+    if (method === "conversations.info") {
+      return { ok: true, channel: { id: body.channel, name: "release", is_member: true, is_channel: true, is_archived: false,
+        is_private: false, context_team_id: "T1" } }
+    }
+    if (method === "conversations.members") return { ok: true, members: ["U2"] }
+    if (method === "users.info") return { ok: true, user: { profile: { real_name: `Person ${String(body.user)}` } } }
+    return { ok: true, messages: [
+      { ts: root, user: "U2", text: "run checks" },
+      { ts: "1700.101", user: "U3", text: "new report for <@U9>" },
+      { ts: "1700.102", user: "U4", text: "thanks <@U3>" },
+    ] }
+  })
+  const read = async () => {
+    asked.length = 0
+    let rounds = 0
+    let page: Awaited<ReturnType<typeof workspace.sessionThread>> | undefined
+    const reading = workspace.sessionThread(user, id).then(result => { page = result })
+    while (!page) {
+      for (let turn = 0; turn < 20 && !page; turn++) await new Promise(resolve => setImmediate(resolve))
+      if (page) break
+      assert.ok(waiting.length, "the read is waiting on something other than Slack")
+      rounds++
+      for (const release of waiting.splice(0)) release()
+    }
+    await reading
+    return { rounds, page, people: asked.filter(method => method === "users.info").length }
+  }
+  const first = await read()
+  assert.deepEqual(first.page.users, { U3: "Person U3", U4: "Person U4", U9: "Person U9" })
+  // The room and the reader's membership are asked for together, then the room's members beside the replies, then the people.
+  assert.equal(first.rounds, 3)
+  assert.equal(first.people, 3)
+  const again = await read()
+  assert.deepEqual(again.page.users, first.page.users)
+  assert.equal(again.rounds, 2)
+  // Opening the thread again asks Slack for nobody it has just named.
+  assert.equal(again.people, 0)
+})
+
+test("a Slack thread is not returned when its owner unlinks while the room check is still out", async t => {
+  const { send, signIn, link, workspace, starts } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await send(slackEvent("run checks", "channel", "U2", { ts: "1700.100" }))
+  const id = starts[0].sessionId
+  let members = 0
+  let room!: () => void
+  const asked = new Promise<void>(resolve => {
+    t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+      if (method === "conversations.info") {
+        return { ok: true, channel: { id: body.channel, name: "release", is_member: true, is_channel: true, is_archived: false,
+          is_private: false, context_team_id: "T1" } }
+      }
+      // The reader's own membership answers at once. The room's members, asked for after its details, stay out.
+      if (method === "conversations.members" && ++members === 2) {
+        resolve()
+        await new Promise<void>(release => { room = release })
+      }
+      if (method === "conversations.members") return { ok: true, members: ["U2"] }
+      return { ok: true, messages: [{ ts: "1700.100", user: "U2", text: "run checks" }] }
+    })
+  })
+  const reading = workspace.sessionThread(user, id)
+  await asked
+  // The replies are read and every other check has passed by now.
+  for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve))
+  await send(slackEvent("unlink"))
+  room()
+  await assert.rejects(reading, /not found/)
+})
+
 test("a late mention retains recent context across long history without exposing the execution suffix", async t => {
   const { send, signIn, link, workspace, starts } = await setup()
   t.after(() => workspace.close())
@@ -4425,7 +4546,7 @@ test("a merged bot session PR gets its check mark from the bot's own app", async
   const { store, receiver, workspace, starts, confirm } = await pendingLink(t)
   const settings = (await receiver.current())!
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-1257", ownerId: user.id, name: "Docs Bot", harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   const key = `slack:managed:${settings.installation}:${bot.id}`
@@ -5881,6 +6002,12 @@ test("a channel participant can read the transcript but not the owner's local ha
     if (!path) assert.ok(view.events.some((event: { payload: { text?: string } }) => event.payload.text === text))
     assert.equal(Object.hasOwn(view, "localHandoffs"), false)
   }
+  // A participant reads a long conversation the way its owner does: the latest events, then the earlier ones.
+  const latest = (await guest("GET", "?tail=1")).json()
+  assert.deepEqual(latest.events.map((event: { payload: { text?: string } }) => event.payload.text), [text])
+  const earlier = await guest("GET", `/history?before=${latest.eventsAfter + 1}`)
+  assert.equal(earlier.statusCode, 200)
+  assert.deepEqual([...earlier.json().events, ...latest.events], (await owner("GET")).json().events)
   assert.equal((await guest("GET", downloadPath)).statusCode, 404)
 })
 
@@ -5895,6 +6022,7 @@ for (const [reason, change] of [
     await change(ctx)
     assert.equal((await ctx.guest("GET")).statusCode, 404)
     assert.equal((await ctx.guest("GET", "/events")).statusCode, 404)
+    assert.equal((await ctx.guest("GET", "/history?before=2")).statusCode, 404)
     assert.equal((await ctx.guest("POST", "/messages", { content: "hi" })).statusCode, 404)
     assert.equal(ctx.posts.length, 0)
   })
@@ -6390,7 +6518,7 @@ test("a slow Slack holds up neither this person's own sessions nor the finished 
   await settle()
   const before = received.length
   const shared = complete.sessions.find(session => session.sharedBy)!
-  t.mock.method(store, "listGoals", async () => [{ sessionId: shared.id, userId: user.id, updatedAt: "2026-12-22T00:00:00Z" }] as never)
+  t.mock.method(goalStore(store), "listGoals", async () => [{ sessionId: shared.id, userId: user.id, updatedAt: "2026-12-22T00:00:00Z" }] as never)
   store["notifyUserSessions"](teammate.id)
   await settle()
   assert.equal(received.length, before + 1)
@@ -6437,4 +6565,99 @@ test("a mentioned person is named only for linked viewers", async t => {
   assert.equal(await name("UGONE"), undefined)
   assert.equal(await name("../channels"), undefined)
   assert.equal(await name("U3", { ...user, id: "unlinked" }), undefined)
+})
+
+test("a linked viewer gets their own Slack profile picture", async t => {
+  const { send, signIn, link, workspace } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  assert.equal(await workspace.viewerAvatar(user), undefined)
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const asked: unknown[] = []
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    assert.equal(method, "users.info")
+    asked.push(body.user)
+    return { ok: true, user: { id: body.user, name: "taylor", profile: { image_192: "https://avatars.example.test/taylor.png" } } }
+  })
+  assert.equal(await workspace.viewerAvatar(user), "https://avatars.example.test/taylor.png")
+  assert.equal(await workspace.viewerAvatar({ ...user, id: "unlinked" }), undefined)
+  assert.equal(asked.length, 1)
+})
+
+test("a teammate's shared session reaches the viewer's list stream as a whole-list signal, never as a named row", async t => {
+  const { id, guest, send, reply, store, sessions, teammate, workspace, login } = await sharedWeb(t)
+  const mine = await sessions.createSession({ title: "Mine", userId: teammate.id, teamId: teammate.teamId })
+  // The same routes again, on a server whose stream can check its viewer is still signed in.
+  const app = Fastify()
+  const dev = { ...config, authMode: "dev" as const }
+  registerSessionRoutes(app, dev, store, sessions, new LiteLLMGateway(config, login).skills, async request => getRequestUser(request, dev), workspace, workspace)
+  t.after(() => app.close())
+  const address = await app.listen({ host: "127.0.0.1", port: 0 })
+  const token = signSessionToken({ ...teammate, name: teammate.id, email: `${teammate.id}@example.test`, role: "member" }, config.sessionSecret)
+  // The page's own flags: name changed rows, and name new and removed sessions. An earlier test in this file leaves
+  // the global fetch replaced, so the stream is read with a plain request.
+  const frames: { changed: string[] | "all"; added?: string[]; removed?: string[] }[] = []
+  const stream = get(`${address}/api/sessions/stream?signal=1&rows=1`, { headers: { authorization: `Bearer ${token}` } })
+  t.after(() => stream.destroy())
+  const response = await new Promise<IncomingMessage>((resolve, reject) => stream.on("response", resolve).on("error", reject))
+  assert.equal(response.statusCode, 200)
+  let buffer = ""
+  response.setEncoding("utf8").on("error", () => {}).on("data", (chunk: string) => {
+    buffer += chunk
+    for (let split = buffer.indexOf("\n\n"); split !== -1; split = buffer.indexOf("\n\n")) {
+      const line = buffer.slice(0, split).split("\n").find(item => item.startsWith("data: "))
+      buffer = buffer.slice(split + 2)
+      if (line) frames.push(JSON.parse(line.slice(6)))
+    }
+  })
+  /** Every signal the stream sent since the last call, once it has had time to send them. */
+  const signals = async (wake = true) => {
+    // The viewer's stream is woken by their own changes, and otherwise by the watcher's poll, which this stands in for.
+    if (wake) store["notifyUserSessions"](teammate.id)
+    await new Promise(resolve => setTimeout(resolve, 150))
+    return frames.splice(0)
+  }
+  const list = async () => ((await guest("GET", null)).json() as { sessions: Session[] }).sessions
+  const row = async () => (await list()).find(session => session.id === id)
+  const named = async () => (await app.inject({ method: "GET", url: `/api/sessions?ids=${id},${mine.id}`, headers: { authorization: `Bearer ${token}` } }))
+    .json() as { partial: boolean; sessions: Session[] }
+
+  assert.deepEqual(await signals(false), [{ changed: "all" }])
+  assert.deepEqual((await list()).map(session => session.id), [mine.id], "the teammate's session is not listed before this person joins it")
+
+  // The session becomes shared with this person while their page is open: they reply in its Slack thread.
+  await send(reply("1700.150", "from Slack"))
+  const joined = await signals()
+  assert.ok(joined.length > 0, "joining a session is signalled")
+  assert.ok(joined.every(frame => frame.changed === "all" && !frame.added && !frame.removed), JSON.stringify(joined))
+  assert.equal((await row())?.sharedBy, "a teammate")
+
+  // It changes. The stream speaks for this person's own rows, so the shared one is never named: the whole list is read.
+  await store.updateSession(id, { title: "Renamed by its owner" })
+  const renamed = await signals()
+  assert.ok(renamed.length > 0, "a change to a joined session is signalled")
+  assert.ok(renamed.every(frame => frame.changed === "all"), JSON.stringify(renamed))
+  assert.equal((await row())?.title, "Renamed by its owner")
+  // A request for rows by id answers with this person's own rows only, so a page must not ask it for a shared one.
+  assert.deepEqual([(await named()).partial, (await named()).sessions.map(session => session.id)], [true, [mine.id]])
+
+  // Its pull request merges, which does not touch the session's own `updatedAt`.
+  await store.upsertSessionPullRequest({ repository: "o/r", prNumber: 7, sessionId: id, branch: "task", headSha: "a".repeat(40), status: "open" })
+  const opened = await signals()
+  await store.updateSessionPullRequest("o/r", 7, { status: "merged" })
+  const merged = await signals()
+  assert.deepEqual((await row())?.pullRequests?.map(pr => pr.status), ["merged"])
+  assert.ok(opened.length > 0 && merged.length > 0, `a joined session's pull request is signalled: ${JSON.stringify([opened, merged])}`)
+  assert.ok([...opened, ...merged].every(frame => frame.changed === "all"))
+
+  // This person's own row is still named, alone.
+  await store.updateSession(mine.id, { title: "Mine, renamed" })
+  assert.deepEqual(await signals(false), [{ changed: [mine.id] }])
+
+  // The shared session goes away.
+  await store.deleteSession(id)
+  const removed = await signals()
+  assert.ok(removed.length > 0, "a joined session that is gone is signalled")
+  assert.ok(removed.every(frame => frame.changed === "all" && !frame.removed), JSON.stringify(removed))
+  assert.deepEqual((await list()).map(session => session.id), [mine.id])
 })

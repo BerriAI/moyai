@@ -136,6 +136,51 @@ describe("SkillsHub diagnostics", () => {
     assert.equal(span.attributes["moyai.gateway.error_status"], 422)
   })
 
+  it("records the requested name for a missing catalog lookup", async () => {
+    const login = {
+      request: async () => Response.json({ detail: "private upstream detail" }, { status: 404 }),
+    } as unknown as DelegatedGatewayLogin
+    await assert.rejects(new SkillsHub(login).archive({ userId: "user-1", revision: "rev-1" }, "missing"), {
+      statusCode: 404, message: "This skill is no longer available.",
+    })
+    const span = exporter.getFinishedSpans().at(-1)
+    assert.equal(span?.attributes["moyai.skills.action"], "lookup")
+    assert.equal(span.attributes["moyai.skills.name"], "missing")
+    assert.doesNotMatch(JSON.stringify(span.events), /private upstream detail/)
+  })
+
+  it("distinguishes an absent stored archive from other archive 404s", async () => {
+    const path = "/skill-hub/skills/reference"
+    const item = { id: "ref", name: "reference", visibility: "public", content_url: path + "/content", download_url: path + "/archive" }
+    for (const [body, statusCode] of [
+      [JSON.stringify({ detail: "This skill has no stored Agent Skills archive" }), 422],
+      [JSON.stringify({ detail: "Skill not found" }), 404],
+      ["not JSON", 404],
+      [null, 404],
+    ] as const) {
+      const login = {
+        request: async (_userId: string, requested: string) => {
+          if (requested === path) return Response.json(item)
+          assert.equal(requested, item.download_url)
+          return new Response(body, { status: 404 })
+        },
+      } as unknown as DelegatedGatewayLogin
+      await assert.rejects(new SkillsHub(login).archive({ userId: "user-1", revision: "rev-1" }, item.name), {
+        statusCode,
+        message: statusCode === 422 ? "This skill has no downloadable SKILL.md in LiteLLM." : "This skill is no longer available.",
+      })
+      const span = exporter.getFinishedSpans().at(-1)
+      assert.equal(span?.attributes["moyai.skills.action"], "archive")
+      assert.equal(span.attributes["moyai.skills.name"], item.name)
+      assert.equal(span.attributes["http.response.status_code"], 404)
+      if (statusCode === 422) {
+        assert.equal(span.attributes["error.type"], "SkillArchiveMissing")
+        assert.equal(span.attributes["moyai.gateway.error_status"], 422)
+      }
+      assert.doesNotMatch(JSON.stringify(span.events), /no stored Agent Skills archive/)
+    }
+  })
+
   it("records publish transport diagnostics without exposing details", async (t) => {
     const warn = t.mock.method(console, "warn", () => {})
     const login = {
@@ -154,6 +199,7 @@ describe("SkillsHub diagnostics", () => {
     const span = exporter.getFinishedSpans().at(-1)
     assert.equal(span?.name, "moyai.gateway.skills")
     assert.equal(span.attributes["moyai.skills.action"], "publish")
+    assert.equal(span.attributes["moyai.skills.name"], "demo-skill")
     assert.equal(span.attributes["moyai.gateway.error_source"], "upstream")
     assert.equal(span.attributes["error.type"], "TypeError")
     assert.equal(span.attributes["moyai.gateway.error_code"], "UND_ERR_SOCKET")

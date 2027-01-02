@@ -1,11 +1,15 @@
+import { settingsSection } from "./settingsSection"
 import type { BoardScope } from "./components/kanbanState"
+import { navTab } from "./navTab"
 
 const settingsSections = [
   "profile", "session-preferences", "personal-credentials", "usage", "people-and-access", "connections",
   "security-privacy", "gateway", "harnesses", "session-execution", "notifications",
 ] as const
 
-export type SettingsSection = typeof settingsSections[number]
+export type BuiltInSettingsSection = typeof settingsSections[number]
+/** A built-in section, or one a plugin added to the `settings.section` slot. */
+export type SettingsSection = BuiltInSettingsSection | (string & {})
 const connectionProviders = ["github", "gitlab", "slack", "microsoft-teams", "onepassword"] as const
 export type ConnectionProvider = typeof connectionProviders[number]
 const peopleAccessTabs = ["users", "team-members", "teams", "roles", "sso"] as const
@@ -29,10 +33,21 @@ export type AppRoute =
   | ArtifactRoute
   | CustomizationRoute
   | SettingsRoute
+  | PluginRoute
 
-export type NavTab = AppRoute["tab"]
+/** A tab a plugin added to the `nav.tab` slot, at `/plugin/<id>`. */
+export type PluginRoute = { tab: "plugin"; id: string }
 
-export function defaultRoute(tab: NavTab): AppRoute {
+/** The built-in tabs. */
+export type NavTab = Exclude<AppRoute["tab"], "plugin">
+
+/** The id of the `nav.tab` entry a route belongs to. */
+export function routeTabId(route: AppRoute): string {
+  return route.tab === "plugin" ? route.id : route.tab
+}
+
+/** Where a tab opens: `tab` is a built-in tab or the id of one a plugin added. */
+export function defaultRoute(tab: string): AppRoute {
   switch (tab) {
     case "sessions": return { tab, sessionId: null }
     case "board": return { tab, scope: { kind: "all" }, q: "", harnessId: null }
@@ -41,6 +56,7 @@ export function defaultRoute(tab: NavTab): AppRoute {
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "customizations": return { tab, section: "knowledge", q: "" }
     case "settings": return { tab, section: "profile" }
+    default: return { tab: "plugin", id: tab }
   }
 }
 
@@ -90,9 +106,17 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
   }
   const [, page, segment] = /^\/([^/]+)(?:\/([^/]+))?\/?$/.exec(pathname) ?? []
   switch (page) {
-    case "sessions": return { tab: page, sessionId: decodeSegment(segment)?.trim() || null }
+    case "sessions": {
+      const sessionId = decodeSegment(segment)?.trim() || null
+      // The API keeps the session list's event stream at this name. Read as a session, it would never finish loading.
+      return { tab: page, sessionId: sessionId === "stream" ? null : sessionId }
+    }
     case "settings": {
       const segmentValue = decodeSegment(segment)
+      // A section a plugin added owns its address, ahead of the former addresses below.
+      if (segmentValue && !settingsSections.some(value => value === segmentValue) && settingsSection.get(segmentValue)) {
+        return { tab: page, section: segmentValue }
+      }
       if (segmentValue === "knowledge") return { tab: "customizations", section: "knowledge", q }
       if (segmentValue === "automation-triggers") return defaultRoute("automations")
       if (isOnePasswordLocator(segmentValue) || (
@@ -122,6 +146,12 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
       return { tab: page, section }
     }
     case "automations": return { tab: page, automationId: decodeSegment(segment), q }
+    case "plugin": {
+      // Its own prefix keeps a plugin's tab clear of every built-in and former address.
+      const id = decodeSegment(segment)
+      if (id && navTab.get(id) && defaultRoute(id).tab === "plugin") return { tab: page, id }
+      break
+    }
     case "artifacts": {
       // Old links picked a section with ?view= and a person with ?owner=; the one list and its from: filter replace them.
       const owner = params.get("owner")
@@ -172,7 +202,7 @@ export function appRouteUrl(
   switch (route.tab) {
     case "sessions": path = route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/"; break
     case "settings":
-      if (route.section !== "profile") path += "/" + route.section
+      if (route.section !== "profile") path += "/" + encodeURIComponent(route.section)
       if (route.section === "connections" && route.provider) {
         params.set("provider", route.provider)
         params.set("view", route.workspace || route.provider === "onepassword" ? "workspace" : "account")
@@ -196,6 +226,7 @@ export function appRouteUrl(
       if (route.scope.kind === "project") params.set("project", route.scope.folderId)
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
       break
+    case "plugin": path += "/" + encodeURIComponent(route.id); break
   }
   if ("q" in route && route.q && !(route.tab === "customizations" && route.section === "skills" && route.skillName)) params.set("q", route.q)
   if (route.tab === "board" && route.harnessId) params.set("harness", route.harnessId)

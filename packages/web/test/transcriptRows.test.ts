@@ -3,7 +3,8 @@ import test from "node:test"
 import type { SessionEvent } from "@moyai/shared"
 import { createSessionTimeline } from "../src/components/sessionTimeline"
 import { slackTimeline } from "../src/components/slackTimeline"
-import { hasOtherSpeakers, stoppedReplies, transcriptRows } from "../src/components/transcriptRows"
+import { firstKeptRow, hasOtherSpeakers, stoppedReplies, transcriptRows } from "../src/components/transcriptRows"
+import { nextStep } from "../src/components/historySteps"
 
 let seq = 0
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], at: number, runId: string | null = "run"): SessionEvent {
@@ -91,6 +92,21 @@ test("a Slack thread that has not loaded is shared only when two people wrote in
   assert.equal(shared([from("U2", "1"), from("U3", "2")]), true)
 })
 
+test("a timeline's rows are read for other speakers once, and only as far as the first one", () => {
+  const slack = (mine: boolean, at: number) => event("user_message", { text: "hi", slack: { mine, senderId: mine ? "U1" : "U2" } }, at)
+  const { items } = createSessionTimeline([slack(true, 1), slack(false, 2), ...Array.from({ length: 50 }, (_, i) => slack(true, 3 + i))]).snapshot()
+  let reads = 0
+  // The transcript asks again on every draw, with the same rows until the timeline changes.
+  const rows = new Proxy(items, { get(target, key, receiver) {
+    if (typeof key === "string" && /^\d+$/.test(key)) reads++
+    return Reflect.get(target, key, receiver) as unknown
+  } })
+  assert.equal(hasOtherSpeakers(rows), true)
+  assert.equal(hasOtherSpeakers(rows), true)
+  assert.equal(reads, 2)
+  assert.equal(hasOtherSpeakers(items.slice(0, 1)), false)
+})
+
 test("a bot chat heads each reply with its time, so scheduled runs in a row stay apart", () => {
   const day = 86_400
   const wake = (at: number, runId: string, scheduled = true) => event("user_message", { text: "Audit", automatic: true, ...(scheduled && { scheduled }) }, at, runId)
@@ -107,4 +123,35 @@ test("a bot chat heads each reply with its time, so scheduled runs in a row stay
 test("the rest of a steered turn is headed after the steer, and a second prompt that day needs no label", () => {
   const list = rows([prompt(0), running(1), say("Looking.", 2), event("user_message", { text: "also this", steered: true }, 4), answer(9)], { headings: true })
   assert.deepEqual(list.flatMap(row => row.kind === "heading" ? [Date.parse(row.at) / 1000] : []), [0, 1, 4])
+})
+
+test("history steps double while the page keeps up, stop at a ceiling, and shrink after a slow one", () => {
+  // The first draw holds the latest three rows. Laid out quickly or not, the step after it adds six.
+  assert.equal(nextStep(3, 1), 6)
+  assert.equal(nextStep(3, 400), 6)
+  assert.deepEqual([6, 12, 24, 24].map(rows => nextStep(rows, 5)), [12, 24, 24, 24])
+  // A step that took twice the time allowed is followed by one half its size, and never by fewer than six rows.
+  assert.equal(nextStep(24, 120), 12)
+  assert.equal(nextStep(24, 90), 16)
+  assert.equal(nextStep(6, 500), 6)
+  // A clock too coarse to time the step counts as keeping up.
+  assert.equal(nextStep(12, 0), 24)
+})
+
+test("history that lands above keeps every row already drawn, also one that reads differently with its start loaded", () => {
+  // Four answered turns with steps. The conversation opened on the last two, cut inside the third turn's steps.
+  const turn = (n: number) => [prompt(n * 10, `r${n}`), running(n * 10 + 1, `r${n}`), tool(n * 10 + 2, `r${n}`), tool(n * 10 + 3, `r${n}`), answer(n * 10 + 4, `r${n}`)]
+  const all = [1, 2, 3, 4].flatMap(turn)
+  const whole = rows(all)
+  const latest = rows(all.slice(13))
+  const key = (row: (typeof whole)[number]) => row.kind === "message" ? row.event.id : `${row.kind} ${row.id}`
+  assert.deepEqual(shape(latest), [{ work: ["activity"] }, "assistant_message", "user_message", { work: ["activity"] }, "assistant_message"])
+  // The cut turn's steps are another row once its first tool call has loaded. That row is drawn in their place.
+  assert.notEqual(key(latest[0]), key(whole[7]))
+  assert.equal(firstKeptRow(latest, whole, key), 7)
+  assert.deepEqual(whole.slice(8).map(key), latest.slice(1).map(key))
+  // Rows that all stayed the same start at the first of them, and rows that are all gone say so.
+  assert.equal(firstKeptRow(latest.slice(1), whole, key), 8)
+  assert.equal(firstKeptRow(whole, whole, key), 0)
+  assert.equal(firstKeptRow([latest[0]], whole, key), -1)
 })
