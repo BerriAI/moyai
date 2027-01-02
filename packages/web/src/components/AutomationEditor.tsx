@@ -81,7 +81,10 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
   // An effort belongs to the model it was picked or saved for. When the effective model changes, through the
   // Model or the Harness picker or a different workspace default, it starts at that model's own default.
   const [effortChoice, setEffortChoice] = React.useState<{ model: string; value: ReasoningEffort | null }>()
-  const savedEffortApplies = !!editing && modelId === (editing.modelId ?? "") && harnessId === (editing.harnessId ?? defaults?.harnessId ?? "")
+  // The model the saved effort was saved for. It stays while that model stays, whatever the harness.
+  const savedEffortModel = editing ? editing.modelId
+    || (defaults && workspaceDefaultModel(defaults.modelId, editing.harnessId ?? defaults.harnessId, models)) || "" : ""
+  const savedEffortApplies = !!editing && effortModel === savedEffortModel
   const effort = effortChoice ? effortChoice.model === effortModel ? effortChoice.value : null
     : savedEffortApplies ? editing?.reasoningEffort ?? null : null
   const [frequency, setFrequency] = React.useState<Frequency>(schedule.frequency)
