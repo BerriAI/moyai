@@ -44,6 +44,8 @@ it("gives OpenCode a generated config unless the turn or the runner supplies one
   delete process.env.OPENCODE_CONFIG_CONTENT
   try {
     assert.equal(JSON.parse(spawned("opencode").OPENCODE_CONFIG_CONTENT!).model, "moyai/gpt-5.4")
+    // No search provider can be chosen in a headless session, so the tool is left out.
+    for (const ask of [false, true]) assert.equal(JSON.parse(spawned("opencode", { ask }).OPENCODE_CONFIG_CONTENT!).websearch, false)
     assert.deepEqual(spawned("opencode", { overrides: { OPENCODE_CONFIG_CONTENT: "{}" } }), { BASE: "1" })
     process.env.OPENCODE_CONFIG_CONTENT = "{}"
     assert.deepEqual(spawned("opencode"), { BASE: "1" })
