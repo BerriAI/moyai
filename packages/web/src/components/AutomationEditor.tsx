@@ -76,9 +76,14 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
   // each render so a passing harness never changes what was asked for.
   const refit = harnessId !== (modelChoice?.harnessId ?? editing?.harnessId ?? defaults?.harnessId)
   const modelId = refit ? modelForChangedHarness(models, harnessId, wantedModel, defaults) : wantedModel
-  // Undefined until picked. Another model starts at its own default effort.
-  const [effortChoice, setEffortChoice] = React.useState<ReasoningEffort | null>()
-  const effort = effortChoice !== undefined ? effortChoice : modelId === (editing?.modelId ?? "") ? editing?.reasoningEffort ?? null : null
+  // The model the effort applies to, including a workspace default the harness resolves.
+  const effortModel = modelId || (defaults && workspaceDefaultModel(defaults.modelId, harnessId, models)) || ""
+  // An effort belongs to the model it was picked or saved for. When the effective model changes, through the
+  // Model or the Harness picker or a different workspace default, it starts at that model's own default.
+  const [effortChoice, setEffortChoice] = React.useState<{ model: string; value: ReasoningEffort | null }>()
+  const savedEffortApplies = !!editing && modelId === (editing.modelId ?? "") && harnessId === (editing.harnessId ?? defaults?.harnessId ?? "")
+  const effort = effortChoice ? effortChoice.model === effortModel ? effortChoice.value : null
+    : savedEffortApplies ? editing?.reasoningEffort ?? null : null
   const [frequency, setFrequency] = React.useState<Frequency>(schedule.frequency)
   const [time, setTime] = React.useState(schedule.time)
   const [day, setDay] = React.useState(schedule.day)
@@ -146,7 +151,7 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
       }),
       // A bot brings its own harness and model, so leave the saved ones alone while one is chosen.
       ...(botId ? {} : listsReady ? { ...(harnessChoice ? { harnessId: harnessChoice } : {}), modelId: modelId || null, reasoningEffort: effort }
-        : modelChoice ? { modelId: modelId || null, reasoningEffort: effort } : {}),
+        : { ...(modelChoice ? { modelId: modelId || null } : {}), ...(modelChoice || effortChoice ? { reasoningEffort: effort } : {}) }),
       enabled: editing?.enabled ?? true,
     })
   }
@@ -229,8 +234,8 @@ export function AutomationEditor({ bots, harnesses, models, defaults, editing, a
         </Field>}
         {(listsReady || editing?.modelId) && <Field label="Model">
           <div className="automation-model-row">
-            <SearchSelect label="Model" value={modelId} onChange={id => { setModelChoice({ modelId: id, harnessId }); if (id !== modelId) setEffortChoice(null) }} options={modelOptions} />
-            <EffortSelect modelId={modelId || defaultModel || ""} value={effort} onChange={setEffortChoice} />
+            <SearchSelect label="Model" value={modelId} onChange={id => setModelChoice({ modelId: id, harnessId })} options={modelOptions} />
+            <EffortSelect modelId={effortModel} value={effort} onChange={value => setEffortChoice({ model: effortModel, value })} />
           </div>
         </Field>}
       </>}
