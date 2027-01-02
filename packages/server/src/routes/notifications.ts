@@ -1,10 +1,10 @@
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { SessionNotifications } from "@moyai/shared"
-import { directoryId } from "../auth/accounts.js"
 import { actingUser, getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import { personId } from "../plugins/notifications/comments.js"
 import { notificationStore } from "../plugins/notifications/store.js"
 
 const ReadInput = z.object({ ids: z.array(z.string().min(1).max(100)).min(1).max(200).optional() }).strict()
@@ -22,15 +22,16 @@ export function registerNotificationRoutes(app: FastifyInstance, config: AppConf
   app.get("/api/notifications", rateLimit, async (request, reply): Promise<SessionNotifications | void> => {
     const user = reader(request)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return notifications.listNotifications(directoryId(user), user.id)
+    return notifications.listNotifications(await personId(store, user), user.id)
   })
 
   // Without `ids` every line is marked read. Another person's line is left as it is.
   app.post("/api/notifications/read", rateLimit, async (request, reply): Promise<SessionNotifications | void> => {
     const user = reader(request)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    await notifications.markNotificationsRead(directoryId(user), ReadInput.parse(request.body ?? {}).ids)
-    return notifications.listNotifications(directoryId(user), user.id)
+    const me = await personId(store, user)
+    await notifications.markNotificationsRead(me, ReadInput.parse(request.body ?? {}).ids)
+    return notifications.listNotifications(me, user.id)
   })
 
   // The owner takes back an invitation. The person can no longer open the session, and their line about it goes.
@@ -39,7 +40,12 @@ export function registerNotificationRoutes(app: FastifyInstance, config: AppConf
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const session = await store.getSession(request.params.id)
     if (!session || session.userId !== user.id) return reply.status(404).send({ error: "Session not found" })
-    if (!await notifications.removeAsk(session.id, request.params.userId)) return reply.status(404).send({ error: "Nobody by that name was asked in." })
-    return { ok: true, asks: await notifications.sessionAsks(session.id) }
+    // With the session locked, as a reply is, so a reply being written cannot land after its writer is removed.
+    const asks = await store.withSession(session.id, async tx => {
+      const locked = notificationStore(tx)
+      return await locked.removeAsk(session.id, request.params.userId) ? locked.sessionAsks(session.id) : null
+    })
+    if (!asks) return reply.status(404).send({ error: "Nobody by that name was asked in." })
+    return { ok: true, asks }
   })
 }

@@ -216,8 +216,7 @@ export function registerSessionRoutes(
       return reply.status(404).send({ error: "Session not found" })
     }
     const route = `${request.method === "HEAD" ? "GET" : request.method} ${path}`
-    const otherTeamUpload = path.endsWith("/uploads/:fileId") && session && session.teamId !== user.teamId
-    if (session && session.userId !== user.id && askedRoutes.has(route) && !otherTeamUpload && await isAsked(user, session, request)) return
+    if (session && session.userId !== user.id && askedRoutes.has(route) && await isAsked(user, session, request)) return
     if (session && session.userId !== user.id && participantRoutes.has(route) && await isParticipant(user, session)) return
     if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
       return reply.status(404).send({ error: "Session not found" })
@@ -1025,8 +1024,9 @@ export function registerSessionRoutes(
 
     const heartbeat = setInterval(() => {
       if (!reply.raw.writableEnded) reply.raw.write(heartbeatFrame(request))
-      // Leaving the channel, unlinking or an owner's revoke ends a participant's stream.
-      if (session.userId !== user.id) void isAsked(user, session, request).then(asked => asked || isParticipant(user, session))
+      // Leaving the channel, unlinking, an owner's revoke or the session turning incognito ends another person's stream.
+      if (session.userId !== user.id) void store.getSession(id)
+        .then(async now => Boolean(now && !now.incognito && (await isAsked(user, now, request) || await isParticipant(user, now))))
         .then(allowed => { if (!allowed) reply.raw.end() }, () => {})
     }, 15_000)
 

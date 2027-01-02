@@ -297,6 +297,31 @@ for (const backend of ["memory", "postgres"]) {
     assert.equal((await call(tin, "POST", "/api/notifications/read", { everyone: true })).statusCode, 400)
   })
 
+  it(`${backend}: a person reached through a linked sign-in gets the notification and the session`, options, async t => {
+    const { store, person, call, chat, ask, say, notifications } = await serve(t, backend)
+    const [ishaan, tin] = await Promise.all(["Ishaan", "Tin"].map(name => person(name)))
+    // Each has a second sign-in that their directory row holds as a grant, as a password account linked to SSO does.
+    const linked = async (one: AuthUser): Promise<AuthUser> => {
+      const id = `sso-${randomUUID()}`
+      await store.updateUser(one.id, { addGrantId: id })
+      return { ...one, id }
+    }
+    const [ishaanSso, tinSso] = [await linked(ishaan), await linked(tin)]
+    const session = await chat(ishaanSso)
+
+    assert.equal((await ask(ishaanSso, session, [ishaan])).statusCode, 400)
+    assert.equal((await ask(ishaanSso, session, [tin])).statusCode, 202)
+    assert.equal((await notifications(tinSso)).unread, 1)
+    assert.equal((await notifications(tin)).unread, 1)
+    assert.equal((await call(tinSso, "GET", `/api/sessions/${session.id}`)).statusCode, 200)
+    assert.equal((await say(tinSso, session, "On it.")).statusCode, 202)
+    const owner = await notifications(ishaanSso)
+    assert.equal(owner.unread, 1)
+    assert.equal(owner.notifications[0].kind, "replied")
+    assert.equal((await call(ishaanSso, "DELETE", `/api/sessions/${session.id}/asks/${tin.id}`)).statusCode, 200)
+    assert.equal((await call(tinSso, "GET", `/api/sessions/${session.id}`)).statusCode, 404)
+  })
+
   it(`${backend}: removing someone, deleting the session or making it incognito ends their access and their notification`, options, async t => {
     const { store, person, call, chat, ask, say, notifications } = await serve(t, backend)
     const [ishaan, tin, moe] = await Promise.all(["Ishaan", "Tin", "Moe"].map(name => person(name)))
