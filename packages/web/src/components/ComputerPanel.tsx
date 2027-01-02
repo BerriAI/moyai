@@ -1,5 +1,5 @@
 import React from "react"
-import { Camera, Circle, Download, Film, Image, Maximize, Minimize, Monitor, MousePointer2, PanelRight, Square, X } from "lucide-react"
+import { Camera, Circle, Download, Film, Image, KeyRound, Maximize, Minimize, Monitor, MousePointer2, PanelRight, Square, X } from "lucide-react"
 import type { ComputerMedia, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { mediaName, mediaUrl } from "./mediaFile"
@@ -53,6 +53,8 @@ function RemoteComputerPanel({ computer, session }: ComputerPanelProps) {
   const [mode, setMode] = React.useState<"view" | "connecting" | "control">("view")
   const control = mode !== "view"
   const [subscription, setSubscription] = React.useState<"claude" | "codex">()
+  // Most people never sign in with a personal plan. Keep the offer closed until asked for.
+  const [offer, setOffer] = React.useState(false)
   const [launchFailed, setLaunchFailed] = React.useState(false)
   const [ending, setEnding] = React.useState(false)
   const release = React.useRef<{ disconnected: boolean } | null>(null)
@@ -63,6 +65,7 @@ function RemoteComputerPanel({ computer, session }: ComputerPanelProps) {
   const message = error || state?.recordingError
   const taken = state?.controlled && !control
   const paused = !!(control || taken || request)
+  const offerable = !!state?.running && !paused
 
   React.useEffect(() => {
     const update = () => setFullscreen(document.fullscreenElement === panel.current)
@@ -123,6 +126,8 @@ function RemoteComputerPanel({ computer, session }: ComputerPanelProps) {
           onClick={() => control ? void finish("release") : start()}>
           <MousePointer2 /> {subscription ? "End session" : control ? "Release control" : "Take control"}
         </Button>
+        {state?.subscriptions && <Button size="icon" variant="ghost" title="Use your subscription" aria-label="Use your subscription"
+          aria-pressed={offer && offerable} disabled={!offerable} onClick={() => setOffer(!offer)}><KeyRound /></Button>}
         {!fullscreen && <Button size="icon" variant="ghost" title={expanded ? "Show chat" : "Expand computer"}
           aria-label={expanded ? "Show chat" : "Expand computer"} className="computer-expand"
           onClick={() => setExpanded(!expanded)}><PanelRight /></Button>}
@@ -136,7 +141,7 @@ function RemoteComputerPanel({ computer, session }: ComputerPanelProps) {
         <Button size="icon" variant="ghost" aria-label="Close computer" title="Close computer" onClick={() => show(false)}><X /></Button>
       </div>
 
-      {state?.subscriptions && state.running && !taken && !request && !control && (
+      {state?.subscriptions && offer && offerable && (
         <section className="computer-request" aria-label="Personal subscriptions">
           <strong>Use your subscription</strong>
           <p>Sign in inside the CLI to work in this sandbox. Only use trusted workspaces. Disconnecting closes the CLI and clears its profile. Chat still uses the gateway.</p>
