@@ -112,8 +112,6 @@
 .comment-message > small, .comment-asks { display: block; margin: var(--ui-space-2) 0 0; padding: 0; list-style: none; font-size: var(--ui-text-xs); color: var(--ui-muted); }
 .comment-asks > li, .comment-asks [role="group"] { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--ui-space-4); min-height: var(--ui-space-8); }
 .comment-asks [role="alert"] { color: var(--ui-danger); }
-.comment-asks [data-slot="button"] { min-width: var(--ui-control-height); }
-.comment-asks [data-variant="link"] { padding-inline: 0; color: inherit; text-decoration: underline; }
 /* The comment a notification opened on. The ring is drawn outside the row, so nothing moves. */
 .comment-message[data-opened] { border-radius: var(--ui-radius-xs); background: var(--ui-selection); box-shadow: 0 0 0 var(--ui-space-4) var(--ui-selection); }
 /* Its time sits inside the ring, where it cannot meet the row below. */

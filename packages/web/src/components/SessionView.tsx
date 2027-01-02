@@ -342,17 +342,6 @@ export function SessionView({
   const panelAvailable = Boolean(panel && sidePanels.find(({ id }) => id === panel)?.available(panelState))
   const openPanel = !computer.open && panelAvailable ? panel : null
   const filesOpen = openPanel === "files"
-  // A visit that came for one comment shows the conversation, whatever was left open over it.
-  const [shownFor, setShownFor] = React.useState(openOn)
-  if (openOn !== shownFor) {
-    setShownFor(openOn)
-    if (openOn) {
-      if (computer.open) computer.show(false)
-      setArtifact(undefined)
-      setPanel(null)
-      setPanelExpanded(false)
-    }
-  }
   const mediaOpen = openPanel === "media"
   const pullRequestOpen = openPanel === "pullRequest"
   React.useEffect(() => {
@@ -390,6 +379,19 @@ export function SessionView({
   const [detailsOpen, setDetailsOpen] = React.useState(() =>
     !session?.isBotChat && (window.matchMedia?.("(min-width: 1180px)").matches ?? true))
   const phone = usePhone()
+  // A visit that came for one comment shows the conversation, whatever was left open over it. On a phone the
+  // session's details cover it too.
+  const [shownFor, setShownFor] = React.useState(openOn)
+  if (openOn !== shownFor) {
+    setShownFor(openOn)
+    if (openOn) {
+      if (computer.open) computer.show(false)
+      setArtifact(undefined)
+      setPanel(null)
+      setPanelExpanded(false)
+      if (phone) setDetailsOpen(false)
+    }
+  }
   const [composing, setComposing] = useComposing()
   const { message: draft, submitting, error: sendError, sends } = React.useSyncExternalStore(composerDraft.subscribe, composerDraft.get)
   const prompt = draft.text

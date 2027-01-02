@@ -5324,6 +5324,23 @@ test("without skills and connectors, @ still offers teammates and nothing else i
   assert.ok(editor)
 })
 
+test("a notification opened on a phone closes the session details over the conversation", async t => {
+  t.mock.method(globalThis, "fetch", async (path: string) =>
+    Response.json(path.endsWith("/git") ? { repositories: [], truncated: false } : {}))
+  const { container, render } = await sessionView(t, "/", true)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "phone-details", userId: "alex", title: "Publish", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", sandboxId: "sandbox-1", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  await render(false, session)
+  const shade = () => container.querySelector(".details-shade")
+  if (!shade()) await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Session details"]')!.click())
+  assert.ok(shade(), "the details are open over the conversation")
+  await render(false, session, [], undefined, [], { openOn: { seq: 2 } })
+  assert.equal(shade(), null)
+})
+
 test("someone asked into a session sees its conversation, without the Slack mark or its owner's workspace", async t => {
   const v = await draftScenario(t)
   const shared = { ...v.a, sharedBy: "Tin Nguyen" }
