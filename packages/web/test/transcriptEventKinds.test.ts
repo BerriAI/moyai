@@ -668,7 +668,9 @@ test("a harness switch is drawn as a quiet note with its message, or a default o
 const silent: SessionEventKind[] = ["conversation_changed", "approval_request", "approval_decision", "approval_expired",
   "sandbox_allocated", "sandbox_checkpointed", "sandbox_checkpoint_failed", "sandbox_released", "sandbox_resumed", "skill_loaded",
   // Kept from a voice call. Nothing draws it yet.
-  "talk_turn"]
+  "talk_turn",
+  // A message between people. Stored by the server, and not drawn until the web part that shows it.
+  "comment"]
 kinds(...silent)
 test("approval, sandbox and conversation bookkeeping events draw nothing in the transcript", () => {
   for (const kind of silent) {
