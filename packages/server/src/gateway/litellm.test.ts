@@ -781,7 +781,18 @@ describe("gateway MCP connector OAuth endpoints", () => {
     })
   })
 
-  for (const status of [404, 405, 503]) {
+  it("uses the gateway sign-in when the link would return the browser to an address only this server can reach", async () => {
+    for (const [callback, direct] of [["https://gateway.example/callback", true], ["http://litellm.internal:4000/callback", false]] as const) {
+      const login = loginFor((path, init) => init.method === "POST"
+        ? Response.json({ authorization_url: "https://provider.example/authorize?state=handle", callback_url: callback })
+        : Response.json({ has_credential: false }))
+      const location = new URL(await new LiteLLMGateway(config, login).mcpAuthorizeLocation("user-1", "linear-1", authorizeParams))
+      assert.equal(location.origin, direct ? "https://provider.example" : "https://gateway.example")
+      assert.equal(location.pathname, direct ? "/authorize" : "/prefix/sso/key/generate")
+    }
+  })
+
+  for (const status of [400, 404, 405, 503]) {
     it(`falls back to the gateway sign-in when the gateway cannot return the link (${status})`, async () => {
       const login = loginFor((path, init) => {
         if (init.method === "POST") return new Response("unavailable", { status })

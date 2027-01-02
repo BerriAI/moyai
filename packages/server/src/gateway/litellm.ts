@@ -46,6 +46,7 @@ const McpAuthorizationUrlSchema = z.object({
     const protocol = URL.parse(value)?.protocol
     return protocol === "https:" || protocol === "http:"
   }),
+  callback_url: z.string().optional(),
 })
 
 export const McpOAuthTokenSchema = z.object({
@@ -1016,10 +1017,17 @@ export class LiteLLMGateway {
       if (!parsed.success) {
         throw Object.assign(new Error("The gateway returned an unusable connector sign-in link."), { statusCode: 502 })
       }
-      return parsed.data.authorization_url
+      // The gateway builds its callback from the address this server called it on. When that is not the
+      // address the browser uses, the provider would send the browser somewhere it cannot reach.
+      const callback = parsed.data.callback_url === undefined ? undefined : URL.parse(parsed.data.callback_url)?.origin
+      const root = await this.gatewayUiRoot()
+      if (parsed.data.callback_url === undefined || !root || callback === URL.parse(root)?.origin) {
+        return parsed.data.authorization_url
+      }
+      return this.mcpAuthorizeThroughGatewaySignIn(userId, serverId, params)
     }
     await response.body?.cancel()
-    if (![404, 405, 503].includes(response.status)) {
+    if (![400, 404, 405, 503].includes(response.status)) {
       throw Object.assign(new Error("The gateway refused to start the connector sign-in."), { statusCode: 502 })
     }
     return this.mcpAuthorizeThroughGatewaySignIn(userId, serverId, params)
