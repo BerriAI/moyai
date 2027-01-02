@@ -1,0 +1,191 @@
+---
+title: "Create bots and automations in LiteLLM Commit"
+sidebarTitle: "Bots and automations"
+description: "Save reusable instructions as bots, run background tasks from a bot chat, and trigger work on a schedule, a Slack mention or a webhook with automations."
+keywords:
+  - "bots"
+  - "automations"
+  - "schedule"
+  - "cron"
+  - "webhook"
+  - "background task"
+  - "delegate_task"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+A bot is a saved set of instructions for work you do often. An automation runs a bot or agent on a trigger: a schedule, a Slack mention, or a webhook.
+
+## Create a bot
+
+<Columns cols={2}>
+  <div>
+  1. Open **Bots** and choose **New bot**.
+  2. Name it and pick an icon.
+  3. Open **Instructions and settings** to add instructions.
+  4. Choose **Create bot**.
+</div>
+
+  <Frame>
+    <img
+      className="block dark:hidden"
+      alt="New bot dialog with a name field, icon choices and instructions section"
+      src="/images/new-bot-dialog.png"
+    />
+    <img
+      className="hidden dark:block"
+      alt="New bot dialog with a name field, icon choices and instructions section"
+      src="/images/dark/new-bot-dialog.png"
+    />
+  </Frame>
+</Columns>
+
+## Chat with a bot
+
+- Open **Bots → Chat** to resume your private conversation with a bot. There is one chat per user and bot.
+- The agent keeps its native session between turns. Bot instructions apply on every turn.
+
+## Run work in the background
+
+**Run in background** starts a separate session with its own workspace.
+
+- Give it the context it needs. It does not see the chat.
+- The chat receives the task link and the first turn's result. Open the task to keep working in its session.
+- Agents that support HTTP MCP can also call `delegate_task` from a bot chat. Runners must reach `MOYAI_PUBLIC_URL`.
+
+## Create an automation
+
+<Frame>
+  <img
+    className="block dark:hidden"
+    alt="New automation dialog with name, trigger, repeat, time, instructions and agent fields"
+    src="/images/new-automation-dialog.png"
+  />
+  <img
+    className="hidden dark:block"
+    alt="New automation dialog with name, trigger, repeat, time, instructions and agent fields"
+    src="/images/dark/new-automation-dialog.png"
+  />
+</Frame>
+
+1. Open **Automations** and choose **New automation** (or **Use a template**).
+2. Set **Name**, **Trigger**, and for schedules **Repeat** and **Time**.
+3. Write the **Instructions** and pick what to **Run with**.
+4. Choose **Create automation**.
+
+Select a bot to deliver results to the automation owner's chat with that bot.
+
+## Triggers
+
+| Trigger | Setup |
+| --- | --- |
+| Schedule | None. Times show in UTC in the dialog. |
+| Slack mentions | Uses `/hooks/slack`, verified with `SLACK_SIGNING_SECRET` |
+| Webhook | `POST /hooks/webhook` with `MOYAI_WEBHOOK_SECRET` as a bearer token |
+
+```bash
+curl -X POST https://commit.example.com/hooks/webhook \
+  -H "Authorization: Bearer $MOYAI_WEBHOOK_SECRET"
+```
+
+<Note>
+  The webhook request body format is still to be documented. Never put the secret in a URL or browser code.
+</Note>
+
+<Frame>
+  <img
+    className="block dark:hidden"
+    alt="Integrations page on the Automation triggers tab showing Slack mentions and Webhooks"
+    src="/images/integrations-triggers.png"
+  />
+  <img
+    className="hidden dark:block"
+    alt="Integrations page on the Automation triggers tab showing Slack mentions and Webhooks"
+    src="/images/dark/integrations-triggers.png"
+  />
+</Frame>
+
+## Concurrency
+
+- A bot's concurrent task limit covers manual, delegated and automated tasks. Set it to `0` for chat only.
+- Automations also have their own concurrency limit. An occurrence that arrives at capacity is skipped.
+
+## Schedules under Temporal
+
+With Temporal enabled, cron automations become Temporal Schedules on startup and after each edit.
+
+- Grant the worker permission to manage schedules.
+- Use the same timezone, task queue and signing secret on every replica.
+- Single-process mode schedules locally with Croner.

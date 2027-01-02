@@ -1,0 +1,115 @@
+---
+title: "Manage users and teams in LiteLLM Commit"
+sidebarTitle: "Users and teams"
+description: "Map Okta groups to LiteLLM teams, onboard users in waves, add password accounts, and manage roles, resets and removals from LiteLLM Commit Settings."
+keywords:
+  - "users"
+  - "teams"
+  - "okta groups"
+  - "onboarding"
+  - "team alias"
+  - "litellm team id"
+---
+
+<NavStyle />
+
+Teams come from LiteLLM and, with single sign-on, from Okta groups. A user's team decides which models and MCP tools they can use. [Connect Okta](/docs/deployment/connect-okta) and [connect LiteLLM](/docs/deployment/connect-litellm) first.
+
+<Frame>
+  <img
+    className="block dark:hidden"
+    alt="Users settings page listing one admin with team, role, sign-in method and last active columns"
+    src="/images/settings-users.png"
+  />
+  <img
+    className="hidden dark:block"
+    alt="Users settings page listing one admin with team, role, sign-in method and last active columns"
+    src="/images/dark/settings-users.png"
+  />
+</Frame>
+
+## Map groups to teams
+
+1. Create teams in LiteLLM. Grant each one the models and MCP servers it needs.
+2. Use the same team ID in the Okta claim and LiteLLM, or configure LiteLLM's alias mapping.
+3. Filter the claim to one team group per user.
+
+<Warning>
+  LiteLLM Commit picks one team per sign-in. With several groups in the claim, it takes the first in alphabetical order.
+</Warning>
+
+## Onboard in waves
+
+<Steps>
+  <Step title="Pilot">
+    Assign the pilot group to the app in Okta. Check that its users land in the expected team with the right models and MCP tools.
+  </Step>
+  <Step title="Roll out">
+    Assign the remaining groups in waves. SSO users appear in **Settings → Users** at first sign-in, as members.
+  </Step>
+</Steps>
+
+## Add a password account
+
+<Columns cols={2}>
+  <div>
+  1. Open **Settings → Users** and choose **Add user**.
+  2. Enter name and email.
+  3. Enter the LiteLLM team ID in **Team**.
+  4. Choose a role and a password of 12+ characters.
+  5. Choose **Add user** and share the password securely.
+</div>
+
+  <Frame>
+    <img
+      className="block dark:hidden"
+      alt="Add user dialog with full name, email, team, role and password fields"
+      src="/images/add-user-dialog.png"
+    />
+    <img
+      className="hidden dark:block"
+      alt="Add user dialog with full name, email, team, role and password fields"
+      src="/images/dark/add-user-dialog.png"
+    />
+  </Frame>
+</Columns>
+
+## Manage people
+
+From **Settings → Users**, admins can:
+
+- Change roles
+- Reset passwords for password users
+- Disable or remove users
+
+Change SSO team membership in Okta, not here.
+
+## Team aliases
+
+Under **Settings → Teams**, give each team a readable alias. People see the alias wherever their team appears. The team ID stays the identifier. Teams appear once a user belongs to one.
+
+## What members see
+
+- **Settings → Team members**: their team and its members
+- **Settings → Roles & permissions**: what each role can do
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};

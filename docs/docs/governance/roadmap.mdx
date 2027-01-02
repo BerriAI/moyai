@@ -1,0 +1,46 @@
+---
+title: "Governance roadmap (internal draft)"
+sidebarTitle: "Roadmap"
+description: "Internal draft of planned LiteLLM Commit governance and infrastructure features, for team review before anything is published. Not linked from navigation."
+hidden: true
+noindex: true
+---
+
+<NavStyle />
+
+<Warning>
+  Internal draft. None of these features ship today. Review with the team before publishing or linking this page.
+</Warning>
+
+This page lists gaps the team has identified. Each item names what exists today so the docs stay accurate until the feature ships.
+
+| Planned | Status | What exists today |
+| --- | --- | --- |
+| Image catalogue: dedicated containers per team, a catalogue to govern images, agents that build on top of images | In progress | One runner image per deployment (`opensandbox.sandboxImage`), per-blueprint size and setup commands |
+| Team workspaces: see the agents your team uses; managers see all teams and workspaces | Planned | Members see their team and its members; teams have separate sessions and automations |
+| Roles inside agents: RBAC roles visible in each harness | Planned | Admin and member roles in LiteLLM Commit; model and tool access per LiteLLM team |
+| Org-wide governance of agents across teams, users and keys | Planned | Organization-wide agent on/off in **Settings → Harnesses**; model, MCP and key limits in LiteLLM |
+| Dynamic infrastructure controls for AWS and mainframe environments | Planned | Helm values per deployment |
+| Egress controls on sandboxes from the product | Planned | Cluster egress policy, chart NetworkPolicy, `MOYAI_ALLOWED_GATEWAY_HOSTS` |
+| Turn sandboxes on demand | Planned | Warm pool min and max, ready reserve, idle timeout per blueprint |
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};

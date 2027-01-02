@@ -1,0 +1,86 @@
+---
+title: "Control which agents and models your organization uses"
+sidebarTitle: "Agent and model controls"
+description: "Turn coding agents on or off for the whole LiteLLM Commit organization, set default agent and model, and limit models, MCP tools and spend per team in LiteLLM."
+keywords:
+  - "harness"
+  - "disable agent"
+  - "session defaults"
+  - "model access"
+  - "budgets"
+  - "governance"
+---
+
+<NavStyle />
+
+Agents are controlled in LiteLLM Commit. Models, MCP tools, keys and spend are controlled per team in LiteLLM.
+
+## Turn agents on or off
+
+<Frame>
+  <img
+    className="block dark:hidden"
+    alt="Harnesses settings listing Claude Code, Codex, Hermes, Antigravity and Custom ACP Harness, each enabled"
+    src="/images/settings-harnesses.png"
+  />
+  <img
+    className="hidden dark:block"
+    alt="Harnesses settings listing Claude Code, Codex, Hermes, Antigravity and Custom ACP Harness, each enabled"
+    src="/images/dark/settings-harnesses.png"
+  />
+</Frame>
+
+Open **Settings → Harnesses** and clear an agent's checkbox to disable it.
+
+- A disabled agent disappears from pickers.
+- New sessions, switches and turns that use it are rejected.
+- At least one agent stays enabled. A setting that would disable all of them is ignored.
+- If the default agent is disabled, sessions fall back to the first enabled one.
+
+<Note>
+  This setting applies to the whole organization. Per-team agent controls are not available yet.
+</Note>
+
+## Set defaults
+
+**Settings → Session defaults** sets the default agent and model for new sessions. Model availability still depends on each user's AI gateway access. At install time, use `gateway.defaultModel`.
+
+## Limit models and tools per team
+
+Do this in LiteLLM:
+
+| Control | In LiteLLM |
+| --- | --- |
+| Which models a team can use | Team model access |
+| Which MCP servers a team can use | MCP server access |
+| Spend limits | Team and key budgets |
+| Single shared key vs per-user identity | Service account token or token exchange in **Settings → AI Gateway** |
+
+With a service account token, everyone uses that key's permissions. Use [token exchange](/docs/deployment/connect-litellm) or [sign in with LiteLLM](/docs/governance/sign-in#sign-in-with-litellm) so each user's own team limits apply.
+
+## Limit what runs in the sandbox
+
+- Choose the runner image with `opensandbox.sandboxImage`.
+- Add trusted setup commands per blueprint. See [Sandboxes](/docs/deployment/sandboxes).
+- Restrict egress. See [Sandbox security](/docs/governance/sandbox-security).
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};

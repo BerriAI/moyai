@@ -1,0 +1,155 @@
+---
+title: "Set up Okta single sign-on for LiteLLM Commit"
+sidebarTitle: "Okta SSO"
+description: "Connect Okta or another OIDC provider to LiteLLM Commit so your team signs in with SSO and lands in the right LiteLLM team, from Settings or at install time."
+keywords:
+  - "okta"
+  - "sso"
+  - "oidc"
+  - "single sign-on"
+  - "groups claim"
+  - "identity provider"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+Single sign-on lets your team sign in with Okta (or any OIDC provider) and join the LiteLLM team named in their token. You need an Okta admin and a LiteLLM Commit admin.
+
+<Frame>
+  <img
+    className="block dark:hidden"
+    alt="Single sign-on settings with the sign-in redirect URI, issuer URL, client ID, client secret and team claim"
+    src="/images/settings-sso.png"
+  />
+  <img
+    className="hidden dark:block"
+    alt="Single sign-on settings with the sign-in redirect URI, issuer URL, client ID, client secret and team claim"
+    src="/images/dark/settings-sso.png"
+  />
+</Frame>
+
+## Set up in Settings
+
+<Steps>
+  <Step title="Copy the redirect URI">
+    Open **Settings → Single sign-on → Set up SSO** and copy the **Sign-in redirect URI**. It ends in `/auth/oidc/callback`.
+  </Step>
+  <Step title="Create the Okta app">
+    - Type: **OIDC Web Application**
+    - Grants: **Authorization Code** and **Refresh Token**
+    - Paste the redirect URI
+    - Assign the users or groups that should sign in
+  </Step>
+  <Step title="Configure the authorization server">
+    - Use an Okta authorization server that issues access tokens for LiteLLM.
+    - Include the `groups` claim in the ID and access tokens, filtered to the groups you use as teams.
+  </Step>
+  <Step title="Enable SSO">
+    Enter the **Issuer URL** (for example `https://example.okta.com/oauth2/default`), **Client ID** and **Client secret**. Leave **Team claim** as `groups` if that is what Okta sends. Choose **Enable SSO**.
+  </Step>
+  <Step title="Test">
+    Open LiteLLM Commit in a separate browser session. It should redirect you to Okta.
+  </Step>
+</Steps>
+
+<Tip>
+  After SSO is on, everyone goes straight to the identity provider. Admins can still use the password form at `/?local`.
+</Tip>
+
+## Set up at install time
+
+1. Register `https://commit.example.com/auth/oidc/callback` (your host) in Okta.
+2. Create a Secret `moyai-okta` in the `moyai` namespace with key `MOYAI_SSO_CLIENT_SECRET`.
+3. Replace the `auth` block in your values:
+
+```yaml
+auth:
+  mode: accounts
+  sessionSecretExistingSecret: moyai-session
+  sso:
+    issuer: https://example.okta.com/oauth2/default
+    clientId: "<OKTA_CLIENT_ID>"
+    clientSecretExistingSecret: moyai-okta
+```
+
+With the install script, pass `--sso-issuer` and `--sso-client-id` and set `MOYAI_SSO_CLIENT_SECRET` in the environment.
+
+- Values apply on startup whenever they change. Edits in Settings stand until the Helm values change.
+- Optional: `auth.sso.scopes`, `auth.sso.teamClaim`, `auth.sso.audience`.
+- On a fresh install with SSO configured, there is no setup screen. The first person to sign in becomes admin, so assign only that person in Okta until they sign in.
+
+## Next
+
+[Add users and teams](/docs/governance/users-and-teams).

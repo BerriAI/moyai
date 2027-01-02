@@ -1,0 +1,167 @@
+---
+title: "Secure LiteLLM Commit sandboxes and network access"
+sidebarTitle: "Sandbox security"
+description: "Isolate LiteLLM Commit sandboxes, restrict egress, sign runner binding, pin allowed gateway hosts, protect inbound hooks, and handle secrets and credentials safely."
+keywords:
+  - "security"
+  - "egress"
+  - "network policy"
+  - "isolation"
+  - "runner bind"
+  - "secrets"
+  - "webhooks"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+Each session runs in its own sandbox: a Kubernetes Pod on the `portable` profile or a Firecracker microVM on `fast-sandbox`. These controls limit what a sandbox can reach and who can talk to it.
+
+## Isolation
+
+- One sandbox per session, with its own workspace.
+- Run runners as the non-root image user.
+- With [sign in with LiteLLM](/docs/governance/sign-in#sign-in-with-litellm), runners get a credential scoped to the active run and model, valid for up to one hour.
+- The approval button grants one-time permissions only. Requests for persistent access are cancelled.
+
+## Restrict egress
+
+If you restrict sandbox egress, allow:
+
+- DNS
+- The LiteLLM Commit server (callbacks and relays)
+- Your checkpoint bucket, if you use S3
+- `github.com` and `api.github.com`, if you use GitHub
+- Package registries your workflows need
+
+Test a clone, a model turn and a checkpoint restore under the policy.
+
+**Pin gateway hosts**: set `MOYAI_ALLOWED_GATEWAY_HOSTS` on runners to a comma-separated list. A gateway host outside the list is refused. Include your LiteLLM host and any Hindsight host.
+
+## Network policy
+
+The chart ships a NetworkPolicy, off by default:
+
+```yaml
+networkPolicy:
+  enabled: true
+  sandbox:
+    enabled: true          # sandbox-to-sandbox ACP and sandbox-to-control-plane MCP
+    namespace: ""          # defaults to the release namespace
+    podSelector: {}        # match your sandbox runner Pods
+    acpPort: 8788
+```
+
+Keep these internal: the OpenSandbox server, runner Pods, and the Temporal frontend (plain gRPC).
+
+## Runner binding
+
+For static runner pools, sign the bind between server and runners:
+
+1. Create a Secret with an Ed25519 private key PEM in the server's namespace.
+2. Set `runnerBind.existingSecret` and `runnerBind.secretKey`.
+3. Set `MOYAI_RUNNER_BIND_PUBLIC_KEY` to the matching public PEM on each static runner.
+
+Never give the private key to runners. New OpenSandbox runners receive the public key and `MOYAI_ALLOWED_CHECKPOINT_ORIGINS` at creation.
+
+**Strict sandbox IDs**: `opensandbox.requireRunnerSandboxId` makes runners require the sandbox ID on every server request. See [Upgrades](/docs/deployment/upgrades) before turning it on.
+
+## Inbound hooks
+
+Event providers have no browser identity. Behind an identity proxy, expose only the hook paths you use and keep request verification on.
+
+| Path | Verified with |
+| --- | --- |
+| `/hooks/slack/events` | Signing secret saved in **Settings → Slack** |
+| `/hooks/slack` | `SLACK_SIGNING_SECRET` |
+| `/hooks/webhook` | `MOYAI_WEBHOOK_SECRET` as a bearer token |
+
+Slack hooks check the original body, the request timestamp and signed URL-verification challenges.
+
+## Secrets and credentials
+
+- GitHub, Slack and gateway credentials are stored encrypted in PostgreSQL with the deployment's session secret (or proxy secret in proxy mode).
+- Use one persistent `MOYAI_SESSION_SECRET` of 32+ characters across replicas.
+- Checkpoint transfer URLs are bearer credentials. Keep them out of logs.
+- Never put secrets in blueprint setup commands. Setup output is shown in the session.
+- With [Computer](/docs/features/computer), sign in to sites by taking control, not by pasting credentials in chat.
+
+## Rate limits
+
+| Caller | Limit per minute |
+| --- | --- |
+| Authenticated user: turn submissions | 120 |
+| Authenticated user: event-stream requests | 1,200 |
+| Authenticated user: other API requests | 2,400 |
+| Unauthenticated, per IP | 600 (lower on some sign-in routes) |

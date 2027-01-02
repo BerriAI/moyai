@@ -1,0 +1,161 @@
+---
+title: "Watch and control the sandbox desktop with Computer"
+sidebarTitle: "Computer"
+description: "Use Computer in LiteLLM Commit to watch the agent's Linux desktop, take control for sign-ins, record demo videos and take screenshots inside the sandbox."
+keywords:
+  - "computer use"
+  - "desktop"
+  - "take control"
+  - "handoff"
+  - "screen recording"
+  - "screenshot"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+Computer gives Claude Code and Codex sessions a Linux desktop inside the sandbox. You and the agent share it: watch the agent work, take control when it asks, and save recordings and screenshots.
+
+<Note>
+  Computer controls the sandbox desktop only. It cannot reach your local machine.
+</Note>
+
+## Record a demo
+
+Ask for the video in the same message as the task:
+
+```text
+Open my app, record a short demo of adding a task and marking it complete, and save the video for me.
+```
+
+- Watch the steps in **Computer**.
+- When the agent finishes, play the recording below the desktop or choose **Download** for the MP4. No audio.
+- **Stop task** saves what was recorded so far.
+
+## Hand off control
+
+Try this in a new chat:
+
+```text
+Use Computer to open the native editor and type "Atlas 37". Hand control to me so I can change the number. Wait for my confirmation. Then read the editor again, tell me the new number and save a screenshot.
+```
+
+<Steps>
+  <Step title="Take control">
+    When the request appears, choose **Take control**. Wait for **You have control**, click the editor and change the number.
+  </Step>
+  <Step title="Release">
+    Choose **Release control** or press `Ctrl+Shift+Esc`. The agent keeps waiting.
+  </Step>
+  <Step title="Continue">
+    Choose **Done, continue**. The reply and screenshot show your number.
+  </Step>
+</Steps>
+
+- **Cancel request** ends the handoff without confirming.
+- Only one tab can control the desktop. Other viewers disconnect during control.
+- If the tab disconnects, reopen the session and take control again.
+
+## Sign in to sites
+
+When the agent asks you to sign in, take control and type the details in the sandbox browser. Close password prompts before choosing **I'm signed in**.
+
+<Warning>
+  Keep credentials out of chat. The browser and agent share one OS account in the sandbox, so use a trusted workspace and a test account with limited permissions.
+</Warning>
+
+## What is captured
+
+- Agent actions and screen capture pause while you have control.
+- A confirmed handoff resumes recording. Cancelling finishes the current clip.
+- Anything still on screen when you hand back can appear in the next observation or recording.
+
+## Screenshots and recordings yourself
+
+- Use **Screenshot** or **Record** in view-only mode. **Stop recording** finishes the video.
+- Captures stay on the desktop until removed or the sandbox is released. Download what you need before **Pause**.
+- A released sandbox loses its browser profile, open programs and captures. Checkpoints keep workspace files only.
+- To keep screenshots, ask the agent to copy them into a workspace folder.
+
+## Requirements
+
+| Item | Requirement |
+| --- | --- |
+| Agent | Claude Code or Codex (ACP adapter with HTTP MCP) |
+| Turn type | Interactive. Bot chats and unattended runs do not get Computer. |
+| Runner | `MOYAI_COMPUTER_ENABLED=true` (the image default). Non-root user. Chromium's user namespace sandbox allowed. |
+| Network | WebSocket upgrades on the existing API route. No VNC or debugging port. |
+| Signing | Same session secret on all replicas, at least 32 characters |
+
+If the **Computer** button is missing, check the selected agent, the active sandbox, the runner image and the signing configuration.

@@ -1,0 +1,435 @@
+---
+title: "How LiteLLM Commit runs a coding session"
+sidebarTitle: "How it works"
+description: "The LiteLLM Commit control plane, Temporal workers, OpenSandbox runners and LiteLLM gateway, and how a turn moves between them from prompt to result."
+keywords:
+  - "architecture"
+  - "temporal"
+  - "opensandbox"
+  - "acp"
+  - "runner"
+  - "checkpoint"
+icon: "diagram-project"
+---
+
+<NavStyle />
+
+LiteLLM Commit runs on Kubernetes next to Temporal and OpenSandbox and stores its data in PostgreSQL. The control plane schedules each turn, a runner inside the sandbox drives the agent over ACP, and the agent calls models through your LiteLLM gateway.
+
+## Follow one task
+
+Step through an example task to see what happens at each stage, from your message to the pull request.
+
+<TurnWalkthrough />
+
+<Visibility for="agents">
+  An interactive walkthrough of one example task appears here. Its steps match the list in [What happens on a turn](#what-happens-on-a-turn), followed by opening the pull request from the session as your linked GitHub user.
+</Visibility>
+
+## Architecture
+
+```mermaid
+flowchart LR
+  users([Users]) --> ingress[Ingress]
+  subgraph cluster[Kubernetes cluster]
+    ingress --> commit[LiteLLM Commit]
+    commit --> temporal[Temporal]
+    commit --> opensandbox[OpenSandbox]
+    opensandbox --> sandboxes[Sandbox Pods]
+    commit <--> sandboxes
+  end
+  commit --> postgres[(PostgreSQL)]
+  temporal --> postgres
+  commit --> litellm[LiteLLM gateway]
+```
+
+## Components
+
+| Component | What it does |
+| --- | --- |
+| Server | Fastify API, web UI, and a Temporal worker in the same Pod. Listens on port `8787`. |
+| Runner | TypeScript ACP v1 runner inside each sandbox. Starts the agent, probes activity, checkpoints the workspace. Listens on port `8788`. |
+| Temporal | Runs one workflow per session so turns execute in order and resume after a worker restart. |
+| OpenSandbox | Creates and pools sandbox Pods. |
+| PostgreSQL | Sessions, event log, settings, encrypted credentials, and optionally checkpoints. |
+| LiteLLM gateway | Models, MCP tools, teams and spend. |
+
+## What happens on a turn
+
+1. You send a message. The server commits the run, your message and the pending command to PostgreSQL together.
+2. The server signals the session's Temporal workflow. Turns run one at a time, in order.
+3. The worker claims a sandbox from the warm pool (or restores the last checkpoint into a new one) and sends the turn to the runner.
+4. The agent works in the sandbox and calls models through LiteLLM. Every call carries user, team, session, run and harness headers plus a W3C `traceparent`.
+5. Output streams back over SSE. If your browser disconnects, it reconnects from the last event it received.
+6. When the session goes idle, the runner checkpoints the workspace and the sandbox is released.
+
+## Runtime profiles
+
+| Profile | Backed by | Use when |
+| --- | --- | --- |
+| `portable` (default) | Warm Kubernetes Pod pool via OpenSandbox | Any standard EKS, GKE or AKS cluster. No KVM or privileged host access. |
+| `fast-sandbox` | Firecracker microVM slots | Nodes with KVM. Enable with `charts/moyai/values-fast-sandbox.yaml`. |
+
+## Guarantees
+
+- **Single writer**: a monotonic `writerEpoch` is fenced at the runner. Stale writers get `409`.
+- **Idempotent mutations**: runs are deduplicated by `(sessionId, operationKey)`, webhooks by `(provider, deliveryId)`.
+- **Disconnect-resilient**: runs continue without a browser. SSE replays from `afterSeq` or `Last-Event-ID`.
+- **Safe idle reaping**: the activity probe checks active turns and background processes before release. A failed checkpoint keeps the sandbox.
+
+## What survives a restart
+
+- **Worker restart**: a replacement reconnects to the same sandbox and reads from the last committed event. An admitted turn is not started twice.
+- **Sandbox loss**: a checkpoint restores files and the agent's native conversation state in a new sandbox. Running processes are not restored.
+- **Uncertain outcome**: if the runner or its cursor is gone, the session reports an uncertain outcome. Check the workspace and any external actions before sending the turn again.
+
+export const TurnWalkthrough = () => {
+  const CSS = `/* hallmark 2.0.0, theme: custom from the LiteLLM Commit app tokens (packages/web/ui/theme.css), genre: modern-minimal, job: install, signature: a replayed Commit session going from prompt to pull request */
+/* critique: one idea per screen, the product shown working instead of described; waive 62 (Mintlify widgets need scripting; the agents-only Markdown copy carries the content) */
+.lcl {
+  --paper: #ffffff; --ink: #1e2025; --muted: #5d626c; --line: #d8dbe2; --soft: #f2f3f5; --raise: #ffffff;
+  --accent: #203bc1; --on-accent: #ffffff; --select: #dee1e7; --hover: #e9ebee;
+  --ok: #147858; --warn: #995408; --bad: #b43034; --add: rgb(20 120 88 / .10); --del: rgb(180 48 52 / .10);
+  --shadow: 0 24px 64px -24px rgb(19 23 40 / .28), 0 1px 4px rgb(19 23 40 / .06);
+  --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --r-s: 8px; --r-m: 12px; --r-l: 18px;
+  box-sizing: border-box; color: var(--ink); width: 100%; max-width: 1200px; margin-inline: auto;
+  padding: 56px clamp(20px, 5vw, 48px) 40px; font-size: 16px; line-height: 1.6;
+}
+.dark .lcl {
+  --paper: #191a1d; --ink: #f4f5f7; --muted: #aeb1ba; --line: #3a3d44; --soft: #101114; --raise: #242529;
+  --accent: #a4baff; --on-accent: #121418; --select: #34373e; --hover: #2b2d32;
+  --ok: #79dcae; --warn: #f0bc6c; --bad: #ff9d94; --add: rgb(121 220 174 / .12); --del: rgb(255 157 148 / .12);
+  --shadow: 0 24px 64px -24px rgb(0 0 0 / .6);
+}
+.lcl * { box-sizing: border-box; }
+.lcl h1, .lcl h2, .lcl h3, .lcl p { margin: 0; }
+.lcl a { color: inherit; text-decoration: none; }
+.lcl :is(a, button, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.lcl button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+.lcl-hero { display: grid; gap: 20px; max-width: 760px; }
+.lcl-hero h1 { font-size: clamp(40px, 5.4vw, 64px); line-height: 1.04; font-weight: 600; letter-spacing: -.045em; overflow-wrap: break-word; min-width: 0; }
+.lcl-lede { font-size: 19px; line-height: 1.55; color: var(--muted); max-width: 34ch; }
+.lcl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 22px; margin-top: 4px; }
+.lcl-btn { display: inline-flex; align-items: center; min-height: 44px; padding: 0 20px; border-radius: var(--r-m); background: var(--accent); color: var(--on-accent) !important; font-weight: 600; font-size: 15px; transition: opacity 140ms; }
+.lcl-btn:hover { opacity: .9; }
+.lcl-link { font-weight: 550; font-size: 15px; color: var(--accent) !important; text-underline-offset: 4px; }
+.lcl-link:hover { text-decoration: underline !important; }
+.lcl-demo { margin-top: 48px; }
+.lcl-frame { display: grid; grid-template-columns: 56px 232px minmax(0, 1fr); height: 560px; border: 1px solid var(--line); border-radius: var(--r-l); overflow: hidden; background: var(--paper); box-shadow: var(--shadow); font-size: 14px; line-height: 1.5; letter-spacing: -.012em; }
+.lcl-rail { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 14px 0; color: var(--muted); }
+.lcl-rail img { width: 26px; height: 26px; margin-bottom: 10px; }
+.lcl-rail span { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; }
+.lcl-rail span[data-on] { color: var(--accent); background: var(--select); }
+.lcl-rail .lcl-gap { flex: 1; }
+.lcl-pane { background: var(--soft); padding: 14px 10px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.lcl-pane-row { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 0 10px; border-radius: var(--r-s); color: var(--muted); }
+.lcl-pane-row[data-on] { background: var(--select); color: var(--ink); font-weight: 510; }
+.lcl-pane-row[data-on] svg { color: var(--accent); }
+.lcl-day { padding: 14px 10px 4px; font-size: 12px; font-weight: 520; color: var(--muted); }
+.lcl-sess { padding: 8px 10px; border-radius: var(--r-s); min-width: 0; }
+.lcl-sess[data-on] { background: var(--select); }
+.lcl-sess-by { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+.lcl-sess-by time { margin-left: auto; }
+.lcl-sess-title { font-weight: 525; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.lcl-state[data-s="Running"], .lcl-state[data-s="Starting"] { color: var(--ok); }
+.lcl-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.lcl-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 20px; min-height: 58px; }
+.lcl-top h3 { font-size: 15px; font-weight: 550; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: flex; align-items: center; gap: 10px; min-width: 0; }
+.lcl-status { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 450; color: var(--muted); flex: none; }
+.lcl-status[data-s="Running"], .lcl-status[data-s="Starting"] { color: var(--ok); }
+.lcl-status[data-s="Running"] svg, .lcl-status[data-s="Starting"] svg { animation: lcl-spin 1s linear infinite; }
+@keyframes lcl-spin { to { transform: rotate(360deg); } }
+.lcl-git { display: flex; align-items: center; gap: 8px; flex: none; font-size: 12.5px; }
+.lcl-branch { font-family: var(--mono); font-size: 12px; color: var(--muted); padding: 3px 8px; border: 1px solid var(--line); border-radius: 7px; max-width: 230px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.lcl-pr { padding: 5px 11px; border-radius: 8px; font-weight: 560; background: var(--accent); color: var(--on-accent); }
+.lcl-pr[data-busy] { outline: 2px solid var(--accent); outline-offset: 2px; }
+.lcl-pr[data-done] { background: var(--soft); color: var(--ok); border: 1px solid var(--line); }
+.lcl-transcript { flex: 1; min-height: 0; overflow: auto; padding: 18px clamp(16px, 4vw, 44px) 12px; display: flex; flex-direction: column; gap: 12px; scrollbar-width: thin; }
+.lcl-user { align-self: flex-end; max-width: 82%; padding: 10px 16px; background: var(--soft); border-radius: 17px; }
+.lcl-act { color: var(--muted); font-size: 13px; }
+.lcl-act summary, .lcl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 7px; min-height: 26px; list-style: none; cursor: default; }
+.lcl-row code, .lcl-act summary code { overflow-wrap: anywhere; }
+.lcl-act summary { cursor: pointer; width: fit-content; }
+.lcl-act summary::-webkit-details-marker { display: none; }
+.lcl-act summary:hover { color: var(--ink); }
+.lcl-act code, .lcl-code { font-family: var(--mono); font-size: 12px; color: var(--ink); }
+.lcl-plus { color: var(--ok); } .lcl-minus { color: var(--bad); }
+.lcl-diff { margin: 6px 0 4px 20px; border: 1px solid var(--line); border-radius: var(--r-s); overflow: hidden; font-family: var(--mono); font-size: 12px; line-height: 1.65; }
+.lcl-diff div { padding: 0 12px; white-space: pre; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
+.lcl-diff [data-k="+"] { background: var(--add); } .lcl-diff [data-k="-"] { background: var(--del); }
+.lcl-out { margin-left: 20px; font-family: var(--mono); font-size: 12px; color: var(--ok); }
+.lcl-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 0 20px 10px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); }
+.lcl-none { padding: 6px 10px; font-size: 13px; color: var(--muted); }
+.lcl-prcard[data-review] { border-color: var(--accent); }
+.lcl-confirm { justify-self: start; margin-top: 8px; padding: 5px 12px; border-radius: 8px; background: var(--accent); color: var(--on-accent) !important; font-weight: 560; font-size: 13px !important; }
+.lcl-under-note { color: var(--muted); font-size: 14px; }
+.lcl-say { font-size: 14.5px; line-height: 1.65; }
+.lcl-prcard { display: grid; gap: 2px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-m); max-width: 460px; }
+.lcl-prcard strong { font-weight: 560; }
+.lcl-prcard span { font-size: 12.5px; color: var(--muted); }
+.lcl-working { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--muted); }
+.lcl-working svg { animation: lcl-spin 1s linear infinite; }
+.lcl-composer { margin: 8px clamp(16px, 4vw, 44px) 16px; border-radius: var(--r-l); background: var(--soft); padding: 12px 14px 10px 16px; }
+.lcl-composer[data-big] { margin: 0; padding: 16px 16px 12px 20px; min-height: 150px; display: flex; flex-direction: column; justify-content: space-between; }
+.lcl-type { color: var(--ink); min-height: 24px; white-space: pre-wrap; }
+.lcl-type[data-empty] { color: var(--muted); }
+.lcl-caret { display: inline-block; width: 1.5px; height: 1.05em; margin-left: 1px; vertical-align: -2px; background: var(--accent); animation: lcl-blink 1s steps(1) infinite; }
+@keyframes lcl-blink { 50% { opacity: 0; } }
+.lcl-tools { display: flex; align-items: center; justify-content: flex-end; gap: 14px; margin-top: 8px; color: var(--muted); font-size: 13px; }
+.lcl-tools b { font-weight: 500; color: var(--ink); display: inline-flex; align-items: center; gap: 6px; }
+.lcl-tools b, .lcl-tools span { white-space: nowrap; }
+@media (max-width: 560px) { .lcl-tools { gap: 10px; font-size: 12.5px; } }
+.lcl-send { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; background: var(--muted); color: var(--paper); opacity: .6; }
+.lcl-send[data-ready] { background: var(--accent); color: var(--on-accent); opacity: 1; }
+.lcl-home { flex: 1; display: grid; align-content: center; gap: 20px; padding: 24px clamp(20px, 6vw, 72px); }
+.lcl-home h2 { font-size: clamp(24px, 2.6vw, 32px); font-weight: 600; letter-spacing: -.042em; }
+.lcl-under { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; }
+.lcl-under p { color: var(--muted); font-size: 14px; }
+.lcl-ctrl { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.lcl-chip { min-height: 36px; padding: 0 14px !important; white-space: nowrap; line-height: 1; border-radius: 999px; font-size: 13.5px !important; color: var(--muted); border: 1px solid var(--line) !important; transition: background-color 140ms, color 140ms; }
+.lcl-chip:hover { color: var(--ink); background: var(--soft); }
+.lcl-chip[aria-pressed="true"] { color: var(--ink); background: var(--select); border-color: transparent !important; }
+.lcl-play { min-height: 36px; padding: 0 16px !important; white-space: nowrap; line-height: 1; border-radius: 999px; font-size: 13.5px !important; font-weight: 560; background: var(--ink) !important; color: var(--paper) !important; }
+.lcl-sec { padding-top: 112px; }
+.lcl-sec h2 { font-size: clamp(30px, 3.4vw, 40px); line-height: 1.12; font-weight: 600; letter-spacing: -.035em; max-width: 20ch; overflow-wrap: break-word; min-width: 0; }
+.lcl-sec .lcl-copy { margin-top: 14px; font-size: 17px; color: var(--muted); max-width: 46ch; }
+.lcl-flow { margin-top: 48px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 32px; position: relative; }
+.lcl-flow::before { content: ""; position: absolute; left: 6px; right: 6px; top: 6px; border-top: 1px solid var(--line); }
+.lcl-step { position: relative; padding-top: 30px; }
+.lcl-step::before { content: ""; position: absolute; top: 0; left: 0; width: 13px; height: 13px; border-radius: 50%; background: var(--paper); border: 2px solid var(--accent); }
+.lcl-step h3 { font-size: 17px; font-weight: 600; letter-spacing: -.02em; }
+.lcl-step p { margin-top: 6px; font-size: 15px; color: var(--muted); }
+.lcl-split { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 56px; align-items: center; }
+.lcl-split[data-flip] { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
+.lcl-split[data-flip] > :first-child { order: 2; }
+.lcl-shot { border: 1px solid var(--line); border-radius: var(--r-l); overflow: hidden; background: var(--soft); }
+.lcl-shot img { display: block; width: 100%; height: auto; }
+.lcl-split .lcl-link { display: inline-block; margin-top: 18px; }
+.lcl-install { margin-top: 112px; padding: 56px clamp(20px, 5vw, 56px); border-radius: 24px; background: var(--soft); display: grid; gap: 18px; }
+.lcl-install h2 { font-size: clamp(30px, 3.4vw, 40px); line-height: 1.12; font-weight: 600; letter-spacing: -.035em; }
+.lcl-term { display: flex; align-items: center; gap: 12px; max-width: 760px; padding: 10px 10px 10px 18px; border-radius: var(--r-m); background: var(--raise); border: 1px solid var(--line); }
+.lcl-term code { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; font-family: var(--mono); font-size: 14px; -webkit-mask-image: linear-gradient(to right, #000 88%, transparent); mask-image: linear-gradient(to right, #000 88%, transparent); }
+.lcl-term code span { color: var(--accent); }
+.lcl-copybtn { flex: none; min-height: 36px; padding: 0 14px; border-radius: var(--r-s); border: 1px solid var(--line) !important; font-size: 13.5px; font-weight: 560; }
+.lcl-copybtn:hover { background: var(--hover); }
+.lcl-foot { margin-top: 72px; padding-top: 28px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px 32px; font-size: 14px; color: var(--muted); }
+.lcl-foot nav { display: flex; flex-wrap: wrap; gap: 20px; }
+.lcl-foot a:hover { color: var(--ink); }
+.lcl-foot p { max-width: 52ch; }
+.lcl-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+@media (max-width: 960px) {
+  .lcl-frame { grid-template-columns: minmax(0, 1fr); height: 520px; }
+  .lcl-rail, .lcl-pane { display: none; }
+  .lcl-branch { display: none; }
+  .lcl-flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lcl-flow::before { display: none; }
+  .lcl-split, .lcl-split[data-flip] { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+  .lcl-split[data-flip] > :first-child { order: 0; }
+}
+@media (max-width: 560px) {
+  .lcl { padding-top: 36px; }
+  .lcl-flow { grid-template-columns: minmax(0, 1fr); }
+  .lcl-sec { padding-top: 80px; }
+  .lcl-top { padding: 10px 14px; }
+  .lcl-under { flex-direction: column; align-items: flex-start; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lcl *, .lcl *::before, .lcl *::after { animation: none !important; transition: none !important; }
+}
+.lcl.lcl-embed { padding: 0; max-width: none; margin: 24px 0 8px; }
+.lcl-walk { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 300px); gap: 0; border: 1px solid var(--line); border-radius: var(--r-l); overflow: hidden; background: var(--paper); }
+.lcl-walk .lcl-main { height: 440px; border-right: 1px solid var(--line); }
+.lcl-note { display: flex; flex-direction: column; gap: 12px; padding: 22px 22px 18px; background: var(--soft); }
+.lcl-note-count { font-size: 13px; color: var(--muted); }
+.lcl-note h4 { margin: 0; font-size: 17px; line-height: 1.35; font-weight: 600; letter-spacing: -.02em; }
+.lcl-note p { margin: 0; font-size: 14.5px; line-height: 1.6; color: var(--muted); }
+.lcl-note-nav { margin-top: auto; display: flex; gap: 8px; }
+.lcl-note-nav button { min-height: 38px; padding: 0 14px; border-radius: var(--r-s); font-size: 14px; font-weight: 560; border: 1px solid var(--line) !important; }
+.lcl-note-nav button:disabled { opacity: .45; cursor: default; }
+.lcl-note-nav button[data-primary] { background: var(--accent) !important; color: var(--on-accent) !important; border-color: transparent !important; }
+.lcl-dots { display: flex; gap: 6px; }
+.lcl-dots button { width: 22px; height: 6px; border-radius: 3px; background: var(--line) !important; }
+.lcl-dots button[aria-current="step"] { background: var(--accent) !important; }
+@media (max-width: 860px) { .lcl-walk { grid-template-columns: minmax(0, 1fr); } .lcl-walk .lcl-main { border-right: 0; border-bottom: 1px solid var(--line); height: 400px; } }
+`;
+  const PROMPT = "Add email validation to the signup form, run the tests, and commit on a new branch.";
+  const INSTALL = "curl -fsSL https://raw.githubusercontent.com/BerriAI/commit/main/scripts/install.sh | bash -s -- --with-postgres";
+  const EVENTS = [
+    { t: "status", s: "Starting", d: 500 },
+    { t: "status", s: "Running", d: 900 },
+    { t: "act", icon: "read", verb: "Read", target: "src/pages/Signup.tsx", d: 900 },
+    { t: "act", icon: "search", verb: "Searched for", target: "isRequired", d: 900 },
+    { t: "edit", target: "src/lib/validate.ts", add: 3, del: 0, d: 1400, diff: [
+      [" ", "export const isRequired = (v: string) => v.trim().length > 0;"],
+      ["+", "export const isValidEmail = (v: string) =>"],
+      ["+", "  /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(v.trim());"],
+      ["+", ""],
+    ] },
+    { t: "edit", target: "src/pages/Signup.tsx", add: 4, del: 1, d: 1400, diff: [
+      ["-", "import { isRequired } from \"../lib/validate\";"],
+      ["+", "import { isRequired, isValidEmail } from \"../lib/validate\";"],
+      ["+", "  const emailOk = isValidEmail(email);"],
+      ["+", "  {email && !emailOk && <FieldError>Enter a valid email</FieldError>}"],
+      ["+", "  <Button disabled={!isRequired(name) || !emailOk}>Sign up</Button>"],
+    ] },
+    { t: "cmd", target: "npm test -- signup", out: "PASS  src/pages/Signup.test.tsx", d: 1500 },
+    { t: "act", icon: "commit", verb: "Committed on", target: "commit/signup-email-validation", d: 900 },
+    { t: "msg", text: "Added an email check to the signup form. An invalid address shows an inline error, and Sign up stays disabled until the email is valid. The signup tests pass, and the change is committed on its own branch.", d: 1400 },
+    { t: "status", s: "Ready", d: 500 },
+    { t: "git", s: "ready", d: 1300 },
+    { t: "git", s: "review", d: 1900 },
+    { t: "git", s: "opened", d: 0 },
+  ];
+  const WALK = [
+    { at: -1, title: "You send a message", body: "The server saves the run, your message and the pending command to PostgreSQL together, then signals the session's Temporal workflow. Turns run one at a time, in order." },
+    { at: 1, title: "A sandbox picks up the turn", body: "The worker claims a sandbox from the warm pool, or restores the last checkpoint into a new one, and sends the turn to the runner inside it." },
+    { at: 6, title: "The agent works in the sandbox", body: "The agent reads, searches and edits your code. Every model call goes through your LiteLLM gateway with user, team, session, run and harness headers." },
+    { at: 8, title: "Tests run and the work is committed", body: "Output streams back to your browser. Close the tab and the run keeps going; the page reconnects from the last event it received." },
+    { at: 11, title: "The turn ends", body: "The agent replies and the session goes idle. The runner checkpoints the workspace and the sandbox is released." },
+    { at: EVENTS.length, title: "You open the pull request", body: "Choose Open PR, review the title and description, and confirm. It opens against the default branch as your linked GitHub user." },
+  ];
+  const [step, setStep] = useState(0);
+  const [openDiffs, setOpenDiffs] = useState({ 4: true });
+  const scroller = useRef(null);
+  const idx = WALK[step].at;
+  const typed = PROMPT.length;
+  useEffect(() => { const el = scroller.current; if (el) el.scrollTop = el.scrollHeight; }, [step]);
+  const shown = idx < 0 ? [] : EVENTS.slice(0, idx);
+  const last = (type) => { for (let i = shown.length - 1; i >= 0; i--) if (shown[i].t === type) return shown[i].s; return null; };
+  const status = last("status") || "Starting";
+  const git = last("git");
+  const I = ({ n, s }) => {
+    const p = {
+      home: <g><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8" /><path d="M3 10a2 2 0 0 1 .7-1.5l7-6a2 2 0 0 1 2.6 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></g>,
+      bot: <g><path d="M12 8V4H8" /><rect width="16" height="12" x="4" y="8" rx="2" /><path d="M2 14h2M20 14h2M15 13v2M9 13v2" /></g>,
+      clock: <g><circle cx="12" cy="12" r="10" /><path d="M12 6v6l4 2" /></g>,
+      plug: <g><path d="M12 22v-5M9 8V2M15 8V2M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z" /></g>,
+      gear: <g><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" /></g>,
+      pen: <g><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" /><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4z" /></g>,
+      search: <g><circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" /></g>,
+      read: <g><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></g>,
+      edit: <g><path d="M12 20h9" /><path d="M16.4 3.6a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4Z" /></g>,
+      term: <g><path d="m4 17 6-6-6-6" /><path d="M12 19h8" /></g>,
+      chev: <path d="m9 18 6-6-6-6" />,
+      commit: <g><circle cx="12" cy="12" r="3" /><path d="M3 12h6M15 12h6" /></g>,
+      down: <path d="m6 9 6 6 6-6" />,
+      up: <g><path d="m5 12 7-7 7 7" /><path d="M12 19V5" /></g>,
+      spin: <path d="M21 12a9 9 0 1 1-6.2-8.6" />,
+      check: <path d="M20 6 9 17l-5-5" />,
+      pr: <g><circle cx="18" cy="18" r="3" /><circle cx="6" cy="6" r="3" /><path d="M13 6h3a2 2 0 0 1 2 2v7M6 9v12" /></g>,
+      spark: <path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9 4.9 19.1" />,
+    }[n];
+    return <svg width={s || 16} height={s || 16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{p}</svg>;
+  };
+
+  const composerTools = (ready) => (
+    <div className="lcl-tools">
+      <b><I n="spark" s={14} />Claude Code<I n="down" s={13} /></b>
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>team-default<I n="down" s={13} /></span>
+      <span className="lcl-send" data-ready={ready ? "" : undefined}><I n="up" s={16} /></span>
+    </div>
+  );
+
+  const renderEvent = (e, i) => {
+    if (e.t === "act") return <div key={i} className="lcl-act"><div className="lcl-row"><I n={e.icon} s={14} />{e.verb} <code>{e.target}</code></div></div>;
+    if (e.t === "edit") return (
+      <details key={i} className="lcl-act" open={!!openDiffs[i]} onToggle={(ev) => { const o = ev.currentTarget.open; if (!!openDiffs[i] !== o) setOpenDiffs({ ...openDiffs, [i]: o }); }}>
+        <summary><I n="edit" s={14} />Edited <code>{e.target}</code> <span className="lcl-plus">+{e.add}</span> <span className="lcl-minus">−{e.del}</span><I n="chev" s={13} /></summary>
+        <div className="lcl-diff">{e.diff.map(([k, line], j) => <div key={j} data-k={k}>{(k === " " ? "  " : k + " ") + line}</div>)}</div>
+      </details>
+    );
+    if (e.t === "cmd") return <div key={i} className="lcl-act"><div className="lcl-row"><I n="term" s={14} />Ran <code>{e.target}</code></div><div className="lcl-out">{e.out}</div></div>;
+    if (e.t === "msg") return <p key={i} className="lcl-say">{e.text}</p>;
+    if (e.t === "git" && e.s === "review") return (
+      <div key={i} className="lcl-prcard" data-review="">
+        <span>You choose Open PR and review it</span>
+        <strong>Add email validation to the signup form</strong>
+        <span>example/web, main from commit/signup-email-validation</span>
+        <span className="lcl-confirm">Open pull request</span>
+      </div>
+    );
+    if (e.t === "git" && e.s === "opened") return (
+      <div key={i} className="lcl-prcard">
+        <strong>Pull request opened on example/web</strong>
+        <span>2 files changed, <b className="lcl-plus">+7</b> <b className="lcl-minus">−1</b>, opened as your linked GitHub user</span>
+      </div>
+    );
+    return null;
+  };
+
+  return (
+    <div className="lcl lcl-embed not-prose">
+      <style>{CSS}</style>
+      <div className="lcl-walk" aria-label="One task, step by step">
+          <div className="lcl-main">
+            {idx < 0 ? (
+              <div className="lcl-home">
+                <h2>What are we building?</h2>
+                <div className="lcl-composer" data-big="">
+                  <div className="lcl-type" data-empty={typed === 0 ? "" : undefined}>
+                    {typed === 0 ? "Describe a task or ask a question…" : PROMPT.slice(0, typed)}
+                    {typed > 0 && <span className="lcl-caret" />}
+                  </div>
+                  {composerTools(typed >= PROMPT.length)}
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="lcl-top">
+                  <h3><span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>Add email validation to signup</span><span className="lcl-status" data-s={status}><I n={status === "Ready" ? "check" : "spin"} s={13} />{status}</span></h3>
+                  <div className="lcl-git">
+                    {git && <span className="lcl-branch">commit/signup-email-validation</span>}
+                    {(git === "ready" || git === "review") && <span className="lcl-pr" data-busy={git === "review" ? "" : undefined}>Open PR</span>}
+                    {git === "opened" && <span className="lcl-pr" data-done="">PR open</span>}
+                  </div>
+                </div>
+                <div className="lcl-meta"><span>Sandbox: its own Pod on your cluster</span><span>Model: team-default through your LiteLLM gateway</span></div>
+                <div className="lcl-transcript" ref={scroller} aria-live="polite">
+                  <div className="lcl-user">{PROMPT}</div>
+                  {shown.map(renderEvent)}
+                  {status !== "Ready" && <div className="lcl-working"><I n="spin" s={14} />Working…</div>}
+                </div>
+                <div className="lcl-composer">
+                  <div className="lcl-type" data-empty="">Reply to steer the agent…</div>
+                  {composerTools(false)}
+                </div>
+              </>
+            )}
+          </div>
+                <div className="lcl-note">
+          <span className="lcl-note-count">Step {step + 1} of {WALK.length}</span>
+          <h4>{WALK[step].title}</h4>
+          <p>{WALK[step].body}</p>
+          <div className="lcl-dots">{WALK.map((s, i) => <button key={s.title} type="button" aria-label={s.title} aria-current={i === step ? "step" : undefined} onClick={() => setStep(i)} />)}</div>
+          <div className="lcl-note-nav">
+            <button type="button" disabled={step === 0} onClick={() => setStep(step - 1)}>Back</button>
+            <button type="button" data-primary="" disabled={step === WALK.length - 1} onClick={() => setStep(step + 1)}>Next</button>
+          </div>
+        </div>
+      </div>
+      <p style={{ marginTop: 10, fontSize: 13, color: "var(--muted)" }}>An illustrative example. Nothing runs in your browser.</p>
+    </div>
+  );
+};
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};

@@ -1,0 +1,118 @@
+---
+title: "LiteLLM Commit environment variables"
+sidebarTitle: "Environment variables"
+description: "Server and runner environment variables for running LiteLLM Commit outside Helm: auth, database, Temporal, storage, gateway, sandboxes, integrations and runners."
+keywords:
+  - "environment variables"
+  - "env"
+  - "configuration"
+  - "MOYAI_"
+icon: "terminal"
+---
+
+<NavStyle />
+
+Use these when you run LiteLLM Commit outside Helm. With Helm, set the matching chart value instead. See [Helm values](/docs/reference/helm-values).
+
+## Core
+
+| Variable | Description |
+| --- | --- |
+| `MOYAI_AUTH_MODE` | `accounts`, `litellm` or `proxy` |
+| `MOYAI_PUBLIC_URL` | HTTPS URL users and runners reach |
+| `MOYAI_INTERNAL_URL` | Internal URL. Defaults to `MOYAI_PUBLIC_URL`. |
+| `MOYAI_SESSION_SECRET` | Persistent random secret, 32+ characters |
+| `MOYAI_AUTH_PROXY_SECRET` | Signing secret in proxy mode, 32+ characters |
+| `DATABASE_URL` | PostgreSQL URL. Unset means in-memory (single-process development). |
+| `MOYAI_DATABASE_POOL_MAX` | Main connection pool size |
+| `MOYAI_HTTP_DRAIN_SECONDS` | Max wait for active requests on shutdown (45) |
+
+## Temporal
+
+| Variable | Default |
+| --- | --- |
+| `MOYAI_TEMPORAL_ENABLED` | `true`. Set `false` to run turns in process. |
+| `MOYAI_TEMPORAL_ADDRESS` | `127.0.0.1:7233` |
+| `MOYAI_TEMPORAL_NAMESPACE` | `default` |
+| `MOYAI_TEMPORAL_TASK_QUEUE` | `moyai-sessions` |
+| `MOYAI_TEMPORAL_COMMAND_SEQUENCE_ENABLED` | `false` |
+
+## Checkpoint storage
+
+| Variable | Description |
+| --- | --- |
+| `MOYAI_CHECKPOINT_STORAGE` | `s3`, `postgres` or `local` |
+| `MOYAI_S3_BUCKET`, `MOYAI_S3_REGION`, `MOYAI_S3_ENDPOINT` | S3 settings |
+| `MOYAI_LOCAL_CHECKPOINT_DIR` | Local checkpoint directory |
+| `MOYAI_CHECKPOINT_MAX_BYTES` | Lower the PostgreSQL archive cap (1 GiB) |
+
+## Gateway and sign-in
+
+| Variable | Description |
+| --- | --- |
+| `LITELLM_API_URL` | Gateway URL. Required with `MOYAI_AUTH_MODE=litellm`. |
+| `LITELLM_API_KEY` | Seeds a shared gateway key. Settings saved in the UI win. |
+| `MOYAI_GATEWAY_LOGIN_REGISTRATION` | Existing LiteLLM sign-in registration for the same gateway and callback |
+| `MOYAI_GATEWAY_EXTRA_REQUEST_TAGS` | Comma-separated tags added to gateway requests |
+| `MOYAI_GATEWAY_REQUEST_TAGS_ENABLED` | `false` turns off tags and the User-Agent override |
+| `MOYAI_SSO_CLIENT_SECRET` | OIDC client secret |
+
+## Sandboxes
+
+| Variable | Description |
+| --- | --- |
+| `MOYAI_OPENSANDBOX_WARM_POOL_MIN`, `MOYAI_OPENSANDBOX_WARM_POOL_MAX` | Warm pool bounds (2 and 10, range 0 to 10) |
+| `MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES` | Background creates per replica (3, range 1 to 10) |
+| `MOYAI_OPENSANDBOX_WARM_POOL_SIZE` | Legacy. Sets the minimum if no explicit minimum is set. |
+| `MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID` | Require sandbox IDs on runner requests |
+| `MOYAI_BLUEPRINT_IDLE_TIMEOUTS` | JSON map of blueprint ID to idle seconds |
+| `MOYAI_BLUEPRINT_PREPARE_COMMANDS` | JSON map of blueprint ID to setup command arrays |
+
+## Runners
+
+| Variable | Description |
+| --- | --- |
+| `MOYAI_PUBLIC_URL` | Server address the runner calls. OpenSandbox sets it automatically. |
+| `MOYAI_COMPUTER_ENABLED` | `true` in the image. `false` disables Computer. |
+| `MOYAI_ALLOWED_GATEWAY_HOSTS` | Comma-separated gateway hosts runners may call |
+| `MOYAI_RUNNER_BIND_PUBLIC_KEY` | Public PEM for signed binds on static runners |
+| `MOYAI_ALLOWED_CHECKPOINT_ORIGINS` | Checkpoint origins. Provisioned on new OpenSandbox runners. |
+| `HOME` | Set to `/workspace` on static runner Pods |
+
+## Integrations
+
+| Variable | Description |
+| --- | --- |
+| `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, `SLACK_SIGNING_SECRET` | Optional pre-supplied Slack app |
+| `MOYAI_WEBHOOK_SECRET` | Bearer secret for `/hooks/webhook` |
+| `MOYAI_HINDSIGHT_MCP` | JSON map of user ID and bot ID to Hindsight MCP endpoints |
+| `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_ORGANIZATION` | Legacy shared GitHub access |
+| `GITHUB_USER_APP_CLIENT_ID`, `GITHUB_USER_APP_CLIENT_SECRET` | Existing OAuth client for per-user GitHub links |
+
+## Tests
+
+| Variable | Description |
+| --- | --- |
+| `MOYAI_TEST_DATABASE_URL` | Test PostgreSQL with `CREATEDB` |
+| `MOYAI_TEST_TEMPORAL_ADDRESS` | Temporal dev server for handoff tests |
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};

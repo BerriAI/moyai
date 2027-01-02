@@ -1,0 +1,243 @@
+---
+title: "What is LiteLLM Commit?"
+sidebarTitle: "Docs home"
+description: "Give a coding task to an AI agent and get a pull request back. LiteLLM Commit runs agents like Claude Code and Codex on your own servers, with every model call going through your LiteLLM gateway."
+keywords:
+  - "coding agents"
+  - "self-hosted"
+  - "claude code"
+  - "codex"
+  - "kubernetes"
+  - "litellm"
+  - "moyai"
+icon: "house"
+mode: "wide"
+---
+
+<NavStyle />
+
+<HeroPanel />
+
+<Visibility for="agents">
+  Install LiteLLM Commit for evaluation on an existing Kubernetes cluster:
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/BerriAI/commit/main/scripts/install.sh | bash -s -- --with-postgres
+  ```
+
+  Full steps are in the [Quickstart](/docs/quickstart). Prompts for coding agents are in [Use with AI agents](/docs/ai-agents).
+</Visibility>
+
+## What it does
+
+LiteLLM Commit is a workspace where your team hands coding tasks to AI agents. You describe the task, an agent does the work in a safe, separate environment, and you get a pull request to review.
+
+<HowItWorks />
+
+<Visibility for="agents">
+  1. **Describe the task:** type it in the browser or mention the bot in Slack, then pick an agent and a model.
+  2. **The agent does the work:** it gets its own sandbox, clones your repository, writes the code and runs the tests. It keeps working if you close the tab.
+  3. **Review the result:** it opens a pull request as your linked GitHub user, and you review it like a teammate's work.
+</Visibility>
+
+<Frame caption="Describe a task, pick an agent and a model, and send.">
+  <img
+    className="block dark:hidden"
+    alt="LiteLLM Commit home screen with the task composer, agent picker and model picker"
+    src="/images/home.png"
+  />
+  <img
+    className="hidden dark:block"
+    alt="LiteLLM Commit home screen with the task composer, agent picker and model picker"
+    src="/images/dark/home.png"
+  />
+</Frame>
+
+## Why teams use it
+
+- **The agents your engineers already like:** Claude Code, Codex, Hermes, Antigravity, or your own ACP v1 harness.
+- **Runs on your infrastructure:** every session runs in your own Kubernetes cluster, in its own Pod or Firecracker microVM.
+- **One place for models and spend:** every model call goes through your LiteLLM gateway, so teams, keys, model access and budgets stay in one place.
+- **Work keeps going:** close the tab and the agent keeps working. Reopen the session to pick up where it left off.
+- **Fits how your team works:** start tasks from Slack, save reusable bots, or run tasks on a schedule or a webhook.
+
+## Get started
+
+<StartCards />
+
+<Columns cols={3}>
+  <Card title="How it works" icon="diagram-project" href="/docs/how-it-works">
+    The control plane, sandboxes, and what happens on each turn.
+  </Card>
+
+  <Card title="Deploy for production" icon="server" href="/docs/deployment/kubernetes">
+    External PostgreSQL, HTTPS ingress, autoscaling and sizing.
+  </Card>
+
+  <Card title="Reference" icon="book" href="/docs/reference/install-flags">
+    Install flags, Helm values, environment variables and limits.
+  </Card>
+</Columns>
+
+<Note>
+  The Helm chart, container image, Kubernetes names and environment variables use `moyai`.
+</Note>
+
+export const HeroPanel = () => {
+  const install = "curl -fsSL https://raw.githubusercontent.com/BerriAI/commit/main/scripts/install.sh | bash -s -- --with-postgres";
+  const agentPrompt = "Set up LiteLLM Commit for me. Read https://commit.litellm.ai/docs/quickstart.md and https://commit.litellm.ai/docs/reference/install-flags.md. Show me my current kubectl context, run the install with --dry-run first, and only run the real install after I say yes.";
+  const tabs = [
+    { label: "Install", kind: "terminal", text: install },
+    { label: "Set up with your agent", kind: "prompt", text: agentPrompt },
+  ];
+  const points = [
+    "Start tasks from the browser, Slack or a schedule.",
+    "Each task runs in its own sandbox on your servers.",
+    "Models, access and spend stay in your LiteLLM gateway.",
+  ];
+  const [active, setActive] = useState(0);
+  const [copied, setCopied] = useState("");
+  useEffect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => setCopied(""), 1600);
+    return () => clearTimeout(t);
+  }, [copied]);
+  const copy = (text, key) => {
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(text).then(() => setCopied(key)).catch(() => {});
+    }
+  };
+  const tab = tabs[active];
+  return (
+    <div className="not-prose my-8 grid gap-8">
+      <div className="flex flex-col gap-6">
+        <ul className="m-0 flex list-none flex-col gap-3 p-0">
+          {points.map((p) => (
+            <li key={p} className="flex items-start gap-3 text-[16px] leading-6 text-[#334155] dark:text-[#cbd5e1]">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="mt-0.5 shrink-0 text-[#203bc1] dark:text-[#a4baff]">
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+              <span>{p}</span>
+            </li>
+          ))}
+        </ul>
+        <div className="flex flex-wrap gap-3">
+          <a href="/docs/quickstart" className="inline-flex items-center rounded-lg bg-[#0f172a] px-4 py-2.5 text-[15px] font-semibold text-white no-underline hover:opacity-90 dark:bg-white dark:text-[#0f172a]">Quickstart</a>
+          <button type="button" onClick={() => copy(agentPrompt, "hero")} className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-solid border-[#0f172a]/15 bg-transparent px-4 py-2.5 text-[15px] font-semibold text-[#0f172a] hover:bg-[#0f172a]/5 dark:border-white/15 dark:text-white dark:hover:bg-white/5">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z" />
+            </svg>
+            {copied === "hero" ? "Prompt copied" : "Copy setup prompt for your agent"}
+          </button>
+        </div>
+      </div>
+      <div className="overflow-hidden rounded-2xl border border-[#0f172a]/10 bg-[#f7f8fb] dark:border-white/10 dark:bg-[#131826]">
+        <div className="flex items-center gap-5 overflow-x-auto overflow-y-hidden border-b border-[#0f172a]/10 px-5 [scrollbar-width:none] dark:border-white/10" role="tablist" aria-label="Get started">
+          {tabs.map((t, i) => (
+            <button
+              key={t.label}
+              type="button"
+              role="tab"
+              aria-selected={i === active}
+              onClick={() => { setActive(i); setCopied(""); }}
+              className={i === active
+                ? "-mb-px shrink-0 cursor-pointer whitespace-nowrap border-0 border-b-2 border-solid border-[#203bc1] bg-transparent px-0 py-3 text-[14px] font-semibold text-[#0f172a] dark:border-[#a4baff] dark:text-white"
+                : "-mb-px shrink-0 cursor-pointer whitespace-nowrap border-0 border-b-2 border-solid border-transparent bg-transparent px-0 py-3 text-[14px] font-medium text-[#64748b] hover:text-[#0f172a] dark:text-[#94a3b8] dark:hover:text-white"}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center justify-between px-5 pt-4">
+          <span className="font-mono text-[12px] font-medium tracking-[0.2em] text-[#64748b] dark:text-[#94a3b8]">{tab.kind === "terminal" ? "TERMINAL" : "PASTE INTO YOUR CODING AGENT"}</span>
+          <button type="button" onClick={() => copy(tab.text, "tab")} aria-label="Copy" className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-solid border-[#0f172a]/15 bg-transparent px-3 py-1.5 text-[13px] font-semibold text-[#0f172a] hover:bg-[#0f172a]/5 dark:border-white/15 dark:text-white dark:hover:bg-white/5">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="12" height="12" rx="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+            {copied === "tab" ? "Copied" : "Copy"}
+          </button>
+        </div>
+        <div className={tab.kind === "terminal"
+          ? "px-5 pb-5 pt-3 overflow-x-auto whitespace-nowrap font-mono text-[14px] leading-6 text-[#0f172a] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [mask-image:linear-gradient(to_right,#000_80%,transparent)] [-webkit-mask-image:linear-gradient(to_right,#000_80%,transparent)] dark:text-[#e2e8f0]"
+          : "px-5 pb-5 pt-3 text-[15px] leading-7 text-[#0f172a] dark:text-[#e2e8f0]"}>
+          {tab.kind === "terminal" ? <span><span className="text-[#203bc1] dark:text-[#a4baff]">$ </span>{tab.text}</span> : tab.text}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const HowItWorks = () => {
+  const steps = [
+    { n: "1", title: "Describe the task", body: "Type it in the browser or mention the bot in Slack. Pick an agent and a model.", icon: "chat" },
+    { n: "2", title: "The agent does the work", body: "It gets its own sandbox, clones your repository, writes the code and runs the tests. It keeps going if you close the tab.", icon: "box" },
+    { n: "3", title: "Review the result", body: "It opens a pull request as your linked GitHub user. You review it like a teammate's work.", icon: "pr" },
+  ];
+  const Icon = ({ name }) => {
+    if (name === "chat") return (<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />);
+    if (name === "box") return (<g><path d="M21 8 12 3 3 8v8l9 5 9-5z" /><path d="m3 8 9 5 9-5" /><path d="M12 13v8" /></g>);
+    return (<g><circle cx="6" cy="6" r="2.5" /><circle cx="6" cy="18" r="2.5" /><circle cx="18" cy="18" r="2.5" /><path d="M6 8.5v7" /><path d="M18 15.5V9a3 3 0 0 0-3-3h-4" /><path d="m13 3-3 3 3 3" /></g>);
+  };
+  return (
+    <div className="not-prose my-6 grid gap-4 md:grid-cols-3">
+      {steps.map((s) => (
+        <div key={s.n} className="flex flex-col gap-3 rounded-2xl border border-[#0f172a]/10 bg-[#f7f8fb] p-5 dark:border-white/10 dark:bg-[#131826]">
+          <div className="flex items-center justify-between">
+            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#203bc1]/10 text-[#203bc1] dark:bg-[#a4baff]/15 dark:text-[#a4baff]">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <Icon name={s.icon} />
+              </svg>
+            </span>
+            <span className="font-mono text-[12px] font-medium tracking-[0.2em] text-[#64748b] dark:text-[#94a3b8]">STEP {s.n}</span>
+          </div>
+          <div className="text-[16px] font-semibold text-[#0f172a] dark:text-white">{s.title}</div>
+          <div className="text-[14px] leading-6 text-[#475569] dark:text-[#cbd5e1]">{s.body}</div>
+        </div>
+      ))}
+    </div>
+  );
+};
+
+export const StartCards = () => {
+  const cards = [
+    { title: "Quickstart", href: "/docs/quickstart", img: "quickstart", alt: "LiteLLM Commit home screen", body: "Install on a Kubernetes cluster with one script and send your first task." },
+    { title: "Agents and models", href: "/docs/features/agents-and-models", img: "agents", alt: "Agent picker listing Claude Code, Codex, Hermes and Antigravity", body: "Choose which agents and models your team can use." },
+    { title: "Governance", href: "/docs/governance/overview", img: "governance", alt: "Roles and permissions settings", body: "Sign-in, roles, teams and sandbox security." },
+  ];
+  return (
+    <div className="not-prose my-6 grid gap-4 md:grid-cols-3">
+      {cards.map((c) => (
+        <a key={c.title} href={c.href} className="group block overflow-hidden rounded-2xl border border-solid border-[#0f172a]/10 bg-white no-underline transition-colors hover:border-[#203bc1]/50 dark:border-white/10 dark:bg-[#131826] dark:hover:border-[#a4baff]/50">
+          <img className="block w-full dark:hidden" src={"/images/cards/" + c.img + ".png"} alt={c.alt} />
+          <img className="hidden w-full dark:block" src={"/images/dark/cards/" + c.img + ".png"} alt={c.alt} />
+          <div className="p-5">
+            <div className="text-[16px] font-semibold text-[#0f172a] dark:text-white">{c.title}</div>
+            <div className="mt-1 text-[14px] leading-6 text-[#475569] dark:text-[#cbd5e1]">{c.body}</div>
+          </div>
+        </a>
+      ))}
+    </div>
+  );
+};
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};

@@ -1,0 +1,179 @@
+---
+title: "Connect LiteLLM Commit to your LiteLLM gateway"
+sidebarTitle: "LiteLLM gateway"
+description: "Connect LiteLLM Commit to your LiteLLM gateway with a service account token or per-user token exchange, grant models and MCP servers, and track spend."
+keywords:
+  - "litellm"
+  - "gateway"
+  - "virtual key"
+  - "token exchange"
+  - "jwt"
+  - "mcp"
+  - "models"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+LiteLLM Commit gets every model and MCP tool from your LiteLLM gateway. Connect it once as an admin, then manage model and tool access per team in LiteLLM.
+
+<Callout icon="wand-magic-sparkles" className="!rounded-2xl !border !border-[#203bc1]/20 !bg-[#203bc1]/5 dark:!border-[#a4baff]/20 dark:!bg-[#a4baff]/10">
+  Using a coding agent? It can walk you through this setup. [Copy the gateway prompt](/docs/ai-agents#connect-a-litellm-gateway)
+</Callout>
+
+<Frame>
+  <img
+    className="block dark:hidden"
+    alt="AI Gateway settings showing gateway URL, authentication method, token field and a successful test"
+    src="/images/settings-ai-gateway.png"
+  />
+  <img
+    className="hidden dark:block"
+    alt="AI Gateway settings showing gateway URL, authentication method, token field and a successful test"
+    src="/images/dark/settings-ai-gateway.png"
+  />
+</Frame>
+
+## Connect
+
+<Steps>
+  <Step title="Open AI Gateway settings">
+    As an admin, open **Settings → AI Gateway** and enter your **Gateway URL**.
+  </Step>
+  <Step title="Choose an authentication method">
+    <Tabs>
+      <Tab title="Service account token">
+        - Paste a scoped LiteLLM key.
+        - Everyone, including password users, uses that key's gateway permissions.
+        - The token is stored encrypted in PostgreSQL.
+      </Tab>
+      <Tab title="Token exchange">
+        - LiteLLM Commit forwards each user's Okta access JWT to the gateway and renews it through Okta.
+        - [Set up single sign-on](/docs/deployment/connect-okta) first. Password accounts cannot use this method.
+        - In LiteLLM, [enable JWT authentication](https://docs.litellm.ai/docs/proxy/token_auth) for the Okta issuer and audience, then [map the user and team claims](https://docs.litellm.ai/docs/proxy/jwt_user_team_auth).
+      </Tab>
+    </Tabs>
+  </Step>
+  <Step title="Save and test">
+    Choose **Save changes**, then **Test saved connection**. A working connection reports the number of models found. For token exchange, sign in with SSO before testing.
+  </Step>
+  <Step title="Grant access in LiteLLM">
+    - Give each team access to its models.
+    - [Register MCP servers](https://docs.litellm.ai/docs/mcp) and grant teams access.
+    - Pick a default model under **Settings → Session defaults**, or set `gateway.defaultModel` at install time.
+  </Step>
+  <Step title="Verify">
+    - Open a new chat and check the model picker.
+    - Open **Integrations → Connectors** to see the MCP servers.
+    - Try a tool in an interactive chat with an agent that supports HTTP MCP.
+  </Step>
+</Steps>
+
+<Note>
+  Changing the gateway URL or authentication method signs SSO users out. Bot chats and automations do not receive interactive MCP credentials.
+</Note>
+
+## Set the gateway at install time
+
+| Install script | Helm |
+| --- | --- |
+| `--gateway-url https://gateway.example.com` | `gateway.apiBase` |
+| `--default-model my-model` | `gateway.defaultModel` |
+| `LITELLM_API_KEY` in the environment | Secret with `LITELLM_API_KEY`, referenced by `gateway.existingSecret` |
+
+Existing `LITELLM_API_URL` and `LITELLM_API_KEY` values seed a connection. They do not override settings saved in the UI.
+
+## Sign in with LiteLLM instead
+
+To have users sign in through LiteLLM rather than LiteLLM Commit accounts, see [Sign-in modes](/docs/governance/sign-in#sign-in-with-litellm).
+
+## Find LiteLLM Commit traffic in LiteLLM
+
+Every request carries:
+
+| Header or tag | Value |
+| --- | --- |
+| `x-litellm-tags` | `moyai`, plus a harness tag such as `moyai-harness:claude-code` |
+| `User-Agent` | `Moyai` |
+| `x-moyai-session-id` | The session ID (sent separately so it does not create a spend tag per session) |
+
+In the LiteLLM dashboard, open **Logs** and filter the **Tags** column for `moyai` (`request_tags` in the spend log).
+
+```yaml
+gateway:
+  extraRequestTags: ["env:product-dev"]
+  # requestTagsEnabled: false   # turns off the tags and the User-Agent override
+```
+
+Outside Helm, use `MOYAI_GATEWAY_EXTRA_REQUEST_TAGS` (comma-separated) and `MOYAI_GATEWAY_REQUEST_TAGS_ENABLED=false`. Keep tags low-cardinality.

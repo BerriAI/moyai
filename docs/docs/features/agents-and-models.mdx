@@ -1,0 +1,148 @@
+---
+title: "Choose a coding agent and model in LiteLLM Commit"
+sidebarTitle: "Agents and models"
+description: "Compare the coding agents LiteLLM Commit ships with (Claude Code, Codex, Hermes, Antigravity, Custom ACP) and pick a model from your LiteLLM gateway."
+keywords:
+  - "claude code"
+  - "codex"
+  - "hermes"
+  - "antigravity"
+  - "acp"
+  - "harness"
+  - "model picker"
+---
+
+<NavStyle />
+
+<CodeBoxStyle />
+
+export const NavStyle = () => {
+  useEffect(() => {
+    if (document.getElementById("lc-nav")) return;
+    const N = "[data-layout-item=\"navbar\"]";
+    const css = [
+      "@media (min-width: 1200px) {",
+      N + " { position: relative; grid-template-columns: minmax(max-content, 1fr) auto auto !important; }",
+      N + " > [class*=\"col-start-2\"] { grid-column: 2 !important; justify-content: flex-end !important; }",
+      N + " > [class*=\"col-start-3\"] { grid-column: 3 !important; }",
+      N + " > [class*=\"col-start-3\"] > nav { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: auto !important; min-width: max-content !important; flex: none !important; contain: none !important; }",
+      N + " > [class*=\"col-start-3\"] > nav > ul { justify-content: center !important; overflow: visible !important; flex: none !important; flex-wrap: nowrap !important; }",
+      "}"
+    ].join("\n");
+    const s = document.createElement("style");
+    s.id = "lc-nav";
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+export const CodeBoxStyle = () => {
+  useEffect(() => {
+    const css = [
+        "[data-component-item=\"code-block\"]{position:relative;padding:0!important;gap:0!important;border-radius:16px!important;background:#f7f8fb!important;border:1px solid rgba(15,23,42,.1)!important;box-shadow:none!important}",
+        ".dark [data-component-item=\"code-block\"]{background:#131826!important;border-color:rgba(255,255,255,.1)!important}",
+        "[data-component-item=\"code-block-card\"]{background:transparent!important;box-shadow:none!important;border-radius:16px!important}",
+        "[data-component-item=\"code-block-header\"]:has([data-component-item=\"code-block-title\"]:empty){position:absolute;top:12px;right:12px;z-index:5;height:auto}",
+        "[data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){height:auto;padding:10px 12px 10px 20px;border-bottom:1px solid rgba(15,23,42,.1)}",
+        ".dark [data-component-item=\"code-block-header\"]:not(:has([data-component-item=\"code-block-title\"]:empty)){border-bottom-color:rgba(255,255,255,.1)}",
+        "[data-component-item=\"code-block-title\"]{padding:0!important;font-size:14px!important;font-weight:600}",
+        "[data-component-item=\"code-block-copy\"]{width:auto!important;height:auto!important;gap:6px;padding:5px 10px!important;border:1px solid rgba(15,23,42,.15)!important;border-radius:8px!important;background:#f7f8fb!important;color:#0f172a!important}",
+        ".dark [data-component-item=\"code-block-copy\"]{border-color:rgba(255,255,255,.15)!important;background:#131826!important;color:#fff!important}",
+        "[data-component-item=\"code-block-copy\"]::after{content:\"Copy\";font-size:14px;font-weight:600;line-height:20px}",
+        "[data-component-item=\"code-block-code\"]{padding:16px 104px 16px 20px!important;font-size:14px!important}",
+        "[data-component-item=\"code-block\"]:has([data-component-item=\"code-block-title\"]:empty) [data-component-item=\"code-block-viewport\"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px));mask-image:linear-gradient(to right,#000 calc(100% - 150px),transparent calc(100% - 104px))}"
+      ].join("\n");
+    const inner = [
+        ".cb-code{line-height:1.5rem!important;padding-inline:0!important}",
+        "cb-l{padding-block:0!important;margin-inline:0!important;padding-inline:0!important}"
+      ].join("\n");
+    if (!document.getElementById("lc-codebox")) {
+      const s = document.createElement("style");
+      s.id = "lc-codebox";
+      s.textContent = css;
+      document.head.appendChild(s);
+    }
+    let queued = false;
+    const patch = () => {
+      queued = false;
+      document.querySelectorAll("[data-cb-host]").forEach((h) => {
+        const r = h.shadowRoot;
+        if (r && !r.getElementById("lc-cb")) {
+          const t = document.createElement("style");
+          t.id = "lc-cb";
+          t.textContent = inner;
+          r.appendChild(t);
+        }
+      });
+    };
+    patch();
+    const mo = new MutationObserver(() => {
+      if (!queued) { queued = true; requestAnimationFrame(patch); }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  return <div className="not-prose" style={{ display: "none" }} />;
+};
+
+LiteLLM Commit runs agents over the Agent Client Protocol (ACP) v1. Pick the agent and the model per session from the composer.
+
+<Columns cols={2}>
+  <Frame caption="Agent picker">
+    <img
+      className="block dark:hidden"
+      alt="Agent picker listing Claude Code, Codex, Hermes, Antigravity and Custom ACP Harness"
+      src="/images/harness-picker.png"
+    />
+    <img
+      className="hidden dark:block"
+      alt="Agent picker listing Claude Code, Codex, Hermes, Antigravity and Custom ACP Harness"
+      src="/images/dark/harness-picker.png"
+    />
+  </Frame>
+
+  <Frame caption="Model picker">
+    <img
+      className="block dark:hidden"
+      alt="Model picker listing models available from the LiteLLM gateway"
+      src="/images/model-picker.png"
+    />
+    <img
+      className="hidden dark:block"
+      alt="Model picker listing models available from the LiteLLM gateway"
+      src="/images/dark/model-picker.png"
+    />
+  </Frame>
+</Columns>
+
+## Agents
+
+| Agent | Command in the sandbox | Computer | Certified |
+| --- | --- | --- | --- |
+| Claude Code | `claude-code-acp` | Yes | Yes |
+| Codex | `codex-acp` | Yes | Yes |
+| Hermes | `hermes acp` | No | Yes |
+| Antigravity | `agy acp` | No | Yes |
+| Custom ACP Harness | `moyai-custom-acp` | No | No |
+
+All five support resume, interrupt, permissions and streaming.
+
+- Admins can turn agents off for everyone in **Settings → Harnesses**. See [Agent and model controls](/docs/governance/agent-and-model-controls).
+- To add your own agent, see [Bring your own agent](/docs/deployment/sandboxes#bring-your-own-agent).
+
+## Models
+
+- The model picker lists the models your LiteLLM team can use.
+- Admins set the default agent and model under **Settings → Session defaults**.
+- If the picker is empty, an admin should check **Settings → AI Gateway**.
+
+## Switch mid-conversation
+
+In Slack, the session owner can switch with commands:
+
+```text
+@Commit /model                       # show the current agent and model
+@Commit /model <model-id>            # use another model from the next turn
+@Commit /agent <agent> [model-id]    # switch agent; the thread continues in a linked session
+```

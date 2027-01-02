@@ -1,0 +1,277 @@
+{
+  "theme": "mint",
+  "version": 2,
+  "name": "LiteLLM Commit",
+  "description": "LiteLLM Commit is a self-hosted platform that runs coding agents like Claude Code, Codex and Hermes in isolated Kubernetes sandboxes behind your LiteLLM gateway.",
+  "colors": {
+    "primary": "#203bc1",
+    "light": "#a4baff",
+    "dark": "#203bc1"
+  },
+  "logo": {
+    "light": "/logo/light.svg",
+    "dark": "/logo/dark.svg",
+    "href": "/"
+  },
+  "favicon": "/favicon.svg",
+  "background": {
+    "color": {
+      "light": "#ffffff",
+      "dark": "#191a1d"
+    }
+  },
+  "navbar": {
+    "links": [
+      {
+        "href": "/docs",
+        "label": "Docs"
+      },
+      {
+        "href": "/docs/quickstart",
+        "label": "Quickstart"
+      },
+      {
+        "href": "https://github.com/BerriAI/commit",
+        "type": "github"
+      }
+    ],
+    "primary": {
+      "type": "button",
+      "label": "Install",
+      "href": "/docs/quickstart"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/BerriAI/commit"
+    }
+  },
+  "search": {
+    "prompt": "Search LiteLLM Commit docs"
+  },
+  "seo": {
+    "metatags": {
+      "og:locale": "en_US",
+      "og:site_name": "LiteLLM Commit docs",
+      "og:type": "website",
+      "twitter:card": "summary_large_image",
+      "canonical": "https://commit.litellm.ai"
+    },
+    "indexing": "all"
+  },
+  "fonts": {
+    "family": "Geist"
+  },
+  "styling": {
+    "eyebrows": "breadcrumbs",
+    "codeblocks": {
+      "theme": {
+        "light": "github-light-default",
+        "dark": "github-dark-default"
+      }
+    }
+  },
+  "redirects": [
+    {
+      "source": "/introduction",
+      "destination": "/docs",
+      "permanent": true
+    },
+    {
+      "source": "/quickstart",
+      "destination": "/docs/quickstart",
+      "permanent": true
+    },
+    {
+      "source": "/ai-agents",
+      "destination": "/docs/ai-agents",
+      "permanent": true
+    },
+    {
+      "source": "/how-it-works",
+      "destination": "/docs/how-it-works",
+      "permanent": true
+    },
+    {
+      "source": "/local-development",
+      "destination": "/docs/local-development",
+      "permanent": true
+    },
+    {
+      "source": "/deployment/:slug*",
+      "destination": "/docs/deployment/:slug*",
+      "permanent": true
+    },
+    {
+      "source": "/features/:slug*",
+      "destination": "/docs/features/:slug*",
+      "permanent": true
+    },
+    {
+      "source": "/governance/:slug*",
+      "destination": "/docs/governance/:slug*",
+      "permanent": true
+    },
+    {
+      "source": "/reference/:slug*",
+      "destination": "/docs/reference/:slug*",
+      "permanent": true
+    }
+  ],
+  "contextual": {
+    "options": [
+      "copy",
+      "view",
+      "chatgpt",
+      "claude",
+      "perplexity",
+      "cursor",
+      "vscode"
+    ]
+  },
+  "thumbnails": {
+    "preset": "headline",
+    "appearance": "dark",
+    "surface": "brand",
+    "eyebrow": {
+      "source": "group"
+    }
+  },
+  "interaction": {
+    "drilldown": false
+  },
+  "metadata": {
+    "timestamp": true
+  },
+  "markdown": {
+    "instructions": [
+      "The Helm chart, container images, Kubernetes names and environment variables use the moyai name.",
+      "Start new installs from the quickstart at /docs/quickstart. Run the install script with --dry-run before changing a cluster, and confirm the kubectl context with the user first.",
+      "Model and MCP server access comes from the user's LiteLLM gateway. Fix model access in LiteLLM, not in LiteLLM Commit.",
+      "Never write gateway keys or other credentials into files in the user's repository. Use Kubernetes Secrets.",
+      "Ready-made agent prompts for install, Helm values, gateway setup and troubleshooting are at /docs/ai-agents."
+    ]
+  },
+  "$schema": "https://mintlify.com/docs.json",
+  "navigation": {
+    "pages": [
+      {
+        "group": "Get started",
+        "icon": "rocket",
+        "pages": [
+          "index",
+          "docs/index",
+          "docs/quickstart",
+          "docs/ai-agents",
+          "docs/how-it-works",
+          "docs/local-development"
+        ]
+      },
+      {
+        "group": "Deployment",
+        "icon": "server",
+        "pages": [
+          {
+            "group": "Install",
+            "icon": "download",
+            "expanded": false,
+            "pages": [
+              "docs/deployment/install-script",
+              "docs/deployment/kubernetes",
+              "docs/deployment/sizing"
+            ]
+          },
+          {
+            "group": "Operate",
+            "icon": "gears",
+            "expanded": false,
+            "pages": [
+              "docs/deployment/high-availability",
+              "docs/deployment/checkpoint-storage",
+              "docs/deployment/sandboxes",
+              "docs/deployment/upgrades"
+            ]
+          },
+          {
+            "group": "Connect",
+            "icon": "plug",
+            "expanded": false,
+            "pages": [
+              "docs/deployment/connect-litellm",
+              "docs/deployment/connect-okta",
+              "docs/deployment/connect-github",
+              "docs/deployment/connect-slack"
+            ]
+          }
+        ]
+      },
+      {
+        "group": "Features",
+        "icon": "cubes",
+        "pages": [
+          {
+            "group": "Work with agents",
+            "icon": "robot",
+            "expanded": false,
+            "pages": [
+              "docs/features/sessions",
+              "docs/features/agents-and-models",
+              "docs/features/pull-requests",
+              "docs/features/computer"
+            ]
+          },
+          {
+            "group": "Extend",
+            "icon": "puzzle-piece",
+            "expanded": false,
+            "pages": [
+              "docs/features/skills-and-connectors",
+              "docs/features/bots-and-automations",
+              "docs/features/slack",
+              "docs/features/memory"
+            ]
+          }
+        ]
+      },
+      {
+        "group": "Governance",
+        "icon": "shield-halved",
+        "pages": [
+          {
+            "group": "Access",
+            "icon": "key",
+            "expanded": false,
+            "pages": [
+              "docs/governance/overview",
+              "docs/governance/sign-in",
+              "docs/governance/users-and-teams",
+              "docs/governance/roles"
+            ]
+          },
+          {
+            "group": "Controls",
+            "icon": "sliders",
+            "expanded": false,
+            "pages": [
+              "docs/governance/agent-and-model-controls",
+              "docs/governance/sandbox-security",
+              "docs/governance/usage-attribution",
+              "docs/governance/roadmap"
+            ]
+          }
+        ]
+      },
+      {
+        "group": "Reference",
+        "icon": "book",
+        "pages": [
+          "docs/reference/install-flags",
+          "docs/reference/helm-values",
+          "docs/reference/environment-variables",
+          "docs/reference/limits",
+          "docs/reference/troubleshooting"
+        ]
+      }
+    ]
+  }
+}
