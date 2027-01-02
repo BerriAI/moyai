@@ -1,8 +1,9 @@
 import React from "react"
 import { Dialog } from "radix-ui"
-import { AlertCircle, Check, ChevronDown, Copy, Search, X, type LucideIcon } from "lucide-react"
+import { AlertCircle, Check, ChevronDown, Copy, LoaderCircle, Search, X, type LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { PageBehind } from "./PageBehind"
+import { createQuietWait } from "../quietWait"
 import "./management.css"
 
 export function ManagementDialog({ open, onOpenChange, title, description, icon, titleAction, children, footer, wide = false, onEscapeKeyDown, onOpenAutoFocus, onCloseAutoFocus }: {
@@ -94,6 +95,35 @@ export function useLoad<T>(load: () => Promise<T>) {
   }, [load])
   React.useEffect(() => { void refresh() }, [refresh])
   return { data, setData, error, refresh }
+}
+
+/** Whether to show that `busy` work is in flight: not for the first 200ms, then for at least 300ms. */
+export function useQuietWait(busy: boolean): boolean {
+  const [shown, setShown] = React.useState(false)
+  const wait = React.useRef<ReturnType<typeof createQuietWait>>(undefined)
+  React.useEffect(() => {
+    const created = wait.current = createQuietWait(setShown)
+    return () => created.stop()
+  }, [])
+  React.useEffect(() => { wait.current?.set(busy) }, [busy])
+  return shown
+}
+
+/** Says that what is on screen is being fetched again. Show it once `useQuietWait` says to. */
+export function WaitingNote({ children }: { children: React.ReactNode }) {
+  return <span className="management-waiting" role="status"><LoaderCircle size={14} className="spinning" aria-hidden />{children}</span>
+}
+
+/** The end of a long list that draws only its first rows: how many are drawn, and a button for the next step. */
+export function ShowMore({ shown, total, step, noun, onMore }: {
+  shown: number; total: number; step: number; noun: string; onMore: () => void;
+}) {
+  if (shown >= total) return null
+  const count = (value: number) => value.toLocaleString("en-US")
+  return <div className="management-more">
+    <span className="management-count">Showing {count(shown)} of {count(total)} {noun}</span>
+    <Button variant="outline" size="sm" onClick={onMore}>Show {count(Math.min(step, total - shown))} more</Button>
+  </div>
 }
 
 export function CopyValue({ value, label, multiline = false }: { value: string; label: string; multiline?: boolean }) {

@@ -22,14 +22,25 @@ import {
   type UsageAnalyticsFeature,
   type UsageAnalyticsResponse,
   type UsageAnalyticsScope,
-  type UsageAnalyticsSessionRow,
   type UsageAnalyticsUserRow,
   type UsageSessionSizeBucket,
   type UsageSessionSizeCounts,
 } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { EmptyState, ErrorNotice, PanelHeader, SearchField } from "./ManagementUI"
+import {
+  ROW_STEP,
+  searchUsageSessions,
+  showMoreRows,
+  sortUsageSessions,
+  usageBody,
+  usageCache,
+  usageQueryKey,
+  visibleCount,
+  type RowWindow,
+  type UsageSessionSortKey,
+} from "../usageView"
+import { EmptyState, ErrorNotice, PanelHeader, SearchField, ShowMore, useQuietWait, WaitingNote } from "./ManagementUI"
 import { HarnessLogo } from "./HarnessLogo"
 import { UsageToolsChart } from "./UsageToolsChart"
 import { UsageToolsTable } from "./UsageToolsTable"
@@ -43,7 +54,7 @@ const SEARCH_PLACEHOLDERS: Record<Exclude<BreakdownTab, "models">, string> = {
   mcps: "Search MCP servers...",
   skills: "Search skills...",
 }
-type SessionSortKey = "spendUsd" | "costPerPrUsd" | "costPerMergedPrUsd" | "prs" | "runsCount" | "totalTokens" | "createdAt"
+type SessionSortKey = UsageSessionSortKey
 type UserSortKey = "sessionsCount" | "spendUsd" | "costPerSessionUsd" | "costPerPrUsd" | "costPerMergedPrUsd"
 
 const FEATURE_META: Record<UsageAnalyticsFeature, { label: string; color: string }> = {
@@ -389,8 +400,11 @@ function StackedSpendChart({
 export default function UsageAnalyticsPanel({
   onOpenSession,
   gatewayUsageUrl,
+  accountId,
 }: {
   onOpenSession: (sessionId: string) => void
+  /** Who is signed in. What the page holds from one account is never shown to another. */
+  accountId?: string
   /** The gateway's own usage dashboard, filtered to Moyai traffic, for detail this page leaves out. */
   gatewayUsageUrl?: string
 }) {
@@ -406,10 +420,19 @@ export default function UsageAnalyticsPanel({
   const [sessionSortBy, setSessionSortBy] = useState<SessionSortKey>("spendUsd")
   const [sessionSortDir, setSessionSortDir] = useState<"desc" | "asc">("desc")
   const [expandSizeLegend, setExpandSizeLegend] = useState(false)
-  const [data, setData] = useState<UsageAnalyticsResponse | null>(null)
+  const queryKey = usageQueryKey({ days, scope, feature, teamId, harnessId, timeZone: VIEWER_TIME_ZONE })
+  // What is on screen and the query it answers, which is not always the one selected: the last answer stays up
+  // while the next one loads.
+  const viewer = accountId ?? ""
+  const [view, setView] = useState<{ viewer: string; key: string; data: UsageAnalyticsResponse } | null>(() => {
+    const held = usageCache.get(viewer, queryKey)
+    return held ? { viewer, key: queryKey, data: held } : null
+  })
+  const data = view?.viewer === viewer ? view.data : null
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [rowWindow, setRowWindow] = useState<RowWindow>({ key: "", count: ROW_STEP })
 
   const activeRequestRef = useRef<AbortController | null>(null)
   const requestSeqRef = useRef(0)
@@ -420,8 +443,11 @@ export default function UsageAnalyticsPanel({
     activeRequestRef.current = controller
     const seq = ++requestSeqRef.current
 
-    if (forceRefresh) setRefreshing(true)
-    else setLoading(prev => prev && !data)
+    // An answer already held for this query is shown at once, then checked against the server.
+    const held = forceRefresh ? undefined : usageCache.get(viewer, queryKey)
+    if (held) setView(shown => shown?.data === held ? shown : { viewer, key: queryKey, data: held })
+    setRefreshing(forceRefresh)
+    setLoading(true)
     setError(null)
     try {
       const response = await api.getUsageAnalytics({
@@ -434,7 +460,8 @@ export default function UsageAnalyticsPanel({
         refresh: forceRefresh,
       }, controller.signal)
       if (seq !== requestSeqRef.current) return
-      setData(response)
+      usageCache.set(viewer, queryKey, response)
+      setView({ viewer, key: queryKey, data: response })
       if (!response.scope.canViewAll && scope === "all") setScope("mine")
     } catch (err) {
       if ((err as { name?: string })?.name === "AbortError" || seq !== requestSeqRef.current) return
@@ -445,7 +472,7 @@ export default function UsageAnalyticsPanel({
         setRefreshing(false)
       }
     }
-  }, [days, scope, feature, teamId, harnessId])
+  }, [days, scope, feature, teamId, harnessId, queryKey, viewer])
 
   useEffect(() => {
     void load(false)
@@ -473,32 +500,24 @@ export default function UsageAnalyticsPanel({
     return [...rows].sort((a, b) => (numeric(a) - numeric(b)) * dir)
   }, [data, search, userSortBy, userSortDir])
 
+  // Searched and sorted in full, so a match or a top row is found wherever it sits. Only the drawing is cut short.
   const filteredSessions = useMemo(() => {
-    if (!data) return []
-    const q = search.trim().toLowerCase()
-    const rows = q
-      ? data.sessions.filter(session =>
-          session.title.toLowerCase().includes(q)
-          || session.userName.toLowerCase().includes(q)
-          || (session.userEmail ?? "").toLowerCase().includes(q)
-          || session.harnessId.toLowerCase().includes(q)
-          || session.modelId.toLowerCase().includes(q)
-          || FEATURE_META[session.feature].label.toLowerCase().includes(q)
-          || session.prs.some(pr => `${pr.repository}#${pr.prNumber}`.toLowerCase().includes(q)))
-      : data.sessions
+    if (!data || tab !== "sessions") return []
+    const rows = searchUsageSessions(data.sessions, search, item => FEATURE_META[item].label)
+    return sortUsageSessions(rows, sessionSortBy, sessionSortDir)
+  }, [data, tab, search, sessionSortBy, sessionSortDir])
 
-    const dir = sessionSortDir === "desc" ? -1 : 1
-    return [...rows].sort((a, b) => {
-      const val = (row: UsageAnalyticsSessionRow) => {
-        if (sessionSortBy === "prs") return row.prs.length
-        if (sessionSortBy === "costPerPrUsd") return row.costPerPrUsd ?? -1
-        if (sessionSortBy === "costPerMergedPrUsd") return row.costPerMergedPrUsd ?? -1
-        if (sessionSortBy === "createdAt") return Date.parse(row.createdAt)
-        return row[sessionSortBy]
-      }
-      return (val(a) - val(b)) * dir
-    })
-  }, [data, search, sessionSortBy, sessionSortDir])
+  // A refetch of the same query keeps the rows someone opened. Another filter, search or sort starts over.
+  const rowWindowKey = tab === "sessions"
+    ? JSON.stringify([view?.key, tab, search, sessionSortBy, sessionSortDir])
+    : JSON.stringify([view?.key, tab, search, userSortBy, userSortDir])
+  // Reset in state, not only in what is drawn, so going back to an earlier search does not reopen what was opened then.
+  if (rowWindow.key !== rowWindowKey) setRowWindow({ key: rowWindowKey, count: ROW_STEP })
+  const rowsShown = visibleCount(rowWindow, rowWindowKey)
+  const showMore = () => setRowWindow(held => showMoreRows(held, rowWindowKey))
+  const body = usageBody(data !== null, useQuietWait(loading && !data))
+  // Refresh shows its own progress on the button. The note takes the date range's place, so nothing moves.
+  const updating = useQuietWait(loading && !refreshing && !!data)
 
   const toggleUserSort = (key: UserSortKey) => {
     if (userSortBy === key) setUserSortDir(d => d === "desc" ? "asc" : "desc")
@@ -630,7 +649,9 @@ export default function UsageAnalyticsPanel({
 
           {data && (
             <span className="an-range-label">
-              {formatShortDate(data.range.startDate)} - {formatShortDate(data.range.endDate)} ({timeZoneLabel(data.range.timeZone ?? "UTC")})
+              {updating
+                ? <WaitingNote>Updating</WaitingNote>
+                : `${formatShortDate(data.range.startDate)} - ${formatShortDate(data.range.endDate)} (${timeZoneLabel(data.range.timeZone ?? "UTC")})`}
             </span>
           )}
         </div>
@@ -648,9 +669,8 @@ export default function UsageAnalyticsPanel({
         )}
 
 
-        {loading && !data ? (
-          <div className="an-loading">Loading usage analytics...</div>
-        ) : !data ? null : (
+        {body === "loading" && <div className="an-loading" role="status">Loading usage analytics...</div>}
+        {body === "data" && data && (
           <>
             <section className="an-card an-hero-card" aria-label="Spend by software factory area">
               <div className="an-hero-top">
@@ -817,6 +837,7 @@ export default function UsageAnalyticsPanel({
                     description="Adjust the date window or feature filter to inspect user spend and PR efficiency."
                   />
                 ) : (
+                  <>
                   <div className="an-table-scroll">
                     <table className="an-table an-users-table">
                       <thead>
@@ -871,7 +892,7 @@ export default function UsageAnalyticsPanel({
                         </tr>
                       </thead>
                       <tbody>
-                        {filteredUsers.map(userRow => (
+                        {filteredUsers.slice(0, rowsShown).map(userRow => (
                           <tr key={userRow.userId}>
                             <td className="an-email-cell">{userRow.email || userRow.userId}</td>
                             <td className="an-name-cell">
@@ -894,6 +915,12 @@ export default function UsageAnalyticsPanel({
                       </tbody>
                     </table>
                   </div>
+                  {rowsShown < filteredUsers.length && (
+                    <div className="an-table-foot">
+                      <ShowMore shown={rowsShown} total={filteredUsers.length} step={ROW_STEP} noun="users" onMore={showMore} />
+                    </div>
+                  )}
+                  </>
                 )
               )}
 
@@ -905,6 +932,7 @@ export default function UsageAnalyticsPanel({
                     description="Start a session or widen the date window to inspect Gateway spend and cost per PR."
                   />
                 ) : (
+                  <>
                   <div className="an-table-scroll">
                     <table className="an-table">
                       <thead>
@@ -941,7 +969,7 @@ export default function UsageAnalyticsPanel({
                         </tr>
                       </thead>
                       <tbody>
-                        {filteredSessions.map(session => (
+                        {filteredSessions.slice(0, rowsShown).map(session => (
                           <tr key={session.id}>
                             <td className="an-session-cell">
                               {session.canOpen ? (
@@ -1011,6 +1039,12 @@ export default function UsageAnalyticsPanel({
                       </tbody>
                     </table>
                   </div>
+                  {rowsShown < filteredSessions.length && (
+                    <div className="an-table-foot">
+                      <ShowMore shown={rowsShown} total={filteredSessions.length} step={ROW_STEP} noun="sessions" onMore={showMore} />
+                    </div>
+                  )}
+                  </>
                 )
               )}
 
