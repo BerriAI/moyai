@@ -7,6 +7,7 @@ test("maps routes to fixed page names without IDs", () => {
   const cases = {
     "/": "home", "/sessions/sess-1": "session", "/board": "board", "/bots": "bots",
     "/automations/auto-1": "automations",
+    "/notifications": "notifications",
     "/artifacts/a1": "artifacts", "/customizations": "knowledge", "/customizations/skills/secret-skill": "skills",
     "/customizations/mcp": "mcp", "/settings/usage": "settings",
   }

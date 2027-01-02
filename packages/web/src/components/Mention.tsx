@@ -1,9 +1,20 @@
 import React from "react"
 import { brandFill, brandIcon } from "../connectorIcons"
 import { BookOpen, CalendarDays, Github, Plug, Slack } from "lucide-react"
-import { Mentions, mentionText, type Mention, type MentionRef } from "@moyai/shared"
+import { Mentions, mentionText, type Mention, type MentionRef, type MentionedPerson } from "@moyai/shared"
 
-export interface MessageDraft { text: string; mentions: Mention[] }
+/** A teammate picked in the composer. The message asks them into the session. */
+export interface PersonRef { kind: "person"; name: string; email: string }
+/** Anything the composer holds as one unit: a skill, a connector or a teammate. */
+export type DraftRef = MentionRef | PersonRef
+export const refText = (ref: DraftRef) => ref.kind === "person" ? "@" + ref.name : mentionText(ref)
+
+export interface MessageDraft {
+  text: string
+  mentions: Mention[]
+  /** The teammates named in the text, by where "@Name" begins. Absent when there are none. */
+  people?: Array<Omit<PersonRef, "kind"> & { start: number }>
+}
 
 // Local fallbacks for connectors without a gateway logo.
 const icons = new Map([["github", Github], ["slack", Slack], ["calendar", CalendarDays], ["google calendar", CalendarDays]])
@@ -29,12 +40,25 @@ export function ConnectorIcon({ name, logoUrl, icon, size = 16, fallback }: {
   return <Icon size={size} aria-hidden />
 }
 
-export function InlineMention({ item }: { item: MentionRef }) {
-  return <span className="inline-mention" aria-label={mentionText(item)}>
-    {item.kind === "skill"
-      ? <><BookOpen size={16} aria-hidden />{item.skill.name}</>
+export function InlineMention({ item }: { item: DraftRef }) {
+  return <span className="inline-mention" aria-label={refText(item)}>
+    {item.kind === "person" ? refText(item)
+      : item.kind === "skill" ? <><BookOpen size={16} aria-hidden />{item.skill.name}</>
       : <><ConnectorIcon name={item.name} />{item.name}</>}
   </span>
+}
+
+/** A comment's words, with the people it asked in set apart the way the composer showed them. */
+export function CommentText({ text, people = [] }: { text: string; people?: MentionedPerson[] }) {
+  const parts: React.ReactNode[] = []
+  let cursor = 0
+  for (const person of people) {
+    const token = "@" + person.name
+    if (person.start < cursor || !text.startsWith(token, person.start)) continue
+    parts.push(text.slice(cursor, person.start), <span key={person.start} className="inline-mention">{token}</span>)
+    cursor = person.start + token.length
+  }
+  return <>{parts}{text.slice(cursor)}</>
 }
 
 export function MessageText({ text, mentions }: { text: string; mentions: unknown }) {

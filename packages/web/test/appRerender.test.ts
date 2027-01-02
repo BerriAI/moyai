@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
 import { HarnessEntrySchema, RunSchema, SessionSchema, type Run, type Session, type SessionEvent, type SessionGoal } from "@moyai/shared"
+import type { LexicalEditor } from "lexical"
 import React, { act } from "react"
 import { createServer } from "./viteServer"
 
@@ -70,9 +71,13 @@ async function openApp(t: TestContext) {
     timers.add(id)
     return id
   }
+  // The mention editor listens for a connector sign-in finishing in another tab. An open channel keeps the process alive.
+  const channels: BroadcastChannel[] = []
+  const Channel = class extends BroadcastChannel { constructor(name: string) { super(name); channels.push(this) } }
   t.after(() => {
     closed = true
     for (const id of timers) clearTimeout(id)
+    for (const channel of channels) channel.close()
     window.close()
   })
   const server = {
@@ -147,7 +152,7 @@ async function openApp(t: TestContext) {
     localStorage: window.localStorage, sessionStorage: window.sessionStorage, Event: window.Event, CustomEvent: window.CustomEvent,
     XMLHttpRequest: window.XMLHttpRequest, Element: window.Element, HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement,
     HTMLFormElement: window.HTMLFormElement, Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver,
-    FormData: window.FormData, EventSource, fetch, matchMedia: window.matchMedia,
+    FormData: window.FormData, EventSource, BroadcastChannel: Channel, fetch, matchMedia: window.matchMedia,
     setTimeout: timer(setTimeout), setInterval: timer(setInterval),
     requestAnimationFrame: (callback: FrameRequestCallback) => window.setTimeout(() => callback(performance.now()), 0),
     cancelAnimationFrame: window.clearTimeout.bind(window), getComputedStyle: window.getComputedStyle.bind(window),
@@ -165,6 +170,13 @@ async function openApp(t: TestContext) {
     setTimeout: (run: () => void, delay?: number) => setTimeout(run, delay), clearTimeout: (id?: NodeJS.Timeout) => clearTimeout(id),
     setInterval: (run: () => void, delay?: number) => setInterval(run, delay), clearInterval: (id?: NodeJS.Timeout) => clearInterval(id),
   })
+  // A signed-in person's composer is the mention editor, where they can ask a teammate in. Lexical's development
+  // build refuses nodes without JSON import, which the composer never uses, so it is read as a production build.
+  const mode = process.env.NODE_ENV
+  process.env.NODE_ENV = "production"
+  const { $getRoot } = await import("lexical")
+  if (mode === undefined) delete process.env.NODE_ENV
+  else process.env.NODE_ENV = mode
   // main.tsx mounts the app as it loads.
   await drawn(() => vite.ssrLoadModule("/main.tsx"))
   const page = window.document
@@ -178,7 +190,7 @@ async function openApp(t: TestContext) {
     assert.ok(server.requests.some(request => request.method === "GET" && request.path === path), `the page read ${path} again`)
     return [...redrawn]
   }
-  return { window, page, server, vite, reading,
+  return { window, page, server, vite, reading, $getRoot,
     /** An event arriving on the open session's stream. */
     stream: (kind: SessionEvent["kind"], payload: object = {}, runId: string | null = null) => push("/api/sessions/one/events", event(++seq, kind, payload, runId)),
     refreshList: () => push("/api/sessions/stream", { sessions: [] }),
@@ -187,11 +199,16 @@ async function openApp(t: TestContext) {
 }
 
 test("the app redraws only what an event changed", async t => {
-  const { window, page, server, vite, reading, stream, refreshList, listSignal, push } = await openApp(t)
+  const { window, page, server, vite, reading, stream, refreshList, listSignal, push, $getRoot } = await openApp(t)
   const heading = () => page.querySelector(".session-heading")?.textContent ?? ""
   const chat = () => page.querySelector(".chat")?.textContent ?? ""
   const composer = () => page.querySelector<HTMLTextAreaElement>(".composer textarea")!
+  // In a person's own session the composer is the mention editor, where a teammate can be asked in.
+  const editor = () => (page.querySelector(".composer [contenteditable]") as unknown as { __lexicalEditor?: LexicalEditor } | null)?.__lexicalEditor
+  const written = () => editor()?.getEditorState().read(() => $getRoot().getTextContent()) ?? composer().value
   const type = (text: string) => {
+    const mentions = editor()
+    if (mentions) return mentions.update(() => { $getRoot().clear().selectEnd().insertText(text) }, { discrete: true })
     Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(composer(), text)
     composer().dispatchEvent(new window.Event("input", { bubbles: true }))
   }
@@ -217,7 +234,7 @@ test("the app redraws only what an event changed", async t => {
 
   await t.test("typing redraws the composer and not the conversation, and what was typed is what gets sent", async () => {
     const redrawn = await drawn(() => type("ship it"))
-    assert.equal(composer().value, "ship it")
+    assert.equal(written(), "ship it")
     assert.ok(redrawn.has("SessionView"))
     assert.ok(!redrawn.has("Transcript"), "the conversation was drawn again")
     server.requests.length = 0

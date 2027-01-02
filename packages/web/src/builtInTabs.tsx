@@ -1,5 +1,5 @@
 import React from "react"
-import { Bot, CalendarClock, Columns3, FileText, House, Settings, SlidersHorizontal } from "lucide-react"
+import { Bell, Bot, CalendarClock, Columns3, FileText, House, Settings, SlidersHorizontal } from "lucide-react"
 import { routeTabId, type AppRoute, type NavTab } from "./appRoute"
 import { navTab, type NavTabEntry } from "./navTab"
 
@@ -40,6 +40,7 @@ const builtIn: NavTabEntry[] = [
   { id: "sessions", label: "Sessions", icon: House, component: builtInTab("sessions"), rail: false, mobile: false },
   { id: "bots", label: "Bots", icon: Bot, component: builtInTab("bots") },
   { id: "automations", label: "Automations", icon: CalendarClock, component: builtInTab("automations") },
+  { id: "notifications", label: "Notifications", icon: Bell, component: builtInTab("notifications") },
   { id: "board", label: "Board", icon: Columns3, component: builtInTab("board"), rail: false },
   { id: "artifacts", label: "Artifacts", icon: FileText, component: builtInTab("artifacts"), rail: false, mobile: false },
   { id: "customizations", label: "Customizations", icon: SlidersHorizontal, component: builtInTab("customizations"), rail: "footer" },

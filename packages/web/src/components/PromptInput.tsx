@@ -1,6 +1,6 @@
 import React from "react"
 import { Popover } from "radix-ui"
-import { BookOpen, CornerDownLeft, Target } from "lucide-react"
+import { BookOpen, CornerDownLeft, Target, UserRound } from "lucide-react"
 import {
   $createTextNode, $getRoot, $getSelection, $isRangeSelection, $isTextNode, $setSelection,
   CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_HIGH, HISTORY_PUSH_TAG, KEY_DOWN_COMMAND,
@@ -11,10 +11,10 @@ import { ContentEditable } from "@lexical/react/LexicalContentEditable"
 import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin"
 import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin"
 import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary"
-import { SkillRefSchema, type MentionRef, type SkillRef } from "@moyai/shared"
+import { SkillRefSchema, type SkillRef, type WorkspacePerson } from "@moyai/shared"
 import { api } from "../v2-api"
 import { matchSlashCommands } from "./composerState"
-import { ConnectorIcon, type MessageDraft } from "./Mention"
+import { ConnectorIcon, type DraftRef, type MessageDraft } from "./Mention"
 import { $appendText, $readDraft, $selectDraft, $writeDraft, MentionNode } from "./MentionNode"
 import { useMcpCatalog } from "./useMcpCatalog"
 import { canSignInHere, connectorStartPath, useConnectorSignIn } from "./useConnectorSignIn"
@@ -38,7 +38,7 @@ function $insertCommand(text: string, trigger?: ReturnType<typeof $trigger>) {
   range.insertText(text)
 }
 
-function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
+function $insert(item: DraftRef, trigger?: ReturnType<typeof $trigger>) {
   if (trigger) trigger.node.select(trigger.start, trigger.end)
   const selection = $getSelection()
   const range = $isRangeSelection(selection) ? selection : $getRoot().selectEnd()
@@ -47,6 +47,9 @@ function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
   const suffix = after && /^[\s,.;!?)\]]/.test(after) ? [] : [$createTextNode(" ")]
   range.insertNodes([...(prefix ? [$createTextNode(" ")] : []), new MentionNode(item), ...suffix])
 }
+
+const noPeople: WorkspacePerson[] = []
+const noTools: never[] = []
 
 export interface PromptEditor {
   /** Takes focus. Given the caret or selection a plain box held, it carries on there, as $readDraft counts the text. */
@@ -68,6 +71,24 @@ interface PromptInputProps {
   label: string
   placeholder: string
   lastSent?: string
+  /** Whether @ also offers teammates to ask into this session. */
+  people?: boolean
+  /** Whether skills and connectors are offered. Without them @ offers only teammates and / opens nothing. */
+  tools?: boolean
+}
+
+/** The teammates whose name or email holds `term`, from the directory. Undefined while they are being read. */
+function usePeople(term: string | undefined) {
+  const [found, setFound] = React.useState<{ term: string; people?: WorkspacePerson[]; failed?: true }>()
+  React.useEffect(() => {
+    if (term === undefined || term.length < 2) return
+    let current = true
+    const timer = window.setTimeout(() => {
+      api.people(term).then(({ people }) => { if (current) setFound({ term, people }) }, () => { if (current) setFound({ term, failed: true }) })
+    }, 150)
+    return () => { current = false; window.clearTimeout(timer) }
+  }, [term])
+  return found?.term === term ? found : undefined
 }
 
 export default function PromptInput(props: PromptInputProps) {
@@ -83,7 +104,7 @@ export default function PromptInput(props: PromptInputProps) {
   </LexicalComposer>
 }
 
-function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInserted, label, placeholder, lastSent, botId }: PromptInputProps) {
+function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInserted, label, placeholder, lastSent, botId, people = false, tools = true }: PromptInputProps) {
   const [editor] = useLexicalComposerContext()
   /** The draft's text as the editor last wrote it, or was last given it. */
   const written = React.useRef(value.text)
@@ -109,28 +130,33 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
       editor.update(() => $appendText(text), { tag: HISTORY_PUSH_TAG, discrete: true })
     },
   }), [editor])
-  const [match, setMatch] = React.useState<ReturnType<typeof $trigger>>()
+  const [found, setMatch] = React.useState<ReturnType<typeof $trigger>>()
+  const match = tools || found?.symbol === "@" ? found : undefined
   const [focused, setFocused] = React.useState(false)
   const [active, setActive] = React.useState(0)
   const id = React.useId()
   const open = Boolean(focused && (shortcut || match))
   const slash = (shortcut ?? match?.symbol) === "/"
   const { page } = useSkillCatalog(open && slash ? match?.query ?? "" : undefined)
-  const connectors = useMcpCatalog(api.listGatewayMcps, botId, open && !slash)
+  const connectors = useMcpCatalog(api.listGatewayMcps, botId, open && !slash && tools)
   const query = match?.query.toLowerCase() ?? ""
   const commands = open && slash ? matchSlashCommands(query) : []
-  const items = slash ? page?.skills.filter(s => s.portable && s.name.toLowerCase().includes(query))
+  const items = !tools ? noTools : slash ? page?.skills.filter(s => s.portable && s.name.toLowerCase().includes(query))
     : connectors.data?.mcps.filter(s => s.name.toLowerCase().includes(query))
-  const error = slash ? page?.error : connectors.error
+  const asking = open && !slash && people
+  const directory = usePeople(asking ? query : undefined)
+  const teammates = asking ? directory?.people ?? noPeople : noPeople
+  const searching = asking && query.length >= 2 && !directory
+  const error = !tools ? undefined : slash ? page?.error : connectors.error
   // Picking a connector that still needs this person's sign-in adds the mention and opens the sign-in beside the chat.
   const signIn = useConnectorSignIn((_serverId, waiting) => { if (waiting) editor.focus() })
   // The browser (or the desktop app) refused the window: offer the same sign-in as a link.
   const [blocked, setBlocked] = React.useState<{ id: string; name: string }>()
   // The hint belongs to the draft it was raised on: a sent or cleared draft takes it away.
   React.useEffect(() => { if (!value.text) setBlocked(undefined) }, [value.text])
-  const title = slash ? "Skills" : "Connectors"
+  const title = slash ? "Skills" : !tools ? "People" : people ? "Connectors and people" : "Connectors"
   const more = slash ? page?.more : undefined
-  const count = commands.length + (items?.length ?? 0) + Number(Boolean(more))
+  const count = commands.length + (items?.length ?? 0) + teammates.length + Number(Boolean(more))
   const index = Math.min(active, count - 1)
 
   React.useLayoutEffect(() => editor.registerUpdateListener(({ editorState, dirtyLeaves, dirtyElements }) => {
@@ -190,8 +216,15 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
       return
     }
     const item = items?.[position - commands.length]
+    const person = teammates[position - commands.length - (items?.length ?? 0)]
+    if (person) {
+      editor.update(() => $insert({ kind: "person", ...person }, match), { tag: HISTORY_PUSH_TAG })
+      closeMenu()
+      editor.focus()
+      return
+    }
     if (!item) return more?.()
-    const ref: MentionRef = "portable" in item
+    const ref: DraftRef = "portable" in item
       ? { kind: "skill", skill: SkillRefSchema.parse(item) }
       : { kind: "connector", name: item.name }
     editor.update(() => $insert(ref, match), { tag: HISTORY_PUSH_TAG })
@@ -243,7 +276,8 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
     }
     if (event.key !== "Enter") return false
     event.preventDefault()
-    if (!open || error || (items && !page?.loading)) onSend()
+    // A name still being looked up is not sent to the agent as plain words, whatever else the menu failed to load.
+    if (!open || (!searching && (error || (items && !page?.loading)))) onSend()
     return true
   }, COMMAND_PRIORITY_HIGH))
 
@@ -284,11 +318,23 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
                 : i === index && <CornerDownLeft size={14} aria-hidden />}
             </button>
           })}
+          {teammates.map((person, position) => {
+            const i = position + commands.length + (items?.length ?? 0)
+            return <button type="button" role="option" tabIndex={-1} aria-selected={i === index} id={`${id}-${i}`}
+              key={person.email} onMouseMove={() => setActive(i)} onClick={() => choose(i)}>
+              <UserRound size={16} aria-hidden />
+              <span><strong>{person.name}</strong>{person.email !== person.name && <small>{person.email}</small>}</span>
+              {i === index && <CornerDownLeft size={14} aria-hidden />}
+            </button>
+          })}
           {more && <button type="button" role="option" tabIndex={-1} aria-selected={index === count - 1}
             id={`${id}-${count - 1}`} onMouseMove={() => setActive(count - 1)} onClick={more}>Load more</button>}
         </div>
-        {error ? <p role="alert">Couldn’t load {title.toLowerCase()}. Press Esc to dismiss.</p>
+        {searching ? <p role="status">Loading…</p>
+          : error ? <p role="alert">Couldn’t load {slash ? "skills" : "connectors"}. Press Esc to dismiss.</p>
           : !items || (slash && page?.loading) ? <p role="status">Loading…</p>
+          : directory?.failed ? <p role="alert">Couldn’t load people. Press Esc to dismiss.</p>
+          : asking && query.length < 2 ? <p role="status">Type a teammate’s name to ask them into this session.</p>
           : !count && <p role="status">No matching {title.toLowerCase()}.</p>}
       </Popover.Content>
     </Popover.Portal>

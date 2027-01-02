@@ -3,7 +3,7 @@ import { useLocation } from "react-router"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Mic, Slack, Square, SquarePen, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
-import type { Approval, HarnessEntry, Mention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, Mention, PersonMention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ArtifactViewer } from "./Artifacts"
 import { ComputerPanel } from "./ComputerPanel"
@@ -186,6 +186,9 @@ interface SessionViewProps {
   onChangeEffort?: (effort: ReasoningEffort | null) => void | Promise<void>
   /** Resolves once the server has taken the message, with the run it started or steered for it if it named one. */
   onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void | { runId?: string }>
+  /** Sends a message that names teammates. It asks them into this session and the agent does not run. Given only
+      where people can be asked in, and then the @ menu offers them beside connectors. */
+  onAskPeople?: (text: string, people: PersonMention[]) => Promise<void>
   /** Starts a suggested next step as its own session, set up like this one, without leaving it. */
   onQueueSession?: (prompt: string, from: Session) => Promise<void>
   hasRuns: boolean
@@ -275,6 +278,7 @@ export function SessionView({
   onOpenOutcome,
   pendingSkill,
   mentionsEnabled, allowToolChoice, onOpenSlackSettings, isAdmin, canManageGateway, onOpenGatewaySettings,
+  onAskPeople,
   onSkillInserted,
   onManageRepositories,
   onChangeHarness,
@@ -431,11 +435,14 @@ export function SessionView({
   const trimmed = message.trim()
   const leading = prompt.length - prompt.trimStart().length
   const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
+  const people = onAskPeople ? (draft.people ?? []).map(({ email, start }) => ({ email, start: start - leading })) : []
   // A participant can pin. The server refuses their other commands, as Slack does.
   const parsed = composerCommand(trimmed, mentions, harnesses)
   const command = shared && parsed?.action !== "pin" ? undefined : parsed
   // Commands never enqueue a turn. Keep Stop available and check agent switches separately.
-  const local = command !== undefined || feedbackCommand(trimmed, mentions) !== undefined
+  const toPeople = people.length > 0 && command === undefined && feedbackCommand(trimmed, mentions) === undefined
+  // Neither does a message to teammates.
+  const local = command !== undefined || feedbackCommand(trimmed, mentions) !== undefined || toPeople
   const flags = { running, busy, submitting: submitting || uploads.pending, checkpointing: session?.status === "checkpointing",
     queuesFollowUps: local || shared ? true : queuesFollowUps }
   const blocked = composerBlocked(flags)
@@ -443,6 +450,8 @@ export function SessionView({
   const awaitingModels = draftAwaitingModels(Boolean(session), modelsLoading)
   // A skill chosen for this message is put in by the mention editor. Nothing is sent until it is there.
   const awaitingSkill = mentionsEnabled && Boolean(pendingSkill)
+  // Asking a teammate in needs the mention editor even where skills and connectors are not offered.
+  const mentionEditor = mentionsEnabled || Boolean(onAskPeople)
 
   async function perform(action: () => Promise<void>) {
     if (busy) return
@@ -490,10 +499,10 @@ export function SessionView({
     const input = promptRef.current
     // Home's own box keeps its four rows. Standing in for the mention editor there, it grows with its text as the
     // editor will, so a long draft does not change height when the editor arrives.
-    if (!input || !(session || mentionsEnabled)) return
+    if (!input || !(session || mentionEditor)) return
     input.style.height = "auto"
     input.style.height = `${Math.min(input.scrollHeight, 240)}px`
-  }, [prompt, session?.id, mentionsEnabled])
+  }, [prompt, session?.id, mentionEditor])
 
   // Next steps this session already started as their own sessions.
   const [startedSteps, setStartedSteps] = React.useState<string[]>([])
@@ -531,7 +540,13 @@ export function SessionView({
     let undo: (() => void) | undefined
     const began = timing.submitting()
     try {
+      if (toPeople && (uploads.hasFiles || mentions.length)) throw new Error("A message to a teammate carries text only, without files or tools.")
       if (local && uploads.hasFiles) throw new Error("Remove attachments before sending a command.")
+      if (toPeople) {
+        await onAskPeople!(trimmed, people)
+        composerDraft.sent(prompt)
+        return
+      }
       const batch = uploads.hasFiles ? await uploads.prepare() : undefined
       if (uploads.hasFiles && !batch) return
       // A message to a session of one's own shows in the conversation and leaves the composer on the tap, without
@@ -602,7 +617,7 @@ export function SessionView({
   // Standing in for the mention editor, the box takes the editor's height, so nothing moves when the editor arrives.
   // It waits while a chosen skill does, since the words would be sent without the skill.
   const plain = (
-    <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session || mentionsEnabled ? 1 : 4}
+    <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session || mentionEditor ? 1 : 4}
       disabled={awaitingSkill}
       onChange={e => composerDraft.setMessage({ text: e.target.value, mentions: [] })}
       onCompositionStart={() => setComposingText(true)}
@@ -625,9 +640,9 @@ export function SessionView({
         }
       }} />
   )
-  const input = mentionsEnabled
+  const input = mentionEditor
     ? <MentionInput plain={plain} hold={composingText} ref={setEditor} botId={session?.botId ?? undefined} value={draft} placement={session ? "top" : "bottom"} onChange={composerDraft.setMessage} onSend={() => void submit()}
-        pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
+        pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} people={Boolean(onAskPeople)} tools={mentionsEnabled} />
     : plain
 
   const currentRefusal = reconcileQueueRefusal(refusal, activeRunId, flags)
@@ -671,14 +686,15 @@ export function SessionView({
       <div className="composer-actions">
         <div className="composer-tools">
           {!shared && (phone ? <ComposerMenu disabled={submitting} onAttach={uploads.open}
-            onInsert={mentionsEnabled ? trigger => editor.current?.insertTrigger(trigger) : undefined}
+            onInsert={mentionEditor ? trigger => editor.current?.insertTrigger(trigger) : undefined} skills={mentionsEnabled}
+            mention={onAskPeople && (mentionsEnabled ? "Mention a connector or teammate" : "Mention a teammate")}
             bots={!session && !incognito && <ComposerBots onOpenSession={onSelectSession} />} /> : uploads.button)}
           {!shared && uploads.input}
-          {mentionsEnabled && !phone && <>
-            <button type="button" aria-label="Skills" title="Skills (/)" onMouseDown={e => e.preventDefault()}
-              onClick={() => editor.current?.insertTrigger("/")}><BookOpen size={16} /><span>Skills</span></button>
-            <button type="button" aria-label="Connectors" title="Connectors (@)" onMouseDown={e => e.preventDefault()}
-              onClick={() => editor.current?.insertTrigger("@")}><AtSign size={16} /><span>Connectors</span></button>
+          {mentionEditor && !phone && <>
+            {mentionsEnabled && <button type="button" aria-label="Skills" title="Skills (/)" onMouseDown={e => e.preventDefault()}
+              onClick={() => editor.current?.insertTrigger("/")}><BookOpen size={16} /><span>Skills</span></button>}
+            <button type="button" aria-label={!mentionsEnabled ? "People" : onAskPeople ? "Connectors and people" : "Connectors"} title={!mentionsEnabled ? "People (@)" : onAskPeople ? "Connectors and people (@)" : "Connectors (@)"} onMouseDown={e => e.preventDefault()}
+              onClick={() => editor.current?.insertTrigger("@")}><AtSign size={16} /><span>{onAskPeople ? "Mention" : "Connectors"}</span></button>
           </>}
         </div>
         {!shared && <div className="composer-selects">
@@ -779,7 +795,7 @@ export function SessionView({
     setPullRequest(pr)
     selectPanel("pullRequest")
   }
-  const isSlack = shared || slack.has(session.id)
+  const isSlack = (shared && !session.askedIn) || slack.has(session.id)
   return (
     <div className="conversation">
       <header className="topbar">

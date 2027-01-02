@@ -14,6 +14,11 @@ for (const [name, draft] of Object.entries<MessageDraft>({
   "plain lines": { text: "first\n\n  third\tend ", mentions: [] },
   "mentions at either end": { text: "@github and\nthen @github", mentions: [{ ...connector, start: 0 }, { ...connector, start: 17 }] },
   "adjacent mentions": { text: "ask @github@github now", mentions: [{ ...connector, start: 4 }, { ...connector, start: 11 }] },
+  "a teammate": { text: "@Tin Nguyen can you look?", mentions: [], people: [{ name: "Tin Nguyen", email: "tin@example.test", start: 0 }] },
+  "the same teammate twice, between connectors": {
+    text: "@github @Moe and @Moe see @github", mentions: [{ ...connector, start: 0 }, { ...connector, start: 26 }],
+    people: [{ name: "Moe", email: "moe@example.test", start: 8 }, { name: "Moe", email: "moe@example.test", start: 17 }],
+  },
 })) test(`a restored draft reads back unchanged: ${name}`, () => {
   const editor = createEditor({ nodes: [MentionNode], onError: error => { throw error } })
   editor.update(() => $writeDraft(draft), { discrete: true })

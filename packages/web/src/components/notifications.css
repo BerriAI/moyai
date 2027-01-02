@@ -1,0 +1,17 @@
+/* Notifications: one line per person who asked or replied. An unread line is stronger text, a read one is muted. */
+.notification-lines { list-style: none; margin: 0; padding: 0; }
+.notification-lines li { border-top: 1px solid var(--ui-border); }
+.notification-lines button {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--ui-space-6); row-gap: var(--ui-space-1); align-items: baseline;
+  width: 100%; min-height: var(--ui-row-height); padding: var(--ui-space-4); border-radius: var(--ui-radius);
+  text-align: left; font-size: var(--ui-text-md); color: var(--ui-muted); overflow-wrap: anywhere;
+}
+.notification-lines button:hover { background: var(--ui-hover); }
+.notification-lines b { font-weight: var(--ui-weight-regular); }
+.notification-lines time { font-size: var(--ui-text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.notification-text { grid-column: 1 / -1; font-size: var(--ui-text-sm); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.notification-lines [data-unread] .notification-what { color: var(--ui-foreground); font-weight: var(--ui-weight-medium); }
+.notification-lines [data-unread] b { font-weight: var(--ui-weight-semibold); }
+@media (pointer: coarse), (max-width: 720px) {
+  .notification-lines button { min-height: var(--ui-space-10); padding-block: var(--ui-space-5); }
+}

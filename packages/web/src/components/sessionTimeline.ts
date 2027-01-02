@@ -374,6 +374,12 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       items.set(messageKey(event.id), { kind: "message", event, text: turn.data.text })
       return true
     }
+    // Written by one person to another. Like a spoken turn it belongs to no run, and the agent never answers it.
+    if (kind === "comment") {
+      if (typeof payload.text !== "string") return false
+      items.set(messageKey(event.id), { kind: "message", event, text: payload.text })
+      return true
+    }
     if (kind === "task_result") {
       finishedTasks.add(payload.taskId)
       const pending = pendingTasks.get(payload.taskId)

@@ -70,6 +70,8 @@ import type {
   UsageAnalyticsScope,
   SessionWorkspaceListing,
   SessionEvent,
+  SessionNotifications,
+  PersonMention,
   SlackProfileLinkPreview,
   SlackSync,
   SlackSyncRequest,
@@ -536,6 +538,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content, modelId, reasoningEffort, mentions, operationKey, ...uploads }),
     }),
+  /** Sends a message that names teammates. Each is asked into the session, and the agent does not run. */
+  askPeople: (sessionId: string, content: string, people: PersonMention[], operationKey = `op-${crypto.randomUUID()}`) =>
+    req<{ comment?: SessionEvent; deduplicated?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ content, people, operationKey }),
+    }),
+  /** The signed-in person's Notifications tab: who asked them into a session, and who replied to what they asked. */
+  notifications: (signal?: AbortSignal) => req<SessionNotifications>("/api/notifications", { signal }),
+  /** Marks these lines read, or every line when none are named, for `reader` alone. Answers with the list as it is now. */
+  markNotificationsRead: (ids?: string[], reader?: string) =>
+    req<SessionNotifications>("/api/notifications/read", { method: "POST", body: JSON.stringify({ ...(ids && { ids }), ...(reader && { reader }) }) }),
   sendSessionFeedback: async (sessionId: string, expectations: string): Promise<{ outcome: "sent" | "disabled" | "failed" }> => {
     const { outcome } = await req<{ outcome: "sent" | "disabled" | "failed" }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {
       method: "POST",
