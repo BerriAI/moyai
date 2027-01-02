@@ -133,6 +133,10 @@ spec:
             - name: previews
               containerPort: 8789
             {{- end }}
+            {{- with (.Values.plugins | default dict).domain }}
+            - name: plugins
+              containerPort: 8790
+            {{- end }}
           env:
             - name: NODE_ENV
               value: "production"
@@ -150,6 +154,10 @@ spec:
               value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
             {{- with .Values.previews.domain }}
             - name: MOYAI_PREVIEW_DOMAIN
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with (.Values.plugins | default dict).domain }}
+            - name: MOYAI_PLUGIN_DOMAIN
               value: {{ . | quote }}
             {{- end }}
             {{- with (.Values.a2a | default dict).advertisedBaseUrl }}

@@ -21,6 +21,10 @@ spec:
         - protocol: TCP
           port: 8789
         {{- end }}
+        {{- with (.Values.plugins | default dict).domain }}
+        - protocol: TCP
+          port: 8790
+        {{- end }}
   egress:
     - {}
 {{- if .Values.networkPolicy.sandbox.enabled }}

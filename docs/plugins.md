@@ -130,7 +130,7 @@ MOYAI_PLUGIN_DOMAIN=plugins.example.com     # the notes plugin is then at https:
 ```
 
 - **Unset, which is the default, no plugin panel is served or shown.** `GET /api/admin/plugins` says so in `panels.message`. Server plugins are not affected.
-- The domain needs wildcard DNS and a wildcard TLS certificate, routed to port `8790` of the Moyai server. The Helm chart does not wire this port yet.
+- The domain needs wildcard DNS and a wildcard TLS certificate, routed to port `8790` of the Moyai server. With the Helm chart, set `plugins.domain`: it sets `MOYAI_PLUGIN_DOMAIN` and opens port `8790` on the pod, the Service and the network policy. Routing `*.<domain>` to that Service port, and the certificate, are yours to add, as they are for previews.
 - The domain must not be the Moyai address or contain it, and must not overlap `MOYAI_PREVIEW_DOMAIN`. The server refuses to start otherwise.
 - Moyai's session cookie is host-only, so a browser never sends it to the plugin domain. The plugin server has no cookie parser, no API and no sign-in.
 - A page is served only for a plugin that this server loaded, that is still installed at that commit, and whose `ui.slot:session.sidePanel` an admin approved. Taking the approval back or removing the plugin stops it at once.

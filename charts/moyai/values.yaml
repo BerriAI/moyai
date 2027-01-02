@@ -25,6 +25,12 @@ previews:
   # Dedicated DNS suffix for *.domain, routed to the preview service port.
   domain: ""
 
+plugins:
+  # Dedicated DNS suffix for third-party plugin panels. Each plugin is served from <plugin id>.domain, so route
+  # *.domain to the plugins service port (8790) with a wildcard certificate. It must not be the Moyai host or
+  # contain it, and must not overlap previews.domain. Empty serves and shows no plugin panel.
+  domain: ""
+
 a2a:
   # Optional base URL advertised in agent cards. Empty uses publicUrl.
   advertisedBaseUrl: ""
