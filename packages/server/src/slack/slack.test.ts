@@ -5978,7 +5978,7 @@ test("a channel member cannot open an incognito session", async t => {
 })
 
 test("whoever can open a session cheers a picture it showed once, and only its open pages hear of it", async t => {
-  const { app, config, owner, guest, stranger, store, sessions, workspace, installation, teammate, id } = await sharedWeb(t)
+  const { app, config, owner, guest, stranger, store, sessions, workspace, installation, teammate, id, send, reply } = await sharedWeb(t)
   const image = `image-${randomUUID()}.png`
   await store.saveImage(id, image, Buffer.from("png"))
   await store.appendEvent(id, null, "generated_image", { name: image })
@@ -6043,6 +6043,11 @@ test("whoever can open a session cheers a picture it showed once, and only its o
   assert.deepEqual((await cheer(owner, false)).json().cheers, [])
   assert.equal(Object.hasOwn((await owner("GET")).json().session, "cheers"), false)
   assert.equal((await cheer(owner, true)).statusCode, 409)
+  // Letting one person into the thread is sharing again, and taking that back is not.
+  assert.match((await send(reply("1701.101", "allow <@U3>", "U2")))!, /can now steer/)
+  assert.deepEqual((await owner("GET")).json().session.cheers, {})
+  assert.match((await send(reply("1701.102", "revoke <@U3>", "U2")))!, /./)
+  assert.equal(Object.hasOwn((await owner("GET")).json().session, "cheers"), false)
   await workspace.messages.setPreferences(installation, user, { allowOrganization: true })
   assert.deepEqual((await cheer(owner, true)).json().cheers, [mine])
   assert.equal(listed.owner, 0)

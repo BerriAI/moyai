@@ -177,8 +177,15 @@ export class SlackSteering {
     ])
     if (!owner || (saved && (saved.owner.senderId !== senderId || saved.owner.userId !== session.userId
       || saved.owner.teamId !== session.teamId))) return false
-    return owner.allowOrganization || Object.values(saved?.access ?? {}).some(entry =>
-      Boolean(entry.id) && entry.ownerLinkId === owner.linkId && entry.policyId === owner.policyId)
+    if (owner.allowOrganization) return true
+    // A grant counts only while it still lets its person in: made under the owner's current link and policy, to the
+    // Slack identity that person still has.
+    for (const [participantId, entry] of Object.entries(saved?.access ?? {})) {
+      if (!entry.id || entry.ownerLinkId !== owner.linkId || entry.policyId !== owner.policyId) continue
+      const participant = await this.otherProfile(installation, participantId).catch(() => undefined)
+      if (participant && participant.linkId === entry.linkId) return true
+    }
+    return false
   }
 
   // A different person's failed renewal must not prompt the requester to sign in.
