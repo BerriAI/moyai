@@ -28,7 +28,7 @@ function LiteLLMMark() {
 export function GatewayStatus({ gateway }: { gateway: CustomizationsGateway }) {
   const status = gateway.connected ? "Connected" : "Not connected"
   const body = <>
-    <span className="customizations-gateway-title"><LiteLLMMark />AI Gateway</span>
+    <span className="customizations-gateway-title"><LiteLLMMark /><span>AI Gateway</span></span>
     <small data-connected={gateway.connected}>{status}</small>
     {gateway.settingsUrl && (gateway.connected ? <ArrowUpRight size={14} aria-hidden /> : <span className="customizations-gateway-action">Connect</span>)}
   </>

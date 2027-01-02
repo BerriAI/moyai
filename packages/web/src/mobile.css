@@ -190,9 +190,12 @@
     .automation-title b { font-size: 16px; }
     .automation-when, .automation-last, .automation-last .run-state { font-size: 14px; }
     .automation-list small, .automation-facts dt, .automation-runs time { font-size: 13px; }
-    .knowledge-toolbar nav button { flex: 0 1 44px; min-width: max-content; padding: 11px 0; font-size: 14px; }
+    .knowledge-toolbar nav button { padding: var(--ui-space-5) 0; font-size: var(--ui-text-md); }
+    /* The target reaches past a short word such as All, so the words themselves can line up with the page. */
+    .knowledge-toolbar nav button::before { content: ""; position: absolute; inset: 0 calc(var(--ui-space-4) * -1); }
+    .knowledge-row [data-slot=button] { width: 44px; height: 44px; margin: calc(var(--ui-space-4) * -1) calc(var(--ui-space-5) * -1) 0 0; }
     /* The whole "In my sessions" line is the target, not just its 16px box. */
-    .knowledge-row label.use { min-height: 44px; font-size: 14px; }
+    .knowledge-row label.use { min-height: 44px; margin-block: calc(var(--ui-space-4) * -1); font-size: var(--ui-text-md); }
     .panel-content > :is(.automation-back, .skill-back, .outcome-back):first-child, .panel-content > div:first-child:has(> [data-slot="button"]:only-child) { align-self: flex-start; min-height: 44px; margin-left: 36px; }
     .panel-content h2 { font-size: 17px; }
     .management-row-copy :is(strong, h2, button), .bot-row strong { font-size: 16px; }
@@ -205,11 +208,22 @@
     .management-empty h3 { font-size: 16px; }
 
     /* Customizations and Settings already name the page in their first row. */
-    .customizations-nav { flex: none; gap: 4px; padding: 8px 14px 4px; border-bottom: 0; background: none; }
-    .customizations-nav header { min-height: 44px; padding-left: 46px; }
-    .customizations-nav h2 { font-size: 20px; letter-spacing: -.03em; }
-    .customizations-nav .sidebar-link { padding: 0 12px; font-size: 15px; }
+    .customizations-nav { flex: none; gap: var(--ui-space-2) 0; padding: var(--ui-space-4) var(--ui-space-5) var(--ui-space-2); border-bottom: 0; background: none; }
+    .customizations-nav header { min-height: 44px; padding-left: var(--ui-space-10); }
+    .customizations-nav h2 { font-size: var(--ui-text-xl); letter-spacing: -.03em; }
+    /* A section's word starts on the page's 24px edge, so the chosen one's fill reaches 12px past it. */
+    .customizations-nav .sidebar-link { padding: 0 var(--ui-space-5); font-size: var(--ui-text-lg); }
     .customizations-nav .sidebar-link svg { display: none; }
+    .customizations-gateway small { font-size: var(--ui-text-sm); }
+    /* The narrowest phones have room for the title and the status word, so the wordmark gives way. */
+    @media (max-width: 360px) {
+      .customizations-nav { padding-inline: var(--ui-space-4); }
+      .customizations-nav h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .customizations-gateway { padding: 0 var(--ui-space-4); }
+      .customizations-nav .customizations-gateway img { display: none; }
+      .customizations-nav .sidebar-link { font-size: var(--ui-text-md); }
+      .customizations-sections { padding-left: var(--ui-space-2); }
+    }
     .settings-mobile-header { padding: 8px 16px 8px 52px; border: 0; }
     .settings-mobile-header label { display: block; }
     .settings-mobile-header label > span:first-child { position: absolute; clip-path: inset(50%); }
@@ -218,6 +232,10 @@
     .settings-mobile-header .management-select > svg { right: 8px; }
     :is(.customizations-layout, .settings-layout) .panel-content > .management-heading:first-child h1 { padding: 0; }
     .customizations-layout .panel-content > .management-heading:first-child h1:not(:only-child) { display: none; }
+    /* A named action sits opposite the section's name, as on every page. The description gives way to it. */
+    .customizations-layout .panel-content > .management-heading:first-child:has(> .management-heading-actions > :not([data-size="icon"])) .management-heading-title { display: block; padding-block: 9px; }
+    .customizations-layout .panel-content > .management-heading:first-child:has(> .management-heading-actions > :not([data-size="icon"])) .management-heading-description { display: none; }
+    .customizations-layout .panel-content > .management-heading:first-child:has(> .management-heading-actions > :not([data-size="icon"])) { flex-wrap: nowrap; }
     /* A lone icon action stays beside the description instead of taking a row of its own. */
     .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) { flex-wrap: nowrap; align-items: flex-start; }
     .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) .management-heading-description { margin-top: 0; padding-block: 11px; }

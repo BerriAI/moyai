@@ -52,7 +52,7 @@ export function PanelHeader({ title, description, children, as: Heading = "h1" }
   title: React.ReactNode; description?: string; children?: React.ReactNode; as?: "h1" | "h2" | "h3";
 }) {
   return <header className="management-heading">
-    <div><Heading>{title}</Heading>{description && <p className="management-heading-description">{description}</p>}</div>
+    <div><Heading className="management-heading-title">{title}</Heading>{description && <p className="management-heading-description">{description}</p>}</div>
     {children && <div className="management-heading-actions">{children}</div>}
   </header>
 }

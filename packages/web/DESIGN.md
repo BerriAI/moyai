@@ -37,6 +37,7 @@ At 720px and below, move navigation into the drawer. Adapt each panel to its ava
 [mobile.css](src/mobile.css) holds the phone layout in one 720px media query, and `usePhone` covers the few places that need different controls. Keep the colors, radii and hairlines, but do not carry over desktop density: use 16px text, 13–14px details, 48px rows and 24px gutters. Show fewer things rather than smaller ones.
 
 - Each page has one top row: the menu button, its title, then its main action. There is no bottom tab bar.
+- Customizations puts the AI Gateway's logo and status where that main action would be, and its four sections on one line under the title. Each section then starts the way any page does: its name with its main action opposite, search, then the list. A knowledge entry is its text, one line for where it is saved, its access and its age, then its one checkbox.
 - The drawer is one column: search, destinations, then sessions on one line each. The group names the state, so a row adds only a dot, a word or a short time. Hold a row for its actions.
 - Home shows up to two sessions that need the user and a count of running ones. Its message box stays full size at the bottom.
 - In a session the composer rests on one line until tapped. The details card is the only top bar button and opens Files, Computer, pull requests and artifacts.

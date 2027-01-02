@@ -214,7 +214,7 @@ function Rows({ entries, spaces, edit, select, use, always, inherited = false }:
         {inherited && <span className="knowledge-badge inherited">Inherited</span>}
       </>
       return <div className="knowledge-row" key={entry.memory_id}>
-        <button className="fact" onClick={open}>{entry.value}</button>
+        <button className="fact" onClick={open}><span>{entry.value}</span></button>
         {select
           ? <button className={"source " + space.scope} onClick={() => select(space)}>{source}</button>
           : <span className={"source " + space.scope}>{source}</span>}

@@ -92,7 +92,7 @@
     "font-size": 9
   },
   "src/components/knowledge.css": {
-    "space": 16,
+    "space": 12,
     "font-weight": 12,
     "font-size": 8,
     "colour": 4
@@ -206,8 +206,8 @@
     "duration": 2
   },
   "src/mobile.css": {
-    "space": 39,
-    "font-size": 16,
+    "space": 37,
+    "font-size": 15,
     "radius": 3,
     "font-weight": 4,
     "duration": 2
