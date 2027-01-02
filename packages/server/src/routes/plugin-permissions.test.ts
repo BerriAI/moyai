@@ -103,9 +103,12 @@ it("removing a plugin drops its approval, so the same commit installed again sta
 
   // The same repository, folder and commit again, on a restarted server that loads it.
   assert.equal((await first.app.inject({ method: "POST", url: `${url}/install`, payload: { repoUrl: repo.url } })).statusCode, 201)
+  // An approval that was already on its way when the plugin was removed lands late. It is for the old install.
+  await grants.approve(installed, ["session.read.meta"], ["session.read.meta"], "admin-1")
   const second = await start()
   const again = (await second.app.inject({ url })).json().plugins[0]
   assert.equal(again.commitSha, installed.commitSha)
+  assert.notEqual(again.installedAt, installed.installedAt)
   assert.deepEqual(again.permissions, { requested: ["session.read.meta"], approved: [] })
 
   assert.equal((await second.app.inject({ method: "DELETE", url: `${url}/missing` })).statusCode, 404, "removing a plugin that is not installed still answers 404")
