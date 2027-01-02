@@ -48,3 +48,6 @@
 .share-explainer { margin-top: 12px; font-size: 13px; }
 .automation-model-row { display: flex; gap: var(--ui-space-4); align-items: center; }
 .automation-model-row > :first-child { flex: 1; min-width: 0; }
+/* Schedule fields keep the form's spacing, and the preview sits under the field it describes. */
+.automation-schedule, .automation-schedule > div { display: grid; gap: inherit; }
+.automation-schedule > small { margin-top: calc(var(--ui-space-5) * -1); }
