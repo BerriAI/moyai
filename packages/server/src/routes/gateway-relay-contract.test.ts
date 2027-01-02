@@ -98,7 +98,7 @@ describe("gateway relay run credential", () => {
     const { post, listModels, modelCalls, login, run, user } = await relay(t)
     const sealedForMcp = login.seal("run-mcp", { userId: user.id, revision: "r", runId: run.id, expires: Date.now() + 60_000 })
     for (const headers of [
-      {}, { authorization: "Bearer not-a-credential" }, { authorization: "Basic abc" }, { "x-api-key": "not-a-credential" },
+      {}, { authorization: "Bearer not-a-credential" }, { authorization: `Basic ${Buffer.from("user:pass").toString("base64")}` }, { "x-api-key": "not-a-credential" },
       { authorization: `Bearer ${sealedForMcp}` }, { authorization: `Bearer ${config.litellmApiKey}` },
     ] as Record<string, string>[]) {
       for (const response of [await post("/v1/chat/completions", chat, headers), await post("/v1/messages", chat, headers), await listModels(headers)]) {
