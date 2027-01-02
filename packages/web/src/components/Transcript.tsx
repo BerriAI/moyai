@@ -1,6 +1,6 @@
 import React from "react"
 import { ArrowDown, Check, ChevronRight, Copy, Download, FileText, Globe, LoaderCircle } from "lucide-react"
-import type { Approval, Bot, CommentPayload, ComputerMedia, HarnessEntry, Session, SessionEventKind } from "@moyai/shared"
+import type { Approval, AskedPerson, Bot, CommentPayload, ComputerMedia, HarnessEntry, MentionedPerson, Session, SessionEventKind } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
 import { ImagePreview } from "./ImagePreview"
@@ -331,17 +331,46 @@ event("spoken", message("talk_turn"), ({ row: { event, text }, view: { session, 
   </article>
 })
 // A message between people. It always says who wrote it, since the owner and everyone asked in read the same row.
-event("comment", message("comment"), ({ row: { event, text } }) => {
+event("comment", message("comment"), ({ row: { event, text }, view: { asks, openedSeq, onRemoveAsk } }) => {
   const { author, people } = event.payload as Partial<CommentPayload>
   const name = author?.name || "A teammate"
-  const asked = [...new Set((people ?? []).map(person => person.name))]
-  return <article className="message shared-message comment-message" aria-label={`${name}, to teammates`} tabIndex={0}>
+  const asked = [...new Map((people ?? []).map(person => [person.userId, person])).values()]
+  // Whether someone has answered is said once, on the comment that last asked them. An earlier one only names them.
+  const current = asked.filter(person => asks.get(person.userId)?.seq === event.seq)
+  return <article id={`comment-${event.seq}`} className="message shared-message comment-message" aria-label={`${name}, to teammates`} tabIndex={0}
+    data-opened={openedSeq === event.seq || undefined}>
     <strong>{name}</strong>
     <CommentText text={text} people={people} />
-    {asked.length > 0 && <small>Asked {listNames.format(asked)}</small>}
+    {asked.length > 0 && (current.length
+      ? <ul className="comment-asks" aria-label="People asked">{current.map(person =>
+        <AskedLine key={person.userId} person={person} answered={asks.get(person.userId)!.answered} onRemove={onRemoveAsk} />)}</ul>
+      : <small>Asked {listNames.format(asked.map(person => person.name))}</small>)}
     <MessageTime at={event.createdAt} />
   </article>
 })
+
+/** One person a comment asked in: whether they have answered, and for the owner a way to take the invitation back. */
+function AskedLine({ person, answered, onRemove }: { person: MentionedPerson; answered: boolean; onRemove?: (userId: string) => Promise<void> }) {
+  const [confirming, setConfirming] = React.useState(false)
+  const [removing, setRemoving] = React.useState(false)
+  const [failed, setFailed] = React.useState(false)
+  return <li>
+    <span>{person.name} {answered ? "answered" : "has not answered"}</span>
+    {onRemove && !confirming && <Button type="button" variant="link" size="xs" aria-label={`Remove ${person.name} from this session`}
+      onClick={() => { setFailed(false); setConfirming(true) }}>Remove</Button>}
+    {onRemove && confirming && <span role="group" aria-label={`Remove ${person.name}?`}>
+      <span>{person.name} will no longer be able to open this session.</span>
+      <Button type="button" variant="outline" size="xs" disabled={removing}
+        onClick={() => {
+          setRemoving(true)
+          // The line goes with the person once they are removed. It is still here only when that failed.
+          onRemove(person.userId).catch(() => { setFailed(true); setConfirming(false) }).finally(() => setRemoving(false))
+        }}>Remove</Button>
+      <Button type="button" variant="ghost" size="xs" disabled={removing} onClick={() => setConfirming(false)}>Cancel</Button>
+    </span>}
+    {failed && <span role="alert">Couldn’t remove. Try again.</span>}
+  </li>
+}
 event("task", message("task_started", "task_result"), ({ row: { event, taskStartedAt }, view: { sessions, onSelectSession } }) => {
   const taskId = String(event.payload.taskId)
   return <TaskNotice event={event} startedAt={taskStartedAt}
@@ -390,10 +419,31 @@ interface TranscriptProps {
   bot?: Bot
   /** Everything loaded so far is on screen. Earlier history is only read after that. */
   onDrawn?: () => void
+  /** Who was asked into the session and who has answered. */
+  asks?: AskedPerson[]
+  onRemoveAsk?: (userId: string) => Promise<void>
+  /** The comment to open on, in place of the latest message. */
+  openOn?: { seq: number }
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, onDrawn, yoloAllowed = true }: TranscriptProps) {
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, onDrawn, yoloAllowed = true, asks, onRemoveAsk, openOn }: TranscriptProps) {
   const { items, lastUserMessageId, latestSeq } = timeline
+  // Which comment last asked each person. Kept as one string while nothing in it changes, so text streaming in
+  // below does not hand every row a new list.
+  const lastAsked = React.useMemo(() => {
+    if (!asks?.length) return ""
+    const last = new Map<string, number>()
+    for (const item of items) {
+      if (item.kind !== "message" || item.event.kind !== "comment") continue
+      for (const person of (item.event.payload as Partial<CommentPayload>).people ?? []) last.set(person.userId, item.event.seq)
+    }
+    return JSON.stringify([...last])
+  }, [asks, items])
+  const asked = React.useMemo(() => {
+    const last = new Map<string, number>(lastAsked ? JSON.parse(lastAsked) as [string, number][] : [])
+    return new Map<string, AskedPerson & { seq?: number }>((asks ?? []).map(person => [person.userId, { ...person, seq: last.get(person.userId) }]))
+  }, [asks, lastAsked])
+  const openedSeq = openOn?.seq
   const shared = Boolean(session.sharedBy) || hasOtherSpeakers(items)
   // Other people in the chat already get names of their own.
   const headings = session.isBotChat === true && !shared
@@ -456,12 +506,13 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   React.useLayoutEffect(() => { openTab.current = onOpenTab })
   const openFile = React.useCallback<OpenFile>((file, opener) => openTab.current(workspaceTab(file), opener), [])
   // The handlers as they are now, read when one is used, so a row drawn earlier never calls an old one.
-  const latest = React.useRef({ onSelectSession, onSendNow })
-  React.useLayoutEffect(() => { latest.current = { onSelectSession, onSendNow } })
+  const latest = React.useRef({ onSelectSession, onSendNow, onRemoveAsk })
+  React.useLayoutEffect(() => { latest.current = { onSelectSession, onSendNow, onRemoveAsk } })
   const [handlers] = React.useState(() => ({
     onOpenTab: (tab: ArtifactTab, opener: HTMLElement) => openTab.current(tab, opener),
     onSelectSession: (id: string) => latest.current.onSelectSession(id),
     onSendNow: (running: string, queued: string) => latest.current.onSendNow?.(running, queued),
+    onRemoveAsk: async (userId: string) => { await latest.current.onRemoveAsk?.(userId) },
   }))
   // The computer is polled while a session runs and hands over a new list each time. The same captures keep the
   // list already in use, so a poll alone draws nothing again.
@@ -472,7 +523,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // streaming in below does not draw the history above it again on every chunk. `around` is everything in the
   // view that a row can read and that is not a handler. Any change there draws every row anew.
   const around = [session, sessions, captures, bot, harnessNames, running, activeRunId, Boolean(onSendNow),
-    followUpRuns?.map(run => run.id).join(" "), openArtifact, new Date().toDateString()]
+    followUpRuns?.map(run => run.id).join(" "), openArtifact, new Date().toDateString(), asked, openedSeq, Boolean(onRemoveAsk)]
   const drawn = React.useRef<{ around: unknown[]; rows: WeakMap<TranscriptRow, { node: React.ReactNode; by: unknown; live: boolean; stopped: boolean }> }>(undefined)
   if (!drawn.current || drawn.current.around.some((value, index) => value !== around[index])) drawn.current = { around, rows: new WeakMap() }
   // Held by this render's rows, so a turn that draws its steps later still files them with the view they were drawn from.
@@ -553,6 +604,29 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     if (follow.current || sent) jump()
   }, [items, lastUserMessageId, latestSeq, approvals, running, skipped])
 
+  // A visit that came for one comment rests on it, not on the latest message. The comment can be in rows not drawn
+  // yet or in history not read yet, so it is looked for after every draw until it is there.
+  // Each visit hands over a new `openOn`, so opening the same line again rests on its comment again.
+  const opened = React.useRef<object | undefined>(undefined)
+  React.useLayoutEffect(() => {
+    const node = viewport.current
+    if (!openOn || opened.current === openOn || !node) return
+    const comment = node.querySelector<HTMLElement>(`#comment-${openOn.seq}`)
+    if (!comment) return
+    opened.current = openOn
+    comment.focus({ preventScroll: true })
+    // A comment already in view at the end of the conversation needs no move, and the view keeps following.
+    const box = comment.getBoundingClientRect()
+    const room = node.getBoundingClientRect()
+    if (follow.current && box.top >= room.top && box.bottom <= room.bottom) return
+    follow.current = false
+    landed.current = Infinity
+    comment.scrollIntoView({ block: "center" })
+    seen.current = { top: node.scrollTop, height: node.clientHeight }
+    mark()
+    setShowJump(node.scrollHeight - node.scrollTop - node.clientHeight > 2)
+  })
+
   // The place is marked once and kept while history arrives. Marking it again after every step would add each
   // step's rounding to the last, and the line being read would creep.
   React.useLayoutEffect(() => {
@@ -608,6 +682,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
     session, sessions, bot, media: captures, running, active, activeRunId, followUpRuns, harnessNames, stopped, artifactCache, openArtifact,
     render: renderRow, onOpenFile: openFile, onOpenTab: handlers.onOpenTab, onOpenArtifact, onSelectSession: handlers.onSelectSession,
     onSendNow: onSendNow && handlers.onSendNow,
+    asks: asked, openedSeq, onRemoveAsk: onRemoveAsk && handlers.onRemoveAsk,
   }
   function renderRow(item: TranscriptRow, index: number, items: TranscriptRow[]): React.ReactNode {
     const Row = eventSlot(item)?.component

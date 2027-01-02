@@ -109,7 +109,13 @@
 .markdown .slack-channel:hover { text-decoration: underline; }
 .shared-message > strong { display: block; margin-bottom: 3px; font-size: 12px; font-weight: 550; color: var(--ui-muted); }
 .comment-message { white-space: pre-wrap; }
-.comment-message > small { display: block; margin-top: var(--ui-space-2); font-size: var(--ui-text-xs); color: var(--ui-muted); }
+.comment-message > small, .comment-asks { display: block; margin: var(--ui-space-2) 0 0; padding: 0; list-style: none; font-size: var(--ui-text-xs); color: var(--ui-muted); }
+.comment-asks > li, .comment-asks [role="group"] { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--ui-space-4); min-height: var(--ui-space-8); }
+.comment-asks [role="alert"] { color: var(--ui-danger); }
+/* The comment a notification opened on. The ring is drawn outside the row, so nothing moves. */
+.comment-message[data-opened] { border-radius: var(--ui-radius-xs); background: var(--ui-selection); box-shadow: 0 0 0 var(--ui-space-4) var(--ui-selection); }
+/* Its time sits inside the ring, where it cannot meet the row below. */
+.comment-message[data-opened] > .message-time { inset-block-start: 0; inset-inline: auto 0; }
 .user-message {
   position: relative;
   align-self: flex-end; max-width: 80%; white-space: pre-wrap; padding: 10px 14px;

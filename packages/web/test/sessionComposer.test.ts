@@ -819,6 +819,9 @@ test("artifact links in the conversation open the viewer beside it", async t => 
   assert.equal(viewer(), "Own page")
   assert.equal(await click("theirs"), true)
   assert.equal(viewer(), "Other page")
+  // A visit that came for one comment shows the conversation, and not the page left open over it.
+  await render(false, session, [], undefined, [], { timeline, openOn: { seq: 2 } })
+  assert.equal(viewer(), undefined)
 })
 
 test("new output follows a reader at the end and never pulls back one who has started up", async t => {
@@ -5321,6 +5324,23 @@ test("without skills and connectors, @ still offers teammates and nothing else i
   assert.ok(editor)
 })
 
+test("a notification opened on a phone closes the session details over the conversation", async t => {
+  t.mock.method(globalThis, "fetch", async (path: string) =>
+    Response.json(path.endsWith("/git") ? { repositories: [], truncated: false } : {}))
+  const { container, render } = await sessionView(t, "/", true)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "phone-details", userId: "alex", title: "Publish", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", sandboxId: "sandbox-1", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  await render(false, session)
+  const shade = () => container.querySelector(".details-shade")
+  if (!shade()) await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Session details"]')!.click())
+  assert.ok(shade(), "the details are open over the conversation")
+  await render(false, session, [], undefined, [], { openOn: { seq: 2 } })
+  assert.equal(shade(), null)
+})
+
 test("someone asked into a session sees its conversation, without the Slack mark or its owner's workspace", async t => {
   const v = await draftScenario(t)
   const shared = { ...v.a, sharedBy: "Tin Nguyen" }
@@ -5331,4 +5351,8 @@ test("someone asked into a session sees its conversation, without the Slack mark
   assert.equal(v.container.querySelector('.session-heading [aria-label="Slack"]'), null)
   assert.equal(v.container.querySelector(".session-details"), null)
   assert.match(v.container.querySelector(".session-heading")!.textContent!, /Tin Nguyen/)
+  // What they write goes to the person who asked them, and the page says so.
+  assert.equal(v.form().querySelector("textarea")?.placeholder, "Reply to Tin Nguyen…")
+  assert.equal(v.form().querySelector("textarea")?.getAttribute("aria-label"), "Reply")
+  assert.match(v.container.querySelector(".composer-wrap")!.textContent!, /Your reply goes to Tin Nguyen\. Moyai does not act on it\./)
 })

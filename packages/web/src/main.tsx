@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, gatewayUsageUrl, modelAvailableForHarness, resolveSessionPreference } from "@moyai/shared"
-import type { Approval, GatewaySettingsView, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, PersonMention, SkillRef, TalkTurn } from "@moyai/shared"
+import type { AskedPerson, Approval, GatewaySettingsView, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, PersonMention, SkillRef, TalkTurn } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./desktop.css"
@@ -94,6 +94,7 @@ function workspaceAppsFor(role: GatewayAccount["role"] | undefined, permissions:
 
 // Pages behind a tab load when the tab first opens, so a cold load of Home or a session does not carry them.
 const KanbanBoard = lazyChunk(() => import("./components/KanbanBoard").then(module => module.KanbanBoard))
+const noAsks: AskedPerson[] = []
 const NotificationsPage = lazyChunk(() => import("./components/NotificationsPage").then(module => module.NotificationsPage))
 const AutomationsPage = lazyChunk(() => import("./components/AutomationsPage").then(module => module.AutomationsPage))
 // The library draws Markdown as soon as it opens, so it arrives with the renderer.
@@ -193,6 +194,8 @@ function App({ account, onAccountChange }: {
   } | null>(null)
   const [approvalTarget, setApprovalTarget] = React.useState<{ sessionId: string | null; id: string }>()
   const approvalTargetRef = React.useRef(approvalTarget)
+  // The comment a notification was about, which its session opens on.
+  const [commentTarget, setCommentTarget] = React.useState<{ sessionId: string | null; seq: number }>()
   approvalTargetRef.current = approvalTarget
   const activeSessionId = route.tab === "sessions" ? route.sessionId : retainedSessionId
   // A phone that opens a session link shows the session, not the list, so the list waits for the session.
@@ -240,9 +243,11 @@ function App({ account, onAccountChange }: {
     : undefined
   const pendingSkillRef = React.useRef(pendingSkill)
   pendingSkillRef.current = pendingSkill
-  const navigate = React.useCallback((next: AppRoute, options?: { replace?: boolean; pendingSkill?: SkillRef; approvalId?: string }) => {
+  const navigate = React.useCallback((next: AppRoute, options?: { replace?: boolean; pendingSkill?: SkillRef; approvalId?: string; eventSeq?: number }) => {
     setApprovalTarget(next.tab === "sessions" && options?.approvalId
       ? { sessionId: next.sessionId, id: options.approvalId } : undefined)
+    setCommentTarget(next.tab === "sessions" && options?.eventSeq !== undefined
+      ? { sessionId: next.sessionId, seq: options.eventSeq } : undefined)
     if (next.tab === "sessions") {
       setRetainedSessionId(next.sessionId)
       setPendingSkillState(options?.pendingSkill ? { sessionId: next.sessionId, skill: options.pendingSkill } : null)
@@ -254,7 +259,7 @@ function App({ account, onAccountChange }: {
   }, [navigateRoute])
   const navigateSession = React.useCallback((
     id: string | null,
-    options?: { replace?: boolean; pendingSkill?: SkillRef; approvalId?: string },
+    options?: { replace?: boolean; pendingSkill?: SkillRef; approvalId?: string; eventSeq?: number },
   ) => {
     if (options?.replace && routeRef.current.tab !== "sessions") {
       setRetainedSessionId(id)
@@ -284,6 +289,8 @@ function App({ account, onAccountChange }: {
   const runsRef = React.useRef(runs)
   runsRef.current = runs
   const [approvals, setApprovals] = React.useState<Approval[]>([])
+  // Who was asked into the open session and who has answered. Known to its owner and to the people asked.
+  const [asks, setAsks] = React.useState<AskedPerson[]>(noAsks)
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
   // Requests for earlier history that wait until the session's loaded conversation is drawn.
@@ -469,8 +476,9 @@ function App({ account, onAccountChange }: {
   // acknowledges them or the session view resets. Every snapshot funnels
   // through here so no fetch path can apply one unsettled.
   const settledRuns = React.useRef(new Map<string, FinishedRunSettlement>())
-  const applySessionState = React.useCallback((fresh: { session: Session; runs: Run[]; approvals: Approval[] }, revision = 0) => {
+  const applySessionState = React.useCallback((fresh: { session: Session; runs: Run[]; approvals: Approval[]; asks?: AskedPerson[] }, revision = 0) => {
     const detail = settleSessionSnapshot(fresh, settledRuns.current, revision)
+    setAsks(current => keepSame(current, fresh.asks ?? noAsks))
     // A refresh often returns what is already shown. Keeping what it did not change keeps the view from redrawing.
     setActiveSession(current => keepSame<Session | null>(current, detail.session))
     initializeSessionChoice(initializedSessionSelection, detail.session, setSessionChoice)
@@ -693,9 +701,11 @@ function App({ account, onAccountChange }: {
       setTimeline(emptyTimeline)
       setRuns([])
       setApprovals([])
+      setAsks(noAsks)
       setStreamState("open")
       return
     }
+    setAsks(noAsks)
     setSessionError("")
     setStreamState("connecting")
     let cancelled = false
@@ -823,6 +833,8 @@ function App({ account, onAccountChange }: {
       onHistory: (next) => React.startTransition(() => setTimeline(next)),
       onEvent: (evt) => {
         changed(evt)
+        // A comment asks people in or answers one, so who was asked and who has answered is read again.
+        if (evt.kind === "comment") void syncSession()
         if ((evt.kind === "approval_decision" || evt.kind === "approval_expired") && typeof evt.payload.approvalId === "string") {
           dismissApproval(evt.payload.approvalId)
         }
@@ -1138,6 +1150,8 @@ function App({ account, onAccountChange }: {
       await submitSessionMessage(sessionId, async () => {
         const answer = await (shared ? api.sendMessage(sessionId, prompt)
           : api.sendMessage(sessionId, prompt, messageModel(initializedSessionSelection, activeSession?.isBotChat, selectedModel), mentions, uploads, undefined, pendingEffort))
+        // A reply from someone asked in answers their notification, which is then read.
+        if (activeSession?.askedIn) void notifications.refetch()
         // A repeated send is answered with the run it started the first time, whose message is already recorded.
         if (!answer.deduplicated) runId = answer.run?.id
         return answer
@@ -1151,6 +1165,15 @@ function App({ account, onAccountChange }: {
   // and the comment reaches the conversation on the session's own event stream.
   const handleAskPeople = async (text: string, people: PersonMention[]) => {
     if (activeSessionId) await api.askPeople(activeSessionId, text, people)
+  }
+  // The owner takes an invitation back. The answer is who is still asked in.
+  const handleRemoveAsk = async (userId: string) => {
+    const sessionId = activeSessionId
+    if (!sessionId) return
+    const { asks } = await api.removeAsk(sessionId, userId)
+    // Saved as the newest revision, so a snapshot asked for before the removal cannot put the person back.
+    const saved = applySavedChange(() => activeSessionIdRef.current === sessionId, sessionRefreshRef, appliedSessionRevision, () => setAsks(asks))
+    if (saved) void refreshAfterSessionChange(sessionId).catch(() => {})
   }
   // People are asked into a person's own chat with the agent: not a teammate's session, an incognito chat or a bot's.
   const canAskPeople = Boolean(account && activeSession && activeSession.id === activeSessionId && !activeSession.sharedBy
@@ -1397,6 +1420,8 @@ function App({ account, onAccountChange }: {
             onOpenAutomations={() => selectTab("automations")}
             pendingSkill={pendingSkill}
             initialApprovalId={route.tab === "sessions" && approvalTarget?.sessionId === activeSessionId ? approvalTarget?.id : undefined}
+            openOn={route.tab === "sessions" && commentTarget?.sessionId === activeSessionId ? commentTarget : undefined}
+            asks={asks} onRemoveAsk={canAskPeople ? handleRemoveAsk : undefined}
             onSkillInserted={() => setPendingSkillState(null)}
             mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.sharedBy && (activeSession ? takesSkills(activeSession) : Boolean(activeSessionId) || incognito !== "unpersonalized"))}
             onOpenSlackSettings={openSlackSettings}
@@ -1515,7 +1540,7 @@ function App({ account, onAccountChange }: {
             void refreshSessions().catch(() => {})
           }}
           onRunStarted={() => void refreshSessions().catch(() => {})} />,
-        notifications: () => <NotificationsPage notifications={notifications} onOpenSession={({ sessionId }) => navigateSession(sessionId)} />,
+        notifications: () => <NotificationsPage notifications={notifications} onOpenSession={({ sessionId, eventSeq }) => navigateSession(sessionId, { eventSeq })} />,
         artifacts: route => <ArtifactLibrary route={route} navigate={navigate} />,
         customizations: route => (
           <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}
