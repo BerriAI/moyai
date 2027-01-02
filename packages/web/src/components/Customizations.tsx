@@ -25,12 +25,14 @@ export function Customizations({ section, hasAccount, skillsEnabled, gateway, ch
   const missing = gateway && !gateway.connected
   return <div className="customizations-layout">
     <SidebarPane title="Customizations" className="customizations-nav" header={<h2>Customizations</h2>}>
-      {sections.map(([route, label, Icon]) =>
-        (skillsEnabled || route.section !== "skills" || section === "skills") &&
-          <Link className="sidebar-link" key={route.section} to={appRouteUrl(route)}
-            aria-current={section === route.section ? "page" : undefined}>
-            <Icon size={16} />{label}
-          </Link>)}
+      <div className="customizations-sections">
+        {sections.map(([route, label, Icon]) =>
+          (skillsEnabled || route.section !== "skills" || section === "skills") &&
+            <Link className="sidebar-link" key={route.section} to={appRouteUrl(route)}
+              aria-current={section === route.section ? "page" : undefined}>
+              <Icon size={16} />{label}
+            </Link>)}
+      </div>
       {gateway && <GatewayStatus gateway={gateway} />}
     </SidebarPane>
     <div className="customizations-page">

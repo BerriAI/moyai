@@ -1,5 +1,6 @@
 .customizations-layout, .customizations-page { display: flex; flex: 1; min-width: 0; min-height: 0; }
 .customizations-page { flex-direction: column; }
+.customizations-sections { display: flex; flex-direction: column; gap: var(--ui-space-2); }
 
 /* The LiteLLM wordmark, sized to sit on a line of text. */
 .customizations-gateway img { height: 13px; width: auto; flex: none; }
@@ -25,11 +26,25 @@ a.customizations-gateway:hover { background: var(--ui-hover); }
 
 @media (max-width: 720px) {
   .customizations-layout { flex-direction: column; }
+  /* The title and the gateway status share the first row; the sections run along one line under it. */
   .customizations-nav {
-    flex-flow: row wrap; align-items: center; width: 100%;
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; width: 100%;
     border-right: 0; border-bottom: 1px solid var(--ui-border);
   }
-  .customizations-nav header { width: 100%; margin-bottom: 0; }
+  .customizations-nav header { margin-bottom: 0; }
+  .customizations-sections {
+    grid-column: 1 / -1; grid-row: 2; flex-direction: row; overflow-x: auto; scrollbar-width: none;
+  }
   .customizations-nav .sidebar-link { width: auto; min-height: 44px; }
-  .customizations-gateway { width: 100%; min-height: 44px; margin-top: 6px; }
+  .customizations-gateway {
+    grid-column: 2; grid-row: 1; display: flex; gap: var(--ui-space-4); min-height: 44px; margin-top: 0;
+    padding: 0 var(--ui-space-5); border: 0;
+  }
+  .customizations-gateway-title { gap: 0; }
+  .customizations-gateway-title > span, .customizations-gateway > svg { display: none; }
+  /* Not connected is the longest status, so it stands without the wordmark and leaves the title its room. */
+  .customizations-gateway-title:has(+ small[data-connected="false"]) { display: none; }
+  .customizations-nav header, .customizations-nav h2 { min-width: 0; }
+  /* Connect already says there is no gateway yet. */
+  .customizations-gateway small:has(+ .customizations-gateway-action) { display: none; }
 }
