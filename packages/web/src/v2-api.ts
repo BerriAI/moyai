@@ -546,9 +546,9 @@ export const api = {
     }),
   /** The signed-in person's Notifications tab: who asked them into a session, and who replied to what they asked. */
   notifications: (signal?: AbortSignal) => req<SessionNotifications>("/api/notifications", { signal }),
-  /** Marks these lines read, or every line when none are named. Answers with the list as it is now. */
-  markNotificationsRead: (ids?: string[]) =>
-    req<SessionNotifications>("/api/notifications/read", { method: "POST", body: JSON.stringify(ids ? { ids } : {}) }),
+  /** Marks these lines read, or every line when none are named, for `reader` alone. Answers with the list as it is now. */
+  markNotificationsRead: (ids?: string[], reader?: string) =>
+    req<SessionNotifications>("/api/notifications/read", { method: "POST", body: JSON.stringify({ ...(ids && { ids }), ...(reader && { reader }) }) }),
   sendSessionFeedback: async (sessionId: string, expectations: string): Promise<{ outcome: "sent" | "disabled" | "failed" }> => {
     const { outcome } = await req<{ outcome: "sent" | "disabled" | "failed" }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {
       method: "POST",

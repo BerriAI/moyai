@@ -295,6 +295,11 @@ for (const backend of ["memory", "postgres"]) {
     assert.equal(all.json().unread, 0)
     assert.ok(all.json().notifications.every((line: { read: boolean }) => line.read))
     assert.equal((await notifications(moe)).unread, 3)
+    // A page drawn for Tin and left open while Moe signed in marks nothing of Moe's.
+    const stale = await call(moe, "POST", "/api/notifications/read", { reader: tin.id })
+    assert.equal(stale.statusCode, 409)
+    assert.equal((await notifications(moe)).unread, 3)
+    assert.equal((await call(moe, "POST", "/api/notifications/read", { ids: [(await notifications(moe)).notifications[0].id], reader: moe.id })).json().unread, 2)
     assert.equal((await call(tin, "POST", "/api/notifications/read", { ids: [] })).statusCode, 400)
     assert.equal((await call(tin, "POST", "/api/notifications/read", { everyone: true })).statusCode, 400)
   })

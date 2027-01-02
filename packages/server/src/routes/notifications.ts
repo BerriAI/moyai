@@ -7,7 +7,11 @@ import type { Store } from "../db/store.js"
 import { personId } from "../plugins/notifications/comments.js"
 import { notificationStore } from "../plugins/notifications/store.js"
 
-const ReadInput = z.object({ ids: z.array(z.string().min(1).max(100)).min(1).max(200).optional() }).strict()
+const ReadInput = z.object({
+  ids: z.array(z.string().min(1).max(100)).min(1).max(200).optional(),
+  /** Who the page believes is signed in. A page left open across a change of sign-in must not mark the next person's lines. */
+  reader: z.string().min(1).max(200).optional(),
+}).strict()
 
 /**
  * A person's notifications: the sessions they were asked into and the replies to what they asked.
@@ -30,7 +34,9 @@ export function registerNotificationRoutes(app: FastifyInstance, config: AppConf
     const user = reader(request)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const me = await personId(store, user)
-    await notifications.markNotificationsRead(me, ReadInput.parse(request.body ?? {}).ids)
+    const input = ReadInput.parse(request.body ?? {})
+    if (input.reader && input.reader !== user.id) return reply.status(409).send({ error: "You are signed in as someone else now. Reload the page." })
+    await notifications.markNotificationsRead(me, input.ids)
     return notifications.listNotifications(me, user.id)
   })
 

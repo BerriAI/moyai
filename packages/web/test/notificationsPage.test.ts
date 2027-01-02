@@ -22,10 +22,10 @@ async function mount(t: TestContext, initial: SessionNotification[], options: { 
   const cleanup: (() => unknown)[] = [() => window.close()]
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
   let held = initial
-  const requests: { path: string; body?: { ids?: string[] } }[] = []
+  const requests: { path: string; body?: { ids?: string[]; reader?: string } }[] = []
   const fetchStub = async (path: string, init?: RequestInit) => {
     if (init?.method === "POST") {
-      const body = JSON.parse(String(init.body)) as { ids?: string[] }
+      const body = JSON.parse(String(init.body)) as { ids?: string[]; reader?: string }
       requests.push({ path, body })
       if (options.failRead) return Response.json({ error: "Could not mark it read." }, { status: 500 })
       held = held.map(item => !body.ids || body.ids.includes(item.id) ? { ...item, read: true } : item)
@@ -123,7 +123,7 @@ test("an unread line is marked as unread, a read one is not, and opening a line 
   await act(async () => unread.click())
   assert.deepEqual(view.opened.map(item => item.sessionId), ["sess-1"])
   await view.until(() => view.count() === "")
-  assert.deepEqual(view.requests.filter(request => request.body).map(request => request.body), [{ ids: ["n1"] }])
+  assert.deepEqual(view.requests.filter(request => request.body).map(request => request.body), [{ ids: ["n1"], reader: "user-1" }])
   assert.equal(view.lines()[0].dataset.unread, undefined)
   assert.equal(view.page().includes("Mark all read"), false)
 
@@ -140,7 +140,7 @@ test("Mark all read clears every line and the count together", { timeout: 20000 
   assert.equal(view.tab(), "Notifications, 120 unread")
   await view.click("Mark all read")
   await view.until(() => view.count() === "")
-  assert.deepEqual(view.requests.at(-1), { path: "/api/notifications/read", body: {} })
+  assert.deepEqual(view.requests.at(-1), { path: "/api/notifications/read", body: { reader: "user-1" } })
   assert.equal(view.lines().every(item => item.dataset.unread === undefined), true)
   assert.equal(view.opened.length, 0)
 })
@@ -161,14 +161,14 @@ test("a list that cannot be read says why and can be asked for again, and a fail
 test("a slow answer to an earlier mark never makes lines marked after it unread again", { timeout: 20000 }, async t => {
   let release = () => {}
   const first = new Promise<void>(resolve => { release = resolve })
-  const view = await mount(t, [line({ id: "n1" }), line({ id: "n2", sessionId: "sess-2" })], { holdRead: ids => ids ? first : undefined })
+  const view = await mount(t, [line({ id: "n1" }), line({ id: "n2", sessionId: "sess-2" })], { holdRead: ids => ids?.includes("n1") ? first : undefined })
   await act(async () => view.lines()[0].click())
   await view.click("Mark all read")
   // The second mark waits for the first, so the answers land in the order they were asked for.
   assert.equal(view.requests.filter(request => request.body).length, 1)
   await act(async () => release())
   await view.until(() => view.count() === "")
-  assert.deepEqual(view.requests.filter(request => request.body).map(request => request.body), [{ ids: ["n1"] }, {}])
+  assert.deepEqual(view.requests.filter(request => request.body).map(request => request.body), [{ ids: ["n1"], reader: "user-1" }, { reader: "user-1" }])
   assert.equal(view.lines().every(item => item.dataset.unread === undefined), true)
 })
 
@@ -179,4 +179,20 @@ test("another account in the same page never sees the last account's lines", { t
   assert.equal(view.page().includes("Private to the first account"), false)
   assert.equal(view.count(), "")
   await view.until(() => view.page().includes("No notifications"))
+})
+
+test("a mark still waiting its turn when the account changes is never sent for the next account", { timeout: 20000 }, async t => {
+  let release = () => {}
+  const first = new Promise<void>(resolve => { release = resolve })
+  const view = await mount(t, [line({ id: "n1" }), line({ id: "n2", sessionId: "sess-2" })], { holdRead: ids => ids?.includes("n1") ? first : undefined })
+  await act(async () => view.lines()[0].click())
+  await view.click("Mark all read")
+  await view.switchAccount("user-2", [line({ id: "n9", sessionTitle: "The next account's own line" })])
+  await view.until(() => view.page().includes("The next account's own line"))
+  await act(async () => release())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+  // Only the first mark was sent, and its late answer does not replace what the next account sees.
+  assert.deepEqual(view.requests.filter(request => request.body).map(request => request.body), [{ ids: ["n1"], reader: "user-1" }])
+  assert.equal(view.count(), "1")
+  assert.equal(view.lines()[0].dataset.unread, "true")
 })
