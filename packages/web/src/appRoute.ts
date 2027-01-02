@@ -106,7 +106,11 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
   }
   const [, page, segment] = /^\/([^/]+)(?:\/([^/]+))?\/?$/.exec(pathname) ?? []
   switch (page) {
-    case "sessions": return { tab: page, sessionId: decodeSegment(segment)?.trim() || null }
+    case "sessions": {
+      const sessionId = decodeSegment(segment)?.trim() || null
+      // The API keeps the session list's event stream at this name. Read as a session, it would never finish loading.
+      return { tab: page, sessionId: sessionId === "stream" ? null : sessionId }
+    }
     case "settings": {
       const segmentValue = decodeSegment(segment)
       // A section a plugin added owns its address, ahead of the former addresses below.

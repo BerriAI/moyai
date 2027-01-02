@@ -4,7 +4,7 @@ import { createRequire } from "node:module"
 import test, { type TestContext } from "node:test"
 import React, { act } from "react"
 import { MemoryRouter, useNavigate } from "react-router"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import type { AccountUpdate, GatewayAccount } from "../src/components/GatewaySignIn"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
@@ -20,7 +20,7 @@ async function signIn(t: TestContext, { localWorkspace = true, search = "", fail
   /** What the signed-in app draws, given the account. */
   children?: (account: GatewayAccount | undefined, update: AccountUpdate) => React.ReactNode
   /** Answers the page fetched before the app's script arrived, by path. */
-  early?: Record<string, Response>
+  early?: Record<string, Response | Promise<Response>>
 } = {}) {
   const { window } = new JSDOM('<div id="root"></div>', { url: `http://localhost/${search}` })
   if (early) Object.assign(window, { moyaiBoot: { requests: Object.fromEntries(Object.entries(early)
@@ -147,6 +147,22 @@ test("answers fetched while the app downloaded open it without asking again, and
   assert.deepEqual(early(), ["/api/sessions"], "the app takes the list when it mounts")
   await act(async () => { page.window.dispatchEvent(new page.window.PageTransitionEvent("pagehide")) })
   assert.deepEqual(early(), [], "a page restored later asks again")
+})
+
+test("an early account answer that arrives after the page was left is cancelled, not left unread", async t => {
+  const answer = Response.json(me)
+  let cancelled = false
+  const cancel = answer.body!.cancel.bind(answer.body)
+  answer.body!.cancel = reason => { cancelled = true; return cancel(reason) }
+  let arrive!: (response: Response) => void
+  const page = await signIn(t, { early: {
+    "/api/auth/config": Response.json(config), "/api/me": new Promise<Response>(resolve => { arrive = resolve }),
+  } })
+  assert.ok(page.container.querySelector("[aria-busy=true]"), "still waiting for the account")
+  await act(async () => { page.window.dispatchEvent(new page.window.PageTransitionEvent("pagehide")) })
+  await act(async () => { arrive(answer) })
+  assert.equal(cancelled, true)
+  assert.deepEqual(page.calls, [])
 })
 
 test("a signed-out early answer is checked live and leaves nothing for the next account", async t => {

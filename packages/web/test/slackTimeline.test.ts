@@ -9,7 +9,7 @@ import { slackTimeline } from "../src/components/slackTimeline"
 import { slackHistory } from "../src/components/slackHistory"
 import { createRequire } from "node:module"
 import React, { act } from "react"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import type { SlackMessageView } from "../src/components/slackTimeline"
 
 function event(ts: number, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent {

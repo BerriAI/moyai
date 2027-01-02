@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import test, { type TestContext } from "node:test"
 import { BOOT_REQUEST_MAX_AGE_MS, dropBootRequests, takeBootRequest } from "../src/bootRequests"
-import { afterStartupList, runStartupFetches, STARTUP_LIST_WAIT_MS } from "../src/startup"
+import { afterStartupList, holdSessionList, OPEN_SESSION_WAIT_MS, runStartupFetches, STARTUP_LIST_WAIT_MS } from "../src/startup"
 import { api } from "../src/v2-api"
 import { followSessionList, keepPendingSessions, keepUnchanged, listRequestSettled, ownSessionIds, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, refreshSessionRows, replaceSessionRows, sessionAlertMessage, sessionListBehind } from "../src/sessionAlerts"
 
@@ -590,6 +590,97 @@ test("a row that did not change leaves the list as it was", () => {
   assert.equal(next[0], a, "an unchanged row keeps its identity")
 })
 
+test("a new session is fetched and placed, and a removed one is dropped, without the whole list", async () => {
+  const list = heldList(["a", "b"])
+  const asked: string[][] = []
+  let applied: { rows: string[]; added: string[]; removed: string[] } | undefined
+  const apply = (rows: Map<string, { id: string }>, also: { added: string[]; removed: string[] }) => { applied = { rows: [...rows.keys()], ...also } }
+  const listRows = async (ids: string[]) => { asked.push(ids); return { partial: true, sessions: ids.map(id => ({ id })) } }
+  // The stream named "a" as changed, "new" as new and "b" as gone.
+  assert.equal(await refreshSessionRows(listRows, ["a"], list, () => true, apply, { added: ["new"], removed: ["b"] }), true)
+  assert.deepEqual(asked, [["a", "new"]], "the new row is fetched with the changed one")
+  assert.deepEqual(applied, { rows: ["a", "new"], added: ["new"], removed: ["b"] })
+
+  // A session that only went away needs no request at all.
+  asked.length = 0
+  assert.equal(await refreshSessionRows(listRows, [], list, () => true, apply, { added: [], removed: ["a"] }), true)
+  assert.deepEqual(asked, [])
+  assert.deepEqual(applied, { rows: [], added: [], removed: ["a"] })
+
+  // It still waits for a whole-list request that is out, and gives way to the whole list when that is the safer answer.
+  applied = undefined
+  const behind = heldList(["a"])
+  behind.issued.current += 1
+  assert.equal(await refreshSessionRows(listRows, [], behind, () => true, apply, { added: [], removed: ["a"] }), false)
+  // A new session the server does not list for this person, such as one hidden since.
+  assert.equal(await refreshSessionRows(async () => ({ partial: true, sessions: [] }), [], list, () => true, apply, { added: ["new"], removed: [] }), false)
+  // An older server answers a row request with the whole list.
+  assert.equal(await refreshSessionRows(async () => ({ sessions: [{ id: "new" }] }), [], list, () => true, apply, { added: ["new"], removed: [] }), false)
+  // More sessions than one request should name.
+  const many = Array.from({ length: 21 }, (_, index) => `s${index}`)
+  assert.equal(await refreshSessionRows(listRows, [], list, () => true, apply, { added: many.slice(0, 11), removed: many.slice(11) }), false)
+  assert.equal(applied, undefined)
+  assert.deepEqual(asked, [])
+})
+
+test("a new row goes where the server lists it, and a removed row leaves", () => {
+  type Row = { id: string; updatedAt: string; title?: string; sharedBy?: string }
+  const row = (id: string, updatedAt: string, more: Partial<Row> = {}): Row => ({ id, updatedAt, ...more })
+  const a = row("a", "2027-01-05"), b = row("b", "2027-01-03"), joined = row("joined", "2027-01-09", { sharedBy: "Ada" })
+  const list = [a, b, joined]
+  // The person's own sessions are listed newest first, ahead of the ones they joined.
+  const newest = row("newest", "2027-01-06"), middle = row("middle", "2027-01-04"), oldest = row("oldest", "2027-01-01")
+  const place = (rows: Row[], removed: string[] = [], held = list) =>
+    replaceSessionRows(held, new Map(rows.map(item => [item.id, item])), { added: rows.map(item => item.id), removed })
+  assert.deepEqual(place([newest]), [newest, a, b, joined])
+  assert.deepEqual(place([middle]), [a, middle, b, joined])
+  assert.deepEqual(place([oldest]), [a, b, oldest, joined])
+  assert.deepEqual(place([oldest, newest], [], []), [newest, oldest])
+  // A row the stream did not call new is not placed: the list is only patched with what it was told about.
+  assert.equal(replaceSessionRows(list, new Map([["middle", middle]])), list)
+
+  const next = replaceSessionRows(list, new Map([["middle", middle], ["b", { ...b, title: "renamed" }]]), { added: ["middle"], removed: ["a"] })
+  assert.deepEqual(next, [middle, { ...b, title: "renamed" }, joined])
+  assert.equal(next[2], joined, "a row that did not change keeps its identity")
+  // The stream speaks for the person's own sessions, so it never drops one a teammate shared.
+  assert.equal(place([], ["joined", "unknown"]), list)
+  assert.deepEqual(place([], ["b"]), [a, joined])
+  // A session named new that the list already holds is just brought up to date.
+  assert.deepEqual(place([{ ...a, title: "again" }]), [{ ...a, title: "again" }, b, joined])
+})
+
+test("new and removed sessions fold into the next request like changed rows", async () => {
+  const calls: Array<{ ids: string[]; added: string[]; removed: string[] }> = []
+  const gates: Array<ReturnType<typeof deferred<boolean>>> = []
+  const changed = followSessionList({
+    refreshAll: async () => { calls.push({ ids: ["all"], added: [], removed: [] }) },
+    refreshRows: (ids, _wanted, also) => { calls.push({ ids, ...also }); const gate = deferred<boolean>(); gates.push(gate); return gate.promise },
+  })
+  const first = changed(["a"])
+  // While that request is out: a session appears and changes at once, another goes away, and one comes and goes.
+  void changed([], { added: ["new"], removed: [] })
+  void changed(["new", "b"], { added: [], removed: [] })
+  void changed([], { added: [], removed: ["b"] })
+  void changed([], { added: ["brief"], removed: [] })
+  const last = changed([], { added: [], removed: ["brief"] })
+  assert.deepEqual(calls, [{ ids: ["a"], added: [], removed: [] }])
+  gates[0].resolve(true)
+  await first
+  await new Promise(resolve => setImmediate(resolve))
+  // The new session is asked for once, as new. The removed ones are not asked for at all.
+  assert.deepEqual(calls[1], { ids: [], added: ["new"], removed: ["b", "brief"] })
+  gates[1].resolve(true)
+  await last
+  assert.equal(calls.length, 2)
+
+  // A removal alone is carried too, and rows that cannot be applied still fall back to the whole list.
+  const gone = changed([], { added: [], removed: ["a"] })
+  assert.deepEqual(calls[2], { ids: [], added: [], removed: ["a"] })
+  gates[2].resolve(false)
+  await gone
+  assert.deepEqual(calls[3], { ids: ["all"], added: [], removed: [] })
+})
+
 const never = new Promise<void>(() => {})
 
 test("a refresh asked for while the first session list loads runs once, after it", async () => {
@@ -670,6 +761,37 @@ test("early answers are dropped before someone else signs in", async t => {
   dropBootRequests()
   assert.deepEqual(page.moyaiBoot.requests, {})
   assert.equal(await takeBootRequest("/api/sessions/sess-1", 1_000), undefined)
+})
+
+test("an early answer nobody reads is cancelled, and one that is read is left whole", async t => {
+  const cancelled: string[] = []
+  const answer = (name: string, status = 200) => {
+    const response = Response.json({ name }, { status })
+    const cancel = response.body!.cancel.bind(response.body)
+    response.body!.cancel = reason => { cancelled.push(name); return cancel(reason) }
+    return Promise.resolve(response)
+  }
+  // The page's script quiets a request that failed, as here.
+  const failed = Promise.reject<Response>(new TypeError("Failed to fetch"))
+  failed.catch(() => {})
+  bootWindow(t, {
+    "/api/me": { at: 1_000, response: answer("refused", 401) },
+    "/api/sessions": { at: 1_000, response: answer("old") },
+    "/api/sessions/sess-1": { at: 1_000, response: answer("read") },
+    "/api/sessions/sess-2": { at: 1_000, response: answer("left behind") },
+    "/api/auth/config": { at: 1_000, response: failed },
+  })
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  assert.equal(await takeBootRequest("/api/me", 2_000), undefined)
+  assert.equal(await takeBootRequest("/api/sessions", 1_000 + BOOT_REQUEST_MAX_AGE_MS + 1), undefined)
+  const read = await takeBootRequest("/api/sessions/sess-1", 2_000)
+  await tick()
+  assert.deepEqual(cancelled.sort(), ["old", "refused"])
+  // Leaving the page or showing the sign-in screen drops what is left, including a request that failed.
+  dropBootRequests()
+  await tick()
+  assert.deepEqual(cancelled.sort(), ["left behind", "old", "refused"])
+  assert.deepEqual(await read?.json(), { name: "read" })
 })
 
 /** Runs the script at the top of index.html against a fake page and reports what it asked for. */
@@ -768,12 +890,62 @@ test("sign-in and consent entry points ask only for sign-in settings and the acc
     "http://localhost/#slack_sign_in=token", "http://localhost/sessions/sess-1#slack_profile_link=token",
     "http://localhost/connect/mcp?client_id=app", "http://localhost/desktop/sign-in?port=1", "http://localhost/settings/profile",
     "http://localhost/sessions/a%2Fb", "http://localhost/sessions/sess-1/extra",
+    // The list's event stream lives at this name on the API. Fetched as a session, it would never end.
+    "http://localhost/sessions/stream",
   ]) {
     const page = await bootPage(url)
     page.downloaded(page.app.src)
     page.parsed()
     assert.deepEqual(page.asked(), ["/api/auth/config", "/api/me"], url)
   }
+})
+
+test("a phone's session link holds the session list until the session arrives, and nothing else holds it", async t => {
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const never = new Promise<never>(() => {})
+  const asked: string[] = []
+
+  // Home, a wide screen, or any page other than a session link asks for the list at once.
+  void holdSessionList(false).released.then(() => asked.push("home"))
+  await tick()
+  assert.deepEqual(asked, ["home"])
+
+  // A session link on a phone asks only once the session has arrived, failed, or the menu was opened.
+  const link = holdSessionList(true)
+  void link.released.then(() => asked.push("link"))
+  // A refresh the stream asks for meanwhile waits behind the held list, and then for that list's own download,
+  // instead of downloading beside the session or beside the first list.
+  let refreshes = 0
+  let listed!: () => void
+  const list = link.released.then(() => new Promise<void>(resolve => { listed = resolve }))
+  const fromStream = afterStartupList(list, () => { refreshes += 1 }, never)
+  fromStream()
+  await tick()
+  assert.deepEqual(asked, ["home"], "the list stays back while the session downloads")
+  assert.equal(refreshes, 0)
+  assert.equal(link.holding(), true, "a refresh of the open session leaves the list to the hold")
+  assert.equal(link.release(), true, "the call that lets the list go says so")
+  assert.equal(link.holding(), false)
+  assert.equal(link.release(), false, "so a caller that would also ask for the list knows not to")
+  assert.equal(holdSessionList(false).release(), false, "a list that was never held was already asked for")
+  await tick()
+  assert.deepEqual(asked, ["home", "link"])
+  assert.equal(refreshes, 0, "the first list is still downloading")
+  listed()
+  await tick()
+  assert.equal(refreshes, 1)
+
+  // A session that stalls gives the list up when the wait is over.
+  void holdSessionList(true, 20).released.then(() => asked.push("stalled"))
+  await tick()
+  assert.equal(asked.includes("stalled"), false)
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(asked.at(-1), "stalled")
+  assert.ok(OPEN_SESSION_WAIT_MS >= STARTUP_LIST_WAIT_MS)
+  // Letting a list go ends its wait, so nothing is left running behind a page that is done.
+  const start = Date.now()
+  holdSessionList(true).release()
+  t.after(() => assert.ok(Date.now() - start < 5_000))
 })
 
 test("the list stream speaks only for the person's own sessions", () => {

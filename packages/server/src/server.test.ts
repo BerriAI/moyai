@@ -3074,6 +3074,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
           assert.equal(image.sourceSession, undefined)
           const preview = await server.app.inject({ url: `/api/sessions/${id}/images/${image.name}` })
           assert.equal(preview.statusCode, 200)
+          assert.equal((await server.store.getSession(id))?.proof, `images/${image.name}`, "the linked session's sidebar row keeps the still")
           assert.deepEqual(preview.rawPayload, bytes)
           assert.deepEqual(copied.map(event => [event.runId, event.kind, event.payload.sourceRunId]),
             events.map(([sourceRunId, kind]) => [null, kind, sourceRunId]))
@@ -4533,12 +4534,20 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.deepEqual([...named].sort(), [first.id, second.id].sort())
 
     // A session that appears or goes away changes which rows exist, and so does a project.
+    // A client that can place rows itself is told which session is new or gone. Any other loads the whole list.
+    const placing = await open("/api/sessions/stream?signal=1&rows=1")
+    assert.deepEqual((await placing.nextFrame()).frame, { changed: "all" })
     const third = await server.orchestrator.createSession({ userId: "user-dev", title: "Third" })
     assert.deepEqual((await signals.nextFrame()).frame, { changed: "all" })
+    const appeared = await placing.nextFrame()
+    assert.deepEqual(appeared.frame, { changed: [], added: [third.id] })
+    assert.ok(appeared.bytes < 120, `a new session cost ${appeared.bytes} bytes`)
     await server.orchestrator.deleteSession(third.id)
     assert.deepEqual((await signals.nextFrame()).frame, { changed: "all" })
+    assert.deepEqual((await placing.nextFrame()).frame, { changed: [], removed: [third.id] })
     await server.store.saveFolder("user-dev", "Project")
     assert.deepEqual((await signals.nextFrame()).frame, { changed: "all" })
+    assert.deepEqual((await placing.nextFrame()).frame, { changed: "all" })
 
     // A client that dropped its connection missed signals, so the new connection starts from the whole list.
     signals.close()
@@ -4591,6 +4600,10 @@ describe("@moyai/server end-to-end lifecycle", () => {
     // Another person's session is not a row of this list, whatever the request names.
     const theirs = (await server.store.listSessions("other-user"))[0]
     assert.deepEqual((await server.app.inject({ method: "GET", url: `/api/sessions?ids=${theirs.id}` })).json().sessions, [])
+    // Only the named rows are read. The list can hold thousands, and a row is asked for with every change.
+    const reads = t.mock.method(server.store, "listSessions")
+    assert.equal((await server.app.inject({ method: "GET", url: `/api/sessions?ids=${second.id},${second.id}` })).json().sessions.length, 1)
+    assert.deepEqual(reads.mock.calls.map(call => call.arguments), [["user-dev", { sidebar: true, ids: [second.id] }]])
   })
 
   it("sends a heartbeat the page can see to stream clients that ask with ?ping=1", async t => {

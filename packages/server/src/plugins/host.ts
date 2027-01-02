@@ -1,10 +1,12 @@
+import type { HookOptions } from "@moyai/core"
 import { MoyaiPluginIdSchema } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
-import type { Plugin, PluginApi, Trigger } from "./api.js"
+import type { TurnHooks } from "../runtime/turn-hooks.js"
+import type { Plugin, PluginApi, PluginHooks, Trigger } from "./api.js"
 
 /** One plugin's view of the host. What it registers is held back until `commit`. */
 export interface PluginScope {
-  api: PluginApi
+  api: PluginApi & PluginHooks
   /** Makes the plugin's registrations real, all of them or none: takes its trigger ids and mounts their routes. */
   commit(): void
 }
@@ -19,6 +21,8 @@ export interface PluginHost {
    * skipped instead of stopping the server.
    */
   scope(pluginId: string): PluginScope
+  /** Removes every hook the plugin registered, at once. Returns how many there were. */
+  removeHooks(pluginId: string): number
   /** Starts every registered trigger, in registration order. */
   start(): Promise<void>
   /** Stops every registered trigger. */
@@ -26,6 +30,10 @@ export interface PluginHost {
 }
 
 export interface PluginHostOptions {
+  /** The hook runner the turn loop calls. Without it, a plugin that registers a hook is refused. */
+  hooks?: TurnHooks
+  /** Called with the number of plugin hooks whenever it changes, so the server can tell the turn loop whether any exist. */
+  onHooksChanged?: (count: number) => void
   /** How long a scoped plugin's trigger may take to start. Default 10 seconds. */
   startTimeoutMs?: number
   log?: (message: string) => void
@@ -91,6 +99,30 @@ export function createPluginHost(app: FastifyInstance, options: PluginHostOption
   const triggers: Array<{ trigger: Trigger; pluginId: string; scoped: boolean }> = []
   const clash = (pluginId: string, id: string, owner: string) =>
     new Error(`Plugin '${pluginId}' registered trigger '${id}', which plugin '${owner}' already registered.`)
+  // Every hook a plugin registered, by plugin, as the function that removes it.
+  const hookRemovers = new Map<string, Set<() => void>>()
+  let hookCount = 0
+  type HookCall = { when: "before" | "after"; fn: (...args: never[]) => unknown; options?: HookOptions }
+  const checkHook = (pluginId: string, point: unknown, fn: unknown): void => {
+    if (point !== "turn") throw new Error(`Plugin '${pluginId}' asked for a "${String(point)}" hook. Only "turn" hooks exist.`)
+    if (typeof fn !== "function") throw new Error(`Plugin '${pluginId}' registered a hook that is not a function.`)
+    if (!options.hooks) throw new Error(`Plugin '${pluginId}' registered a hook, but this server runs no hooks.`)
+  }
+  const addHook = (pluginId: string, { when, fn, options: hookOptions }: HookCall): (() => void) => {
+    // A block or an error names the plugin the hook came from.
+    const named = { ...hookOptions, name: `${pluginId}:${hookOptions?.name || fn.name || "anonymous"}` }
+    const drop = options.hooks![when]("turn", fn as never, named)
+    const mine = hookRemovers.get(pluginId) ?? new Set()
+    hookRemovers.set(pluginId, mine)
+    const remove = (): void => {
+      if (!mine.delete(remove)) return
+      drop()
+      options.onHooksChanged?.(--hookCount)
+    }
+    mine.add(remove)
+    options.onHooksChanged?.(++hookCount)
+    return remove
+  }
   let stopped = false
   // An installed plugin's stop is guarded: a stop that returns a promise is not waited for, but its failure is logged.
   const stopScoped = ({ trigger, pluginId }: { trigger: Trigger; pluginId: string }): void => {
@@ -108,21 +140,43 @@ export function createPluginHost(app: FastifyInstance, options: PluginHostOption
   }
   return {
     load(plugin) {
-      plugin.register({
+      const api: PluginApi & PluginHooks = {
         trigger(trigger) {
           const owner = owners.get(trigger.id)
           if (owner) throw clash(plugin.id, trigger.id, owner)
           take(plugin.id, trigger, false)
           trigger.routes?.(app)
         },
-      })
+        before(point, fn, hookOptions) {
+          checkHook(plugin.id, point, fn)
+          return addHook(plugin.id, { when: "before", fn, options: hookOptions })
+        },
+        after(point, fn, hookOptions) {
+          checkHook(plugin.id, point, fn)
+          return addHook(plugin.id, { when: "after", fn, options: hookOptions })
+        },
+      }
+      plugin.register(api)
     },
     scope(pluginId) {
       // The id becomes the plugin's path prefix, so one with a slash in it could reach into another plugin's paths.
       if (!MoyaiPluginIdSchema.safeParse(pluginId).success) throw new Error(`'${pluginId}' is not a valid plugin id.`)
       const pending: Trigger[] = []
+      // Hooks are held back like triggers. Each entry can be removed before or after it is committed.
+      const pendingHooks: Array<{ call: HookCall; removed: boolean; remove?: () => void }> = []
+      const hold = (when: "before" | "after") => (point: "turn", fn: HookCall["fn"], hookOptions?: HookOptions): (() => void) => {
+        checkHook(pluginId, point, fn)
+        const entry: typeof pendingHooks[number] = { call: { when, fn, options: hookOptions }, removed: false }
+        pendingHooks.push(entry)
+        return () => {
+          entry.removed = true
+          entry.remove?.()
+        }
+      }
       return {
         api: {
+          before: hold("before") as PluginHooks["before"],
+          after: hold("after") as PluginHooks["after"],
           trigger(trigger) {
             const owner = owners.get(trigger.id) ?? (pending.some(({ id }) => id === trigger.id) ? pluginId : undefined)
             if (owner) throw clash(pluginId, trigger.id, owner)
@@ -154,11 +208,24 @@ export function createPluginHost(app: FastifyInstance, options: PluginHostOption
               declared.add(key)
             }
           }
-          // Routes first: if mounting one fails after all, the plugin still keeps no trigger to start.
-          for (const { method, args } of calls) (app[method] as (...args: unknown[]) => unknown)(...args)
+          // Hooks next, because they can be taken back: if one is refused, or a route then fails to mount, none stays.
+          const hooks = pendingHooks.splice(0).filter(entry => !entry.removed)
+          try {
+            for (const entry of hooks) entry.remove = addHook(pluginId, entry.call)
+            // Routes before triggers: if mounting one fails after all, the plugin still keeps no trigger to start.
+            for (const { method, args } of calls) (app[method] as (...args: unknown[]) => unknown)(...args)
+          } catch (error) {
+            for (const entry of hooks) entry.remove?.()
+            throw error
+          }
           for (const trigger of mine) take(pluginId, trigger, true)
         },
       }
+    },
+    removeHooks(pluginId) {
+      const mine = [...hookRemovers.get(pluginId) ?? []]
+      for (const remove of mine) remove()
+      return mine.length
     },
     async start() {
       for (const entry of triggers) {

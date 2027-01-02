@@ -116,6 +116,7 @@ Each session row:
 
 1. The title, 14/20 medium, one line with ellipsis, and the time right-aligned in 11px muted. Every row starts with this line so titles align regardless of source.
 2. A 12px muted byline below: the source first when there is one (Slack mark, bot, repo), then the status as a 6px dot plus the word (`Running` in accent, `Needs approval` in warning, `Failed` in danger). A sleeping session with a timer set is not finished: it says `Checks back in 10 minutes`, or the clock time or day when that is further off, in accent like working. Omit the line when there is no source and the session is simply ready.
+3. When the session has shown a picture or a video, a 32px square still of the latest one at the right edge, spanning both lines, with a hairline border and a 4px corner. A video shows a muted play mark instead. It is decoration, so it has no label of its own, it gives way to the row's actions on hover and focus, and it is left out on touch screens and at phone width, where those actions are always shown.
 
 The full last message stays in the row tooltip rather than a preview line, so row heights stay uniform.
 
@@ -149,13 +150,16 @@ Sections, each with 6px padding and a hairline between them:
 
 1. **Sandbox**: Computer (chevron), Files (chevron), Pause sandbox.
 2. **Git**: `repo / branch` (repo muted, branch foreground, ellipsis) with a muted trailing state like `Dirty · ↑2`; Open PR (or Update PR) in accent, the only blue in the card; Changes with a trailing file count.
-3. **Child sessions**: an 11px label with a running count, then one row per child: harness logo with an 8px status dot on its corner, title, and a muted trailing status word.
+3. **Plugins**: one row per third-party panel an admin approved: a puzzle icon, the panel's title, and a chevron. The row opens the panel as a docked panel. The section is absent when there is none.
+4. **Child sessions**: an 11px label with a running count, then one row per child: harness logo with an 8px status dot on its corner, title, and a muted trailing status word.
 
 Rows are 32px: 16px muted icon, 10px gap, label, trailing value in 12px muted tabular numbers. Hover `--ui-hover`. The card hides whenever a docked panel opens.
 
 ### Docked panels: Files/diff and Computer
 
 Canvas background with a 1px hairline left border; no card, no radius. A 44px toolbar holds small tabs (26px high, 12px medium, 6px radius, selected on `--ui-selection`) and 28px muted icon buttons (expand, close, refresh) on the right. Expanding a panel removes the border and takes the full workspace.
+
+A third-party plugin's panel is a docked panel too. Its toolbar is Moyai's: the panel's title in medium weight, a 12px muted Sandboxed label with a shield icon whose tooltip says what the plugin can read, then expand and close. A hairline under the toolbar separates it from the frame, and everything below that line is the plugin's.
 
 **Files and diff**: a 28px context line (repo and branch in 12px, foreground repo name, refresh on the right). File rows are 32px and sticky while scrolling their hunks: chevron, a status letter chip (`M` warning, `A` success, `D` danger, tinted at low alpha), the path in mono, and `+n −n` counts in 11px mono on the right. Hover adds a 3px inset edge on the left. Diff blocks sit on a faint well (canvas mixed 3% toward foreground), 8px radius, 12/20 mono. Hunk headers are a slightly stronger tint, 11px. Added and removed lines get a 16% tint of success or danger plus a 2px inset edge in the full color; gutter signs take the same color.
 

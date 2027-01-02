@@ -5,6 +5,8 @@ import {
   ArrowLeft, CalendarClock, Check, ChevronRight, CircleAlert, CircleCheck, CircleMinus, Loader2, MoreHorizontal, Pause, Pencil, Play, Plus, Trash2, UserRoundCheck, Users,
 } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
+import { MenuTrigger } from "./MenuTrigger"
+import { PageBehind } from "./PageBehind"
 import { Button } from "@/components/ui/button"
 import type { AutomationRoute } from "../appRoute"
 import { api, type ModelItem, type SessionDefaults } from "../v2-api"
@@ -189,13 +191,14 @@ export function AutomationsPage({ route, navigate, sessions, harnesses, models, 
           <Button size="sm" variant="ghost" disabled={action.isPending} onClick={() => action.mutate({ item: selected, kind: "toggle" })}>
             {selected.enabled ? <Pause /> : <Play />}{selected.enabled ? "Pause" : "Resume"}</Button>
           <DropdownMenu.Root>
-            <DropdownMenu.Trigger asChild><Button size="icon-sm" variant="ghost" aria-label="More actions"><MoreHorizontal /></Button></DropdownMenu.Trigger>
+            <MenuTrigger asChild><Button size="icon-sm" variant="ghost" aria-label="More actions"><MoreHorizontal /></Button></MenuTrigger>
             <DropdownMenu.Portal><DropdownMenu.Content className="menu" align="end" sideOffset={4}>
               <DropdownMenu.Item onSelect={() => setEditor({ item: selected })}><Pencil size={16} />Edit</DropdownMenu.Item>
               {manages(selected) && <DropdownMenu.Item onSelect={() => setSharing(selected)}><Users size={16} />Share</DropdownMenu.Item>}
               {!mine(selected) && !selected.botId && <DropdownMenu.Item onSelect={() => { takeOver.reset(); setTakingOver(selected) }}><UserRoundCheck size={16} />Run with my access</DropdownMenu.Item>}
               <MuteAction kind="automation" id={selected.id} size={16} />
               {manages(selected) && <DropdownMenu.Item data-danger onSelect={() => { removal.reset(); setRemoving(selected) }}><Trash2 size={16} />Remove</DropdownMenu.Item>}
+              <PageBehind scrim />
             </DropdownMenu.Content></DropdownMenu.Portal>
           </DropdownMenu.Root>
         </div>} />

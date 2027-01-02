@@ -15,7 +15,7 @@ import { SkillRefSchema, type MentionRef, type SkillRef } from "@moyai/shared"
 import { api } from "../v2-api"
 import { matchSlashCommands } from "./composerState"
 import { ConnectorIcon, type MessageDraft } from "./Mention"
-import { $appendText, $readDraft, $writeDraft, MentionNode } from "./MentionNode"
+import { $appendText, $readDraft, $selectDraft, $writeDraft, MentionNode } from "./MentionNode"
 import { useMcpCatalog } from "./useMcpCatalog"
 import { canSignInHere, connectorStartPath, useConnectorSignIn } from "./useConnectorSignIn"
 import { useSkillCatalog } from "./useSkillCatalog"
@@ -49,7 +49,8 @@ function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
 }
 
 export interface PromptEditor {
-  focus: () => void
+  /** Takes focus. Given the caret or selection a plain box held, it carries on there, as $readDraft counts the text. */
+  focus: (at?: { anchor: number; focus: number }) => void
   insertTrigger: (symbol: "/" | "@") => void
   /** Adds words after what is already written. The editor holds its own text once mounted, so they go in here. */
   append: (text: string) => void
@@ -84,9 +85,19 @@ export default function PromptInput(props: PromptInputProps) {
 
 function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInserted, label, placeholder, lastSent, botId }: PromptInputProps) {
   const [editor] = useLexicalComposerContext()
+  /** The draft's text as the editor last wrote it, or was last given it. */
+  const written = React.useRef(value.text)
   const [shortcut, setShortcut] = React.useState<"/" | "@">()
   React.useImperativeHandle(ref, () => ({
-    focus: () => editor.focus(),
+    focus(at) {
+      if (!at) return editor.focus()
+      editor.update(() => $selectDraft(at.anchor, at.focus), { discrete: true })
+      // The words may end in / or @, written before the editor was here. That opens its picker, as typing it here does.
+      editor.focus(() => {
+        setActive(0)
+        setMatch(editor.getEditorState().read($trigger))
+      })
+    },
     insertTrigger(symbol) {
       editor.focus(() => {
         setActive(0)
@@ -126,7 +137,9 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
     editorState.read(() => {
       if (dirtyLeaves.size || dirtyElements.size) {
         setShortcut(undefined)
-        onChange($readDraft())
+        const draft = $readDraft()
+        written.current = draft.text
+        onChange(draft)
         setActive(0)
         setMatch($trigger())
       } else {
@@ -135,11 +148,27 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
     })
   }), [editor, onChange])
 
+  // The draft is also changed from outside the editor: emptied by a send, and filled again when that send fails. The
+  // editor holds its own text, so a draft it did not write itself is written into it. This also runs when a hidden
+  // page is shown again, so a change made meanwhile is not missed.
   React.useLayoutEffect(() => {
-    if (value.text || !editor.getEditorState().read(() => $getRoot().getTextContent())) return
-    editor.update(() => { $getRoot().clear() }, { discrete: true })
-    editor.dispatchCommand(CLEAR_HISTORY_COMMAND, undefined)
-  }, [editor, value.text])
+    if (value.text === written.current) return
+    written.current = value.text
+    const held = editor.getEditorState().read(() => $getRoot().getTextContent())
+    if (!value.text) {
+      if (!held) return
+      editor.update(() => { $getRoot().clear() }, { discrete: true })
+      editor.dispatchCommand(CLEAR_HISTORY_COMMAND, undefined)
+      return
+    }
+    editor.update(() => {
+      const writing = editor.getRootElement() === document.activeElement
+      $getRoot().clear()
+      $writeDraft(value)
+      // Words put back must not take focus from wherever the person has gone.
+      if (!writing) $setSelection(null)
+    }, { tag: HISTORY_PUSH_TAG, discrete: true })
+  }, [editor, value])
 
   React.useLayoutEffect(() => {
     if (!pendingSkill) return
