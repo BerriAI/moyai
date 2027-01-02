@@ -159,8 +159,33 @@ async function view(t: TestContext, options: { url?: string; phone?: boolean } =
   const expanded = (name: string) => button(name)?.getAttribute("aria-expanded")
   const splitter = () => all('[role="separator"][aria-label="Resize side panel"]').length
 
-  return { window, container, backend, render, settle, all, panels, panel, button, has, click, pressed, expanded, splitter }
+  const { sessionSidePanel: slot } = await server.ssrLoadModule("/components/sessionSidePanel.ts") as typeof import("../src/components/sessionSidePanel")
+  return { window, container, backend, render, settle, all, panels, panel, button, has, click, pressed, expanded, splitter, slot }
 }
+
+test("a panel that joins the slot after the session is drawn gets its row at once, and closes when it leaves", async t => {
+  const { render, settle, panels, has, click, slot } = await view(t)
+  await render(sessionWith({ pullRequests: [pr(1)] }))
+  assert.equal(has("Notes"), false)
+
+  // A plugin's panel is registered when the server's list arrives, which can be after the session is on screen.
+  // Nothing draws the session again here: it has to notice the slot itself.
+  let remove = () => {}
+  await act(async () => {
+    remove = slot.register({ id: "plugin:test:notes", title: "Notes", available: () => true, Panel: () => React.createElement("aside", { "aria-label": "Notes panel" }) })
+  })
+  t.after(() => remove())
+  await settle()
+  assert.ok(has("Notes"), "the details card has a row for it")
+  await click("Notes")
+  assert.ok(panels().includes("Notes panel"))
+
+  // An admin took the approval back and the list no longer has it.
+  await act(async () => remove())
+  await settle()
+  assert.equal(panels().includes("Notes panel"), false, "the open panel closes")
+  assert.equal(has("Notes"), false, "and its row is gone")
+})
 
 test("the Files toggle opens the workspace beside the chat, and closing it puts focus back on the toggle", async t => {
   const { window, render, settle, panels, panel, button, click, pressed, splitter } = await view(t)

@@ -103,16 +103,15 @@ async function readPanels(signal?: AbortSignal): Promise<FramedPanel[]> {
  * cannot be read, nothing is registered.
  */
 export function usePluginPanels() {
-  // Read again when the window gets focus after a minute, so an approval an admin took back leaves an open tab.
-  const panels = useQuery({ queryKey: ["plugin-panels"], queryFn: ({ signal }) => readPanels(signal), staleTime: 60 * 1000, retry: false })
-  const [registered, setRegistered] = React.useState(0)
+  // Read again every time the window gets focus, whatever the app's default: an approval an admin took back, for
+  // the slot or for one kind of data, must not outlive the next look at an open tab.
+  const panels = useQuery({
+    queryKey: ["plugin-panels"], queryFn: ({ signal }) => readPanels(signal), staleTime: 60 * 1000, retry: false, refetchOnWindowFocus: "always",
+  })
   React.useEffect(() => {
-    const listed = panels.data ?? []
-    const releases = listed.map(hold)
-    setRegistered(listed.length)
+    const releases = (panels.data ?? []).map(hold)
     return () => releases.forEach(release => release())
   }, [panels.data])
-  return registered
 }
 
 // More than one caller can be mounted at once. A panel stays on the slot until the last of them lets go.

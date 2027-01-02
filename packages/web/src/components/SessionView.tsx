@@ -324,9 +324,12 @@ export function SessionView({
   // Pausing can release the sandbox. Keep saved media, PRs and recorded edits reachable.
   const loadingMedia = Boolean(!shared && session?.sandboxId && !computer.state && (!session.botId || session.botPersonalTools))
   const hasSessionItems = loadingMedia || Boolean(computer.state?.media?.length || session?.pullRequests?.length)
+  // The slot can change after this view is drawn: a plugin's panel is added when the server's list arrives, and
+  // removed when an admin takes its approval back. Following the slot draws the view again each time.
+  const sidePanels = React.useSyncExternalStore(sessionSidePanel.subscribe, sessionSidePanel.list)
   // The open panel comes from the session.sidePanel slot. Shared layout reads openPanel; these name the built-in ones the header toggles.
   const panelState = { canShowFiles, hasSessionItems, pullRequests }
-  const panelAvailable = Boolean(panel && sessionSidePanel.get(panel)?.available(panelState))
+  const panelAvailable = Boolean(panel && sidePanels.find(({ id }) => id === panel)?.available(panelState))
   const openPanel = !computer.open && panelAvailable ? panel : null
   const filesOpen = openPanel === "files"
   const mediaOpen = openPanel === "media"
@@ -746,7 +749,7 @@ export function SessionView({
   const media = computer.state?.media ?? []
   const otherPullRequests = (session.pullRequests?.length ?? 0) - pullRequests.length
   // Third-party panels the slot holds beyond the built-in ones. Each is opened from a row in the details card.
-  const extraPanels = sessionSidePanel.list().flatMap(({ id, title, available }) =>
+  const extraPanels = sidePanels.flatMap(({ id, title, available }) =>
     title && available(panelState) ? [{ id, title, onOpen: () => selectPanel(id) }] : [])
   // A session with nothing else to show still needs the card when a plugin has a panel to open.
   const detailRows = rows ?? (extraPanels.length || (phone && (latest || pullRequests.length || media.length || otherPullRequests)) ? noDetailRows : null)
@@ -902,7 +905,7 @@ export function SessionView({
             onOpenPullRequest={shared ? undefined : openPullRequest} />
         </React.Activity>}
         {computer.open && <ComputerPanel key={`${session.id}:${session.writerEpoch}`} computer={computer} session={session} />}
-        {sessionSidePanel.list().map(({ id, keepMounted, Panel }) => (openPanel === id || keepMounted) &&
+        {sidePanels.map(({ id, keepMounted, Panel }) => (openPanel === id || keepMounted) &&
           <Panel key={id} session={session} timeline={timeline} open={openPanel === id}
             expanded={panelExpanded} onExpand={setPanelExpanded} onClose={() => selectPanel(null)}
             files={{

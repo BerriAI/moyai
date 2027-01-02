@@ -130,8 +130,8 @@ function MenuButton({ attention }: { attention: boolean }) {
 function App({ account, onAccountChange }: {
   account?: GatewayAccount; onAccountChange: AccountUpdate
 }) {
-  // Third-party panels the server lists join the session side panel. Read once for the app, not per session:
-  // the new state draws this tree again, and the session view then finds them on the slot.
+  // Third-party panels the server lists join the session side panel. Read once for the app, not per session.
+  // The session view follows the slot, so it shows a panel when the list arrives and drops it when it goes.
   usePluginPanels()
   const workspaceApps = React.useMemo(() => workspaceAppsFor(account?.role, account?.permissions),
     [account?.role, account?.permissions])

@@ -129,13 +129,17 @@ test("the app registers the panels the server lists, and drops them when it goes
   cleanup.push(() => server.close())
   const { usePluginPanels } = await server.ssrLoadModule("/components/PluginPanel.tsx") as typeof import("../src/components/PluginPanel")
   const { sessionSidePanel } = await server.ssrLoadModule("/components/sessionSidePanel.ts") as typeof import("../src/components/sessionSidePanel")
-  const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query")
+  const { QueryClient, QueryClientProvider, focusManager } = await import("@tanstack/react-query")
   const { createRoot } = await import("react-dom/client")
   const ids = () => sessionSidePanel.list().map(entry => entry.id).filter(id => id.startsWith("plugin:"))
-  const View = () => React.createElement("p", null, String(usePluginPanels()))
-  const client = new QueryClient()
+  const View = () => { usePluginPanels(); return null }
+  // The app's own defaults, which turn focus refetches off.
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, networkMode: "always" } } })
+  // A failed check must not leave a mounted view or the query cache's timers holding the process open.
+  cleanup.push(() => client.clear())
   const mountView = async () => {
     const root = createRoot(document.querySelector("#root")!.appendChild(document.createElement("div")))
+    cleanup.push(() => act(async () => root.unmount()))
     await act(async () => { root.render(React.createElement(QueryClientProvider, { client }, React.createElement(View))) })
     return root
   }
@@ -143,6 +147,16 @@ test("the app registers the panels the server lists, and drops them when it goes
   for (let i = 0; i < 200 && !ids().length; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
   assert.deepEqual(requests, ["/api/plugin-panels"])
   assert.deepEqual(ids(), ["plugin:acme-notes:notes"], "a listing without a plugin name is dropped")
+  // Coming back to the tab reads the list again, so an approval an admin took back does not stay in an open tab.
+  listed.length = 0
+  await act(async () => { focusManager.setFocused(false); focusManager.setFocused(true) })
+  for (let i = 0; i < 200 && ids().length; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.deepEqual(requests, ["/api/plugin-panels", "/api/plugin-panels"])
+  assert.deepEqual(ids(), [], "a panel the server no longer lists leaves the slot")
+  listed.push({ ...notes, id: "notes" })
+  await act(async () => { focusManager.setFocused(false); focusManager.setFocused(true) })
+  for (let i = 0; i < 200 && !ids().length; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.deepEqual(ids(), ["plugin:acme-notes:notes"])
   // Two holders can be mounted at once. The panel stays until the last one goes.
   const second = await mountView()
   assert.deepEqual(ids(), ["plugin:acme-notes:notes"])
