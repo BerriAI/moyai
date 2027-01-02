@@ -1,0 +1,67 @@
+# OpenSandbox 1.3.1 (Apache-2.0), modified for Moyai. Use manifest list digests.
+base:
+  enabled: true
+opensandbox-controller:
+  controller:
+    image:
+      repository: docker.io/opensandbox/controller
+      tag: release-1.3.1@sha256:fd5d485a4c3e409f72971812f4c3634a8b266acc4c26ce6537baa39bc3cc9b18
+    snapshot:
+      imageCommitterImage: docker.io/opensandbox/image-committer:release-1.3.1@sha256:35df1271820ecc4afced80165107e2f19c583e2420c2db2c5e4ece0fb790e649
+opensandbox-server:
+  server:
+    image:
+      repository: docker.io/opensandbox/server
+      tag: release-1.3.1@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985
+  # Helm replaces this string as a whole. Keep in sync with server/values.yaml.
+  configToml: |
+    [server]
+    host = "0.0.0.0"
+    port = 80
+    api_key = ""
+
+    [log]
+    level = "INFO"
+
+    [runtime]
+    type = "kubernetes"
+    execd_image = "docker.io/opensandbox/execd:release-1.3.1@sha256:773e18fdef801f446f084bda3ed38271731e79549abf27e505a3e8cc8915cda8"
+
+    [kubernetes]
+    kubeconfig_path = ""
+    namespace = "opensandbox"
+    informer_resync_seconds = 300
+    informer_watch_timeout_seconds = 60
+    workload_provider = "batchsandbox"
+    batchsandbox_template_file = "/etc/opensandbox/example.batchsandbox-template.yaml"
+
+    [egress]
+    image = "docker.io/opensandbox/egress:release-1.3.1@sha256:848590c0e39639f6054337834b200bbc610e3cb3a0769bad5faf978b2956c9dd"
+    mode = "dns+nft"
+ingress-gateway:
+  enabled: false
+  gateway:
+    image:
+      repository: docker.io/opensandbox/ingress
+      tag: release-1.3.1@sha256:5a1d5b02845ff9624fa4d7670fbaa37db8833c05a3cbbbdceb37d9f2e8d799b3
+opensandbox-node-agent:
+  enabled: false
+  image:
+    repository: docker.io/opensandbox/nodeagent
+    tag: release-1.3.1@sha256:8e340cba1e06c00dca931d0b6938d60ddfe42bf079bf3d6c77e9b662dd31f780
+fast-sandbox:
+  enabled: false
+  controller:
+    image:
+      repository: docker.io/opensandbox/fsb-controller
+      tag: release-1.3.1@sha256:1913bf1edff7334b24253d3ca5a4eeb69ee85d684cc3d65e4491eb0ae24747a1
+    fastletProxyImage: docker.io/opensandbox/fsb-fastlet-proxy:release-1.3.1@sha256:adb7baa9d06f173ab6f5db99a1d6a58ecb6ea149bdc96442e7e89fd666b6d6e0
+    sandboxtemplateBuilderImage: docker.io/opensandbox/fsb-sandboxtemplate-builder:release-1.3.1@sha256:fde00be3f97fc39d96f5904cb7a1be89aa6889fec0bdfa4c006cc90726c3aba2
+  janitor:
+    image:
+      repository: docker.io/opensandbox/fsb-janitor
+      tag: release-1.3.1@sha256:844caf7a0ebf9a6f493cd73137cc32aebfb7fdac3c44169928ffcf5c2d41ebcc
+  runtime:
+    image:
+      repository: docker.io/opensandbox/fsb-firecracker-runtime
+      tag: release-1.3.1@sha256:0ba1125270b04662ee785e733fe966073567e2d2f2f379c396565d16463df118
