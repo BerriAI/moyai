@@ -5,6 +5,7 @@ import { getRequestUser } from "../auth/auth.js"
 import { z } from "zod"
 import type { PluginGrants } from "../runtime/plugin-grants.js"
 import type { PluginRegistry } from "../runtime/plugin-registry.js"
+import { pluginPanelsOff } from "./plugin-origin.js"
 
 const ApprovePermissionsInputSchema = z.object({ approved: z.array(z.string()).max(32) }).strict()
 
@@ -46,6 +47,8 @@ export function registerPluginRoutes(
     const loaded = loadedAtStart()
     const approvedFor = await grants?.reader()
     return {
+      // Says why no plugin panel is shown, when that is the case, so an admin is not left guessing.
+      panels: { served: pluginPanelsOff(config) === null, message: pluginPanelsOff(config) },
       plugins: installed.map(plugin => {
         const running = loaded.some(was => sameInstall(was, plugin)) && !removedHere.has(plugin.id)
         // What the manifest asks for is known only when this process loaded that commit. A plugin that was

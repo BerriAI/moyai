@@ -1820,20 +1820,47 @@ export class PostgresStore implements Store {
 
   async countToolUse(sessionIds: string[], since: Date, timeZone: string) {
     if (!sessionIds.length) return []
-    // A tool call is stored again when its details update, possibly on a later day or under a new
-    // name. Its first event decides the day and the name, so it counts once.
+    const ids = sql.param(sessionIds)
+    // Reading every tool call's payload on each page load took seconds, so each session's new events
+    // are folded into session_tool_use first and the counts come from there. Events are only ever
+    // appended, so a session is current once its progress reaches its latest event.
+    // A deleted session keeps its events but has no row to say where they end, so they are asked.
+    const pending = sql`
+      SELECT id, head, done FROM (
+        SELECT t.id, COALESCE(p.seq, 0) AS done, COALESCE(s.latest_event_seq,
+          (SELECT max(seq) FROM session_events WHERE session_id = t.id), 0) AS head
+        FROM (SELECT DISTINCT unnest(${ids}::text[]) AS id) t
+        LEFT JOIN sessions s ON s.id = t.id LEFT JOIN session_tool_use_progress p ON p.session_id = t.id
+      ) progress WHERE head > done`
+    const behind = await this.db.execute<{ behind: boolean }>(sql`SELECT EXISTS (${pending}) AS behind`)
+    if (behind.rows[0]?.behind) await this.db.transaction(async tx => {
+      // One writer at a time: two folding the same calls in different orders could deadlock.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('moyai:session-tool-use', 0))`)
+      // A tool call is stored again when its details update, possibly on a later day or under a new
+      // name. Its first event decides the day and the name, so it counts once: a later event for a
+      // call already stored changes nothing.
+      await tx.execute(sql`
+        WITH pending AS (${pending}),
+        folded AS (
+          INSERT INTO session_tool_use (session_id, kind, call_id, name, created_at)
+          SELECT DISTINCT ON (e.session_id, e.kind, COALESCE(e.payload->>'callId', e.id))
+            e.session_id, e.kind, COALESCE(e.payload->>'callId', e.id), e.payload->>'name', e.created_at
+          FROM pending JOIN session_events e ON e.session_id = pending.id AND e.seq > pending.done AND e.seq <= pending.head
+          WHERE e.kind IN ('tool_call', 'skill_loaded') AND e.payload->>'name' IS NOT NULL
+            AND e.payload->'sourceRunId' IS NULL
+          ORDER BY e.session_id, e.kind, COALESCE(e.payload->>'callId', e.id), e.seq
+          ON CONFLICT DO NOTHING
+        )
+        INSERT INTO session_tool_use_progress (session_id, seq) SELECT id, head FROM pending
+        ON CONFLICT (session_id) DO UPDATE SET seq = GREATEST(session_tool_use_progress.seq, EXCLUDED.seq)`)
+    })
     const { rows } = await this.db.execute<ToolUseCount>(sql`
-      SELECT "sessionId", kind, name, to_char(created_at AT TIME ZONE ${timeZone}, 'YYYY-MM-DD') AS day, count(*)::int AS count
-      FROM (
-        SELECT DISTINCT ON (session_id, kind, COALESCE(payload->>'callId', id))
-          session_id AS "sessionId", kind, payload->>'name' AS name, created_at
-        FROM session_events WHERE session_id = ANY(${sql.param(sessionIds)}::text[])
-          AND kind IN ('tool_call', 'skill_loaded') AND payload->>'name' IS NOT NULL
-          AND payload->'sourceRunId' IS NULL
-        ORDER BY session_id, kind, COALESCE(payload->>'callId', id), seq
-      ) first_events
-      WHERE created_at >= ${since.toISOString()}::timestamptz
-      GROUP BY "sessionId", kind, name, day`)
+      SELECT session_id AS "sessionId", kind, name, to_char(day, 'YYYY-MM-DD') AS day, count FROM (
+        SELECT session_id, kind, name, (created_at AT TIME ZONE ${timeZone})::date AS day, count(*)::int AS count
+        FROM session_tool_use
+        WHERE session_id = ANY(${ids}::text[]) AND created_at >= ${since.toISOString()}::timestamptz
+        GROUP BY session_id, kind, name, day
+      ) counts`)
     return rows.map(row => ({ ...row, count: Number(row.count) }))
   }
 

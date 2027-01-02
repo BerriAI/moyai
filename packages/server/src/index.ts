@@ -65,6 +65,7 @@ import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerSandboxRoutes } from "./routes/sandboxes.js"
 import { registerPluginRoutes } from "./routes/plugins.js"
+import { createPluginOriginServer } from "./routes/plugin-origin.js"
 import { PluginGrants } from "./runtime/plugin-grants.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
@@ -123,6 +124,8 @@ export interface ServerDeps {
 export interface MoyaiServer {
   app: FastifyInstance
   previews?: FastifyInstance
+  /** Serves plugin pages on the plugin domain. Absent unless MOYAI_PLUGIN_DOMAIN is set. */
+  pluginOrigin?: FastifyInstance
   config: AppConfig
   store: Store
   sandboxes: SandboxProvider
@@ -576,6 +579,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const pluginGrants = new PluginGrants(store)
   registerPluginRoutes(app, config, pluginRegistry, () => pluginRegistry.loaded(), id => plugins.removeHooks(id), pluginGrants)
   await pluginRegistry.loadAll()
+  // Plugin panels get a server of their own, on their own domain. Without MOYAI_PLUGIN_DOMAIN there is none.
+  const pluginOrigin = await createPluginOriginServer(config, pluginRegistry, pluginGrants)
   pluginsLoaded()
   await startRecovery?.()
   await startWorker?.()
@@ -596,7 +601,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }, config.httpDrainSeconds * 1000)
     timeout.unref()
     try {
-      await Promise.all([app.close(), previews?.close()])
+      await Promise.all([app.close(), previews?.close(), pluginOrigin?.close()])
     } finally {
       clearTimeout(timeout)
     }
@@ -610,6 +615,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   return {
     app,
     previews,
+    pluginOrigin,
     config,
     store,
     sandboxes,
@@ -629,6 +635,7 @@ if (isMain) {
     server.orchestrator.startIdleReaper()
     await server.plugins.start()
     await server.previews?.listen({ port: 8789, host: server.config.host })
+    await server.pluginOrigin?.listen({ port: 8790, host: server.config.host })
     await server.app.listen({ port: server.config.port, host: server.config.host })
     console.log(
       `[moyai-server] v2 listening on http://${server.config.host}:${server.config.port} (profile=${server.config.runtimeProfile})`,

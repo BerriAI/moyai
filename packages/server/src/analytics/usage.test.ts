@@ -896,9 +896,10 @@ describe("GatewaySpendClient all-session rollups", () => {
       const unfiltered = requests.filter(query => !query.has("tags"))
       assert.equal(requests.length - unfiltered.length, 1)
       assert.equal(unfiltered.length, 9)
+      // The weeks are fixed ones, so the first starts before the range.
       const days = unfiltered.map(query => [query.get("start_date")!, query.get("end_date")!]).sort()
-      assert.deepEqual(days[0], ["2026-02-15", "2026-02-21"])
-      assert.deepEqual(days.at(-1), ["2026-04-12", "2026-04-15"])
+      assert.deepEqual(days[0], ["2026-02-12", "2026-02-18"])
+      assert.deepEqual(days.at(-1), ["2026-04-09", "2026-04-15"])
       for (let i = 1; i < days.length; i++) assert.ok(days[i][0] > days[i - 1][1], "weeks must not overlap")
     })
   })
@@ -925,10 +926,12 @@ describe("GatewaySpendClient all-session rollups", () => {
     let failing = false
     await withGateway(async (client, requests) => {
       const params = { ...range, sessionIds: ["sess-a", "sess-b"], allSessions: true }
+      // The week is refreshed after a minute only while it is the current one.
+      t.mock.timers.enable({ apis: ["Date"], now: NOW })
       await client.fetchSpend(params)
 
       failing = true
-      t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * 60_000 })
+      t.mock.timers.setTime(NOW.getTime() + 2 * 60_000)
       await client.fetchSpend(params)
       // Let the background refresh (two more requests) fail before the next load.
       while (requests.length < 4) await new Promise(resolve => setImmediate(resolve))

@@ -78,10 +78,12 @@ export interface PluginRegistryOptions {
   log?: (message: string) => void
 }
 
-/** A plugin this process loaded: the install record it loaded and the manifest at that commit. */
+/** A plugin this process loaded: the install record it loaded, the manifest at that commit, and its folder on disk. */
 export interface LoadedMoyaiPlugin {
   plugin: InstalledMoyaiPlugin
   manifest: MoyaiPluginManifest
+  /** Links resolved, inside the checkout. Null if the checkout was not kept. */
+  dir: string | null
 }
 
 /**
@@ -128,6 +130,19 @@ export class PluginRegistry {
   /** The plugin as this process loaded it, or null if it was skipped or not tried. */
   loadedPlugin(id: string): LoadedMoyaiPlugin | null {
     return this.loadedPlugins.get(id) ?? null
+  }
+
+  /**
+   * The plugin as this process loaded it, but only while that exact install is still the one on record. A plugin
+   * removed and installed again, even at the same commit, is a new install that this process has not loaded.
+   */
+  async loadedIfInstalled(id: string): Promise<LoadedMoyaiPlugin | null> {
+    const loaded = this.loadedPlugin(id)
+    if (!loaded) return null
+    const { plugin } = loaded
+    const installed = (await this.list()).find(record => record.id === id)
+    return installed && installed.repoUrl === plugin.repoUrl && installed.subpath === plugin.subpath
+      && installed.commitSha === plugin.commitSha && installed.installedAt === plugin.installedAt ? loaded : null
   }
 
   async list(): Promise<InstalledMoyaiPlugin[]> {
@@ -237,7 +252,7 @@ export class PluginRegistry {
       try {
         if ("error" in result) throw result.error
         await this.activate(plugin, result.loaded)
-        this.loadedPlugins.set(plugin.id, { plugin, manifest: result.loaded.manifest })
+        this.loadedPlugins.set(plugin.id, { plugin, manifest: result.loaded.manifest, dir: result.loaded.pluginDir })
         report = { id: plugin.id, status: "loaded", commitSha: plugin.commitSha }
       } catch (error) {
         report = { id: plugin.id, status: "failed", commitSha: plugin.commitSha, error: errorMessage(error) }
