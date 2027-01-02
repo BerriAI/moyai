@@ -10,16 +10,16 @@
 .home-content h1 { align-self: end; }
 .home h1 {
   margin: 0 0 24px; font-size: clamp(29px, 2.7vw, 40px);
-  line-height: 1.13; letter-spacing: -.05em; font-weight: 570; text-wrap: balance;
+  line-height: 1.13; letter-spacing: -.05em; font-weight: var(--ui-weight-semibold); text-wrap: balance;
 }
-.home .composer { --input-min: clamp(80px, 11dvh, 112px); --input-size: 17px; --inset: 16px; border-radius: 20px; }
+.home .composer { --input-min: clamp(80px, 11dvh, 112px); --input-size: var(--ui-text-lg); --inset: var(--ui-space-6); border-radius: var(--ui-radius-xl); }
 .home .composer-actions { margin-block-start: 12px; }
 .session-access, .home-bots-heading { display: flex; flex-wrap: wrap; align-items: center; }
 .session-access { gap: 2px; margin: 6px 0 0 4px; }
 .session-access button, .home-bots-heading button {
-  display: inline-flex; align-items: center; gap: 7px; min-height: var(--ui-control-height);
-  color: var(--ui-muted); font-size: 13.5px; font-weight: 470;
-  border-radius: var(--ui-radius); padding: 4px 9px;
+  display: inline-flex; align-items: center; gap: var(--ui-space-3); min-height: var(--ui-control-height);
+  color: var(--ui-muted); font-size: var(--ui-text-sm); font-weight: var(--ui-weight-medium);
+  border-radius: var(--ui-radius); padding: var(--ui-space-2) var(--ui-space-4);
 }
 .session-access button:hover, .home-bots-heading button:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
 .home-bots {
@@ -28,23 +28,24 @@
 }
 .home-bots > :not(.home-bot) { grid-column: 1 / -1; }
 .home-bots-heading { justify-content: space-between; margin-bottom: 8px; }
-.home-bots-heading button { margin-right: -9px; }
+.home-bots-heading h2 { font-size: var(--ui-text-md); font-weight: var(--ui-weight-semibold); letter-spacing: 0; }
+.home-bots-heading button { margin-right: calc(-1 * var(--ui-space-4)); }
 .home-bot {
   display: flex; align-items: center; gap: 12px; text-align: left;
-  padding: 11px 12px; margin: 0 -12px; width: calc(100% + 24px);
-  min-height: 58px; border-radius: 10px; font-size: 14px;
+  padding: var(--ui-space-4) var(--ui-space-5); margin: 0 calc(-1 * var(--ui-space-5)); width: calc(100% + 2 * var(--ui-space-5));
+  min-height: 58px; border-radius: var(--ui-radius); font-size: var(--ui-text-md);
 }
 .home-bot:enabled:hover, .home-bot:focus-visible { background: var(--ui-secondary); }
 .home-bot > span:nth-child(2) { flex: 1; display: grid; gap: 1px; min-width: 0; }
 .home-bot strong, .home-bot small { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
-.home-bot > .lucide { opacity: 0; color: var(--ui-muted); transition: opacity 140ms, transform 140ms; }
+.home-bot > .lucide { opacity: 0; color: var(--ui-muted); transition: opacity var(--ui-duration-fast) var(--ui-ease-out), transform var(--ui-duration-fast) var(--ui-ease-out); }
 .home-bot:is(:hover, :focus-visible, :disabled) > .lucide { opacity: 1; transform: translate(2px, -2px); }
 @container home (max-width: 600px) {
   .home-content { display: block; flex: none; margin-block: auto; }
   .home-bots { grid-template-columns: minmax(0, 1fr); }
-  .home .composer { --input-size: 16px; --inset: 12px; --input-min: 120px; border-radius: 18px; }
+  .home .composer { --input-size: var(--ui-text-lg); --inset: var(--ui-space-5); --input-min: 120px; }
   .session-access { margin-left: -4px; }
-  .home h1 { font-size: clamp(26px, 7.7cqi, 34px); margin-bottom: 22px; }
+  .home h1 { font-size: clamp(26px, 7.7cqi, 34px); margin-bottom: var(--ui-space-8); }
 }
 @media (max-width: 720px) {
   .home { padding-top: clamp(30px, 5vh, 56px); }

@@ -198,16 +198,9 @@
     "space": 8,
     "radius": 2
   },
-  "src/home.css": {
-    "font-weight": 2,
-    "radius": 3,
-    "space": 5,
-    "font-size": 1,
-    "duration": 2
-  },
   "src/mobile.css": {
-    "space": 39,
-    "font-size": 16,
+    "space": 37,
+    "font-size": 14,
     "radius": 3,
     "font-weight": 4,
     "duration": 2
