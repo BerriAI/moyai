@@ -5,7 +5,7 @@ export function taskFollowupPrompt(result: { taskId: unknown; status: unknown; t
       + (keepsAccess ? " This turn keeps the access of the turn that started the task." : ""),
     // Results arrive one per turn, so a late or repeated one would otherwise
     // draw a "no change" reply each time.
-    "If this result adds nothing to what you have already told the person (it arrived late, repeats one you already reported, or changes no conclusion) and leaves you no work to do this turn, say nothing: produce no visible text, not even a status line or a 'no change' note. Do not announce a check before your first tool call either; any conversation rule asking for an opening line or summary does not apply to such a turn. Reply as usual when the result is new, changes what you said or blocks the work, or when you do further work this turn.",
+    "If, after any check you need, you have nothing new to tell the person (the result arrived late, repeats one you already reported, or changes no conclusion), say nothing: produce no visible text this turn, not even a status line or a 'no change' note. Do not announce the check before your first tool call either; any conversation rule asking for an opening line or summary does not apply to such a turn. Reply as usual when there is something new to tell: a new result, a changed conclusion, a blocker, or work you completed this turn.",
     JSON.stringify({ taskId: result.taskId, status: result.status, text: result.text }),
   ].join("\n\n")
 }
