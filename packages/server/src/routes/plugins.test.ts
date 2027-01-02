@@ -39,12 +39,12 @@ describe("plugin routes", () => {
     const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
     const server = await createServer({ config, store: new MemoryStore(), sandboxes, storage })
     t.after(() => server.close())
-    assert.deepEqual((await server.app.inject({ url: "/api/admin/plugins" })).json(), { plugins: [] })
+    assert.deepEqual((await server.app.inject({ url: "/api/admin/plugins" })).json().plugins, [])
     // With no MOYAI_PLUGIN_SOURCES, even an admin cannot install.
     const refused = await server.app.inject({ method: "POST", url: "/api/admin/plugins/install", payload: { repoUrl: "https://github.com/acme/tool" } })
     assert.equal(refused.statusCode, 403, refused.body)
     assert.match(refused.json().error, /does not allow plugins from that repository/)
-    assert.deepEqual((await server.app.inject({ url: "/api/admin/plugins" })).json(), { plugins: [] })
+    assert.deepEqual((await server.app.inject({ url: "/api/admin/plugins" })).json().plugins, [])
   })
 
   it("starts the server with a broken plugin installed and reports both plugins to admins only", async t => {

@@ -46,7 +46,7 @@ entry: index.mjs
 | `permissions` | no | What the plugin asks for, as a list of the names in the [plugin security model](plugin-security.md#4-manifest-permissions), such as `ui.slot:session.sidePanel` and `session.read.meta`. A `net.fetch:` host is a public name such as `https://api.example.com`, not an IP address. An unknown name or one listed twice refuses the plugin. |
 | `web.panels` | no | Panels the plugin draws in the browser. Each has a `slot` (only `session.sidePanel` today), an `id`, a `title` of up to 40 characters, and a `page`: a `.html` file at a plain path inside the plugin folder. The manifest must also list `ui.slot:<slot>`. |
 
-Listing a permission grants nothing. An admin has to approve each one (see below), and until a later release serves panels, an approval is only recorded. A manifest cannot ask to be trusted; a third-party panel always runs in a sandboxed frame unless an admin opts the plugin in.
+Listing a permission grants nothing. An admin has to approve each one (see below). Approving `ui.slot:session.sidePanel` lets the plugin's page be served from the plugin domain; the app does not show the panel yet. A manifest cannot ask to be trusted; a third-party panel always runs in a sandboxed frame unless an admin opts the plugin in.
 
 The manifest is checked strictly. A missing field, an unknown field, a wrong type, or an entry path that leaves the plugin folder refuses the plugin.
 
@@ -119,6 +119,22 @@ curl -s -X PUT http://localhost:8787/api/admin/plugins/prompt-check/permissions 
 **Installs and removals take effect when the server restarts.** Every replica then loads the same pinned commit, so replicas never disagree about which plugins are running. Restart all replicas after a change.
 
 One thing happens sooner: removing a plugin drops its turn hooks at once in the server process that handled the request, so a `before` hook that blocks turns can be stopped without waiting. Its triggers and routes, and any other replica, still run until the restart.
+
+## Plugin panels and the plugin domain
+
+A third-party panel is a web page, and Moyai never serves it from its own address. It is served from a domain the operator sets aside, one host per plugin:
+
+```bash
+MOYAI_PLUGIN_DOMAIN=plugins.example.com     # the notes plugin is then at https://notes.plugins.example.com
+```
+
+- **Unset, which is the default, no plugin panel is served or shown.** `GET /api/admin/plugins` says so in `panels.message`. Server plugins are not affected.
+- The domain needs wildcard DNS and a wildcard TLS certificate, routed to port `8790` of the Moyai server. The Helm chart does not wire this port yet.
+- The domain must not be the Moyai address or contain it, and must not overlap `MOYAI_PREVIEW_DOMAIN`. The server refuses to start otherwise.
+- Moyai's session cookie is host-only, so a browser never sends it to the plugin domain. The plugin server has no cookie parser, no API and no sign-in.
+- A page is served only for a plugin that this server loaded, that is still installed at that commit, and whose `ui.slot:session.sidePanel` an admin approved. Taking the approval back or removing the plugin stops it at once.
+- Only a panel's page and the files beside or below it are public. A page at `web/panel.html` opens `web/`. A page at the top of the plugin folder is served alone, with none of the files beside it, so keep a panel and its scripts in a folder of their own. The manifest and the server entry are never served.
+- Every response carries the plugin policy from the [security model](plugin-security.md): the page is sandboxed even when opened in a tab, only Moyai may frame it, and it can load only its own files. Load Moyai's script first with `<script src="/moyai-plugin.js"></script>`, then your own.
 
 ## When a plugin is broken
 
