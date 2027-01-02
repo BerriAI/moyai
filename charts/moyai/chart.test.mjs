@@ -37,6 +37,22 @@ it("renders the advertised A2A base URL only when configured", () => {
     /name: MOYAI_A2A_ADVERTISED_BASE_URL\n\s+value: "http:\/\/moyai\.internal:8787"/)
 })
 
+it("opens the plugin panel port and sets the plugin domain only when one is configured", () => {
+  const all = (sets, flags) => ["deployment", "service", "networkpolicy"].map((template) => renderTemplate(template, ["networkPolicy.enabled=true", ...sets], flags)).join("\n")
+  // Nothing by default, and nothing after an upgrade that carries values from before the key existed.
+  for (const sets of [[], ["plugins=null"]]) {
+    assert.doesNotMatch(all(sets), /MOYAI_PLUGIN_DOMAIN|8790|name: plugins/)
+  }
+  const deployment = renderDeployment(["plugins.domain=plugins.example.com"])
+  assert.match(deployment, /name: MOYAI_PLUGIN_DOMAIN\n\s+value: "plugins\.example\.com"/)
+  assert.match(deployment, /- name: plugins\n\s+containerPort: 8790/)
+  assert.match(renderTemplate("service", ["plugins.domain=plugins.example.com"]), /- port: 8790\n\s+targetPort: plugins\n\s+protocol: TCP\n\s+name: plugins/)
+  assert.match(renderTemplate("networkpolicy", ["plugins.domain=plugins.example.com", "networkPolicy.enabled=true"]), /- protocol: TCP\n\s+port: 8790/)
+  // The plugin domain does not open the preview port, or the other way round.
+  assert.doesNotMatch(all(["plugins.domain=plugins.example.com"]), /8789|MOYAI_PREVIEW_DOMAIN/)
+  assert.doesNotMatch(all(["previews.domain=previews.example.com"]), /8790|MOYAI_PLUGIN_DOMAIN/)
+})
+
 it("sets the spoken Moyai voice only when configured", () => {
   assert.doesNotMatch(renderDeployment([]), /MOYAI_VOICE/)
   const deployment = renderDeployment(["voice.model=openai/tts-1-hd", "voice.name=sage"])

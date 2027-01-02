@@ -17,6 +17,12 @@ spec:
       protocol: TCP
       name: previews
     {{- end }}
+    {{- with (.Values.plugins | default dict).domain }}
+    - port: 8790
+      targetPort: plugins
+      protocol: TCP
+      name: plugins
+    {{- end }}
   selector:
     app.kubernetes.io/name: {{ include "moyai.name" . }}
     app.kubernetes.io/instance: {{ .Release.Name }}
