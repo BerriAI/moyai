@@ -62,7 +62,8 @@ import {
 import { selectedSkills } from "../gateway/skills.js"
 import { gatewayDefaultModel, localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
 import { ephemeralStorageRequestExceedsLimit, memoryRequestExceedsLimit, type AppConfig } from "../config.js"
-import { eventIsWork, MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
+import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
+import { hasBlockingEventsSince, onlyCheersSince } from "./event-cursor.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
@@ -4738,29 +4739,6 @@ export class SessionOrchestrator {
 /** Names the adapter when a run failed because the runner's ACP adapter did not finish setup in time. */
 export function acpSetupTimeoutAdapter(error: string | null | undefined): string | undefined {
   return error ? /ACP adapter '([^']+)' timed out during setup/.exec(error)?.[1] : undefined
-}
-
-/** Whether nothing but cheers was appended between two cursors. A teammate's cheer never makes the owner's change wait. */
-async function onlyCheersSince(store: Store, sessionId: string, sinceSeq: number, currentSeq: number): Promise<boolean> {
-  if (currentSeq === sinceSeq) return true
-  if (currentSeq < sinceSeq) return false
-  return (await store.listEvents(sessionId, sinceSeq)).every(event => !eventIsWork(event.kind))
-}
-
-async function hasBlockingEventsSince(
-  store: Store,
-  sessionId: string,
-  sinceSeq: number,
-  currentSeq: number,
-  allowFollowupTaskResult = false,
-): Promise<boolean> {
-  if (currentSeq === sinceSeq) return false
-  if (currentSeq < sinceSeq) return true
-  const events = await store.listEvents(sessionId, sinceSeq)
-  return events.some(event =>
-    event.kind !== "sandbox_checkpoint_failed" && eventIsWork(event.kind) &&
-    (!allowFollowupTaskResult || event.kind !== "task_result" || !event.payload.followup),
-  )
 }
 
 /**

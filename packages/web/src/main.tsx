@@ -279,7 +279,8 @@ function App({ account, onAccountChange }: {
   // Cheers heard on the open session's stream, or answered to this page's own cheer, since the session was read.
   const [heardCheers, setHeardCheers] = React.useState<{ sessionId: string | null; heard: HeardCheers }>({ sessionId: null, heard: {} })
   const hearCheer = React.useCallback((sessionId: string, name: string, seq: number, cheers: MediaCheer[]) =>
-    setHeardCheers(current => {
+    // An answer or event for a session that is no longer the open one is dropped: that session is read again when opened.
+    activeSessionIdRef.current === sessionId && setHeardCheers(current => {
       const heard = current.sessionId === sessionId ? current.heard : {}
       const next = heardCheer(heard, name, seq, cheers)
       return next === current.heard ? current : { sessionId, heard: next }

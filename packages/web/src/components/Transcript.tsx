@@ -194,6 +194,14 @@ function CheerButton({ cheers, reader, change }: Cheering) {
   const mine = cheers.some(cheer => cheer.userId === reader)
   const [saving, setSaving] = React.useState(false)
   const [failed, setFailed] = React.useState<string>()
+  // A slow save shows progress in place of the icon: nothing for 200ms, then kept at least 300ms so it does not flash.
+  const [slow, setSlow] = React.useState(false)
+  const slowSince = React.useRef(0)
+  React.useEffect(() => {
+    const timer = saving ? window.setTimeout(() => { slowSince.current = Date.now(); setSlow(true) }, 200)
+      : window.setTimeout(() => setSlow(false), Math.max(0, 300 - (Date.now() - slowSince.current)))
+    return () => window.clearTimeout(timer)
+  }, [saving])
   const toggle = async () => {
     if (saving) return
     setSaving(true)
@@ -206,7 +214,7 @@ function CheerButton({ cheers, reader, change }: Cheering) {
   return <>
     <button type="button" className="copy-response media-cheer" aria-pressed={mine} aria-disabled={saving || undefined}
       title={mine ? "Take back your cheer" : "Cheer this"} onClick={toggle}>
-      <PartyPopper size={15} aria-hidden />{mine ? "Cheered" : "Cheer"}
+      {slow ? <LoaderCircle size={15} className="spinning" aria-hidden /> : <PartyPopper size={15} aria-hidden />}{mine ? "Cheered" : "Cheer"}
     </button>
     <span role="status" className="media-cheer-failed">{failed}</span>
   </>

@@ -116,8 +116,6 @@ const participantRoutes = new Set([
   "PATCH /api/sessions/:id",
   "POST /api/sessions/:id/messages",
   "POST /api/sessions/:id/feedback",
-  // Only their own cheer on a picture or video the session showed.
-  "PUT /api/sessions/:id/cheers/:name",
 ])
 
 export function registerSessionRoutes(
@@ -192,12 +190,9 @@ export function registerSessionRoutes(
   })
   // Slack channel members may open a session whose thread they can steer.
   const isParticipant = async (user: AuthUser, session: Session) => Boolean(await slack?.participant(user, session))
-  // A session in a Slack channel thread is the only kind someone besides its owner can open.
+  // A session in a Slack channel thread its owner shares is the only kind someone besides its owner can open.
   // A failed check reads as nobody, so a session that may be private never offers a cheer.
-  const othersCanOpen = async (session: Session) => {
-    const thread = await slack?.threadFor(session).catch(() => null)
-    return Boolean(thread?.threadTs && !thread.channel.startsWith("D"))
-  }
+  const othersCanOpen = async (session: Session) => Boolean(await slack?.sharedWithOthers(session).catch(() => false))
   // Who cheered each file of a session, for someone who may open it. Undefined where the session has no cheering:
   // an incognito one, and one only its owner can open that nobody has cheered in. `joined` is a reader let in by Slack.
   async function sessionCheers(session: Session, joined: boolean): Promise<MediaCheers | undefined> {
@@ -220,6 +215,8 @@ export function registerSessionRoutes(
     }
     if (session && session.userId !== user.id && participantRoutes.has(`${request.method === "HEAD" ? "GET" : request.method} ${path}`)
       && await isParticipant(user, session)) return
+    // The cheer route decides for itself: a person who can no longer open the session may still take their own cheer back.
+    if (session && session.userId !== user.id && request.method === "PUT" && path === "/api/sessions/:id/cheers/:name") return
     if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
       return reply.status(404).send({ error: "Session not found" })
     }
@@ -927,12 +924,24 @@ export function registerSessionRoutes(
     // A cheer is a person's own. An incognito session keeps none, and an agent acting for its owner leaves none.
     if (!session || session.incognito || actingUser(request)) return reply.status(404).send({ error: "Session not found" })
     reply.header("cache-control", "private, no-store")
+    const person: MediaCheer = { userId: user.id, name: user.name?.trim() || user.email?.trim() || "A teammate" }
+    const joined = session.userId !== user.id
+    if (joined && !await isParticipant(user, session)) {
+      // Someone who can no longer open the session takes back a cheer they gave, and learns nothing else about it.
+      const removed = !cheered && await store.withSession(id, async tx => {
+        const kept = cheerStore(tx)
+        if (!await kept.setCheer(id, name, person, false)) return false
+        await tx.appendEvent(id, null, "media_cheered", { name, cheers: await kept.fileCheers(id, name) })
+        tx.afterCommit(() => orchestrator.announceEvents(id))
+        return true
+      })
+      return removed ? { cheers: [], seq: 0 } : reply.status(404).send({ error: "Session not found" })
+    }
     const shown = GeneratedImageName.safeParse(name).success ? await store.getImage(id, name)
       : SharedMediaName.safeParse(name).success && await store.media.get(id, name)
     if (!shown) return reply.status(404).send({ error: "File not found" })
-    const person: MediaCheer = { userId: user.id, name: user.name?.trim() || user.email?.trim() || "A teammate" }
     // A first cheer needs a session that has cheering. One already given can always be taken back.
-    if (cheered && !await sessionCheers(session, session.userId !== user.id)) {
+    if (cheered && !await sessionCheers(session, joined)) {
       return reply.status(409).send({ error: "Only you can open this session." })
     }
     return store.withSession(id, async (tx, current) => {

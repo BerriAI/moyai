@@ -169,6 +169,18 @@ export class SlackSteering {
       : this.recentMember(installation, workspaceId, channel, senderId, participant.senderId, maxAgeMs)
   }
 
+  /** Whether the owner lets anyone besides themselves open this thread's session: their organization, or someone they let into this thread. */
+  async sharedWithOthers({ installation, channel, threadTs, senderId }: SlackThread, session: Pick<Session, "userId" | "teamId">) {
+    if (!threadTs || channel.startsWith("D")) return false
+    const [owner, saved] = await Promise.all([
+      this.messages.storedLinkedSender(installation, session, senderId), this.read(key(installation, channel, threadTs)),
+    ])
+    if (!owner || (saved && (saved.owner.senderId !== senderId || saved.owner.userId !== session.userId
+      || saved.owner.teamId !== session.teamId))) return false
+    return owner.allowOrganization || Object.values(saved?.access ?? {}).some(entry =>
+      Boolean(entry.id) && entry.ownerLinkId === owner.linkId && entry.policyId === owner.policyId)
+  }
+
   // A different person's failed renewal must not prompt the requester to sign in.
   private async otherProfile(installation: string, senderId: string) {
     try {

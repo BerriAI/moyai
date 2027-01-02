@@ -5978,7 +5978,7 @@ test("a channel member cannot open an incognito session", async t => {
 })
 
 test("whoever can open a session cheers a picture it showed once, and only its open pages hear of it", async t => {
-  const { app, config, owner, guest, stranger, store, sessions, teammate, id } = await sharedWeb(t)
+  const { app, config, owner, guest, stranger, store, sessions, workspace, installation, teammate, id } = await sharedWeb(t)
   const image = `image-${randomUUID()}.png`
   await store.saveImage(id, image, Buffer.from("png"))
   await store.appendEvent(id, null, "generated_image", { name: image })
@@ -6027,6 +6027,24 @@ test("whoever can open a session cheers a picture it showed once, and only its o
   assert.deepEqual((await cheer(guest, false)).json().cheers, [mine])
   assert.deepEqual((await cheer(guest, false)).json().cheers, [mine])
   assert.equal((await kinds()).length, 3)
+  assert.equal(listed.owner, 0)
+
+  // The owner stops sharing. A teammate who cheered can no longer open the session or cheer in it, and can still
+  // take their own cheer back. Someone with no cheer there learns nothing.
+  assert.equal((await cheer(guest, true)).statusCode, 200)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  assert.equal((await guest("GET")).statusCode, 404)
+  assert.equal((await cheer(guest, true)).statusCode, 404)
+  assert.equal((await cheer(stranger, false)).statusCode, 404)
+  assert.deepEqual((await cheer(guest, false)).json(), { cheers: [], seq: 0 })
+  assert.equal((await cheer(guest, false)).statusCode, 404)
+  assert.deepEqual((await owner("GET")).json().session.cheers, { [image]: [mine] }, "cheers already given stay readable")
+  // Once the last one is gone, a session nobody else can open offers no cheering, thread or not.
+  assert.deepEqual((await cheer(owner, false)).json().cheers, [])
+  assert.equal(Object.hasOwn((await owner("GET")).json().session, "cheers"), false)
+  assert.equal((await cheer(owner, true)).statusCode, 409)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: true })
+  assert.deepEqual((await cheer(owner, true)).json().cheers, [mine])
   assert.equal(listed.owner, 0)
 
   // A session only its owner can open has no cheering: nothing is said about it, and a cheer is refused.
