@@ -22,7 +22,8 @@ spec:
           port: 8789
         {{- end }}
   egress:
-    - {}
+    {{- /* Values reused from before networkPolicy.server existed keep allowing all egress. */}}
+    {{- toYaml (dig "server" "egress" (list dict) .Values.networkPolicy) | nindent 4 }}
 {{- if .Values.networkPolicy.sandbox.enabled }}
 {{- if not .Values.networkPolicy.sandbox.podSelector }}
 {{- fail "networkPolicy.sandbox.podSelector must be non-empty when networkPolicy.sandbox.enabled is true" }}
@@ -82,6 +83,29 @@ spec:
       ports:
         - protocol: TCP
           port: 8787
-    - {}
+    {{- $dns := dig "dns" dict .Values.networkPolicy.sandbox | default dict }}
+    {{- /* The rule renders unless dns.enabled is explicitly false; `default` can't express
+          that because it treats false as empty. */}}
+    {{- $dnsEnabled := or (not (hasKey $dns "enabled")) $dns.enabled }}
+    {{- $dnsNamespaceSelector := $dns.namespaceSelector | default (dict "kubernetes.io/metadata.name" "kube-system") }}
+    {{- $dnsPodSelector := $dns.podSelector | default (dict "k8s-app" "kube-dns") }}
+    {{- if $dnsEnabled }}
+    # Cluster DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml $dnsNamespaceSelector | nindent 14 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $dnsPodSelector | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- end }}
+    {{- with .Values.networkPolicy.sandbox.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 {{- end }}
 {{- end }}
