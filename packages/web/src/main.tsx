@@ -1171,7 +1171,9 @@ function App({ account, onAccountChange }: {
     const sessionId = activeSessionId
     if (!sessionId) return
     const { asks } = await api.removeAsk(sessionId, userId)
-    if (activeSessionIdRef.current === sessionId) setAsks(asks)
+    // Saved as the newest revision, so a snapshot asked for before the removal cannot put the person back.
+    const saved = applySavedChange(() => activeSessionIdRef.current === sessionId, sessionRefreshRef, appliedSessionRevision, () => setAsks(asks))
+    if (saved) void refreshAfterSessionChange(sessionId).catch(() => {})
   }
   // People are asked into a person's own chat with the agent: not a teammate's session, an incognito chat or a bot's.
   const canAskPeople = Boolean(account && activeSession && activeSession.id === activeSessionId && !activeSession.sharedBy

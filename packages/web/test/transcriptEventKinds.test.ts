@@ -906,17 +906,34 @@ test("a visit that came for one comment rests on it once it is drawn, and Remove
   })))
 
   // The comment is in history that has not been read yet. Nothing moves until it is there.
-  await show(later, { openOn: { seq: asking.seq } })
+  const visit = { seq: asking.seq }
+  await show(later, { openOn: visit })
   assert.deepEqual(scrolled, [])
-  await show([asking, ...later], { openOn: { seq: asking.seq } })
+  await show([asking, ...later], { openOn: visit })
   const comment = one(container, `#comment-${asking.seq}`) as HTMLElement
   assert.deepEqual(scrolled, [comment.id])
   assert.equal(window.document.activeElement, comment)
   assert.equal(comment.hasAttribute("data-opened"), true)
   // It is put there once. A later draw leaves the reader where they are.
-  await show([asking, ...later, ask("five", 6, "run-e")], { openOn: { seq: asking.seq } })
+  const more = [asking, ...later, ask("five", 6, "run-e")]
+  await show(more, { openOn: visit })
   assert.deepEqual(scrolled, [comment.id])
+  // Opening the same line again is a new visit, and rests on the comment again.
+  await show(more, {})
+  await show(more, { openOn: { seq: asking.seq } })
+  assert.deepEqual(scrolled, [comment.id, comment.id])
 
-  await act(async () => (one(container, ".comment-asks button") as HTMLButtonElement).click())
+  // Remove asks first, naming the person. Cancel leaves them asked in.
+  const press = (label: string) => act(async () => ([...container.querySelectorAll<HTMLButtonElement>(".comment-asks button")]
+    .find(button => words(button) === label)!).click())
+  await press("Remove")
+  assert.deepEqual(removed, [])
+  assert.equal(one(container, '.comment-asks [role="group"]').getAttribute("aria-label"), "Remove Tin?")
+  assert.match(words(one(container, '.comment-asks [role="group"]')), /Tin will no longer be able to open this session\./)
+  await press("Cancel")
+  none(container, '.comment-asks [role="group"]')
+  assert.deepEqual(removed, [])
+  await press("Remove")
+  await press("Remove")
   assert.deepEqual(removed, ["u2"])
 })

@@ -819,6 +819,9 @@ test("artifact links in the conversation open the viewer beside it", async t => 
   assert.equal(viewer(), "Own page")
   assert.equal(await click("theirs"), true)
   assert.equal(viewer(), "Other page")
+  // A visit that came for one comment shows the conversation, and not the page left open over it.
+  await render(false, session, [], undefined, [], { timeline, openOn: { seq: 2 } })
+  assert.equal(viewer(), undefined)
 })
 
 test("new output follows a reader at the end and never pulls back one who has started up", async t => {

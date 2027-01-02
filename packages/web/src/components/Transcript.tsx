@@ -351,16 +351,23 @@ event("comment", message("comment"), ({ row: { event, text }, view: { asks, open
 
 /** One person a comment asked in: whether they have answered, and for the owner a way to take the invitation back. */
 function AskedLine({ person, answered, onRemove }: { person: MentionedPerson; answered: boolean; onRemove?: (userId: string) => Promise<void> }) {
+  const [confirming, setConfirming] = React.useState(false)
   const [removing, setRemoving] = React.useState(false)
   const [failed, setFailed] = React.useState(false)
   return <li>
     <span>{person.name} {answered ? "answered" : "has not answered"}</span>
-    {onRemove && <button type="button" disabled={removing} aria-label={`Remove ${person.name} from this session`}
-      onClick={() => {
-        setRemoving(true)
-        setFailed(false)
-        onRemove(person.userId).catch(() => setFailed(true)).finally(() => setRemoving(false))
-      }}>Remove</button>}
+    {onRemove && !confirming && <Button type="button" variant="link" size="xs" aria-label={`Remove ${person.name} from this session`}
+      onClick={() => { setFailed(false); setConfirming(true) }}>Remove</Button>}
+    {onRemove && confirming && <span role="group" aria-label={`Remove ${person.name}?`}>
+      <span>{person.name} will no longer be able to open this session.</span>
+      <Button type="button" variant="outline" size="xs" disabled={removing}
+        onClick={() => {
+          setRemoving(true)
+          // The line goes with the person once they are removed. It is still here only when that failed.
+          onRemove(person.userId).catch(() => { setFailed(true); setConfirming(false) }).finally(() => setRemoving(false))
+        }}>Remove</Button>
+      <Button type="button" variant="ghost" size="xs" disabled={removing} onClick={() => setConfirming(false)}>Cancel</Button>
+    </span>}
     {failed && <span role="alert">Couldn’t remove. Try again.</span>}
   </li>
 }
@@ -599,13 +606,14 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
 
   // A visit that came for one comment rests on it, not on the latest message. The comment can be in rows not drawn
   // yet or in history not read yet, so it is looked for after every draw until it is there.
-  const opened = React.useRef<number | undefined>(undefined)
+  // Each visit hands over a new `openOn`, so opening the same line again rests on its comment again.
+  const opened = React.useRef<object | undefined>(undefined)
   React.useLayoutEffect(() => {
     const node = viewport.current
-    if (openedSeq === undefined || opened.current === openedSeq || !node) return
-    const comment = node.querySelector<HTMLElement>(`#comment-${openedSeq}`)
+    if (!openOn || opened.current === openOn || !node) return
+    const comment = node.querySelector<HTMLElement>(`#comment-${openOn.seq}`)
     if (!comment) return
-    opened.current = openedSeq
+    opened.current = openOn
     comment.focus({ preventScroll: true })
     // A comment already in view at the end of the conversation needs no move, and the view keeps following.
     const box = comment.getBoundingClientRect()
