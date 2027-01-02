@@ -19,6 +19,6 @@ node packages/cli/dist/main.cjs --help
 
 ## Where it sits
 
-Moyai is drawn as nested boxes: `@moyai/core` inside `@moyai/durable`, inside the outer layer of Web, Slack, CLI, desktop and plugins. The CLI is in the outer layer. It imports no package from this repo by name. It bundles a few source files by relative path from `../shared/src` and `../desktop/src`. `scripts/package-boundaries.mjs` does not guard it. Nothing in core or durable may import it.
+Moyai is drawn as nested boxes: `@moyai/core` inside `@moyai/durable`, inside the outer layer of Web, Slack, CLI, desktop and plugins. The CLI is in the outer layer. It imports no package from this repo by name. It bundles a few source files by relative path from `../shared/src` and `../../interfaces/desktop/src`. `scripts/package-boundaries.mjs` does not guard it. Nothing in core or durable may import it.
 
 [VISION.md](VISION.md) · [ARCHITECTURE.md](../../ARCHITECTURE.md)

@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { cookieExpiry, SIGN_IN_COOKIES, startSignIn } from "../../desktop/src/browser-sign-in"
-import { StateFile } from "../../desktop/src/state"
-import { hasOrigin, serverOrigin } from "../../desktop/src/urls"
+import { cookieExpiry, SIGN_IN_COOKIES, startSignIn } from "../../../interfaces/desktop/src/browser-sign-in"
+import { StateFile } from "../../../interfaces/desktop/src/state"
+import { hasOrigin, serverOrigin } from "../../../interfaces/desktop/src/urls"
 import { modelAvailableForHarness } from "../../shared/src/session-preference"
 import type { Approval, Run, Session, SessionEvent } from "../../shared/src/sessions"
 

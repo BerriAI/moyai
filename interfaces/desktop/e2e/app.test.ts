@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { test, type TestContext } from "node:test"
 import { _electron, type ElectronApplication, type Page } from "playwright-core"
-import { sealSignIn } from "../../shared/src/desktop-sign-in"
+import { sealSignIn } from "../../../packages/shared/src/desktop-sign-in"
 
 const electronPath = createRequire(import.meta.url)("electron") as unknown as string
 const accessLogin = "/cdn-cgi/access/login/moyai"

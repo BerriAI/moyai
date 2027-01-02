@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron"
-import type { DesktopBridge, DesktopCommand } from "../../shared/src/desktop"
+import type { DesktopBridge, DesktopCommand } from "../../../packages/shared/src/desktop"
 
 // The app's own pages (choose a server, sign in, offline) and the Moyai UI get different bridges.
 // The main process checks the sender of every message again.

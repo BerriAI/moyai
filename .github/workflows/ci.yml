@@ -41,14 +41,14 @@ jobs:
     timeout-minutes: 15
     defaults:
       run:
-        working-directory: packages/desktop
+        working-directory: interfaces/desktop
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: packages/desktop/package-lock.json
+          cache-dependency-path: interfaces/desktop/package-lock.json
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test

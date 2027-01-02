@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
-import { ACCESS_COOKIE, DESKTOP_SIGN_IN_PATH } from "../../shared/src/desktop"
-import { desktopKeyPair, openSignIn, type SignInCookies } from "../../shared/src/desktop-sign-in"
+import { ACCESS_COOKIE, DESKTOP_SIGN_IN_PATH } from "../../../packages/shared/src/desktop"
+import { desktopKeyPair, openSignIn, type SignInCookies } from "../../../packages/shared/src/desktop-sign-in"
 
 const ATTEMPT_MS = 10 * 60_000
 export const SIGN_IN_COOKIES = ["moyai_account", "moyai_session"].flatMap(name => [name, `__Host-${name}`]).concat(ACCESS_COOKIE)
