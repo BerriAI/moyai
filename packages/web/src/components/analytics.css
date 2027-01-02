@@ -84,7 +84,8 @@
 }
 
 .an-range-label {
-  font-size: 12px;
+  font-size: var(--ui-text-xs);
+  font-variant-numeric: tabular-nums;
   color: var(--ui-muted);
 }
 
@@ -472,6 +473,11 @@
 
 .an-table-scroll {
   overflow-x: auto;
+}
+
+.an-table-foot {
+  padding: var(--ui-space-5) var(--ui-space-6);
+  border-top: 1px solid var(--ui-border);
 }
 
 .an-table {

@@ -217,7 +217,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
         notifications: () => <NotificationSettings />,
         usage: () => (
           <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
-            <UsageAnalyticsPanel onOpenSession={onOpenSession} gatewayUsageUrl={account?.usageUrl} />
+            <UsageAnalyticsPanel onOpenSession={onOpenSession} gatewayUsageUrl={account?.usageUrl} accountId={account?.id} />
           </React.Suspense>
         ),
         "people-and-access": () => <Tabs.Root className="settings-section" value={selectedPeopleTab} activationMode="manual"
