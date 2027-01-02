@@ -48,6 +48,7 @@ Inside the terminal:
 | Enter | Send. A message sent while a turn is running steers it, as in the web UI |
 | `\` then Enter, or Ctrl+J | New line |
 | Esc | Interrupt the running turn |
+| Option+Backspace | Delete the word before the cursor. Your terminal must send Option as Meta |
 | Up, Down | Earlier messages |
 | `/` | List the commands. Up and Down choose one, Tab completes it, Enter runs it |
 | `/new` | Start a new session |
