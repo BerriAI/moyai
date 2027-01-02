@@ -142,7 +142,9 @@ const counted = (count: number, noun: string) => `${count} ${noun}${count === 1 
  * A row has room for two kinds. `full` names every one, for the row's tooltip.
  */
 export function madeLabel({ made, pullRequests }: Pick<Session, "made" | "pullRequests">, full = false): string {
-  const parts = madeNouns.flatMap(([key, noun]) => made?.[key] ? [counted(made[key], noun)] : [])
+  // No count means the latest turn did not complete, or the row is a teammate's: nothing is called done.
+  if (!made) return ""
+  const parts = madeNouns.flatMap(([key, noun]) => made[key] ? [counted(made[key], noun)] : [])
   if (parts.length) return full || parts.length <= 2 ? parts.join(", ") : `${parts.slice(0, 2).join(", ")} and more`
   const state = pullRequestState(pullRequests)
   if (!pullRequests || !state || state === "closed") return ""

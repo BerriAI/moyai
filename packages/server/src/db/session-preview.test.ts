@@ -233,10 +233,19 @@ for (const backend of ["memory", "postgres"]) {
     await turn([], "completed", { automatic: true })
     assert.deepEqual(await made(), { pictures: 1, videos: 1 })
 
-    // A new request starts the count again: a turn that made nothing clears what was made before it.
+    // A new request starts the count again: a turn that made nothing is done with an empty count, which is not "not done".
     assert.deepEqual(await turn([["assistant_message", { text: "It is 4." }]]), { pictures: 1, videos: 1 })
-    assert.equal(await made(), null)
+    assert.deepEqual(await made(), {})
     if (backend === "memory") assert.equal(notified, 1)
+
+    // A run that ends after a newer one started leaves the newer one's count alone.
+    const older = randomUUID()
+    await store.createRun(RunSchema.parse({
+      id: older, sessionId: id, operationKey: randomUUID(), status: "running", prompt: "work", harnessId: "test", modelId: "test",
+      writerEpoch: 0, startedAt: new Date(Date.now() - 60_000).toISOString(),
+    }))
+    await store.updateRun(older, { status: "failed", finishedAt: new Date().toISOString() })
+    assert.deepEqual(await made(), {})
 
     // Something shown before the request, such as a copied transcript's picture, is not part of its count.
     await store.appendEvent(id, null, "generated_image", { name: `image-${randomUUID()}.png` })
@@ -246,7 +255,7 @@ for (const backend of ["memory", "postgres"]) {
   })
 }
 
-it("postgres clears the sidebar step of a run that a restart abandoned", { skip: !databaseUrl }, async t => {
+it("postgres clears the sidebar step and count of a run that a restart abandoned", { skip: !databaseUrl }, async t => {
   const pool = new pg.Pool({ connectionString: databaseUrl })
   const store = new PostgresStore(pool)
   const id = randomUUID(), runId = randomUUID()
@@ -265,11 +274,13 @@ it("postgres clears the sidebar step of a run that a restart abandoned", { skip:
   }))
   await store.appendEvent(id, runId, "tool_call", { callId: "1", name: "Bash" })
   assert.equal((await store.getSession(id))?.activity, "Run command")
+  await store.updateSession(id, { made: { pictures: 2 } })
   await pool.query("UPDATE sessions SET updated_at = now() - interval '5 minutes' WHERE id = $1", [id])
   await store.recoverAbandonedRuns(id)
   const recovered = await store.getSession(id)
   assert.equal(recovered?.status, "failed")
   assert.equal(recovered?.activity, null)
+  assert.equal(recovered?.made, null, "a turn the restart stopped is not done, whatever the turn before it made")
 })
 
 for (const backend of ["memory", "postgres"]) {

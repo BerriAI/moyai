@@ -295,17 +295,20 @@ test("a finished row says what its latest turn made, and stays Finished when tha
   for (const made of [null, undefined, {}]) assert.equal(state({ made }).label, "Finished")
   assert.equal(state({ made: null, pullRequests: [] }).label, "Finished")
 
-  // A pull request is named only when the turn made nothing else, and in the state it is in now.
-  assert.equal(state({ pullRequests: [pr(1, "merged")] }).label, "Done · PR merged")
-  assert.equal(state({ pullRequests: [pr(1, "open")] }).label, "Done · PR open")
-  assert.equal(state({ pullRequests: [pr(1, "merged"), pr(2, "merged")] }).label, "Done · 2 PRs merged")
+  // A pull request is named only when the turn completed and made nothing else, and in the state it is in now.
+  const done = (pullRequests: ReturnType<typeof pr>[]) => state({ made: {}, pullRequests }).label
+  assert.equal(done([pr(1, "merged")]), "Done · PR merged")
+  assert.equal(done([pr(1, "open")]), "Done · PR open")
+  assert.equal(done([pr(1, "merged"), pr(2, "merged")]), "Done · 2 PRs merged")
   // An open one wins, as it does for the row's icon, and only those are counted.
-  assert.equal(state({ pullRequests: [pr(1, "merged"), pr(2, "open")] }).label, "Done · PR open")
-  assert.equal(state({ pullRequests: [pr(1, "merged", "gitlab.com/group/project")] }).label, "Done · MR merged")
-  assert.equal(state({ pullRequests: [pr(1, "merged", "gitlab.com/group/project"), pr(2, "merged")] }).label, "Done · 2 pull requests merged")
+  assert.equal(done([pr(1, "merged"), pr(2, "open")]), "Done · PR open")
+  assert.equal(done([pr(1, "merged", "gitlab.com/group/project")]), "Done · MR merged")
+  assert.equal(done([pr(1, "merged", "gitlab.com/group/project"), pr(2, "merged")]), "Done · 2 pull requests merged")
   // A pull request closed without merging is nothing made.
-  assert.equal(state({ pullRequests: [pr(1, "closed")] }).label, "Finished")
+  assert.equal(done([pr(1, "closed")]), "Finished")
   assert.equal(state({ made: { pictures: 1 }, pullRequests: [pr(1, "merged")] }).label, "Done · 1 picture")
+  // A turn that was stopped or failed, and a teammate's row, carry no count. Their pull request does not make them done.
+  for (const made of [null, undefined]) assert.equal(state({ made, pullRequests: [pr(1, "merged")] }).label, "Finished")
 
   // Every other state keeps its own word, whatever the last turn made.
   const made = { pictures: 2 }

@@ -178,7 +178,7 @@ function sidebarProof(kind: SessionEventKind, payload: Record<string, unknown>) 
  * Each thing counts once however often it was sent: a picture or video by its stored name, an attached file by its
  * path, a published artifact by its id.
  */
-function madeSinceAsked(events: SessionEvent[]): Session["made"] {
+function madeSinceAsked(events: SessionEvent[]): NonNullable<Session["made"]> {
   const pictures = new Set<string>(), videos = new Set<string>(), files = new Set<string>(), artifacts = new Set<string>()
   const asked = events.findLastIndex(({ kind, payload }) => kind === "user_message" && payload.automatic !== true && !("steered" in payload))
   for (const { kind, payload } of events.slice(asked + 1)) {
@@ -190,9 +190,8 @@ function madeSinceAsked(events: SessionEvent[]): Session["made"] {
     if (kind === "artifact_published" && typeof payload.path === "string") files.add(payload.path)
     if (kind === "gateway_artifact" && typeof payload.artifactId === "string") artifacts.add(payload.artifactId.toLowerCase())
   }
-  const made = Object.fromEntries(Object.entries({ pictures, videos, files, artifacts })
+  return Object.fromEntries(Object.entries({ pictures, videos, files, artifacts })
     .flatMap(([name, seen]) => seen.size ? [[name, seen.size]] : []))
-  return Object.keys(made).length ? made : null
 }
 
 // Project only the authored event text. Run prompts can include private thread context.
@@ -916,7 +915,9 @@ export class PostgresStore implements Store {
           WHERE id = ${id} AND status IN ('queued', 'starting', 'running', 'waiting_approval')
           RETURNING user_id
         `)
-        const userId = updated.rows[0]?.user_id
+        // Nor did they complete, so the row no longer says what an earlier turn made.
+        const stale = await tx.execute(sql`UPDATE sessions SET made = NULL WHERE id = ${id} AND made IS NOT NULL RETURNING user_id`)
+        const userId = updated.rows[0]?.user_id ?? stale.rows[0]?.user_id
         if (typeof userId === "string") await this.notifyUserSessions(tx, userId)
         if (onRecovered) {
           const session = await recoveryStore.getSession(id)
@@ -1739,29 +1740,32 @@ export class PostgresStore implements Store {
       .returning()
     // The step the sidebar row names belongs to the run that named it, so that run finishing clears it.
     // The row then says what the session made since it was last asked, the count madeSinceAsked keeps for the memory store.
-    // Only a turn that completed says so: one that failed or was stopped is not done, and the next one counts again.
+    // Only a turn that completed says so: one that failed or was stopped leaves NULL, which is "not done", where an
+    // empty object is "done, and nothing to count". A run that finishes after a newer one started leaves the count alone.
     if (row && patch.finishedAt) {
       await this.db.execute(sql`
         WITH turn AS (
-          SELECT NULLIF(jsonb_strip_nulls(jsonb_build_object(
+          SELECT CASE WHEN ${row.status === "completed"}::boolean THEN jsonb_strip_nulls(jsonb_build_object(
             'pictures', NULLIF(count(DISTINCT payload->>'name') FILTER (WHERE kind = 'generated_image'
               OR (kind = 'shared_file' AND payload->>'kind' = 'image')), 0),
             'videos', NULLIF(count(DISTINCT payload->>'name') FILTER (WHERE kind = 'shared_file' AND payload->>'kind' = 'video'), 0),
             'files', NULLIF(count(DISTINCT payload->>'path') FILTER (WHERE kind = 'artifact_published'), 0),
             'artifacts', NULLIF(count(DISTINCT lower(payload->>'artifactId')) FILTER (WHERE kind = 'gateway_artifact'), 0)
-          )), '{}'::jsonb) AS made
+          )) END AS made,
+          NOT EXISTS (SELECT 1 FROM runs newer WHERE newer.session_id = ${row.sessionId}
+            AND newer.started_at > (SELECT started_at FROM runs WHERE id = ${id})) AS latest
           FROM session_events
-          WHERE session_id = ${row.sessionId} AND ${row.status === "completed"}
+          WHERE session_id = ${row.sessionId}
             AND kind IN ('generated_image', 'shared_file', 'artifact_published', 'gateway_artifact')
             AND seq > COALESCE((SELECT max(seq) FROM session_events
               WHERE session_id = ${row.sessionId} AND kind = 'user_message'
                 AND payload->'automatic' IS DISTINCT FROM 'true'::jsonb AND NOT payload ? 'steered'), 0)
         )
-        UPDATE sessions s SET made = turn.made,
+        UPDATE sessions s SET made = CASE WHEN turn.latest THEN turn.made ELSE s.made END,
           activity = CASE WHEN s.activity_run_id = ${id} THEN NULL ELSE s.activity END,
           activity_run_id = NULLIF(s.activity_run_id, ${id})
         FROM turn
-        WHERE s.id = ${row.sessionId} AND (s.activity_run_id = ${id} OR s.made IS DISTINCT FROM turn.made)
+        WHERE s.id = ${row.sessionId} AND (s.activity_run_id = ${id} OR (turn.latest AND s.made IS DISTINCT FROM turn.made))
         RETURNING pg_notify(${USER_SESSIONS_CHANNEL}, s.user_id)`)
     }
     return row ? mapRun(row) : null
@@ -3271,8 +3275,10 @@ export class MemoryStore implements Store {
       // The step the sidebar row names belongs to the run whose event last set it.
       const session = this.sessions.get(next.sessionId)
       const named = session?.activity && this.events.get(session.id)?.findLast(e => sidebarActivity(e.kind, e.payload) !== undefined)
+      // Null is "not done". A run that finishes after a newer one started leaves the count alone.
       const made = next.status === "completed" ? madeSinceAsked((session && this.events.get(session.id)) || []) : null
-      const changed = JSON.stringify(made) !== JSON.stringify(session?.made ?? null)
+      const latest = ![...this.runs.values()].some(run => run.sessionId === next.sessionId && run.startedAt > next.startedAt)
+      const changed = latest && JSON.stringify(made) !== JSON.stringify(session?.made ?? null)
       if (session && changed) session.made = made
       const cleared = Boolean(named && named.runId === id)
       if (session && cleared) session.activity = null
