@@ -12,8 +12,10 @@ import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { GOOD_ENTRY, makePluginRepo, pluginManifest, removeTempDirs } from "../runtime/moyai-plugin-repo.fixture.js"
 import type { SandboxProvider } from "../runtime/opensandbox.js"
+import { PluginGrants } from "../runtime/plugin-grants.js"
 import { PluginRegistry } from "../runtime/plugin-registry.js"
 import type { CheckpointStorage } from "../runtime/storage.js"
+import { createPluginOriginServer, PLUGIN_REQUESTS_PER_MINUTE } from "./plugin-origin.js"
 
 afterEach(removeTempDirs)
 
@@ -44,7 +46,7 @@ async function start(extra: Record<string, string> = {}, pluginFiles: Record<str
   const server = await createServer({ config: loadConfig({ ...env, ...extra }), store, sandboxes, storage, allowPluginSource: () => true })
   const approve = (approved: string[]) => server.app.inject({ method: "PUT", url: "/api/admin/plugins/notes/permissions", payload: { approved } })
   const page = (url: string, host = "notes.plugins.example.test", headers = {}) => server.pluginOrigin!.inject({ url, headers: { host, ...headers } })
-  return { server, approve, page, repoUrl: repo.url }
+  return { server, store, approve, page, repoUrl: repo.url }
 }
 
 it("with no plugin domain, no plugin page is served anywhere and the admin is told why", async t => {
@@ -141,13 +143,20 @@ it("a link is served only when the file it leads to is public too, and the serve
   assert.equal((await page("/web/entry.js")).statusCode, 404, "a link to the server's module")
 })
 
-it("limits how fast one address can ask, and the refusal carries the policy", async t => {
-  const { server, page } = await start({ MOYAI_PLUGIN_DOMAIN: "plugins.example.test" })
+it("limits requests for each plugin host apart, and the refusal carries the policy", async t => {
+  const { server, store, approve } = await start({ MOYAI_PLUGIN_DOMAIN: "plugins.example.test" })
   t.after(() => server.close())
-  for (let i = 0; i < 600; i++) await page("/web/panel.js")
-  const refused = await page("/web/panel.js")
+  assert.equal(PLUGIN_REQUESTS_PER_MINUTE, 6000)
+  await approve(["ui.slot:session.sidePanel"])
+  // The same server the app starts, with a limit small enough to reach here.
+  const origin = (await createPluginOriginServer(server.config, server.pluginRegistry, new PluginGrants(store), 3))!
+  t.after(() => origin.close())
+  const ask = (host: string) => origin.inject({ url: "/web/panel.js", headers: { host } })
+  for (let i = 0; i < 3; i++) assert.equal((await ask("notes.plugins.example.test")).statusCode, 200)
+  const refused = await ask("notes.plugins.example.test")
   assert.equal(refused.statusCode, 429)
   assert.equal(refused.headers["content-security-policy"], pluginContentPolicy(ui))
+  assert.equal((await ask("other.plugins.example.test")).statusCode, 404, "another plugin's host has a count of its own")
 })
 
 it("refuses a plugin domain that contains the Moyai UI or overlaps the preview domain", async () => {

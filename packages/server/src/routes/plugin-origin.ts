@@ -11,6 +11,12 @@ import type { LoadedMoyaiPlugin, PluginRegistry } from "../runtime/plugin-regist
 /** The script every plugin page loads first. Moyai serves it; a plugin file of the same name is never read. */
 export const PLUGIN_SDK_PATH = "/moyai-plugin.js"
 const MAX_FILE_BYTES = 5 * 1024 * 1024
+/**
+ * How many requests one address may make to one plugin's host in a minute. This server has no setting for a
+ * trusted proxy, so behind one every visitor arrives from the proxy's address and shares this number. It is
+ * sized for that: a panel is a handful of files, so this is over a thousand panel opens a minute for each plugin.
+ */
+export const PLUGIN_REQUESTS_PER_MINUTE = 6000
 const contentTypes: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml",
@@ -42,7 +48,9 @@ export async function framedPlugin(plugins: Plugins, grants: PluginGrants, id: s
  * cookie parser, no API and no session: a plugin page is static files under the plugin policy. With no
  * plugin domain there is no such server, and plugin files are not served anywhere else.
  */
-export async function createPluginOriginServer(config: AppConfig, plugins: Plugins, grants: PluginGrants): Promise<FastifyInstance | undefined> {
+export async function createPluginOriginServer(
+  config: AppConfig, plugins: Plugins, grants: PluginGrants, requestsPerMinute = PLUGIN_REQUESTS_PER_MINUTE,
+): Promise<FastifyInstance | undefined> {
   const domain = config.pluginDomain
   if (!domain) return
   const ui = applicationOrigin(config)
@@ -61,7 +69,10 @@ export async function createPluginOriginServer(config: AppConfig, plugins: Plugi
 
   // Added before the limiter, so a refused request carries the policy too.
   app.addHook("onRequest", async (_request, reply) => { reply.headers(headers) })
-  await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
+  // Counted per plugin host and per address, so one plugin's traffic never locks another plugin out.
+  await app.register(fastifyRateLimit, {
+    max: requestsPerMinute, timeWindow: "1 minute", keyGenerator: request => `${request.hostname.toLowerCase()} ${request.ip}`,
+  })
   app.route({
     method: ["GET", "HEAD"], url: "/*",
     handler: async (request, reply) => {
