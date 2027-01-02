@@ -7,13 +7,20 @@ import type { GatewayAppOptions } from "./app-options.js"
 
 const SPEND_REQUEST_TIMEOUT_MS = 20_000
 const ROLLUP_CONCURRENCY = 6
+const DAY_MS = 24 * 60 * 60_000
 // One request for every session tag grows with the days it covers, so a long range is read a week at a time.
-const ALL_SESSIONS_SLICE_DAYS = 7
+// The weeks are counted from 1970-01-01 in UTC, like the rollups, so every range and every day reads the same ones.
+const ALL_SESSIONS_SLICE_MS = 7 * DAY_MS
 // After the gateway fails to list every session tag, name the sessions instead for this long.
 const ALL_SESSIONS_RETRY_MS = 10 * 60_000
 // Serve cached spend instantly for this long, then refresh in the background.
 const SPEND_CACHE_FRESH_MS = 60_000
 const SPEND_CACHE_STALE_MS = 15 * 60_000
+// A week that ended this many UTC days ago no longer changes, so it is kept for hours instead of minutes.
+const SETTLED_AFTER_DAYS = 2
+const SETTLED_FRESH_MS = 6 * 60 * 60_000
+const SETTLED_STALE_MS = 24 * 60 * 60_000
+const SLICE_CACHE_MAX = 128
 
 const SESSION_TAG_PREFIX = "moyai-session:"
 
@@ -120,7 +127,22 @@ type Loaded = GatewaySpendResult | AllSessionsRollup
 
 interface CacheEntry {
   fetchedAt: number
-  result: Loaded
+  result: GatewaySpendResult
+}
+
+/** One week of the all-session rollup, as read from the gateway. */
+interface SliceEntry {
+  fetchedAt: number
+  /** Whether the week was already settled when it was read. A week read earlier is read again before it is kept for hours. */
+  settled: boolean
+  rollup: AllSessionsRollup
+}
+
+interface Slice {
+  startDate: string
+  endDate: string
+  /** Null when there is no known gateway to cache under. */
+  key: string | null
 }
 
 const NO_USAGE: Usage = { spend: 0, prompt: 0, completion: 0, total: 0 }
@@ -134,16 +156,17 @@ function addUsage(sums: Map<string, Usage>, key: string, usage: Usage) {
   sums.set(key, sum)
 }
 
-/** Inclusive date ranges of at most `days` days that together cover `startDate` to `endDate`. */
-function dateSlices(startDate: string, endDate: string, days: number): Array<{ startDate: string; endDate: string }> {
-  const dayMs = 24 * 60 * 60_000
+function dateKey(ms: number) {
+  return new Date(ms).toISOString().slice(0, 10)
+}
+
+/** The fixed weeks, oldest first, that together cover `startDate` to `endDate`. The first and last can reach past the range. */
+function weekSlices(startDate: string, endDate: string): Array<{ startDate: string; endDate: string }> {
   const end = Date.parse(`${endDate}T00:00:00Z`)
+  const first = Math.floor(Date.parse(`${startDate}T00:00:00Z`) / ALL_SESSIONS_SLICE_MS) * ALL_SESSIONS_SLICE_MS
   const slices: Array<{ startDate: string; endDate: string }> = []
-  for (let from = Date.parse(`${startDate}T00:00:00Z`); from <= end; from += days * dayMs) {
-    slices.push({
-      startDate: new Date(from).toISOString().slice(0, 10),
-      endDate: new Date(Math.min(end, from + (days - 1) * dayMs)).toISOString().slice(0, 10),
-    })
+  for (let from = first; from <= end; from += ALL_SESSIONS_SLICE_MS) {
+    slices.push({ startDate: dateKey(from), endDate: dateKey(from + ALL_SESSIONS_SLICE_MS - DAY_MS) })
   }
   return slices
 }
@@ -259,7 +282,9 @@ function sessionEntry(metrics: RollupMetrics, date: string, sessionId: string, t
 
 export class GatewaySpendClient implements GatewaySpendFetcher {
   private readonly cache = new Map<string, CacheEntry>()
-  private readonly inflight = new Map<string, Promise<Loaded | null>>()
+  private readonly inflight = new Map<string, Promise<GatewaySpendResult>>()
+  private readonly slices = new Map<string, SliceEntry>()
+  private readonly sliceInflight = new Map<string, Promise<AllSessionsRollup | null>>()
   private nameSessionsUntil = 0
   private readonly credentialIds = new Map<string, number>()
 
@@ -287,35 +312,127 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     const waiting = allSessions && Date.now() < this.nameSessionsUntil
     const gateway = await this.gatewayIdentity(params.userId)
     // Without a known gateway, or with request tags turned off, there is nothing safe to cache; read through.
-    if (gateway === null) return waiting ? null : this.loadSpend(params, allSessions)
-    if (!(await this.effectiveOptions()).gatewayRequestTagsEnabled) {
+    let cacheUnder = gateway
+    if (gateway !== null && !(await this.effectiveOptions()).gatewayRequestTagsEnabled) {
       this.cache.clear()
-      return waiting ? null : this.loadSpend(params, allSessions)
+      this.slices.clear()
+      cacheUnder = null
     }
+    if (allSessions) return this.readAllSessions(cacheUnder, params, waiting)
+    if (cacheUnder === null) return this.loadSpend(params)
     const cacheKey = JSON.stringify([
-      gateway,
+      cacheUnder,
       params.startDate,
       params.endDate,
       params.userId ?? "",
       params.revision ?? "",
-      // An all-session rollup does not depend on which sessions are picked out of it afterwards.
-      allSessions ? null : [...new Set(params.sessionIds ?? [])].sort(),
+      [...new Set(params.sessionIds ?? [])].sort(),
     ])
     const cached = this.cache.get(cacheKey)
     const age = cached ? Date.now() - cached.fetchedAt : Infinity
     if (!params.refresh && cached && age < SPEND_CACHE_STALE_MS) {
-      if (age >= SPEND_CACHE_FRESH_MS && !waiting) void this.load(cacheKey, params, allSessions).catch(() => undefined)
+      if (age >= SPEND_CACHE_FRESH_MS) void this.load(cacheKey, params).catch(() => undefined)
       return cached.result
     }
-    return waiting ? null : this.load(cacheKey, params, allSessions)
+    return this.load(cacheKey, params)
   }
 
-  private load(cacheKey: string, params: GatewaySpendParams, allSessions: boolean) {
+  /**
+   * The all-session rollup for the range, put together from one cached read per week. Whatever sessions are picked
+   * out of it afterwards, every range shares the weeks. Null when a week could not be read or is waiting to be retried.
+   */
+  private async readAllSessions(gateway: string | null, params: GatewaySpendParams & { refresh?: boolean }, waiting: boolean): Promise<Loaded | null> {
+    const now = Date.now()
+    const slices: Slice[] = weekSlices(params.startDate, params.endDate).map(week => ({
+      ...week,
+      key: gateway === null ? null : JSON.stringify([gateway, week.startDate, params.userId ?? "", params.revision ?? ""]),
+    }))
+    // A range that covers no week is not one the rollup can answer; naming the sessions reports what is wrong.
+    if (!slices.length) return null
+    const weeks = new Map<Slice, AllSessionsRollup>()
+    const missing: Slice[] = []
+    const aging: Slice[] = []
+    for (const slice of slices) {
+      const cached = slice.key === null ? undefined : this.slices.get(slice.key)
+      const age = cached ? now - cached.fetchedAt : Infinity
+      if (params.refresh || !cached || age >= (cached.settled ? SETTLED_STALE_MS : SPEND_CACHE_STALE_MS)) {
+        missing.push(slice)
+        continue
+      }
+      weeks.set(slice, cached.rollup)
+      if (age >= (cached.settled ? SETTLED_FRESH_MS : SPEND_CACHE_FRESH_MS)) aging.push(slice)
+    }
+    // Cached weeks are still served while the read that would replace them waits to be retried.
+    if (waiting && missing.length) return null
+    if (aging.length && !waiting) void this.loadSlices(aging, params).catch(() => undefined)
+    if (missing.length) {
+      const unavailable = await this.unavailable()
+      if (unavailable) return unavailable
+      const loaded = await this.loadSlices(missing, params)
+      if (!loaded) return null
+      missing.forEach((slice, index) => weeks.set(slice, loaded[index]))
+    }
+    // The weeks reach past the range at both ends, so only the days asked for are kept.
+    const wanted = (row: { date: string }) => row.date >= params.startDate && row.date <= params.endDate
+    return {
+      sessions: slices.flatMap(slice => weeks.get(slice)!.sessions.filter(wanted)),
+      models: slices.flatMap(slice => weeks.get(slice)!.models.filter(wanted)),
+    }
+  }
+
+  /**
+   * Reads the given weeks, oldest first, and caches each one that has a key. A week another load is already reading
+   * is shared. Returns null when any fails, and callers then name their sessions for a while: the weeks that were
+   * read stay cached, and a week that failed keeps whatever was cached for it before.
+   */
+  private async loadSlices(wanted: Slice[], params: GatewaySpendParams): Promise<AllSessionsRollup[] | null> {
+    const fresh = wanted.filter(slice => slice.key === null || !this.sliceInflight.has(slice.key))
+    const settledUntil = dateKey(Date.now() - SETTLED_AFTER_DAYS * DAY_MS)
+    // One request gives the `moyai` tag's model totals for all the weeks being read. Each day of a rollup stands
+    // alone, so the days are split into their weeks and cached with them.
+    const totals = fresh.length
+      ? this.fetchModelTotals({ ...params, startDate: fresh[0].startDate, endDate: fresh.at(-1)!.endDate })
+      : null
+    const sessions = inParallel(fresh, slice => this.fetchSessionSlice({ ...params, startDate: slice.startDate, endDate: slice.endDate }))
+    const reads = wanted.map(slice => {
+      const index = fresh.indexOf(slice)
+      if (index < 0) return this.sliceInflight.get(slice.key!)!
+      const read = Promise.all([totals, sessions]).then(([models, weeks]): AllSessionsRollup | null => {
+        const entries = weeks[index]
+        if (!models || !entries) return null
+        // A week holds only its own days, whatever range the request that read them covered.
+        const inWeek = (row: { date: string }) => row.date >= slice.startDate && row.date <= slice.endDate
+        const rollup = { sessions: entries.filter(inWeek), models: models.filter(inWeek) }
+        if (slice.key !== null) {
+          this.slices.delete(slice.key)
+          if (this.slices.size >= SLICE_CACHE_MAX) {
+            const oldest = this.slices.keys().next().value
+            if (oldest) this.slices.delete(oldest)
+          }
+          this.slices.set(slice.key, { fetchedAt: Date.now(), settled: slice.endDate <= settledUntil, rollup })
+        }
+        return rollup
+      })
+      if (slice.key === null) return read
+      const key = slice.key
+      const pending = read.finally(() => this.sliceInflight.delete(key))
+      this.sliceInflight.set(key, pending)
+      return pending
+    })
+    const loaded = await Promise.all(reads)
+    if (loaded.every(rollup => rollup !== null)) return loaded
+    // The gateway could not list every session tag (an older version, or too much to return in time).
+    // Callers name their sessions instead, which also reports why when the gateway is down altogether.
+    this.nameSessionsUntil = Date.now() + ALL_SESSIONS_RETRY_MS
+    return null
+  }
+
+  private load(cacheKey: string, params: GatewaySpendParams) {
     const pending = this.inflight.get(cacheKey)
     if (pending) return pending
-    const promise = this.loadSpend(params, allSessions).then(result => {
+    const promise = this.loadSpend(params).then(result => {
       // Keep serving the last good result if a background refresh fails.
-      if (result && ("sessions" in result || result.source === "litellm")) {
+      if (result.source === "litellm") {
         this.cache.delete(cacheKey)
         if (this.cache.size >= 64) {
           const oldest = this.cache.keys().next().value
@@ -355,7 +472,8 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     return base ? `${base}#${fingerprint(this.config.litellmApiKey)}` : null
   }
 
-  private async loadSpend(params: GatewaySpendParams, allSessions: boolean): Promise<Loaded | null> {
+  /** Why spend cannot be read at all, or null when it can. */
+  private async unavailable(): Promise<GatewaySpendResult | null> {
     const availability = await this.checkAvailability()
     if (availability) return availability
     if (!(await this.effectiveOptions()).gatewayRequestTagsEnabled) {
@@ -365,15 +483,12 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
         entries: [],
       }
     }
+    return null
+  }
 
-    if (allSessions) {
-      const all = await this.fetchAllSessionsRollup(params)
-      if (all) return all
-      // The gateway could not list every session tag (an older version, or too much to return in time).
-      // Callers name their sessions instead, which also reports why when the gateway is down altogether.
-      this.nameSessionsUntil = Date.now() + ALL_SESSIONS_RETRY_MS
-      return null
-    }
+  private async loadSpend(params: GatewaySpendParams): Promise<GatewaySpendResult> {
+    const unavailable = await this.unavailable()
+    if (unavailable) return unavailable
     const rollup = await this.fetchTagRollup(params)
     if (rollup !== "unsupported") return rollup
     return {
@@ -462,19 +577,10 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     return { source: "litellm", entries, sessionModels }
   }
 
-  /**
-   * Reads the `moyai` tag's model totals and, without a tag filter, every tag's daily spend, keeping the session
-   * tags. The number of requests follows the days covered, not the number of sessions. Returns null when any of
-   * them fails.
-   */
-  private async fetchAllSessionsRollup(params: GatewaySpendParams): Promise<AllSessionsRollup | null> {
-    const slices = dateSlices(params.startDate, params.endDate, ALL_SESSIONS_SLICE_DAYS)
-    const [total, days] = await Promise.all([
-      this.fetchTagRollupChunk(params, [MOYAI_TAG]),
-      inParallel(slices, slice => this.fetchSessionSlice({ ...params, ...slice })),
-    ])
-    if (total === "unsupported" || "failure" in total || days.includes(null)) return null
-
+  /** The `moyai` tag's spend per day and model, or null when the gateway cannot give it. */
+  private async fetchModelTotals(params: GatewaySpendParams): Promise<AllSessionsRollup["models"] | null> {
+    const total = await this.fetchTagRollupChunk(params, [MOYAI_TAG])
+    if (total === "unsupported" || "failure" in total) return null
     const models: AllSessionsRollup["models"] = []
     for (const day of total.rollup.results) {
       const date = parseDateKey(day.date)
@@ -482,9 +588,10 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
         models.push({ date, model, usage: tokenMetrics(bucket.metrics) })
       }
     }
-    return { sessions: days.flatMap(entries => entries ?? []), models }
+    return models
   }
 
+  /** Every tag's daily spend for the days given, read without a tag filter, keeping the session tags. Null when it fails. */
   private async fetchSessionSlice(params: GatewaySpendParams): Promise<GatewaySpendEntry[] | null> {
     const query = new URLSearchParams({ start_date: params.startDate, end_date: params.endDate })
     const response = await this.requestGateway(`/tag/daily/activity/aggregated?${query.toString()}`, params.userId, params.revision)
