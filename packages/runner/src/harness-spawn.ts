@@ -80,6 +80,23 @@ export function usesOpenCodeConfig(command: string, overrides: NodeJS.ProcessEnv
   return command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
 }
 
+// pi-acp advertises mcpCapabilities.http as false, yet Pi reads the turn's servers from the
+// generated agent directory's mcp.json, so MCP guidance and the reply check must count it.
+export function receivesHttpMcp(entry: { capabilities?: { mcpCapabilities?: { http?: boolean } }; piAgentDirectory?: string }): boolean {
+  return Boolean(entry.capabilities?.mcpCapabilities?.http || entry.piAgentDirectory)
+}
+
+// OpenCode 2 holds session/new and session/resume until every MCP server passed over ACP has
+// connected, about 30 s for one that never answers, which outlasts the runner's setup timeout.
+// Servers in its own config connect afterwards without holding the session, so the turn's
+// servers go there as the relay's loopback routes. The relay keeps their credentials.
+export function withOpenCodeMcp<T extends NodeJS.ProcessEnv>(env: T, servers: Array<{ name: string, url?: string }>): T {
+  if (!servers.length || !env.OPENCODE_CONFIG_CONTENT) return env
+  const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT)
+  const remote = Object.fromEntries(servers.flatMap(server => server.url ? [[server.name, { type: "remote", url: server.url }]] : []))
+  return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...config, mcp: { ...config.mcp, servers: { ...config.mcp?.servers, ...remote } } }) }
+}
+
 // OpenCode allows shell commands and edits by default, so ask mode has to require approval.
 // Later rules win: everything asks except reading and searching non-secret files.
 const OPENCODE_ASK_PERMISSIONS = [
