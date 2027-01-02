@@ -80,3 +80,33 @@ it("a plugin that was skipped at start shows what it asks for as unknown, and ca
   const put = await server.app.inject({ method: "PUT", url: "/api/admin/plugins/broken/permissions", payload: { approved: ["session.read.meta"] } })
   assert.equal(put.statusCode, 409, put.body)
 })
+
+it("removing a plugin drops its approval, so the same commit installed again starts with nothing approved", async t => {
+  const store = new MemoryStore()
+  const repo = makePluginRepo({ "moyai-plugin.yaml": asks("notes", ["session.read.meta"]), "index.mjs": GOOD_ENTRY })
+  await new PluginRegistry(store, { allowSource: () => true }).install({ repoUrl: repo.url }, "admin-1")
+  const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
+  const start = async () => {
+    const server = await createServer({ config, store, sandboxes, storage, allowPluginSource: () => true })
+    t.after(() => server.close())
+    return server
+  }
+  const url = "/api/admin/plugins"
+  const first = await start()
+  assert.equal((await first.app.inject({ method: "PUT", url: `${url}/notes/permissions`, payload: { approved: ["session.read.meta"] } })).statusCode, 200)
+  const grants = new PluginGrants(store)
+  const installed = (await first.app.inject({ url })).json().plugins[0]
+  assert.deepEqual(await grants.approved(installed), ["session.read.meta"])
+
+  assert.equal((await first.app.inject({ method: "DELETE", url: `${url}/notes` })).statusCode, 200)
+  assert.deepEqual(await grants.approved(installed), [], "the stored approval is gone, not just hidden")
+
+  // The same repository, folder and commit again, on a restarted server that loads it.
+  assert.equal((await first.app.inject({ method: "POST", url: `${url}/install`, payload: { repoUrl: repo.url } })).statusCode, 201)
+  const second = await start()
+  const again = (await second.app.inject({ url })).json().plugins[0]
+  assert.equal(again.commitSha, installed.commitSha)
+  assert.deepEqual(again.permissions, { requested: ["session.read.meta"], approved: [] })
+
+  assert.equal((await second.app.inject({ method: "DELETE", url: `${url}/missing` })).statusCode, 404, "removing a plugin that is not installed still answers 404")
+})

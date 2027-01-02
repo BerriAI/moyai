@@ -56,6 +56,16 @@ export class PluginGrants {
     return kept
   }
 
+  /** Drops what was approved for a plugin, so installing it again, even at the same commit, starts with nothing approved. */
+  async forget(id: string): Promise<void> {
+    await this.store.withSettingLock(MOYAI_PLUGIN_GRANTS_SETTING_KEY, async tx => {
+      const { grants } = await this.read(tx)
+      if (!(id in grants)) return
+      delete grants[id]
+      await tx.putSetting(MOYAI_PLUGIN_GRANTS_SETTING_KEY, { grants })
+    })
+  }
+
   private async read(store: Store): Promise<z.infer<typeof GrantsSchema>> {
     const stored = await store.getSetting(MOYAI_PLUGIN_GRANTS_SETTING_KEY)
     return stored ? GrantsSchema.parse(stored.value) : { grants: {} }

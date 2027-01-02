@@ -84,6 +84,8 @@ export function registerPluginRoutes(
   app.delete<{ Params: { id: string } }>("/api/admin/plugins/:id", async (request, reply) => {
     const auth = requireAdmin(getRequestUser(request, config))
     if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
+    // The approval goes first: if the removal then fails, the plugin is left with less, never with a stale approval.
+    await grants?.forget(request.params.id)
     const removed = await plugins.remove(request.params.id)
     if (removed) {
       logChange("Moyai plugin removed", auth.id, removed)
