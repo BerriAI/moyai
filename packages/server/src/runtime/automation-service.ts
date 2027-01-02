@@ -30,6 +30,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
   conditionScript: true,
   harnessId: true,
   modelId: true,
+  reasoningEffort: true,
   blueprintId: true,
   maxConcurrency: true,
   enabled: true,
@@ -47,10 +48,10 @@ const EditableAutomationSchema = AutomationSchema.pick({
 // Everything that decides what a run reads, executes or reaches. The name,
 // schedule, concurrency and pause switch only decide when the same work happens.
 function runContent(auto: Automation) {
-  const { prompt, conditionScript, botId, triggerType, webhookProvider, triggerFilter, harnessId, modelId, blueprintId } = auto
+  const { prompt, conditionScript, botId, triggerType, webhookProvider, triggerFilter, harnessId, modelId, reasoningEffort, blueprintId } = auto
   return {
     prompt: prompt.trim(), conditionScript: conditionScript?.trim() || null,
-    botId, triggerType, webhookProvider, triggerFilter, harnessId, modelId, blueprintId,
+    botId, triggerType, webhookProvider, triggerFilter, harnessId, modelId, reasoningEffort, blueprintId,
   }
 }
 
@@ -65,6 +66,7 @@ export type CreateAutomationInput = {
   webhookProvider?: "slack" | "webhook" | "github" | null
   harnessId?: string
   modelId?: string | null
+  reasoningEffort?: Automation["reasoningEffort"]
   blueprintId?: string
   maxConcurrency?: number
   enabled?: boolean
@@ -276,6 +278,7 @@ export class AutomationService {
       conditionScript: normalizedCondition(body.conditionScript),
       harnessId: body.harnessId ?? fallbackHarness,
       modelId: body.modelId ?? null,
+      reasoningEffort: body.reasoningEffort ?? null,
       blueprintId: body.blueprintId ?? defaults?.blueprintId ?? "portable-default",
       maxConcurrency: body.maxConcurrency ?? 1,
       enabled: body.enabled ?? true,
@@ -358,7 +361,7 @@ export class AutomationService {
     const bot = others && !takeOver && merged.botId === current.botId && current.botId ? await botStore(this.store).getBot(current.botId) : null
     const lends = bot?.ownerId === current.ownerId && BotPolicy.lends(bot)
     // The bot brings its own, and these would apply again if its owner stopped using it.
-    if (lends) Object.assign(merged, { harnessId: current.harnessId, modelId: current.modelId, blueprintId: current.blueprintId })
+    if (lends) Object.assign(merged, { harnessId: current.harnessId, modelId: current.modelId, reasoningEffort: current.reasoningEffort, blueprintId: current.blueprintId })
     const changed = !isDeepStrictEqual(runContent(current), runContent(merged))
     const lent = lends && changed
     // Otherwise runs hold ownerId's secrets, GitHub and Slack. Whoever decides what a run
