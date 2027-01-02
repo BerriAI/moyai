@@ -393,7 +393,7 @@ describe("built-in harness launch", () => {
           settings: { baseURL: "${OPENAI_BASE_URL}", apiKey: "{env:OPENAI_API_KEY}" },
           models: { "openai/gpt-5.1": { name: "openai/gpt-5.1" } },
         } },
-        model: "moyai/openai/gpt-5.1",
+        model: "moyai/openai/gpt-5.1", websearch: false,
         policies: [
           { action: "provider.use", resource: "*", effect: "deny" },
           { action: "provider.use", resource: "moyai", effect: "allow" },

@@ -1195,6 +1195,7 @@ describe("ACP process reuse", () => {
     assert.equal(config.model, "moyai/openai/gpt-5.1")
     assert.deepEqual(config.autoupdate, false)
     assert.deepEqual(config.share, "disabled")
+    assert.equal(config.websearch, false)
     assert.deepEqual(Object.keys(config.providers), ["moyai"])
     assert.deepEqual(config.providers.moyai.settings, { baseURL: "${OPENAI_BASE_URL}", apiKey: "{env:OPENAI_API_KEY}" })
     assert.deepEqual(Object.keys(config.providers.moyai.models), ["openai/gpt-5.1"])

@@ -143,6 +143,9 @@ function openCodeConfig(model: string, ask: boolean, supplied?: string) {
       },
     },
     model: openCodeModelId(model),
+    // OpenCode lists websearch whenever a search provider exists, but a call needs one chosen in
+    // its TUI. A headless session has no chooser, so every call fails: leave the tool out.
+    websearch: false,
     policies: [
       { action: "provider.use", resource: "*", effect: "deny" },
       { action: "provider.use", resource: OPENCODE_PROVIDER, effect: "allow" },
