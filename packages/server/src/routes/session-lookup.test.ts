@@ -187,6 +187,19 @@ describe("session lookup MCP", () => {
       ["user", "Try again"],
       ["error", "Credit balance is too low"],
     ])
+    // A default page clips a long reply; asking for that one message returns it whole.
+    const report = "status ".repeat(400) + "PR opened: the conclusion"
+    await store.appendEvent(other.id, null, "assistant_message", { text: report })
+    const clipped = JSON.parse((await call("run-mine", undefined, "read_session", { sessionId: other.id })).result!.content[0].text)
+      .messages.at(-1) as { seq: number; text: string }
+    assert.equal(clipped.text.length, 2000)
+    assert.match(clipped.text, /… \[truncated\]$/)
+    const whole = JSON.parse((await call("run-mine", undefined, "read_session", { sessionId: other.id, limit: 1, beforeSeq: clipped.seq + 1 })).result!.content[0].text)
+    assert.deepEqual(whole.messages.map((m: { text: string }) => m.text), [report])
+    // The page as a whole still stays inside the transcript budget.
+    await store.appendEvent(other.id, null, "assistant_message", { text: "x".repeat(30_000) })
+    const capped = JSON.parse((await call("run-mine", undefined, "read_session", { sessionId: other.id, limit: 1 })).result!.content[0].text)
+    assert.equal(capped.messages[0].text.length, 24_000)
 
     // Another user's session reads as missing, exactly like a nonexistent one.
     for (const sessionId of [foreign.id, secret.id, "sess-missing"]) {

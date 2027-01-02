@@ -82,7 +82,7 @@ export function registerSessionLookupTools(
   })
 
   server.registerTool("read_session", {
-    description: "Read one of the current requester's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq to page back through older messages. A user message with automatic: true is a scheduled wake or delegated result the platform queued, not something the person typed then; in Slack sessions its text repeats their earlier request. A message with role error is a turn that failed, with the failure shown in place of a reply. " + terminalSessionLookupInstruction,
+    description: "Read one of the current requester's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq to page back through older messages. A user message with automatic: true is a scheduled wake or delegated result the platform queued, not something the person typed then; in Slack sessions its text repeats their earlier request. A message with role error is a turn that failed, with the failure shown in place of a reply. A long message ends in \"… [truncated]\": a smaller limit raises the cut, and limit 1 with beforeSeq set to that message's seq + 1 returns up to 24,000 characters of it. " + terminalSessionLookupInstruction,
     inputSchema: {
       sessionId: z.string().trim().min(1),
       limit: z.number().int().min(1).max(200).optional(),
@@ -95,13 +95,15 @@ export function registerSessionLookupTools(
       if (!target) {
         return terminalSessionLookup()
       }
+      // A small page spends the transcript budget on fewer messages, so a turn's closing report can be read whole.
+      const messageChars = Math.max(MESSAGE_CHARS, Math.floor(TRANSCRIPT_BUDGET_CHARS / limit))
       // One extra row and character tell us if there is another page or a truncated message.
-      const page = await store.conversationPage(target.id, beforeSeq, limit + 1, MESSAGE_CHARS + 1)
+      const page = await store.conversationPage(target.id, beforeSeq, limit + 1, messageChars + 1)
       const messages = []
       let budget = TRANSCRIPT_BUDGET_CHARS
       for (const event of page) {
         if (messages.length >= limit || budget <= 0) break
-        const text = clip(event.text, Math.min(MESSAGE_CHARS, budget))
+        const text = clip(event.text, Math.min(messageChars, budget))
         budget -= text.length
         messages.push({ ...event, text })
       }
