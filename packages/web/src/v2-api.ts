@@ -71,6 +71,7 @@ import type {
   SessionWorkspaceListing,
   SessionEvent,
   SessionNotifications,
+  AskedPerson,
   PersonMention,
   SlackProfileLinkPreview,
   SlackSync,
@@ -460,7 +461,7 @@ export const api = {
   // A conversation opens on its latest events, enough to fill a few screens. `eventsAfter` is the cursor they
   // start after: above 0 there is earlier history, which getSessionHistory reads a page at a time.
   getSession: (id: string, metadataOnly = false, signal?: AbortSignal) =>
-    req<{ session: Session; events: SessionEvent[]; eventsAfter?: number; runs: Run[]; approvals: Approval[] }>(
+    req<{ session: Session; events: SessionEvent[]; eventsAfter?: number; runs: Run[]; approvals: Approval[]; asks?: AskedPerson[] }>(
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : `?tail=${LATEST_EVENTS}`}`, { signal },
     ),
   getSessionHistory: (id: string, before: number, limit: number, signal?: AbortSignal) =>
@@ -544,6 +545,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content, people, operationKey }),
     }),
+  /** Takes back one person's invitation to a session. Answers with who is still asked in. */
+  removeAsk: (sessionId: string, userId: string) =>
+    req<{ asks: AskedPerson[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/asks/${encodeURIComponent(userId)}`, { method: "DELETE" }),
   /** The signed-in person's Notifications tab: who asked them into a session, and who replied to what they asked. */
   notifications: (signal?: AbortSignal) => req<SessionNotifications>("/api/notifications", { signal }),
   /** Marks these lines read, or every line when none are named, for `reader` alone. Answers with the list as it is now. */

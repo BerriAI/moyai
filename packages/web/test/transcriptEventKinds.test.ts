@@ -239,7 +239,7 @@ test("a message to teammates is drawn under its writer's name, with who it asked
   const long = "Bartholomew Featherstonehaugh-Cholmondeley"
   const written = event("comment", {
     text: `@${long} and @Moe can you check the retry path?`, author: { id: "user-1", name: "Ishaan Jaffer" },
-    people: [{ id: "u2", name: long, start: 0 }, { id: "u3", name: "Moe", start: long.length + 6 }],
+    people: [{ userId: "u2", name: long, start: 0 }, { userId: "u3", name: "Moe", start: long.length + 6 }],
   }, 3, null)
   const body = draw([written])
   const comment = one(body, "article.comment-message")
@@ -256,7 +256,7 @@ test("a message to teammates is drawn under its writer's name, with who it asked
   none(body, ".working")
 
   // A name that no longer sits where the comment says is left as plain words.
-  const moved = draw([event("comment", { text: "hello @Moe", author: { id: "u1", name: "Ada" }, people: [{ id: "u3", name: "Moe", start: 2 }] }, 1, null)])
+  const moved = draw([event("comment", { text: "hello @Moe", author: { id: "u1", name: "Ada" }, people: [{ userId: "u3", name: "Moe", start: 2 }] }, 1, null)])
   none(moved, ".inline-mention")
   assert.equal(words(one(moved, "article.comment-message small")), "Asked Moe")
   // A comment without its words draws nothing.
@@ -264,10 +264,38 @@ test("a message to teammates is drawn under its writer's name, with who it asked
 })
 
 test("a message to teammates written while the agent works does not stand in for the agent's latest step", () => {
-  const written = event("comment", { text: "@Moe look", author: { id: "user-1", name: "Ishaan" }, people: [{ id: "u3", name: "Moe", start: 0 }] }, 3, null)
+  const written = event("comment", { text: "@Moe look", author: { id: "user-1", name: "Ishaan" }, people: [{ userId: "u3", name: "Moe", start: 0 }] }, 3, null)
   const stepping = draw([started(1), event("tool_call", { callId: "c1", name: "Read" }, 2), written], { running: true, activeRunId: "run-1" })
   one(stepping, ".session-activity")
   none(stepping, ".working")
+})
+
+test("the comment that last asked someone says whether they answered, and only the owner can take the invitation back", () => {
+  const people = [{ userId: "u2", name: "Tin", start: 0 }, { userId: "u3", name: "Moe", start: 9 }]
+  const first = event("comment", { text: "@Tin and @Moe look", author: { id: "user-1", name: "Ishaan" }, people }, 1, null)
+  const again = event("comment", { text: "@Tin once more", author: { id: "user-1", name: "Ishaan" }, people: [people[0]] }, 2, null)
+  const reply = event("comment", { text: "Looks right.", author: { id: "u3", name: "Moe" } }, 3, null)
+  const asks = [{ userId: "u2", name: "Tin", answered: false }, { userId: "u3", name: "Moe", answered: true }]
+  const body = draw([first, again, reply], { asks, onRemoveAsk: async () => {}, openOn: { seq: reply.seq } })
+  const [one_, two, three] = [...body.querySelectorAll("article.comment-message")]
+  // Moe was last asked by the first comment and Tin by the second, so each is said once.
+  assert.deepEqual([...one_.querySelectorAll(".comment-asks li > span")].map(words), ["Moe answered"])
+  assert.deepEqual([...two.querySelectorAll(".comment-asks li > span")].map(words), ["Tin has not answered"])
+  assert.equal(one(two, ".comment-asks button").getAttribute("aria-label"), "Remove Tin from this session")
+  none(three, ".comment-asks")
+  // The comment a notification opened on is the one marked, and each can be found by its place in the conversation.
+  assert.equal(three.id, `comment-${reply.seq}`)
+  assert.equal(three.hasAttribute("data-opened"), true)
+  assert.equal(one_.hasAttribute("data-opened"), false)
+
+  // Someone asked in reads the same words and has nothing to take back.
+  const theirs = draw([first, again, reply], { asks, session: { ...session, sharedBy: "Ishaan", askedIn: true } })
+  assert.equal(theirs.querySelectorAll(".comment-asks li").length, 2)
+  none(theirs, ".comment-asks button")
+  // Once the owner has taken an invitation back, the comment only names who it asked.
+  const removed = draw([first], { asks: [] })
+  assert.equal(words(one(removed, "article.comment-message small")), "Asked Tin and Moe")
+  none(removed, ".comment-asks")
 })
 
 test("something said while the agent works does not stand in for the agent's latest step", () => {
@@ -840,4 +868,55 @@ test("the first paint holds the latest three rows of a long conversation", () =>
 
 test("every session event kind has its rendering pinned here", () => {
   assert.deepEqual(SessionEventKindSchema.options.filter(kind => !pinned.has(kind)), [])
+})
+
+test("a visit that came for one comment rests on it once it is drawn, and Remove takes that person's invitation back", async t => {
+  const { window } = new JSDOM("<main></main>", { url: "https://moyai.example/" })
+  const globals = globalThis as Record<string, unknown>
+  class Observer { observe() {} disconnect() {} }
+  const stubs = { window, document: window.document, location: window.location, IS_REACT_ACT_ENVIRONMENT: true, ResizeObserver: Observer, IntersectionObserver: Observer }
+  const previous = Object.keys(stubs).map(name => [name, Object.getOwnPropertyDescriptor(globals, name)] as const)
+  Object.assign(globals, stubs)
+  const container = window.document.querySelector("main")!
+  const root = createRoot(container)
+  t.after(async () => {
+    await act(() => root.unmount())
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globals, name, descriptor)
+      else delete globals[name]
+    }
+    window.close()
+  })
+  const scrolled: string[] = []
+  window.HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) { scrolled.push(this.id) }
+  // The page has no layout here, so the comment is said to sit above what is in view.
+  const measure = window.HTMLElement.prototype.getBoundingClientRect
+  window.HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+    return this.id.startsWith("comment-") ? { ...measure.call(this), top: -200, bottom: -100 } as DOMRect : measure.call(this)
+  }
+
+  const people = [{ userId: "u2", name: "Tin", start: 0 }]
+  const asking = event("comment", { text: "@Tin look", author: { id: "user-1", name: "Ishaan" }, people }, 1, null)
+  const later = [ask("one", 2, "run-a"), ask("two", 3, "run-b"), ask("three", 4, "run-c"), ask("four", 5, "run-d")]
+  const removed: string[] = []
+  const show = (events: SessionEvent[], options: Options = {}) => act(async () => root.render(createElement(Transcript, {
+    session, sessions: [session], timeline: createSessionTimeline(events).snapshot(), approvals: [], harnesses,
+    running: false, onSelectSession() {}, async onDecideApproval() {}, onOpenTab() {}, onOpenArtifact() {},
+    asks: [{ userId: "u2", name: "Tin", answered: false }], onRemoveAsk: async id => void removed.push(id), ...options,
+  })))
+
+  // The comment is in history that has not been read yet. Nothing moves until it is there.
+  await show(later, { openOn: { seq: asking.seq } })
+  assert.deepEqual(scrolled, [])
+  await show([asking, ...later], { openOn: { seq: asking.seq } })
+  const comment = one(container, `#comment-${asking.seq}`) as HTMLElement
+  assert.deepEqual(scrolled, [comment.id])
+  assert.equal(window.document.activeElement, comment)
+  assert.equal(comment.hasAttribute("data-opened"), true)
+  // It is put there once. A later draw leaves the reader where they are.
+  await show([asking, ...later, ask("five", 6, "run-e")], { openOn: { seq: asking.seq } })
+  assert.deepEqual(scrolled, [comment.id])
+
+  await act(async () => (one(container, ".comment-asks button") as HTMLButtonElement).click())
+  assert.deepEqual(removed, ["u2"])
 })

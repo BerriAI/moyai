@@ -1,5 +1,5 @@
 import type { ComponentType, ReactNode } from "react"
-import type { Bot, ComputerMedia, Session } from "@moyai/shared"
+import type { AskedPerson, Bot, ComputerMedia, Session } from "@moyai/shared"
 import { createSlot } from "../slots"
 import type { ArtifactCache } from "./Artifacts"
 import type { ArtifactTab } from "./artifactTabs"
@@ -29,6 +29,12 @@ export interface TranscriptView {
   onOpenArtifact: (id: string) => void
   onSelectSession: (id: string) => void
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
+  /** The people asked into the session, by id, each with the comment that last asked them. */
+  asks: Map<string, AskedPerson & { seq?: number }>
+  /** The comment this visit opened on. */
+  openedSeq?: number
+  /** Takes one person's invitation back. Given to the session's owner. */
+  onRemoveAsk?: (userId: string) => Promise<void>
 }
 
 export interface EventProps<Row extends TranscriptRow = TranscriptRow> {

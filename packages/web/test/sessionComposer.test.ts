@@ -5331,4 +5331,8 @@ test("someone asked into a session sees its conversation, without the Slack mark
   assert.equal(v.container.querySelector('.session-heading [aria-label="Slack"]'), null)
   assert.equal(v.container.querySelector(".session-details"), null)
   assert.match(v.container.querySelector(".session-heading")!.textContent!, /Tin Nguyen/)
+  // What they write goes to the person who asked them, and the page says so.
+  assert.equal(v.form().querySelector("textarea")?.placeholder, "Reply to Tin Nguyen…")
+  assert.equal(v.form().querySelector("textarea")?.getAttribute("aria-label"), "Reply")
+  assert.match(v.container.querySelector(".composer-wrap")!.textContent!, /Your reply goes to Tin Nguyen\. Moyai does not act on it\./)
 })

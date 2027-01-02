@@ -3,7 +3,7 @@ import { useLocation } from "react-router"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Mic, Slack, Square, SquarePen, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
-import type { Approval, HarnessEntry, Mention, PersonMention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
+import type { Approval, AskedPerson, HarnessEntry, Mention, PersonMention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ArtifactViewer } from "./Artifacts"
 import { ComputerPanel } from "./ComputerPanel"
@@ -167,6 +167,12 @@ interface SessionViewProps {
   onReconnectStream?: () => void
   onSelectSession: (id: string, approvalId?: string) => void
   initialApprovalId?: string
+  /** The comment a notification was about. The conversation opens on it. */
+  openOn?: { seq: number }
+  /** Who was asked into this session and who has answered. */
+  asks?: AskedPerson[]
+  /** Takes one person's invitation back. Given to the session's owner. */
+  onRemoveAsk?: (userId: string) => Promise<void>
   onViewBots: () => void
   onOpenAutomations?: () => void
   /** Opens the phone menu at a group of the session list. */
@@ -273,7 +279,7 @@ export function SessionView({
   streamState = "open",
   onReconnectStream,
   onSelectSession,
-  initialApprovalId,
+  initialApprovalId, openOn, asks, onRemoveAsk,
   onViewBots, onOpenAutomations, onOpenMenu,
   onOpenOutcome,
   pendingSkill,
@@ -611,9 +617,11 @@ export function SessionView({
     if (call?.on) dictation.cancel()
   }, [call?.on])
 
-  const label = session ? "Follow-up message" : "Message"
+  const label = session?.askedIn ? "Reply" : session ? "Follow-up message" : "Message"
   const placeholder = !session ? "Describe a task or ask a question…"
-    : session.isBotChat ? `Message ${session.title}…` : "Send a follow-up message…"
+    : session.isBotChat ? `Message ${session.title}…`
+    // Someone asked in writes to the person who asked them. The agent does not read it.
+    : session.askedIn && session.sharedBy ? `Reply to ${session.sharedBy}…` : "Send a follow-up message…"
   // Standing in for the mention editor, the box takes the editor's height, so nothing moves when the editor arrives.
   // It waits while a chosen skill does, since the words would be sent without the skill.
   const plain = (
@@ -656,6 +664,7 @@ export function SessionView({
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}
+    {session?.askedIn && <p className="composer-hint">Your reply goes to {session.sharedBy}. Moyai does not act on it.</p>}
     {chatDestination && <p className="composer-hint">Your new messages here{(slackDestination ? slackReplies : sharedInTeams) ? " and Moyai’s replies" : ""} also appear in {chatDestination}.</p>}
     {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
     {dictation.error && <ErrorNotice>{dictation.error}</ErrorNotice>}
@@ -882,7 +891,8 @@ export function SessionView({
                 onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow}
                 onOpenTab={selectTab} openArtifact={artifact}
                 onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} bot={botChat.bot} yoloAllowed={yoloAllowed}
-                onDrawn={onTranscriptDrawn && (() => onTranscriptDrawn(session.id))} />}
+                onDrawn={onTranscriptDrawn && (() => onTranscriptDrawn(session.id))}
+                asks={asks} onRemoveAsk={onRemoveAsk} openOn={openOn} />}
           <div className="composer-wrap">
             {backlogDraft && <section className="backlog-draft" aria-label="Saved draft">
               <div className="backlog-draft-header">
