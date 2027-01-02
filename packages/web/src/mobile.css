@@ -190,11 +190,14 @@
     .automation-title b { font-size: 16px; }
     .automation-when, .automation-last, .automation-last .run-state { font-size: 14px; }
     .automation-list small, .automation-facts dt, .automation-runs time { font-size: 13px; }
-    .knowledge-toolbar nav button { min-width: 44px; padding: var(--ui-space-5) 0; font-size: var(--ui-text-md); }
-    /* All starts on the page's edge with the rest, so its 44px target reaches into the gutter, which the row keeps unclipped. */
-    .knowledge-toolbar nav { gap: var(--ui-space-5); margin-left: calc(var(--ui-space-8) * -1); padding-left: var(--ui-space-8); }
-    .knowledge-toolbar nav button:first-child { min-width: 0; }
-    .knowledge-toolbar nav button:first-child::before { content: ""; position: absolute; inset: 0 auto 0 calc(var(--ui-space-7) * -1); width: 44px; }
+    .knowledge-toolbar nav button { padding: var(--ui-space-5) 0; font-size: var(--ui-text-md); }
+    /* A tab is as wide as its word, so words and underlines stay evenly spaced. A short word's 44px target reaches past it. */
+    .knowledge-toolbar nav { gap: var(--ui-space-6); margin-left: calc(var(--ui-space-8) * -1); padding-left: var(--ui-space-8); }
+    .knowledge-toolbar nav button::before { content: ""; position: absolute; inset: 0 auto 0 50%; width: max(100%, 44px); transform: translateX(-50%); }
+    /* All starts on the page's edge, so its target reaches into the gutter, which the row keeps unclipped. */
+    .knowledge-toolbar nav button:first-child::before { left: calc(var(--ui-space-7) * -1); width: 44px; transform: none; }
+    /* The last one ends on the page's other edge, where the row would clip it, so its target grows inward. */
+    .knowledge-toolbar nav button:last-child:not(:first-child)::before { left: auto; right: 0; transform: none; }
     .knowledge-row [data-slot=button] { width: 44px; height: 44px; }
     /* Stacked, the pencil sits in the entry's top corner with its icon on the page's edge. */
     .knowledge-choices.knowledge-always .knowledge-row [data-slot=button] { margin: calc(var(--ui-space-4) * -1) calc(var(--ui-space-5) * -1) 0 0; }
