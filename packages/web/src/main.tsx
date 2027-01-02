@@ -1,8 +1,8 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
-import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, gatewayUsageUrl, modelAvailableForHarness, resolveSessionPreference } from "@moyai/shared"
-import type { Approval, GatewaySettingsView, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef, TalkTurn } from "@moyai/shared"
+import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, MediaCheeredSchema, feedbackCommand, gatewayUsageUrl, modelAvailableForHarness, resolveSessionPreference } from "@moyai/shared"
+import type { Approval, GatewaySettingsView, HarnessEntry, MediaCheer, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef, TalkTurn } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./desktop.css"
@@ -10,6 +10,7 @@ import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
 import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
+import { heardCheer, shownCheers, type HeardCheers } from "./components/mediaCheers"
 import { SlackNames } from "./components/slackNames"
 import { DesktopSignIn } from "./components/DesktopSignIn"
 import { McpConsentPage } from "./components/McpConsent"
@@ -275,6 +276,18 @@ function App({ account, onAccountChange }: {
   const runsRef = React.useRef(runs)
   runsRef.current = runs
   const [approvals, setApprovals] = React.useState<Approval[]>([])
+  // Cheers heard on the open session's stream, or answered to this page's own cheer, since the session was read.
+  const [heardCheers, setHeardCheers] = React.useState<{ sessionId: string | null; heard: HeardCheers }>({ sessionId: null, heard: {} })
+  const hearCheer = React.useCallback((sessionId: string, name: string, seq: number, cheers: MediaCheer[]) =>
+    // An answer or event for a session that is no longer the open one is dropped: that session is read again when opened.
+    activeSessionIdRef.current === sessionId && setHeardCheers(current => {
+      const heard = current.sessionId === sessionId ? current.heard : {}
+      const next = heardCheer(heard, name, seq, cheers)
+      return next === current.heard ? current : { sessionId, heard: next }
+    }), [])
+  const cheers = React.useMemo(() => activeSession
+    ? shownCheers(activeSession, heardCheers.sessionId === activeSession.id ? heardCheers.heard : {}) : undefined,
+  [activeSession, heardCheers])
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
   // Requests for earlier history that wait until the session's loaded conversation is drawn.
@@ -814,6 +827,11 @@ function App({ account, onAccountChange }: {
       onHistory: (next) => React.startTransition(() => setTimeline(next)),
       onEvent: (evt) => {
         changed(evt)
+        if (evt.kind === "media_cheered") {
+          const cheered = MediaCheeredSchema.safeParse(evt.payload)
+          if (cheered.success) hearCheer(evt.sessionId, cheered.data.name, evt.seq, cheered.data.cheers)
+          return
+        }
         if ((evt.kind === "approval_decision" || evt.kind === "approval_expired") && typeof evt.payload.approvalId === "string") {
           dismissApproval(evt.payload.approvalId)
         }
@@ -1427,6 +1445,13 @@ function App({ account, onAccountChange }: {
             }}
             onSwitchHarness={async (harnessId) => {
               await switchSessionHarness(harnessId)
+            }}
+            cheers={cheers}
+            onCheer={async (name, cheered) => {
+              if (!activeSession) return
+              const { id } = activeSession
+              const answer = await api.cheerMedia(id, name, cheered)
+              hearCheer(id, name, answer.seq, answer.cheers)
             }}
             onDecideApproval={async (approvalId, approved, always) => {
               await api.decideApproval(approvalId, approved, always)

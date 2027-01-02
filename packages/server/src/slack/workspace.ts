@@ -505,6 +505,12 @@ export class SlackWorkspace extends AgentChatSurface {
     })
   }
 
+  /** Whether anyone besides its owner may open this session: it sits in a channel thread the owner shares. */
+  async sharedWithOthers(session: Pick<Session, "id" | "userId" | "teamId">) {
+    const thread = await this.threadFor(session)
+    return Boolean(thread && await this.steering.sharedWithOthers(thread, session))
+  }
+
   private async findParticipant(
     viewer: Pick<AuthUser, "id" | "teamId">, session: Pick<Session, "id" | "userId" | "teamId">, options?: { fresh?: boolean },
   ) {

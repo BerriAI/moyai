@@ -63,6 +63,7 @@ import { selectedSkills } from "../gateway/skills.js"
 import { gatewayDefaultModel, localHarnessModel, usesExistingHarness } from "../local-harnesses.js"
 import { ephemeralStorageRequestExceedsLimit, memoryRequestExceedsLimit, type AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
+import { hasBlockingEventsSince, onlyCheersSince } from "./event-cursor.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getMoyaiMetrics, getServiceVersion, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
@@ -1047,6 +1048,11 @@ export class SessionOrchestrator {
     const evt = await this.store.appendEvent(sessionId, runId, kind, payload)
     this.bus.emit(`session:${sessionId}`, evt)
     return evt
+  }
+
+  /** Tells the pages that have this session open about events a store transaction appended and has now committed. */
+  announceEvents(sessionId: string) {
+    this.bus.emit(`session:${sessionId}`)
   }
 
   async publishWorkspaceItem(run: Run, kind: "artifact_published" | "preview_published" | "shared_file", payload: Record<string, unknown>) {
@@ -4329,7 +4335,7 @@ export class SessionOrchestrator {
       await this.store.withSession(source.id, async (store, current) => {
         const bot = await authorize(store, current)
         if (current.status !== source.status || current.harnessId !== source.harnessId || current.blueprintId !== source.blueprintId ||
-            current.latestEventSeq !== source.latestEventSeq || current.writerEpoch !== source.writerEpoch ||
+            await onlyCheersSince(store, source.id, source.latestEventSeq, current.latestEventSeq) === false || current.writerEpoch !== source.writerEpoch ||
             current.sandboxId !== source.sandboxId || current.latestCheckpointKey !== source.latestCheckpointKey ||
             current.modelId !== source.modelId || current.botChatModelOverride !== source.botChatModelOverride ||
             await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
@@ -4733,22 +4739,6 @@ export class SessionOrchestrator {
 /** Names the adapter when a run failed because the runner's ACP adapter did not finish setup in time. */
 export function acpSetupTimeoutAdapter(error: string | null | undefined): string | undefined {
   return error ? /ACP adapter '([^']+)' timed out during setup/.exec(error)?.[1] : undefined
-}
-
-async function hasBlockingEventsSince(
-  store: Store,
-  sessionId: string,
-  sinceSeq: number,
-  currentSeq: number,
-  allowFollowupTaskResult = false,
-): Promise<boolean> {
-  if (currentSeq === sinceSeq) return false
-  if (currentSeq < sinceSeq) return true
-  const events = await store.listEvents(sessionId, sinceSeq)
-  return events.some(event =>
-    event.kind !== "sandbox_checkpoint_failed" &&
-    (!allowFollowupTaskResult || event.kind !== "task_result" || !event.payload.followup),
-  )
 }
 
 /**

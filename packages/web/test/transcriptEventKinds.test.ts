@@ -540,6 +540,44 @@ test("a generated image is drawn inline from the session's images with a downloa
   assert.equal(draw([event("generated_image", { name: "../secret.png" })]).textContent, "")
 })
 
+kinds("media_cheered")
+test("a cheer draws no row of its own: it shows on the picture, only in a session that has cheering", () => {
+  const name = `image-${"a".repeat(36)}.png`
+  const shown = event("generated_image", { name })
+  const cheered = event("media_cheered", { name, cheers: [{ userId: "tin", name: "Tin Nguyen" }] }, 1, null)
+  // The event alone changes nothing on the page, and a session without cheering draws no control.
+  const plain = draw([shown, cheered])
+  assert.equal(plain.querySelectorAll(".transcript-row, figure").length, draw([shown]).querySelectorAll(".transcript-row, figure").length)
+  none(plain, ".media-cheer")
+  none(plain, ".media-cheers")
+  none(draw([shown], { cheers: {}, reader: "user-1" }), ".media-cheer")
+
+  const onCheer = async () => {}
+  const empty = one(draw([shown], { cheers: {}, reader: "user-1", onCheer }), "figure.generated-image")
+  const rest = one(empty, "button.media-cheer")
+  assert.equal(words(rest), "Cheer")
+  assert.equal(rest.getAttribute("aria-pressed"), "false")
+  none(empty, ".media-cheers")
+  assert.equal(words(one(empty, "[role=status]")), "")
+  assert.equal(words(one(empty, "a[download]")), "Download")
+
+  const people = ["Tin Nguyen", "Ana Ruiz", "Bartholomew Featherstonehaugh-Cholmondeley", "Li Wei", "Sam Oduya"].map((person, at) => ({ userId: `user-${at}`, name: person }))
+  const one_ = one(draw([shown], { cheers: { [name]: people.slice(0, 1) }, reader: "user-1", onCheer }), "figure.generated-image")
+  assert.equal(words(one(one_, ".media-cheers")), "TNTin cheered")
+  assert.equal(one(one_, "button.media-cheer").getAttribute("aria-pressed"), "false")
+  const many = one(draw([shown], { cheers: { [name]: people }, reader: "user-1", onCheer }), "figure.generated-image")
+  const line = one(many, ".media-cheers")
+  assert.equal(line.querySelectorAll(".initials").length, 3)
+  assert.equal(words(line), "TNARBFTin, You, Bartholomew +2 cheered")
+  assert.equal(line.getAttribute("title"), "Tin Nguyen, You, Bartholomew Featherstonehaugh-Cholmondeley, Li Wei and Sam Oduya cheered")
+  const mine = one(many, "button.media-cheer")
+  assert.equal(mine.getAttribute("aria-pressed"), "true")
+  assert.equal(words(mine), "Cheered")
+
+  // A picture copied from another session is not cheered from here.
+  none(draw([event("generated_image", { name, sourceSession: "origin" })], { cheers: { [name]: people }, reader: "user-1", onCheer }), ".media-cheer, .media-cheers")
+})
+
 kinds("shared_file")
 test("a shared file is drawn as an image or a video player with its caption, once however often it was sent", () => {
   const file = (name: string, kind: "image" | "video", mimeType: string, filename: string, text?: string) =>

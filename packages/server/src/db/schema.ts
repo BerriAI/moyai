@@ -396,6 +396,14 @@ UPDATE sessions SET incognito = TRUE, pinned = pinned OR id LIKE 'sess-dot-%' WH
   payload JSONB NOT NULL
 )`,
 `CREATE INDEX IF NOT EXISTS session_goals_state ON session_goals(state)`,
+`CREATE TABLE IF NOT EXISTS session_cheers (
+  seq BIGSERIAL,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  user_name TEXT NOT NULL,
+  PRIMARY KEY (session_id, name, user_id)
+)`,
 `CREATE TABLE IF NOT EXISTS session_attachments (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   reference TEXT NOT NULL,

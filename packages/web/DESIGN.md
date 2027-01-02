@@ -95,6 +95,8 @@ The composer microphone is dictation, not a call. While it records, the composer
 
 Speech gets one large element, plenty of space and slow motion, and otherwise uses the same tokens, sizes and controls as the rest of the interface.
 
+A picture or video shown in chat has one action line under it: Download, and Cheer where someone besides the owner can open the session. Cheer is a quiet text toggle with `aria-pressed`, on `--ui-selection` once given, and the same control takes the cheer back. Who cheered is one muted line under the actions: up to three small initials and first names, then "+N". It shows no count of its own, and a session only its owner can open shows none of this.
+
 Use `/` for Skills and `@` for connectors. Opening a picker leaves the draft alone. Sending a message is always explicit, including after sign-in.
 
 ## Review a change

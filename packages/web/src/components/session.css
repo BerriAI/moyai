@@ -130,6 +130,31 @@ button.task-notice:hover { color: var(--ui-foreground); }
   margin: 6px 0 0 -8px; color: var(--ui-muted); font-size: 13px; border-radius: 7px;
 }
 .copy-response:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
+/* A figure's actions: Download, and a cheer where other people can open the session. */
+.media-actions { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--ui-space-2); }
+.media-actions > .media-cheer { margin-left: 0; }
+.media-actions > .media-cheer-failed { flex-basis: 100%; }
+.media-cheer { transition: background-color var(--ui-duration-fast) var(--ui-ease-out), color var(--ui-duration-fast) var(--ui-ease-out); }
+/* A finger gets the shared press tint from press.ts. A mouse press is styled here. */
+@media (hover: hover) and (pointer: fine) {
+  .media-cheer:active { background: var(--ui-selection); color: var(--ui-foreground); }
+}
+.media-cheer[aria-pressed="true"] { background: var(--ui-selection); color: var(--ui-foreground); }
+.media-cheer[aria-pressed="true"]:hover { background: var(--ui-hover); }
+.media-cheer[aria-disabled="true"]:is(*, :hover, :active) { background: var(--ui-secondary); color: var(--ui-muted); cursor: default; }
+.media-cheer-failed { margin-top: var(--ui-space-3); color: var(--ui-danger); font-size: var(--ui-text-sm); }
+.media-cheer-failed:empty { display: none; }
+.media-cheers {
+  display: flex; align-items: center; min-width: 0; margin-top: var(--ui-space-3);
+  color: var(--ui-muted); font-size: var(--ui-text-sm); line-height: var(--ui-leading-normal);
+}
+/* Long names give way, so the line always ends in what they did. */
+.media-cheers > span { flex: none; white-space: pre; }
+.media-cheers > .media-cheer-names { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.media-cheers > .media-cheer-faces { display: flex; gap: var(--ui-space-1); margin-right: var(--ui-space-3); }
+.media-cheer-faces .initials {
+  width: var(--ui-space-7); height: var(--ui-space-7); font-size: var(--ui-text-2xs); font-weight: var(--ui-weight-medium);
+}
 .assistant-message > small, .response-reasoning { display: block; }
 .response-actions { display: flex; align-items: center; gap: 4px; margin: 4px 0 -6px -8px; }
 .response-actions > .copy-response { margin: 0; justify-content: center; }

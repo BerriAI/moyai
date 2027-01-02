@@ -1,5 +1,5 @@
 import type { ComponentType, ReactNode } from "react"
-import type { Bot, ComputerMedia, Session } from "@moyai/shared"
+import type { Bot, ComputerMedia, MediaCheers, Session } from "@moyai/shared"
 import { createSlot } from "../slots"
 import type { ArtifactCache } from "./Artifacts"
 import type { ArtifactTab } from "./artifactTabs"
@@ -29,6 +29,11 @@ export interface TranscriptView {
   onOpenArtifact: (id: string) => void
   onSelectSession: (id: string) => void
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
+  /** Who cheered each picture or video of this session, by file name. Absent where the session has no cheering. */
+  cheers?: MediaCheers
+  /** The account reading the conversation. */
+  reader?: string
+  onCheer?: (name: string, cheered: boolean) => Promise<void>
 }
 
 export interface EventProps<Row extends TranscriptRow = TranscriptRow> {
