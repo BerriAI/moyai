@@ -98,18 +98,27 @@ export function createAuthenticator(config: AppConfig, accounts?: Accounts, logi
 
 /** Paths that complete sign-in or setup without an existing session. */
 const PUBLIC_POST_PATHS = new Set(["/api/auth/logout", "/api/auth/password", "/api/auth/setup"])
+/** External MCP clients authenticate with their own tokens, never the browser's cookies. */
+const MCP_CLIENT_PATHS = new Set(["/api/mcp", "/api/mcp/oauth/register", "/api/mcp/oauth/token", "/api/mcp/oauth/revoke"])
 
 export function registerProxyOriginProtection(app: FastifyInstance, config: AppConfig): void {
   if (config.authMode !== "proxy" && !isUserScopedAuth(config)) return
   const allowedOrigin = applicationOrigin(config)
   app.addHook("onRequest", async (request, reply) => {
     const origin = request.headers.origin
+    // No cookie is read on these, so another origin cannot borrow anyone's session through them.
+    if (MCP_CLIENT_PATHS.has(request.url.split("?", 1)[0])) return
     if (request.url.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method)
       && origin !== undefined && origin !== allowedOrigin) {
       return reply.status(403).send({ error: "This request must come from the Moyai application origin." })
     }
   })
 }
+
+/** Browser routes of a connector's sign-in. Both check the signed-in user themselves and answer with a page. */
+const CONNECTOR_SIGN_IN_PATHS = new Set([
+  "/api/integrations/connectors/:serverId/oauth/start", "/api/integrations/connectors/oauth/callback",
+])
 
 export function registerProxyApiAuthentication(
   app: FastifyInstance, config: AppConfig, authenticate: Authenticator, login?: SessionLogin,
@@ -135,7 +144,11 @@ export function registerProxyApiAuthentication(
     if (request.method === "POST" && path === "/api/internal/session-lookup/:runId") return
     if (request.method === "POST" && path === "/api/internal/orchestration/:runId") return
     if (path === "/api/internal/delegation/:runId") return
+    // External MCP clients sign in with OAuth: the endpoint checks its own access tokens.
+    if (MCP_CLIENT_PATHS.has(path)) return
     if (request.method === "POST" && path === "/api/internal/github/credential") return
+    // The gh CLI relay authenticates the turn's sealed run grant; its handler rejects a missing or unknown one.
+    if (path === "/api/internal/github/api/*") return
     if (request.method === "GET" && path === "/api/internal/git/:owner/:repo/info/refs") return
     if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-upload-pack") return
     if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-receive-pack") return
@@ -150,6 +163,9 @@ export function registerProxyApiAuthentication(
     const user = actingUser(request) ?? await authenticate(request)
     if (user) verifiedUsers.set(request, user)
     else {
+      // A person lands on these two in a browser window, so they render their own signed-out page. The
+      // rate limit hook that runs next counts the request, so it is not counted here as well.
+      if (request.method === "GET" && CONNECTOR_SIGN_IN_PATHS.has(path)) return
       await limitAnonymous?.(request, reply)
       if (!reply.sent) return reply.status(401).send({ error: "Not authenticated" })
     }
@@ -158,6 +174,13 @@ export function registerProxyApiAuthentication(
 
 /** Organization credentials require an identity-aware proxy, never the dev login. */
 export function validateDeploymentAuth(config: AppConfig): void {
+  if (config.localWorkspace) {
+    const loopback = new Set(["127.0.0.1", "localhost", "::1", "[::1]"])
+    if (!loopback.has(config.host) || !loopback.has(new URL(applicationOrigin(config)).hostname)
+      || !["dev", "litellm"].includes(config.authMode)) {
+      throw new Error("MOYAI_LOCAL_WORKSPACE requires a loopback host and public URL with dev or litellm authentication.")
+    }
+  }
   const githubConfigured = [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey]
     .every((value) => Boolean(value?.trim()))
   if (githubConfigured && config.authMode !== "proxy") {

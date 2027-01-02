@@ -32,7 +32,7 @@ To use one mirror, set `global.imageRegistry` to a registry host or mirror prefi
 
 For private images, set `imagePullSecrets` to a list of `{name: <secret-name>}` entries for existing registry Secrets in the Helm release namespace. The server Deployment and optional sandbox pre-pull DaemonSet use this list. For runner Pods, [set the same pull secret names in the OpenSandbox workload template](deploy.md#pull-runner-images-from-a-private-registry); OpenSandbox does not accept Kubernetes secret references in sandbox create requests.
 
-To supply the Custom ACP harness, extend the runner image with an ACP v1 stdio executable named `moyai-custom-acp` on `PATH` and point `opensandbox.sandboxImage` at that image. Selecting Custom ACP in the UI does not install a package or configure a command. Moyai launches the executable with no arguments per turn because a custom adapter may rely on turn IDs and trace context in its process environment.
+To supply the Custom ACP harness, extend the runner image with an ACP v1 stdio executable named `moyai-custom-acp` on `PATH` and point `opensandbox.sandboxImage` at that image. Selecting Custom ACP in the UI does not install a package or configure a command. Moyai launches the executable with no arguments per turn because a custom adapter may rely on turn IDs and trace context in its process environment. To register a harness from code with its own name, executable and arguments, see [Add your own harness](custom-harness.md).
 
 Set `opensandbox.readyReserve` to keep a fixed reserve of ready runners for the default blueprint (17–100). The deployment waits for the new image's reserve before routing traffic to it; budget for two reserves during a rolling upgrade. Turns over reserve capacity queue until a warm runner is available instead of cold-creating. For a 20-runner reserve and a 16-turn burst, budget for 56 sandboxes during an image rollout: 224 GiB of sandbox requests at 4 GiB each, plus existing sessions and cluster headroom. Check CPU quota and schedulable node capacity separately before enabling it.
 
@@ -83,6 +83,31 @@ opensandbox:
 ```
 
 A memory-only override keeps the default `500m` CPU request for `portable-default`.
+
+### Reserve node disk for sandboxes
+
+By default a sandbox carries no `ephemeral-storage` request or limit, so Kubernetes schedules
+sandboxes without accounting for the disk their writable layer and `emptyDir` volumes use. When
+a node then runs low on disk, the kubelet evicts sandbox Pods and the affected sessions fall back
+to their last checkpoint. To make the scheduler reserve disk per sandbox, set
+`ephemeralStorageRequest` for the blueprint in the runtime settings API
+(`PUT /api/admin/settings/runtime`):
+
+```json
+{ "blueprints": { "portable-default": { "ephemeralStorageRequest": "20Gi" } } }
+```
+
+Quantities need a unit (`512Mi`, `20Gi`). Send `null` to clear an override. Size the request to
+what a typical sandbox writes, and check it against the allocatable `ephemeral-storage` of your
+sandbox nodes: a request larger than any node can offer leaves sandboxes unschedulable, and each
+request lowers how many sandboxes fit on a node.
+
+`ephemeralStorageLimit` is optional and unset by default. It is a hard cap: the kubelet evicts
+any sandbox that writes more than the limit, and that session falls back to its last checkpoint.
+Set it only if you want a runaway sandbox evicted on its own before it puts the whole node under
+disk pressure. A request must not exceed the limit, and a limit without a request reserves the
+full limit. Both settings apply to sandboxes created after the change. Check the effective values
+with `GET /api/blueprints`.
 
 The chart's top-level `resources` sets the Moyai server size. If you use
 `opensandbox.staticEndpoints`, set resources on the runner Pods directly.
@@ -149,6 +174,8 @@ Runners upload and download workspace checkpoints with short-lived signed URLs. 
 | `s3` | Default when `MOYAI_S3_BUCKET` is set | Direct presigned S3 URLs. Bring your own bucket, region (`MOYAI_S3_REGION`) and optional endpoint (`MOYAI_S3_ENDPOINT`). No size limit from Moyai. |
 | `postgres` | Server default without a bucket; Helm default with a database and no bucket | Moyai relays signed transfers into PostgreSQL (`DATABASE_URL`). The server fails at startup if a prerequisite is missing; Helm requires `database.existingSecret` or `database.url` and `auth.mode` set to `proxy`, `litellm`, or `accounts`. |
 | `local` | Explicit server setting; Helm default with neither a bucket nor a database | Files under `MOYAI_LOCAL_CHECKPOINT_DIR` on one machine, for single-process development. The server never falls back to it. The chart rejects it with `replicaCount > 1` or when autoscaling can create more than one replica. |
+
+A session's workspace is saved about 30 seconds after a turn ends, while its sandbox keeps running, and again when the idle timeout releases the sandbox. If the sandbox is lost in between, the next turn restores the latest save. The first save is skipped when the archive takes more than 15 seconds to build or is over 64 MiB, so large workspaces are saved only on release. Work from a turn still in progress is not saved, and neither are files outside the workspace, such as `/tmp`.
 
 Files attached in web chat follow the same choice. With `s3` the server streams each file into the bucket under `uploads/` and reads and deletes it there, so its credentials need `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the bucket. Otherwise the files are kept in PostgreSQL. A file is read from where it was saved, so files already in PostgreSQL stay available after you add a bucket.
 

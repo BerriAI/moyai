@@ -15,8 +15,10 @@ import { LiteLLMGateway } from "./litellm.js"
 import { GatewayLogin, SignInRequired } from "./login.js"
 import { GatewaySettings } from "./settings.js"
 import { AccountLogin } from "../auth/account-login.js"
+import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import { Accounts, directoryId } from "../auth/accounts.js"
 import type { Store } from "../db/store.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const issuer = "https://gateway.example.test"
 const publicUrl = "https://moyai.example.test"
@@ -205,6 +207,45 @@ describe("delegated LiteLLM sign-in", () => {
     const second = await signIn()
     const me = (await server.app.inject({ url: "/api/me", cookies: second })).json().user
     assert.deepEqual([me.role, me.teamId], ["admin", "finance"])
+  })
+
+  it("automatically makes the local workspace's first gateway sign-in its admin", async t => {
+    const origin = "http://127.0.0.1:8787"
+    const local = { ...config, host: "127.0.0.1", publicUrl: origin, localWorkspace: true,
+      gatewayLoginRegistration: JSON.stringify({ issuer, gateway: issuer, callback: `${origin}/auth/litellm/callback`,
+        authorize: `${issuer}/authorize`, client_id: "test-client" }) }
+    const server = await createServer({ config: local })
+    t.after(() => server.close())
+    let person = "one"
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ...token, user_id: person }))
+    const signIn = async () => {
+      const start = await server.app.inject({ method: "POST", url: "/api/auth/litellm/start", headers: { origin } })
+      assert.equal(start.statusCode, 200)
+      const authorization = new URL(start.json().url)
+      const raw = start.headers["set-cookie"]
+      const flow = (Array.isArray(raw) ? raw : [raw]).find(value => value?.startsWith("moyai_gateway_login="))!
+      const callback = await server.app.inject({ url: `/auth/litellm/callback?code=code&state=${authorization.searchParams.get("state")}`,
+        cookies: { moyai_gateway_login: flow.split(";")[0]!.slice("moyai_gateway_login=".length) } })
+      assert.equal(callback.headers.location, "/")
+      const cookies = callback.headers["set-cookie"]
+      const session = (Array.isArray(cookies) ? cookies : [cookies]).find(value => value?.startsWith("moyai_session="))!
+      assert.ok(session)
+      return { moyai_session: session.split(";")[0]!.slice("moyai_session=".length) }
+    }
+    const options = (await server.app.inject({ url: "/api/auth/config" })).json()
+    assert.equal(options.localWorkspace, true)
+    assert.equal(options.setupRequired, false)
+    assert.equal((await server.app.inject({ url: "/api/me" })).statusCode, 401)
+    const first = await signIn()
+    assert.equal(await server.store.hasActiveAdmin(), true, "the callback initializes the owner before returning to the app")
+    const me = (await server.app.inject({ url: "/api/me", cookies: first })).json().user
+    assert.equal(me.role, "admin")
+    assert.equal(me.teamId, "engineering")
+    assert.equal((await server.app.inject({ url: "/api/auth/config" })).json().setupRequired, false)
+    person = "two"
+    const second = await signIn()
+    assert.equal((await server.app.inject({ url: "/api/me", cookies: second })).json().user.role, "member")
+    assert.equal((await server.store.listUsers()).filter(user => user.role === "admin").length, 1)
   })
 
   it("resolves password accounts for background work alongside LiteLLM sign-ins", async () => {
@@ -539,7 +580,44 @@ describe("delegated LiteLLM sign-in", () => {
     }
   })
 
-  async function taskMcpFixture(t: TestContext) {
+  it("leaves an unpersonalized chat without its owner's memory, preferences and connections", async t => {
+    const { app, store, orchestrator, userId, task } = await taskMcpFixture(t)
+    await writeResponsePreference(store, userId, "Answer in haiku")
+    await writeOrganizationInstructions(store, "Cite sources")
+    const slack = t.mock.method(orchestrator.credentials.slack, "forTurn", async () => ({ slackToken: "slack" }))
+    const vault = t.mock.method(orchestrator.credentials.onePassword, "forTurn", async () => "vault")
+    const turn = async (unpersonalized: boolean) => {
+      const session = await orchestrator.createSession({ userId, incognito: true, unpersonalized })
+      await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: true, initiator: { source: "web", userId } })
+      return task(session.id, true)
+    }
+    const usual = await turn(false)
+    assert.match(usual.prompt, /Answer in haiku/)
+    assert.ok(usual.gatewayMcpToken && usual.skills && usual.sessionLookup && usual.slackToken && usual.onePasswordGrant)
+    const calls = [slack.mock.callCount(), vault.mock.callCount()]
+
+    const clean = await turn(true)
+    assert.doesNotMatch(clean.prompt, /Answer in haiku/)
+    assert.match(clean.prompt, /Cite sources/)
+    assert.match(clean.prompt, /started this chat as unpersonalized/)
+    for (const key of ["gatewayMcpToken", "skills", "sessionLookup", "slackToken", "onePasswordGrant", "knowledge"] as const) {
+      assert.equal(clean[key], undefined, key)
+    }
+    assert.deepEqual([slack.mock.callCount(), vault.mock.callCount()], calls)
+    // Connectors declared inline in a model request are off too, for the harness and for scripts.
+    const infer = (key: string | undefined, path: string, tools?: object[]) => app.inject({
+      method: "POST", url: `/api/internal/gateway${path}`, headers: { authorization: `Bearer ${key}` }, payload: { model: "test", input: "hi", tools },
+    })
+    const inline = [{ type: "mcp", server_url: "litellm_proxy" }]
+    assert.match((await infer(usual.gatewayApiKey, "/v1/responses", inline)).body, /Use this session's own Moyai tools instead/)
+    assert.match((await infer(clean.gatewayApiKey, "/v1/responses", inline)).body, /Connectors are off/)
+    assert.match((await infer(clean.gatewayScriptToken, "/scripts/v1/responses", inline)).body, /Connectors are off/)
+    assert.equal((await infer(clean.gatewayApiKey, "/v1/responses")).statusCode, 200)
+    // It can still work: models, the computer and child sessions stay.
+    assert.ok(clean.gatewayApiKey && clean.computerKey && clean.orchestration)
+  })
+
+  async function taskMcpFixture(t: TestContext, hostedImages = false) {
     const sandboxes = new WarmEndpointPoolProvider(["https://runner.example.test"])
     const { app, store, orchestrator, scheduler, close } = await createServer({ config, sandboxes })
     const login = new GatewayLogin(config, store)
@@ -551,6 +629,10 @@ describe("delegated LiteLLM sign-in", () => {
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
       if (url === `${issuer}/mcp`) return Response.json({ result: { content: [] } })
+      if (hostedImages && url === issuer + "/model/info") {
+        return Response.json({ data: [{ model_name: config.defaultModel, model_info: { mode: "responses" } }] })
+      }
+      if (hostedImages && url === issuer + "/v1/models") return Response.json({ data: [{ id: config.defaultModel }] })
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
       const turn: RunnerTurnRequest = JSON.parse(String(init.body))
       await new Promise<void>(finish => turns.set(turn.sessionId, { ...turn, finish }))
@@ -598,6 +680,7 @@ describe("delegated LiteLLM sign-in", () => {
 
   it("grants only MCP to bot automation and delegated task runs and rechecks the bot's selection", async t => {
     const { store, orchestrator, userId, post, task, automate, call, bot } = await taskMcpFixture(t)
+    await orchestrator.credentials.personalSecrets.change(userId, "MINE", "made-up-owner-value")
     const defaultTurn = await automate()
     assert.ok(defaultTurn.gatewayMcpToken)
     assert.equal((await call(defaultTurn, "files-read")).statusCode, 200)
@@ -621,14 +704,14 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal((await call(turn, "files-read")).statusCode, 200)
       assert.equal((await call(turn, "files-write")).statusCode, 403)
     }
-    await store.upsertBot({ ...bot, mcpAccess: [] })
+    await botStore(store).upsertBot({ ...bot, mcpAccess: [] })
     assert.equal((await call(scheduled, "files-read")).statusCode, 403)
     assert.equal((await automate(bot.id)).gatewayMcpToken, undefined)
   })
 
   it("preserves the signed-in owner's credentials for delegated and prepared tasks in a private bot chat", async t => {
     const { store, orchestrator, userId, post, task } = await taskMcpFixture(t)
-    const { bot } = await post("/api/bots", { name: "Private reviewer", maxChildSessions: 2 })
+    const { bot } = await post("/api/bots", { name: "Private reviewer", maxChildSessions: 2, mcpAccess: "all" })
     const { session: parent } = await post(`/api/bots/${bot.id}/chat`, {})
     t.mock.method(orchestrator.credentials.personalSecrets, "read", async (principal: string) => {
       assert.equal(principal, userId)
@@ -682,7 +765,7 @@ describe("delegated LiteLLM sign-in", () => {
   })
 
   it("brokers scheduled and webhook turns through the stored creator, not the event actor", async t => {
-    const { app, store, scheduler, userId, post, task, call } = await taskMcpFixture(t)
+    const { app, store, orchestrator, scheduler, userId, post, task, call, bot } = await taskMcpFixture(t)
     const { automation: cron } = await post("/api/automations", {
       name: "Scheduled read", prompt: "Read", cronExpression: "0 9 * * *", timezone: "UTC",
     })
@@ -709,6 +792,33 @@ describe("delegated LiteLLM sign-in", () => {
       assert.equal((await call(turn, "files-read")).statusCode, 200)
       // Both triggers act as the stored creator, with the creator's own tools.
       assert.ok(turn.skills?.token && turn.delegation && turn.sessionLookup)
+    }
+
+    // Set to run a bot, each kind of trigger holds that bot's secrets and not the creator's.
+    await orchestrator.credentials.personalSecrets.change(userId, "MINE", "made-up-owner-value")
+    await orchestrator.credentials.botSecrets.change(bot.id, "API_KEY", "made-up-bot-value")
+    const { automation: botCron } = await post("/api/automations", { botId: bot.id, name: "Bot schedule", prompt: "Read", cronExpression: "0 9 * * *" })
+    await scheduler.fire(botCron.id, botCron.updatedAt, "occurrence", new Date("2026-01-01T09:00:00Z"))
+    const { automation: botHook } = await post("/api/automations", { botId: bot.id, name: "Bot webhook", prompt: "Read", triggerType: "webhook", webhookProvider: "webhook" })
+    const hooked = await app.inject({ method: "POST", url: `/hooks/automations/${botHook.id}`, headers: { authorization: `Bearer ${botHook.webhookToken}` }, payload: {} })
+    const { automation: botManual } = await post("/api/automations", { botId: bot.id, name: "Bot run now", prompt: "Read", cronExpression: "0 9 * * *" })
+    const manual = await post(`/api/automations/${botManual.id}/run`, {})
+    // The run itself remembers when someone else wrote its work.
+    const { automation: edited } = await post("/api/automations", { botId: bot.id, name: "Edited", prompt: "Read", cronExpression: "0 9 * * *" })
+    await store.upsertAutomation({ ...(await store.getAutomation(edited.id))!, editedBy: "teammate" })
+    const lent = await task((await post(`/api/automations/${edited.id}/run`, {})).sessionId)
+    assert.deepEqual(lent.personalSecrets, { API_KEY: "made-up-bot-value" })
+    assert.deepEqual([(await store.turnStart(lent.sessionId, lent.runId))?.othersWork === true, (await store.turnStart(manual.sessionId, (await task(manual.sessionId)).runId))?.othersWork === true], [true, false])
+    // So does a task under it, which outlives the run. Neither gives its owner's own turn there their access.
+    const { session: worker } = await post(`/api/bots/${bot.id}/delegate`, { parentSessionId: lent.sessionId, prompt: "Carry on" })
+    const carried = await task(worker.id)
+    assert.equal((await store.getRun(carried.runId))?.initiatorUserId, userId)
+    assert.equal((await store.turnStart(worker.id, carried.runId))?.othersWork, true)
+    assert.deepEqual([carried.personalSecrets, carried.delegation], [{}, undefined])
+    assert.match(carried.prompt, /Someone else last changed the automation behind this session/)
+    for (const sessionId of [(await store.getAutomation(botCron.id))?.lastRunSessionId, hooked.json().triggeredSessions[0], manual.sessionId]) {
+      assert.ok(sessionId)
+      assert.deepEqual((await task(sessionId)).personalSecrets, { API_KEY: "made-up-bot-value" })
     }
   })
 
@@ -811,6 +921,13 @@ describe("delegated LiteLLM sign-in", () => {
     assert.deepEqual(orphan.personalSecrets, {})
   })
 
+  it("offers hosted image access on an automation's pinned chat model", async t => {
+    const { automate, store } = await taskMcpFixture(t, true)
+    const turn = await automate()
+    assert.equal((await store.getRun(turn.runId))?.modelId, config.defaultModel)
+    assert.equal(Boolean(turn.gatewayImageToken), true)
+  })
+
   it("withholds MCP on a session wake and rejects the completed automation's token", async t => {
     const { store, orchestrator, task, automate, call, bot } = await taskMcpFixture(t)
     const initial = await automate(bot.id)
@@ -865,7 +982,7 @@ describe("delegated LiteLLM sign-in", () => {
       const botId = kind === "owner's bot thread" ? randomUUID() : undefined
       if (botId) {
         const now = new Date().toISOString()
-        await store.upsertBot(BotSchema.parse({ id: botId, ownerId: userId, name: "What If", createdAt: now, updatedAt: now }))
+        await botStore(store).upsertBot(BotSchema.parse({ id: botId, ownerId: userId, name: "What If", createdAt: now, updatedAt: now }))
       }
       const session = await orchestrator.createSession({ userId, botId })
       const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: true,
@@ -883,6 +1000,8 @@ describe("delegated LiteLLM sign-in", () => {
       const resumed = await next(2)
       assert.notEqual(resumed.runId, first.runId)
       assert.ok(resumed.prompt.includes("keeps the access of the conversation"))
+      assert.equal(wake.notice, undefined)
+      assert.doesNotMatch(resumed.prompt, /without the owner's access/)
       assert.ok(resumed.gatewayMcpToken)
       assert.ok(resumed.gatewayScriptToken)
       assert.ok(resumed.skills?.token)
@@ -903,7 +1022,9 @@ describe("delegated LiteLLM sign-in", () => {
         }
         await orchestrator.wakes.tick(new Date(chained.dueAt))
         const link = await next(count)
+        assert.equal(chained.notice, undefined)
         assert.ok(link.prompt.includes("keeps the access of the conversation"))
+        assert.doesNotMatch(link.prompt, /without the owner's access/)
         assert.equal(link.initiatorUserId, userId)
         assert.ok(link.gatewayMcpToken)
         assert.ok(link.skills?.token)
@@ -967,6 +1088,7 @@ describe("delegated LiteLLM sign-in", () => {
       if (interrupt && url === issuer + "/v1/models") await store.updateRun("script-run", { status: "interrupted" })
       if (url === issuer + "/model/info") return Response.json({ data: [
         { model_name: "vision", model_info: { mode: "responses", max_output_tokens: 512 } },
+        { model_name: "edit", model_info: { mode: "image_generation" } },
       ] })
       if (url === issuer + "/v1/model/info") return Response.json({ data: [] })
       if (url === issuer + "/v1/models") return Response.json({ data: [
@@ -1099,7 +1221,7 @@ describe("delegated LiteLLM sign-in", () => {
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
-    const access = await gateway.runnerAccess(participant.id, run.id, "trace", true)
+    const access = await gateway.runnerAccess(participant.id, run.id, "trace", true, undefined, undefined, undefined, run.modelId)
     const scriptUrl = "/api/internal/gateway/scripts/v1/"
     const scriptHeaders = { authorization: `Bearer ${access.gatewayScriptToken}` }
     const list = () => app.inject({ url: scriptUrl + "models", headers: scriptHeaders })
@@ -1142,6 +1264,98 @@ describe("delegated LiteLLM sign-in", () => {
     const late = await image()
     assert.equal(late.statusCode, 403)
     assert.equal(late.headers["x-moyai-image"], undefined)
+  })
+
+  describe("runner image model eligibility", () => {
+    async function signedInGateway(t: TestContext, serviceAccount = false) {
+      const store = new MemoryStore()
+      const login = new GatewayLogin(config, store)
+      const settings = serviceAccount ? new GatewaySettings(config, store) : undefined
+      const gateway = new LiteLLMGateway(config, delegated(login, store), settings)
+      const saveGatewayCredential = (credential: string) => settings?.save({ url: issuer, method: "service-account", token: credential })
+      await saveGatewayCredential("old-test-key")
+      const image = "openai/gpt-image-2"
+      let catalog: "empty" | "direct" | "edit" | "hosted" | "unavailable" = "empty"
+      const lookups: string[] = []
+      t.mock.method(globalThis, "fetch", async (url: string) => {
+        if (url === issuer + "/token") return Response.json(token)
+        const path = new URL(url).pathname
+        lookups.push(path)
+        const imageInfo = catalog === "direct" ? { mode: "image_generation" }
+          : catalog === "edit" ? { mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } : undefined
+        if (path === "/model/info") {
+          if (catalog === "unavailable") return new Response(null, { status: 500 })
+          return Response.json({ data: [
+            { model_name: "chat", model_info: { mode: catalog === "hosted" ? "responses" : "chat" } },
+            ...(imageInfo ? [{ model_name: image, model_info: imageInfo }] : []),
+          ] })
+        }
+        assert.equal(path, "/v1/models")
+        return Response.json({ data: [{ id: "chat" }, ...(imageInfo ? [{ id: image, ...imageInfo }] : [])] })
+      })
+      const { flow, url } = await login.begin()
+      const user = await login.identify(await login.finish(flow, new URL(url).searchParams.get("state"), "code"))
+      return {
+        access: async (chat?: string) => Boolean((await gateway.runnerAccess(user.id, "run", "trace", true,
+          undefined, undefined, undefined, chat)).gatewayImageToken),
+        setCatalog: (value: typeof catalog) => { catalog = value },
+        saveGatewayCredential,
+        lookups,
+      }
+    }
+
+    it("omits image access when no eligible model is listed and caches the result", async t => {
+      const { access, lookups } = await signedInGateway(t)
+      assert.equal(await access(), false, "a chat-only catalog must not offer image generation")
+      assert.deepEqual(lookups, ["/model/info", "/v1/models"])
+      assert.equal(await access(), false)
+      assert.deepEqual(lookups, ["/model/info", "/v1/models"])
+    })
+
+    it("offers image access for a direct model and reuses cached eligibility", async t => {
+      const { access, setCatalog, lookups } = await signedInGateway(t)
+      setCatalog("direct")
+      assert.equal(await access(), true)
+      assert.deepEqual(lookups, ["/model/info", "/v1/models"])
+      assert.equal(await access(), true)
+      assert.deepEqual(lookups, ["/model/info", "/v1/models"])
+    })
+
+    it("offers image access for an edit-only model without fetching the catalog twice", async t => {
+      const { access, setCatalog, lookups } = await signedInGateway(t)
+      setCatalog("edit")
+      assert.equal(await access(), true)
+      assert.deepEqual(lookups, ["/model/info", "/v1/models"])
+    })
+
+    it("rechecks image eligibility when the service-account credential is replaced", async t => {
+      const { access, lookups, saveGatewayCredential, setCatalog } = await signedInGateway(t, true)
+      assert.equal(await access(), false)
+      setCatalog("direct")
+      assert.equal(await access(), false)
+      await saveGatewayCredential("replacement-test-key")
+      assert.equal(await access(), true)
+      assert.deepEqual(lookups, ["/model/info", "/v1/models", "/model/info", "/v1/models"])
+    })
+
+    it("offers image access when the pinned chat model supports hosted Responses", async t => {
+      const { access, setCatalog, lookups } = await signedInGateway(t)
+      setCatalog("hosted")
+      assert.equal(await access("chat"), true)
+      assert.ok(lookups.includes("/model/info"))
+      assert.ok(!lookups.includes("/v1/models"))
+      assert.equal(await access("other-chat"), false, "hosted eligibility is specific to the pinned chat model")
+    })
+
+    it("offers image access on a transient catalog error without caching it", async t => {
+      const { access, setCatalog, lookups } = await signedInGateway(t)
+      setCatalog("unavailable")
+      assert.equal(await access(), true)
+      assert.deepEqual(lookups, ["/model/info"])
+      setCatalog("empty")
+      assert.equal(await access(), false)
+      assert.deepEqual(lookups, ["/model/info", "/model/info", "/v1/models"])
+    })
   })
 
   it("generates a private image using the pinned model or an authorized direct deployment", async t => {
@@ -1281,7 +1495,7 @@ describe("delegated LiteLLM sign-in", () => {
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: "sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
-    const access = await gateway.runnerAccess(userId, run.id, "trace", true, undefined, [])
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true, undefined, [], undefined, run.modelId)
     const key = access.gatewayImageToken!
     const relay = (payload: object = {}, credential = key, path = "/images/generations") => app.inject({
       method: "POST", url: "/api/internal/gateway/v1" + path, payload: { prompt: "A paper boat", ...payload },
@@ -1632,7 +1846,7 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const { id: userId } = await login.identify(cookie)
     const now = new Date().toISOString()
-    const bot = await store.upsertBot(BotSchema.parse({
+    const bot = await botStore(store).upsertBot(BotSchema.parse({
       id: "reader", name: "Reader", ownerId: userId, createdAt: now, updatedAt: now,
       mcpAccess: [{ serverId: "files", tools: ["files-read"] }, { serverId: "mail", tools: ["mail-search"] }],
     }))
@@ -1663,7 +1877,7 @@ describe("delegated LiteLLM sign-in", () => {
       })
       assert.equal(inline.statusCode, 403)
     }
-    await store.upsertBot({ ...bot, mcpAccess: [] })
+    await botStore(store).upsertBot({ ...bot, mcpAccess: [] })
     assert.equal((await relay("tools/call", read.name)).statusCode, 403)
     assert.equal((await relay("tools/list")).statusCode, 403)
     assert.deepEqual(scopes, ["files,mail", "files,mail", "files"])
@@ -1772,6 +1986,14 @@ describe("delegated LiteLLM sign-in", () => {
       method: "POST", url: "/api/internal/gateway/v1/messages", payload: {},
       headers: { authorization: `Bearer ${credential}` },
     })
+    // Claude Code can send its credential as x-api-key next to a placeholder bearer token.
+    for (const [headers, status] of [
+      [{ authorization: "Bearer placeholder", "x-api-key": access.gatewayApiKey }, 200],
+      [{ authorization: `Bearer ${access.gatewayApiKey}`, "x-api-key": "placeholder" }, 200],
+      [{ authorization: "Bearer placeholder", "x-api-key": "placeholder" }, 401],
+    ] as const) {
+      assert.equal((await app.inject({ method: "POST", url: "/api/internal/gateway/v1/messages", payload: {}, headers })).statusCode, status)
+    }
     assert.equal((await relay()).statusCode, 200)
     // The Temporal turn activity allows 24 hours; the credential minted at admission must last as long.
     now += 90 * 60_000
@@ -1910,6 +2132,7 @@ describe("delegated LiteLLM Skills Hub", () => {
     assert.equal(me.json().skillsEnabled, true)
     assert.equal(me.json().gatewaySignIn, true)
     assert.equal(me.json().skillsHubUrl, issuer + "/ui/skills")
+    assert.equal(me.json().gatewayConnected, true)
     assert.equal((await server.app.inject({ url: "/api/skills" })).statusCode, 401)
     const list = await get("?query=team+%26+ops&offset=2")
     assert.deepEqual(list.json(), { skills: [{ ...ref, description: skill.description, visibility: "private", portable: true }], nextOffset: 4 })
@@ -1969,6 +2192,9 @@ describe("delegated LiteLLM Skills Hub", () => {
     const download = await relay(key)
     assert.equal(download.statusCode, 200)
     assert.equal(download.headers["content-type"], "application/zip")
+    // Usage analytics ranks skills from this. Only the name is kept.
+    const loaded = () => store.countToolUse([session.id], new Date(0), "UTC")
+    assert.deepEqual((await loaded()).map(({ day, ...row }) => row), [{ sessionId: session.id, kind: "skill_loaded", name: ref.name, count: 1 }])
     for (const other of [access.gatewayApiKey, access.gatewayMcpToken!, sessions.seal("run-skills", { expires: 0 })]) {
       assert.equal((await relay(other)).statusCode, 401)
     }
@@ -1979,6 +2205,7 @@ describe("delegated LiteLLM Skills Hub", () => {
     assert.equal((await relay(key)).statusCode, 401)
     await store.updateRun(run.id, { status: "completed" })
     assert.equal((await relay(key)).statusCode, 403)
+    assert.equal((await loaded())[0].count, 1, "refused loads are not counted")
   })
 
   it("preserves mentions for replay but only attaches the current web draft to the runner", async t => {

@@ -28,7 +28,7 @@ async function fixture() {
     ...session, id: "run", sessionId: session.id, operationKey: "turn", initiatorUserId: user.id,
     initiatorSource: "slack", startedAt: now, prompt: "work",
   }))
-  const field = { id: "key", title: "API key", value: randomUUID(), fieldType: ItemFieldType.Concealed }
+  const field = { id: "key", title: "API key", value: String(randomUUID()), fieldType: ItemFieldType.Concealed }
   const reader = {
     vaults: { list: async () => vaults },
     items: {
@@ -85,8 +85,47 @@ test("one connection lists five vaults, only reveals the requested field, and se
   await assert.rejects(secrets.change("invalid"))
   assert.deepEqual(await secrets.request(grant, lookup), { value: field.value })
   reader.items.list = async () => ["a", "b"].map(id => ({ id, title: "Example", state: ItemState.Active }))
-  assert.deepEqual(await secrets.request(grant, lookup), { missing: true })
-  assert.deepEqual(await secrets.request(grant, { ...lookup, vault: "other" }), { missing: true })
+  const duplicates = ["a", "b"].map(id => ({ id, title: "Example" }))
+  assert.deepEqual(await secrets.request(grant, lookup), { missing: "item", entries: duplicates, more: undefined })
+  assert.deepEqual(await secrets.request(grant, { ...lookup, vault: "other" }), { missing: "vault", entries: vaults, more: undefined })
+})
+
+test("a miss names the level and the titles to pick from, and never a field value", async () => {
+  const { secrets, session, run, field, reader } = await fixture()
+  await secrets.change(randomUUID())
+  const grant = await secrets.forTurn(session, run)
+  assert.ok(grant)
+  // A query that matches nothing is an empty page, not a miss.
+  assert.deepEqual(await secrets.request(grant, { query: "nothing" }), { entries: [], nextOffset: undefined })
+  assert.deepEqual(await secrets.request(grant, { vault: "Vault 4", query: "nothing" }), { entries: [], nextOffset: undefined })
+  // A wrong-case or partial name puts the close titles first without hiding the rest.
+  assert.deepEqual(await secrets.request(grant, { vault: "vault 4" }), {
+    missing: "vault", entries: [vaults[4], ...vaults.slice(0, 4)], more: undefined,
+  })
+  assert.deepEqual(await secrets.request(grant, { item: "Example" }), { missing: "vault", entries: vaults, more: undefined })
+  assert.deepEqual(await secrets.request(grant, { vault: "v4", item: "example" }), {
+    missing: "item", entries: [{ id: "active", title: "Example" }], more: undefined,
+  })
+  const empty = { id: "blank", title: "Blank", value: "", fieldType: field.fieldType }
+  reader.items.get = async () => ({ fields: [field, empty] })
+  for (const name of ["Blank", "api key", "nope"]) {
+    const missed = await secrets.request(grant, { ...lookup, field: name })
+    assert.deepEqual(missed, { missing: "field", entries: [{ id: "key", title: "API key" }], more: undefined })
+    assert.ok(!JSON.stringify(missed).includes(field.value))
+  }
+  reader.items.list = async () => Array.from({ length: 30 }, (_, i) => ({ id: `i${i}`, title: `Item ${i}`, state: ItemState.Active }))
+  const many = await secrets.request(grant, { vault: "v4", item: "nope" })
+  assert.ok(many && "missing" in many)
+  assert.equal(many.entries.length, 20)
+  assert.equal(many.more, true)
+  // A short incidental title is close to the name, yet the cut-off names are still announced.
+  reader.items.list = async () => ["A", ...Array.from({ length: 25 }, (_, i) => `Deploy ${i}`)]
+    .map(title => ({ id: title, title, state: ItemState.Active }))
+  const incidental = await secrets.request(grant, { vault: "v4", item: "Staging deploy" })
+  assert.ok(incidental && "missing" in incidental)
+  assert.deepEqual(incidental.entries.slice(0, 2).map(entry => entry.title), ["A", "Deploy 0"])
+  assert.equal(incidental.entries.length, 20)
+  assert.equal(incidental.more, true)
 })
 
 test("turn grants stop on replacement, disconnect and loss of the current human's access", async () => {

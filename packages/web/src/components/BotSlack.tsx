@@ -1,223 +1,168 @@
 import React from "react"
 import { useLocation, useNavigate } from "react-router"
-import { Check, Pencil, Slack } from "lucide-react"
+import { Plus, Slack } from "lucide-react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { slackManagerScopes, type Bot, type BotSlackAccess, type BotSlackSetup, type BotSlackStatus } from "@moyai/shared"
+import { slackManagerScopes, type Bot, type BotSlackStatus } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { appRouteUrl } from "../appRoute"
 import { api } from "../v2-api"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage, useLoad } from "./ManagementUI"
-import { SearchSelect } from "./SearchSelect"
 import { SlackAccess } from "./SlackAccount"
 
-const pickers = {
-  join: "Select channels",
-  allowedChannels: "Allowed channels",
-  members: "Share with workspace members",
-}
-type Picker = keyof typeof pickers
+export const botSlackKey = (botId: string) => ["bot-slack", botId]
 
-function SlackRow({ step, done, title, description, children }: {
-  step?: number; done?: boolean; title: string; description: React.ReactNode; children?: React.ReactNode
-}) {
-  return <div className="bot-slack-row">
-    {step && <span className="bot-slack-step" data-complete={done}>
-      {done ? <Check size={15} aria-label="Complete" /> : step}
-    </span>}
-    <div className="bot-slack-copy"><h4>{title}</h4><p>{description}</p></div>
-    {children}
-  </div>
-}
-
-export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
-  const location = useLocation()
-  const navigate = useNavigate()
-  const queryClient = useQueryClient()
-  const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState(() => new URLSearchParams(location.search).get("bot_slack_error") || "")
-  const [picker, setPicker] = React.useState<Picker>()
-  const queryKey = ["bot-slack", bot.id]
+/** The bot's Slack app. Only its owner can read it. */
+export function useBotSlack(bot: Bot | undefined, enabled: boolean) {
   const running = React.useRef(false)
-  const query = useQuery({
-    queryKey,
-    // Opening the tab lets the server start a due app update. Once this visit has seen one running, fetches only check on it.
+  return useQuery({
+    queryKey: botSlackKey(bot?.id ?? ""), enabled: enabled && !!bot,
+    // The first read lets the server start a due app update. Once this visit has seen one running, reads only check on it.
     queryFn: async ({ signal }) => {
-      const status = await api.botSlack(bot.id, running.current, signal)
+      const status = await api.botSlack(bot!.id, running.current, signal)
       running.current = !!status.migrating
       return status
     },
-    refetchInterval: ({ state }) => state.data?.migrating && !busy && !picker ? 1000 : false,
+    refetchInterval: ({ state }) => state.data?.migrating ? 1000 : false,
   })
-  const status = query.data
-  const refresh = () => queryClient.invalidateQueries({ queryKey })
-  const [rename, setRename] = React.useState(false)
-  React.useEffect(() => {
-    const params = new URLSearchParams(location.search)
-    if (!params.has("bot_slack_error") && !params.has("bot_slack")) return
-    const back = appRouteUrl({ tab: "sessions", sessionId }, location, ["bot_slack", "bot_slack_error"])
-    navigate(back, { replace: true })
-  }, [location, navigate, sessionId])
-
-  const access = status?.access
-  const name = status?.name || bot.name
-  const ready = !!access && !status?.needsUpdate && !status.migrating
-  const shared = access?.members.length ?? 0
-  const allowed = access?.allowedChannels.length ?? 0
-  const ownerOnly = access?.audience === "owner"
-  async function run(action: () => Promise<void>) {
-    setBusy(true)
-    setError("")
-    try { await action() }
-    catch (cause) { setError(errorMessage(cause)); await refresh() }
-    finally { setBusy(false) }
-  }
-  async function connect(action: BotSlackSetup["action"], name?: string) {
-    const result = await api.addBotToSlack(bot.id, { sessionId, action, name })
-    if ("url" in result) return window.location.assign(result.url)
-    setRename(false)
-    await refresh()
-  }
-  async function save(next: BotSlackAccess) {
-    const access = await api.saveBotSlackAccess(bot.id, next)
-    queryClient.setQueryData<BotSlackStatus>(queryKey, current => current && { ...current, access })
-    // A status read that started before the save would put the old access back, so it is replaced.
-    if (queryClient.isFetching({ queryKey })) void refresh()
-  }
-  // While an app update runs, the check repeats every second, so one failed check is not worth showing.
-  const failure = error || (query.error && !status?.migrating ? errorMessage(query.error) : "")
-  const review = <button className="bot-slack-link" onClick={() => setPicker("members")} disabled={!access || busy}>Review access</button>
-  const authorization = !status?.available ? status?.workspaceId ? "Ask an admin to enable HTTPS for Moyai." : "Ask an admin to connect Slack in Settings."
-    : !status.linked ? "Link your Slack account to continue." : "Allow Moyai to create and install Slack apps."
-  return <section className="bot-slack" aria-label="Slack settings">
-    <header><h3>Slack</h3><p>{status?.needsUpdate ? `Update @${name} to enable file sharing, DMs, thread replies and channel selection.`
-      : `Message @${name} directly or mention it in a channel.`}</p></header>
-    {failure && !rename && <ErrorNotice>{failure}<Button variant="ghost" size="sm" onClick={() => { setError(""); void refresh() }}>Refresh</Button></ErrorNotice>}
-    {!status && !failure && <p className="loading-hint" role="status">Checking Slack connection…</p>}
-    {status && <>
-      <div className="bot-slack-card">
-        <SlackRow step={1} done={status.authorized} title="Add authorization" description={authorization}>
-          {status.available && !status.linked ? <SlackAccess compact onLinked={refresh} />
-            : !status.authorized && <Button variant="outline" disabled={!status.available || busy}
-              onClick={() => void run(() => connect("authorize"))}>Authorize</Button>}
-        </SlackRow>
-        <SlackRow step={2} done={!!status.name} title="Add to Slack" description={status.name ? <>
-          Installed in <a target="_blank" rel="noreferrer" href={`https://slack.com/app_redirect?team=${encodeURIComponent(status.workspaceId!)}`}>{status.workspace}</a>
-        </> : `Install @${name}${status.workspace ? ` in ${status.workspace}` : " as its own Slack app"}.`}>
-          {ready ? <Button variant="outline" disabled={!status.authorized || busy} aria-label={`Edit Slack name, ${name}`}
-            onClick={() => { setError(""); setRename(true) }}>{name}<Pencil size={14} /></Button>
-            : <Button variant="outline" disabled={!status.authorized || busy || status.migrating || !status.available}
-              onClick={() => void run(() => connect("install"))}><Slack size={15} />{status.migrating ? "Updating…" : busy ? "Connecting…" : status.needsUpdate ? "Update app" : "Add to Slack"}</Button>}
-        </SlackRow>
-        <SlackRow step={3} done={status.hasJoined} title="Select channels" description="Add the bot to specific channels.">
-          <Button variant="outline" disabled={!ready || busy} onClick={() => setPicker("join")}>Select channels</Button>
-        </SlackRow>
-        <SlackRow step={4} done={shared > 0 && !ownerOnly} title="Share with workspace members"
-          description={shared ? `${shared} ${shared === 1 ? "member" : "members"} selected${ownerOnly ? " · Only you can message" : ""}` : "Only you can use this bot until you share it."}>
-          <Button variant="outline" disabled={!access || busy} onClick={() => setPicker("members")}>Choose</Button>
-        </SlackRow>
-      </div>
-      {status.available && !status.authorized && status.redirectUrl && <details className="management-details">
-        <summary>Slack rejected the redirect URL?</summary>
-        <p>Ask your Slack app admin to save this exact address under OAuth &amp; Permissions → Redirect URLs
-          and check the {slackManagerScopes.join(" and ")} user scopes. Then retry authorization.</p>
-        <CopyValue label="Bot redirect URL" value={status.redirectUrl} />
-      </details>}
-      <h3>Permissions</h3>
-      <div className="bot-slack-card">
-        <SlackRow title="Who can message" description={<>{ownerOnly ? "Only you can DM or mention this bot." : "Only people you share with can DM the bot, mention it or continue their threads."} {review}</>}>
-          <SearchSelect compact label="Who can message" disabled={!access || busy} value={access?.audience ?? "shared"}
-            options={[{ value: "shared", label: "People with access" }, { value: "owner", label: "Only me" }]}
-            onChange={audience => { if (access) void run(() => save({ ...access, audience })) }} />
-        </SlackRow>
-      </div>
-      <div className="bot-slack-card">
-        <SlackRow title="Allowed channels" description={allowed ? `${allowed} public ${allowed === 1 ? "channel" : "channels"} allowed without an invite.` : "Choose where this bot can join without an explicit /invite."}>
-          <Button variant="outline" disabled={!ready || busy} onClick={() => setPicker("allowedChannels")}>Choose</Button>
-        </SlackRow>
-      </div>
-      <h3>Examples</h3>
-      <div className="bot-slack-examples"><p><Slack size={16} /><strong>Thread</strong> #frontend</p>
-        <p><span>@{name}</span> What changed in the latest release?</p></div>
-    </>}
-    {picker && access && <SlackPicker botId={bot.id} kind={picker} access={access} save={save}
-      onClose={() => { setPicker(undefined); void refresh() }} />}
-    {rename && <ManagementDialog open title="Edit Slack name" onOpenChange={open => { if (!busy) setRename(open) }}>
-      <form className="management-form" onSubmit={event => {
-        event.preventDefault()
-        const value = String(new FormData(event.currentTarget).get("name")).trim()
-        if (value) void run(() => connect("install", value))
-      }}>
-        <Field label="Slack display name"><input name="name" required maxLength={35} pattern=".*\S.*" defaultValue={name} /></Field>
-        {failure && <ErrorNotice>{failure}</ErrorNotice>}
-        <Button disabled={busy} type="submit">{busy ? "Saving…" : "Save name"}</Button>
-      </form>
-    </ManagementDialog>}
-  </section>
 }
 
-function SlackPicker({ botId, kind, access, save, onClose }: {
-  botId: string; kind: Picker; access: BotSlackAccess; save: (next: BotSlackAccess) => Promise<void>
-  onClose: () => void
-}) {
-  const members = kind === "members"
-  const joining = kind === "join"
-  const { data, setData, refresh, error: loadError } = useLoad(React.useCallback(
-    () => api.botSlackChoices(botId, members ? "members" : "channels"), [botId, members]))
-  const [selected, setSelected] = React.useState<string[]>(joining ? [] : access[kind])
-  const [search, setSearch] = React.useState("")
+/** Whether this page load came back from Slack's approval page. */
+export function returningFromSlack(search: string) {
+  const params = new URLSearchParams(search)
+  return params.has("bot_slack") || params.has("bot_slack_error")
+}
+
+/** What Slack's approval page sent back, read once and then dropped from the address. */
+function useSlackReturn(sessionId: string) {
+  const location = useLocation()
+  const navigate = useNavigate()
+  const [result] = React.useState(() => {
+    const params = new URLSearchParams(location.search)
+    return { connected: params.has("bot_slack"), error: params.get("bot_slack_error") ?? "" }
+  })
+  React.useEffect(() => {
+    if (!returningFromSlack(location.search)) return
+    navigate(appRouteUrl({ tab: "sessions", sessionId }, location, ["bot_slack", "bot_slack_error"]), { replace: true })
+  }, [location, navigate, sessionId])
+  return result
+}
+
+/** One button beside Settings: add the bot to Slack, then manage it there. */
+export function BotSlackButton({ bot, sessionId }: { bot: Bot; sessionId: string }) {
+  const queryClient = useQueryClient()
+  const returned = useSlackReturn(sessionId)
+  const query = useBotSlack(bot, true)
+  const status = query.data
+  const [open, setOpen] = React.useState(Boolean(returned.connected || returned.error))
   const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState("")
-  const newChannels = joining && selected.some(id => !access.allowedChannels.includes(id))
-  async function submit() {
+  const [error, setError] = React.useState(returned.error)
+  const refresh = () => queryClient.invalidateQueries({ queryKey: botSlackKey(bot.id) })
+  async function connect(name?: string) {
     setBusy(true)
     setError("")
     try {
-      if (!joining) await save({ ...access, [kind]: selected })
-      else {
-        if (newChannels) await save({ ...access, allowedChannels: [...new Set([...access.allowedChannels, ...selected])] })
-        for (const channel of selected) {
-          await api.joinBotSlackChannel(botId, channel)
-          setData(items => items?.map(item => item.id === channel ? { ...item, joined: true } : item))
-          setSelected(previous => previous.filter(id => id !== channel))
-        }
-      }
-      onClose()
-    } catch (cause) { setError(errorMessage(cause)) }
-    finally { setBusy(false) }
+      const result = await api.addBotToSlack(bot.id, { sessionId, action: "install", ...(name && { name }) })
+      // Slack asks for approval on its own page, then comes back to this chat.
+      if ("url" in result) return window.location.assign(result.url)
+      await refresh()
+      setOpen(true)
+    } catch (cause) {
+      setError(errorMessage(cause))
+      setOpen(true)
+      await refresh()
+    }
+    setBusy(false)
   }
-  const description = members ? "Share this bot in Slack with people who link their Moyai account. Each person gets their own conversation."
-    : joining ? "Selected channels will be allowed and joined. For private channels, invite the bot in Slack."
-      : "Allow the bot to join these public channels without an invite. Removing permission keeps existing memberships."
-  // A previously selected member or channel may disappear from Slack's directory.
-  // Keep its ID visible so the owner can still revoke access.
-  const options = React.useMemo<typeof data>(() => {
-    if (joining || (!data && !loadError)) return data
-    const known = new Set(data?.map(item => item.id))
-    const missing = access[kind].filter(id => !known.has(id)).map(id => ({ id, name: id }))
-    return [...missing, ...data ?? []]
-  }, [data, access, kind, joining, loadError])
-  const choices = options?.filter(item => `${item.name} ${item.id}`.toLowerCase().includes(search.trim().toLowerCase()))
-  return <ManagementDialog open title={pickers[kind]} description={description} onOpenChange={open => { if (!open && !busy) onClose() }}
-    footer={<>
-      <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
-      <Button disabled={!options?.length || busy || (joining && !selected.length)} onClick={() => void submit()}>
-        {busy ? "Saving…" : joining ? newChannels ? "Allow and join" : "Join channels" : "Save"}
-      </Button>
-    </>}>
-    <div className="bot-slack-picker">
-      <SearchField value={search} onChange={setSearch} placeholder={members ? "Search members" : "Search channels"} />
-      {loadError ? <ErrorNotice>{loadError}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>
-        : !choices ? <p role="status">Loading Slack {members ? "members" : "channels"}…</p>
-          : !choices.length && <p>No matches</p>}
+  const added = !!status?.name
+  return <>
+    <Button variant={added ? "ghost" : "outline"} size="sm" disabled={busy || query.isPending} aria-haspopup={added ? "dialog" : undefined}
+      onClick={() => {
+        setError("")
+        if (added || !status?.available || !status.linked) setOpen(true)
+        else void connect()
+      }}><Slack /><span>{busy ? "Opening Slack…" : added ? "In Slack" : "Add to Slack"}</span></Button>
+    {open && <SlackDialog bot={bot} status={status} busy={busy} error={error || (query.error && !status?.migrating ? errorMessage(query.error) : "")}
+      onConnect={name => void connect(name)} onRefresh={refresh} onClose={() => { setError(""); setOpen(false) }} />}
+  </>
+}
+
+function SlackDialog({ bot, status, busy, error, onConnect, onRefresh, onClose }: {
+  bot: Bot; status?: BotSlackStatus; busy: boolean; error: string
+  onConnect: (name?: string) => void; onRefresh: () => Promise<void>; onClose: () => void
+}) {
+  const [renaming, setRenaming] = React.useState(false)
+  const name = status?.name || bot.name
+  const ready = !!status?.name && !status.needsUpdate && !status.migrating
+  // A finished rename shows the new name in place of the form.
+  React.useEffect(() => setRenaming(false), [status?.name])
+  return <ManagementDialog open title={status?.name ? "In Slack" : `Add ${bot.name} to Slack`} onOpenChange={open => { if (!open && !busy) onClose() }}
+    onOpenAutoFocus={event => event.preventDefault()}>
+    <div className="bot-slack">
       {error && <ErrorNotice>{error}</ErrorNotice>}
-      <div>{choices?.map(item => {
-        const joined = joining && item.joined
-        return <label key={item.id} className="management-check">
-          <input type="checkbox" disabled={busy || joined} checked={joined || selected.includes(item.id)}
-            onChange={e => setSelected(e.target.checked ? [...selected, item.id] : selected.filter(id => id !== item.id))} />
-          {members ? item.name : `#${item.name}`}<small>{members && item.id !== item.name ? item.id : joined ? "Joined" : ""}</small>
-        </label>
-      })}</div>
+      {!status ? !error && <p role="status">Checking Slack…</p>
+        : !status.available ? <p>{status.workspaceId ? "Ask an admin to turn on HTTPS for Moyai first." : "Ask an admin to connect Slack to Moyai first."}</p>
+        : !status.linked ? <><p>Link your Slack account first. You only do this once.</p><SlackAccess compact onLinked={() => void onRefresh()} /></>
+        : !status.name ? <Button disabled={busy} onClick={() => onConnect()}>{busy ? "Opening Slack…" : "Try again"}</Button>
+        : <>
+          {status.needsUpdate && <div className="bot-slack-update"><p>{status.migrating ? "Updating in Slack…" : "This bot needs an update in Slack to keep working well there."}</p>
+            {!status.migrating && <Button size="sm" disabled={busy} onClick={() => onConnect()}>{busy ? "Updating…" : "Update"}</Button>}</div>}
+          <p>Tag <b>@{name}</b> in a channel to add it there, or DM it.</p>
+          {ready && <SlackChannels botId={bot.id} />}
+          {renaming ? <form className="bot-slack-rename" onSubmit={event => {
+            event.preventDefault()
+            const value = String(new FormData(event.currentTarget).get("name")).trim()
+            if (value === name) setRenaming(false)
+            else if (value) onConnect(value)
+          }}>
+            <Field label="Name in Slack"><input name="name" autoFocus required maxLength={35} pattern=".*\S.*" defaultValue={name} /></Field>
+            <div className="management-actions"><Button type="submit" size="sm" disabled={busy}>{busy ? "Saving…" : "Save"}</Button>
+              <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setRenaming(false)}>Cancel</Button></div>
+          </form> : ready && <div className="bot-slack-links">
+            <button type="button" onClick={() => setRenaming(true)}>Rename in Slack</button>
+            <a target="_blank" rel="noreferrer" href={`https://slack.com/app_redirect?team=${encodeURIComponent(status.workspaceId!)}`}>Open {status.workspace || "Slack"}</a>
+          </div>}
+        </>}
+      {error && status?.redirectUrl && !status.name && <details className="management-details">
+        <summary>Slack rejected the redirect URL?</summary>
+        <p>Ask your Slack app admin to save this exact address under OAuth &amp; Permissions → Redirect URLs
+          and check the {slackManagerScopes.join(" and ")} user scopes. Then try again.</p>
+        <CopyValue label="Bot redirect URL" value={status.redirectUrl} />
+      </details>}
     </div>
   </ManagementDialog>
+}
+
+/** Public channels the bot is in, and a way to add more from here. */
+function SlackChannels({ botId }: { botId: string }) {
+  const { data, setData, refresh, error: loadError } = useLoad(React.useCallback(() => api.botSlackChoices(botId, "channels"), [botId]))
+  const [adding, setAdding] = React.useState(false)
+  const [search, setSearch] = React.useState("")
+  const [busy, setBusy] = React.useState<string>()
+  const [error, setError] = React.useState("")
+  const joined = data?.filter(room => room.joined) ?? []
+  const term = search.trim().toLowerCase()
+  const options = data?.filter(room => !room.joined && room.name.toLowerCase().includes(term)) ?? []
+  async function join(id: string) {
+    setBusy(id)
+    setError("")
+    try {
+      await api.joinBotSlackChannel(botId, id)
+      setData(rooms => rooms?.map(room => room.id === id ? { ...room, joined: true } : room))
+      setAdding(false)
+      setSearch("")
+    } catch (cause) { setError(errorMessage(cause)) }
+    finally { setBusy(undefined) }
+  }
+  if (loadError) return <ErrorNotice>{loadError}<Button variant="ghost" size="sm" onClick={() => void refresh()}>Retry</Button></ErrorNotice>
+  if (!data) return <p role="status">Loading channels…</p>
+  return <div className="bot-slack-channels">
+    {error && <ErrorNotice>{error}</ErrorNotice>}
+    {joined.length > 0 && <ul aria-label="Channels">{joined.map(room => <li key={room.id}>#{room.name}</li>)}</ul>}
+    {!adding ? <button type="button" className="bot-slack-add" onClick={() => setAdding(true)}><Plus size={15} aria-hidden />Add a channel</button> : <>
+      <SearchField value={search} onChange={setSearch} placeholder="Search public channels" />
+      <div className="bot-slack-options">{options.slice(0, 50).map(room => <button type="button" key={room.id} disabled={!!busy} onClick={() => void join(room.id)}>
+        <span>#{room.name}</span>{busy === room.id ? "Adding…" : <Plus size={15} aria-hidden />}</button>)}
+        {!options.length && <p>No other public channels match. For a private channel, tag the bot there.</p>}</div>
+    </>}
+  </div>
 }

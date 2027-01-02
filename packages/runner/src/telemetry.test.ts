@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -210,6 +211,46 @@ describe("@moyai/runner OTel trace propagation", () => {
       await runner.close()
       await new Promise<void>((resolve) => fakeGateway.close(() => resolve()))
       await rm(workspaceDir, { recursive: true, force: true })
+    }
+  })
+
+  it("records codec and streaming timings on a successful workspace restore", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-runner-otel-restore-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const workspaceDir = join(root, "workspace")
+    await mkdir(workspaceDir)
+    await writeFile(join(root, "work.txt"), "restored work")
+    const archive = execFileSync("tar", ["-czf", "-", "-C", root, "work.txt"])
+    const relay = createServer((_req, res) => { res.end(archive) })
+    await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => relay.close(() => resolve())))
+    const origin = `http://127.0.0.1:${(relay.address() as { port: number }).port}`
+    const runner = createRunnerApp({ workspaceDir, allowedCheckpointOrigins: [origin] })
+    t.after(() => runner.close())
+    const response = await runner.inject({
+      method: "POST",
+      url: "/turns",
+      payload: {
+        sessionId: "sess-otel-restore", runId: "run-otel-restore", writerEpoch: 1,
+        prompt: "say hi", history: [], restoreUrl: origin,
+        harness: {
+          id: "direct-test", slug: "direct-test", name: "Direct Test", version: "1.0.0",
+          adapterType: "native", command: "false", args: [], nativeStatePaths: [], capabilities: {},
+        },
+        modelId: "gpt-4o", gatewayBaseUrl: origin, gatewayApiKey: "test-local-key",
+        attribution: { "x-moyai-user-id": "user-1", "x-moyai-session-id": "sess-otel-restore",
+          "x-moyai-run-id": "run-otel-restore", "x-moyai-harness-id": "direct-test" },
+      },
+    })
+    assert.equal(response.statusCode, 200)
+    assert.equal(await readFile(join(workspaceDir, "work.txt"), "utf8"), "restored work")
+    const span = exporter.getFinishedSpans().find(s => s.name === "moyai.runner.restore")
+    assert.ok(span)
+    assert.equal(span.attributes["moyai.checkpoint.codec"], "gzip")
+    assert.equal(span.attributes["moyai.checkpoint.bytes"], archive.length)
+    for (const name of ["response_headers_ms", "first_byte_ms", "stream_read_wait_ms", "tar_write_wait_ms", "tar_finalize_ms", "extract_ms", "native_ms"]) {
+      const value = span.attributes[`moyai.restore.${name}`]
+      assert.ok(typeof value === "number" && value >= 0, name)
     }
   })
 

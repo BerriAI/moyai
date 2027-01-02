@@ -3,11 +3,18 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance, FastifyReply } from "fastify"
 
+declare module "fastify" {
+  interface FastifyContextConfig {
+    /** The route checks a token of its own, which an agent holds, so a local runner does not ask for its key too. */
+    ownToken?: boolean
+  }
+}
+
 type CreateServer = (signal: AbortSignal, reply: FastifyReply, body: unknown) => McpServer | Promise<McpServer>
 
 export function registerTurnMcp(app: FastifyInstance, path: string, bodyLimit?: number) {
   let current: { token: string; done: AbortController; signal: AbortSignal; create: CreateServer } | undefined
-  app.post(path, { bodyLimit }, async (request, reply) => {
+  app.post(path, { bodyLimit, config: { ownToken: true } }, async (request, reply) => {
     if (!current || current.signal.aborted || request.headers.authorization !== `Bearer ${current.token}`) {
       return reply.code(403).send()
     }

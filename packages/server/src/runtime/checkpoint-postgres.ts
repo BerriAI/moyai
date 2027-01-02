@@ -176,7 +176,7 @@ export class PostgresCheckpointStore {
   }
 
   /** Opens a consistent snapshot of one archive. The returned stream owns the connection until it closes. */
-  async open(key: string): Promise<{ bytes: number; stream: Readable } | undefined> {
+  async open(key: string, timing?: { dbReadMs: number }): Promise<{ bytes: number; stream: Readable } | undefined> {
     let stream: Readable | undefined
     let reason: Error | undefined
     const abort = (err: Error) => {
@@ -228,10 +228,12 @@ export class PostgresCheckpointStore {
           const batchStart = seq
           const batchEnd = Math.min(batchStart + READ_BATCH_CHUNKS, manifest.chunks)
           reading = true
+          const readStarted = performance.now()
           conn.query<{ seq: number; data: Buffer }>(
             "SELECT seq, data FROM checkpoint_chunks WHERE key = $1 AND generation = $2 AND seq >= $3 AND seq < $4 ORDER BY seq ASC",
             [key, manifest.generation, batchStart, batchEnd],
           ).then(result => {
+            if (timing) timing.dbReadMs += performance.now() - readStarted
             reading = false
             if (this.destroyed) return
             const rows = result.rows
@@ -342,10 +344,20 @@ export function registerPostgresCheckpointRelay(app: FastifyInstance, checkpoint
       if (!verifyCheckpointSignature(req.params.key, req.method, req.query, secret)) return reply.status(401).send(unauthorized)
       if (!validCheckpointKey(req.params.key)) return reply.status(400).send({ error: "Invalid checkpoint key" })
       const started = performance.now()
-      const found = await checkpoints.open(req.params.key)
+      const timing = { dbReadMs: 0, writeWaitMs: 0 }
+      const found = await checkpoints.open(req.params.key, timing)
       if (!found) return reply.status(404).send({ error: "Checkpoint not found" })
+      let drainStarted: number | undefined
+      found.stream.on("pause", () => {
+        if (reply.raw.writableNeedDrain) drainStarted ??= performance.now()
+      })
+      reply.raw.on("drain", () => {
+        if (drainStarted === undefined) return
+        timing.writeWaitMs += performance.now() - drainStarted
+        drainStarted = undefined
+      })
       reply.raw.once("close", () => found.stream.destroy())
-      reply.raw.once("finish", () => console.info("[moyai-checkpoint] served", { key: req.params.key, bytes: found.bytes, durationMs: performance.now() - started }))
+      reply.raw.once("finish", () => console.info("[moyai-checkpoint] served", { key: req.params.key, bytes: found.bytes, durationMs: performance.now() - started, ...timing }))
       return reply.type("application/gzip").header("content-length", found.bytes).send(found.stream)
     })
   })

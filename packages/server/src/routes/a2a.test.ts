@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto"
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import Fastify from "fastify"
@@ -7,6 +8,9 @@ import { MemoryStore } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { TaskRequest } from "../runtime/tasks.js"
 import { registerA2ARoutes } from "./a2a.js"
+import { botCallbackKey } from "../gateway/agents.js"
+import { signDelegation } from "../gateway/a2a-gateway.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const timestamp = "2026-12-17T00:00:00.000Z"
 const secretEnv = { MOYAI_AUTH_MODE: "dev", MOYAI_A2A_SECRET: ["demo", "a2a", "secret"].join("-") }
@@ -50,7 +54,7 @@ function sendMessage(text: string, extra: Record<string, unknown> = {}) {
 describe("a2a routes", () => {
   it("rejects a missing or wrong bearer and accepts the configured secret", async () => {
     const store = new MemoryStore()
-    await store.upsertBot(bot())
+    await botStore(store).upsertBot(bot())
     const server = app(store)
     const unauthenticated = await server.inject({ method: "POST", url: "/a2a/bots/bot-1", payload: sendMessage("fix it") })
     assert.equal(unauthenticated.statusCode, 401)
@@ -64,7 +68,7 @@ describe("a2a routes", () => {
 
   it("refuses to serve without a secret outside isolated dev deployments", async () => {
     const store = new MemoryStore()
-    await store.upsertBot(bot())
+    await botStore(store).upsertBot(bot())
     const server = app(store, { env: { MOYAI_AUTH_MODE: "accounts" } })
     const response = await server.inject({ method: "POST", url: "/a2a/bots/bot-1", payload: sendMessage("fix it") })
     assert.equal(response.statusCode, 503)
@@ -72,9 +76,9 @@ describe("a2a routes", () => {
 
   it("serves an agent card for an enabled bot and 404s a disabled one", async () => {
     const store = new MemoryStore()
-    await store.upsertBot(bot())
-    await store.upsertBot(bot({ id: "bot-2", name: "Off", enabled: false }))
-    await store.upsertBot(bot({ id: "bot-3", ownerId: "another-user", visibility: "organization" }))
+    await botStore(store).upsertBot(bot())
+    await botStore(store).upsertBot(bot({ id: "bot-2", name: "Off", enabled: false }))
+    await botStore(store).upsertBot(bot({ id: "bot-3", ownerId: "another-user", visibility: "organization" }))
     const server = app(store, { env: { ...secretEnv, MOYAI_PUBLIC_URL: "https://moyai.example.test/" } })
     const card = await server.inject({ method: "GET", url: "/a2a/bots/bot-1/.well-known/agent-card.json", headers: bearer })
     assert.equal(card.statusCode, 200)
@@ -93,7 +97,7 @@ describe("a2a routes", () => {
 
   it("advertises the configured A2A URL instead of the public URL", async () => {
     const store = new MemoryStore()
-    await store.upsertBot(bot())
+    await botStore(store).upsertBot(bot())
     const server = app(store, { env: {
       ...secretEnv,
       MOYAI_PUBLIC_URL: "https://moyai.example.test",
@@ -106,7 +110,7 @@ describe("a2a routes", () => {
 
   it("starts a bot task from message/send and returns a submitted task", async () => {
     const store = new MemoryStore()
-    await store.upsertBot(bot())
+    await botStore(store).upsertBot(bot())
     const requests: TaskRequest[] = []
     const server = app(store, {
       startTask: (async (input: TaskRequest) => {
@@ -134,7 +138,7 @@ describe("a2a routes", () => {
 
   it("rejects continuations, empty prompts, unknown methods, and a full bot", async () => {
     const store = new MemoryStore()
-    await store.upsertBot(bot())
+    await botStore(store).upsertBot(bot())
     const busy = app(store, { startTask: (async () => null) as SessionOrchestrator["startTask"] })
     const continuation = await busy.inject({
       method: "POST", url: "/a2a/bots/bot-1", headers: bearer, payload: sendMessage("more", { taskId: "sess-1" }),
@@ -156,7 +160,7 @@ describe("a2a routes", () => {
 
   it("reports task status transitions and the final assistant message through tasks/get", async () => {
     const store = new MemoryStore()
-    await store.upsertBot(bot())
+    await botStore(store).upsertBot(bot())
     const session = await store.createSession(taskSession())
     const server = app(store)
     const get = (id: string) => server.inject({
@@ -202,8 +206,8 @@ describe("a2a routes", () => {
 
   it("hides sessions that are not tasks of the addressed bot", async () => {
     const store = new MemoryStore()
-    await store.upsertBot(bot())
-    await store.upsertBot(bot({ id: "bot-2", name: "Other" }))
+    await botStore(store).upsertBot(bot())
+    await botStore(store).upsertBot(bot({ id: "bot-2", name: "Other" }))
     const chat = await store.createSession(taskSession({ id: "sess-chat", taskKey: null }))
     const foreign = await store.createSession(taskSession({ id: "sess-foreign", botId: "bot-2" }))
     const server = app(store)
@@ -214,5 +218,104 @@ describe("a2a routes", () => {
       })
       assert.equal(response.json().error.code, -32001)
     }
+  })
+})
+
+describe("gateway-routed delegation assertions", () => {
+  const env = {
+    MOYAI_AUTH_MODE: "accounts",
+    MOYAI_A2A_SECRET: secretEnv.MOYAI_A2A_SECRET,
+    MOYAI_SESSION_SECRET: "a2a-route-test-secret-0123456789abcdef",
+  }
+  const config = loadConfig(env)
+  const assertion = {
+    ownerId: "user-dev", teamId: null, botId: "bot-1",
+    parentSessionId: "sess-parent", parentRunId: "run-parent", messageId: "msg-1",
+  }
+
+  function delegated(signed: object) {
+    return sendMessage("Check the rollout", { metadata: { moyaiDelegation: signed } })
+  }
+
+  it("accepts a provisioned callback key only for its own signed delegation", async () => {
+    const store = new MemoryStore()
+    await botStore(store).upsertBot(bot())
+    const server = app(store, { env })
+    const send = (id: string, payload: object) => server.inject({ method: "POST", url: "/a2a/bots/bot-1",
+      headers: { authorization: `Bearer ${botCallbackKey(env.MOYAI_A2A_SECRET, id)}` }, payload })
+    const payload = delegated(signDelegation(config.sessionSecret, assertion))
+    assert.equal((await send("bot-2", payload)).statusCode, 401)
+    assert.equal((await send("bot-1", sendMessage("unsigned"))).statusCode, 401)
+    assert.equal((await send("bot-1", payload)).json().result.kind, "task")
+  })
+
+  it("supplies the owner identity and parent turn from a valid assertion", async () => {
+    const store = new MemoryStore()
+    await botStore(store).upsertBot(bot())
+    const inputs: TaskRequest[] = []
+    const server = app(store, { env, startTask: (async (input: TaskRequest) => {
+      inputs.push(input)
+      const session = await store.createSession(taskSession({ title: `Fixer: ${input.prompt}` }))
+      return { session, deduplicated: false }
+    }) as SessionOrchestrator["startTask"] })
+
+    // Without an assertion, accounts mode has no request identity and the bot is hidden.
+    const anonymous = await server.inject({ method: "POST", url: "/a2a/bots/bot-1", headers: bearer, payload: sendMessage("fix it") })
+    assert.equal(anonymous.statusCode, 404)
+
+    const signed = signDelegation(config.sessionSecret, assertion)
+    const response = await server.inject({ method: "POST", url: "/a2a/bots/bot-1", headers: bearer, payload: delegated(signed) })
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.json().result.kind, "task")
+    assert.equal(inputs.length, 1)
+    assert.equal(inputs[0].userId, "user-dev")
+    assert.equal(inputs[0].teamId, null)
+    assert.equal(inputs[0].parentSessionId, "sess-parent")
+    assert.equal(inputs[0].parentRunId, "run-parent")
+    assert.equal(inputs[0].background, true)
+    assert.equal(inputs[0].ownerDelegated, undefined)
+    assert.equal(inputs[0].operationKey, "a2a:msg-1")
+  })
+
+  it("rejects tampered, expired, misaddressed and mismatched assertions without starting a task", async () => {
+    const store = new MemoryStore()
+    await botStore(store).upsertBot(bot())
+    let started = 0
+    const server = app(store, { env, startTask: (async () => { started++; throw new Error("unreachable") }) as unknown as SessionOrchestrator["startTask"] })
+    const send = (payload: Record<string, unknown>) =>
+      server.inject({ method: "POST", url: "/a2a/bots/bot-1", headers: bearer, payload })
+
+    const signed = signDelegation(config.sessionSecret, assertion)
+    const tampered = await send(delegated({ ...signed, ownerId: "someone-else" }))
+    assert.match(tampered.json().error.message, /Invalid or expired delegation assertion/)
+    const expired = await send(delegated(signDelegation(config.sessionSecret, { ...assertion, exp: Math.floor(Date.now() / 1000) - 10 })))
+    assert.match(expired.json().error.message, /Invalid or expired delegation assertion/)
+    // Signed for another bot: refused even though the signature itself is valid.
+    const misaddressed = await send(delegated(signDelegation(config.sessionSecret, { ...assertion, botId: "bot-2" })))
+    assert.match(misaddressed.json().error.message, /Invalid or expired delegation assertion/)
+    // Assertion signs msg-1 but the envelope sends another messageId.
+    const mismatched = await send({
+      jsonrpc: "2.0", id: 1, method: "message/send",
+      params: { message: { messageId: "msg-other", parts: [{ kind: "text", text: "x" }], metadata: { moyaiDelegation: signed } } },
+    })
+    assert.match(mismatched.json().error.message, /does not match this message/)
+    assert.equal(started, 0)
+  })
+
+  it("refuses delegation assertions on a deployment that kept the default session secret", async () => {
+    const weakEnv = { MOYAI_AUTH_MODE: "proxy", MOYAI_A2A_SECRET: secretEnv.MOYAI_A2A_SECRET }
+    const weakSecret = loadConfig(weakEnv).sessionSecret
+    const store = new MemoryStore()
+    await botStore(store).upsertBot(bot())
+    let started = 0
+    const server = app(store, { env: weakEnv, startTask: (async () => { started++; throw new Error("unreachable") }) as unknown as SessionOrchestrator["startTask"] })
+    const exp = Math.floor(Date.now() / 1000) + 60
+    // Anyone can compute this signature: the default secret is public.
+    const sig = createHmac("sha256", `moyai-a2a-delegation-v1:${weakSecret}`).update(JSON.stringify([
+      assertion.ownerId, assertion.teamId, assertion.botId, assertion.parentSessionId, assertion.parentRunId, assertion.messageId, exp,
+    ])).digest("base64url")
+    const forged = await server.inject({ method: "POST", url: "/a2a/bots/bot-1", headers: bearer, payload: delegated({ ...assertion, exp, sig }) })
+    assert.match(forged.json().error.message, /Invalid or expired delegation assertion/)
+    assert.equal(started, 0)
   })
 })

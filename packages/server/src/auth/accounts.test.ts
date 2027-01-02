@@ -11,6 +11,7 @@ import { SsoConfiguration } from "./sso.js"
 import { createServer } from "../index.js"
 import { desktopKeyPair, openSignIn } from "@moyai/shared/desktop-sign-in"
 import { LiteLLMGateway } from "../gateway/litellm.js"
+import { GatewayCredentials } from "../credentials/gateway.js"
 import { GatewaySettings } from "../gateway/settings.js"
 import { ProfileStore } from "../profiles.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
@@ -140,6 +141,24 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual((await save("  Short replies  ")).json(), { responsePreference: "Short replies" })
     assert.equal((await call("GET", "/api/me", member)).json().responsePreference, "Short replies")
     assert.equal((await call("GET", "/api/me", admin)).json().responsePreference, null)
+    const skip = (change: unknown, id = accountId) => call("PUT", "/api/me/knowledge-skips", member, { accountId: id, change })
+    const skips = async (user = member) => (await call("GET", "/api/me", user)).json().knowledgeSkips
+    const [one, two] = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"]
+    const none = { team: false, entries: [] }
+    assert.deepEqual(await skips(), none)
+    assert.equal((await skip({ team: true }, adminId)).statusCode, 409)
+    for (const bad of [{}, { team: "yes" }, { entry: one }, { entry: "one", skip: true }, { team: true, entry: one, skip: true }]) {
+      assert.equal((await skip(bad)).statusCode, 400)
+    }
+    assert.deepEqual((await skip({ team: true })).json(), { knowledgeSkips: { team: true, entries: [] } })
+    await Promise.all([skip({ entry: one, skip: true }), skip({ entry: two, skip: true }), skip({ entry: one, skip: true })])
+    assert.deepEqual({ ...await skips(), entries: (await skips()).entries.sort() }, { team: true, entries: [one, two] })
+    assert.deepEqual(await skips(admin), none)
+    await skip({ team: false })
+    await skip({ entry: one, skip: false })
+    assert.deepEqual(await skips(), { team: false, entries: [two] })
+    await skip({ entry: two, skip: false })
+    assert.deepEqual(await skips(), none)
     assert.deepEqual((await save("  ")).json(), { responsePreference: null })
     assert.equal((await call("GET", "/api/me", member)).json().responsePreference, null)
 
@@ -651,6 +670,9 @@ describe("accounts, roles and settings", () => {
     let lastSignal: RequestInit["signal"]
     t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
       last = new Headers(init.headers).get("authorization") ?? ""
+      if (String(url).endsWith("/v1/agents")) return Response.json([{
+        agent_id: "reviewer", agent_name: "Reviewer", litellm_params: { api_key: "private" },
+      }])
       lastSignal = init.signal
       if (beforeValidation) await beforeValidation()
       if (last !== "Bearer " + first && last !== "Bearer " + second) return new Response(null, { status: 401 })
@@ -708,11 +730,27 @@ describe("accounts, roles and settings", () => {
     assert.equal((await login.request(user.id, "/v1/models", {}, turn.revision, onUpstreamRequest)).status, 200)
     assert.equal(lastSignal, signal)
     assert.deepEqual(events, ["start", "finish"])
-    const access = await new LiteLLMGateway(config, login, gateway).runnerAccess(user.id, "turn", "", true)
+    const client = new LiteLLMGateway(config, login, gateway)
+    const access = await client.runnerAccess(user.id, "turn", "", true)
+    const credentials = new GatewayCredentials(store, client)
+    assert.ok(access.gatewayRevision)
+    const delegate = credentials.delegationRequest(user.id, access.gatewayRevision)!
+    last = ""
+    await delegate("/a2a/moyai-worker", { method: "POST" })
+    assert.equal(last, "Bearer " + first)
+    last = ""
+    const catalog = await call("GET", "/api/integrations/agents", member)
+    assert.deepEqual(catalog.json(), { agents: [{ id: "reviewer", name: "Reviewer", description: "", skills: [] }] })
+    assert.equal(last, "Bearer " + first)
     assert.ok(access.skills?.management)
     assert.ok(!JSON.stringify(access).includes(first))
     const discover = () => call("POST", "/api/management", member, { group: "discover" })
     assert.ok((await discover()).json().mcp.includes("request"))
+    assert.equal((await discover()).json().models, false)
+    // Providers and models change the gateway for everyone, so a member is refused before any write.
+    assert.equal((await call("GET", "/api/integrations/gateway-models", member)).statusCode, 403)
+    assert.equal((await call("POST", "/api/integrations/gateway-providers", member, { name: "work", provider: "openai", values: { api_key: randomUUID() } })).statusCode, 403)
+    assert.equal((await call("GET", "/api/integrations/gateway-model-catalog?provider=openai", member)).statusCode, 403)
     team = false
     assert.ok(!(await discover()).json().mcp.includes("request"))
     restricted = true
@@ -724,6 +762,9 @@ describe("accounts, roles and settings", () => {
     assert.equal((await save(first)).statusCode, 409)
     revision = await currentRevision()
     assert.equal(await login.hasActiveGrant(user.id, turn.revision), false)
+    last = ""
+    await assert.rejects(delegate("/a2a/moyai-worker", { method: "POST" }))
+    assert.equal(last, "", "an old turn must not use the replacement key or deployment credential")
     assert.equal((await call("GET", "/api/models", member)).statusCode, 200)
     assert.ok(String(last) === "Bearer " + second)
     beforeValidation = async () => {
@@ -756,6 +797,7 @@ describe("accounts, roles and settings", () => {
     const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     assert.equal((await call("GET", path, admin)).json().url, "")
     assert.deepEqual((await call("GET", "/api/models", admin)).json(), { models: [] })
+    assert.equal((await call("GET", "/api/me", admin)).json().gatewayConnected, false)
 
     const token = randomUUID()
     const input = { url: gatewayUrl + "/v1/", method: "service-account", token }
@@ -766,6 +808,7 @@ describe("accounts, roles and settings", () => {
     assert.equal(saved.statusCode, 200)
     assert.deepEqual(saved.json(), { url: gatewayUrl, method: "service-account", hasToken: true, supportsPasswordSkills: true, updatedAt: saved.json().updatedAt })
     assert.ok(!saved.body.includes(token))
+    assert.equal((await call("GET", "/api/me", admin)).json().gatewayConnected, true)
     const row = await store.getSetting("ai_gateway")
     assert.ok(row?.value.token)
     assert.ok(!JSON.stringify(row).includes(token))
@@ -1603,5 +1646,33 @@ describe("accounts, roles and settings", () => {
     await store.updateUser("oidc-sso-admin", { passwordHash: "hash" })
     assert.equal(await sso.seed({ ...seed, issuer: otherIssuer }), "applied")
     assert.equal((await sso.view()).issuer, otherIssuer)
+  })
+})
+
+describe("the first voice call", () => {
+  it("is remembered for the person on every device they sign in from, and for nobody else", async t => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+      if (url === `${gatewayUrl}/v1/models`) return Response.json({ data: [{ id: "openai/gpt-realtime" }] })
+      if (url === `${gatewayUrl}/v1/realtime/client_secrets`) return Response.json({ value: "one-call-secret" })
+      if (url === `${gatewayUrl}/v1/realtime/calls`) return new Response("v=0 answer", { status: 201 })
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+    const { call, cookieFrom } = await moyai(t)
+    const cookie = "__Host-moyai_account"
+    const laptop = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), cookie)
+    await call("POST", "/api/admin/users", laptop, { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    const signIn = async (email: string, password: string) => cookieFrom(await call("POST", "/api/auth/password", {}, { email, password }), cookie)
+    const grace = await signIn("grace@example.test", memberPassword)
+    const used = async (cookies: Record<string, string>) => (await call("GET", "/api/speech", cookies)).json().talkUsed
+    assert.deepEqual([await used(laptop), await used(grace)], [false, false])
+    assert.equal((await call("GET", "/api/speech")).statusCode, 401)
+
+    const answered = await call("POST", "/api/talk", laptop, { sdp: "v=0 offer" })
+    assert.equal(answered.statusCode, 200)
+    assert.deepEqual(answered.json(), { sdp: "v=0 answer" })
+    const phone = await signIn("ada@example.test", adminPassword)
+    assert.notDeepEqual(phone, laptop)
+    assert.deepEqual([await used(laptop), await used(phone), await used(grace)], [true, true, false])
   })
 })

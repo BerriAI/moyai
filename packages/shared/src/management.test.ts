@@ -1,6 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { safeManagementErrorDetail } from "./management.js"
+import { skillManagementErrorClass } from "./tool-errors.js"
 
 describe("safeManagementErrorDetail", () => {
   const detail = "Security scanning is not configured"
@@ -30,4 +31,14 @@ describe("safeManagementErrorDetail", () => {
   for (const [name, input, expected] of cases) {
     it(name, () => assert.equal(safeManagementErrorDetail(input), expected))
   }
+})
+
+describe("skillManagementErrorClass", () => {
+  it("types every gateway status a management call can fail with", () => {
+    for (const [status, code] of [
+      [400, "invalid_request"], [413, "invalid_request"], [422, "invalid_request"], [401, "access_denied"], [403, "access_denied"],
+      [404, "not_found"], [409, "conflict"], [429, "rate_limited"], [500, "failed"],
+      [502, "network_error"], [503, "network_error"], [504, "network_error"],
+    ] as const) assert.equal(skillManagementErrorClass(status), "skills.management_" + code, String(status))
+  })
 })

@@ -11,9 +11,51 @@ Moyai runs coding harnesses (**Claude Code, Codex, Hermes, OpenCode, Pi, GitHub 
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)](packages)
 [![Kubernetes](https://img.shields.io/badge/Deploy-Helm%20%2B%20Kubernetes-326CE5?logo=kubernetes&logoColor=white)](docs/deploy.md)
 
-[Deploy on Kubernetes](docs/deploy.md) · [macOS desktop app](docs/desktop.md) · [CLI](docs/cli.md) · [Docs](docs)
+[Run locally](#run-locally) · [Deploy on Kubernetes](docs/deploy.md) · [macOS desktop app](docs/desktop.md) · [CLI](docs/cli.md) · [Docs](docs)
 
 </div>
+
+## Run locally
+
+Run the same web app, harnesses and sessions on your own machine with one command. No Docker, Kubernetes, database, sign-in or separate gateway. You need Node.js 22 or newer and a model key.
+
+```bash
+npm ci
+export ANTHROPIC_API_KEY=...   # and/or OPENAI_API_KEY
+npm run moyai
+```
+
+Without a checkout, install a [release](https://github.com/BerriAI/moyai/releases) with one command and run `moyai` from any folder. It needs Node.js 22 or later, npm, curl and tar:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install-local.sh | bash -s -- v2026.1230.353
+moyai
+```
+
+Leave out the tag to install the latest release. The script downloads that release, builds it, which takes a few minutes, and installs it with npm. If you cannot write to npm's global folder it installs under `~/.local` and tells you to add `~/.local/bin` to your `PATH`. Set `MOYAI_INSTALL_PREFIX` to choose the folder. An installed Moyai keeps itself current. Once a day a launch looks for a newer release and builds it in the background, and the next launch runs it. `moyai --upgrade` builds the latest release right away, and `MOYAI_AUTO_UPGRADE=false` stays on the release you installed. To remove it, run the `npm uninstall` command the script prints, which names the folder it installed to, and delete `~/.moyai/upgrade`.
+
+The npm package is not published yet. Once it is, `npx @berriai/moyai` does the same without an install.
+
+The first run asks two questions, picked with the arrow keys, and saves the answers in `~/.moyai/settings.json`: whether models come from the keys above or from an AI gateway you already run, and whether to use Moyai in the browser or in the terminal. Run `npm run moyai -- --setup` (or `moyai --setup` when installed) to change them, or edit the file:
+
+```json
+{
+  "interface": "browser",
+  "gateway": { "baseUrl": "https://litellm.example.com", "signIn": "sso" }
+}
+```
+
+`interface` is `browser` or `cli`. Leave out `gateway` to use your Anthropic and OpenAI keys. With `"signIn": "sso"` no key is stored: Moyai sends you to the gateway to sign in and uses your own models and tools there. This needs a LiteLLM gateway with hosted sign-in. A sign-in lasts until Moyai stops, so each launch signs in again. Use `"signIn": "key"` with an `"apiKey"` for a gateway key instead. In the browser, open the `127.0.0.1` link it prints. In the terminal, `/browser` opens the web app, and arguments after `--` go to the [CLI](docs/cli.md), for example `npm run moyai -- -p "fix the failing test"`. The first run also builds the app, which takes about a minute. After that it starts in one to two seconds.
+
+- **Harnesses.** Claude Code and Codex come with the checkout. Other harnesses show up when their command is on your `PATH`.
+- **Models.** Your keys stay in the launcher. Harnesses get a per-run token for a loopback relay that forwards to Anthropic and OpenAI. A saved gateway, or `LITELLM_API_BASE` and `LITELLM_API_KEY` for one run, replaces the relay.
+- **Sandbox.** Each session runs in its own runner process and its own folder under `~/.moyai/sessions`. The folder is the workspace: pausing or restarting never replaces it with an older checkpoint. This is not an isolation boundary: the agent runs as you, with your files, credentials and network. Use the [Kubernetes deployment](docs/deploy.md) when you need isolation.
+- **What is left out.** Sign-in, teams, roles, Slack and Teams. You are the only user and the app only answers on `127.0.0.1`.
+- **Sessions.** Chats are kept in memory and end when you stop Moyai. Their files stay in `~/.moyai/sessions`. Set `DATABASE_URL` to a PostgreSQL database to keep chats across restarts.
+
+Set `PORT` to change the port (default 8787) and `MOYAI_HOME` to move `~/.moyai`. Run `npm run build` after pulling new code.
+
+## Cloud architecture
 
 ```mermaid
 flowchart LR
@@ -45,7 +87,7 @@ flowchart LR
 
 ---
 
-## Quick start
+## Kubernetes quick start
 
 To evaluate Moyai, deploy it with Temporal, OpenSandbox, and a bundled PostgreSQL on any Kubernetes cluster with one command. The bundled PostgreSQL has one pod, one volume, and no backups; for production, use [external PostgreSQL](docs/deploy.md#deploy-for-production).
 
@@ -84,6 +126,7 @@ For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_E
 
 ```
 packages/
+  core/     # LiteLLM gateway client: calling the gateway, model listing, inference keys
   shared/   # Zod schemas, ACP/runner protocol, harness & blueprint catalogs
   runner/   # In-sandbox TypeScript ACP v1 runner, activity probe, workspace checkpointing
   server/   # Fastify API, Temporal session worker, Drizzle/Postgres, OpenSandbox SDK, LiteLLM, OTel
@@ -104,6 +147,8 @@ charts/
 
 See [VISION.md](VISION.md) for the design philosophy: let the model and harness do the heavy lifting, add only what they cannot do for themselves.
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the target layout: a thin `@moyai/core`, a `@moyai/durable` server, and everything else as an app or plugin. The packages above are what is in the repo today.
+
 ---
 
 ## Documentation
@@ -113,8 +158,8 @@ See [VISION.md](VISION.md) for the design philosophy: let the model and harness 
 | **Deploy** | [Kubernetes deployment](docs/deploy.md) · [Operations & scaling](docs/operations.md) |
 | **Connect** | [LiteLLM](docs/connect-litellm.md) · [GitHub](docs/connect-github.md) · [GitLab](docs/connect-gitlab.md) · [Slack](docs/connect-slack.md) · [Okta](docs/connect-okta.md) · [Entra ID](docs/connect-entra.md) |
 | **Sign-in & access** | [Authentication, SSO & GitHub access](docs/authentication.md) · [Users and teams](docs/users-and-teams.md) · [Custom roles](docs/custom-roles.md) · [Workload identity](docs/workload-identity.md) |
-| **Use** | [Using Moyai](docs/using-moyai.md) · [Slack & Teams bots](docs/slack-and-teams.md) · [Desktop app](docs/desktop.md) · [CLI](docs/cli.md) · [Computer](docs/computer.md) · [Voice](docs/voice.md) |
-| **Extend** | [Sandbox plugins](docs/sandbox-plugins.md) · [A2A](docs/a2a.md) · [Credential broker](docs/credential-broker.md) · [Automation credentials](docs/automation-credentials.md) |
+| **Use** | [Using Moyai](docs/using-moyai.md) · [Slack & Teams bots](docs/slack-and-teams.md) · [Desktop app](docs/desktop.md) · [CLI](docs/cli.md) · [Computer](docs/computer.md) · [Talk](docs/talk.md) · [Voice](docs/voice.md) · [Spoken voice](docs/spoken-voice.md) |
+| **Extend** | [Sandbox plugins](docs/sandbox-plugins.md) · [Moyai plugins](docs/plugins.md) · [Add your own harness](docs/custom-harness.md) · [Run a turn with `@moyai/core`](docs/core.md) · [Plugin security model](docs/plugin-security.md) · [A2A](docs/a2a.md) · [Use Moyai from Claude (MCP)](docs/mcp.md) · [Credential broker](docs/credential-broker.md) · [Automation credentials](docs/automation-credentials.md) |
 
 ---
 

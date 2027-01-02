@@ -17,7 +17,9 @@ export async function gatewayAction<T>(body: Action, signal?: AbortSignal): Prom
       413: "The file is too large. Choose a ZIP up to 10 MB.",
       422: "Check the supplied fields and file contents.",
     }
-    throw new Error(errors[response.status] || "Couldn’t confirm the result. Refresh before trying again.")
+    // The server only sends a detail that is safe to show.
+    const detail = response.status === 400 ? (await response.json().catch(() => undefined))?.detail : undefined
+    throw new Error((typeof detail === "string" && detail) || errors[response.status] || "Couldn’t confirm the result. Refresh before trying again.")
   }
   if (response.headers.get("content-type")?.includes("application/zip")) {
     const link = document.createElement("a")

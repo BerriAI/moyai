@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
@@ -28,7 +28,7 @@ import type { AppConfig } from "../config.js"
 import { imageType } from "../image-type.js"
 import { proxyMedia } from "./media-proxy.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
-import { runWakesParent, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { mcpCreatePrefix, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { nextCheckIn } from "../runtime/session-wakes.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
@@ -37,7 +37,7 @@ import type { SkillsHub } from "../gateway/skills.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import type { AgentChatRegistry } from "../agentchat/registry.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
-import { isDotSession, WORKSPACE_MEDIA_TYPES } from "@moyai/shared"
+import { WORKSPACE_MEDIA_TYPES } from "@moyai/shared"
 import { actingUser, getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { PostHogFeedback } from "../posthog-feedback.js"
@@ -45,6 +45,10 @@ import { pullRequestApprovalId } from "../credentials/github.js"
 import { GitHubAccessError } from "../github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
+import { keepTalkTurns } from "./talk.js"
+import { goalStore } from "../plugins/goals/store.js"
+import { botStore } from "../plugins/bots/store.js"
+import { sessionThumbnail } from "./session-thumbnail.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -68,14 +72,31 @@ const SessionGitPatchQuery = z.object({
   // The pre-rename path: pairs both sides so a staged rename diffs as edits, not a full addition.
   from: z.string().min(1).max(1024).optional(),
 })
+const unpersonalizedMentions = "This chat is unpersonalized, so skills and connectors are off. Start a personalized chat to use them."
 const SessionGitChangesQuery = z.object({ path: z.string().min(1).max(512) })
+// A comment keeps the connection open but a browser never shows it to the page. A client that asks with
+// ?ping=1 gets an event it can see, so it can tell a dead connection from a quiet one.
+const heartbeatFrame = (request: { query: unknown }) =>
+  (request.query as { ping?: string }).ping === "1" ? "event: ping\ndata: {}\n\n" : ": ping\n\n"
+// Past this many changed rows the list stream tells its client to load the whole list.
+const MAX_SIGNALLED_ROWS = 20
 const WorkspaceListQuery = z.object({ dir: z.string().min(1).max(1024).default(".") })
 const WorkspaceFileQuery = z.object({ file: z.string().min(1).max(1024) })
+
+// How many events one request for part of a conversation may ask for, and how many a page of history holds by default.
+const MAX_EVENT_PAGE = 2000
+const HISTORY_PAGE = 500
+/** Query values arrive as text. Only plain digits from 1 to `max` count, so "1e3" or a repeated parameter is refused with null, not guessed at. */
+function eventCount(value: string, max: number) {
+  const count = /^\d{1,10}$/.test(value) ? Number(value) : 0
+  return count >= 1 && count <= max ? count : null
+}
 
 // What a participant can do with someone else's session. Everything else stays with its owner.
 const participantRoutes = new Set([
   "GET /api/sessions/:id",
   "GET /api/sessions/:id/events",
+  "GET /api/sessions/:id/history",
   "GET /api/sessions/:id/images/:name",
   "GET /api/sessions/:id/media/:name",
   "GET /api/sessions/:id/uploads/:fileId",
@@ -109,7 +130,7 @@ export function registerSessionRoutes(
   // Goals still in flight ride the session list and its live stream so the
   // sidebar can show them; finished goals stay on the session page only.
   async function attachGoals(sessions: Session[]): Promise<Session[]> {
-    const goals = await store.listGoals(LIVE_GOAL_STATES)
+    const goals = await goalStore(store).listGoals(LIVE_GOAL_STATES)
     if (!goals.length) return sessions
     const bySession = new Map(goals.map(goal => [goal.sessionId, goal]))
     return sessions.map(session => {
@@ -128,28 +149,20 @@ export function registerSessionRoutes(
     })
   }
   // A working child says whether its parent is waiting on it: only a turn whose result wakes the parent counts.
-  // Only children that can report are looked up: a task by its one admitted turn, a plain child by its
-  // unfinished turns. A list without this is still worth sending.
+  // Only children that can report are looked up, all of them in one query: a sidebar with many working
+  // children is rebuilt on every change. A list without this is still worth sending.
   async function attachReports(sessions: Session[]): Promise<Session[]> {
-    return Promise.all(sessions.map(async session => {
-      if (!session.parentSessionId || !["running", "allocating", "checkpointing"].includes(session.status)) return session
-      if (session.botId && !session.taskKey) return session
-      const wakes = await Promise.resolve().then(async () => {
-        const admitted = session.taskKey ? await store.findRunByOperationKey(session.id, session.taskKey) : null
-        const runs = session.taskKey ? (admitted && !admitted.finishedAt ? [admitted] : []) : await store.listRuns(session.id, { unfinishedOnly: true })
-        for (const run of runs) {
-          if (await runWakesParent(store, session, run)) return true
-        }
-        return false
-      }).catch(() => false)
-      return wakes ? { ...session, wakesParent: true } : session
-    }))
+    const working = sessions.filter(session => session.parentSessionId
+      && ["running", "allocating", "checkpointing"].includes(session.status) && !(session.botId && !session.taskKey))
+    if (!working.length) return sessions
+    const waking = new Set(await Promise.resolve().then(() => store.sessionsWakingParent(working.map(session => session.id))).catch(() => []))
+    return sessions.map(session => waking.has(session.id) ? { ...session, wakesParent: true } : session)
   }
   // Name the owner, and leave out how they organize their own sidebar.
   async function sharedFields(session: Session): Promise<Partial<Session>> {
     const owner = await findDirectoryUser(store, session.userId)
     return { sharedBy: owner?.name || owner?.email || "a teammate",
-      folderId: null, boardStage: null, needsYou: null, backlogDraft: null }
+      folderId: null, boardStage: null, needsYou: null, nextSteps: null, activity: null, proof: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
   async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: string[] }> {
@@ -182,7 +195,8 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const session = sessionId && await store.getSession(sessionId)
-    if (session && isDotSession(session) && (actingUser(request) || session.userId !== user.id)) {
+    // An agent acting as the owner uses the session tools, which know which session is asking.
+    if (session && session.incognito && (actingUser(request) || session.userId !== user.id)) {
       return reply.status(404).send({ error: "Session not found" })
     }
     if (session && session.userId !== user.id && participantRoutes.has(`${request.method === "HEAD" ? "GET" : request.method} ${path}`)
@@ -191,7 +205,7 @@ export function registerSessionRoutes(
       return reply.status(404).send({ error: "Session not found" })
     }
     if (request.method === "POST" && path === "/api/sessions/:id/messages" && session.botId) {
-      const bot = await store.getBot(session.botId)
+      const bot = await botStore(store).getBot(session.botId)
       if (!bot || (session.taskKey && bot.ownerId !== user.id) || !await canUseBot(store, bot, user.id, user.teamId)) {
         return reply.status(404).send({ error: "Bot not found" })
       }
@@ -254,6 +268,7 @@ export function registerSessionRoutes(
       z.object({ folderId: z.string().uuid().nullable() }).strict(),
       z.object({ pinned: z.boolean() }).strict(),
       z.object({ boardStage: ManualBoardStageSchema.nullable() }).strict(),
+      z.object({ acknowledge: z.string().min(1) }).strict(),
       z.object({ permissionMode: PermissionModeSchema }).strict(),
       z.object({ reasoningEffort: ReasoningEffortSchema.nullable() }).strict(),
     ]).parse(request.body)
@@ -269,6 +284,8 @@ export function registerSessionRoutes(
       const session = await store.updateSession(id, "boardStage" in input ? { ...input, needsYou: null } : input)
       if (!session) return reply.code(404).send({ error: "Session not found" })
       return { ok: true, session: { ...session, sandboxEndpoint: null } }
+    } else if ("acknowledge" in input) {
+      await store.acknowledgeAsk(id, input.acknowledge)
     } else if (!await store.moveSession(user.id, id, input.folderId)) {
       return reply.code(404).send({ error: "Session or project not found" })
     }
@@ -278,13 +295,28 @@ export function registerSessionRoutes(
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    // A client the stream told which rows changed asks for those alone, and only those are read: the stream
+    // speaks for the person's own sessions, and their list can hold thousands.
+    const { ids } = request.query as { ids?: string }
+    if (typeof ids === "string") {
+      const wanted = await store.listSessions(user.id, { sidebar: true, ids: [...new Set(ids.split(","))].slice(0, MAX_SIGNALLED_ROWS) })
+      const sessions = await attachReports(await attachCheckIns(user, await attachGoals(wanted.filter(session => !session.incognito || !actingUser(request)))))
+      return { partial: true, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
+    }
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions].filter(s => !isDotSession(s) || (!actingUser(request) && s.userId === user.id)))))
-    return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
+    const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
+      .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id)))))
+    const rows = sessions.map(session => ({ ...session, sandboxEndpoint: null }))
+    const body = JSON.stringify({ folders, sessions: rows,
       // Slack was slow about these. The client asks again shortly.
-      ...(shared.pending.length && { sharedPending: shared.pending }) }
+      ...(shared.pending.length && { sharedPending: shared.pending }) })
+    // A client that already holds this exact list gets a 304 instead of the whole list again.
+    const etag = `W/"${createHash("sha1").update(body).digest("base64url")}"`
+    reply.header("etag", etag)
+    if (request.headers["if-none-match"] === etag) return reply.code(304).send()
+    return reply.type("application/json; charset=utf-8").send(body)
   })
 
   app.get("/api/sessions/stream", async (request, reply) => {
@@ -308,6 +340,35 @@ export function registerSessionRoutes(
         reply.raw.write(`data: ${JSON.stringify(data)}\n\n`)
       }
     }
+    // A client that asks for signals is told which rows changed and fetches them, so a change to one
+    // session does not send the whole list. Without the flag every frame carries the whole list, as before.
+    const { signal, rows: placesRows } = request.query as { signal?: string; rows?: string }
+    const signals = signal === "1"
+    // A client that also sends `rows=1` can place a new row and drop a removed one, so a session that appears
+    // or goes away is named like any other change. Agents start sessions all the time, and without this each
+    // one sends the whole list again.
+    const places = placesRows === "1"
+    let sentRows: Map<string, string> | null = null
+    let sentRest: string | null = null
+    const changedRows = (sessions: Session[], rest: string): { changed: string[] | "all"; added?: string[]; removed?: string[] } => {
+      const rows = new Map(sessions.map(session => [session.id, createHash("sha1").update(JSON.stringify(session)).digest("base64")]))
+      const previous = sentRows
+      const sameRest = previous !== null && rest === sentRest
+      sentRows = rows
+      sentRest = rest
+      if (!sameRest || (!places && rows.size !== previous.size)) return { changed: "all" }
+      const changed: string[] = []
+      const added: string[] = []
+      for (const [id, row] of rows) {
+        const before = previous.get(id)
+        if (before === undefined) added.push(id)
+        else if (before !== row) changed.push(id)
+      }
+      const removed = [...previous.keys()].filter(id => !rows.has(id))
+      const named = changed.length + added.length + removed.length
+      if (!named || named > MAX_SIGNALLED_ROWS || (!places && added.length + removed.length)) return { changed: "all" }
+      return { changed, ...(added.length && { added }), ...(removed.length && { removed }) }
+    }
 
     let closed = false
     let unsubscribe = () => {}
@@ -330,7 +391,7 @@ export function registerSessionRoutes(
       }
     }
 
-    let pendingSessions: Session[] | null = null
+    let pendingSessions: { sessions: Session[]; rest: string } | null = null
     let flushing = false
     const flushSessions = async () => {
       if (flushing || closed) return
@@ -350,7 +411,8 @@ export function registerSessionRoutes(
           }
           if (closed || reply.raw.writableEnded) return
           // A snapshot without goals, check-ins or report-back flags is still worth sending.
-          sendSse({ sessions: await attachReports(await attachCheckIns(user, await attachGoals(next).catch(() => next))) })
+          const sessions = await attachReports(await attachCheckIns(user, await attachGoals(next.sessions).catch(() => next.sessions)))
+          sendSse(signals ? changedRows(sessions, next.rest) : { sessions })
         }
       } finally {
         flushing = false
@@ -359,9 +421,9 @@ export function registerSessionRoutes(
 
     unsubscribe = orchestrator.watchSessions(
       user.id,
-      sessions => {
+      (sessions, rest) => {
         if (closed) return
-        pendingSessions = sessions
+        pendingSessions = { sessions, rest }
         void flushSessions()
       },
       () => { close() },
@@ -377,7 +439,7 @@ export function registerSessionRoutes(
           close()
           return
         }
-        if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+        if (!reply.raw.writableEnded) reply.raw.write(heartbeatFrame(request))
         if (authState === "valid" && pendingSessions) void flushSessions()
       }).finally(() => {
         heartbeatChecking = false
@@ -389,25 +451,16 @@ export function registerSessionRoutes(
     return reply
   })
 
-  app.post("/api/dot", async (request, reply) => {
-    const user = getRequestUser(request, config)
-    if (!user) return reply.code(401).send({ error: "Not authenticated" })
-    if (actingUser(request)) return reply.code(403).send({ error: "Open your Dot in the web app" })
-    const first = user.name.trim().split(/[\s@]+/)[0]?.toLowerCase()
-    const session = await orchestrator.createSession({
-      conversation: { key: `dot:${JSON.stringify([user.id, user.teamId])}` },
-      userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin",
-      title: first ? `${first}-dot` : "My Dot", titleEdited: true,
-    })
-    return { id: session.id }
-  })
-
   app.post("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
-    if (input.botId && (await store.getBot(input.botId))?.ownerId !== user.id) {
+    if (input.botId && (await botStore(store).getBot(input.botId))?.ownerId !== user.id) {
       return reply.code(404).send({ error: "Bot not found" })
+    }
+    const parent = input.parentSessionId ? await store.getSession(input.parentSessionId) : undefined
+    if (parent && parent.userId !== user.id) {
+      return reply.code(404).send({ error: "Parent session not found" })
     }
     const uploads = input.uploadIds
     // A new chat's files are claimed once. Its retry needs the key that finds that chat again.
@@ -421,17 +474,33 @@ export function registerSessionRoutes(
       }
       folderId ??= folders.find(folder => folder.isDefault)?.id
     }
-    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)) return reply.code(400).send({ error: "Reserved operation key." })
+    const fromMcp = input.operationKey?.startsWith(mcpCreatePrefix)
+    if (input.operationKey?.startsWith(taskFollowupPrefix) || input.operationKey?.startsWith(wakePrefix)
+      || (fromMcp && (!actingUser(request) || uploads))) return reply.code(400).send({ error: "Reserved operation key." })
     if (input.botId && input.mentions?.length) return reply.code(400).send({ error: "Mentions require a chat session." })
+    if (input.unpersonalized && !input.incognito) return reply.code(400).send({ error: "Only an incognito chat can be unpersonalized." })
+    // A bot brings its own memory, and a personalized parent would open the past sessions this setting leaves out.
+    if (input.unpersonalized && (input.botId || (parent && !parent.unpersonalized))) {
+      return reply.code(400).send({ error: "An unpersonalized chat can't use a bot or start from a personalized chat." })
+    }
+    const unpersonalized = input.unpersonalized || (!input.botId && parent?.unpersonalized)
+    if (unpersonalized && input.mentions?.length) return reply.code(400).send({ error: unpersonalizedMentions })
     const backlog = input.boardStage === "backlog"
+    // A call on Home has no session to keep its words in until now. Only a person's own chat can be spoken with.
+    // A create that can find an earlier chat again by its key takes no turns, so they only ever open a chat made here.
+    const talk = input.botId || backlog || uploads || fromMcp ? [] : input.talk ?? []
+    // A call that asked for no work is named for the first thing the person said.
+    const spoken = talk.find(turn => turn.role === "user")?.text
     const selection = backlog ? undefined : await skills.select(user.id, input.prompt ?? "", input.mentions)
     const session = await orchestrator.createSession({
       // Reuse the existing conversation binding if a sender retries a lost response.
-      conversation: uploads && { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` },
+      conversation: uploads ? { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` }
+        // A person's MCP client retries by key too. Its keys are kept apart from the web app's, so it is never handed a web chat.
+        : fromMcp ? { key: `mcp:${JSON.stringify([user.id, user.teamId, input.operationKey])}` } : undefined,
       userId: user.id,
       teamId: user.teamId,
       isAdmin: user.role === "admin",
-      title: input.title ?? (input.prompt === undefined ? undefined : readableTitle(input.prompt)),
+      title: input.title ?? (input.prompt?.trim() ? readableTitle(input.prompt) : spoken ? readableTitle(spoken) : input.prompt === undefined ? undefined : readableTitle(input.prompt)),
       titleEdited: input.title !== undefined,
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
@@ -442,8 +511,22 @@ export function registerSessionRoutes(
       backlogDraft: backlog && input.prompt?.trim() ? { content: input.prompt, mentions: input.mentions } : undefined,
       parentSessionId: input.parentSessionId,
       botId: input.botId,
+      incognito: input.incognito || undefined,
+      unpersonalized: input.unpersonalized || undefined,
+      acting: Boolean(actingUser(request)),
     })
 
+    // A chat that could not be opened as asked, by its spoken turns or its first message, is not left behind. With
+    // turns the chat is always one this request made. Without them this removes only a chat that is still empty.
+    const discard = () => store.withSession(session.id, async (tx, current) => {
+      if (current.latestEventSeq <= talk.length) await tx.deleteSession(session.id)
+    }).catch(() => {})
+    try {
+      await keepTalkTurns(store, orchestrator, session.id, talk)
+    } catch (error) {
+      await discard()
+      throw error
+    }
     const started = !backlog && input.prompt?.trim()
       ? await orchestrator.startTurn({
           interactive: true, uploads,
@@ -457,10 +540,13 @@ export function registerSessionRoutes(
           teamId: user.teamId,
         }).catch(async error => {
           // A refused first message leaves no empty chat behind.
-          await store.withSession(session.id, async (tx, current) => { if (!current.latestEventSeq) await tx.deleteSession(session.id) }).catch(() => {})
+          await discard()
           throw error
         })
       : null
+    if (started?.deduplicated && started.run.prompt !== input.prompt) {
+      return reply.code(409).send({ error: "This operation key was already used with a different prompt." })
+    }
     return reply.status(201).send({ session: { ...session, sandboxEndpoint: null }, run: started?.run ?? null, event: started?.event ?? null })
   })
 
@@ -470,15 +556,21 @@ export function registerSessionRoutes(
     const { id } = request.params as { id: string }
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
-    const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
+    const query = request.query as { metadataOnly?: string; tail?: string }
+    const metadataOnly = query.metadataOnly === "true"
+    // A long conversation is megabytes of events. A reader who asks for its tail gets only the latest ones,
+    // and the cursor they start after, and reads the rest from /history. Without it every event is returned.
+    const tail = query.tail === undefined ? undefined : eventCount(query.tail, MAX_EVENT_PAGE)
+    if (tail === null) return reply.code(400).send({ error: `Tail must be a whole number from 1 to ${MAX_EVENT_PAGE}` })
+    const eventsAfter = tail === undefined ? 0 : Math.max(0, session.latestEventSeq - tail)
     const shared = session.userId !== user.id
     const [events, runs, approvals, policy, goal, handoffs] = await Promise.all([
-      metadataOnly ? [] : store.listEvents(id, 0),
+      metadataOnly ? [] : store.listEvents(id, eventsAfter),
       // The event snapshot may predate a just-queued run or be omitted entirely.
       store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
       BotPolicy.load(store, session),
-      store.sessionGoal(id),
+      goalStore(store).sessionGoal(id),
       shared ? undefined : store.listLocalHandoffs(id),
     ])
     return {
@@ -486,8 +578,23 @@ export function registerSessionRoutes(
         ...(shared && { ...await sharedFields(session), pinned: undefined }) },
       // Only the owner can decide an approval.
       events, approvals: shared ? [] : approvals, runs,
+      ...(tail !== undefined && !metadataOnly && { eventsAfter }),
       ...(handoffs && { localHandoffs: handoffs.map(handoff => ({ ...handoff, url: orchestrator.localHandoffUrl(id, handoff.runId) })) }),
     }
+  })
+
+  // Earlier events are read a page at a time, so no response has to carry a whole conversation. A page ends
+  // just before `before`, and its `eventsAfter` is 0 once the first event has been reached.
+  app.get("/api/sessions/:id/history", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const query = request.query as { before?: string; limit?: string }
+    const before = eventCount(query.before ?? "", 2 ** 31 - 1)
+    const limit = query.limit === undefined ? HISTORY_PAGE : eventCount(query.limit, MAX_EVENT_PAGE)
+    if (before === null || limit === null) {
+      return reply.code(400).send({ error: `Expected an event sequence to read before, and a limit from 1 to ${MAX_EVENT_PAGE}` })
+    }
+    const eventsAfter = Math.max(0, before - 1 - limit)
+    return { events: await store.listEvents(id, eventsAfter, undefined, before - 1), eventsAfter }
   })
 
   app.get<{ Params: { id: string; name: string } }>("/api/sessions/:id/images/:name", async (request, reply) => {
@@ -503,6 +610,29 @@ export function registerSessionRoutes(
       .header("cross-origin-resource-policy", "same-origin")
       .header("content-disposition", `inline; filename="${name}"`)
       .send(bytes)
+  })
+
+  // A small still of a picture the session showed, for its sidebar row. The name never changes what it holds,
+  // so a browser keeps it. Videos have no still.
+  app.get<{ Params: { id: string; source: string; name: string } }>("/api/sessions/:id/thumbnails/:source/:name", async (request, reply) => {
+    const { id, source, name } = request.params
+    reply.header("cache-control", "private, no-store")
+    if (request.headers["sec-fetch-site"] === "cross-site") return reply.code(404).send()
+    let bytes: Buffer | undefined
+    if (source === "images" && GeneratedImageName.safeParse(name).success) {
+      bytes = await store.getImage(id, name)
+    } else if (source === "media" && SharedMediaName.safeParse(name).success) {
+      const media = await store.media.get(id, name)
+      const body = media?.mimeType.startsWith("image/") && await store.media.read(id, name, 0, media.size - 1)
+      if (body) bytes = Buffer.concat(await body.toArray())
+    }
+    const thumbnail = bytes && await sessionThumbnail(bytes)
+    if (!thumbnail) return reply.code(404).send()
+    return reply.type("image/webp")
+      .header("cache-control", "private, max-age=86400, immutable")
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .send(thumbnail)
   })
 
   app.route<{ Params: { id: string; name: string } }>({
@@ -544,7 +674,7 @@ export function registerSessionRoutes(
     // A live goal is a standing commitment; deleting the session ends it silently.
     const { force } = request.query as { force?: string }
     if (force !== "true") {
-      const goal = await store.sessionGoal(id)
+      const goal = await goalStore(store).sessionGoal(id)
       if (goal && LIVE_GOAL_STATES.includes(goal.state)) {
         return reply.status(409).send({ error: `This session has a ${goal.state} goal. Cancel it first, or delete with ?force=true.` })
       }
@@ -688,7 +818,7 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     const input = OpenSessionPullRequest.parse(request.body)
-    return reply.status(201).send(await orchestrator.openPullRequest(session, input))
+    return reply.status(201).send(await orchestrator.git.pullRequests.open(session, input))
   })
 
   app.post("/api/sessions/:id/messages", async (request, reply) => {
@@ -710,6 +840,7 @@ export function registerSessionRoutes(
       return reply.status(202).send({ ok: true })
     }
 
+    if (target?.unpersonalized && input.mentions?.length) return reply.code(400).send({ error: unpersonalizedMentions })
     const selection = await skills.select(user.id, input.content, input.mentions)
     const shared = await chats?.webMessage({ id, userId: user.id, teamId: user.teamId })
     const steered = !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
@@ -797,6 +928,7 @@ export function registerSessionRoutes(
       userId: user.id,
       isAdmin: user.role === "admin",
       preserveBotChat: true,
+      inPlace: input.inPlace,
     })
     return reply.status(session.id === id ? 200 : 201).send({ session })
   })
@@ -862,7 +994,7 @@ export function registerSessionRoutes(
     })
 
     const heartbeat = setInterval(() => {
-      if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+      if (!reply.raw.writableEnded) reply.raw.write(heartbeatFrame(request))
       // Leaving the channel, unlinking or an owner's revoke ends a participant's stream.
       if (session.userId !== user.id) void isParticipant(user, session).then(allowed => { if (!allowed) reply.raw.end() }, () => {})
     }, 15_000)
@@ -882,10 +1014,9 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const query = request.query as { sessionId?: string }
     const approvals = await store.listApprovals(query.sessionId)
-    // Other sessions acting as the owner must not read a Dot's approvals.
     const acting = actingUser(request)
     const owned = new Set((await store.listSessions(user.id))
-      .filter((session) => !acting || !isDotSession(session)).map((session) => session.id))
+      .filter((session) => !acting || !session.incognito).map((session) => session.id))
     return { approvals: approvals.filter((approval) => owned.has(approval.sessionId)) }
   })
 

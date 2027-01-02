@@ -7,7 +7,6 @@ import Fastify from "fastify"
 import { AccountError } from "../auth/accounts.js"
 import { loadConfig, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import type { AutomationScheduler } from "../routes/automations.js"
 import { registerIntegrationRoutes } from "../routes/integrations.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
@@ -325,6 +324,46 @@ describe("gateway model metadata", () => {
 })
 
 describe("gateway model catalog cache", () => {
+  it("drops cached and in-flight lists after a model change, for one person or everyone", async () => {
+    let ids = ["old"]
+    let release: (() => void) | undefined
+    const calls: string[] = []
+    const login = {
+      account: async (id: string, revision?: string) => catalogAccount(id, revision),
+      request: async (userId: string, path: string) => {
+        if (path !== "/v1/models") return Response.json({ data: [] })
+        calls.push(userId)
+        const data = ids.map(id => ({ id }))
+        if (release === undefined && userId === "slow") await new Promise<void>(resolve => { release = resolve })
+        return Response.json({ data })
+      },
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    const list = async (user: string) => (await gateway.listModels(user)).map(model => model.id)
+    assert.deepEqual(await list("user-a"), ["old"])
+    assert.deepEqual(await list("user-b"), ["old"])
+    ids = ["old", "new"]
+    assert.deepEqual(await list("user-a"), ["old"], "served from the short cache")
+    gateway.forgetModelCatalogs("user-a")
+    assert.deepEqual(await list("user-a"), ["old", "new"])
+    assert.deepEqual(await list("user-b"), ["old"], "another person's list is left alone")
+    gateway.forgetModelCatalogs()
+    assert.deepEqual(await list("user-b"), ["old", "new"])
+
+    // A load that started before the change must not be handed to later callers or cached.
+    ids = ["stale"]
+    const early = list("slow")
+    // The mocked request is reached in a few microtasks, so yielding without timers is enough.
+    for (let turn = 0; turn < 100 && !release; turn++) await Promise.resolve()
+    assert.ok(release, "the first load is waiting on the gateway")
+    ids = ["fresh"]
+    gateway.forgetModelCatalogs()
+    assert.deepEqual(await list("slow"), ["fresh"])
+    release()
+    assert.deepEqual(await early, ["stale"])
+    assert.deepEqual(await list("slow"), ["fresh"])
+  })
+
   it("reports a failed discovery instead of default models when the caller needs the real list", async t => {
     const gateway = new LiteLLMGateway(loadConfig({ LITELLM_API_BASE: "https://gateway.example.test/v1", LITELLM_API_KEY: "sk-test" }))
     let models: Array<{ id: string }> | undefined
@@ -596,7 +635,7 @@ describe("gateway MCP registry", () => {
   it("returns a retryable, sanitized API error when the gateway is unavailable", async (t) => {
     t.mock.method(globalThis, "fetch", async () => { throw new Error("private-test-key: upstream details") })
     const app = Fastify()
-    registerIntegrationRoutes(app, config, {} as Store, {} as AutomationScheduler, new LiteLLMGateway(config))
+    registerIntegrationRoutes(app, config, {} as Store, new LiteLLMGateway(config))
     try {
       const response = await app.inject({ method: "GET", url: "/api/integrations/mcps" })
       assert.equal(response.statusCode, 502)
@@ -722,15 +761,18 @@ describe("gateway MCP connector OAuth endpoints", () => {
     assert.equal(paths[0], "/v1/mcp/server/linear%2F1/oauth-user-credential/status")
   })
 
-  it("sends the browser through gateway authorization so it receives the state cookie", async () => {
+  it("signs the browser in to the gateway, then returns it to authorization for the state cookie", async () => {
     const login = loginFor(path => {
       assert.ok(path.endsWith("/oauth-user-credential/status"))
       return Response.json({ has_credential: false })
     })
     const gateway = new LiteLLMGateway(config, login)
     const params = { redirectUri: "https://app.example/cb", state: "state-1", codeChallenge: "challenge" }
-    const url = new URL(await gateway.mcpAuthorizeLocation("user-1", "linear-1", params))
-    assert.equal(url.origin, "https://gateway.example")
+    const signIn = new URL(await gateway.mcpAuthorizeLocation("user-1", "linear-1", params))
+    assert.equal(signIn.origin + signIn.pathname, "https://gateway.example/prefix/sso/key/generate")
+    const returnTo = signIn.searchParams.get("return_to")!
+    assert.match(returnTo, /^\/prefix\//)
+    const url = new URL(returnTo, signIn)
     assert.equal(url.pathname, "/prefix/v1/mcp/server/oauth/linear-1/authorize")
     assert.equal(url.searchParams.get("state"), "state-1")
     assert.equal(url.searchParams.get("code_challenge_method"), "S256")
@@ -822,6 +864,72 @@ describe("gateway MCP metadata cache", () => {
     fail = false
     assert.equal(await gateway.connectedMcpScope("user-3", "rev-1", "docs"), "docs")
     assert.equal(await gateway.connectedMcpScope("user-3", "rev-1", "docs"), "docs")
+  })
+
+  it("stops a caller with a wait limit from waiting on a stalled connector visibility lookup", { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+    let release!: () => void
+    const stalled = new Promise<void>(done => { release = done })
+    let lookups = 0
+    const login = {
+      connectorRequest: async (_userId: string, path: string) => {
+        if (path === "/v1/mcp/server") {
+          lookups++
+          // Credential work ahead of the request takes no abort signal.
+          if (lookups === 1) await stalled
+          return Response.json([{ server_id: "docs", alias: "docs" }])
+        }
+        if (path === "/v1/mcp/user-env-vars/status") return Response.json([])
+        return new Response("not found", { status: 404 })
+      },
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    const settled: string[] = []
+    const watch = (name: string, scope: Promise<string | undefined>) => scope.then(
+      value => { settled.push(`${name}: ${value}`) },
+      error => { settled.push(`${name}: ${error instanceof Error ? error.message : error}`) })
+
+    const patient = watch("patient", gateway.connectedMcpScope("user-1", "rev-1", "docs"))
+    const first = watch("first", gateway.connectedMcpScope("user-1", "rev-1", "docs", 10_000))
+    await setImmediate()
+    t.mock.timers.tick(4_000)
+    const joined = watch("joined", gateway.connectedMcpScope("user-1", "rev-1", "docs", 10_000))
+    t.mock.timers.tick(5_999)
+    await setImmediate()
+    assert.deepEqual(settled, [], "nobody is cut off before the limit")
+    t.mock.timers.tick(1)
+    await Promise.all([first, joined])
+    assert.deepEqual(settled, ["first: AI gateway MCP registry timed out", "joined: AI gateway MCP registry timed out"],
+      "the limit counts from when the shared lookup began, so a later caller does not wait a full one")
+
+    await watch("late", gateway.connectedMcpScope("user-1", "rev-1", "docs", 10_000))
+    assert.equal(settled.at(-1), "late: AI gateway MCP registry timed out", "a caller after the limit does not wait at all")
+    assert.equal(lookups, 1, "a stalled lookup is never repeated while it is still running")
+
+    release()
+    await patient
+    assert.equal(settled.at(-1), "patient: docs", "a caller without a limit still gets the slow answer")
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs", 10_000), "docs")
+    assert.equal(lookups, 2, "once the stalled lookup settles, the next caller starts a new one")
+  })
+
+  it("keeps connectors whose access token expired, which the gateway renews on use", async () => {
+    const oauth = { auth_type: "oauth2", oauth2_flow: "authorization_code" }
+    const login = {
+      connectorRequest: async (_userId: string, path: string) => {
+        if (path === "/v1/mcp/server") return Response.json(["pylon", "notion", "linear"]
+          .map(id => ({ server_id: id, alias: id, ...oauth })))
+        if (path === "/v1/mcp/user-credentials") return Response.json([
+          { server_id: "pylon", has_credential: true, expires_at: new Date(Date.now() - 1_000).toISOString() },
+          { server_id: "notion", has_credential: true, expires_at: new Date(Date.now() + 3_600_000).toISOString() },
+        ])
+        if (path === "/v1/mcp/user-env-vars/status") return Response.json([])
+        return new Response("not found", { status: 404 })
+      },
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "pylon,notion,linear"), "pylon,notion",
+      "only the connector with no stored sign-in is left out")
   })
 
   it("refreshes listed MCP tools after a connector change without a login revision change", async () => {

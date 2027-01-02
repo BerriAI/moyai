@@ -7,6 +7,11 @@
     "adapterType": "acp",
     "command": "claude-code-acp",
     "args": [],
+    "commandAliases": [
+      "claude-agent-acp"
+    ],
+    "reusable": true,
+    "prewarm": true,
     "nativeStatePaths": [
       ".claude"
     ],
@@ -26,7 +31,8 @@
       "permissionMode": "yolo",
       "env": {
         "MCP_TOOL_TIMEOUT": "900000",
-        "CLAUDE_CODE_EFFORT_LEVEL": "medium"
+        "CLAUDE_CODE_EFFORT_LEVEL": "medium",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
       }
     }
   },
@@ -38,6 +44,8 @@
     "adapterType": "acp",
     "command": "codex-acp",
     "args": [],
+    "reusable": true,
+    "prewarm": true,
     "nativeStatePaths": [
       ".codex"
     ],
@@ -69,6 +77,7 @@
     "args": [
       "acp"
     ],
+    "prewarm": true,
     "nativeStatePaths": [
       ".hermes"
     ],

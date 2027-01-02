@@ -2,14 +2,15 @@ import timers from "node:timers/promises"
 import { aborted } from "node:util"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { trace } from "@opentelemetry/api"
-import { GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
+import { GIT_PUSH_MISSING_OBJECTS_GUIDANCE, GitHubRepoName, isGitHubToolErrorReason, toolErrorContent, type GitHubToolAction } from "@moyai/shared"
 import { z } from "zod"
-import { GitHubAccessError, GitHubApiError, GitHubAppPermissionDenial, GitHubToolGuidanceError, githubAppPermissionError, formatAcceptedPermissions, githubHttpFailureStatus, isGitHubAppPermissionResponse, type GitHubAccess } from "../github.js"
+import { GitHubAccessError, GitHubApiError, GitHubAppPermissionDenial, GitHubToolGuidanceError, githubAppPermissionError, formatAcceptedPermissions, githubHttpFailureStatus, githubRateLimit, githubRateLimitHint, githubRejectedFields, githubUpstreamErrors, isGitHubAppPermissionResponse, type GitHubAccess } from "../github.js"
 import type { Store } from "../db/store.js"
 import { reportGitHubPermissionDenial, withGitHubPermissionDenials } from "../github-permission-denials.js"
 
 const MAX_POLL_TIMEOUT_SECONDS = 240
 const MAX_POLL_REQUEST_TIMEOUT_MS = 30_000
+const MERGE_STATE_TIMEOUT_MS = 3_000
 
 const PR_TEMPLATE_PATHS = [
   ".github/pull_request_template.md",
@@ -83,11 +84,12 @@ const recoveryHints = new Map([
   ["stale_writer", "The session workspace changed. Refresh the Git status and try again."],
   ["push_in_progress", "Another branch push is already in progress. Wait for it to finish and try again."],
   ["run_inactive", "This run is no longer active. Start a fresh turn and try again."],
-  ["desktop_in_use", "A person is using the desktop. Wait for them to finish and try again."],
+  ["desktop_in_use", "The branch cannot be pushed while a person controls the desktop or a handoff is waiting on them. It stays blocked until no one has control and no handoff is waiting, so repeating the call before then will not help. If your own request_handoff call is still running, wait for its result. Otherwise tell the user the pull request is waiting on that, and open it once the desktop is free."],
   ["rebase_dirty_worktree", "The remote branch has newer commits and the checkout has uncommitted changes. Commit or stash your changes, rebase onto the remote branch, and try again."],
   ["rebase_conflict", "The remote branch has newer commits and automatic rebase hit conflicts. Fetch the remote branch, rebase onto it, resolve the conflicts, and try again."],
   ["rebase_failed", "The remote branch has newer commits and automatic rebase failed. Fetch the remote branch, rebase onto it, and try again."],
   ["request_body_limit", "Fetch the latest base branch if your checkout is stale. If your commits contain large files, remove them from the commits being pushed or share a patch instead."],
+  ["missing_objects", GIT_PUSH_MISSING_OBJECTS_GUIDANCE],
   ["app_permission_missing", "GitHub denied access. Check your repository write access and the GitHub App permissions."],
   ["repo_outside_org", "This repository is outside the configured GitHub organization."],
   ["repo_archived", "This repository is archived, so GitHub rejects writes to it."],
@@ -121,8 +123,151 @@ export function githubToolFailure(action: GitHubToolAction, error: unknown) {
   // Only GitHubToolGuidanceError messages are agent-safe by construction. Other error
   // messages can embed upstream GitHub response text (GitHubApiError) or runner git
   // output (push failures), so those fall back to the static per-reason guidance.
-  const hint = error instanceof GitHubToolGuidanceError ? error.message || recoveryHints.get(reason) : recoveryHints.get(reason)
+  let hint = error instanceof GitHubToolGuidanceError ? error.message || recoveryHints.get(reason) : recoveryHints.get(reason)
+  // GitHub's structured validation errors name the rejected fields with
+  // identifier-like codes; pass them on so the caller can fix the arguments
+  // instead of retrying the same call.
+  if (error instanceof GitHubApiError && error.rejectedFields && (reason === "invalid_arguments" || reason === "validation_failed")) {
+    hint = `${hint ?? ""} Rejected: ${error.rejectedFields}.`.trimStart()
+  }
+  if (error instanceof GitHubApiError && reason === "rate_limited" && hint) hint = githubRateLimitHint(error.rateLimit, hint)
   return githubToolErrorResult(action, reason, status, hint)
+}
+
+// GitHub refuses to enable auto-merge for a few ordinary reasons and reports them only as
+// free text on a 200 response. Its text is not agent-safe, so each known refusal maps to
+// fixed guidance; anything else keeps the generic hint.
+const autoMergeRefusals: Array<[RegExp, string]> = [
+  [/\bin (?:clean|unstable) status\b/i, "GitHub has no pending merge requirement to wait for on this pull request, so auto-merge cannot be enabled. Check its state with view_pr, then call merge_pr without autoMerge to merge it now."],
+  [/\bauto.?merge is not allowed\b/i, "Auto-merge is turned off for this repository. Ask a repository admin to allow it. If the base branch does not use a merge queue, merge_pr without autoMerge also works once the pull request is mergeable."],
+  [/\bprotected branch rules not configured\b/i, "The base branch has no required checks or reviews, so GitHub has nothing to wait for. Call merge_pr without autoMerge once the pull request is mergeable."],
+]
+
+function autoMergeRefusal(error: unknown) {
+  return knownRefusal(autoMergeRefusals, error)
+}
+
+// GitHub refuses a review for a few ordinary reasons and names them only as free text in the
+// 422 body. Without the reason the caller repeats the same review, so each known refusal
+// maps to fixed guidance; anything else keeps the generic hint.
+const reviewRefusals: Array<[RegExp, string]> = [
+  [/\bapprove your own pull request\b/i, "GitHub does not let an account approve its own pull request, and this review is submitted as the pull request's author. Retrying will not change that. Use event COMMENT with a body, or have a different account approve."],
+  [/\brequest changes on your own pull request\b/i, "GitHub does not let an account request changes on its own pull request, and this review is submitted as the pull request's author. Retrying will not change that. Use event COMMENT with a body instead."],
+  [/\bmust be part of the diff\b|\b(?:path|line|position) could not be resolved\b/i, "An inline comment points at a path or line that is not in this pull request's diff. Read the changed lines with pr_events kind files, then fix or drop that comment and submit again."],
+]
+
+function knownRefusal(refusals: Array<[RegExp, string]>, error: unknown) {
+  if (!(error instanceof GitHubApiError) || error.failureStatus !== 422) return
+  const texts = [error.message, ...(error.upstreamErrors ?? [])]
+  const hint = refusals.find(([pattern]) => texts.some(text => pattern.test(text)))?.[1]
+  return hint && new GitHubToolGuidanceError(hint, 422, "validation_failed", error.upstream)
+}
+
+const mergeBlockerHints = {
+  draft: "Mark the pull request ready for review before merging.",
+  conflicts: "Resolve the merge conflicts before trying again.",
+  behind_base: "Update the pull request branch with the latest changes from the base branch.",
+  required_checks: "Wait for required checks to pass, or fix the failing checks before merging.",
+  required_reviews: "Get the required approvals before merging.",
+  merge_queue: "Add the pull request to the merge queue instead of merging directly.",
+  branch_policy: "Check the base branch rules on GitHub and satisfy them before merging.",
+}
+
+type MergeBlocker = keyof typeof mergeBlockerHints
+
+const directMergeRefusals: Array<[RegExp, MergeBlocker]> = [
+  [/\brequired (?:status )?checks?\b|\bstatus checks? (?:is|are|must be) required\b/i, "required_checks"],
+  [/\bdraft pull request\b|\bpull request is (?:still )?a draft\b|\b(?:merge|merged) (?:a )?draft\b/i, "draft"],
+  [/\b(?:merge conflicts?|cannot be merged without conflicts|conflicts? (?:must be resolved|with the base branch))\b/i, "conflicts"],
+  [/\b(?:not up[ -]to[ -]date|out[ -]of[ -]date|behind (?:the )?base branch)\b/i, "behind_base"],
+  [/\brequired (?:approving )?reviews?\b|\bapproving reviews? (?:is|are) required\b|\breview(?:s| approval)? (?:is|are) required\b/i, "required_reviews"],
+  [/\bmerge queue\b/i, "merge_queue"],
+  [/\b(?:base branch policy|protected branch|branch protection|repository rule(?:s|set)?)\b/i, "branch_policy"],
+]
+
+type MergeState = {
+  state?: string
+  isDraft?: boolean
+  mergeable?: string
+  mergeStateStatus?: string
+  reviewDecision?: string
+  isInMergeQueue?: boolean
+  isMergeQueueEnabled?: boolean
+  statusCheckRollup?: { contexts?: {
+    nodes?: Array<{ isRequired?: boolean; status?: string; conclusion?: string; state?: string } | null>
+    pageInfo?: { hasPreviousPage?: boolean }
+  } }
+}
+
+const pendingCheckRuns = new Set(["REQUESTED", "QUEUED", "IN_PROGRESS", "WAITING", "PENDING"])
+const failedCheckRuns = new Set(["ACTION_REQUIRED", "TIMED_OUT", "CANCELLED", "FAILURE", "STARTUP_FAILURE", "STALE"])
+const blockingCommitStatuses = new Set(["EXPECTED", "ERROR", "FAILURE", "PENDING"])
+
+function mergeStateBlocker(pr: MergeState | null | undefined): { blocker: MergeBlocker; hint?: string } | undefined {
+  if (pr?.state !== "OPEN") return
+  if (pr.isDraft === true || pr.mergeStateStatus === "DRAFT") return { blocker: "draft" }
+  if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") return { blocker: "conflicts" }
+  if (pr.mergeStateStatus === "BEHIND") return { blocker: "behind_base" }
+  if (pr.reviewDecision === "CHANGES_REQUESTED") {
+    return { blocker: "required_reviews", hint: "Address the requested changes and get the required approvals before merging." }
+  }
+  if (pr.reviewDecision === "REVIEW_REQUIRED") return { blocker: "required_reviews" }
+  const contexts = pr.statusCheckRollup?.contexts
+  if (contexts?.nodes?.some(check => check?.isRequired === true &&
+    (blockingCommitStatuses.has(check.state ?? "") || pendingCheckRuns.has(check.status ?? "") ||
+      (check.status === "COMPLETED" && failedCheckRuns.has(check.conclusion ?? ""))))) return { blocker: "required_checks" }
+  if (pr.isInMergeQueue === true) return { blocker: "merge_queue", hint: "Wait for the merge queue instead of merging directly." }
+  if (pr.isMergeQueueEnabled === true && contexts?.pageInfo?.hasPreviousPage !== true) return { blocker: "merge_queue" }
+}
+
+async function readMergeState(github: GitHubAccess, userId: string, repository: string, prNumber: number, signal: AbortSignal) {
+  const { owner, name } = splitRepo(repository)
+  const response = await github.apiRequest(userId, "/graphql", {
+    repository, method: "POST", signal,
+    body: JSON.stringify({
+      query: `query($owner:String!, $name:String!, $number:Int!) {
+        repository(owner:$owner, name:$name) {
+          pullRequest(number:$number) {
+            state isDraft mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue
+            statusCheckRollup {
+              contexts(last:100) {
+                pageInfo { hasPreviousPage }
+                nodes {
+                  ... on CheckRun { isRequired(pullRequestNumber:$number) status conclusion }
+                  ... on StatusContext { isRequired(pullRequestNumber:$number) state }
+                }
+              }
+            }
+          }
+        }
+      }`,
+      variables: { owner, name, number: prNumber },
+    }),
+  })
+  const payload = await readApiJson<{ errors?: unknown[]; data?: { repository?: { pullRequest?: MergeState | null } } }>(response)
+  if (payload?.errors?.length) return
+  return payload?.data?.repository?.pullRequest
+}
+
+async function directMergeRefusal(error: unknown, github: GitHubAccess, userId: string, repository: string, prNumber: number) {
+  if (!(error instanceof GitHubApiError) || error.upstream?.statusCode !== 405) return
+  const texts = [error.message.replace(/^GitHub API error \(405\): /, ""), ...(error.upstreamErrors ?? [])]
+  const explicit = directMergeRefusals.find(([pattern]) => texts.some(text => pattern.test(text)))?.[1]
+  let diagnosis: ReturnType<typeof mergeStateBlocker> = explicit ? { blocker: explicit } : undefined
+  if (!diagnosis) {
+    if (texts.some(text => !/^\s*(?:pull request is not mergeable\.?|HTTP 405)?\s*$/i.test(text))) return
+    const signal = AbortSignal.timeout(MERGE_STATE_TIMEOUT_MS)
+    const lookup = readMergeState(github, userId, repository, prNumber, signal)
+    try {
+      diagnosis = mergeStateBlocker(await Promise.race([lookup, aborted(signal, lookup).then(() => undefined)]))
+    } catch {
+      return
+    }
+  }
+  if (!diagnosis) return
+  const { blocker, hint = mergeBlockerHints[blocker] } = diagnosis
+  trace.getActiveSpan()?.setAttribute("moyai.github.merge_blocker", blocker)
+  return new GitHubToolGuidanceError(`Merge blocker: ${blocker}. ${hint}`, 405, "not_mergeable", error.upstream)
 }
 
 export function githubToolErrorResult(action: GitHubToolAction, reason: string, status?: number, hint = recoveryHints.get(reason)) {
@@ -165,6 +310,11 @@ export async function readApiJson<T = unknown>(response: Response, requiredPermi
       ? githubAppPermissionError(formatAcceptedPermissions(accepted) ?? requiredPermission, { errorClass: "http", statusCode: 403 })
       : new GitHubApiError(`GitHub API error (${response.status}): ${detail}`,
         response.status >= 400 && response.status < 500 ? response.status : 502, failureStatus, response.status)
+    if (error instanceof GitHubApiError) {
+      error.rejectedFields = githubRejectedFields(parsed)
+      error.upstreamErrors = githubUpstreamErrors(parsed)
+      error.rateLimit = githubRateLimit(response, detail)
+    }
     if (response.status === 403) upstreamDenials.set(error, { detail, accepted })
     throw error
   }
@@ -373,6 +523,9 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
   return new Proxy(github, {
     get(target, property, receiver) {
       if (property === "apiRequest") return apiRequest
+      if (property === "appPermission") {
+        return (repository: string, key: string, options?: { cached?: boolean }) => github.appPermission(repository, key, { cached: options?.cached })
+      }
       if (property === "assertGitHubPermissions") {
         return (_userId: string, repository: string, permissions: readonly string[]) => github.assertGitHubPermissions(undefined, repository, permissions)
       }
@@ -381,11 +534,142 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
   })
 }
 
-export function registerGitHubTools(
+// GraphQL reports a missing App permission as an error on a 200 response, without naming it.
+async function discussionGraphql<T>(permission: string, request: Promise<T>): Promise<T> {
+  try {
+    return await request
+  } catch (error) {
+    if (error instanceof GitHubApiError && /^resource not accessible by integration\.?$/i.test(error.message.trim())) {
+      throw githubAppPermissionError(permission, error.upstream)
+    }
+    throw error
+  }
+}
+
+type Page<T> = { nodes: T[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } }
+type DiscussionReply = {
+  id: string; databaseId: number | null; url: string; body: string; createdAt: string; author: { login: string } | null
+}
+type DiscussionComment = DiscussionReply & { isAnswer: boolean; replies: Page<DiscussionReply> }
+type Discussion = {
+  id: string; number: number; title: string; body: string; url: string; closed: boolean; locked: boolean
+  author: { login: string } | null; category: { name: string }; comments: Page<DiscussionComment>
+}
+
+const discussionReplyFields = "id databaseId url body createdAt author{login}"
+const discussionReplies = `pageInfo{ hasNextPage endCursor } nodes{ ${discussionReplyFields} }`
+
+function readDiscussions<T>(github: GitHubAccess, userId: string, repository: string, query: string, variables: Record<string, unknown>) {
+  return discussionGraphql("Discussions: read",
+    github.graphql<T>(userId, query, variables, repository, undefined, "Discussions: read"))
+}
+
+function foundDiscussion<T>(data: { repository?: { discussion?: T | null } }): T {
+  const discussion = data.repository?.discussion
+  if (!discussion) {
+    throw new GitHubToolGuidanceError("GitHub could not find this discussion. Check the repository and discussion number.", 404, "not_found")
+  }
+  return discussion
+}
+
+/** One page of a discussion's comments, each with up to its first 100 replies. */
+async function readDiscussion(github: GitHubAccess, userId: string, repository: string, discussionNumber: number, after?: string) {
+  return foundDiscussion(await readDiscussions<{ repository?: { discussion?: Discussion | null } }>(github, userId, repository,
+    `query($owner:String!,$name:String!,$number:Int!,$after:String){
+      repository(owner:$owner,name:$name){
+        discussion(number:$number){
+          id number title body url closed locked author{login} category{name}
+          comments(first:50,after:$after){
+            pageInfo{ hasNextPage endCursor }
+            nodes{ ${discussionReplyFields} isAnswer replies(first:100){ ${discussionReplies} } }
+          }
+        }
+      }
+    }`, { ...splitRepo(repository), number: discussionNumber, after }))
+}
+
+/** The pages of replies after the ones that came with the comment. */
+async function* laterReplies(github: GitHubAccess, userId: string, repository: string, comment: DiscussionComment) {
+  let { hasNextPage, endCursor } = comment.replies.pageInfo
+  while (hasNextPage && endCursor) {
+    const data = await readDiscussions<{ node?: { replies?: Page<DiscussionReply> } | null }>(github, userId, repository,
+      `query($id:ID!,$after:String){ node(id:$id){ ... on DiscussionComment { replies(first:100,after:$after){ ${discussionReplies} } } } }`,
+      { id: comment.id, after: endCursor })
+    const replies = data.node?.replies
+    if (!replies) throw new GitHubAccessError("GitHub returned an incomplete discussion reply page.")
+    yield replies.nodes
+    if (replies.pageInfo.endCursor === endCursor) return
+    ;({ hasNextPage, endCursor } = replies.pageInfo)
+  }
+}
+
+// The mutation only takes global node IDs, so find both under the granted repository before writing.
+// GitHub nests replies one level deep, so answering a reply posts to the comment above it.
+async function discussionTarget(
+  github: GitHubAccess, userId: string, repository: string, discussionNumber: number, replyTo?: number,
+): Promise<{ discussionId: string; replyToId?: string }> {
+  if (replyTo === undefined) {
+    const { id } = foundDiscussion(await readDiscussions<{ repository?: { discussion?: { id: string } | null } }>(github, userId, repository,
+      `query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ discussion(number:$number){ id } } }`,
+      { ...splitRepo(repository), number: discussionNumber }))
+    return { discussionId: id }
+  }
+  const matches = (entry: DiscussionReply) => entry.databaseId === replyTo
+  const longThreads: DiscussionComment[] = []
+  let discussionId: string
+  let after: string | undefined
+  for (;;) {
+    const { id, comments } = await readDiscussion(github, userId, repository, discussionNumber, after)
+    discussionId = id
+    const parent = comments.nodes.find(comment => matches(comment) || comment.replies.nodes.some(matches))
+    if (parent) return { discussionId, replyToId: parent.id }
+    longThreads.push(...comments.nodes.filter(comment => comment.replies.pageInfo.hasNextPage))
+    const { hasNextPage, endCursor } = comments.pageInfo
+    if (!hasNextPage || !endCursor || endCursor === after) break
+    after = endCursor
+  }
+  for (const comment of longThreads) {
+    for await (const replies of laterReplies(github, userId, repository, comment)) {
+      if (replies.some(matches)) return { discussionId, replyToId: comment.id }
+    }
+  }
+  throw new GitHubToolGuidanceError("This discussion has no comment with that ID. Read the comment IDs with view_discussion.", 404, "not_found")
+}
+
+const actionsWriteUnavailable = "Rerunning and dispatching workflows is not available for this repository: " +
+  "the Moyai GitHub App has no Actions: write permission there. Do not retry. List the runs instead, " +
+  "or tell the user which run to rerun in GitHub."
+
+// GitHub answers a linked account that may not write to the repository with the same refusal as an App
+// without the permission, so this text names neither. The class and span detail stay as GitHub gave them.
+const actionsWriteRefused = "GitHub refused to rerun or dispatch this workflow for the account making the call. " +
+  "Do not retry. List the runs instead, or tell the user which run to rerun in GitHub."
+
+async function readActionsWriteError(response: Response): Promise<never> {
+  try {
+    return await readApiJson<never>(response, "Actions: write")
+  } catch (error) {
+    if (error instanceof GitHubToolGuidanceError && error.reason === "app_permission_missing") error.message = actionsWriteRefused
+    throw error
+  }
+}
+
+// Rerun and dispatch need Actions: write. They are offered unless this server already knows the App lacks
+// it for every repository. Only the last installation record seen is read here, so listing tools never
+// waits on GitHub; the call itself checks again. An unknown level counts as possible.
+async function mayWriteActions(github: GitHubAccess, userId: string, repositories: string[]) {
+  const owners = new Map(repositories.map(repo => [repo.split("/")[0]!.toLowerCase(), repo]))
+  const levels = await Promise.all([...owners.values()].map(repo =>
+    github.appPermission(repo, "actions", { userId, cached: true }).catch(() => undefined)))
+  return levels.some(level => level === undefined || level === "write")
+}
+
+export async function registerGitHubTools(
   server: McpServer, github: GitHubAccess, userId: string, repositories: string[],
   run: { store: Store; id: string }, draining?: AbortSignal,
-): void {
+): Promise<void> {
   const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
+  const actionsWrite = await mayWriteActions(github, userId, repositories)
   const register = <T extends z.ZodRawShape>(action: Exclude<GitHubToolAction, "open_pull_request">,
     config: { description: string; inputSchema: T }, fn: (input: z.output<z.ZodObject<T>>) => Promise<unknown>) =>
     server.registerTool<never, z.ZodRawShape>(`github_${action}`, config, async input => {
@@ -398,7 +682,9 @@ export function registerGitHubTools(
           return ok(await fn(input as z.output<z.ZodObject<T>>))
         } catch (error) {
           if (error instanceof GitHubAppPermissionDenial) {
-            return ok(reportGitHubPermissionDenial(error.denial, error.message))
+            // Actions: write is not a permission anyone is asked to grant, so the result says what to do without it.
+            return ok(reportGitHubPermissionDenial(error.denial,
+              error.denial.permission === "Actions: write" ? actionsWriteUnavailable : error.message))
           }
           recordUpstreamDenial(error)
           return githubToolFailure(action, error)
@@ -538,7 +824,7 @@ export function registerGitHubTools(
     description: "Inspect a pull request, including CI checks and up to 50 review threads with GraphQL IDs. Failed optional lookups return null and are listed in unavailable. When reviewThreadsPageInfo.hasNextPage is true, pass its endCursor as threadsAfter for the next page.",
     inputSchema: {
       repository: GitHubRepoName,
-      prNumber: z.number().int().positive(),
+      prNumber: z.number().int().positive().describe("Pull request number (positive integer)"),
       includeChecks: z.boolean().optional().default(true),
       includeThreads: z.boolean().optional().default(true),
       threadsAfter: z.string().min(1).optional(),
@@ -735,7 +1021,7 @@ export function registerGitHubTools(
         { id: pr.node_id, method: mergeMethod.toUpperCase() },
         repository,
         "auto-merge",
-      )
+      ).catch(error => { throw autoMergeRefusal(error) ?? error })
       const updated = data.enablePullRequestAutoMerge?.pullRequest
       if (updated?.number !== prNumber || !updated.autoMergeRequest) {
         throw new GitHubAccessError("GitHub did not confirm auto-merge was enabled.")
@@ -753,6 +1039,7 @@ export function registerGitHubTools(
       }),
     })
     return readApiJson(res)
+      .catch(async error => { throw await directMergeRefusal(error, github, userId, repository, prNumber) ?? error })
   })
 
   // --- PR Triage, Comments & Reviews ---
@@ -979,6 +1266,7 @@ export function registerGitHubTools(
       }),
     })
     const review = await readApiJson<{ id: number; state: string; html_url: string }>(res)
+      .catch(error => { throw knownRefusal(reviewRefusals, error) ?? error })
     return { id: review.id, state: review.state, htmlUrl: review.html_url }
   })
 
@@ -1030,20 +1318,32 @@ export function registerGitHubTools(
     return { jobId, totalLines: lines.length, returnedLines: sliced.length, logs: sliced.join("\n") }
   })
 
+  const workflowRunsInput = {
+    repository: GitHubRepoName,
+    action: z.enum(["list", "rerun", "rerun_failed", "dispatch"]).optional().default("list"),
+    branch: z.string().optional(),
+    runId: z.number().int().positive().optional(),
+    workflowId: z.union([z.string().min(1), z.number().int().positive()]).optional(),
+    ref: z.string().optional(),
+    inputs: z.record(z.string(), z.unknown()).optional(),
+    perPage: z.number().int().min(1).max(100).optional().default(20),
+  }
+  // Without Actions: write the schema offers list alone. A rerun or dispatch sent anyway is refused
+  // as an invalid action before any GitHub request, not silently answered with a list.
+  const listRunsInput = {
+    repository: workflowRunsInput.repository, action: z.enum(["list"]).optional().default("list"),
+    branch: workflowRunsInput.branch, perPage: workflowRunsInput.perPage,
+  } as unknown as typeof workflowRunsInput
   register("workflow_runs", {
-    description: "List GitHub Actions workflow runs, rerun a workflow run (or failed jobs), or dispatch a workflow.",
-    inputSchema: {
-      repository: GitHubRepoName,
-      action: z.enum(["list", "rerun", "rerun_failed", "dispatch"]).optional().default("list"),
-      branch: z.string().optional(),
-      runId: z.number().int().positive().optional(),
-      workflowId: z.union([z.string().min(1), z.number().int().positive()]).optional(),
-      ref: z.string().optional(),
-      inputs: z.record(z.string(), z.unknown()).optional(),
-      perPage: z.number().int().min(1).max(100).optional().default(20),
-    },
+    description: actionsWrite
+      ? "List GitHub Actions workflow runs, rerun a workflow run (or failed jobs), or dispatch a workflow."
+      : "List GitHub Actions workflow runs. Rerunning and dispatching workflows is not available in this workspace.",
+    inputSchema: actionsWrite ? workflowRunsInput : listRunsInput,
   }, async ({ repository, action, branch, runId, workflowId, ref, inputs, perPage }) => {
     const base = repoPath(repository)
+    // Several organizations can share one session, and only some may hold the permission.
+    const level = action === "list" ? undefined : await github.appPermission(repository, "actions", { userId }).catch(() => undefined)
+    if (level && level !== "write") throw new GitHubToolGuidanceError(actionsWriteUnavailable, 403, "app_permission_missing")
     if (action === "list") {
       const params = new URLSearchParams({ per_page: String(perPage) })
       if (branch) params.set("branch", branch)
@@ -1062,14 +1362,14 @@ export function registerGitHubTools(
       const res = await github.apiRequest(userId, `${base}/actions/runs/${runId}/${suffix}`, {
         repository, method: "POST",
       })
-      if (!res.ok) await readApiJson(res, "Actions: write")
+      if (!res.ok) await readActionsWriteError(res)
       return { ok: true, action, runId }
     }
     if (!workflowId || !ref) throw new GitHubToolGuidanceError("workflowId and ref are required to dispatch a workflow.", 400)
     const res = await github.apiRequest(userId, `${base}/actions/workflows/${encodeURIComponent(String(workflowId))}/dispatches`, {
       repository, method: "POST", body: JSON.stringify({ ref, inputs: inputs ?? {} }),
     })
-    if (!res.ok) await readApiJson(res, "Actions: write")
+    if (!res.ok) await readActionsWriteError(res)
     return { ok: true, action, workflowId, ref }
   })
 
@@ -1188,6 +1488,100 @@ export function registerGitHubTools(
     })
     const c = await readApiJson<{ id: number; html_url: string }>(res, "Issues: write")
     return { id: c.id, htmlUrl: c.html_url }
+  })
+
+  // --- Discussions (GitHub documents these only in its GraphQL API) ---
+
+  register("list_discussions", {
+    description: "List or search discussions in a repository, most recently updated first.",
+    inputSchema: {
+      repository: GitHubRepoName,
+      query: z.string().trim().min(1).max(200).optional().describe("Words to find in discussion titles, bodies and comments"),
+      perPage: z.number().int().min(1).max(100).optional().default(30),
+      after: z.string().min(1).optional().describe("endCursor from the previous page"),
+    },
+  }, async ({ repository, query, perPage, after }) => {
+    // Another scope qualifier would widen the search past the granted repository.
+    if (query && /(?:^|[^\w])(?:repo|org|user|enterprise):/i.test(query)) {
+      throw new GitHubToolGuidanceError("Search one repository at a time: set repository and leave repo:, org:, user: and enterprise: out of the query.", 400, "invalid_arguments")
+    }
+    const data = await discussionGraphql("Discussions: read", github.graphql<{ search: {
+      pageInfo: { hasNextPage: boolean; endCursor: string | null }
+      nodes: Array<{
+        number: number; title: string; url: string; closed: boolean; isAnswered: boolean | null; updatedAt: string
+        author: { login: string } | null; category: { name: string }
+        comments: { totalCount: number }; repository: { nameWithOwner: string }
+      }>
+    } }>(userId, `query($search:String!,$first:Int!,$after:String){
+      search(type:DISCUSSION,query:$search,first:$first,after:$after){
+        pageInfo{ hasNextPage endCursor }
+        nodes{ ... on Discussion {
+          number title url closed isAnswered updatedAt author{login} category{name}
+          comments{totalCount} repository{nameWithOwner}
+        } }
+      }
+    }`, { search: `repo:${repository} sort:updated-desc ${query ?? ""}`.trim(), first: perPage, after }, repository, undefined, "Discussions: read"))
+    return {
+      discussions: data.search.nodes
+        .filter(d => d.repository.nameWithOwner.toLowerCase() === repository.toLowerCase())
+        .map(d => ({
+          number: d.number, title: d.title, author: d.author?.login, category: d.category.name, closed: d.closed,
+          isAnswered: d.isAnswered, commentCount: d.comments.totalCount, htmlUrl: d.url, updatedAt: d.updatedAt,
+        })),
+      pageInfo: data.search.pageInfo,
+    }
+  })
+
+  register("view_discussion", {
+    description: "View a GitHub discussion with a page of its comments and all of their replies. When commentsPageInfo.hasNextPage is true, pass its endCursor as commentsAfter for the next page.",
+    inputSchema: {
+      repository: GitHubRepoName,
+      discussionNumber: z.number().int().positive(),
+      commentsAfter: z.string().min(1).optional(),
+    },
+  }, async ({ repository, discussionNumber, commentsAfter }) => {
+    const d = await readDiscussion(github, userId, repository, discussionNumber, commentsAfter)
+    for (const comment of d.comments.nodes) {
+      for await (const replies of laterReplies(github, userId, repository, comment)) comment.replies.nodes.push(...replies)
+    }
+    const entry = (c: DiscussionReply) => ({ id: c.databaseId, author: c.author?.login, body: c.body, createdAt: c.createdAt, htmlUrl: c.url })
+    return {
+      number: d.number,
+      title: d.title,
+      body: d.body,
+      closed: d.closed,
+      locked: d.locked,
+      author: d.author?.login,
+      category: d.category.name,
+      htmlUrl: d.url,
+      comments: d.comments.nodes.map(c => ({ ...entry(c), isAnswer: c.isAnswer, replies: c.replies.nodes.map(entry) })),
+      commentsPageInfo: d.comments.pageInfo,
+    }
+  })
+
+  register("comment_on_discussion", {
+    description: "Add a comment to a GitHub discussion, or reply in an existing comment's thread (replyTo).",
+    inputSchema: {
+      repository: GitHubRepoName,
+      discussionNumber: z.number().int().positive(),
+      body: z.string().min(1),
+      replyTo: z.number().int().positive().optional().describe("Comment ID to reply to, as in a #discussioncomment-<id> link"),
+    },
+  }, async ({ repository, discussionNumber, body, replyTo }) => {
+    const target = await discussionTarget(github, userId, repository, discussionNumber, replyTo)
+    const data = await discussionGraphql("Discussions: write",
+      github.graphql<{ addDiscussionComment?: { comment?: { databaseId: number | null; url: string } | null } }>(
+        userId,
+        `mutation($discussionId:ID!,$replyToId:ID,$body:String!){
+          addDiscussionComment(input:{discussionId:$discussionId,replyToId:$replyToId,body:$body}){ comment{ databaseId url } }
+        }`,
+        { ...target, body },
+        repository,
+        "discussions",
+      ))
+    const comment = data.addDiscussionComment?.comment
+    if (!comment) throw new GitHubAccessError("GitHub did not confirm the comment was posted.")
+    return { id: comment.databaseId, htmlUrl: comment.url }
   })
 
   register("list_labels", {

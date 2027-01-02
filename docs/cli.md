@@ -54,8 +54,9 @@ Inside the terminal:
 | `/resume` | Pick one of your sessions. Type to filter the list |
 | `/rename` | Give this session a title |
 | `/model` | Choose the model for your next messages. Type to filter the list, or name one: `/model <id>` |
-| `/harness` | Choose the harness. Before the first message it sets the new session's harness. After that it continues the conversation in a linked session on the new harness, once the current turn has finished |
+| `/harness` | Choose the harness. Before the first message it sets the new session's harness. After the current turn finishes, switching keeps the same session and sandbox when compatible. Otherwise the CLI follows a linked session |
 | `/open` | Open the session in the browser |
+| `/browser` | Open Moyai in the browser |
 | `/status` | Show the server, account and session |
 | Ctrl+C twice, Ctrl+D or `/exit` | Quit. The session keeps running |
 

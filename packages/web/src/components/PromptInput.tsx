@@ -2,7 +2,7 @@ import React from "react"
 import { Popover } from "radix-ui"
 import { BookOpen, CornerDownLeft, Target } from "lucide-react"
 import {
-  $createTextNode, $getRoot, $getSelection, $isRangeSelection, $isTextNode,
+  $createTextNode, $getRoot, $getSelection, $isRangeSelection, $isTextNode, $setSelection,
   CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_HIGH, HISTORY_PUSH_TAG, KEY_DOWN_COMMAND,
 } from "lexical"
 import { LexicalComposer } from "@lexical/react/LexicalComposer"
@@ -15,8 +15,9 @@ import { SkillRefSchema, type MentionRef, type SkillRef } from "@moyai/shared"
 import { api } from "../v2-api"
 import { matchSlashCommands } from "./composerState"
 import { ConnectorIcon, type MessageDraft } from "./Mention"
-import { $readDraft, MentionNode } from "./MentionNode"
+import { $appendText, $readDraft, $selectDraft, $writeDraft, MentionNode } from "./MentionNode"
 import { useMcpCatalog } from "./useMcpCatalog"
+import { canSignInHere, connectorStartPath, useConnectorSignIn } from "./useConnectorSignIn"
 import { useSkillCatalog } from "./useSkillCatalog"
 
 function $trigger() {
@@ -48,15 +49,18 @@ function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
 }
 
 export interface PromptEditor {
-  focus: () => void
+  /** Takes focus. Given the caret or selection a plain box held, it carries on there, as $readDraft counts the text. */
+  focus: (at?: { anchor: number; focus: number }) => void
   insertTrigger: (symbol: "/" | "@") => void
+  /** Adds words after what is already written. The editor holds its own text once mounted, so they go in here. */
+  append: (text: string) => void
 }
 
 interface PromptInputProps {
   botId?: string
   ref?: React.Ref<PromptEditor>
   placement: "top" | "bottom"
-  value: string
+  value: MessageDraft
   onChange: (draft: MessageDraft) => void
   onSend: () => void
   pendingSkill?: SkillRef
@@ -68,7 +72,10 @@ interface PromptInputProps {
 
 export default function PromptInput(props: PromptInputProps) {
   return <LexicalComposer initialConfig={{
-    editorState: props.value ? () => { $getRoot().selectEnd().insertRawText(props.value) } : undefined,
+    editorState: props.value.text ? () => {
+      $writeDraft(props.value)
+      $setSelection(null) // A restored draft must not take focus.
+    } : undefined,
     namespace: "moyai-message", nodes: [MentionNode], onError: error => { throw error },
   }}>
     <HistoryPlugin />
@@ -78,15 +85,28 @@ export default function PromptInput(props: PromptInputProps) {
 
 function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInserted, label, placeholder, lastSent, botId }: PromptInputProps) {
   const [editor] = useLexicalComposerContext()
+  /** The draft's text as the editor last wrote it, or was last given it. */
+  const written = React.useRef(value.text)
   const [shortcut, setShortcut] = React.useState<"/" | "@">()
   React.useImperativeHandle(ref, () => ({
-    focus: () => editor.focus(),
+    focus(at) {
+      if (!at) return editor.focus()
+      editor.update(() => $selectDraft(at.anchor, at.focus), { discrete: true })
+      // The words may end in / or @, written before the editor was here. That opens its picker, as typing it here does.
+      editor.focus(() => {
+        setActive(0)
+        setMatch(editor.getEditorState().read($trigger))
+      })
+    },
     insertTrigger(symbol) {
       editor.focus(() => {
         setActive(0)
         setMatch(undefined)
         setShortcut(symbol)
       })
+    },
+    append(text) {
+      editor.update(() => $appendText(text), { tag: HISTORY_PUSH_TAG, discrete: true })
     },
   }), [editor])
   const [match, setMatch] = React.useState<ReturnType<typeof $trigger>>()
@@ -102,6 +122,12 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   const items = slash ? page?.skills.filter(s => s.portable && s.name.toLowerCase().includes(query))
     : connectors.data?.mcps.filter(s => s.name.toLowerCase().includes(query))
   const error = slash ? page?.error : connectors.error
+  // Picking a connector that still needs this person's sign-in adds the mention and opens the sign-in beside the chat.
+  const signIn = useConnectorSignIn((_serverId, waiting) => { if (waiting) editor.focus() })
+  // The browser (or the desktop app) refused the window: offer the same sign-in as a link.
+  const [blocked, setBlocked] = React.useState<{ id: string; name: string }>()
+  // The hint belongs to the draft it was raised on: a sent or cleared draft takes it away.
+  React.useEffect(() => { if (!value.text) setBlocked(undefined) }, [value.text])
   const title = slash ? "Skills" : "Connectors"
   const more = slash ? page?.more : undefined
   const count = commands.length + (items?.length ?? 0) + Number(Boolean(more))
@@ -111,7 +137,9 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
     editorState.read(() => {
       if (dirtyLeaves.size || dirtyElements.size) {
         setShortcut(undefined)
-        onChange($readDraft())
+        const draft = $readDraft()
+        written.current = draft.text
+        onChange(draft)
         setActive(0)
         setMatch($trigger())
       } else {
@@ -120,10 +148,26 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
     })
   }), [editor, onChange])
 
+  // The draft is also changed from outside the editor: emptied by a send, and filled again when that send fails. The
+  // editor holds its own text, so a draft it did not write itself is written into it. This also runs when a hidden
+  // page is shown again, so a change made meanwhile is not missed.
   React.useLayoutEffect(() => {
-    if (value || !editor.getEditorState().read(() => $getRoot().getTextContent())) return
-    editor.update(() => { $getRoot().clear() }, { discrete: true })
-    editor.dispatchCommand(CLEAR_HISTORY_COMMAND, undefined)
+    if (value.text === written.current) return
+    written.current = value.text
+    const held = editor.getEditorState().read(() => $getRoot().getTextContent())
+    if (!value.text) {
+      if (!held) return
+      editor.update(() => { $getRoot().clear() }, { discrete: true })
+      editor.dispatchCommand(CLEAR_HISTORY_COMMAND, undefined)
+      return
+    }
+    editor.update(() => {
+      const writing = editor.getRootElement() === document.activeElement
+      $getRoot().clear()
+      $writeDraft(value)
+      // Words put back must not take focus from wherever the person has gone.
+      if (!writing) $setSelection(null)
+    }, { tag: HISTORY_PUSH_TAG, discrete: true })
   }, [editor, value])
 
   React.useLayoutEffect(() => {
@@ -152,6 +196,12 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
       : { kind: "connector", name: item.name }
     editor.update(() => $insert(ref, match), { tag: HISTORY_PUSH_TAG })
     closeMenu()
+    // Any new pick replaces an earlier hint, whether or not this one needs a sign-in.
+    setBlocked(undefined)
+    if (!("portable" in item) && canSignInHere(item)) {
+      if (signIn.start(item.id)) return
+      setBlocked({ id: item.id, name: item.name })
+    }
     editor.focus()
   }
 
@@ -206,6 +256,10 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
             aria-activedescendant={open && index >= 0 ? `${id}-${index}` : undefined}
             onFocus={() => setFocused(true)} onBlur={() => { setFocused(false); closeMenu() }} />
         } placeholder={<span className="skill-editor-placeholder" aria-hidden>{placeholder}</span>} />
+        {blocked && <p className="prompt-connect-blocked" role="status">
+          {blocked.name} still needs your sign-in.{" "}
+          <a href={connectorStartPath(blocked.id)} target="_blank" rel="noreferrer" onClick={() => setBlocked(undefined)}>Connect {blocked.name}</a>
+        </p>}
     </div>
     <Popover.Portal>
       <Popover.Content className="menu prompt-menu" aria-label={title} side={placement} align="start" sideOffset={8} collisionPadding={12}
@@ -226,7 +280,8 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
               key={item.id} onMouseMove={() => setActive(i)} onClick={() => choose(i)}>
               {slash ? <BookOpen size={16} aria-hidden /> : <ConnectorIcon name={item.name} />}
               <span><strong>{item.name}</strong>{item.description && <small>{item.description}</small>}</span>
-              {i === index && <CornerDownLeft size={14} aria-hidden />}
+              {!("portable" in item) && canSignInHere(item) ? <em className="prompt-menu-connect">Connect</em>
+                : i === index && <CornerDownLeft size={14} aria-hidden />}
             </button>
           })}
           {more && <button type="button" role="option" tabIndex={-1} aria-selected={index === count - 1}

@@ -51,20 +51,22 @@ function transportErrorCode(error: unknown): string | undefined {
   return undefined
 }
 
-function hubFailure(status: number, action: "load" | "search") {
+function hubFailure(status: number, action: "load" | "search", name?: string) {
   trace.getActiveSpan()?.setAttribute("moyai.skills.relay_status", status)
   if (status === 401 || status === 403) {
     return new SkillsError("skills.access_denied", "Your LiteLLM account doesn’t have access to these skills. Ask the user to check their LiteLLM access.")
   }
   if (action === "load") {
+    const label = name ? `Skill "/${name}"` : "This skill"
     if (status === 404) {
-      return new SkillsError("skills.not_found", "This skill is no longer available. Use search_skills to check the name against the current catalog.")
+      // The Hub answers 404 both for a skill that is gone and for a private one this account cannot open.
+      return new SkillsError("skills.not_found", `${label} can’t be loaded: it was removed or renamed, or it is private and not shared with this account. Use search_skills to check the available skill names. If the name is right, tell the user the skill’s owner has to share it; do not retry load_skill with this name.`)
     }
     if (status === 409) {
       return new SkillsError("skills.not_found", "This skill changed since it was selected. Use search_skills and load the current version.")
     }
     if (status === 422) {
-      return new SkillsError("skills.archive_invalid", "This skill has no downloadable SKILL.md in LiteLLM. Report this to the skill’s publisher.")
+      return new SkillsError("skills.archive_invalid", `${label} has no loadable SKILL.md archive in LiteLLM and cannot be loaded. Do not retry load_skill or manage_skills download for it; report this to the skill’s publisher.`)
     }
   }
   if (status === 429) return new SkillsError("skills.rate_limited", "Skills Hub is busy. Try again in a moment.")
@@ -173,6 +175,7 @@ class TurnSkills {
 
   load(skill: string | SkillRef) {
     const name = typeof skill === "string" ? skill : skill.name
+    trace.getActiveSpan()?.setAttribute("moyai.skills.name", name)
     const builtin = BUILTIN_SKILLS.find((s) => s.name === name)
     if (builtin) {
       return Promise.resolve(`Skill /${builtin.name}\n\n${builtin.content}`)
@@ -194,7 +197,7 @@ class TurnSkills {
     const response = await this.request({ action: "load", skill })
     if (!response.ok) {
       await response.body?.cancel()
-      throw hubFailure(response.status, "load")
+      throw hubFailure(response.status, "load", name)
     }
     let zip: Buffer
     try {
@@ -311,7 +314,7 @@ export function registerSkills(app: FastifyInstance, serverUrl?: string) {
         catch {
           signal.throwIfAborted()
           warn?.(`Couldn’t load /${skill.name}. Select it again or send without it.`)
-          selected.push(`The selected skill /${skill.name} failed to load, so its instructions and files are unavailable this turn. Mention this when replying.`)
+          selected.push(`The selected skill /${skill.name} failed to load, so its instructions and files are unavailable this turn. Say so to the user in text before your next tool call.`)
         }
       }
       return {

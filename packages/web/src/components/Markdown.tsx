@@ -1,5 +1,5 @@
 import React from "react"
-import ReactMarkdown, { type Components, type UrlTransform } from "react-markdown"
+import ReactMarkdown, { type Components, type Options, type UrlTransform } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import remarkBreaks from "remark-breaks"
 import rehypeRaw from "rehype-raw"
@@ -9,6 +9,7 @@ import { Check, Copy } from "lucide-react"
 import { useQuery } from "@tanstack/react-query"
 import { slackChannelUrl } from "@moyai/shared"
 import { api } from "../v2-api"
+import { SlackNames } from "./slackNames"
 
 function CopyCodeButton({ getText }: { getText: () => string }) {
   const [copied, setCopied] = React.useState(false)
@@ -69,10 +70,14 @@ function SlackChannel({ id, name }: { id: string; name?: string }) {
 
 // Replies mention people as <@U123>, which only Slack itself turns into a name.
 function SlackUser({ id, name }: { id: string; name?: string }) {
+  // The open thread names the people in it, so only someone it leaves out is asked for.
+  const thread = React.useContext(SlackNames)
+  const known = name || thread.users?.[id]
   const { data } = useQuery({
-    queryKey: ["slack-user", id], queryFn: ({ signal }) => api.slackUser(id, signal), staleTime: 5 * 60_000, enabled: !name,
+    queryKey: ["slack-user", id], queryFn: ({ signal }) => api.slackUser(id, signal), staleTime: 5 * 60_000,
+    enabled: !known && !thread.pending,
   })
-  return <span className="slack-user">{name || data?.name ? `@${name || data?.name}` : "Slack user"}</span>
+  return <span className="slack-user">{known || data?.name ? `@${known || data?.name}` : "Slack user"}</span>
 }
 
 type TextNode = { type: string; value?: string; children?: TextNode[]; data?: unknown }
@@ -124,24 +129,132 @@ function documentHeadings() {
   }
 }
 
+/** How much parsed text stays ready to draw again, in characters. */
+const KEPT_CHARACTERS = 1_000_000
+// Newest last: a map lists its entries in the order they were set.
+const kept = new Map<string, { tree: React.ReactNode; size: number }>()
+let keptSize = 0
+
+/** Parses once per text and settings, so reopening a conversation does not parse its replies again. */
+function parsedOnce(key: string, size: number, parse: () => React.ReactNode) {
+  let entry = kept.get(key)
+  if (entry) kept.delete(key)
+  else {
+    entry = { tree: parse(), size }
+    keptSize += size
+  }
+  kept.set(key, entry)
+  for (const [oldest, { size }] of kept) {
+    if (keptSize <= KEPT_CHARACTERS || oldest === key) break
+    kept.delete(oldest)
+    keptSize -= size
+  }
+  return entry.tree
+}
+
+// A browser compiles the parser as it runs, so the first replies after a page load parse several times slower
+// than later ones. These samples use what replies use, one construct each so that no single parse is long.
+const WARM_SAMPLES = [
+  "Plain words.",
+  "Some **strong** and *emphasis*.",
+  "## A heading with `code`",
+  "A [link](https://example.com/a?b=c) and ~~struck~~ text.",
+  "See https://example.com/path and www.example.com for more.",
+  "- one\n- two",
+  "1. First step\n2. Second step\n   - A nested point\n   - [x] A finished task",
+  "> A quoted line",
+  "```ts\nexport const answer: number = 42\n```",
+  "| Name | Value |\n| --- | ---: |\n| one | 1 |",
+  "Ask <@U123ABC> in <#C123ABC|general>.\n\n![image](/workspace/a.png)\n\n---",
+]
+const WARM_SAMPLE = WARM_SAMPLES.join("\n\n")
+/** How much sample text brings the parser up to speed, in characters. More adds little. */
+const WARM_CHARACTERS = 8_000
+/** How long after a touch, a key or a scroll the page counts as in use, in milliseconds. */
+const WARM_QUIET = 1000
+/** How much of an idle period has to be left for one more sample, in milliseconds. */
+const WARM_ROOM = 30
+
+/**
+ * Parses samples one step at a time, so the first conversation opened does not wait for the parser to be compiled.
+ * `idle` runs a step once the page has nothing else to do, and a step parses nothing while the reader is `interacting`.
+ */
+export function warmParser(idle: (step: () => void) => void, interacting: () => boolean,
+  parse = (text: string) => { ReactMarkdown({ remarkPlugins: replyPlugins, components: primitives, children: text }) }) {
+  let steps = 0
+  let parsed = 0
+  const step = () => {
+    if (!interacting()) {
+      // Each construct alone first: the very first parses are the slowest.
+      const text = WARM_SAMPLES[steps++] ?? WARM_SAMPLE
+      parse(text)
+      parsed += text.length
+    }
+    if (parsed < WARM_CHARACTERS) idle(step)
+  }
+  idle(step)
+}
+
+type Page = Pick<Window, "addEventListener" | "setTimeout" | "performance" | "document"> & {
+  requestIdleCallback?: (run: (period: { timeRemaining(): number }) => void) => unknown
+}
+/**
+ * Warms the parser up once the page has loaded, in its idle time and never while it is in use.
+ * `usedAt` is when the page last saw a touch, a key or a scroll. Whoever starts this has watched since before the
+ * parser arrived, because the tap that asks for the parser comes first.
+ */
+export function warmParserWhenIdle(page: Page, usedAt: () => number, parse?: (text: string) => void) {
+  const interacting = () => page.performance.now() - usedAt() < WARM_QUIET
+  let inPeriod = false
+  let waiting: (() => void) | undefined
+  const idle = (step: () => void) => {
+    if (interacting()) page.setTimeout(() => idle(step), WARM_QUIET)
+    else if (inPeriod) waiting = step
+    // One idle period takes as many samples as fit in it. The sooner warming up is over, the less often a tap
+    // meets it, or the optimizing the browser does just after it.
+    else if (page.requestIdleCallback) page.requestIdleCallback(period => {
+      inPeriod = true
+      for (let next: (() => void) | undefined = step; next;) {
+        waiting = undefined
+        next()
+        next = period.timeRemaining() > WARM_ROOM ? waiting : undefined
+      }
+      inPeriod = false
+      const rest = waiting
+      waiting = undefined
+      if (rest) idle(rest)
+    })
+    // Safari has no idle callback.
+    else page.setTimeout(step, 50)
+  }
+  const start = () => warmParser(idle, interacting, parse)
+  if (page.document.readyState === "complete") start()
+  else page.addEventListener("load", start, { once: true })
+}
+
 /**
  * Shared Markdown renderer: GFM (tables, task lists, strikethrough,
  * autolinks) plus the primitives above. `breaks` treats single newlines as
  * hard breaks for chat-style text such as Slack messages. `mentions` names
  * the Slack channels and people in Moyai's replies, as `breaks` does.
  */
-export const Markdown = React.memo(function Markdown({ text, urlTransform, breaks = false, mentions = false, document = false }: {
+export const Markdown = React.memo(function Markdown({ text, urlTransform, breaks = false, mentions = false, document = false, reuse }: {
   text: string
   urlTransform?: UrlTransform
   breaks?: boolean
   mentions?: boolean
   document?: boolean
+  /** Names everything besides the text that `urlTransform` depends on. With it, text that was parsed before is not parsed again. */
+  reuse?: string
 }) {
-  return <div className="markdown">
-    <ReactMarkdown remarkPlugins={breaks ? chatPlugins : mentions ? replyPlugins : plugins} urlTransform={urlTransform}
-      rehypePlugins={document ? [rehypeRaw, [rehypeSanitize, documentSchema], documentHeadings] : undefined}
-      components={primitives}>{text}</ReactMarkdown>
-  </div>
+  const options = {
+    remarkPlugins: breaks ? chatPlugins : mentions ? replyPlugins : plugins, urlTransform,
+    rehypePlugins: document ? [rehypeRaw, [rehypeSanitize, documentSchema], documentHeadings] as Options["rehypePlugins"] : undefined,
+    components: primitives, children: text,
+  }
+  // ReactMarkdown is one synchronous function without hooks, so its result can be kept and drawn again.
+  const key = reuse === undefined ? undefined : [Number(breaks), Number(mentions), Number(document), reuse, text].join("\n")
+  return <div className="markdown">{key === undefined ? <ReactMarkdown {...options} /> : parsedOnce(key, text.length, () => ReactMarkdown(options))}</div>
 })
 
 const githubSchema = {

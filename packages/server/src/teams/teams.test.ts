@@ -577,14 +577,15 @@ test("Teams set up in Settings: no bot until an admin saves one, then link and r
     assert.ok(status.revision)
     assert.doesNotMatch(JSON.stringify(status), /saved-secret/)
     assert.equal((await settings("PUT", { revision: null, ...credentials })).statusCode, 409, "a stale revision is refused")
-    assert.deepEqual(await integration(), { available: true, linked: false })
+    assert.equal(status.openUrl, `https://teams.microsoft.com/l/chat/0/0?tenantId=${tenant}&users=28%3A${appId}`)
+    assert.deepEqual(await integration(), { available: true, linked: false, openUrl: status.openUrl })
 
     assert.equal((await post(activity("link"))).statusCode, 200)
     await until(() => bf.sent.length === 1, "link code")
     const code = /`([^`]+)`/.exec(String(bf.sent[0].body.text))![1]
     const linked = await app.inject({ method: "POST", url: "/api/integrations/teams/link", headers: { authorization: member }, payload: { code, allowTools: false } })
     assert.equal(linked.statusCode, 200, linked.body)
-    assert.deepEqual(await integration(), { available: true, linked: true })
+    assert.deepEqual(await integration(), { available: true, linked: true, openUrl: status.openUrl })
     assert.equal((await post(activity("fix the flaky test"))).statusCode, 200)
     await until(() => bf.sent.some(sent => sent.body.text === "answer to fix the flaky test"), "turn reply")
     assert.deepEqual(prompts, ["fix the flaky test"])
@@ -592,7 +593,7 @@ test("Teams set up in Settings: no bot until an admin saves one, then link and r
     // Rotating the secret keeps the link.
     const rotated = await settings("PUT", { revision: status.revision, ...credentials, clientSecret: "rotated-secret" })
     assert.equal(rotated.statusCode, 200, rotated.body)
-    assert.deepEqual(await integration(), { available: true, linked: true })
+    assert.deepEqual(await integration(), { available: true, linked: true, openUrl: status.openUrl })
 
     // Disconnecting makes Teams unavailable again.
     assert.equal((await settings("DELETE", { revision: rotated.json().revision })).statusCode, 200)
@@ -611,6 +612,13 @@ test("Teams set up in Settings: Microsoft must accept the credentials before the
   await assert.rejects(teams.save(null, { clientId: appId, tenantId: tenant, clientSecret: "wrong" }), /Microsoft could not verify this bot/)
   assert.equal((await teams.status()).revision, null)
   await teams.close()
+})
+
+test("the open link leaves the tenant to Teams when several are allowed", async () => {
+  const openUrl = (allowedTenants: string[]) => new TeamsChat({ ...config.teams!, allowedTenants }, new MemoryStore(), config, {} as WorkspaceSessions).openUrl()
+  assert.equal(await openUrl([tenant]), `https://teams.microsoft.com/l/chat/0/0?tenantId=${tenant}&users=28%3A${config.teams!.appId}`)
+  assert.equal(await openUrl([tenant, "other-tenant"]), `https://teams.microsoft.com/l/chat/0/0?users=28%3A${config.teams!.appId}`)
+  assert.equal(await new TeamsChat(undefined, new MemoryStore(), config, {} as WorkspaceSessions).openUrl(), undefined)
 })
 
 test("Teams set up in Settings: a different app or tenant needs fresh account links", async () => {

@@ -65,6 +65,7 @@ const quotaMessage = /exceeded quota|quota exceeded|resourcequota/i
 
 const oomStatus = /\boom[\s_-]?kill(?:ed|er)?\b|\bout of memory\b/i
 const memoryLimitMetadata = "moyai.memory-limit"
+const ephemeralStorageResource = "ephemeral-storage"
 
 export interface SandboxFailureDiagnosis {
   kind: "oom"
@@ -620,15 +621,23 @@ export class OpenSandboxProvider implements SandboxProvider {
     const origins = await (this.checkpointOrigins ??= allowedCheckpointOrigins(this.config))
     const networkPolicy = buildPluginNetworkPolicy(blueprint, this.config, origins)
     const extensions = buildPluginExtensions({ ...blueprint, placement })
+    // Without a request the scheduler reserves no node disk for the sandbox.
+    const storageRequest = blueprint.ephemeralStorageRequest ?? blueprint.ephemeralStorageLimit
     return {
       image: imageRef,
       entrypoint: blueprint.entrypoint ?? ["node", "/app/packages/runner/dist/index.js"],
-      resource: { cpu: blueprint.cpuLimit, memory: blueprint.memoryLimit },
+      resource: {
+        cpu: blueprint.cpuLimit,
+        memory: blueprint.memoryLimit,
+        ...(blueprint.ephemeralStorageLimit !== undefined ? { [ephemeralStorageResource]: blueprint.ephemeralStorageLimit } : {}),
+      },
       // The server uses explicit requests as the entire map.
-      ...(blueprint.cpuRequest !== undefined || blueprint.memoryRequest !== undefined ? {
+      ...(blueprint.cpuRequest !== undefined || blueprint.memoryRequest !== undefined
+        || blueprint.ephemeralStorageRequest !== undefined ? {
         resourceRequests: {
           cpu: blueprint.cpuRequest ?? blueprint.cpuLimit,
           memory: blueprint.memoryRequest ?? blueprint.memoryLimit,
+          ...(storageRequest !== undefined ? { [ephemeralStorageResource]: storageRequest } : {}),
         },
       } : {}),
       ...(networkPolicy ? { networkPolicy } : {}),
@@ -653,6 +662,7 @@ export class OpenSandboxProvider implements SandboxProvider {
               OTEL_SERVICE_NAME: "moyai-runner",
             }
           : {}),
+        ...this.config.voiceEnv,
         ...blueprint.env,
         ...(blueprint.computerUseEnabled !== undefined
           ? { MOYAI_COMPUTER_ENABLED: String(blueprint.computerUseEnabled) }

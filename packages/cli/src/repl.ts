@@ -1,5 +1,9 @@
+import { NATIVE_DEFAULT_MODEL } from "../../shared/src/catalog"
+import { setTimeout as delay } from "node:timers/promises"
+import { TEST_PASSWORD_TOOL } from "../../shared/src/test-password"
 import { Client, openInBrowser, type Session } from "./client"
 import { Screen } from "./screen"
+import { mascot } from "./logo.mjs"
 import { truncate, width, type Theme } from "./theme"
 import { BULLET, endsRun, Transcript, type Line } from "./transcript"
 
@@ -10,11 +14,13 @@ const COMMANDS = [
   { name: "/rename", description: "Give this session a title" },
   { name: "/model", description: "Choose the model for your next messages" },
   { name: "/harness", description: "Choose the harness that runs this session" },
+  { name: "/ui", description: "Open the browser UI and keep chatting here" },
   { name: "/open", description: "Open this session in the browser" },
   { name: "/status", description: "Show the server, account and session" },
   { name: "/exit", description: "Quit" },
 ]
 const REPLAY_LINES = 200
+const APPROVAL_RETRY_MS = 1000
 
 export interface ReplOptions {
   prompt?: string
@@ -26,56 +32,37 @@ export interface ReplOptions {
   version: string
 }
 
-// Mo, a small moai: two pixels to a cell, drawn from this grid.
-const MO = [
-  "....lllll....", "..lllllllll..", ".lllllllllll.", ".bbbbbbbbbbb.", ".bbiwbbbiwbb.", ".bbiibbbiibb.",
-  ".bppbbbbbppb.", ".bbbibbbibbb.", ".bbbbiiibbbb.", "..bbbbbbbbb..", "...bbbbbbb...", "...bb...bb...",
-]
-const INK: Record<string, string> = { l: "#8794ff", b: "#3a4cff", i: "#0b1033", w: "#ffffff", p: "#ff9ecb" }
-const SPARKLES = [["✦ ", "  "], ["  ", " ✧"], ["  ", "  "], ["· ", "  "], ["  ", " ✦"], ["  ", "  "]]
-const PLAIN_MO = ["  ✦ ╭───────╮  ", "    │ ◕   ◕ │ ✧", "  · │   ‿   │  ", "    ╰─┬───┬─╯ ✦"]
-
-function mascot(theme: Theme): string[] {
-  if (!theme.pixels("#ffffff", "")) return PLAIN_MO
-  return SPARKLES.map(([before, after], row) => theme.warning(before)
-    + [...MO[row * 2]].map((top, column) => theme.pixels(INK[top] ?? "", INK[MO[row * 2 + 1][column]] ?? "")).join("")
-    + theme.warning(after))
-}
-
 function ago(time: string, now: number): string {
   const minutes = Math.max(0, Math.round((now - Date.parse(time)) / 60_000))
   return minutes < 60 ? `${minutes}m ago` : minutes < 1_440 ? `${Math.round(minutes / 60)}h ago` : `${Math.round(minutes / 1_440)}d ago`
 }
 
-export interface Welcome { version: string; name: string; email: string; host: string; recent: Session[]; columns: number; now?: number }
+export interface Welcome { version: string; name: string; email: string; host: string; recent: Session[]; columns: number; rows?: number; now?: number }
 
-/** The startup panel: who and where on the left, what to do next on the right. The right side is dropped in a narrow terminal. */
-export function welcome(theme: Theme, { version, name, email, host, recent, columns, now = Date.now() }: Welcome): string[] {
-  const total = Math.max(24, Math.min(columns - 1, 96))
-  const leftSize = total >= 72 ? 32 : total - 4
-  const rightSize = total - 7 - leftSize
-  const center = (row: string) => {
-    const gap = Math.max(0, leftSize - width(row))
-    return " ".repeat(gap >> 1) + row + " ".repeat(gap - (gap >> 1))
+/** A quiet, centered welcome that gives way to the conversation after the first action. */
+export function welcome(theme: Theme, { version, name, email, host, recent, columns, rows = 36, now = Date.now() }: Welcome): string[] {
+  const total = Math.max(1, Math.min(columns, 76))
+  const center = (text: string) => {
+    const row = truncate(text, total)
+    const gap = Math.max(0, total - width(row))
+    return " ".repeat(Math.floor(gap / 2)) + row + " ".repeat(Math.ceil(gap / 2))
   }
   const first = name.trim().split(/\s+/)[0]
-  const left = [
-    "", theme.bold(truncate(`Welcome back${first ? ` ${first}` : ""}!`, leftSize)), "",
-    ...mascot(theme), "",
-    theme.muted(truncate(email, leftSize)), theme.muted(truncate(`${host} · cloud sandbox`, leftSize)), "",
-  ].map(center)
-  const heading = (text: string) => theme.bold(theme.accent(text))
-  const right = [
-    heading("Tips for getting started"), "Describe a task and press enter", "/resume picks up a session, /model switches models",
-    "Close the terminal and the session keeps running", theme.muted("─".repeat(Math.max(0, rightSize))), heading("Recent sessions"),
-    ...(recent.length ? recent.slice(0, 4).map(session => `${theme.muted(ago(session.lastActiveAt, now).padEnd(8))}${session.title}`) : [theme.muted("No sessions yet")]),
-  ].map(row => truncate(row, rightSize))
-  const side = theme.accent("│")
-  const title = ` ${theme.bold(theme.accent("Moyai"))} ${theme.muted(`v${version}`)} `
-  const rows = left.map((row, index) => rightSize > 0
-    ? `${side} ${row} ${side} ${right[index] ?? ""}${" ".repeat(rightSize - width(right[index] ?? ""))} ${side}`
-    : `${side} ${row} ${side}`)
-  return [`${theme.accent("╭───")}${title}${theme.accent(`${"─".repeat(Math.max(0, total - 5 - width(title)))}╮`)}`, ...rows, theme.accent(`╰${"─".repeat(total - 2)}╯`), ""]
+  const mark = rows >= 26 && total >= 28 ? mascot() : rows >= 19 && total >= 20 ? mascot(true) : []
+  const lines = [
+    ...mark, ...(mark.length ? [""] : []),
+    `${theme.bold("Moyai")} ${theme.muted(`v${version}`)}`,
+    `Welcome back${first ? `, ${first}` : ""}.`, "",
+    "What would you like to build?",
+    theme.muted("/help for commands · /resume for sessions · /ui for browser"),
+  ]
+  if (rows >= lines.length + 2) lines.push("", theme.muted([email, host].filter(Boolean).join(" · ")))
+  if (recent.length && rows >= lines.length + 4 && total >= 48) {
+    lines.push("", theme.muted("Recent sessions"), ...recent.slice(0, Math.min(3, rows - lines.length - 2)).map(session =>
+      `${theme.muted(ago(session.lastActiveAt, now).padEnd(8))}${session.title}`))
+  }
+  // Even a very short pane keeps the name and next action visible.
+  return lines.slice(0, Math.max(1, rows)).map(center)
 }
 
 /** The interactive terminal: one session at a time, streamed as it happens. */
@@ -92,6 +79,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   /** Counts the times the person chose a session and the messages they sent, so slow work can tell it was overtaken. */
   let moves = 0, sends = 0
 
+  const modelLabel = (id: string) => id === NATIVE_DEFAULT_MODEL ? "Agent’s configured model" : id
   const show = (lines: Line[]) => screen.print(lines.map(line => line.text))
   const say = (...messages: string[]) => screen.print([...messages.map(message => theme.muted(message)), ""])
   const fail = (error: unknown) => screen.print([`${theme.danger(BULLET)} ${theme.danger(error instanceof Error ? error.message : String(error))}`, ""])
@@ -105,21 +93,43 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
 
   function refresh() {
     screen.pending = transcript.pending
-    screen.status = [session?.harnessId ?? harnessId, modelId ?? session?.modelId].filter(Boolean).join(" · ")
+    screen.status = [session?.harnessId ?? harnessId, modelId ?? session?.modelId].filter(Boolean).map(value => modelLabel(value!)).join(" · ")
     screen.label = session?.title ?? "New session"
     screen.title(session ? `✳ ${session.title}` : "Moyai")
     screen.setBusy(transcript.busy ? transcript.activity : null)
     screen.render()
     const [approval] = transcript.approvals.values()
-    if (!approval || asking === approval.id || screen.dialog) return
+    if (!approval || !session || asking === approval.id || screen.dialog) return
     asking = approval.id
-    void screen.ask("Tool use", [theme.bold(approval.toolName), ...approval.summary.split("\n").slice(0, 8)],
-      ["Yes", "Yes, and don’t ask again for this tool", "No"]).then(async choice => {
-      transcript.approvals.delete(approval.id)
-      asking = undefined
-      await client.decide(approval.id, choice === 0 || choice === 1, choice === 1).catch(fail)
-      refresh()
-    })
+    void ask(session.id, approval.id, transcript).catch(fail)
+  }
+
+  /** The agent is waiting on this request, so keep trying until it loads or no longer needs an answer. */
+  async function loadApproval(sessionId: string, id: string, waiting: () => boolean) {
+    for (let failed = false; waiting(); await delay(APPROVAL_RETRY_MS, undefined, { ref: false })) {
+      try { return await client.approval(sessionId, id) } catch (error) {
+        if (!failed) fail(error)
+        failed = true
+      }
+    }
+  }
+
+  async function ask(sessionId: string, id: string, current: Transcript) {
+    // It can be answered elsewhere, or another dialog can open, while the request loads.
+    const waiting = () => transcript === current && current.approvals.has(id)
+    const approval = await loadApproval(sessionId, id, waiting)
+    while (waiting() && screen.dialog) await delay(200, undefined, { ref: false })
+    if (!waiting()) return
+    const pending = approval?.status === "pending" ? approval : undefined
+    const options = ["Yes", ...(pending?.toolName === TEST_PASSWORD_TOOL ? [] : ["Yes, and don’t ask again for this tool"]), "No"]
+    const choice = pending && await screen.ask("Tool use", [theme.bold(pending.toolName), ...pending.summary.split("\n").slice(0, 8)], options)
+    current.approvals.delete(id)
+    asking = undefined
+    if (choice !== undefined) {
+      const approved = choice !== null && choice < options.length - 1
+      await client.decide(id, approved, approved && choice > 0).catch(fail)
+    }
+    refresh()
   }
 
   function follow(id: string) {
@@ -147,6 +157,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     stream?.abort()
     transcript = new Transcript(theme)
     session = undefined
+    asking = undefined
     refresh()
   }
 
@@ -182,7 +193,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     if (resolved === "/help") {
       return screen.print([
         ...COMMANDS.map(item => `  ${theme.accent(item.name.padEnd(10))} ${theme.muted(item.description)}`), "",
-        ...["enter to send · \\ then enter, or ctrl-j, for a new line", "esc to interrupt a turn · ↑↓ for earlier messages", "ctrl-c twice, or ctrl-d, to quit"].map(row => `  ${theme.muted(row)}`), "",
+        ...["enter to send · \\ then enter, or ctrl-j, for a new line", "esc to interrupt a turn · ↑↓ for earlier messages", "pgup/pgdn to scroll · ctrl-end for the latest message", "ctrl-c twice, or ctrl-d, to quit"].map(row => `  ${theme.muted(row)}`), "",
       ])
     }
     if (resolved === "/exit" || name === "/quit") return finish()
@@ -197,18 +208,26 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
       return say(`Renamed to “${argument}”.`)
     }
     if (resolved === "/open") return session ? (openInBrowser(client.sessionUrl(session.id)), say(client.sessionUrl(session.id))) : say("Send a message first.")
+    if (resolved === "/ui" || name === "/browser" || name === "/web") {
+      if (!client.origin) return say("Sign in first.")
+      await delivering?.catch(() => {})
+      // Browser handoff keeps the current transcript and event stream active in the terminal.
+      const url = session ? client.sessionUrl(session.id) : client.origin
+      openInBrowser(url)
+      return say(url, "You can keep chatting here.")
+    }
     if (resolved === "/status") {
       return say(`Server: ${client.host}`, `Account: ${options.email}`, `Session: ${session ? client.sessionUrl(session.id) : "none yet"}`,
-        `Harness: ${session?.harnessId ?? harnessId ?? "the server default"}`, `Model: ${modelId ?? session?.modelId ?? "the server default"}`)
+        `Harness: ${session?.harnessId ?? harnessId ?? "the server default"}`, `Model: ${modelLabel(modelId ?? session?.modelId ?? "the server default")}`)
     }
     if (resolved === "/model") {
-      const models = await client.models()
-      const choice = argument ? models.indexOf(argument) : await screen.ask("Choose a model", [], models, true)
+      const models = await client.models(session?.harnessId ?? harnessId)
+      const choice = argument ? models.indexOf(argument) : await screen.ask("Choose a model", [], models.map(modelLabel), true)
       if (choice === null) return
       if (choice < 0) return say(`No model named ${argument}. Try /model on its own.`)
       modelId = models[choice]
       refresh()
-      return say(`Your next messages use ${modelId}.`)
+      return say(`Your next messages use ${modelLabel(modelId)}.`)
     }
     if (resolved === "/harness") {
       // A message on its way creates or busies the session, so the choice waits for it.
@@ -220,19 +239,28 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
       if (choice === null) return
       if (choice < 0) return say(`No harness named ${argument}. Try /harness on its own.`)
       const chosen = harnesses[choice]
+      const offered = await client.models(chosen.id)
+      const switchModel = modelId && offered.includes(modelId) ? modelId : undefined
       if (!session) {
         harnessId = chosen.id
+        modelId = switchModel
         refresh()
         return say(`Your new session runs on ${chosen.name}.`)
       }
       if (session.harnessId === chosen.id) return say(`This session already runs on ${chosen.name}.`)
-      // The server continues the conversation in a session of its own for the new harness.
       const source = session.id, move = moves, sent = sends
-      const switched = await client.switchHarness(source, { harnessId: chosen.id, modelId })
-      // The switch can take a while. Whatever the person moved on to in the meantime stays the current session,
-      // including a session that was still loading when the switch began.
-      const overtaken = () => session?.id !== source || move !== moves || sent !== sends
-      if (overtaken() || !await resume(switched.id)) return say(`“${switched.title}” now runs on ${chosen.name}. Pick it up with /resume ${switched.id}`)
+      const switched = await client.switchHarness(source, { harnessId: chosen.id, modelId: switchModel })
+      const moved = session?.id !== source || move !== moves
+      if (switched.id === source && !moved) {
+        // A later send still belongs to this session. Preserve its stream, transcript and any rename.
+        session = { ...session, harnessId: switched.harnessId, modelId: switched.modelId }
+        modelId = switchModel
+        refresh()
+      } else {
+        if (moved || sent !== sends || !await resume(switched.id)) return say(`“${switched.title}” now runs on ${chosen.name}. Pick it up with /resume ${switched.id}`)
+        modelId = switchModel
+        refresh()
+      }
       return say(`Switched to ${chosen.name}.`)
     }
     say(`Unknown command ${name}. Try /help.`)
@@ -265,12 +293,12 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   }
 
   const recent = (await client.sessions().catch(() => [])).filter(item => item.status !== "archived").sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))
-  process.stdout.write(welcome(theme, { ...options, host: client.host, recent, columns: process.stdout.columns || 80 }).join("\n") + "\n")
-  screen.start()
-  refresh()
+  screen.setWelcome((columns, rows) => welcome(theme, { ...options, host: client.host, recent, columns, rows }))
   const stop = () => finish()
   process.on("SIGTERM", stop).on("SIGHUP", stop)
   try {
+    screen.start()
+    refresh()
     if (options.resume) await resume(options.resume).catch(fail)
     if (options.prompt) await submit(options.prompt).catch(fail)
     await finished

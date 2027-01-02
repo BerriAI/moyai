@@ -1,6 +1,9 @@
 import type { Run, Session } from "@moyai/shared"
 import { findDirectoryUser } from "../auth/accounts.js"
-import type { Store } from "../db/store.js"
+import { PostgresStore, type Store } from "../db/store.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
+import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
+import { botStore } from "../plugins/bots/store.js"
 
 export type CredentialGrant = {
   runId: string
@@ -9,6 +12,23 @@ export type CredentialGrant = {
   writerEpoch: number
   sandboxId: string | null
   expires: number
+  /** Set on grants that last a whole turn. Short single-use grants never outlive `expires`. */
+  renews?: true
+}
+
+export function turnGrantExpiry(now = Date.now()) {
+  return { expires: now + RUN_CREDENTIAL_TTL_MS, renews: true as const }
+}
+
+/**
+ * A turn can outlast the credentials sealed when it started. The server extends
+ * the run's expiry each time it picks the turn up again, so a grant that renews
+ * follows that. Callers still check that the run itself is live.
+ */
+export async function unexpiredGrant(store: Store, grant: Pick<CredentialGrant, "expires" | "renews"> & { runId: string }, now = Date.now()) {
+  if (!Number.isFinite(grant.expires)) return false
+  if (grant.expires > now) return true
+  return grant.renews === true && store instanceof PostgresStore && await store.getTurnRelayExpiry(grant.runId) > now
 }
 
 /**
@@ -20,7 +40,7 @@ export type CredentialGrant = {
  * and the orchestration tools, whose child turns are checked on their own.
  */
 export async function activeCredentialGrant(store: Store, grant: CredentialGrant, { creatorOptional = false } = {}) {
-  if (!Number.isFinite(grant.expires) || grant.expires <= Date.now() || !grant.sandboxId) return
+  if (!grant.sandboxId || !await unexpiredGrant(store, grant)) return
   const [run, session] = await Promise.all([store.getRun(grant.runId), store.getSession(grant.sessionId)])
   if (!run || !session || run.finishedAt || !["running", "waiting_approval"].includes(run.status)
     || run.sessionId !== session.id || session.status === "archived"
@@ -62,11 +82,58 @@ export async function automationCreator(store: Store, run: Run, session: Session
  * Whose credentials a run may use. An automation's task turn acts as its
  * creator, with the same GitHub, Slack, skills and secrets as the creator's
  * own turn. A bot's automation stays on the bot's policy and gets none here.
+ * Nor does a person writing in a session that began with someone else's work:
+ * that work still fills its history and workspace.
  */
 export async function runPrincipal(store: Store, run: Run) {
-  if (run.initiatorSource !== "automation") return humanRunPrincipal(run)
+  const person = humanRunPrincipal(run)
+  if (run.initiatorSource !== "automation" && !person) return null
   const session = await store.getSession(run.sessionId)
+  if (run.initiatorSource !== "automation") {
+    return session && await BotPolicy.beganWithOthersWork(store, session) ? null : person
+  }
   return session && !session.botId && await automationCreator(store, run, session) ? run.initiatorUserId ?? null : null
+}
+
+/**
+ * Whose GitHub account a run may use. This is `runPrincipal`, plus one case: a
+ * bot's schedule acts as the owner who set it up, so work they moved from the
+ * bot's chat to a schedule can still open pull requests. It covers GitHub only.
+ * Their Slack, secrets and other tools stay withheld. Runs started by a webhook
+ * or an event never qualify, because strangers can write that text, and the
+ * server records which kind started the run when it starts.
+ */
+export async function githubPrincipal(store: Store, run: Run) {
+  const principal = await runPrincipal(store, run)
+  if (principal || run.initiatorSource !== "automation" || !run.initiatorUserId) return principal
+  const session = await store.getSession(run.sessionId)
+  if (!session?.botId || !await automationCreator(store, run, session)) return null
+  const [bot, start] = await Promise.all([botStore(store).getBot(session.botId), store.turnStart(session.id, run.id)])
+  return bot?.enabled && bot.ownerId === run.initiatorUserId && bot.githubIdentity !== "app" && start?.ownerSchedule === true && !start.othersWork
+    ? run.initiatorUserId : null
+}
+
+/**
+ * The bot whose own secrets a run holds: the admitted task turn of an
+ * automation that still runs that bot, or a turn its owner is behind in their
+ * own chat with it. The automation, bot and owner are read again here, so a run
+ * that waited while one of them stopped being valid starts without the secrets.
+ * `directory` says whether everyone who signs in has an account, so a missing
+ * one was removed.
+ */
+export async function secretsBot(store: Store, run: Run, directory: boolean) {
+  const session = await store.getSession(run.sessionId)
+  const policy = session && await BotPolicy.load(store, session)
+  if (!policy) return null
+  const { bot } = policy
+  if (run.initiatorSource === "automation") {
+    const automation = await automationCreator(store, run, session) && await store.getAutomation(session.automationId!)
+    return automation && automation.botId === bot.id && policy.canHoldSecrets(run.initiatorUserId, true) ? bot.id : null
+  }
+  if (!policy.canHoldSecrets(humanRunPrincipal(run)) || await inheritedTaskScope(store, run)) return null
+  // A saved timer can outlast its owner's account.
+  const owner = await findDirectoryUser(store, bot.ownerId)
+  return (owner ? owner.disabled : directory) ? null : bot.id
 }
 
 /**

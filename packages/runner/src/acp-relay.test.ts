@@ -199,6 +199,8 @@ for (const [reconnect, code, message] of [
         reply.writeHead(401).end("private gateway detail")
       } else if (method === "tools/call" && id === 98) {
         reply.writeHead(502).end("private gateway detail")
+      } else if (method === "tools/call" && id === 94) {
+        reply.writeHead(504).end("private gateway detail")
       } else if (method === "tools/call" && request.headers["mcp-session-id"]) {
         reply.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: "Unknown MCP session." }))
       } else if (method === "tools/call") {
@@ -243,6 +245,15 @@ for (const [reconnect, code, message] of [
     assert.deepEqual(await upstreamFailure.json(), { jsonrpc: "2.0", id: 98,
       result: { isError: true, content: [{
         type: "text", text: "Moyai tool error: artifact.upstream_error\nLiteLLM could not complete this MCP request (HTTP 502).",
+      }] },
+    })
+    // A publish that times out upstream is not retried and may have stored the artifact: say to check first.
+    const publishTimeout = await post("tools/call", 94, sessionId, "litellm_publish_files")
+    assert.deepEqual(await publishTimeout.json(), { jsonrpc: "2.0", id: 94,
+      result: { isError: true, content: [{
+        type: "text", text: "Moyai tool error: artifact.upstream_error\nLiteLLM could not complete this MCP request (HTTP 504). " +
+          "The publish may or may not have completed, and it was not retried. " +
+          "Check your artifacts with litellm_find_artifacts before publishing again, so you do not create a duplicate.",
       }] },
     })
     const missing = await post("tools/call", 99, undefined, "litellm_share_artifact")

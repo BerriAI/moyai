@@ -1,10 +1,12 @@
 import React from "react"
 import { Plus } from "lucide-react"
-import { profileNamePattern, type HarnessEntry, type SessionProfile, type SessionProfiles } from "@moyai/shared"
+import { modelAvailableForHarness, profileNamePattern, type HarnessEntry, type SessionProfile, type SessionProfiles } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem } from "../v2-api"
+import { modelAfterHarnessChange, modelLabel } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import { ModelLogo } from "./ModelLogo"
 import { SearchSelect } from "./SearchSelect"
 
 export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harnesses, models, modelsError }: {
@@ -50,7 +52,7 @@ export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harn
               <td><strong>{name}</strong></td>
               <td><div className="settings-person"><HarnessLogo harnessId={profile.harnessId} size={15} />
                 {harnesses.find(harness => harness.id === profile.harnessId)?.name ?? profile.harnessId}</div></td>
-              <td className="settings-muted-cell">{profile.modelId}</td>
+              <td className="settings-muted-cell">{modelLabel(profile.modelId)}</td>
               <td><Button variant="ghost" size="sm" aria-label={`Edit ${name}`} disabled={busy}
                 onClick={() => { setError(""); setEditing(name) }}>Edit</Button>
               <Button variant="ghost" size="sm" aria-label={`Delete ${name}`} disabled={busy}
@@ -91,11 +93,12 @@ function ProfileEditor({ name, profile, profiles, harnesses, models, modelsError
   const [modelId, setModelId] = React.useState(profile?.modelId ?? "")
   const [validation, setValidation] = React.useState("")
   const validHarness = harnesses.some(harness => harness.id === harnessId)
-  const validModel = models.some(model => model.id === modelId)
+  const offered = models.filter(model => modelAvailableForHarness(model, harnessId))
+  const validModel = offered.some(model => model.id === modelId)
   const agentOptions = harnesses.map(harness => ({ value: harness.id, label: harness.name, icon: <HarnessLogo harnessId={harness.id} size={15} /> }))
-  const modelOptions = models.map(model => ({ value: model.id, label: model.id }))
+  const modelOptions = offered.map(model => ({ value: model.id, label: modelLabel(model.id), icon: <ModelLogo modelId={model.id} /> }))
   if (harnessId && !validHarness) agentOptions.unshift({ value: harnessId, label: `${harnessId} (unavailable)`, icon: <HarnessLogo harnessId={harnessId} size={15} /> })
-  if (modelId && !validModel) modelOptions.unshift({ value: modelId, label: `${modelId} (unavailable)` })
+  if (modelId && !validModel) modelOptions.unshift({ value: modelId, label: `${modelLabel(modelId)} (unavailable)`, icon: <ModelLogo modelId={modelId} /> })
   const overwrites = !name && Object.hasOwn(profiles, nameInput)
 
   function submit(event: React.FormEvent) {
@@ -125,7 +128,7 @@ function ProfileEditor({ name, profile, profiles, harnesses, models, modelsError
       </Field>
       {overwrites && <p className="management-muted">This name already exists. Saving replaces its harness and model.</p>}
       <Field label="Harness"><SearchSelect label="Harness" options={agentOptions} value={harnessId} disabled={busy}
-        onChange={id => { setHarnessId(id); setValidation("") }} /></Field>
+        onChange={id => { setHarnessId(id); setModelId(modelAfterHarnessChange(models, id, modelId)); setValidation("") }} /></Field>
       <Field label="Model"><SearchSelect label="Model" options={modelOptions} value={modelId} disabled={busy}
         onChange={id => { setModelId(id); setValidation("") }} /></Field>
       {(validation || error || modelsError) && <ErrorNotice>{validation || error || modelsError}</ErrorNotice>}

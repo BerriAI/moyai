@@ -1,4 +1,3 @@
-import { isDotSession } from "@moyai/shared"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
@@ -6,6 +5,7 @@ import { z } from "zod"
 import type { Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
+import { reachableSessions } from "../runtime/incognito.js"
 import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
@@ -14,6 +14,7 @@ import { terminalSessionLookup, terminalSessionLookupInstruction } from "./sessi
 const SNIPPET_CHARS = 200
 const MESSAGE_CHARS = 2000
 const TRANSCRIPT_BUDGET_CHARS = 24_000
+const readOnly = { readOnlyHint: true, openWorldHint: false }
 
 function clip(text: string, max: number): string {
   const suffix = "… [truncated]"
@@ -29,7 +30,7 @@ function snippet(text: string, query: string): string {
   return (start > 0 ? "…" : "") + excerpt + (start + SNIPPET_CHARS < text.length ? "…" : "")
 }
 
-function listedSession(session: Session, callerSessionId: string) {
+function listedSession(session: Session, currentId?: string) {
   return {
     id: session.id,
     title: session.title,
@@ -37,8 +38,83 @@ function listedSession(session: Session, callerSessionId: string) {
     harnessId: session.harnessId,
     createdAt: session.createdAt,
     lastActiveAt: session.lastActiveAt,
-    ...(session.id === callerSessionId ? { current: true } : {}),
+    ...(session.id === currentId ? { current: true } : {}),
   }
+}
+
+/** `reachableSessions` lists the person's sessions this caller may find or read, newest first. */
+export function registerSessionLookupTools(
+  server: McpServer, store: Store, principal: string, reachableSessions: () => Promise<Session[]>, currentId?: string,
+) {
+  server.registerTool("search_sessions", {
+    description: "Search the current requester's Moyai sessions by title and conversation text, most recently active first. Omit query to list recent sessions. Pass activeSince to keep only sessions active at or after a time, such as the last 24 hours. When hasMore is true, call again with offset raised by the number of sessions returned.",
+    inputSchema: {
+      query: z.string().trim().min(1).max(200).optional(),
+      limit: z.number().int().min(1).max(50).optional(),
+      activeSince: z.string().datetime({ offset: true }).optional().describe("ISO 8601 timestamp with UTC offset. Only sessions last active at or after it are returned."),
+      offset: z.number().int().min(0).max(10_000).optional().describe("Sessions to skip, for the next page."),
+    },
+    annotations: readOnly,
+  }, async ({ query, limit = 20, activeSince, offset = 0 }) => {
+    try {
+      const reachable = await reachableSessions()
+      const ids = new Set(reachable.map(session => session.id))
+      // Ask for enough matches that hidden sessions never take a result slot.
+      const hidden = (await store.listSessions(principal)).length - reachable.length
+      const since = activeSince ? Date.parse(activeSince) : undefined
+      // Every page is cut from one activity-ordered list, so pages neither repeat
+      // nor skip a session. The store orders plain listings by last write, which a
+      // checkpoint also bumps; rank by the activity time shown to the caller.
+      const eligible = query
+        ? (await store.searchSessions(principal, query, offset + limit + 1 + hidden, activeSince)).filter(({ session }) => ids.has(session.id))
+        : reachable
+            .filter(session => since === undefined || Date.parse(session.lastActiveAt) >= since)
+            .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt) || b.id.localeCompare(a.id))
+            .map(session => ({ session, match: null }))
+      const sessions = eligible.slice(offset, offset + limit).map(({ session, match }) => ({
+        ...listedSession(session, currentId),
+        ...(match && query ? { match: snippet(match, query) } : {}),
+      }))
+      return { content: [{ type: "text", text: JSON.stringify({ sessions, hasMore: eligible.length > offset + limit }) }] }
+    } catch {
+      return { isError: true, content: [{ type: "text", text: "Session search failed. Try again." }] }
+    }
+  })
+
+  server.registerTool("read_session", {
+    description: "Read one of the current requester's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq to page back through older messages. A user message with automatic: true is a scheduled wake or delegated result the platform queued, not something the person typed then; in Slack sessions its text repeats their earlier request. A message with role error is a turn that failed, with the failure shown in place of a reply. " + terminalSessionLookupInstruction,
+    inputSchema: {
+      sessionId: z.string().trim().min(1),
+      limit: z.number().int().min(1).max(200).optional(),
+      beforeSeq: z.number().int().min(1).optional(),
+    },
+    annotations: readOnly,
+  }, async ({ sessionId, limit = 40, beforeSeq }) => {
+    try {
+      const target = (await reachableSessions()).find(session => session.id === sessionId)
+      if (!target) {
+        return terminalSessionLookup()
+      }
+      // One extra row and character tell us if there is another page or a truncated message.
+      const page = await store.conversationPage(target.id, beforeSeq, limit + 1, MESSAGE_CHARS + 1)
+      const messages = []
+      let budget = TRANSCRIPT_BUDGET_CHARS
+      for (const event of page) {
+        if (messages.length >= limit || budget <= 0) break
+        const text = clip(event.text, Math.min(MESSAGE_CHARS, budget))
+        budget -= text.length
+        messages.push({ ...event, text })
+      }
+      messages.reverse()
+      return { content: [{ type: "text", text: JSON.stringify({
+        session: listedSession(target, currentId),
+        hasMore: page.length > messages.length,
+        messages,
+      }) }] }
+    } catch {
+      return { isError: true, content: [{ type: "text", text: "Session read failed. Try again." }] }
+    }
+  })
 }
 
 export function registerSessionLookup(app: FastifyInstance, config: AppConfig, store: Store) {
@@ -54,63 +130,7 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
       || (caller.botId && !(await BotPolicy.load(store, caller))?.canSearchSessions)) return reply.code(403).send()
 
     const server = new McpServer({ name: "sessions", version: "1.0.0" })
-    server.registerTool("search_sessions", {
-      description: "Search the current requester's Moyai sessions by title and conversation text, most recently active first. Omit query to list recent sessions.",
-      inputSchema: {
-        query: z.string().trim().min(1).max(200).optional(),
-        limit: z.number().int().min(1).max(50).optional(),
-      },
-    }, async ({ query, limit = 20 }) => {
-      try {
-        // Drop Dots before applying the limit so they never take a result slot.
-        const all = await store.listSessions(principal)
-        const matches = query
-          ? await store.searchSessions(principal, query, limit + all.filter(isDotSession).length)
-          : all.map(session => ({ session, match: null }))
-        const sessions = matches.filter(({ session }) => !isDotSession(session)).slice(0, limit).map(({ session, match }) => ({
-          ...listedSession(session, caller.id),
-          ...(match && query ? { match: snippet(match, query) } : {}),
-        }))
-        return { content: [{ type: "text", text: JSON.stringify({ sessions }) }] }
-      } catch {
-        return { isError: true, content: [{ type: "text", text: "Session search failed. Try again." }] }
-      }
-    })
-
-    server.registerTool("read_session", {
-      description: "Read one of the current requester's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq to page back through older messages. " + terminalSessionLookupInstruction,
-      inputSchema: {
-        sessionId: z.string().trim().min(1),
-        limit: z.number().int().min(1).max(200).optional(),
-        beforeSeq: z.number().int().min(1).optional(),
-      },
-    }, async ({ sessionId, limit = 40, beforeSeq }) => {
-      try {
-        const target = await store.getSession(sessionId)
-        if (!target || isDotSession(target) || target.userId !== principal) {
-          return terminalSessionLookup()
-        }
-        // One extra row and character tell us if there is another page or a truncated message.
-        const page = await store.conversationPage(target.id, beforeSeq, limit + 1, MESSAGE_CHARS + 1)
-        const messages = []
-        let budget = TRANSCRIPT_BUDGET_CHARS
-        for (const event of page) {
-          if (messages.length >= limit || budget <= 0) break
-          const text = clip(event.text, Math.min(MESSAGE_CHARS, budget))
-          budget -= text.length
-          messages.push({ ...event, text })
-        }
-        messages.reverse()
-        return { content: [{ type: "text", text: JSON.stringify({
-          session: listedSession(target, caller.id),
-          hasMore: page.length > messages.length,
-          messages,
-        }) }] }
-      } catch {
-        return { isError: true, content: [{ type: "text", text: "Session read failed. Try again." }] }
-      }
-    })
-
+    registerSessionLookupTools(server, store, principal, () => reachableSessions(store, caller, principal), caller.id)
     return serveMcp(server, request, reply)
   })
 }

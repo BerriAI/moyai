@@ -634,6 +634,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         return Response.json({ id_token: bearer })
       }
       assert.ok(bearer && new Headers(init?.headers).get("authorization") === "Bearer " + bearer)
+      if (url === gatewayUrl + "/model/info" || url === gatewayUrl + "/v1/models") return Response.json({ data: [] })
       if (url === gatewayUrl + "/user/info?admin_mcp=true") {
         return Response.json({ user_info: { user_role: role, user_id: "alice" }, keys: ["not-for-models"] })
       }
@@ -1911,6 +1912,7 @@ describe("OIDC recovery during a running turn", () => {
               type: "text", text: JSON.stringify({ error: {
                 code: "upstream_auth", status: 401,
                 message: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
+                retryable: false,
               } }),
             }] } })
             assert.equal(refreshes, replay ? 1 : 0)

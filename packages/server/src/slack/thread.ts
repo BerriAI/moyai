@@ -149,7 +149,7 @@ export async function checkMembership(client: WebClient, channel: string, ...sen
     if (!cursor || seen.has(cursor)) break
     seen.add(cursor)
   }
-  throw new SlackAccessDenied("channel_access_denied", "Slack channel access is unavailable.")
+  throw new SlackAccessDenied("channel_access_denied", "Slack channel access is unavailable.", "requester_not_in_channel")
 }
 
 type SlackMessage = NonNullable<(ConversationsHistoryResponse | ConversationsRepliesResponse)["messages"]>[number]

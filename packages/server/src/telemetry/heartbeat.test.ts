@@ -1,10 +1,41 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { describe, it } from "node:test"
 import pg from "pg"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { collectHeartbeat, DeploymentActivity, GatewayUsage, HEARTBEAT_EVENT, HeartbeatPayload, PageUsage, readPageUsage, readTelemetryEnabled, recordPageView, recordGatewayUse, sendHeartbeat, USAGE_KEYS, writeTelemetryEnabled } from "./index.js"
 
 const DAY = 86_400_000
+
+// A database of its own. The heartbeat counts every turn in the deployment, and other test files add turns to the
+// shared database while this one runs, so a count is only exact where nothing else writes.
+async function ownDatabase(url: string) {
+  const name = `moyai_heartbeat_${randomUUID().replaceAll("-", "")}`
+  const admin = new pg.Pool({ connectionString: url, max: 1 })
+  await admin.query(`CREATE DATABASE "${name}"`).catch(async error => {
+    await admin.end()
+    throw error
+  })
+  const own = new URL(url)
+  // A socket address keeps its directory in the path and names the database in the query.
+  if (own.protocol === "socket:") own.searchParams.set("db", name)
+  else own.pathname = `/${name}`
+  const pool = new pg.Pool({ connectionString: own.toString(), max: 2 })
+  const drop = async () => {
+    try {
+      // A pool reports itself ended before its sockets have closed, and a forced drop would end those as errors.
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const open = await admin.query("SELECT 1 FROM pg_stat_activity WHERE datname = $1 LIMIT 1", [name])
+        if (!open.rowCount) break
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+      await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`)
+    } finally {
+      await admin.end()
+    }
+  }
+  return { pool, drop }
+}
 
 function recorder() {
   const sent: Array<{ url: string; body: Record<string, any> }> = []
@@ -82,11 +113,11 @@ describe("usage heartbeat", () => {
   it("counts gateway turns and reads MCP and skills use recorded by the relay", async t => {
     const database = process.env.MOYAI_TEST_DATABASE_URL
     if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
-    const pool = new pg.Pool({ connectionString: database, max: 2 })
+    const { pool, drop } = await ownDatabase(database)
     const store = new PostgresStore(pool)
-    await store.init()
     const session = `hb-${Date.now()}`
     try {
+      await store.init()
       await pool.query(
         `INSERT INTO runs (id, session_id, operation_key, status, prompt, harness_id, model_id, writer_epoch, initiator_user_id)
          VALUES ($1, $3, 'a', 'done', 'p', 'claude', 'm', 1, 'u1'), ($2, $3, 'b', 'done', 'p', 'codex', 'm', 1, 'u2')`,
@@ -98,7 +129,7 @@ describe("usage heartbeat", () => {
       await store.putSetting(USAGE_KEYS.mcp, { at: new Date(since.getTime() - 1000).toISOString() })
       await store.putSetting(USAGE_KEYS.skills, null)
       let result = await collectHeartbeat(pool as never, "dep", "2.0.0", since, until)
-      assert.ok(result.gateways.turns >= 2)
+      assert.equal(result.gateways.turns, 2)
       assert.ok(result.activity.harnesses.includes("claude") && result.activity.harnesses.includes("codex"))
       assert.equal(result.gateways.usesMcpGateway, false, "use before the window does not count")
       assert.equal(result.gateways.usesSkillsGateway, false, "never used")
@@ -118,9 +149,8 @@ describe("usage heartbeat", () => {
       assert.equal(result.gateways.usesMcpGateway, true)
       assert.equal(result.gateways.usesSkillsGateway, true)
     } finally {
-      await pool.query("DELETE FROM runs WHERE session_id = $1", [session])
-      await pool.query("DELETE FROM app_settings WHERE key = ANY($1)", [[USAGE_KEYS.mcp, USAGE_KEYS.skills]])
       await store.close()
+      await drop()
     }
   })
 

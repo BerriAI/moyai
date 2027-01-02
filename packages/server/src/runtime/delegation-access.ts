@@ -1,9 +1,8 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import type { AppConfig } from "../config.js"
-import type { CredentialGrant } from "../credentials/grants.js"
+import { turnGrantExpiry, type CredentialGrant } from "../credentials/grants.js"
 import { SecretBox } from "../workspace/messages.js"
 import { checkpointSecret } from "./checkpoint-auth.js"
-import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 const localSecret = randomBytes(32)
 
@@ -16,9 +15,9 @@ function internalMcpBox(config: AppConfig) {
   return new SecretBox(typeof secret === "string" ? secret : secret.toString("base64url"), "moyai-internal-mcp-v1")
 }
 
-export function internalMcpAccess(config: AppConfig, kind: InternalMcpKind, binding: Omit<InternalMcpGrant, "expires">) {
+export function internalMcpAccess(config: AppConfig, kind: InternalMcpKind, binding: Omit<InternalMcpGrant, "expires" | "renews">) {
   const token = internalMcpBox(config).seal(kind, {
-    ...binding, expires: Date.now() + RUN_CREDENTIAL_TTL_MS,
+    ...binding, ...turnGrantExpiry(),
     ...(kind === "delegation" ? { repositories: binding.repositories ?? [] } : {}),
   })
   const url = new URL(`/api/internal/${kind}/${encodeURIComponent(binding.runId)}`, config.internalUrl).toString()

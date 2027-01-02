@@ -478,6 +478,21 @@ test("Teams app package: manifest and icons for the bot", () => {
   const manifest = JSON.parse(strFromU8(files["manifest.json"]))
   assert.equal(manifest.webApplicationInfo.id, botAppId)
   assert.equal(manifest.developer.privacyUrl, publicUrl)
+  // Teams rejects the upload ("UnableToParseTeamsAppManifest") when channel message access comes without this.
+  assert.equal(manifest.supportsChannelFeatures, "tier1")
+  assert.equal(manifest.manifestVersion, "1.25")
   // PNG signature.
   assert.deepEqual([...files["color.png"].subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47])
+})
+
+test("Teams app package: each later download is a higher version Teams accepts", () => {
+  const versions = ["2026-12-30T00:00:00Z", "2026-12-30T00:00:09Z", "2026-12-30T09:05:01Z", "2026-12-30T23:59:59Z", "2027-01-01T00:00:00Z"].map(at =>
+    JSON.parse(strFromU8(unzipSync(teamsAppPackage(botAppId, publicUrl, new Date(at)))["manifest.json"])).version as string)
+  assert.deepEqual(versions, ["1.20261230.0", "1.20261230.9", "1.20261230.32701", "1.20261230.86399", "1.20270101.0"])
+  // The version pattern in the manifest v1.25 schema.
+  for (const version of versions) assert.match(version, /^([0-9]|[1-9]+[0-9]*)\.([0-9]|[1-9]+[0-9]*)\.([0-9]|[1-9]+[0-9]*)$/)
+  // The version only follows the clock: the same second gives the same version, and an earlier time a lower one.
+  const at = (time: string) => JSON.parse(strFromU8(unzipSync(teamsAppPackage(botAppId, publicUrl, new Date(time)))["manifest.json"])).version as string
+  assert.equal(at("2026-12-30T09:05:01.100Z"), at("2026-12-30T09:05:01.900Z"))
+  assert.equal(at("2026-12-30T09:05:00Z"), "1.20261230.32700")
 })

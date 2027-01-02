@@ -4,18 +4,27 @@ import { ManualBoardStageSchema, SessionSchema, SessionStatusSchema } from "@moy
 import {
   boardTasks,
   canMoveToStage,
+  cardNote,
   columnForSession,
   defaultFolderForNewTask,
   filterBoardTasks,
   formatRelativeTime,
   groupBoardColumns,
-  groupBoardByProject,
   isStaleNeedsInput,
-  needsYouReason,
   resolveBoardScope,
+  sameBoardTask,
   scopeHeading,
   summarizeBoard,
 } from "../src/components/kanbanState"
+
+/** Runs `work` and says how many relative times ("4 days ago") were formatted meanwhile. */
+function relativeTimesFormatted(work: () => void) {
+  const format = Intl.RelativeTimeFormat.prototype.format
+  let count = 0
+  Intl.RelativeTimeFormat.prototype.format = function (value: number, unit: Intl.RelativeTimeFormatUnit) { count++; return format.call(this, value, unit) }
+  try { work() } finally { Intl.RelativeTimeFormat.prototype.format = format }
+  return count
+}
 
 const base = SessionSchema.parse({
   id: "s-1",
@@ -54,11 +63,17 @@ test("all merged or all closed PRs prevent only a manual move to review", () => 
 test("columnForSession prioritizes every runtime status over manual stages", () => {
   assert.equal(columnForSession({ ...base, status: "running", boardStage: "done" }), "in_progress")
   assert.equal(columnForSession({ ...base, status: "allocating", boardStage: "backlog" }), "in_progress")
-  assert.equal(columnForSession({ ...base, status: "checkpointing", boardStage: "in_review" }), "in_progress")
-  assert.equal(columnForSession({ ...base, status: "waiting_approval", boardStage: "done" }), "needs_input")
-  assert.equal(columnForSession({ ...base, status: "idle" }), "needs_input")
+  assert.equal(columnForSession({ ...base, status: "checkpointing", boardStage: "in_review" }), "in_review")
+  assert.equal(columnForSession({ ...base, status: "checkpointing" }), "done")
+  // A failed run stays failed while its workspace is saved, whatever its timers still say.
+  const saving = { ...base, status: "checkpointing" as const, checkInAt: new Date(Date.now() + 60_000).toISOString() }
+  assert.equal(columnForSession({ ...saving, checkpointAfterFailure: true }), "done")
+  assert.equal(columnForSession(saving), "in_progress")
+  assert.equal(cardNote({ column: "done", session: { ...saving, checkpointAfterFailure: true } }), "The run failed")
+  assert.equal(columnForSession({ ...base, status: "waiting_approval", boardStage: "done" }), "in_progress")
+  assert.equal(columnForSession({ ...base, status: "idle" }), "done")
   assert.equal(columnForSession({ ...base, status: "paused", latestEventSeq: 1 }), "done")
-  assert.equal(columnForSession({ ...base, status: "failed", boardStage: "backlog" }), "needs_input")
+  assert.equal(columnForSession({ ...base, status: "failed", boardStage: "backlog" }), "done")
   assert.equal(columnForSession({ ...base, status: "archived", boardStage: "done" }), "archived")
   // An idle session has answered unless its agent said otherwise; a scheduled check-back keeps it working.
   assert.equal(columnForSession({ ...base, lastUserMessage: { at: base.updatedAt, text: "Investigate" } }), "done")
@@ -70,11 +85,12 @@ test("columnForSession applies deliberate stages and otherwise derives progress 
   const open = [pr(1, "open"), pr(2, "merged")]
   assert.equal(columnForSession({ ...base, pullRequests: open }), "in_review")
   assert.equal(columnForSession({ ...base, boardStage: "done", pullRequests: open }), "done")
-  // There is no Backlog column: a saved draft waits on the user in Needs you.
-  assert.equal(columnForSession({ ...base, boardStage: "backlog", pullRequests: open }), "needs_input")
+  // There is no Backlog column: a saved draft is placed like any other quiet session.
+  assert.equal(columnForSession({ ...base, boardStage: "backlog", pullRequests: open }), "in_review")
+  assert.equal(columnForSession({ ...base, boardStage: "backlog" }), "done")
   assert.equal(columnForSession({ ...base, boardStage: "in_review", pullRequests: [] }), "in_review")
   assert.equal(columnForSession({ ...base, boardStage: "in_review", pullRequests: [pr(1, "merged"), pr(2, "merged")] }), "done")
-  assert.equal(columnForSession({ ...base, boardStage: "in_review", pullRequests: [pr(1, "closed"), pr(2, "closed")] }), "needs_input")
+  assert.equal(columnForSession({ ...base, boardStage: "in_review", pullRequests: [pr(1, "closed"), pr(2, "closed")] }), "in_review")
   assert.equal(columnForSession({ ...base, latestEventSeq: 1, pullRequests: [pr(1, "closed"), pr(2, "merged")] }), "done")
 })
 
@@ -92,12 +108,13 @@ test("a hand-set review placement and an unread update survive the auto-archive 
   assert.equal(columnForSession({ ...stale, checkInAt: new Date(justQuiet + 3600_000).toISOString() }, justQuiet), "in_progress")
 })
 
-test("boardTasks excludes bot DM chats, preserves delegated bot tasks, and attaches project names", () => {
+test("boardTasks leaves out bots and their own work, preserves work handed to a bot, and attaches project names", () => {
   const folders = [{ id: "f-api", name: "API Platform" }]
   const sessions = [
     { ...base, id: "t-1", folderId: "f-api", status: "running" as const },
     { ...base, id: "bot-dm", isBotChat: true, botId: "b-1", title: "Chat with Bot" },
-    { ...base, id: "bot-task", botId: "b-1", taskKey: "tk-1", title: "Nightly check", status: "idle" as const },
+    { ...base, id: "bot-task", botId: "b-1", taskKey: "tk-1", parentSessionId: "t-1", title: "Nightly check", status: "idle" as const },
+    { ...base, id: "bot-own", botId: "b-1", taskKey: "tk-2", parentSessionId: "bot-dm", title: "Bot's own work" },
     { ...base, id: "orphan", folderId: "deleted-folder", status: "failed" as const },
   ]
   const tasks = boardTasks(sessions, folders, new Set())
@@ -150,7 +167,7 @@ test("filterBoardTasks filters by project, unassigned, harness, search term, and
 test("groupBoardColumns always returns 4 primary columns and adds Archived only when present", () => {
   const tasks = boardTasks([
     { ...base, id: "s-1", status: "running" },
-    { ...base, id: "s-2", status: "idle" },
+    { ...base, id: "s-2", status: "idle", needsYou: "Pick a region" },
   ], [], new Set())
   const columns = groupBoardColumns(tasks)
   assert.deepEqual(columns.map(c => c.id), ["needs_input", "in_progress", "in_review", "done"])
@@ -170,7 +187,7 @@ test("summarizeBoard computes scope counts and working agents", () => {
   ]
   const tasks = boardTasks([
     { ...base, id: "s-1", folderId: "f-api", status: "running", harnessId: "claude-code" },
-    { ...base, id: "s-2", folderId: "f-api", status: "waiting_approval", harnessId: "codex" },
+    { ...base, id: "s-2", folderId: "f-api", needsYou: "Pick a region", harnessId: "codex" },
     { ...base, id: "s-3", folderId: null, status: "waiting_approval", harnessId: "codex" },
     { ...base, id: "s-4", folderId: null, status: "failed", harnessId: "hermes" },
     { ...base, id: "s-5", folderId: null, status: "archived" },
@@ -207,7 +224,7 @@ test("new tasks use the default only from All projects, not from No project", ()
 
 test("staleness begins 24 hours after activity, even if a task's metadata was edited since", () => {
   const [blocked, working] = boardTasks([
-    { ...base, id: "blocked", status: "failed", updatedAt: "2026-12-18T09:00:00Z", lastActiveAt: "2026-12-17T10:00:00Z" },
+    { ...base, id: "blocked", needsYou: "Pick a region", updatedAt: "2026-12-18T09:00:00Z", lastActiveAt: "2026-12-17T10:00:00Z" },
     { ...base, id: "working", status: "running", lastActiveAt: "2026-12-17T10:00:00Z" },
   ], [], new Set())
   assert.equal(isStaleNeedsInput(blocked, new Date("2026-12-18T09:59:59Z")), false)
@@ -215,22 +232,15 @@ test("staleness begins 24 hours after activity, even if a task's metadata was ed
   assert.equal(isStaleNeedsInput(working, new Date("2026-12-18T10:00:00Z")), false)
 })
 
-test("project roll-ups count stages and order Needs you oldest first, then most recently updated", () => {
-  const folders = [{ id: "f", name: "Delivery" }, { id: "empty", name: "Planning" }]
-  const tasks = boardTasks([
-    { ...base, id: "approved", folderId: "f", status: "waiting_approval", updatedAt: "2026-12-17T11:00:00Z" },
-    { ...base, id: "failed", folderId: "f", status: "failed" },
-    { ...base, id: "done", folderId: "f", boardStage: "done" },
-    { ...base, id: "working", folderId: "f", status: "running", updatedAt: "2026-12-17T12:00:00Z" },
-    { ...base, id: "draft", folderId: "deleted", boardStage: "backlog" },
-  ], folders, new Set())
-  const groups = groupBoardByProject(tasks, folders)
-  assert.deepEqual(groups.map(group => group.name), ["Delivery", "Planning", "No project"])
-  assert.deepEqual(groups[0].tasks.map(task => task.session.id), ["failed", "approved", "working", "done"])
-  assert.deepEqual(groups[0].counts, { in_progress: 1, needs_input: 2, in_review: 0, done: 1 })
-  assert.deepEqual(groups[1].tasks, [])
-  assert.equal(groups[2].counts.needs_input, 1)
-  assert.deepEqual(groupBoardByProject([], []), [])
+test("columns run Needs you oldest first and everything else most recently updated first", () => {
+  const at = (id: string, updatedAt: string, extra: object) => ({ ...base, id, updatedAt, ...extra })
+  const asking = { status: "failed" as const, needsYou: "Pick a region" }
+  const [needsYou, working] = groupBoardColumns(boardTasks([
+    at("asked-late", "2026-12-17T11:00:00Z", asking), at("asked-early", "2026-12-17T10:00:00Z", asking),
+    at("working-early", "2026-12-17T10:00:00Z", { status: "running" }), at("working-late", "2026-12-17T11:00:00Z", { status: "running" }),
+  ], [], new Set()))
+  assert.deepEqual(needsYou.tasks.map(task => task.session.id), ["asked-early", "asked-late"])
+  assert.deepEqual(working.tasks.map(task => task.session.id), ["working-late", "working-early"])
 })
 
 test("formatRelativeTime formats seconds, minutes, hours, and days", () => {
@@ -260,7 +270,17 @@ test("a session working toward a goal stays in Working between turns", () => {
   assert.equal(columnForSession(between), "done")
   assert.equal(columnForSession({ ...between, goal: goal("active") }), "in_progress")
   assert.equal(columnForSession({ ...between, goal: goal("verifying") }), "in_progress")
-  assert.equal(columnForSession({ ...between, goal: goal("blocked") }), "needs_input")
+  assert.equal(columnForSession({ ...between, goal: goal("blocked") }), "done")
+  // A failed run is over even if its goal is still marked active.
+  assert.equal(columnForSession({ ...between, status: "failed", goal: goal("active") }), "done")
+  assert.equal(columnForSession({ ...between, status: "failed", goal: goal("verifying"),
+    pullRequests: [{ repository: "example/web", prNumber: 1, branch: "work", status: "open" }] }), "in_review")
+  assert.equal(columnForSession({ ...between, status: "failed" }, Date.now(), new Set(), true), "done")
+  assert.equal(columnForSession({ ...between, status: "failed", checkInAt: new Date(Date.now() + 3600_000).toISOString() }), "done")
+  // A saved review stage still gives way once every pull request is merged.
+  assert.equal(columnForSession({ ...between, status: "failed", boardStage: "in_review" }), "in_review")
+  assert.equal(columnForSession({ ...between, status: "failed", boardStage: "in_review",
+    pullRequests: [{ repository: "example/web", prNumber: 1, branch: "work", status: "merged" }] }), "done")
   // A hand-set review placement wins over live goal or awaited-child work.
   assert.equal(columnForSession({ ...between, goal: goal("active"), boardStage: "in_review" }), "in_review")
   assert.equal(columnForSession({ ...between, boardStage: "in_review" }, Date.now(), new Set(), true), "in_review")
@@ -290,9 +310,17 @@ test("live work follows placement: goals and awaited children count only in Work
   assert.equal(column("s-task"), "in_progress")
   assert.equal(column("s-other"), "done")
   assert.equal(column("s-continued"), "done")
-  // A session waiting for approval is in Needs you and must not count as working.
-  assert.equal(column("s-apr"), "needs_input")
+  // A turn paused on an approval stays in Working but must not count as working.
+  assert.equal(column("s-apr"), "in_progress")
   assert.equal(summarizeBoard(tasks, []).workingCount, 6)
+  // A turn can be queued behind a child's workspace save. Only a save that hides such a turn keeps the parent live.
+  const saving = boardTasks([
+    { ...between }, { ...between, id: "s-other" },
+    { ...child, status: "checkpointing" }, { ...botChild, status: "checkpointing" },
+  ], [], new Set())
+  assert.equal(saving.find(task => task.session.id === "s-1")?.column, "in_progress")
+  assert.equal(saving.find(task => task.session.id === "s-other")?.column, "done")
+  assert.equal(summarizeBoard(saving, []).workingCount, 1)
 })
 
 test("what the agent needs from the user outranks PRs, timers and age, but not live work or a card marked done", () => {
@@ -306,16 +334,33 @@ test("what the agent needs from the user outranks PRs, timers and age, but not l
   assert.equal(columnForSession({ ...asked, boardStage: "done" }), "done")
 })
 
-test("every Needs you card says why, and search finds it", () => {
+test("only the agent's own request puts a card in Needs you", () => {
+  const goal = (state: "blocked" | "paused") => ({
+    state, objective: "Ship it", updatedAt: base.updatedAt, criteria: [], note: "", ticks: 0, maxTicks: null, expiresAt: null,
+  })
+  const closed = [{ repository: "example/web", prNumber: 1, branch: "work", status: "closed" }]
+  // Everything that used to land there without the agent asking.
+  const older: Partial<typeof base>[] = [{ status: "waiting_approval" }, { status: "failed" }, { boardStage: "backlog" }, {},
+    { goal: goal("blocked") }, { goal: goal("paused") }, { pullRequests: closed }]
+  for (const extra of older) {
+    assert.notEqual(columnForSession({ ...base, ...extra }), "needs_input", JSON.stringify(extra))
+    assert.equal(columnForSession({ ...base, ...extra, needsYou: "Pick a region" }), "needs_input", JSON.stringify(extra))
+  }
+  const chat = { ...base, isBotChat: true, botId: "b-1" }
+  // A bot that needs you says so in Bots, not here.
+  assert.deepEqual(boardTasks([chat, { ...chat, id: "asking", needsYou: "Pick a region" }], [], new Set()), [])
+})
+
+test("cards say what their column alone would hide, and search finds it", () => {
   const ran = { latestEventSeq: 3, lastUserMessage: { at: base.updatedAt, text: "Go" } }
   const goal = (state: "blocked" | "paused", note = "") => ({
     state, objective: "Ship it", updatedAt: base.updatedAt, criteria: [], note, ticks: 0, maxTicks: null, expiresAt: null,
   })
   const reason = (extra: Partial<typeof base>) => {
     const [task] = boardTasks([{ ...base, ...ran, ...extra }], [], new Set())
-    return needsYouReason(task)
+    return cardNote(task)
   }
-  assert.equal(reason({ status: "waiting_approval", needsYou: "Pick a region" }), "Waiting for your approval")
+  assert.equal(reason({ status: "waiting_approval" }), "Waiting for your approval")
   assert.equal(reason({ status: "failed" }), "The run failed")
   assert.equal(reason({ needsYou: "Pick a region" }), "Pick a region")
   assert.equal(reason({ goal: goal("blocked", "Needs a deploy key") }), "Needs a deploy key")
@@ -328,4 +373,33 @@ test("every Needs you card says why, and search finds it", () => {
 
   const tasks = boardTasks([{ ...base, ...ran, needsYou: "Pick a region" }, { ...base, ...ran, id: "other" }], [], new Set())
   assert.deepEqual(filterBoardTasks(tasks, { kind: "all" }, "region", null).map(task => task.session.id), [base.id])
+})
+
+test("placing a long-quiet session on the board formats no time for it", () => {
+  const quiet = new Date(Date.now() - 4 * 24 * 3600_000).toISOString()
+  const old = Array.from({ length: 30 }, (_, index) => ({ ...base, id: `old-${index}`, latestEventSeq: 3, lastActiveAt: quiet, lastUserMessage: { at: quiet, text: "Go" } }))
+  let tasks: ReturnType<typeof boardTasks> = []
+  // A card's relative time is written when the card is drawn. Most of a long history is archived and never is.
+  assert.equal(relativeTimesFormatted(() => { tasks = boardTasks(old, [], new Set()) }), 0)
+  assert.deepEqual([...new Set(tasks.map(task => task.column))], ["archived"])
+})
+
+test("a task a list update left as it was is the same card, and a change to anything the card shows is not", () => {
+  const now = Date.parse("2026-12-17T11:00:00Z")
+  const listed = (extra: object = {}) => JSON.parse(JSON.stringify({
+    ...base, needsYou: "Pick a region", lastUserMessage: { at: "2026-12-17T10:00:00Z", text: "Go" },
+    pullRequests: [{ repository: "example/web", prNumber: 7, branch: "work", status: "open" }], ...extra,
+  }))
+  const task = (session: object, slack = new Set<string>()) => boardTasks([SessionSchema.parse(session)], [{ id: "f-1", name: "API" }], slack, now)[0]
+  const before = task(listed())
+  assert.notEqual(task(listed()).session, before.session)
+  assert.ok(sameBoardTask(before, task(listed())))
+  assert.ok(!sameBoardTask(before, task(listed({ title: "Renamed" }))))
+  assert.ok(!sameBoardTask(before, task(listed({ needsYou: null }))), "the card moved to another column")
+  assert.ok(!sameBoardTask(before, task(listed({ pullRequests: [{ repository: "example/web", prNumber: 7, branch: "work", status: "merged" }] }))))
+  assert.ok(!sameBoardTask(before, task(listed({ pullRequests: [] }))))
+  assert.ok(!sameBoardTask(before, task(listed({ folderId: "f-1" }))))
+  assert.ok(!sameBoardTask(before, task(listed(), new Set([base.id]))), "it became a Slack session")
+  assert.ok(!sameBoardTask(before, { ...before, awaitingChild: true }))
+  assert.ok(!sameBoardTask(before, { ...before, session: { ...before.session, goal: undefined, needsYou: undefined } as never }), "a missing field is not an undefined one")
 })

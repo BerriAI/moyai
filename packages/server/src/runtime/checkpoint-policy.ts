@@ -5,6 +5,16 @@ export const CHECKPOINT_RUNNER_BUDGET_MS = 90_000
 /** Slack past the request deadline before another worker may treat a "checkpointing" session as abandoned. */
 export const CHECKPOINT_RECOVERY_MARGIN_MS = 30_000
 
+/** How long a session sits idle before its workspace is saved while the sandbox keeps running. */
+export const LIVE_SAVE_IDLE_MS = 30_000
+/** A follow-up message waits for a save in progress, so a live save gets far less time than a release. */
+export const LIVE_SAVE_BUDGET_MS = 30_000
+export const LIVE_SAVE_ARCHIVE_BUDGET_MS = 15_000
+/** Larger workspaces are saved only on release: storing them after every turn would multiply archive storage. */
+export const LIVE_SAVE_MAX_BYTES = 64 * 1024 * 1024
+/** Most live saves one server runs at once. */
+export const LIVE_SAVE_CONCURRENCY = 4
+
 /** Most time a renewable provider may spend extending the sandbox lease before the runner request starts. */
 export const CHECKPOINT_LEASE_RENEWAL_WINDOW_MS = 30_000
 

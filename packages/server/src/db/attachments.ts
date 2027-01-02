@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { assertSnapshot } from "./snapshot.js"
 import { Readable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
 import type pg from "pg"
@@ -221,6 +222,21 @@ export class PostgresAttachments implements AttachmentStore {
 type Import = Promise<Buffer[] | undefined>
 
 export class MemoryAttachments implements AttachmentStore {
+  // Completed imports persist; the promises coordinating an import stay in this process.
+  private completed = new Map<string, Map<string, Buffer[]>>()
+
+  snapshot() {
+    return { completed: this.completed, uploads: new Map([...this.uploads].filter(([, upload]) => upload.parts)) }
+  }
+
+  restore(snapshot: unknown) {
+    assertSnapshot(this.snapshot(), snapshot)
+    this.completed = snapshot.completed
+    this.uploads = snapshot.uploads
+    this.sessions = new Map([...this.completed].map(([id, files]) => [id,
+      new Map([...files].map(([reference, parts]) => [reference, Promise.resolve(parts)]))]))
+  }
+
   private sessions = new Map<string, Map<string, Import>>()
 
   private uploads = new Map<string, { owner: Owner; file: Upload; created: number; parts?: Buffer[]; chats: Set<string>; staged?: boolean }>()
@@ -228,6 +244,7 @@ export class MemoryAttachments implements AttachmentStore {
   // Nothing here can undo a failed send. A chat that never got a message gives back the files it took: they are unsent again.
   delete(sessionId: string, unsent: boolean) {
     this.sessions.delete(sessionId)
+    this.completed.delete(sessionId)
     for (const [id, held] of this.uploads) if (held.chats.delete(sessionId) && !unsent && !held.chats.size) this.uploads.delete(id)
   }
 
@@ -314,6 +331,9 @@ export class MemoryAttachments implements AttachmentStore {
     if (this.sessions.get(sessionId) !== files) throw new Error("Attachment expired.")
     if (!chunks) return this.open(source)
     if (chunks.reduce((sum, chunk) => sum + chunk.length, 0) !== source.size) throw new Error("Attachment changed.")
+    let completed = this.completed.get(sessionId)
+    if (!completed) this.completed.set(sessionId, completed = new Map())
+    completed.set(reference, chunks)
     return { head: chunks[0] ?? Buffer.alloc(0), body: Readable.from(chunks, { objectMode: false }) }
   }
 }

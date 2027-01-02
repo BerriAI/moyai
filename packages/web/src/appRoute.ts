@@ -1,11 +1,15 @@
-import type { BoardLayout, BoardScope } from "./components/kanbanState"
+import { settingsSection } from "./settingsSection"
+import type { BoardScope } from "./components/kanbanState"
+import { navTab } from "./navTab"
 
 const settingsSections = [
   "profile", "session-preferences", "personal-credentials", "usage", "people-and-access", "connections",
-  "security-privacy", "gateway", "harnesses", "session-execution",
+  "security-privacy", "gateway", "harnesses", "session-execution", "notifications",
 ] as const
 
-export type SettingsSection = typeof settingsSections[number]
+export type BuiltInSettingsSection = typeof settingsSections[number]
+/** A built-in section, or one a plugin added to the `settings.section` slot. */
+export type SettingsSection = BuiltInSettingsSection | (string & {})
 const connectionProviders = ["github", "gitlab", "slack", "microsoft-teams", "onepassword"] as const
 export type ConnectionProvider = typeof connectionProviders[number]
 const peopleAccessTabs = ["users", "team-members", "teams", "roles", "sso"] as const
@@ -14,29 +18,45 @@ export type PeopleAccessTab = typeof peopleAccessTabs[number]
 export type SettingsRoute = { tab: "settings"; section: SettingsSection; provider?: ConnectionProvider; workspace?: true; peopleTab?: PeopleAccessTab }
 
 export type CustomizationRoute =
-  | { tab: "customizations"; section: "knowledge" | "mcp"; q: string }
+  | { tab: "customizations"; section: "knowledge" | "mcp" | "agents"; q: string }
   | { tab: "customizations"; section: "skills"; skillName: string | null; q: string }
+
+export type AutomationRoute = { tab: "automations"; automationId: string | null; q: string }
 
 export type ArtifactRoute = { tab: "artifacts"; artifactId: string | null; q: string }
 
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
-  | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; harnessId: string | null }
-  | { tab: "bots"; q: string; outcomeId: string | null; archived: boolean }
+  | { tab: "board"; scope: BoardScope; q: string; harnessId: string | null }
+  | { tab: "bots"; outcomeId: string | null }
+  | AutomationRoute
   | ArtifactRoute
   | CustomizationRoute
   | SettingsRoute
+  | PluginRoute
 
-export type NavTab = AppRoute["tab"]
+/** A tab a plugin added to the `nav.tab` slot, at `/plugin/<id>`. */
+export type PluginRoute = { tab: "plugin"; id: string }
 
-export function defaultRoute(tab: NavTab): AppRoute {
+/** The built-in tabs. */
+export type NavTab = Exclude<AppRoute["tab"], "plugin">
+
+/** The id of the `nav.tab` entry a route belongs to. */
+export function routeTabId(route: AppRoute): string {
+  return route.tab === "plugin" ? route.id : route.tab
+}
+
+/** Where a tab opens: `tab` is a built-in tab or the id of one a plugin added. */
+export function defaultRoute(tab: string): AppRoute {
   switch (tab) {
     case "sessions": return { tab, sessionId: null }
-    case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", harnessId: null }
-    case "bots": return { tab, q: "", outcomeId: null, archived: false }
+    case "board": return { tab, scope: { kind: "all" }, q: "", harnessId: null }
+    case "bots": return { tab, outcomeId: null }
+    case "automations": return { tab, automationId: null, q: "" }
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "customizations": return { tab, section: "knowledge", q: "" }
     case "settings": return { tab, section: "profile" }
+    default: return { tab: "plugin", id: tab }
   }
 }
 
@@ -78,19 +98,27 @@ function hasOnePasswordHash(hash: string | undefined): boolean {
 export function parseAppRoute(pathname: string, search = "", hash = ""): AppRoute {
   const params = new URLSearchParams(search)
   const q = params.get("q") ?? ""
-  const customization = /^\/customizations(?:\/(knowledge|skills|mcp)(?:\/([^/]+))?)?\/?$/.exec(pathname)
+  const customization = /^\/customizations(?:\/(knowledge|skills|mcp|agents)(?:\/([^/]+))?)?\/?$/.exec(pathname)
   if (customization) {
     const [, section, detail] = customization
     if (section === "skills") return skillRoute(detail, q)
-    if (!detail) return { tab: "customizations", section: section === "mcp" ? "mcp" : "knowledge", q }
+    if (!detail) return { tab: "customizations", section: section === "mcp" || section === "agents" ? section : "knowledge", q }
   }
   const [, page, segment] = /^\/([^/]+)(?:\/([^/]+))?\/?$/.exec(pathname) ?? []
   switch (page) {
-    case "sessions": return { tab: page, sessionId: decodeSegment(segment)?.trim() || null }
+    case "sessions": {
+      const sessionId = decodeSegment(segment)?.trim() || null
+      // The API keeps the session list's event stream at this name. Read as a session, it would never finish loading.
+      return { tab: page, sessionId: sessionId === "stream" ? null : sessionId }
+    }
     case "settings": {
       const segmentValue = decodeSegment(segment)
+      // A section a plugin added owns its address, ahead of the former addresses below.
+      if (segmentValue && !settingsSections.some(value => value === segmentValue) && settingsSection.get(segmentValue)) {
+        return { tab: page, section: segmentValue }
+      }
       if (segmentValue === "knowledge") return { tab: "customizations", section: "knowledge", q }
-      if (segmentValue === "automation-triggers") return defaultRoute("bots")
+      if (segmentValue === "automation-triggers") return defaultRoute("automations")
       if (isOnePasswordLocator(segmentValue) || (
         segmentValue !== null && ["security-privacy", "secrets", "personal-credentials", "cloud-access", "telemetry"].includes(segmentValue) &&
         (hasOnePasswordHash(hash) || [...params.keys()].some(isOnePasswordLocator) ||
@@ -117,13 +145,20 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
       const section = settingsSections.find(value => value === requested) ?? "profile"
       return { tab: page, section }
     }
+    case "automations": return { tab: page, automationId: decodeSegment(segment), q }
+    case "plugin": {
+      // Its own prefix keeps a plugin's tab clear of every built-in and former address.
+      const id = decodeSegment(segment)
+      if (id && navTab.get(id) && defaultRoute(id).tab === "plugin") return { tab: page, id }
+      break
+    }
     case "artifacts": {
       // Old links picked a section with ?view= and a person with ?owner=; the one list and its from: filter replace them.
       const owner = params.get("owner")
       return { tab: page, artifactId: decodeSegment(segment), q: owner ? `from:${owner} ${q}`.trim() : q }
     }
-    // Outcomes used to have their own page; old links open them on the bots page.
-    case "outcomes": return { tab: "bots", q: "", outcomeId: decodeSegment(segment), archived: false }
+    // Outcomes used to have their own page; old links open the one they name.
+    case "outcomes": return { tab: "bots", outcomeId: decodeSegment(segment) }
     case "skills": return skillRoute(segment, q)
   }
   if (!segment) switch (page) {
@@ -134,18 +169,16 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
         : view === "unassigned" ? { kind: "unassigned" }
         : { kind: "all" }
       const harnessId = (params.get("harness") ?? params.get("agent")) || null
-      return { tab: page, scope, layout: params.get("layout") === "list" ? "list" : "board", q, harnessId }
+      return { tab: page, scope, q, harnessId }
     }
-    case "bots": return { tab: page, q, outcomeId: params.get("outcome") || null, archived: params.get("view") === "archived" }
-    // Automations moved into each bot's settings.
-    case "automations": return defaultRoute("bots")
+    case "bots": return { tab: page, outcomeId: params.get("outcome") || null }
     case "knowledge": return { tab: "customizations", section: "knowledge", q }
     case "connections": {
       const provider = connectionProviders.find(value => value === params.get("provider"))
       return connectionsRoute(provider, params.get("view") === "workspace")
     }
     case "connectors": return { tab: "customizations", section: "mcp", q }
-    case "integrations": return params.get("tab") === "triggers" ? defaultRoute("bots")
+    case "integrations": return params.get("tab") === "triggers" ? defaultRoute("automations")
       : params.has("q") || params.get("tab") === "connectors" ? { tab: "customizations", section: "mcp", q } : connectionsRoute()
   }
   return defaultRoute("sessions")
@@ -169,18 +202,20 @@ export function appRouteUrl(
   switch (route.tab) {
     case "sessions": path = route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/"; break
     case "settings":
-      if (route.section !== "profile") path += "/" + route.section
+      if (route.section !== "profile") path += "/" + encodeURIComponent(route.section)
       if (route.section === "connections" && route.provider) {
         params.set("provider", route.provider)
         params.set("view", route.workspace || route.provider === "onepassword" ? "workspace" : "account")
       }
       if (route.section === "people-and-access" && route.peopleTab) params.set("tab", route.peopleTab)
       break
+    case "automations":
+      if (route.automationId) path += "/" + encodeURIComponent(route.automationId)
+      break
     case "artifacts":
       if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId)
       break
     case "bots":
-      if (route.archived) params.set("view", "archived")
       if (route.outcomeId) params.set("outcome", route.outcomeId)
       break
     case "customizations":
@@ -190,8 +225,8 @@ export function appRouteUrl(
     case "board":
       if (route.scope.kind === "project") params.set("project", route.scope.folderId)
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
-      if (route.layout === "list") params.set("layout", "list")
       break
+    case "plugin": path += "/" + encodeURIComponent(route.id); break
   }
   if ("q" in route && route.q && !(route.tab === "customizations" && route.section === "skills" && route.skillName)) params.set("q", route.q)
   if (route.tab === "board" && route.harnessId) params.set("harness", route.harnessId)

@@ -45,6 +45,33 @@ export const HarnessEntrySchema = z.object({
 })
 export type HarnessEntry = z.infer<typeof HarnessEntrySchema>
 
+/** Local harnesses can keep their existing sign-in, provider and model configuration. */
+export const NATIVE_DEFAULT_MODEL = "native-default"
+export function supportsLocalHarnessAuth(harness: Pick<HarnessEntry, "id" | "command" | "args">): boolean {
+  const launch: Record<string, { commands: string[]; args: string[] }> = {
+    "claude-code": { commands: ["claude-code-acp", "claude-agent-acp"], args: [] },
+    codex: { commands: ["codex-acp"], args: [] },
+    antigravity: { commands: ["agy"], args: ["acp"] },
+    copilot: { commands: ["copilot"], args: ["--acp"] },
+  }
+  const expected = Object.hasOwn(launch, harness.id) ? launch[harness.id] : undefined
+  return Boolean(expected && expected.commands.includes(harness.command)
+    && JSON.stringify(expected.args) === JSON.stringify(harness.args))
+}
+
+// How the runner treats a catalog harness's process. These fields sit beside each entry in
+// harnesses.json but are not part of HarnessEntry, so they never travel in a turn request.
+const HarnessProcessSchema = z.object({
+  // Other names the same adapter ships under. They launch with the same arguments.
+  commandAliases: z.array(z.string()).default([]),
+  // The process is kept between turns of a session instead of started for each turn.
+  reusable: z.boolean().default(false),
+  // A process can be started before the first turn arrives.
+  prewarm: z.boolean().default(false),
+})
+/** Every built-in harness with everything harnesses.json says about it. The harness registry is built from this. */
+export const HARNESS_CATALOG = z.array(HarnessEntrySchema.merge(HarnessProcessSchema)).parse(rawHarnesses)
+
 export const PrepareCommands = z.array(z.string().max(8192).refine(command => command.trim().length > 0)).max(32)
 
 export const BlueprintSchema = z.object({
@@ -59,6 +86,10 @@ export const BlueprintSchema = z.object({
   cpuRequest: z.string().optional(),
   memoryLimit: z.string().default("4Gi"),
   memoryRequest: z.string().optional(),
+  // Node disk the scheduler reserves for the sandbox; unset reserves none.
+  ephemeralStorageRequest: z.string().optional(),
+  // Hard cap: the kubelet evicts a sandbox that writes more than this.
+  ephemeralStorageLimit: z.string().optional(),
   warmPoolMin: z.number().int().min(0).default(1),
   warmPoolMax: z.number().int().min(1).default(5),
   idleTimeoutSeconds: z.number().int().min(30).default(900),
@@ -98,6 +129,7 @@ export type Blueprint = z.infer<typeof BlueprintSchema>
 // Edit harnesses.json to change a harness's default permission mode or launch env. Current env defaults:
 // - claude-code MCP_TOOL_TIMEOUT=900000: a user sign-in can outlive the one-minute default tool timeout.
 // - claude-code CLAUDE_CODE_EFFORT_LEVEL=medium.
+// - claude-code CLAUDE_CODE_DISABLE_AUTO_MEMORY=1: use Moyai Knowledge instead of harness-local memory.
 // - codex CODEX_CONFIG enables network in workspace-write; OpenSandbox still constrains egress.
 export const DEFAULT_HARNESSES: HarnessEntry[] = z.array(HarnessEntrySchema).parse(rawHarnesses)
 

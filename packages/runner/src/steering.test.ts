@@ -124,3 +124,18 @@ test("an adapter without live input stays busy until the turn ends", async () =>
   await input.disconnect()
   assert.equal(await input.submit("reply", "update"), "promptRequired")
 })
+
+test("an adapter reply that arrives after the turn closed does not signal the next one", { timeout: 5000 }, async () => {
+  let signals = 0
+  const input = new TurnSteering({ runId: "run", sessionId: "session", writerEpoch: 1 }, undefined, () => { signals++ })
+  input.connect(async () => ({ outcome: "injected" }))
+  assert.equal(await input.submit("live", "text"), "injected")
+  assert.equal(signals, 1)
+  let answer!: (reply: { outcome: string }) => void
+  input.connect(() => new Promise(resolve => { answer = resolve }))
+  const late = input.submit("late", "text")
+  await input.disconnect()
+  answer({ outcome: "injected" })
+  assert.equal(await late, "injected")
+  assert.equal(signals, 1)
+})

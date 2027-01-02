@@ -12,8 +12,14 @@ describe("harness catalog (harnesses.json)", () => {
     assert.equal(new Set(DEFAULT_HARNESSES.map(harness => harness.id)).size, DEFAULT_HARNESSES.length)
   })
 
+  it("disables Claude Code auto-memory by default", () => {
+    assert.equal(harnessDefaults("claude-code").env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1")
+  })
+
   it("keeps launch env defaults in the catalog and falls back for unknown harnesses", () => {
-    assert.deepEqual(harnessDefaults("claude-code").env, { MCP_TOOL_TIMEOUT: "900000", CLAUDE_CODE_EFFORT_LEVEL: "medium" })
+    assert.deepEqual(harnessDefaults("claude-code").env, {
+      MCP_TOOL_TIMEOUT: "900000", CLAUDE_CODE_EFFORT_LEVEL: "medium", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+    })
     assert.deepEqual(JSON.parse(harnessDefaults("codex").env.CODEX_CONFIG!), { sandbox_workspace_write: { network_access: true } })
     assert.deepEqual(harnessDefaults("not-a-harness"), { permissionMode: "yolo", env: {} })
   })

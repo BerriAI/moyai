@@ -29,3 +29,4 @@
 .slack-name span { color: var(--ui-muted); }
 .slack-identity code { font-size: 12px; }
 .slack-confirm-actions { justify-content: flex-end; gap: 8px; }
+.mcp-consent-callback { overflow-wrap: anywhere; padding: 10px 12px; border-radius: 8px; background: var(--ui-secondary); font-size: 12px; }

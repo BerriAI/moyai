@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
 import { execFile, execFileSync, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { createServer } from "node:http"
+import { createServer, type ServerResponse } from "node:http"
 import { once } from "node:events"
-import type { AddressInfo } from "node:net"
+import type { AddressInfo, Socket } from "node:net"
 import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -11,7 +11,7 @@ import { it } from "node:test"
 import { promisify } from "node:util"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
+import { GIT_PUSH_MISSING_OBJECTS_GUIDANCE, SESSION_GIT_TIMEOUTS } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
 import { parseGitStatus, pushDeniedMessage, pushWorkspaceBranch, rebaseWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 
@@ -220,6 +220,33 @@ it("correlates a rejected Git HTTP push without recording response content", asy
   }
 })
 
+/** Serves the bare repositories under root over smart HTTP, unless intercept answers the request itself. */
+function gitBackendRelay(root: string, prefix: string, intercept: (url: URL, body: Buffer, response: ServerResponse) => boolean = () => false) {
+  return createServer((request, response) => {
+    const url = new URL(request.url!, "http://relay")
+    const chunks: Buffer[] = []
+    request.on("data", chunk => chunks.push(chunk)).on("end", () => {
+      const body = Buffer.concat(chunks)
+      if (intercept(url, body, response)) return
+      const backend = spawn("git", ["http-backend"], { env: {
+        PATH: process.env.PATH, GIT_PROJECT_ROOT: root, GIT_HTTP_EXPORT_ALL: "1", REQUEST_METHOD: request.method,
+        PATH_INFO: url.pathname.slice(prefix.length), QUERY_STRING: url.search.slice(1),
+        CONTENT_TYPE: request.headers["content-type"] ?? "", CONTENT_LENGTH: String(body.length),
+        HTTP_CONTENT_ENCODING: request.headers["content-encoding"] ?? "", GIT_PROTOCOL: String(request.headers["git-protocol"] ?? ""),
+      }, stdio: ["pipe", "pipe", "ignore"] })
+      const output: Buffer[] = []
+      backend.stdout.on("data", chunk => output.push(chunk))
+      backend.on("close", () => {
+        const result = Buffer.concat(output)
+        const split = result.indexOf("\r\n\r\n")
+        const type = /^content-type: (.+)$/im.exec(result.toString("latin1", 0, split))?.[1]?.trim()
+        response.writeHead(200, { "content-type": type }).end(result.subarray(split + 4))
+      })
+      backend.stdin.on("error", () => {}).end(body)
+    })
+  })
+}
+
 it("pushes only new objects after the remote moves past a shallow checkout's base", async t => {
   const root = await mkdtemp(join(tmpdir(), "moyai-git-negotiate-"))
   const git = (cwd: string, ...args: string[]) => execFileSync("git", [
@@ -245,38 +272,19 @@ it("pushes only new objects after the remote moves past a shallow checkout's bas
   let pushedBytes = 0
   let denyReads = false
   const prefix = "/api/internal/git"
-  const relay = createServer((request, response) => {
-    const url = new URL(request.url!, "http://relay")
+  const relay = gitBackendRelay(root, prefix, (url, body, response) => {
     if (denyReads && (url.pathname.endsWith("/git-upload-pack") || url.search.includes("git-upload-pack"))) {
       response.writeHead(403).end()
-      return
+      return true
     }
-    const chunks: Buffer[] = []
-    request.on("data", chunk => chunks.push(chunk)).on("end", () => {
-      const body = Buffer.concat(chunks)
-      if (url.pathname.endsWith("/git-receive-pack")) {
-        pushedBytes += body.length
-        if (body.length > treeBytes / 2) {
-          response.writeHead(413).end()
-          return
-        }
+    if (url.pathname.endsWith("/git-receive-pack")) {
+      pushedBytes += body.length
+      if (body.length > treeBytes / 2) {
+        response.writeHead(413).end()
+        return true
       }
-      const backend = spawn("git", ["http-backend"], { env: {
-        PATH: process.env.PATH, GIT_PROJECT_ROOT: root, GIT_HTTP_EXPORT_ALL: "1", REQUEST_METHOD: request.method,
-        PATH_INFO: url.pathname.slice(prefix.length), QUERY_STRING: url.search.slice(1),
-        CONTENT_TYPE: request.headers["content-type"] ?? "", CONTENT_LENGTH: String(body.length),
-        HTTP_CONTENT_ENCODING: request.headers["content-encoding"] ?? "", GIT_PROTOCOL: String(request.headers["git-protocol"] ?? ""),
-      }, stdio: ["pipe", "pipe", "ignore"] })
-      const output: Buffer[] = []
-      backend.stdout.on("data", chunk => output.push(chunk))
-      backend.on("close", () => {
-        const result = Buffer.concat(output)
-        const split = result.indexOf("\r\n\r\n")
-        const type = /^content-type: (.+)$/im.exec(result.toString("latin1", 0, split))?.[1]?.trim()
-        response.writeHead(200, { "content-type": type }).end(result.subarray(split + 4))
-      })
-      backend.stdin.on("error", () => {}).end(body)
-    })
+    }
+    return false
   })
   t.after(async () => {
     await new Promise<void>(resolve => relay.close(() => resolve()))
@@ -325,6 +333,119 @@ it("pushes only new objects after the remote moves past a shallow checkout's bas
   const denied = await rejection("rule")
   assert.equal(denied.statusCode, 403)
   assert.match(denied.message, /GH013: Repository rule violations found: \[redacted\]/)
+})
+
+it("fetches the objects a partial clone never downloaded, or says they are missing", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-partial-"))
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", [
+    "-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", ...args,
+  ], { cwd, stdio: "pipe" }).toString().trim()
+  const origin = join(root, "example/project.git")
+  await mkdir(origin, { recursive: true })
+  git(origin, "init", "--bare", "-b", "main")
+  for (const key of ["http.receivepack", "uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"]) git(origin, "config", key, "true")
+  git(root, "clone", origin, "seed")
+  const seed = join(root, "seed")
+  for (const version of ["one", "two", "three"]) {
+    await writeFile(join(seed, "file.txt"), `${version}\n`)
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", version)
+  }
+  git(seed, "push", "origin", "HEAD:main")
+  const oldBlob = git(seed, "rev-parse", "HEAD~2:file.txt")
+
+  let denyReads = false
+  let dropPush = false
+  const requests: string[] = []
+  const prefix = "/api/internal/git"
+  const sockets = new Set<Socket>()
+  const relay = gitBackendRelay(root, prefix, (url, _body, response) => {
+    requests.push(`${response.req.method} ${url.pathname.split("/").at(-1)}`)
+    const read = url.pathname.endsWith("/git-upload-pack") || url.search.includes("git-upload-pack")
+    if (denyReads && read) response.writeHead(403).end()
+    else if (dropPush && url.pathname.endsWith("/git-receive-pack")) response.socket!.destroy()
+    else return false
+    return true
+  }).on("connection", socket => sockets.add(socket))
+  t.after(async () => {
+    sockets.forEach(socket => socket.destroy())
+    await new Promise<void>(resolve => relay.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+    await provider.shutdown()
+    trace.disable()
+  })
+  await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve))
+  const { port } = relay.address() as AddressInfo
+  const url = `http://127.0.0.1:${port}${prefix}/example/project.git`
+  // The relay runs in this process, so the clone that reads through it cannot block the event loop.
+  await promisify(execFile)("git", ["clone", "--filter=blob:none", "--no-checkout", url, "checkout"], { cwd: root })
+  const checkout = join(root, "checkout")
+  git(checkout, "remote", "set-url", "origin", "https://github.com/example/project.git")
+  // Only the tip's blob was downloaded. A commit that brings an older blob back refers to an object the clone lacks.
+  const missing = () => git(checkout, "rev-list", "--objects", "--missing=print", "HEAD", "--not", "origin/main")
+    .split("\n").filter(line => line.startsWith("?"))
+  const reuseOldBlob = (branch: string) => {
+    const tree = execFileSync("git", ["mktree", "--missing"], { cwd: checkout, stdio: "pipe",
+      input: `${git(checkout, "ls-tree", "origin/main")}\n100644 blob ${oldBlob}\t${branch}.txt\n` }).toString().trim()
+    const commit = git(checkout, "commit-tree", tree, "-p", "origin/main", "-m", "Bring an old version back")
+    git(checkout, "update-ref", `refs/heads/${branch}`, commit)
+    git(checkout, "symbolic-ref", "HEAD", `refs/heads/${branch}`)
+    assert.deepEqual(missing(), [`?${oldBlob}`])
+    return commit
+  }
+  const push = (branch: string, commit: string, readCapability?: string) => trace.getTracer("test").startActiveSpan(branch, async span => {
+    requests.length = 0
+    try {
+      await pushWorkspaceBranch(root, {
+        sessionId: "session", writerEpoch: 1, path: "checkout", repository: "example/project", branch, commit,
+        relay: { url, capability: "<TEST_CAPABILITY>" }, readCapability,
+      })
+    } finally {
+      span.end()
+    }
+  })
+  const errorClass = (branch: string) =>
+    exporter.getFinishedSpans().find(span => span.name === branch)?.attributes["moyai.git.push.error_class"]
+  const missingObjects = { statusCode: 422, reason: "missing_objects", message: GIT_PUSH_MISSING_OBJECTS_GUIDANCE }
+
+  const fetched = reuseOldBlob("fetched")
+  await push("fetched", fetched, "<TEST_READ_CAPABILITY>")
+  assert.equal(git(origin, "rev-parse", "refs/heads/fetched"), fetched)
+  assert.equal(errorClass("fetched"), undefined)
+  // The object went to the throwaway repository, not into the agent's checkout.
+  assert.deepEqual(missing(), [`?${oldBlob}`])
+
+  // Without a way to read from the remote, the push says what is missing instead of looking like a network failure.
+  const unreadable = reuseOldBlob("unreadable")
+  await assert.rejects(push("unreadable", unreadable), missingObjects)
+  assert.equal(errorClass("unreadable"), "missing_objects")
+  assert.ok(!requests.includes("POST git-receive-pack"), requests.join())
+  denyReads = true
+  const denied = reuseOldBlob("denied")
+  await assert.rejects(push("denied", denied, "<TEST_READ_CAPABILITY>"), missingObjects)
+  assert.equal(errorClass("denied"), "missing_objects")
+  denyReads = false
+
+  // The command the error gives fetches the objects in the checkout, after which the same push goes through.
+  git(checkout, "remote", "set-url", "origin", url)
+  await promisify(execFile)("sh", ["-c", /`(git rev-list [^`]+)`/.exec(GIT_PUSH_MISSING_OBJECTS_GUIDANCE)![1]], { cwd: checkout })
+  git(checkout, "remote", "set-url", "origin", "https://github.com/example/project.git")
+  assert.deepEqual(missing(), [])
+  await push("denied", denied)
+  assert.equal(git(origin, "rev-parse", "refs/heads/denied"), denied)
+
+  // A connection that drops while the pack is being sent is still a transport failure.
+  dropPush = true
+  git(checkout, "update-ref", "refs/heads/dropped", "origin/main")
+  git(checkout, "symbolic-ref", "HEAD", "refs/heads/dropped")
+  const dropped = git(checkout, "commit-tree", "origin/main^{tree}", "-p", "origin/main", "-m", "Complete commit")
+  git(checkout, "update-ref", "refs/heads/dropped", dropped)
+  await assert.rejects(push("dropped", dropped, "<TEST_READ_CAPABILITY>"), { statusCode: 502, reason: "git_failed" })
+  assert.equal(errorClass("dropped"), "relay_transport")
+  assert.ok(requests.includes("POST git-receive-pack"), requests.join())
 })
 
 it("labels checkouts with default branches from the workspace repository catalog", async t => {

@@ -1,9 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { access, constants, lstat, readdir, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import { basename, delimiter, dirname, join, resolve } from "node:path"
+import { rmSync, writeFileSync } from "node:fs"
+import { rm } from "node:fs/promises"
+import { join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
@@ -16,21 +15,28 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, moyaiApiErrorStatus, PLAN_LIMITS, safeManagementErrorDetail, supportsLocalHarnessAuth, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  isMcpArgumentParseFailure, safeMcpErrorDetail, skillManagementErrorClass, skillManagementErrorClasses,
   TOOL_ERROR_CLASS_PREFIX, TOOL_UNAVAILABLE_ERROR_CLASS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
-import { backgroundWaitInstructions } from "./background-wait.js"
+import { backgroundWaitInstructions, watchRejectionRule } from "./background-wait.js"
 import { cgroupConcurrencyEnv, readCgroupCpuQuota } from "./cgroup-limits.js"
 import { AcpRelay, ALL_DEPLOYMENTS_IN_COOLDOWN, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
 import { configuredRelay, configuredServer } from "./relay.js"
-import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
+import { agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
+import { refusedSessionDirectory, repositoryCwd } from "./session-directory.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
-import { invalidArgumentFields, readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
+import { invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
+import { addedHarnessEnv, addedHarnessSecrets, harnessForCommand, harnessInvocation, harnessLaunch, isExecutableAvailable, type AddedHarnesses } from "./harness-launch.js"
+import {
+  codexContextConfig, generatedPiAgentDirectory, harnessIdEnvironment, harnessPrewarmProfile, harnessSpawnEnvironment, openCodeModelId, piModelId,
+  receivesHttpMcp, usesOpenCodeConfig, withOpenCodeMcp, type HarnessProfile,
+} from "./harness-spawn.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -43,7 +49,6 @@ function productSystemPromptField(capabilities: AgentCapabilities | undefined): 
   return capabilities?.sessionCapabilities?.systemPrompt ? { systemPrompt: PRODUCT_SYSTEM_PROMPT } : {}
 }
 
-const REUSABLE_HARNESS_COMMANDS = new Set(["claude-agent-acp", "claude-code-acp", "codex-acp"])
 const ACP_HEALTH_TIMEOUT_MS = 750
 
 const TRUNCATED = "\n[… truncated]"
@@ -51,7 +56,6 @@ const MAX_ACTIVE_TOOLS = 128
 const MAX_TOOL_CONTENT_BLOCKS = 64
 const DEFAULT_TOOL_UPDATE_INTERVAL_MS = 250
 const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000
-const DEFAULT_MAX_PROMPT_DURATION_MS = 4 * 60 * 60_000
 const THOUGHT_FLUSH_INTERVAL_MS = 250
 // Claude Code records a blank reply in its history as this text, so on later
 // turns the model can repeat it as an answer. It always means "nothing to say".
@@ -371,11 +375,34 @@ function isMcpToolCall(update: ToolCall | ToolCallUpdate, name: string) {
 
 const MCP_STRUCTURED_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/
 
-// Connectors behind the gateway report failures as {"error":{"code","status",...}}. Export
-// only the identifier-like code and HTTP status; the free-text message can carry user data.
+// Connectors behind the gateway report failures as {"error":{"code","status",...}}.
 const MAX_STRUCTURED_ERROR_LENGTH = 65_536
+const MCP_ERROR_DETAIL_UNAVAILABLE = "Connector did not provide a safe error detail"
 
-function structuredMcpFailure(signals: (string | undefined)[]) {
+function structuredMcpError(body: unknown) {
+  const error = field(body, "error")
+  const code = textField(error, "code")
+  if (!code || !MCP_STRUCTURED_ERROR_CODE.test(code)) return
+  const status = integerField(error, "status")
+  const httpStatus = status !== undefined && status >= 400 && status <= 599 ? status : undefined
+  const detail = mcpErrorDetail(field(error, "detail")) ?? mcpErrorDetail(field(error, "message")) ??
+    (code === "tool_failed" ? MCP_ERROR_DETAIL_UNAVAILABLE : undefined)
+  return {
+    reason: httpStatus ? `HTTP ${httpStatus}: ${code}` : code,
+    type: "mcp." + code,
+    ...(httpStatus !== undefined && { httpStatus }),
+    ...(detail && { detail }),
+  }
+}
+
+function mcpErrorDetail(value: unknown) {
+  return typeof value === "string" ? safeMcpErrorDetail(redactRunnerText(value)) : undefined
+}
+
+function structuredMcpFailure(raw: unknown, signals: (string | undefined)[]) {
+  const structured = structuredMcpError(field(field(raw, "result"), "structuredContent")) ??
+    structuredMcpError(field(raw, "structuredContent"))
+  if (structured) return structured
   for (const text of signals) {
     if (!text || text.length > MAX_STRUCTURED_ERROR_LENGTH) continue
     let body = text.trim()
@@ -383,17 +410,13 @@ function structuredMcpFailure(signals: (string | undefined)[]) {
     if (fence) body = fence[1].trim()
     if (!body.startsWith("{")) continue
     let parsed: unknown
-    try { parsed = JSON.parse(body) } catch { continue }
-    const error = field(parsed, "error")
-    const code = textField(error, "code")
-    if (!code || !MCP_STRUCTURED_ERROR_CODE.test(code)) continue
-    const status = integerField(error, "status")
-    const httpStatus = status !== undefined && status >= 400 && status <= 599 ? status : undefined
-    return {
-      reason: httpStatus ? `HTTP ${httpStatus}: ${code}` : code,
-      type: "mcp." + code,
-      ...(httpStatus !== undefined && { httpStatus }),
+    try { parsed = JSON.parse(body) } catch {
+      // Claude Code appends a tool's input schema to a failed call made
+      // before that schema was loaded, after the error's own line.
+      try { parsed = JSON.parse(body.split(/\r?\n/, 1)[0]) } catch { continue }
     }
+    const failure = structuredMcpError(parsed)
+    if (failure) return failure
   }
 }
 
@@ -408,10 +431,15 @@ const TOOL_UNAVAILABLE = new RegExp("^\\s*(?:`{3,}\\w*\\r?\\n)?(?:"
   + "|(?:<tool_use_error>)?(?:Error: )?No such tool available\\b[^\\n]*"
   + ")\\s*(?:\\n|$)")
 
+// Claude Code appends a tool's input schema to a failed call made before that
+// schema was loaded. It follows the error's own text and runs to the end.
+const APPENDED_INPUT_SCHEMA = /\n\nThis tool's input schema was not in your prompt when you called it\.[\s\S]*$/
+
 const HTTP_FAILURE_STATUS = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i
 const MCP_FAILURE_STATUS_PREFIX = /^\s*(?:Error:\s*)?([45]\d{2}):(?=\s|$)/i
 const MCP_FAILURE_STATUS_LABEL = /\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b/i
 const MCP_FAILURE_STATUS_PHRASE = /\b(?:400 Bad Request|401 Unauthorized|403 Forbidden|404 Not Found|408 Request Timeout|429 Too Many Requests|500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b/i
+const MCP_TRANSPORT_FAILURE = /^(?:Error: )?(?:MCP error -32000: )?(?:MCP server [^\r\n]{1,128} is not connected|failed to reconnect|streamable HTTP error|error POSTing to endpoint)\b/i
 
 function plainMcpFailureStatus(text: string) {
   const line = text.trimStart().split(/\r?\n/, 1)[0]
@@ -428,6 +456,45 @@ function mcpHttpFailure(httpStatus: number) {
   const reason = code === "http_error" ? `HTTP ${httpStatus}` : `HTTP ${httpStatus}: ${code}`
   return { reason, type: "mcp." + code, httpStatus }
 }
+
+// A 400 or 422 means the upstream rejected these exact arguments, so keep the
+// validation detail that survives the shared sanitizer. Free-text bodies can
+// carry user data; only a schema-rejection field list or a single clean line
+// is exported.
+function mcpClientRejectionDetail(httpStatus: number, text: string) {
+  const fields = invalidArgumentFields(text)
+  if (fields) return fields
+  // The status can be matched anywhere in the signal. Only a first line that
+  // carries this status itself describes the rejection.
+  const line = text.trimStart().split(/\r?\n/, 1)[0]
+  const lineStatus = MCP_FAILURE_STATUS_PREFIX.exec(line)?.[1] ?? HTTP_FAILURE_STATUS.exec(line)?.[1] ?? plainMcpFailureStatus(line)
+  if (Number(lineStatus) !== httpStatus) return
+  const stripped = text.trimStart().replace(/^Error:\s*/i, "").replace(/^[45]\d{2}(?::\s*|\s+)/, "")
+  const detail = safeManagementErrorDetail(stripped)
+  // A bare status phrase adds nothing beyond the status itself.
+  if (!detail || /^(?:bad request|unprocessable entity)$/i.test(detail)) return
+  return redactRunnerText(detail)
+}
+
+function mcpClientRejectionFailure(httpStatus: number, text: string) {
+  const failure = mcpHttpFailure(httpStatus)
+  if (httpStatus !== 400 && httpStatus !== 422) return failure
+  const detail = mcpClientRejectionDetail(httpStatus, text)
+  return {
+    ...failure,
+    ...(detail && { detail }),
+    output: `HTTP ${httpStatus}: the server rejected this request${detail ? ` (${detail})` : ""}. Change the arguments before retrying; repeating the same call cannot succeed.`,
+  }
+}
+
+// The Claude ACP adapter closes a tool call the harness never finished with one
+// of these lines. The tool did not fail: it never ran, or its result never came
+// back, usually because the model response that made the call was cut off.
+const HARNESS_UNFINISHED_CALLS = new Map([
+  ["Claude stopped this tool call before it ran.", "harness.tool_not_run"],
+  ["Claude Code replaced the response that made this tool call, and stopped the call. If it had started, some of its effects may have happened.", "harness.tool_retracted"],
+  ["Claude ended the turn without returning a result for this tool.", "harness.tool_no_result"],
+])
 
 function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) {
   const attributes: Record<string, string> = {}
@@ -450,12 +517,12 @@ function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) 
 }
 
 function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
-  if (name === "Read" || name === "WebSearch") {
+  if (name === "Read" || name === "WebSearch" || name === "WebFetch" || name === "TaskStop") {
     for (const text of signals) {
       const errorClass = readBuiltinToolErrorClass(name, text)
       if (errorClass) return errorClass
     }
-    return name === "Read" ? "read.failed" : "web_search.failed"
+    return name === "Read" ? "read.failed" : name === "WebSearch" ? "web_search.failed" : name === "WebFetch" ? "web_fetch.failed" : "task_stop.failed"
   }
   const raw = update.rawOutput
   for (const blocks of [update.content, field(raw, "content"), field(field(raw, "result"), "content")]) {
@@ -469,52 +536,95 @@ function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, sig
   }
 }
 
+const SKILL_MANAGEMENT_HEADER = new RegExp(`^(?:\`\`\`\\n)?${TOOL_ERROR_CLASS_PREFIX}(skills\\.management_\\w+)\\n`)
+
+function skillManagementFailure(signal: string | undefined) {
+  const text = signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? ""
+  const header = SKILL_MANAGEMENT_HEADER.exec(text)
+  const errorClass = skillManagementErrorClasses.find(name => name === header?.[1])
+  const body = errorClass ? text.slice(header![0].length) : text
+  const match = /^(?:Error: )?(?:Gateway returned )?HTTP ([45]\d{2})(?:: ([^\r\n]+)|\.|$)/m.exec(body)
+  if (match) {
+    const httpStatus = Number(match[1])
+    const detail = safeManagementErrorDetail(match[2])
+    const reason = detail ? `HTTP ${httpStatus}: ${redactRunnerText(detail)}` : `HTTP ${httpStatus}`
+    return { reason, type: errorClass ?? skillManagementErrorClass(httpStatus), httpStatus }
+  }
+  if (body.startsWith("Could not verify the outcome due to a network error.") ||
+      body.startsWith("Could not check gateway management permissions due to a network error.") ||
+      isNetworkError(new Error(body))) return { reason: "network error", type: errorClass ?? "skills.management_network_error" }
+  if (errorClass) return { reason: errorClass, type: errorClass }
+}
+
 function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureState & {
   name: string; shell: boolean; skillsManagement: boolean
-}, permissionDenial?: string): { reason: string; type?: string; httpStatus?: number; detail?: string } {
+}, permissionDenial?: string): {
+  reason: string; type?: string; httpStatus?: number; detail?: string; output?: string; browser?: ReturnType<typeof readBrowserFailure>
+} {
   if (permissionDenial) return { reason: "permission denied" }
   const signals = toolFailureSignals(update)
   const raw = update.rawOutput
   if (tool.skillsManagement) {
-    const type = "skills.management_network_error"
     for (const signal of signals) {
-      const text = signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? ""
-      const match = /^(?:Error: )?(?:Gateway returned )?HTTP ([45]\d{2})(?:: ([^\r\n]+)|\.|$)/m.exec(text)
-      const status = Number(match?.[1])
-      const detail = safeManagementErrorDetail(match?.[2])
-      const reason = detail ? `HTTP ${status}: ${redactRunnerText(detail)}` : `HTTP ${status}`
-      if (isNetworkStatus(status)) return { reason, type, httpStatus: status }
-      if (match && detail) return { reason }
-      if (text.startsWith("Could not verify the outcome due to a network error.") ||
-        isNetworkError(new Error(text))) return { reason: "network error", type }
+      const failure = skillManagementFailure(signal)
+      if (failure) return failure
     }
   }
+  // The tool's own error text. Buffered stderr, stdout and earlier output are added below for classification only.
+  const errorSignals = signals.filter((signal): signal is string => !!signal)
+  for (const signal of errorSignals) {
+    const unfinished = HARNESS_UNFINISHED_CALLS.get(signal.trim())
+    if (unfinished) return { reason: unfinished, type: unfinished }
+  }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
-  const nonemptySignals = signals.filter((signal): signal is string => !!signal)
+  // The appended schema describes the tool and can hold any wording ("On
+  // timeout", "not found"), so it is dropped before the text is classified.
+  // A retained tail of the same output can start inside the note, past its
+  // opening sentence, so a signal that is only the end of a dropped note goes too.
+  const schemaNotes: string[] = []
+  const nonemptySignals = signals
+    .map(signal => signal && !tool.shell
+      ? signal.replace(APPENDED_INPUT_SCHEMA, note => { schemaNotes.push(note); return "" }) : signal)
+    .filter((signal): signal is string => !!signal && !schemaNotes.some(note => note.endsWith(signal)))
   const boundedSignals = nonemptySignals.map(signal =>
     signal.length > FAILURE_SIGNAL_WINDOW * 2
       ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
   const errorClass = toolCallErrorClass(update, tool.name, boundedSignals)
   if (errorClass) {
+    const browser = isBrowserCall(tool.name)
+      ? boundedSignals.map(text => readBrowserFailure(text, errorClass)).find(result => result !== undefined)
+      : undefined
     if (errorClass === "computer.browser_navigation_network_error") {
       for (const text of boundedSignals) {
         const status = Number(/^Browser network error \(HTTP (\d{3})\)\.$/m.exec(text)?.[1])
-        if (isNetworkStatus(status)) return { reason: `HTTP ${status}`, type: errorClass, httpStatus: status }
+        if (isNetworkStatus(status)) return { reason: `HTTP ${status}`, type: errorClass, httpStatus: status, browser }
       }
+    }
+    // An oversized read only recovers through a narrower request.
+    if (errorClass === "read.too_large") return { reason: errorClass, type: errorClass, detail: "retry with a bounded read (offset and limit)" }
+    // Which argument was refused and why, so a bad path can be told from a task file that could not be read.
+    if (errorClass === "wait.watch_file_rejected") {
+      const detail = boundedSignals.map(watchRejectionRule).find(rule => rule !== undefined)
+      return { reason: errorClass, type: errorClass, detail }
     }
     const moyaiApiStatus = moyaiApiErrorStatus(errorClass)
     if (moyaiApiStatus) return { reason: errorClass, type: errorClass, httpStatus: moyaiApiStatus }
     if (errorClass === "onepassword.no_match") return { reason: errorClass, type: errorClass, httpStatus: 404 }
-    if (errorClass.startsWith("onepassword.")) {
+    // The relay words its own HTTP failures with the status. Keeping it tells a
+    // gateway 5xx from a refusal that shares the class, such as a storage error.
+    const relayStatus = errorClass.startsWith("onepassword.") ? /^1Password [^\r\n]* \(HTTP (\d{3})\)\.$/
+      : errorClass.startsWith("artifact.") ? /^LiteLLM could not complete this MCP request \(HTTP (\d{3})\)\./
+      : undefined
+    if (relayStatus) {
       const header = TOOL_ERROR_CLASS_PREFIX + errorClass + "\n"
       for (const text of boundedSignals) {
         const start = text.startsWith("```\n") ? 4 : 0
         if (!text.startsWith(header, start)) continue
-        const match = /^1Password [^\r\n]* \(HTTP (\d{3})\)\.$/m.exec(text.slice(start + header.length).split("\n", 1)[0])
+        const match = relayStatus.exec(text.slice(start + header.length).split("\n", 1)[0])
         if (match) return { reason: errorClass, type: errorClass, httpStatus: Number(match[1]) }
       }
     }
-    return { reason: errorClass, type: errorClass }
+    return { reason: errorClass, type: errorClass, browser }
   }
   if (isBrowserCall(tool.name)) {
     const type = "computer.browser_network_error"
@@ -530,7 +640,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   }
   const mcpCall = !tool.shell && isMcpToolCall(update, tool.name)
   if (mcpCall) {
-    const structured = structuredMcpFailure(signals)
+    const structured = structuredMcpFailure(raw, signals)
     if (structured) return structured
   }
   const failure = (reason: string, code: string) => ({ reason, ...(mcpCall && { type: "mcp." + code }) })
@@ -539,14 +649,26 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     // reports it with the same -32602 code as a schema rejection.
     if (mcpCall && TOOL_UNAVAILABLE.test(text)) return { reason: "tool unavailable in this turn", type: TOOL_UNAVAILABLE_ERROR_CLASS }
     const head = mcpCall ? nonemptySignals[index].slice(0, FAILURE_SIGNAL_WINDOW + 1) : ""
+    const pi = mcpCall ? readPiInvalidArguments(head) : undefined
+    if (pi) return { reason: "invalid arguments", type: "mcp.invalid_arguments", ...pi,
+      output: pi.detail ? "Invalid arguments: " + pi.detail : "Invalid arguments" }
     const prefixStatus = MCP_FAILURE_STATUS_PREFIX.exec(head)?.[1]
     const httpStatus = prefixStatus ?? HTTP_FAILURE_STATUS.exec(text)?.[1] ?? (mcpCall ? plainMcpFailureStatus(head) : undefined)
-    if (httpStatus) return mcpCall ? mcpHttpFailure(Number(httpStatus)) : { reason: `HTTP ${httpStatus}` }
+    if (httpStatus) return mcpCall ? mcpClientRejectionFailure(Number(httpStatus), nonemptySignals[index].slice(0, FAILURE_SIGNAL_WINDOW + 1)) : { reason: `HTTP ${httpStatus}` }
     if (mcpCall && /^(?:Error:\s*)?query parse error\b/i.test(head.trimStart())) return failure("invalid arguments", "invalid_arguments")
+    // The connector could not decode one named argument, such as a filter
+    // string, and says the fault is the client's. Only a first line counts.
+    // Without that statement the parse failure may be the connector's own
+    // (an upstream reply it could not read), which keeps its class.
+    if (mcpCall && isMcpArgumentParseFailure(head)) return failure("invalid arguments", "invalid_arguments")
     // The connector answered, but its reply was over the size it will relay.
     // The caller has to narrow the request; retrying the same call cannot work.
     if (mcpCall && /\bresponse(?: body)? exceeds (?:the )?maximum size\b/i.test(text)) return failure("response too large", "response_too_large")
     if (mcpCall && /\brequires authori[sz]ation\b/i.test(text)) return failure("upstream_auth", "upstream_auth")
+    // GitHub refuses a token the organization's single sign-on has not been
+    // granted to. It words the status as "403 Resource protected by ...", which
+    // no status pattern above reads, so the denial is named here.
+    if (mcpCall && /\bprotected by organization SAML enforcement\b/i.test(text)) return mcpHttpFailure(403)
     if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return failure("permission denied", "permission_denied")
     if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT|MCP error -32001)\b/i.test(text)) {
       return tool.shell ? { reason: "request timed out", type: "TimeoutError" } : failure("request timed out", "upstream_timeout")
@@ -565,7 +687,19 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text) ||
         (mcpCall && /\bECONN[A-Z]+\b/.test(text))) return failure("network error", "upstream_connection_error")
   }
-  return failure("tool call failed", "tool_failed")
+  // The MCP transport could not deliver the request, and the harness withheld
+  // the reply body, so no status is left to classify. The tool never ran.
+  // Checked last so a cause that did survive in the text keeps its own class.
+  // Read from the unbounded signal: a bounded one starts with its tail.
+  if (mcpCall && nonemptySignals.some(signal => /^\s*(?:Streamable HTTP error:\s*)?Error POSTing to endpoint\b/i.test(signal))) {
+    return failure("MCP endpoint request failed", "upstream_connection_error")
+  }
+  if (mcpCall && nonemptySignals.some(text => MCP_TRANSPORT_FAILURE.test(text.slice(0, FAILURE_SIGNAL_WINDOW).trimStart()))) {
+    return failure("network error", "upstream_connection_error")
+  }
+  if (!mcpCall) return failure("tool call failed", "tool_failed")
+  const detail = errorSignals.map(mcpErrorDetail).find(value => value !== undefined) ?? MCP_ERROR_DETAIL_UNAVAILABLE
+  return { ...failure("tool call failed", "tool_failed"), detail }
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -735,7 +869,7 @@ export function assertHttpUrl(raw: string, options?: { allowlist?: boolean }): U
 }
 
 export function gatewayMcpServers(
-  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "gatewayBaseUrl">,
+  req: Pick<RunnerTurnRequest, "gatewayMcpToken" | "adminMcp" | "gatewayBaseUrl">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -750,18 +884,17 @@ export function gatewayMcpServers(
       headers.push({ name, value })
     }
   }
-  return [{
-    type: "http",
-    name: "litellm",
-    url: new URL("mcp", base).href,
-    headers,
-  }]
+  const servers: McpServer[] = [{ type: "http", name: "litellm", url: new URL("mcp", base).href, headers }]
+  if (req.adminMcp) servers.push({ type: "http", name: "litellm_admin", url: new URL("admin/mcp", base).href, headers })
+  return servers
 }
 
 // Only the runner can supply these endpoints, after parsing the wire request.
 type LocalServer = { url: string; token: string }
 type AcpTurn = RunnerTurnRequest & {
   onApprovalExpiry?: (approvalId: string, acknowledge?: () => void) => void
+  onPromptStart?: () => void
+  onModelRequest?: () => (() => void) | undefined
   steering?: TurnSteering
   inputImages?: InputImage[]
   computer?: LocalServer
@@ -770,36 +903,6 @@ type AcpTurn = RunnerTurnRequest & {
 }
 type RestoredTurn = Pick<RunnerTurnRequest, "runId" | "sessionId" | "writerEpoch" | "modelId">
 
-function harnessInvocation(command: string): { executable: string; args: string[] } | undefined {
-  switch (command) {
-    case "claude-agent-acp": return { executable: "claude-agent-acp", args: [] }
-    case "claude-code-acp": return { executable: "claude-code-acp", args: [] }
-    case "codex-acp": return { executable: "codex-acp", args: [] }
-    case "hermes": return { executable: "hermes", args: ["acp"] }
-    case "agy": return { executable: "agy", args: ["acp"] }
-    case "opencode": return { executable: "opencode", args: ["acp"] }
-    case "pi-acp": return { executable: "pi-acp", args: [] }
-    case "copilot": return { executable: "copilot", args: ["--acp"] }
-    case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
-  }
-}
-
-function isClaudeModel(model: string) {
-  return /^anthropic\/|(?:^|[/.])claude-/i.test(model)
-}
-
-function codexContextConfig(configJson: string | undefined, model: string) {
-  if (!isClaudeModel(model)) return configJson
-  const config = JSON.parse(configJson || "{}")
-  if (config?.model_context_window != null && config?.model_auto_compact_token_limit != null) return configJson
-  const window = config?.model_context_window ?? 200_000
-  return JSON.stringify({
-    ...config,
-    model_context_window: window,
-    model_auto_compact_token_limit: config?.model_auto_compact_token_limit ?? Math.floor(window * 0.85),
-  })
-}
-
 function asksPermission(req: Pick<AcpTurn, "harness" | "permissionMode">) {
   return (req.permissionMode ?? harnessDefaults(req.harness.id).permissionMode) === "ask"
 }
@@ -807,6 +910,7 @@ function asksPermission(req: Pick<AcpTurn, "harness" | "permissionMode">) {
 function spawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string,
   gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, moyaiGateway: boolean, ask = false,
+  localHarnessAuth = false, relay = false, added?: AddedHarnesses,
 ): NodeJS.ProcessEnv {
   // The runner's own NODE_ENV (production in deployments) must not reach workloads,
   // where it changes build and dependency behavior; only an explicit override sets it.
@@ -815,9 +919,14 @@ function spawnEnvironment(
   const env = { ...inherited, ...overrides }
   // Catalog defaults (harnesses.json) apply only where neither the turn nor the runner sets a value,
   // so prewarm and claim environments always match.
-  const defaults = Object.fromEntries(Object.entries(harnessDefaults(harness.id).env)
+  const defaults = Object.fromEntries(Object.entries({ ...addedHarnessEnv(harness.id, added), ...harnessDefaults(harness.id).env })
     .filter(([name]) => !overrides[name] && !process.env[name]))
-  const suppliedOpenCodeConfig = overrides.OPENCODE_CONFIG_CONTENT || process.env.OPENCODE_CONFIG_CONTENT
+  if (localHarnessAuth) {
+    // The existing CLI's HOME, credentials, provider and selected model remain its own.
+    // Moyai supplies tool integration without changing the harness's authentication.
+    return harnessIdEnvironment(harness.id, { ...env, ...defaults, ...cgroupConcurrencyEnv(readCgroupCpuQuota(), env) },
+      { moyaiGateway, localHarnessAuth })
+  }
   const spawnEnv: NodeJS.ProcessEnv = {
     ...env,
     ...defaults,
@@ -825,43 +934,23 @@ function spawnEnvironment(
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
-    ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
-    // OpenCode runs on one gateway provider with exactly the selected model;
-    // a caller-supplied config still takes precedence.
-    // Asking for approval still applies to a caller's config.
-    ...(harness.command === "opencode" && (ask || !suppliedOpenCodeConfig)
-      ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model, ask, suppliedOpenCodeConfig) } : {}),
-    // Copilot CLI's bring-your-own-provider mode replaces GitHub's model routing with the
-    // gateway, so it needs no Copilot subscription or GitHub sign-in to run a model.
-    ...(harness.command === "copilot"
-      ? { COPILOT_PROVIDER_BASE_URL: gateway, COPILOT_PROVIDER_BEARER_TOKEN: gatewayKey, COPILOT_MODEL: model } : {}),
   }
-  if (harness.command === "codex-acp" && moyaiGateway) {
-    spawnEnv.CODEX_CONFIG = codexContextConfig(spawnEnv.CODEX_CONFIG, model)
-  }
-  return harness.command === "pi-acp" ? piEnvironment(spawnEnv, model, gateway, overrides) : spawnEnv
+  return harnessSpawnEnvironment(harness.command, harnessIdEnvironment(harness.id, spawnEnv, { moyaiGateway, localHarnessAuth }),
+    { model, gateway, gatewayKey, moyaiGateway, relay, ask, overrides })
 }
-
-const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
 
 // The early attach is a serial gateway MCP handshake that often takes longer than 3s.
-// Disposing the prepared process mid-handshake makes the turn start a cold process and
-// repeat the whole handshake, which costs more than waiting for the one in flight.
-// Only a hung adapter should hit this deadline.
+// It runs to completion while no turn is waiting, so a turn that arrives after it
+// claims a connected process. Only a hung adapter should hit this deadline.
 const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 10_000
+// A turn arriving mid-attach starts a fresh adapter (initialize + session/new, about 1.2s)
+// instead of waiting: Claude Code holds its first model request only
+// DEFAULT_MCP_STARTUP_WAIT_MS for a gateway that is still connecting. In production the
+// handshake in flight at turn start needed 0.7-2.5s more plus about 0.5s to finalize, and
+// two of three outlasted a 2.5s wait and then paid for the fresh adapter as well.
+// Set MOYAI_ACP_EARLY_ATTACH_TURN_WAIT_MS to wait.
+const EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS = 0
 const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
-
-// OpenCode addresses models as "<provider>/<model>"; route every turn through one
-// OpenAI-compatible provider on the gateway. The key is read from the spawn env.
-const OPENCODE_PROVIDER = "moyai"
-function openCodeModelId(model: string) {
-  return `${OPENCODE_PROVIDER}/${model}`
-}
-
-// A supplied config replaces ours and may not define the selected model.
-function usesOpenCodeConfig(command: string, overrides: NodeJS.ProcessEnv) {
-  return command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
-}
 
 // On a busy CPU OpenCode can answer session setup before it loads our config, listing only its
 // built-in models. Those can include the bare model ID, so only the full ID is safe to select.
@@ -884,124 +973,6 @@ async function selectOpenCodeModel(
   throw new Error(`OpenCode started without loading the selected model '${model}'. Try again.`, { cause })
 }
 
-// OpenCode allows shell commands and edits by default, so ask mode has to require approval.
-// Later rules win: everything asks except reading and searching non-secret files.
-const OPENCODE_ASK_PERMISSIONS = [
-  { action: "*", resource: "*", effect: "ask" },
-  ...["read", "glob", "grep", "skill"].map(action => ({ action, resource: "*", effect: "allow" })),
-  ...["*.env", "*.env.*"].map(resource => ({ action: "read", resource, effect: "ask" })),
-]
-
-// Agent rules override global ones, and a repository's opencode.json can set them or pick its own
-// default agent. So each built-in agent gets the ask rules too, and the default agent is fixed here.
-// The caller's ask and deny rules go last so they still win.
-function withOpenCodeAskRules(config: Record<string, unknown>) {
-  const record = (value: unknown) => (value && typeof value === "object" && !Array.isArray(value) ? value : {}) as Record<string, unknown>
-  const stricter = (permissions: unknown) => [...OPENCODE_ASK_PERMISSIONS,
-    ...(Array.isArray(permissions) ? permissions : []).filter(rule => rule?.effect !== "allow")]
-  const defaultAgent = typeof config.default_agent === "string" && config.default_agent ? config.default_agent : "build"
-  const agents: Record<string, unknown> = { build: {}, plan: {}, general: {}, explore: {}, [defaultAgent]: {}, ...record(config.agents) }
-  return {
-    ...config, default_agent: defaultAgent, permissions: stricter(config.permissions),
-    agents: Object.fromEntries(Object.entries(agents).map(([name, agent]) =>
-      [name, { ...record(agent), permissions: stricter(record(agent).permissions) }])),
-  }
-}
-
-function openCodeConfig(model: string, ask: boolean, supplied?: string) {
-  if (supplied) {
-    let config: Record<string, unknown> | null
-    try { config = JSON.parse(supplied) } catch { config = null }
-    if (!config || typeof config !== "object" || Array.isArray(config)) {
-      throw new Error("OPENCODE_CONFIG_CONTENT must be a JSON object when tools require approval")
-    }
-    return JSON.stringify(withOpenCodeAskRules(config))
-  }
-  const config = {
-    $schema: "https://opencode.ai/config.json",
-    autoupdate: false,
-    share: "disabled",
-    providers: {
-      [OPENCODE_PROVIDER]: {
-        package: "@opencode/ai/providers/openai-compatible",
-        name: "Moyai",
-        settings: { baseURL: "${OPENAI_BASE_URL}", apiKey: "{env:OPENAI_API_KEY}" },
-        models: { [model]: { name: model } },
-      },
-    },
-    model: openCodeModelId(model),
-    policies: [
-      { action: "provider.use", resource: "*", effect: "deny" },
-      { action: "provider.use", resource: OPENCODE_PROVIDER, effect: "allow" },
-    ],
-  }
-  return JSON.stringify(ask ? withOpenCodeAskRules(config) : config)
-}
-
-// Pi has no inline config, so each spawn reads one gateway provider with exactly the
-// selected model from its own generated agent directory, removed when the process is
-// disposed. Pi lists a built-in provider whenever its API key is set, so the gateway key
-// moves to a Pi-only variable and the provider keys are removed. Sessions stay in ~/.pi.
-const PI_PROVIDER = "moyai"
-const PI_AGENT_DIRECTORY_PREFIX = "moyai-pi-"
-function piModelId(model: string) {
-  return `${PI_PROVIDER}/${model}`
-}
-
-// Every variable Pi 1.10 reads as a built-in provider credential (pi-ai env-api-keys.ts),
-// plus Moyai's CODEX_API_KEY. Ambient cloud credentials (AWS_*, GOOGLE_APPLICATION_CREDENTIALS,
-// GOOGLE_CLOUD_PROJECT) stay because shell tools need them, so Bedrock and Vertex ADC can
-// still surface as providers in a sandbox that carries them.
-const PI_PROVIDER_KEY_VARS = [
-  "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "GEMINI_API_KEY",
-  "CODEX_API_KEY", "AI_GATEWAY_API_KEY", "ANT_LING_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "AZURE_OPENAI_API_KEY",
-  "BASETEN_API_KEY", "CEREBRAS_API_KEY", "CLOUDFLARE_API_KEY", "COPILOT_GITHUB_TOKEN", "DEEPSEEK_API_KEY",
-  "FIREWORKS_API_KEY", "GOOGLE_CLOUD_API_KEY", "GROQ_API_KEY", "HF_TOKEN", "KIMI_API_KEY", "META_API_KEY",
-  "MINIMAX_API_KEY", "MINIMAX_CN_API_KEY", "MISTRAL_API_KEY", "MOONSHOT_API_KEY", "NVIDIA_API_KEY",
-  "OPENCODE_API_KEY", "OPENROUTER_API_KEY", "QWEN_TOKEN_PLAN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY",
-  "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", "QWEN_TOKEN_PLAN_TEAM_API_KEY",
-  "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", "RADIUS_API_KEY", "TOGETHER_API_KEY", "TYPESAFE_API_KEY", "XAI_API_KEY",
-  "XIAOMI_API_KEY", "XIAOMI_TOKEN_PLAN_AMS_API_KEY", "XIAOMI_TOKEN_PLAN_CN_API_KEY", "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
-  "ZAI_API_KEY", "ZAI_CODING_CN_API_KEY",
-]
-
-function piEnvironment(env: NodeJS.ProcessEnv, model: string, gateway: string, overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  if (overrides.PI_CODING_AGENT_DIR || process.env.PI_CODING_AGENT_DIR) return env
-  const rest = { ...env }
-  for (const name of PI_PROVIDER_KEY_VARS) delete rest[name]
-  return { ...rest, MOYAI_PI_API_KEY: env.OPENAI_API_KEY, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: piAgentDirectory(model, gateway) }
-}
-
-function piAgentDirectory(model: string, gateway: string) {
-  const directory = mkdtempSync(join(tmpdir(), PI_AGENT_DIRECTORY_PREFIX))
-  try {
-    // Pi takes lock files beside its config, so the isolated agent group needs write access.
-    chmodSync(directory, agentIsolation ? 0o770 : 0o700)
-    // Claude can think for minutes before its first visible token. Chat completions sends nothing
-    // until then, so a load balancer's idle timeout answers 504. Messages streams from the start.
-    // Pi's Anthropic client appends /v1/messages itself.
-    const endpoint = isClaudeModel(model)
-      ? { baseUrl: gateway.replace(/\/v1\/?$/, ""), api: "anthropic-messages" }
-      : { baseUrl: gateway, api: "openai-completions" }
-    writeFileSync(join(directory, "models.json"), JSON.stringify({
-      providers: {
-        [PI_PROVIDER]: {
-          name: "Moyai", ...endpoint, apiKey: "$MOYAI_PI_API_KEY",
-          models: [{ id: model, name: model }],
-        },
-      },
-    }), { mode: agentFileMode })
-    writeFileSync(join(directory, "settings.json"), JSON.stringify({
-      defaultProvider: PI_PROVIDER, defaultModel: model, quietStartup: true,
-      sessionDir: "~/.pi/agent/sessions", defaultProjectTrust: "never",
-    }), { mode: agentFileMode })
-    return directory
-  } catch (error) {
-    rmSync(directory, { recursive: true, force: true })
-    throw error
-  }
-}
-
 // pi-acp accepts ACP mcpServers without passing them to Pi, but Pi reads its own
 // mcp.json when the adapter starts it for session/new or session/load.
 function writePiMcpServers(directory: string, servers: McpServer[]) {
@@ -1011,39 +982,25 @@ function writePiMcpServers(directory: string, servers: McpServer[]) {
   writeFileSync(join(directory, "mcp.json"), JSON.stringify({ mcpServers }), { mode: agentFileMode })
 }
 
-// pi-acp advertises mcpCapabilities.http as false, yet Pi reads the turn's servers from the
-// generated agent directory's mcp.json, so MCP guidance and the reply check must count it.
-function receivesHttpMcp(entry: { capabilities?: AgentCapabilities; piAgentDirectory?: string }): boolean {
-  return Boolean(entry.capabilities?.mcpCapabilities?.http || entry.piAgentDirectory)
-}
-
-function generatedPiAgentDirectory(env: NodeJS.ProcessEnv) {
-  const directory = env.PI_CODING_AGENT_DIR
-  return directory && dirname(directory) === tmpdir() && basename(directory).startsWith(PI_AGENT_DIRECTORY_PREFIX)
-    ? directory : undefined
-}
-
 function relaySpawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string, relay: AcpRelaySession,
-  ask = false,
+  ask = false, added?: AddedHarnesses,
 ): NodeJS.ProcessEnv {
   const gateway = relay.gatewayUrl
   const env = spawnEnvironment(harness, computer, overrides, model, gateway, "<RUNNER_RELAY>",
-    gateway.slice(0, -3), "<RUNNER_RELAY>", true, ask)
+    gateway.slice(0, -3), "<RUNNER_RELAY>", true, ask, false, true, added)
   env.MOYAI_LITELLM_BASE_URL = new URL("/v1", gateway).href
   env.MOYAI_LITELLM_API_KEY = relay.scriptKey
-  if (harness.command === "agy") env.GOOGLE_GEMINI_BASE_URL = gateway.slice(0, -3)
-  if (harness.id === "claude-code" && env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS === undefined) {
-    env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS = DEFAULT_MCP_STARTUP_WAIT_MS
-  }
-  if (harness.command === "codex-acp" && process.env.MOYAI_CODEX_BUILTIN_CATALOG) {
-    const config = JSON.parse(env.CODEX_CONFIG || "{}")
-    // Keep the app-server catalog fixed when the authenticated model list arrives.
-    env.CODEX_CONFIG = JSON.stringify({
-      ...config, model_catalog_json: config?.model_catalog_json ?? process.env.MOYAI_CODEX_BUILTIN_CATALOG,
-    })
-  }
   return env
+}
+
+function configureClaudeGateway(agent: ClientConnection["agent"], baseUrl: string, apiKey: string) {
+  // The adapter puts this route above user/project settings and disables their
+  // apiKeyHelper. Process env alone can be overwritten by Claude's settings env.
+  return agent.request(methods.agent.authenticate, {
+    methodId: "gateway",
+    _meta: { gateway: { baseUrl: baseUrl.replace(/\/v1\/?$/, ""), headers: apiKey ? { "x-api-key": apiKey } : {} } },
+  })
 }
 
 function configureCodexProvider(
@@ -1060,7 +1017,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "adminMcp" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -1140,7 +1097,7 @@ type TurnHandlers = {
 type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
 type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
   | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
-  | "early_attach_mismatch" | "early_attach_finalize_failed" | "settings_ineligible"
+  | "early_attach_mismatch" | "early_attach_finalize_failed" | "early_attach_timeout" | "settings_ineligible"
 
 function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
   if (isDeepStrictEqual(prepared, expected)) return
@@ -1157,27 +1114,11 @@ const PREWARM_MODELS = new Map([
   ["hermes", "anthropic/claude-fable-5"],
 ])
 
-function hermesRelayProfile(env: NodeJS.ProcessEnv, model: string, gatewayUrl: string) {
-  if (env.HERMES_MANAGED_DIR || existsSync("/etc/hermes")) return
-  const directory = mkdtempSync(join(tmpdir(), "moyai-hermes-route-"))
-  const name = `moyai-${randomUUID()}`
-  const provider = `custom:${name}`
-  try {
-    chmodSync(directory, agentDirectoryMode)
-    writeFileSync(join(directory, "config.yaml"), JSON.stringify({
-      providers: { [name]: { base_url: gatewayUrl, api_mode: "chat_completions" } },
-      model: { provider, default: model, base_url: gatewayUrl, api_mode: "chat_completions" },
-    }), { mode: agentFileMode })
-    return { directory, gatewayUrl, selection: `${provider}:${model}` }
-  } catch (error) {
-    rmSync(directory, { recursive: true, force: true })
-    throw error
-  }
-}
-
 type LiveProcess = {
   command: string
   cwd: string
+  // Set when the harness would only resume the conversation in the directory it started in.
+  sessionCwd?: string
   owner?: { workspaceRoot: string; sessionId: string; writerEpoch: number }
   fingerprint: string
   directGatewayKey?: string
@@ -1192,7 +1133,7 @@ type LiveProcess = {
   supportsSteering?: boolean
   prewarmModel?: string
   preparedSession?: NewSessionResponse
-  hermesRelayProfile?: ReturnType<typeof hermesRelayProfile>
+  hermesRelayProfile?: HarnessProfile
   piAgentDirectory?: string
   capabilities?: AgentCapabilities
   handlers?: TurnHandlers
@@ -1204,12 +1145,20 @@ type LiveProcess = {
 }
 
 function canUsePrewarm(req: AcpTurn): boolean {
-  return !Object.keys(req.personalSecrets ?? {}).length
-    && (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.harness.command === "hermes")
+  return !req.localHarnessAuth && !Object.keys(req.personalSecrets ?? {}).length
+    && harnessForCommand(req.harness.command)?.prewarm === true
 }
 
 const MAX_STDERR_BYTES = 8 * 1024
 const MAX_ERROR_DETAIL_CHARS = 300
+const LOCAL_SIGN_IN_COMMANDS: Record<string, string> = {
+  "claude-code": "claude auth login", codex: "codex login", antigravity: "agy login", copilot: "copilot login",
+}
+
+function needsLocalSignIn(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && "code" in error && error.code === -32000)
+    || /\b(authentication required|not (?:authenticated|logged in)|sign[ -]?in required)\b/i.test(error instanceof Error ? error.message : "")
+}
 
 function appendBoundedStderr(current: string, chunk: string, redact?: (text: string) => string): string {
   const combined = redact ? redact(current + chunk) : current + chunk
@@ -1284,31 +1233,6 @@ function positiveInteger(value: number | string | undefined, fallback: number): 
   return Number.isInteger(number) && number > 0 && number <= 2_147_483_647 ? number : fallback
 }
 
-export async function repositoryCwd(workspace: string): Promise<string> {
-  const repositories = join(workspace, "repositories")
-  try {
-    if (!(await lstat(repositories)).isDirectory()) return workspace
-    let checkout: string | undefined
-    for (const owner of await readdir(repositories, { withFileTypes: true })) {
-      if (!owner.isDirectory()) continue
-      const directory = join(repositories, owner.name)
-      for (const repo of await readdir(directory, { withFileTypes: true })) {
-        if (!repo.isDirectory()) continue
-        const path = join(directory, repo.name)
-        const git = await lstat(join(path, ".git")).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error
-        })
-        if (!git?.isDirectory() && !git?.isFile()) continue
-        if (checkout) return workspace
-        checkout = path
-      }
-    }
-    return checkout ?? workspace
-  } catch {
-    return workspace
-  }
-}
-
 function signalHarness(child: ChildProcessWithoutNullStreams, signal: "SIGTERM" | "SIGKILL"): void {
   if (agentIsolation && child.pid) {
     signalIsolatedHarness(child.pid, signal)
@@ -1335,6 +1259,7 @@ function signalHarness(child: ChildProcessWithoutNullStreams, signal: "SIGTERM" 
  */
 export class AcpBridge {
   private pendingApprovals = new Map<string, ApprovalResolver>()
+  private readonly ownerKeys = new Map<string, string>()
   private readonly processes = new Map<string, LiveProcess>()
   private readonly prepared = new Map<string, {
     entry: LiveProcess
@@ -1354,13 +1279,17 @@ export class AcpBridge {
   private readonly preparedIdleMs: number
   private readonly setupTimeoutMs: number
   private readonly promptTimeoutMs: number
-  private readonly maxPromptDurationMs: number
+  private readonly earlyAttachTurnWaitMs: number
   private readonly toolUpdateIntervalMs: number
+  private readonly harnesses?: AddedHarnesses
   private closed = false
+  private readonly pendingDisposals = new Set<Promise<void>>()
+  private readonly disposingEntries = new Map<LiveProcess, string | undefined>()
   /** PIDs of live harness adapters. Each is spawned detached, so the PID is also its process group. */
   harnessPids(): number[] {
     const pids = new Set<number>()
-    const entries = [...this.processes.values(), ...[...this.prepared.values()].map(p => p.entry), ...this.earlyAttaches.values()]
+    const entries = [...this.processes.values(), ...[...this.prepared.values()].map(p => p.entry),
+      ...this.earlyAttaches.values(), ...this.disposingEntries.keys()]
     for (const { child } of entries) if (child.pid && child.exitCode === null && child.signalCode === null) pids.add(child.pid)
     return [...pids]
   }
@@ -1374,9 +1303,12 @@ export class AcpBridge {
     preparedIdleMs?: number
     setupTimeoutMs?: number
     promptTimeoutMs?: number
-    maxPromptDurationMs?: number
     toolUpdateIntervalMs?: number
+    earlyAttachTurnWaitMs?: number
+    /** Harnesses added with moyai.harness(). A turn may launch them as well as the built-in ones. */
+    harnesses?: AddedHarnesses
   } = {}) {
+    this.harnesses = options.harnesses
     this.maxProcesses = positiveInteger(options.maxProcesses ?? process.env.MOYAI_ACP_MAX_PROCESSES, PREWARM_MODELS.size)
     const idleMs = options.idleMs ?? process.env.MOYAI_ACP_IDLE_MS
     this.idleMs = positiveInteger(idleMs, 5 * 60_000)
@@ -1384,16 +1316,16 @@ export class AcpBridge {
     this.preparedIdleMs = positiveInteger(options.preparedIdleMs ?? process.env.MOYAI_ACP_PREPARED_IDLE_MS, (900 - 60) * 1000)
     this.setupTimeoutMs = positiveInteger(options.setupTimeoutMs ?? process.env.MOYAI_ACP_SETUP_TIMEOUT_MS, 20_000)
     this.promptTimeoutMs = positiveInteger(options.promptTimeoutMs ?? process.env.MOYAI_ACP_PROMPT_TIMEOUT_MS, DEFAULT_PROMPT_TIMEOUT_MS)
-    const defaultMaxDuration = Math.max(DEFAULT_MAX_PROMPT_DURATION_MS, this.promptTimeoutMs)
-    this.maxPromptDurationMs = positiveInteger(
-      options.maxPromptDurationMs ?? process.env.MOYAI_ACP_PROMPT_MAX_DURATION_MS,
-      defaultMaxDuration,
-    )
     this.toolUpdateIntervalMs = options.toolUpdateIntervalMs ?? DEFAULT_TOOL_UPDATE_INTERVAL_MS
+    this.earlyAttachTurnWaitMs = positiveInteger(
+      options.earlyAttachTurnWaitMs ?? process.env.MOYAI_ACP_EARLY_ATTACH_TURN_WAIT_MS,
+      EARLY_PREPARED_MCP_ATTACH_TURN_WAIT_MS,
+    )
   }
 
   async clear(): Promise<void> {
     await Promise.all([
+      ...this.pendingDisposals,
       ...[...this.prepared.values()].map(({ entry }) => this.dispose(entry)),
       ...[...this.processes.values()].map(entry => this.dispose(entry)),
     ])
@@ -1417,6 +1349,7 @@ export class AcpBridge {
     writerEpoch: number
     gatewayBaseUrl: string
     gatewayMcpToken?: string
+    adminMcp?: boolean
     slack?: { url: string; token: string }
     slackFiles?: { url: string; token: string }
   }): Promise<{ attached: boolean; servers: string[] }> {
@@ -1478,7 +1411,7 @@ export class AcpBridge {
       const timer = setTimeout(() => this.cancelledAttaches.delete(key), 60_000).unref()
       this.cancelledAttaches.set(key, timer)
     }
-    const entry = this.earlyAttaches.get(key)
+    const entry = this.earlyAttaches.get(key) ?? [...this.disposingEntries.keys()].find(entry => entry.earlyAttach?.key === key)
     if (!entry) return { disposed: false }
     await entry.earlyAttach?.settled
     await this.dispose(entry)
@@ -1487,6 +1420,16 @@ export class AcpBridge {
 
   private dispose(entry: LiveProcess): Promise<void> {
     if (entry.disposal) return entry.disposal
+    if (entry.earlyAttach && this.earlyAttaches.get(entry.earlyAttach.key) === entry) {
+      this.earlyAttaches.delete(entry.earlyAttach.key)
+    }
+    let restoreRunId: string | undefined
+    for (const [id, prepared] of this.prepared) {
+      if (prepared.entry !== entry) continue
+      restoreRunId = prepared.restore?.runId
+      this.prepared.delete(id)
+    }
+    this.disposingEntries.set(entry, restoreRunId)
     clearTimeout(entry.idleTimer)
     const relayClosed = Promise.resolve().then(() => entry.relay?.close())
     const gitClosed = Promise.resolve().then(() => entry.git?.close())
@@ -1499,22 +1442,23 @@ export class AcpBridge {
     })
     const profileRemoved = exited.then(() => Promise.all([entry.hermesRelayProfile?.directory, entry.piAgentDirectory]
       .map(directory => directory && rm(directory, { recursive: true, force: true }))))
-    entry.disposal = Promise.allSettled([exited, relayClosed, gitClosed, profileRemoved]).then(() => {
-      if (entry.earlyAttach) this.earlyAttaches.delete(entry.earlyAttach.key)
-      for (const [id, prepared] of this.prepared) {
-        if (prepared.entry === entry) this.prepared.delete(id)
-      }
+    const disposal = Promise.allSettled([exited, relayClosed, gitClosed, profileRemoved]).then(() => undefined).finally(() => {
+      this.pendingDisposals.delete(disposal)
+      this.disposingEntries.delete(entry)
     })
-    return entry.disposal
+    entry.disposal = disposal
+    this.pendingDisposals.add(disposal)
+    return disposal
   }
 
-  private async initialize(entry: LiveProcess, harnessId: string): Promise<InitializeResponse> {
+  private async initialize(entry: LiveProcess, harnessId: string, localHarnessAuth = false): Promise<InitializeResponse> {
     const init = await withRunnerSpan("moyai.runner.acp.initialize", { "moyai.harness_id": harnessId },
       () => entry.connection.agent.request(methods.agent.initialize, {
         protocolVersion: PROTOCOL_VERSION,
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
+          ...(harnessId === "claude-code" && !localHarnessAuth ? { auth: { _meta: { gateway: true } } } : {}),
           // Keep CLI notices out of assistant chunks; standalone notices are not replies.
           session: { notices: {} },
           _meta: { terminal_output: true, terminal_output_delta: true },
@@ -1528,13 +1472,13 @@ export class AcpBridge {
   }
 
   async prewarm(workspaceDir: string, computer: boolean, signal: AbortSignal, waitFor?: readonly string[]): Promise<boolean> {
-    if (this.closed || this.processes.size || this.prepared.size) return false
+    if (this.closed || this.processes.size || this.prepared.size || this.disposingEntries.size) return false
     const candidates = DEFAULT_HARNESSES.filter(harness => PREWARM_MODELS.has(harness.id))
-    const available = await Promise.all(candidates.map(harness => isCommandAvailable(harness.command)))
+    const available = await Promise.all(candidates.map(harness => isExecutableAvailable(harnessInvocation(harness.command)?.executable)))
     const cwd = await repositoryCwd(workspaceDir)
     const relayBase = await this.relay.listen()
     signal.throwIfAborted()
-    if (this.closed || this.processes.size || this.prepared.size) return false
+    if (this.closed || this.processes.size || this.prepared.size || this.disposingEntries.size) return false
     const preparation = new AbortController()
     const onAbort = () => preparation.abort(signal.reason)
     signal.addEventListener("abort", onAbort, { once: true })
@@ -1558,35 +1502,36 @@ export class AcpBridge {
   }
 
   async prepareRestoredResume(req: RunnerTurnRequest, workspaceDir: string, computer: boolean, signal: AbortSignal): Promise<void> {
-    if (!req.nativeSessionId || !REUSABLE_HARNESS_COMMANDS.has(req.harness.command)
+    if (req.localHarnessAuth || !req.nativeSessionId || !harnessForCommand(req.harness.command)?.reusable
       || !stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1")
-      || this.closed || this.prepared.size || this.processes.size) return
-    const [cwd, available] = await Promise.all([repositoryCwd(resolve(workspaceDir)), isCommandAvailable(req.harness.command)])
+      || this.closed || this.prepared.size || this.processes.size || this.disposingEntries.size) return
+    const [cwd, available] = await Promise.all([repositoryCwd(resolve(workspaceDir)), isExecutableAvailable(harnessLaunch(req.harness, this.harnesses)?.executable)])
     if (!available || signal.aborted || this.closed) return
     const relayBase = await this.relay.listen()
-    if (signal.aborted || this.closed || this.prepared.size || this.processes.size) return
+    if (signal.aborted || this.closed || this.prepared.size || this.processes.size || this.disposingEntries.size) return
     await this.prepare(req.harness, req.modelId, cwd, resolve(workspaceDir), computer, signal, relayBase, false, req)
   }
 
   async discardRestoredResume(runId: string): Promise<void> {
-    await Promise.all([...this.prepared.values()]
-      .filter(prepared => prepared.restore?.runId === runId)
-      .map(({ entry }) => this.dispose(entry)))
+    await Promise.all([
+      ...[...this.disposingEntries].filter(([, restoreRunId]) => restoreRunId === runId).map(([entry]) => this.dispose(entry)),
+      ...[...this.prepared.values()].filter(prepared => prepared.restore?.runId === runId).map(({ entry }) => this.dispose(entry)),
+    ])
   }
 
   private async prepare(harness: AcpTurn["harness"], model: string, cwd: string, workspaceRoot: string, computer: boolean,
     signal: AbortSignal, relayBase: string, requireSession: boolean, restore?: RunnerTurnRequest,
   ): Promise<boolean> {
     let env!: NodeJS.ProcessEnv
-    let profile: ReturnType<typeof hermesRelayProfile>
+    let profile: HarnessProfile | undefined
     let entry: LiveProcess
     try {
       entry = this.spawnProcess(harness, cwd, (relay, git) => {
         const gatewayUrl = relay!.gatewayUrl
-        env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, relay!))
-        if (!restore && harness.command === "hermes") profile = hermesRelayProfile(env, model, gatewayUrl)
+        env = withoutGitHubCredentials(relaySpawnEnvironment(harness, computer, restore?.env ?? {}, model, relay!, false, this.harnesses))
+        if (!restore) profile = harnessPrewarmProfile(harness.command, env, model, gatewayUrl)
         const spawnEnv = restore ? { ...env, MOYAI_SESSION_ID: restore.sessionId }
-          : profile ? { ...env, HERMES_MANAGED_DIR: profile.directory } : env
+          : profile ? { ...env, ...profile.env } : env
         return git ? git.environment(spawnEnv) : spawnEnv
       }, "", undefined, restore?.nativeSessionId ?? null, relayBase, !restore || hasGitHubCredentials(restore.env) ? workspaceRoot : undefined)
     } catch (error) {
@@ -1614,6 +1559,9 @@ export class AcpBridge {
     try {
       signal.throwIfAborted()
       entry.initialized = await this.initialize(entry, harness.id)
+      if (harness.id === "claude-code" && entry.initialized.authMethods?.some(method => method.id === "gateway")) {
+        await configureClaudeGateway(entry.connection.agent, entry.relay!.gatewayUrl, "<RUNNER_RELAY>")
+      }
       if (restore) {
         const capabilities = entry.initialized.agentCapabilities
         if (!capabilities?.sessionCapabilities?.resume && !capabilities?.loadSession) {
@@ -1707,14 +1655,8 @@ export class AcpBridge {
         const { entry } = prepared
         if (Object.keys(req.personalSecrets ?? {}).length) {
           reportPrewarmRejection("relay_ineligible")
-          await this.dispose(entry)
+          void this.dispose(entry)
           continue
-        }
-        const early = entry.earlyAttach
-        if (early) {
-          await early.settled
-          signal.throwIfAborted()
-          if (this.prepared.get(req.harness.id) !== prepared) continue
         }
         const restore = prepared.restore
         const resumeMatches = restore
@@ -1724,7 +1666,7 @@ export class AcpBridge {
         const expectedEnvironment = () => {
           const expected = withoutGitHubCredentials(relaySpawnEnvironment(
             req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!,
-            asksPermission(req),
+            asksPermission(req), this.harnesses,
           ))
           if (req.harness.command === "codex-acp") {
             expected.CODEX_CONFIG = codexContextConfig(expected.CODEX_CONFIG, req.modelId)
@@ -1741,11 +1683,37 @@ export class AcpBridge {
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
           : prewarmEnvironmentMismatch(prepared.env, expectedEnvironment())
-        if (!rejection && early) {
-          let finalizeRejection: PrewarmRejection | undefined
+        if (rejection) {
+          reportPrewarmRejection(rejection)
+          void this.dispose(entry)
+          continue
+        }
+        const early = entry.earlyAttach
+        if (early) {
           const routes = turnMcpServers(req, entry.initialized?.agentCapabilities, {})
           const additions = routeAdditions(early.routes, routes)
           if (req.history.length || early.key !== this.cancelKey(req) || this.cancelledAttaches.has(early.key) || !additions) {
+            reportPrewarmRejection("early_attach_mismatch")
+            void this.dispose(entry)
+            continue
+          }
+          let timer: NodeJS.Timeout | undefined
+          const settled = await Promise.race([
+            early.settled,
+            new Promise<"timeout">(resolve => {
+              timer = setTimeout(() => resolve("timeout"), this.earlyAttachTurnWaitMs).unref()
+            }),
+          ]).finally(() => clearTimeout(timer))
+          if (settled === "timeout") {
+            reportPrewarmRejection("early_attach_timeout")
+            void this.dispose(entry)
+            signal.throwIfAborted()
+            continue
+          }
+          signal.throwIfAborted()
+          if (this.prepared.get(req.harness.id) !== prepared) continue
+          let finalizeRejection: PrewarmRejection | undefined
+          if (this.cancelledAttaches.has(early.key)) {
             finalizeRejection = "early_attach_mismatch"
           } else if (additions.length) {
             if (!routes.every((route): route is Extract<McpServer, { type: "http" }> => "type" in route && route.type === "http") ||
@@ -1763,42 +1731,37 @@ export class AcpBridge {
           }
           if (finalizeRejection) {
             reportPrewarmRejection(finalizeRejection)
-            await this.dispose(entry)
+            void this.dispose(entry)
             continue
           }
         }
-        if (!rejection) {
-          if (entry.busy) {
-            const abort = () => this.dispose(entry)
-            const abortPreparation = () => void abort()
-            waitForPreparation.addEventListener("abort", abortPreparation, { once: true })
-            try {
-              if (waitForPreparation.aborted) await abort()
-              await prepared.ready
-            } finally {
-              waitForPreparation.removeEventListener("abort", abortPreparation)
-            }
-            signal.throwIfAborted()
-            if (waitForPreparation.aborted) {
-              reportPrewarmRejection("not_ready")
-              throw new Error(`ACP adapter '${req.harness.command}' timed out during setup`)
-            }
-            continue
+        if (entry.busy) {
+          const abort = () => this.dispose(entry)
+          const abortPreparation = () => void abort()
+          waitForPreparation.addEventListener("abort", abortPreparation, { once: true })
+          try {
+            if (waitForPreparation.aborted) await abort()
+            await prepared.ready
+          } finally {
+            waitForPreparation.removeEventListener("abort", abortPreparation)
           }
-          this.prepared.delete(req.harness.id)
-          clearTimeout(entry.idleTimer)
-          entry.fingerprint = fingerprint
-          entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
-          entry.busy = true
-          this.processes.set(key, entry)
-          for (const { entry: unused, claim } of this.prepared.values()) if (!claim) void this.dispose(unused)
-          void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
-          reportCache("prewarmed")
-          return entry
+          signal.throwIfAborted()
+          if (waitForPreparation.aborted) {
+            reportPrewarmRejection("not_ready")
+            throw new Error(`ACP adapter '${req.harness.command}' timed out during setup`)
+          }
+          continue
         }
-        reportPrewarmRejection(rejection)
-        await this.dispose(entry)
-        continue
+        this.prepared.delete(req.harness.id)
+        clearTimeout(entry.idleTimer)
+        entry.fingerprint = fingerprint
+        entry.owner = { workspaceRoot, sessionId: req.sessionId, writerEpoch: req.writerEpoch }
+        entry.busy = true
+        this.processes.set(key, entry)
+        for (const { entry: unused, claim } of this.prepared.values()) if (!claim) void this.dispose(unused)
+        void entry.exited.then(() => { if (this.processes.get(key) === entry) this.processes.delete(key) })
+        reportCache("prewarmed")
+        return entry
       }
       if (this.prepared.size + this.processes.size >= this.maxProcesses) {
         const oldestIdle = [...this.prepared.values()].find(({ claim }) => !claim)?.entry ??
@@ -1825,7 +1788,7 @@ export class AcpBridge {
     fingerprint: string, directGatewayKey: string | undefined, sessionId: string | null,
     relayBase?: string, gitWorkspaceRoot?: string,
   ): LiveProcess {
-    const invocation = harnessInvocation(harness.command)
+    const invocation = harnessLaunch(harness, this.harnesses)
     if (!invocation || !isDeepStrictEqual(harness.args, invocation.args)) {
       throw new Error("Harness launch configuration is not in the allowlist")
     }
@@ -1875,6 +1838,54 @@ export class AcpBridge {
     return true
   }
 
+  /** The agent can reach the runner's port, so an owner question needs the key only the control plane holds. */
+  mayDecide(approvalId: string, key: unknown) {
+    const ownerKey = this.ownerKeys.get(approvalId)
+    return ownerKey === undefined || ownerKey === key
+  }
+
+  /** Puts a runner tool's own question to the session owner, whatever the session's permission mode. */
+  async askOwner(
+    request: { toolName: string; summary: string },
+    turn: { sessionId: string; runId: string; ownerKey: string; signal: AbortSignal; emit: (event: RunnerStreamEvent) => void; onExpiry: (approvalId: string) => void },
+    signal: AbortSignal,
+    timeoutMs: number,
+  ): Promise<"approved" | "denied" | "expired"> {
+    const approvalId = randomUUID()
+    return withRunnerSpan("moyai.runner.approval", {
+      "moyai.session_id": turn.sessionId, "moyai.run_id": turn.runId,
+      "moyai.approval_id": approvalId, "moyai.tool.name": request.toolName,
+    }, async span => {
+      signal.throwIfAborted()
+      let expire = () => {}
+      let timer: NodeJS.Timeout | undefined
+      try {
+        const answer = await new Promise<"approved" | "denied" | "expired">(resolve => {
+          this.ownerKeys.set(approvalId, turn.ownerKey)
+          this.pendingApprovals.set(approvalId, ({ approved }) => resolve(approved ? "approved" : "denied"))
+          expire = () => {
+            if (!this.pendingApprovals.delete(approvalId)) return
+            // The server expires a stopped turn's approvals itself.
+            if (!turn.signal.aborted) {
+              turn.onExpiry(approvalId)
+              turn.emit({ type: "approval_expired", approvalId })
+            }
+            resolve("expired")
+          }
+          timer = setTimeout(expire, timeoutMs)
+          signal.addEventListener("abort", expire, { once: true })
+          turn.emit({ type: "approval_request", approvalId, ...request, input: {} })
+        })
+        span.setAttribute("moyai.approval.approved", answer === "approved")
+        return answer
+      } finally {
+        this.ownerKeys.delete(approvalId)
+        clearTimeout(timer)
+        signal.removeEventListener("abort", expire)
+      }
+    })
+  }
+
   async runTurn(
     req: AcpTurn,
     workspaceDir: string,
@@ -1886,6 +1897,9 @@ export class AcpBridge {
     const prepared = this.prepared.get(req.harness.id)
     try {
       if (this.closed) throw new Error("ACP bridge is closed")
+      if (req.localHarnessAuth && !supportsLocalHarnessAuth(req.harness)) {
+        throw new Error("Existing harness authentication is unavailable for this harness.")
+      }
       signal.throwIfAborted()
       const workspaceRoot = resolve(workspaceDir)
       if (prepared && !prepared.restore && !prepared.claim && !prepared.entry.disposal && prepared.entry.busy
@@ -1938,9 +1952,10 @@ export class AcpBridge {
     const key = JSON.stringify([workspaceRoot, req.sessionId, req.writerEpoch,
       req.attribution["x-moyai-user-id"], req.attribution["x-moyai-team-id"]])
     const cached = this.processes.get(key)
-    if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
+    const launch = harnessLaunch(req.harness, this.harnesses)
+    if (launch && (cached?.command === req.harness.command || await isExecutableAvailable(launch.executable))) {
       const cwd = await repositoryCwd(workspaceRoot)
-      if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY) {
+      if (harnessForCommand(req.harness.command)?.reusable || req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY) {
         await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret)
       } else {
         await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret, files), workspaceRoot)
@@ -1949,6 +1964,9 @@ export class AcpBridge {
     }
     if (cached && !cached.busy) await this.dispose(cached)
     await Promise.all([...this.prepared.values()].filter(({ claim }) => !claim || claim === req).map(({ entry }) => this.dispose(entry)))
+    if (req.localHarnessAuth) {
+      throw new Error(`The local ${req.harness.name} adapter '${req.harness.command}' is not installed. Install it, run '${LOCAL_SIGN_IN_COMMANDS[req.harness.id]}' on this machine, then retry.`)
+    }
     emit({
       type: "status",
       code: req.replyServer ? "reply_unavailable" : undefined,
@@ -1956,20 +1974,26 @@ export class AcpBridge {
     })
     const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
     setup.end(true)
-    await withRunnerSpan(
-      "moyai.runner.gateway_direct",
-      {
-        "moyai.session_id": req.sessionId,
-        "moyai.run_id": req.runId,
-        "moyai.harness_id": req.harness.id,
-        "gen_ai.request.model": req.modelId,
-        "url.full": `${base.origin}${base.pathname}/chat/completions`,
-      },
-      async (span) => {
-        await this.runGatewayDirect(req, signal, emit, span)
-      },
-      { kind: SpanKind.CLIENT, earlyParent: true },
-    )
+    req.onPromptStart?.()
+    const finishModelRequest = req.onModelRequest?.()
+    try {
+      await withRunnerSpan(
+        "moyai.runner.gateway_direct",
+        {
+          "moyai.session_id": req.sessionId,
+          "moyai.run_id": req.runId,
+          "moyai.harness_id": req.harness.id,
+          "gen_ai.request.model": req.modelId,
+          "url.full": `${base.origin}${base.pathname}/chat/completions`,
+        },
+        async (span) => {
+          await this.runGatewayDirect(req, signal, emit, span)
+        },
+        { kind: SpanKind.CLIENT, earlyParent: true },
+      )
+    } finally {
+      finishModelRequest?.()
+    }
   }
 
   private async runAcpStdio(
@@ -1995,7 +2019,7 @@ export class AcpBridge {
       async (span) => {
         const personalEnv = Object.fromEntries(Object.entries(req.personalSecrets ?? {})
           .map(([name, value]) => [`MOYAI_SECRET_${name}`, value]))
-        const turnScoped = !REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || Object.keys(personalEnv).length > 0
+        const turnScoped = !harnessForCommand(req.harness.command)?.reusable || Object.keys(personalEnv).length > 0
         let cacheOutcome: CacheOutcome | undefined = turnScoped ? "turn_scoped" : undefined
         const reportCache = (outcome: CacheOutcome) => {
           if (cacheOutcome && outcome === "miss") return
@@ -2004,15 +2028,16 @@ export class AcpBridge {
         }
         if (turnScoped) reportCache("turn_scoped")
         const gatewayBase = stripTrailingSlashes(req.gatewayBaseUrl)
-        const moyaiGateway = gatewayBase.endsWith("/api/internal/gateway/v1")
+        const localHarnessAuth = req.localHarnessAuth === true
+        const moyaiGateway = !localHarnessAuth && gatewayBase.endsWith("/api/internal/gateway/v1")
         const isAntigravity = req.harness.command === "agy"
-        const taggedDirectGateway = !moyaiGateway && Boolean(req.attribution["x-litellm-tags"])
+        const taggedDirectGateway = !localHarnessAuth && !moyaiGateway && Boolean(req.attribution["x-litellm-tags"])
         const hasGitCredentials = hasGitHubCredentials(req.env)
         const prewarmEligible = canUsePrewarm(req)
         const scriptToken = req.gatewayScriptToken && gatewayBase === configuredRelay() ? req.gatewayScriptToken : undefined
         const isHermes = req.harness.command === "hermes"
-        const useGatewayRelay = isAntigravity || Boolean(scriptToken || req.gatewayModelMetadata) || taggedDirectGateway ||
-          (moyaiGateway && (!turnScoped || isHermes))
+        const useGatewayRelay = !localHarnessAuth && (isAntigravity || Boolean(scriptToken || req.gatewayModelMetadata) || taggedDirectGateway ||
+          (moyaiGateway && (!turnScoped || isHermes)))
         if (useGatewayRelay) assertHttpUrl(gatewayBase)
         const traceHeaders = (): Record<string, string> => {
           const headers = injectRunnerTraceHeaders()
@@ -2023,7 +2048,8 @@ export class AcpBridge {
         const acpTraceHeaders = traceHeaders()
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
-        const needsRelay = useGatewayRelay || (!turnScoped && upstreamMcp.length)
+        const openCodeConfigured = usesOpenCodeConfig(req.harness.command, req.env)
+        const needsRelay = useGatewayRelay || (upstreamMcp.length > 0 && (!turnScoped || openCodeConfigured))
         const leaseGit = (!turnScoped || req.harness.command === "hermes" || Boolean(req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY)) && hasGitCredentials
 
         let isOpenAiDirect = false
@@ -2042,25 +2068,25 @@ export class AcpBridge {
             : req.gatewayApiKey
 
         const environment = (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => {
-          const env = {
+          const env = withOpenCodeMcp({
             ...(useGatewayRelay
-              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!, asksPermission(req))
+              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!, asksPermission(req), this.harnesses)
               : spawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId,
-                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req))),
+                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req), localHarnessAuth, false, this.harnesses)),
             MOYAI_SESSION_ID: req.sessionId,
             ...personalEnv,
             ...(turnScoped ? { MOYAI_RUN_ID: req.runId } : {}),
             ...(turnScoped && acpTraceHeaders.traceparent ? { TRACEPARENT: acpTraceHeaders.traceparent } : {}),
             ...(turnScoped && acpTraceHeaders.tracestate ? { TRACESTATE: acpTraceHeaders.tracestate } : {}),
-          }
+          }, openCodeConfigured && relay ? relay.localMcp(upstreamMcp) : [])
           return git ? git.environment(env) : withGitHubCredentials(env, req.env, githubFiles)
         }
 
-        const directGatewayKey = useGatewayRelay ? undefined : req.gatewayApiKey
+        const directGatewayKey = useGatewayRelay || localHarnessAuth ? undefined : req.gatewayApiKey
         const fingerprint = createHmac("sha256", this.fingerprintKey).update(JSON.stringify([
           // Admin harness settings are read by the harness at startup, so a
           // changed document must invalidate a kept process.
-          req.harness, req.harnessSettings ?? null, req.modelId, req.gatewayBaseUrl, useGatewayRelay,
+          req.harness, req.harnessSettings ?? null, req.modelId, req.gatewayBaseUrl, useGatewayRelay, localHarnessAuth,
           Object.entries(turnScoped ? req.env : withoutGitHubCredentials(req.env)).sort(([left], [right]) => left.localeCompare(right)),
           // Harnesses cache MCP discovery for the lifetime of a process.
           upstreamMcp.map(server => server.name), req.gatewayMcpScope, req.slackScope, leaseGit,
@@ -2085,7 +2111,7 @@ export class AcpBridge {
           })
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
-          const relaySecrets = [relaySecret, entry.relay?.scriptKey]
+          const relaySecrets = [relaySecret, entry.relay?.scriptKey, ...addedHarnessSecrets(req.harness.id, this.harnesses)]
           for (const secret of relaySecrets) if (secret) addSecret?.(secret)
           entry.redactStderr = withRedactedSecrets(relaySecrets, () =>
             AsyncLocalStorage.bind((text: string) => redactRunnerText(text)),
@@ -2207,20 +2233,13 @@ export class AcpBridge {
           }
           const expire = () => void this.dispose(entry)
           let timedOut: "setup" | "prompt" | undefined
-          let timedOutReason: "inactivity" | "max_duration" | undefined
           let promptActive = false
-          const timeout = (
-            phase: "setup" | "prompt",
-            ms: number,
-            reason?: "inactivity" | "max_duration",
-          ) => setTimeout(() => {
+          const timeout = (phase: "setup" | "prompt", ms: number) => setTimeout(() => {
             timedOut = phase
-            timedOutReason = reason
             expire()
           }, ms)
           let requestTimer: NodeJS.Timeout | undefined = timeout("setup", entry.capabilities || entry.initialized
             ? Math.min(this.setupTimeoutMs, ACP_HEALTH_TIMEOUT_MS) : this.setupTimeoutMs)
-          let promptDurationTimer: NodeJS.Timeout | undefined
           const pausePromptTimeout = () => {
             if (!promptActive) return
             clearTimeout(requestTimer)
@@ -2229,7 +2248,7 @@ export class AcpBridge {
           const resetPromptTimeout = () => {
             if (!promptActive || !streamingPrompt || timedOut || signal.aborted || pending.size > 0) return
             if (requestTimer) requestTimer.refresh()
-            else requestTimer = timeout("prompt", this.promptTimeoutMs, "inactivity")
+            else requestTimer = timeout("prompt", this.promptTimeoutMs)
           }
           entry.handlers = withRedactedSecrets(relaySecrets, () => ({
             update: AsyncLocalStorage.bind((params: SessionNotification) => {
@@ -2409,9 +2428,11 @@ export class AcpBridge {
               }
               const isError = update.status === "failed" || (!!tool &&
                 (tool.skillsManagement || isBrowserCall(tool.name) || (!tool.shell && isMcpToolCall(update, tool.name))) &&
-                update.status === "completed" && field(field(update.rawOutput, "result"), "isError") === true)
+                update.status === "completed" && (field(field(update.rawOutput, "result"), "isError") === true ||
+                  field(update.rawOutput, "isError") === true))
               const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
                 ? claudePermissionDenial(update) : undefined
+              let validationOutput: string | undefined
               if (tool) {
                 if (tool.progressTimer) {
                   clearTimeout(tool.progressTimer)
@@ -2420,13 +2441,26 @@ export class AcpBridge {
                 activeTools.delete(callId)
                 let deferSpanEnd = false
                 if (isError) {
-                  const { reason, type, httpStatus, detail } = toolCallFailure(update, tool, denial)
+                  const { reason, type, httpStatus, detail, output, browser } = toolCallFailure(update, tool, denial)
+                  validationOutput = output
                   if (tool.failureAttributes) tool.span.setAttributes(tool.failureAttributes)
+                  // The path a failed read or search resolved, so telemetry can
+                  // link a missing file to its source (such as restore exclusions).
+                  if (tool.details?.path) tool.span.setAttribute("moyai.tool.path", tool.details.path)
                   if (type) tool.span.setAttribute("moyai.tool.error.type", type)
                   if (detail) tool.span.setAttribute("moyai.tool.error.detail", detail)
+                  if (browser) tool.span.setAttributes({
+                    "moyai.tool.error.operation": browser.operation,
+                    "moyai.tool.error.reason": browser.cause,
+                  })
                   if (httpStatus) tool.span.setAttribute("http.response.status_code", httpStatus)
-                  tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
-                  tool.span.recordException({ message: reason })
+                  if (isCancelledToolClass(type)) {
+                    // Not a tool failure, and not a success either: leave the status unset and name the outcome.
+                    tool.span.setAttribute("moyai.tool.outcome", "cancelled")
+                  } else {
+                    tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
+                    tool.span.recordException({ message: reason })
+                  }
                   if (reason === "permission denied" && req.harness.id === "claude-code" && !tool.computer) {
                     deferSpanEnd = true
                     if (pendingDenialSpans.size === MAX_ACTIVE_TOOLS) endDenialSpan(pendingDenialSpans.keys().next().value!)
@@ -2439,7 +2473,8 @@ export class AcpBridge {
                 if (!deferSpanEnd) tool.span.end()
               }
               const failureOutput = denial ?? (isError && tool && !tool.computer ? pullRequestFailureOutput(update, tool.name) : undefined)
-              const details = failureOutput && !tool?.details?.output ? { ...tool?.details, output: failureOutput } : tool?.details
+              const output = validationOutput ?? (!tool?.details?.output ? failureOutput : undefined)
+              const details = output ? { ...tool?.details, output } : tool?.details
               emit({ type: "tool_result", callId, output: "", details, isError })
             }),
             permission: AsyncLocalStorage.bind(async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
@@ -2509,8 +2544,6 @@ export class AcpBridge {
             streamingPrompt = false
             clearTimeout(requestTimer)
             requestTimer = undefined
-            clearTimeout(promptDurationTimer)
-            promptDurationTimer = undefined
             if (!isPlaceholder()) flushHeldText()
             flushThought(true)
             cancelPermissions()
@@ -2537,7 +2570,7 @@ export class AcpBridge {
                 codexCatalog: codexGatewayCatalog,
                 ...(isAntigravity && { geminiModel: req.modelId }),
                 ...(req.gatewayModelMetadata && { modelMetadata: { ...req.gatewayModelMetadata, selected: req.modelId } }),
-              } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout)
+              } : undefined, upstreamMcp, acpTraceHeaders, signal, resetPromptTimeout, undefined, req.onModelRequest)
               const refresh = req.gitHubRefresh
               const server = refresh && configuredServer()
               const refreshUrl = server && new URL("/api/internal/github/credential", server)
@@ -2577,16 +2610,21 @@ export class AcpBridge {
               // every retry carries it again, so a new native session can be published before the prompt.
               const promptHasContext = req.priorContext === "handoff"
               if (rebindingCheckout || !sessionId || !entry.capabilities) {
-                const init = rebindingCheckout ? undefined : entry.initialized ?? await this.initialize(entry, req.harness.id)
+                const init = rebindingCheckout ? undefined : entry.initialized ?? await this.initialize(entry, req.harness.id, localHarnessAuth)
                 const caps = init?.agentCapabilities ?? entry.capabilities ?? {}
                 const useCodexCatalog = codexGatewayCatalog && Boolean(caps.providers)
-                if (isCodex && caps.providers && !isOpenAiDirect) {
+                const claudeGatewayConfigured = !localHarnessAuth && isClaude && Boolean(init?.authMethods?.some(method => method.id === "gateway"))
+                if (claudeGatewayConfigured) {
+                  await withRunnerSpan("moyai.runner.acp.authenticate", { "moyai.harness_id": req.harness.id },
+                    () => configureClaudeGateway(agent, useGatewayRelay ? modelBaseUrl : anthropicBaseUrl,
+                      useGatewayRelay ? modelApiKey : anthropicApiKey))
+                } else if (!localHarnessAuth && isCodex && caps.providers && !isOpenAiDirect) {
                   await configureCodexProvider(agent, modelBaseUrl, modelApiKey, turnScoped ? acpTraceHeaders : {}, useCodexCatalog)
                 } else {
                   const auth = init?.authMethods?.find(m => isAntigravity
                     ? m.id === "gemini-api-key"
                     : ["api-key", "openai-api-key", "codex-api-key"].includes(m.id))
-                  if (auth && modelApiKey) {
+                  if (!localHarnessAuth && auth && modelApiKey) {
                     await withRunnerSpan(
                       "moyai.runner.acp.authenticate",
                       { "moyai.harness_id": req.harness.id },
@@ -2597,7 +2635,7 @@ export class AcpBridge {
                     )
                   }
                 }
-                const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
+                const mcpServers = !caps.mcpCapabilities?.http || (openCodeConfigured && entry.relay) ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
                 if (entry.piAgentDirectory) writePiMcpServers(entry.piAgentDirectory, entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp)
                 const setup = {
                   cwd, mcpServers,
@@ -2606,6 +2644,7 @@ export class AcpBridge {
                 let options: SessionConfigOption[] | null | undefined
                 let adoptedPreparedSession = false
                 let resumedSession = Boolean(sessionId)
+                let sessionCwd: string | undefined
                 const createNewSession = async () => {
                   const created = await withRunnerSpan(
                     "moyai.runner.acp.session_new",
@@ -2672,9 +2711,23 @@ export class AcpBridge {
                     }
                   } catch (resumeError) {
                     if (rebindingCheckout && attempt === 0 && !signal.aborted && !this.closed) return false
-                    if (!isNativeSessionNotFound(resumeError)) throw resumeError
-                    await createNewSession()
-                    recoveringNativeSession = !promptHasContext
+                    const directory = caps.sessionCapabilities?.resume
+                      ? refusedSessionDirectory(resumeError, workspaceRoot, cwd) : undefined
+                    if (directory) {
+                      // The working directory moved when the first checkout appeared. Keep the conversation
+                      // by resuming it where it started instead of failing every later turn.
+                      const resumed = await withRunnerSpan(
+                        "moyai.runner.acp.session_resume",
+                        { "moyai.session_id": req.sessionId, "moyai.native_session_id": sessionId },
+                        () => agent.request(methods.agent.session.resume, { ...setup, cwd: directory, sessionId: sessionId! }),
+                      )
+                      options = resumed?.configOptions
+                      sessionCwd = directory
+                    } else {
+                      if (!isNativeSessionNotFound(resumeError)) throw resumeError
+                      await createNewSession()
+                      recoveringNativeSession = !promptHasContext
+                    }
                   }
                 } else if (preparedSession && (!mcpServers.length || attachedMcp)) {
                   sessionId = preparedSession.sessionId
@@ -2684,15 +2737,20 @@ export class AcpBridge {
                   await createNewSession()
                   recoveringNativeSession = !promptHasContext && req.history.length > 0
                 }
+                // OpenCode connects the servers in its config after the session starts. Give them half the
+                // setup budget, without counting it against OpenCode itself, then go on without the slow ones.
+                if (openCodeConfigured && entry.relay) {
+                  requestTimer?.refresh()
+                  await entry.relay.mcpListed(upstreamMcp.map(server => server.name), this.setupTimeoutMs / 2, signal)
+                }
                 const model = options?.find(option => option.category === "model")
                 const hermesGatewayModel = req.harness.command === "hermes" && (moyaiGateway || taggedDirectGateway) &&
                   /^(?:anthropic\/)?claude-/.test(req.modelId) ? `custom:${req.modelId}` : undefined
                 const modelChanged = entry.prewarmModel !== undefined && entry.prewarmModel !== req.modelId
-                const retryModelSwitch = modelChanged || (req.harness.command === "hermes" && entry.prewarmModel !== undefined)
+                const retryModelSwitch = claudeGatewayConfigured || modelChanged || (req.harness.command === "hermes" && entry.prewarmModel !== undefined)
                 const modelInOptions = Boolean(
                   model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId),
                 )
-                const openCodeConfigured = usesOpenCodeConfig(req.harness.command, req.env)
                 const modelAlreadySelected =
                   !useCodexCatalog && model?.type === "select" && (hermesGatewayModel
                     ? adoptedPreparedSession && useGatewayRelay && !modelChanged &&
@@ -2700,8 +2758,8 @@ export class AcpBridge {
                     : (model.currentValue === req.modelId && !openCodeConfigured) ||
                       (req.harness.command === "opencode" && model.currentValue === openCodeModelId(req.modelId)) ||
                       (req.harness.command === "pi-acp" && model.currentValue === piModelId(req.modelId)) ||
-                      (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
-                if (!modelAlreadySelected) {
+                      (!claudeGatewayConfigured && !resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
+                if (!localHarnessAuth && !modelAlreadySelected) {
                   try {
                     await withRunnerSpan("moyai.runner.acp.set_model", { "moyai.model_id": req.modelId }, async () => {
                       if (openCodeConfigured) {
@@ -2711,7 +2769,7 @@ export class AcpBridge {
                         await agent.request(methods.agent.session.setConfigOption, {
                           sessionId: sessionId!, configId: "model", value: req.modelId,
                         })
-                      } else if (!hermesGatewayModel && model?.type === "select" && (modelInOptions || (modelChanged && req.harness.id === "claude-code"))) {
+                      } else if (!hermesGatewayModel && model?.type === "select" && (modelInOptions || ((modelChanged || claudeGatewayConfigured) && req.harness.id === "claude-code"))) {
                         await agent.request(methods.agent.session.setConfigOption, {
                           sessionId: sessionId!, configId: model.id, value: req.modelId,
                         })
@@ -2737,6 +2795,7 @@ export class AcpBridge {
                 entry.preparedSession = undefined
                 entry.sessionId = sessionId
                 entry.cwd = cwd
+                entry.sessionCwd = sessionCwd
               }
               // Claude's auto mode decides on its own: it can deny a tool, or run one without asking.
               if (req.harness.command === "claude-code-acp") {
@@ -2754,8 +2813,7 @@ export class AcpBridge {
               }
               clearTimeout(requestTimer)
               promptActive = true
-              requestTimer = timeout("prompt", this.promptTimeoutMs, "inactivity")
-              promptDurationTimer = timeout("prompt", this.maxPromptDurationMs, "max_duration")
+              requestTimer = timeout("prompt", this.promptTimeoutMs)
               signal.throwIfAborted()
               entry.connection.signal.throwIfAborted()
               if (!recoveringNativeSession && sessionId && nativeSessionId !== sessionId) {
@@ -2782,6 +2840,7 @@ export class AcpBridge {
                   "gen_ai.request.model": req.modelId,
                 },
                 async (span) => {
+                  req.onPromptStart?.()
                   promptSpan = span
                   promptContext = context.active()
                   entry.relay?.setTraceHeaders(traceHeaders())
@@ -2793,7 +2852,7 @@ export class AcpBridge {
                     req.skillServer && receivesHttpMcp(entry) ? req.skillServer.instructions : null,
                     req.additionalServers?.wait && receivesHttpMcp(entry)
                       ? backgroundWaitInstructions(req.harness.command, workspaceRoot) : null,
-                    cwd !== workspaceRoot ? [
+                    (entry.sessionCwd ?? cwd) !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
                       `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspaceRoot, ".moyai/handoff-context.md")}, ${join(workspaceRoot, ".moyai/repositories.json")}, and ${join(workspaceRoot, "repositories/<owner>/<name>")}).`,
                       "Keep the current working directory for commands within the checked-out repository.",
@@ -2858,6 +2917,9 @@ export class AcpBridge {
             } catch (error) {
               flushThought(true)
               signal.throwIfAborted()
+              if (localHarnessAuth && needsLocalSignIn(error)) {
+                throw new Error(`${req.harness.name} needs authentication. Run '${LOCAL_SIGN_IN_COMMANDS[req.harness.id]}' on this machine, or update its existing provider credentials, then retry.`)
+              }
               const gatewayError = entry.relay?.lastGatewayError()
               const stderrTail = entry.stderrTail.trim()
               if (stderrTail) {
@@ -2871,11 +2933,7 @@ export class AcpBridge {
                 // A prompt may have already executed tools, so only retry setup.
                 if (!promptSent && attempt === 0 && !this.closed) return false
                 if (timedOut) {
-                  const detail = timedOutReason === "max_duration"
-                    ? " (exceeded max duration)"
-                    : timedOutReason === "inactivity"
-                      ? " (no activity)"
-                      : ""
+                  const detail = timedOut === "prompt" ? " (no activity)" : ""
                   throw new Error(`ACP adapter '${req.harness.command}' timed out during ${timedOut}${detail}`)
                 }
                 if (gatewayError) throw formatAcpError(error, req.modelId, gatewayError)
@@ -2902,14 +2960,12 @@ export class AcpBridge {
                     signal.removeEventListener("abort", onAbort)
                     clearTimeout(requestTimer)
                     requestTimer = undefined
-                    clearTimeout(promptDurationTimer)
-                    promptDurationTimer = undefined
                     clearTimeout(cancelTimer)
                     entry.handlers = undefined
                     cancelPermissions()
                     for (const { span: toolSpan, progressTimer } of activeTools.values()) {
                       if (progressTimer) clearTimeout(progressTimer)
-                      if (timedOutReason) {
+                      if (timedOut === "prompt") {
                         toolSpan.setStatus({ code: SpanStatusCode.ERROR, message: "ACP prompt timed out with tool pending" })
                       }
                       toolSpan.end()
@@ -3063,19 +3119,4 @@ export class AcpBridge {
 
     emit({ type: "complete", text: fullText, blankFinal: Boolean(fullText) && !hasVisibleText(fullText) })
   }
-}
-
-async function isCommandAvailable(cmd: string): Promise<boolean> {
-  const invocation = harnessInvocation(cmd)
-  if (!invocation) return false
-  const pathDirs = (process.env.PATH ?? "").split(delimiter).filter(Boolean)
-  for (const dir of pathDirs) {
-    try {
-      await access(join(dir, invocation.executable), constants.X_OK)
-      return true
-    } catch {
-      // continue checking PATH
-    }
-  }
-  return false
 }

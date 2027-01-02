@@ -345,3 +345,24 @@ test("automatic and suggested models skip image, audio and realtime models", () 
   assert.equal(modelAfterHarnessChange(catalog("openai/gpt-5.4", fineTuned), "opencode", fineTuned), fineTuned)
   assert.deepEqual(suggestedModels(catalog("openai/o3"), "codex").map(({ id }) => id), ["openai/o3"])
 })
+
+
+test("mixed local model choices only offer models for the selected harness", () => {
+  const native = { id: "native-default", harnessIds: ["claude-code"] }
+  const gateway = { id: "openai/gpt-5.4", harnessIds: ["codex"] }
+  const mixed = [native, gateway]
+  assert.deepEqual(modelsForHarness(mixed, "claude-code"), [native])
+  assert.deepEqual(modelsForHarness(mixed, "codex"), [gateway])
+  assert.deepEqual(modelsForHarness(mixed, "hermes"), [])
+  assert.deepEqual(suggestedModels(mixed, "claude-code"), [native])
+  assert.equal(modelForHarness(mixed, "claude-code"), native.id)
+  assert.equal(modelAfterHarnessChange(mixed, "claude-code", gateway.id), native.id)
+  assert.equal(modelAfterHarnessChange(mixed, "codex", native.id), gateway.id)
+  assert.equal(modelAfterHarnessChange(mixed, "hermes", native.id), "")
+  assert.deepEqual(resolveDraftChoice(mixed, { harnessId: "codex", modelId: native.id }), { harnessId: "codex", modelId: gateway.id })
+  assert.deepEqual(selectDraftDefaults(mixed, { harnessId: "codex", modelId: gateway.id }, { harnessId: "claude-code", modelId: gateway.id }),
+    { harnessId: "claude-code", modelId: native.id })
+  assert.throws(() => draftSessionOptions(mixed, native.id, { harnessId: "codex", modelId: native.id },
+    { harnessId: "codex", modelId: gateway.id }, true, ""), /available model/)
+  assert.deepEqual(modelDisplay(native.id), { name: "Agent’s configured model", provider: "" })
+})

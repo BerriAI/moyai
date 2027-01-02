@@ -7,14 +7,15 @@ import type { SlackBinding, SlackToolAccess } from "./access.js"
 import { historyReadMs, pageInfo, threadMessage } from "./thread.js"
 import { result } from "./result.js"
 
-type SearchAccess = Pick<SlackToolAccess, "channel" | "fromSlack" | "origin"> & {
+type SearchAccess = Pick<SlackToolAccess, "channel" | "fromSlack" | "origin" | "readChannel"> & {
   binding: Pick<SlackBinding, "botUserId">
 }
 
 const timestamp = z.string().regex(/^\d{1,11}(?:\.\d+)?$/)
+const channelId = z.string().regex(/^[CG][A-Z0-9]+$/)
 const input = z.object({
   query: z.string().trim().min(1).describe("One keyword or exact phrase in message text or filenames, case insensitive"),
-  channel: z.string().regex(/^[CG][A-Z0-9]+$/).optional().describe("Exact channel ID from list_channels. Defaults to the invoking channel."),
+  channel: channelId.optional().describe("Exact channel ID from list_channels. Defaults to the invoking channel."),
   threadTs: z.string().regex(/^\d{1,11}\.\d+$/).optional().describe("Set to a thread root timestamp to search its replies."),
   oldest: timestamp.optional().describe("Only messages after this Slack timestamp"),
   latest: timestamp.optional().describe("Only messages before this Slack timestamp"),
@@ -60,13 +61,24 @@ async function searchPage(client: WebClient, channel: string, botUserId: string,
   return { matches, threads, ...pageInfo(page) }
 }
 
-async function search(access: SearchAccess, args: Search, signal: AbortSignal) {
-  const { threadTs, latest, oldest } = args
+// A turn started in a Slack channel searches that channel by default. A Moyai
+// chat or a Slack DM has no channel to fall back to.
+function defaultChannel(access: SearchAccess) {
   const origin = access.fromSlack ? access.origin?.channel : undefined
-  if (access.fromSlack && !origin) throw new WorkspaceError("The originating Slack conversation is unavailable.")
-  const channel = args.channel ?? (origin?.startsWith("D") ? undefined : origin)
-  if (!channel) throw new WorkspaceError("Choose a shared channel ID with list_channels.")
+  return origin?.startsWith("D") ? undefined : origin
+}
+
+async function search(access: SearchAccess, args: Search, signal: AbortSignal) {
+  const { latest, oldest } = args
+  if (access.fromSlack && !access.origin) throw new WorkspaceError("The originating Slack conversation is unavailable.")
+  const channel = args.channel ?? defaultChannel(access)
+  if (!channel) throw new WorkspaceError("This conversation has no Slack channel to default to. Pass channel with an ID from list_channels.")
   if (latest && oldest && Number(latest) <= Number(oldest)) throw new WorkspaceError("Use an earlier oldest timestamp.")
+  return access.readChannel(channel, () => scan(access, channel, args, signal))
+}
+
+async function scan(access: SearchAccess, channel: string, args: Search, signal: AbortSignal) {
+  const { threadTs } = args
   const { botUserId } = access.binding
   const threads: Thread[] = []
   const deadline = Date.now() + historyReadMs
@@ -109,9 +121,13 @@ async function search(access: SearchAccess, args: Search, signal: AbortSignal) {
 }
 
 export function registerSearch(server: McpServer, access: SearchAccess) {
+  // Without a default the schema requires the channel, so the call is not sent without one.
+  const required = channelId.describe("Exact channel ID from list_channels. Required: this conversation has no channel to default to.")
+  const shape = defaultChannel(access) ? input.shape
+    : { ...input.shape, channel: required as unknown as typeof input.shape.channel }
   server.registerTool(slackToolNames.searchMessages, {
     description: "Search Slack messages and filenames in an accessible channel or thread. Use threadTs for replies to a listed root. To continue even after an empty page, pass nextCursor as cursor or apply nextWindow’s time bounds. Respect retryAfterSeconds.",
     annotations: { readOnlyHint: true },
-    inputSchema: input.shape,
+    inputSchema: shape,
   }, (args, { signal }) => result(() => search(access, args, signal)))
 }

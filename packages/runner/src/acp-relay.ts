@@ -35,8 +35,12 @@ type ActiveTurn = {
   signal: AbortSignal
   traceHeaders: Record<string, string>
   onActivity?: () => void
+  onModelRequest?: () => (() => void) | undefined
   discoveryOnly?: boolean
   blockedMcp?: Map<string, GatewayMcpAuthFailure>
+  // Servers whose tools/list was answered or whose credential was refused, and a wake-up for whoever waits on them.
+  mcpSettled?: Set<string>
+  onMcpSettled?: () => void
   lastGatewayError?: GatewayError
   modelDenied?: GatewayError
   modelGate?: { holds: number; ready: AbortController }
@@ -171,7 +175,7 @@ class McpAuthRejected extends Error {
 }
 
 function mcpAuthFailure(endpoint: Endpoint, response: Response): GatewayMcpAuthFailure | undefined {
-  if (!endpoint.url.endsWith(gatewayMcpPath) || response.status !== 401) return
+  if (response.status !== 401 || !(endpoint.url.endsWith(gatewayMcpPath) || endpoint.url.endsWith("/api/internal/gateway/admin/mcp"))) return
   const code = response.headers.get(GATEWAY_MCP_ERROR_HEADER)
   if (code === GATEWAY_MCP_AUTH_EXPIRED.code) return GATEWAY_MCP_AUTH_EXPIRED
   if (code === GATEWAY_MCP_CREDENTIAL_REJECTED.code) return GATEWAY_MCP_CREDENTIAL_REJECTED
@@ -242,12 +246,28 @@ export class AcpRelaySession {
     signal: AbortSignal,
     onActivity?: () => void,
     discoveryOnly?: boolean,
+    onModelRequest?: () => (() => void) | undefined,
   ): void {
     const abort = new AbortController()
     this.active = {
       gateway, mcp: new Map(servers.map(server => [server.name, {
         url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
-      }])), sessions: new Map(), traceHeaders, onActivity, discoveryOnly, abort, signal: AbortSignal.any([abort.signal, signal]),
+      }])), sessions: new Map(), traceHeaders, onActivity, onModelRequest, discoveryOnly, abort, signal: AbortSignal.any([abort.signal, signal]),
+    }
+  }
+
+  // Waits until the harness has listed the tools of every named server this turn, or the
+  // server's credential was refused, for at most ms. A harness that connects its servers after
+  // the session starts would otherwise take the first prompt before their tools exist.
+  async mcpListed(names: string[], ms: number, signal: AbortSignal): Promise<void> {
+    const turn = this.active
+    if (!turn) return
+    const stop = AbortSignal.any([AbortSignal.timeout(Math.ceil(ms)), signal, turn.signal])
+    while (!stop.aborted && names.some(name => !turn.mcpSettled?.has(name))) {
+      await new Promise<void>(resolve => {
+        turn.onMcpSettled = resolve
+        stop.addEventListener("abort", () => resolve(), { once: true })
+      })
     }
   }
 
@@ -404,8 +424,13 @@ export class AcpRelaySession {
     let rpcId: unknown
     let artifact = false
     let shareArtifact = false
+    const settleMcp = () => {
+      (turn.mcpSettled ??= new Set()).add(name)
+      turn.onMcpSettled?.()
+    }
     const blockMcp = (failure: GatewayMcpAuthFailure) => {
       (turn.blockedMcp ??= new Map()).set(name, failure)
+      settleMcp()
       sendMcpAuthFailure(reply, failure, rpc, rpcId, artifact, shareArtifact)
     }
     if (name) {
@@ -483,6 +508,12 @@ export class AcpRelaySession {
     const upstream = geminiModel
       ? endpoint.url.replace(/\/v1\/?$/, "") + `/v1beta/models/${encodeURIComponent(geminiModel)}:streamGenerateContent?alt=sse`
       : model ? endpoint.url + "/" + model : endpoint.url
+    const finishModelRequest = model && method === "POST" && model !== "messages/count_tokens"
+      ? turn.onModelRequest?.() : undefined
+    if (finishModelRequest) {
+      reply.once("finish", finishModelRequest)
+      reply.once("close", finishModelRequest)
+    }
     const response = await fetch(upstream, {
       method, headers, signal, redirect: "error",
       ...(name === "wait" && rpc === "tools/call" ? { dispatcher: waitDispatcher } : {}),
@@ -503,6 +534,9 @@ export class AcpRelaySession {
         return
       }
     }
+    // Other requests can fail while a server is still connecting: a GET for its event stream
+    // is often refused, and a harness retries a failed initialize.
+    if (name && rpc === "tools/list") reply.once("close", settleMcp)
     const failure = name ? mcpAuthFailure(endpoint, response) : undefined
     if (failure) {
       await response.body?.cancel()
@@ -512,9 +546,13 @@ export class AcpRelaySession {
     const mcpSessionLost = response.status === 404 && headers.has("mcp-session-id")
     if (artifact && !mcpSessionLost && response.status >= 400 && (typeof rpcId === "string" || typeof rpcId === "number")) {
       await response.body?.cancel()
+      // Nothing retries a tool call, and a publish that timed out upstream may still have stored the artifact.
+      const unknownPublish = response.status >= 500 && !shareArtifact
+        ? " The publish may or may not have completed, and it was not retried. Check your artifacts with litellm_find_artifacts before publishing again, so you do not create a duplicate."
+        : ""
       reply.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify({
         jsonrpc: "2.0", id: rpcId, result: failedTool(artifactHttpErrorClass(response.status),
-          `LiteLLM could not complete this MCP request (HTTP ${response.status}).`),
+          `LiteLLM could not complete this MCP request (HTTP ${response.status}).${unknownPublish}`),
       }))
       return
     }

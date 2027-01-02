@@ -14,6 +14,8 @@ export type SlackCommand =
   | { action: "goal"; op: "status" | "pause" | "resume" | "cancel" }
   | { action: "profile"; op: "list" } | { action: "profile"; op: "apply" | "save" | "delete"; name: string }
   | { action: "pin"; pinned: boolean }
+  /** `button` marks a press of Slack's own stop button instead of a typed command. */
+  | { action: "stop"; button?: true }
   | { action: "sleep" }
   | { action: "help" }
 
@@ -66,7 +68,7 @@ export function slackMessageId(channel: string, ts: string, managedBotId?: strin
 
 export function slackRequestEvent(request: SlackRequest): SlackEventTelemetry {
   return { ...request.telemetry, installation: request.installation, channel: request.channel, ts: request.ts,
-    eventType: request.isMention ? "app_mention" : "message" }
+    eventType: request.telemetry?.eventType ?? (request.isMention ? "app_mention" : "message") }
 }
 
 async function managedWithdrawal(store: Store, request: SlackRequest): Promise<boolean> {

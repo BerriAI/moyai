@@ -78,6 +78,9 @@ describe("OpenSandbox ready timeout configuration", () => {
       MOYAI_S3_BUCKET: "moyai-test-checkpoints",
       MOYAI_S3_REGION: "us-west-2",
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector.example.internal:4318",
+      MOYAI_VOICE_MODEL: "openai/tts-1-hd",
+      MOYAI_VOICE: " sage ",
+      MOYAI_VOICE_STYLE: " ",
     })
     const provider = new OpenSandboxProvider(config)
     await provider.allocate("sess-1", DEFAULT_BLUEPRINTS[0])
@@ -97,6 +100,9 @@ describe("OpenSandbox ready timeout configuration", () => {
     assert.equal(Object.values(capturedCreateOptions!.env!).includes(privateKey), false)
     assert.equal(capturedCreateOptions?.env?.OTEL_EXPORTER_OTLP_ENDPOINT, config.otelEndpoint)
     assert.equal(capturedCreateOptions?.env?.OTEL_METRICS_EXPORTER, "none")
+    assert.equal(capturedCreateOptions?.env?.MOYAI_VOICE_MODEL, "openai/tts-1-hd")
+    assert.equal(capturedCreateOptions?.env?.MOYAI_VOICE, "sage")
+    assert.equal("MOYAI_VOICE_STYLE" in capturedCreateOptions!.env!, false, "an unset voice setting keeps the runner default")
 
   })
 
@@ -654,11 +660,16 @@ describe("OpenSandbox warm capacity", () => {
     t.mock.method(Sandbox, "create", async () => {
       throw new SandboxApiException({ statusCode: 403, message: "exceeded quota: devin" })
     })
+    // The refill reports the rejection only after it has looked for a sandbox
+    // the failed create may have left behind. Answer that lookup here so the
+    // test does not wait on a DNS query for the control plane host.
+    const lookup = t.mock.method(SandboxManager.prototype, "listSandboxInfos", async () => ({ items: [] }))
     provider.warmup(DEFAULT_BLUEPRINTS[0])
     const stop = Date.now() + 1000
     while (!(await provider.status()).warmRefillError && Date.now() < stop) await delay(5)
     assert.equal((await provider.status()).warmRefillError, "quota_rejected")
     assert.equal((await provider.status()).warmAvailable, 0)
+    assert.ok(lookup.mock.callCount() > 0)
   })
 
   it("reports the runner health deadline as a readiness timeout", async t => {

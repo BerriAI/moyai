@@ -183,3 +183,13 @@ test("pin commands take either prefix, and a sentence after them stays a prompt"
     assert.equal(parseSlackCommand(`<@U1> /${keyword} the lodash version`, bot), undefined)
   }
 })
+
+test("stop takes either prefix, and a sentence after it stays a prompt", () => {
+  for (const text of ["!stop", "/stop", "<@U1> !stop", "<@U1> /stop", "<@U1> !STOP"]) {
+    assert.deepEqual(parseSlackCommand(text, bot), { action: "stop" }, text)
+  }
+  for (const text of ["stop", "<@U1> stop", "<@U1> /stop the staging server", "<@U2> !stop"]) {
+    assert.equal(parseSlackCommand(text, bot), undefined, text)
+  }
+  assert.match(slackCommandHelp, /`!stop`/)
+})

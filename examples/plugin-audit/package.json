@@ -1,0 +1,14 @@
+{
+  "name": "moyai-plugin-audit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sample Moyai plugin: an audit row after each turn and a bash policy before each tool call.",
+  "type": "module",
+  "main": "./index.mjs",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@moyai/core": "*"
+  }
+}

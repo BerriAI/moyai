@@ -137,10 +137,10 @@ Because Moyai checkpoints `/workspace` (not the root filesystem `/usr`), package
 
 ```bash
 # List available sandbox plugins
-curl -s http://localhost:4000/api/sandboxes
+curl -s http://localhost:8787/api/sandboxes
 
 # Install a plugin from a Git repository (admin only)
-curl -s -X POST http://localhost:4000/api/admin/sandboxes/install \
+curl -s -X POST http://localhost:8787/api/admin/sandboxes/install \
   -H "content-type: application/json" \
   -d '{
     "repoUrl": "https://github.com/your-org/moyai-sandbox-java",
@@ -148,13 +148,13 @@ curl -s -X POST http://localhost:4000/api/admin/sandboxes/install \
   }'
 
 # Sync latest sandbox.yaml from Git (admin only)
-curl -s -X POST http://localhost:4000/api/admin/sandboxes/custom-java-dev/sync
+curl -s -X POST http://localhost:8787/api/admin/sandboxes/custom-java-dev/sync
 
 # Dry-run test the plugin (allocates, checks readiness, releases)
-curl -s -X POST http://localhost:4000/api/admin/sandboxes/custom-java-dev/test
+curl -s -X POST http://localhost:8787/api/admin/sandboxes/custom-java-dev/test
 
 # Assign the plugin to a bot
-curl -s -X POST http://localhost:4000/api/bots \
+curl -s -X POST http://localhost:8787/api/bots \
   -H "content-type: application/json" \
   -d '{
     "name": "Java Backend Bot",

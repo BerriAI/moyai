@@ -44,7 +44,14 @@
 }
 .stream-status button:hover { background: var(--ui-secondary); }
 .header-controls { gap: 4px; flex-wrap: wrap; }
-.workspace { display: grid; flex: 1; min-height: 0; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.workspace { display: grid; flex: 1; min-height: 0; grid-template: minmax(0, 1fr) / minmax(0, 1fr); --chat-covered: flex; }
+/* On a narrow screen a panel takes the chat's cell. The covered chat keeps its layout and scroll position without
+   being drawn, so closing the panel shows the transcript again without building it. A chat that is not drawn still
+   stacks above its neighbors, so the panel that covers it sets a z-index. */
+.workspace > .chat { grid-area: 1 / 1; }
+@supports not (content-visibility: hidden) {
+  .workspace { --chat-covered: none; }
+}
 .workspace.computer-expanded .chat { display: none; }
 .chat { container: chat / inline-size; }
 .transcript-wrap { flex: 1; min-height: 0; position: relative; }
@@ -58,6 +65,13 @@
 }
 .jump-to-latest:hover { background: var(--ui-secondary); }
 .message { font-size: 14px; line-height: 1.65; min-width: 0; }
+.message-time { font-size: 12px; line-height: 15px; color: var(--ui-muted); white-space: nowrap; opacity: 0; }
+.message:is(:hover, :focus-within) .message-time { opacity: 1; }
+/* A prompt has no footer, so its time sits in the gap below. */
+.shared-message { position: relative; }
+.message > .message-time { position: absolute; inset-block-start: calc(100% + 1px); pointer-events: none; }
+.user-message > .message-time { inset-inline-end: 4px; }
+.shared-message > .message-time { inset-inline-start: 0; }
 .slack-message > a { display: flex; align-items: center; gap: 6px; width: fit-content; margin-bottom: 3px; font-size: 12px; color: var(--ui-muted); }
 .slack-message > a:hover { color: var(--ui-accent); }
 .slack-message > a strong { font-weight: 550; }
@@ -68,6 +82,13 @@
   position: absolute; left: calc(-1 * var(--speaker-gutter)); top: 0; display: grid; place-items: center; flex: none;
   width: 28px; height: 28px; border-radius: 50%; object-fit: cover; color: var(--ui-muted); background: var(--ui-secondary);
 }
+/* Bot chats: every message from the bot carries its portrait, name and time, and days are labeled. */
+.bot-transcript { --speaker-gutter: 40px; padding-left: var(--speaker-gutter); }
+.message-heading { position: relative; display: flex; align-items: center; gap: 8px; min-height: 28px; margin-bottom: -14px; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.message-heading .bot-avatar { position: absolute; left: calc(-1 * var(--speaker-gutter)); width: 28px; height: 28px; }
+.message-heading strong { min-width: 0; font-size: 14px; font-weight: 550; color: var(--ui-foreground); }
+.message-heading > span:last-child { flex: none; }
+.message-day { align-self: center; margin-block: 6px -4px; font-size: 12px; font-weight: 500; line-height: 16px; color: var(--ui-muted); }
 .moyai-byline .speaker-avatar { border-radius: 8px; }
 .moyai-byline strong, .slack-message:not(.user-message) > a strong { font-size: 14px; font-weight: 550; color: var(--ui-foreground); }
 .moyai-byline, .slack-message:not(.user-message) > a { display: flex; align-items: center; position: relative; min-height: 28px; }
@@ -109,13 +130,16 @@ button.task-notice:hover { color: var(--ui-foreground); }
   margin: 6px 0 0 -8px; color: var(--ui-muted); font-size: 13px; border-radius: 7px;
 }
 .copy-response:hover { background: var(--ui-secondary); color: var(--ui-foreground); }
+.assistant-message > small, .response-reasoning { display: block; }
+.response-actions { display: flex; align-items: center; gap: 4px; margin: 4px 0 -6px -8px; }
+.response-actions > .copy-response { margin: 0; justify-content: center; }
+/* Only the latest answer keeps its actions in view. Earlier ones hold the space and show them on hover. */
 @media (hover: hover) {
-  .assistant-message:not(:hover) > .copy-response:not(:focus-visible) { opacity: 0; }
+  .response-actions { transition: opacity 120ms ease; }
+  .assistant-message:has(~ .assistant-message > .response-actions):not(:hover, :focus-within) > .response-actions { opacity: 0; }
+  /* That space already parts the message from the next heading. */
+  .assistant-message:has(~ .assistant-message > .response-actions) + :is(.message-heading, .message-day) { margin-top: -10px; }
 }
-
-.assistant-message { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
-.assistant-message > small, .response-reasoning { grid-column: 1 / -1; }
-.assistant-message > .copy-response { margin: -3px 0 -3px 4px; justify-content: center; }
 .response-reasoning { font-size: 12px; color: var(--ui-muted); }
 .session-activity, .working { min-width: 0; color: var(--ui-muted); font-size: 13px; line-height: 1.55; }
 .transcript-body > .session-activity { margin-block: -5px; }
@@ -195,6 +219,13 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .session-media-panel dialog img { max-height: 78dvh; max-width: 92vw; }
 .session-media-preview-bar { display: flex; align-items: center; gap: 4px; padding: 10px 12px; }
 .session-media-preview-bar > span { margin-right: auto; font-weight: 500; overflow-wrap: anywhere; }
+
+/* A third-party plugin's panel. The frame is the plugin's; everything around it is Moyai's. */
+.plugin-panel-toolbar { gap: var(--ui-space-4); padding-left: var(--ui-space-5); border-bottom: 1px solid var(--ui-border); }
+.plugin-panel-title { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: var(--ui-weight-medium); }
+.plugin-panel-sandboxed { display: inline-flex; align-items: center; gap: var(--ui-space-2); margin-right: auto; font-size: var(--ui-text-xs); color: var(--ui-muted); white-space: nowrap; }
+.plugin-frame { flex: 1; min-height: 0; width: 100%; border: 0; }
+.plugin-panel-state { margin: 0; padding: var(--ui-space-7); color: var(--ui-muted); }
 .approval-request {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px 12px 10px 14px;
   border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-background); outline: 0;
@@ -291,7 +322,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .composer-stop:disabled { opacity: .5; }
 .composer-send:enabled:hover { opacity: .86; }
 .composer-stop:enabled:hover { background: var(--ui-hover); }
-.composer-send:enabled:active, .composer-stop:enabled:active { transform: scale(.93); }
+:is(.composer-send, .composer-stop):enabled:is(:active, [data-pressed]) { transform: scale(.93); }
 .prompt-anchor { position: absolute; inset: 0 var(--inset); pointer-events: none; }
 .prompt-menu { width: min(480px, var(--radix-popover-trigger-width)); }
 .prompt-menu p { padding: 8px 10px; color: var(--ui-muted); font-size: 13px; }
@@ -300,8 +331,12 @@ button.task-notice:hover { color: var(--ui-foreground); }
 .prompt-menu button span { display: flex; gap: 12px; align-items: baseline; flex: 1; min-width: 0; }
 .prompt-menu strong, .prompt-menu small { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .prompt-menu strong { flex: none; max-width: 75%; color: var(--ui-foreground); }
+.prompt-connect-blocked { margin: 6px 6px 0; color: var(--ui-muted); font-size: 13px; }
+.prompt-connect-blocked a { color: var(--ui-accent); font-weight: 500; }
+.prompt-menu-connect { flex: none; font-style: normal; font-size: 12.5px; font-weight: 500; color: var(--ui-accent); }
 @container composer (max-width: 560px) {
-  .composer-tools span { display: none; }
+  /* The labels come back below when the selects wrap onto a row of their own. */
+  .composer-tools span { display: var(--composer-tool-label, none); }
   .composer-tools button { min-width: 36px; justify-content: center; }
   .composer-selects, .composer-actions, .composer-tools { gap: 0; }
   .composer-send, .composer-stop { margin-left: 4px; }
@@ -311,7 +346,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
   .composer-selects { order: -1; width: 100%; justify-content: flex-start; }
   .composer-selects .search-select { max-width: 60%; }
   .composer-selects .setup-trigger { max-width: 100%; }
-  .composer-actions:has(.composer-selects) .composer-tools span { display: inline; }
+  .composer-actions:has(.composer-selects) { --composer-tool-label: inline; }
 }
 @container chat (max-width: 560px) {
   .transcript { padding-inline: 18px; }
@@ -325,9 +360,10 @@ button.task-notice:hover { color: var(--ui-foreground); }
 }
 @media (max-width: 720px) {
   .topbar { padding: 4px 16px; }
-  .header-controls:has([aria-expanded]) .pause-label { position: absolute; clip-path: inset(50%); }
   .header-controls > button { padding-inline: 8px; }
   .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary, .turn-work > summary, .tool-file { min-height: 44px; min-width: 44px; }
+  /* Keep the icon in line with the text inside its larger target. */
+  .response-actions { margin-left: -14px; }
   .prompt-menu button span { display: grid; gap: 2px; }
   .prompt-menu strong { max-width: 100%; }
 }
@@ -336,7 +372,7 @@ button.task-notice:hover { color: var(--ui-foreground); }
    the space the composer leaves, so Send stays on screen in short windows. */
 .chat .composer-wrap:has(> .session-goal) { display: flex; flex-direction: column; min-height: 0; }
 /* The transcript never gets shorter than its own padding, which would otherwise cover the bar and take its clicks. */
-.chat:has(.session-goal) > .transcript-wrap { min-height: 36px; }
+.chat > .transcript-wrap:has(~ * > .session-goal) { min-height: 36px; }
 .composer-wrap > :not(.session-goal), .goal-bar, .goal-error { flex: none; }
 .session-goal {
   display: flex; flex-direction: column; margin-inline: 12px; min-width: 0; min-height: 0;
@@ -382,10 +418,35 @@ li[data-status=failed] .goal-mark { color: var(--ui-danger); }
   .goal-toggle, .goal-criteria summary { min-height: 44px; }
 }
 
-.dot-guide {
-  margin: 0 20px 12px; padding: 10px 14px; border-radius: 12px;
-  background: var(--ui-subtle); font-size: 13px; line-height: 1.5;
-  max-height: 35%; overflow: auto; flex: none;
+.home { position: relative; }
+.incognito-controls { position: absolute; top: 12px; right: 16px; display: flex; align-items: center; gap: 4px; color: var(--ui-muted); }
+.incognito-controls button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 36px; border-radius: var(--ui-radius); color: inherit; font-size: 14px; }
+.incognito-controls button:is(:hover, [data-state="open"]) { background: var(--ui-hover); color: var(--ui-foreground); }
+.incognito-mode { padding: 0 10px; }
+.incognito-toggle { width: 36px; }
+.incognito-toggle[aria-pressed="true"] { color: var(--ui-foreground); }
+.incognito-menu { width: min(340px, calc(100vw - 16px)); }
+.incognito-menu [role=menuitemradio] > span:first-child { display: grid; gap: 2px; }
+.incognito-menu small { color: var(--ui-muted); font-size: 12px; line-height: 16px; }
+.incognito-intro { align-self: end; margin-bottom: 24px; text-align: center; }
+.home .incognito-intro h1 { margin-bottom: 12px; }
+.incognito-intro p { max-width: 460px; margin: 0 auto; color: var(--ui-muted); font-size: 14px; line-height: 1.5; text-wrap: balance; }
+.incognito-footnote { margin: 24px 0 0; color: var(--ui-muted); font-size: 12px; text-align: center; }
+@media (pointer: coarse), (max-width: 720px) {
+  .incognito-controls { top: 4px; right: 8px; }
+  .incognito-controls button { height: 44px; }
+  .incognito-toggle { width: 44px; }
 }
-.dot-guide summary { cursor: pointer; font-weight: 500; }
-.dot-guide p { margin: 6px 0 0; color: var(--ui-muted); }
+.session-incognito { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--ui-muted); font-size: 13px; }
+/* Next steps the agent suggested. The text sends one in this session; the icon starts it as a new session. */
+.next-steps { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; color: var(--ui-muted); font-size: 12px; animation: appear 240ms ease-out; }
+.next-step { display: inline-flex; align-items: stretch; max-width: 100%; border: 1px solid var(--ui-border); border-radius: 999px; background: var(--ui-background); color: var(--ui-foreground); font-size: 13px; overflow: hidden; }
+.next-step button { padding: 5px 11px; text-align: left; }
+.next-step button + button { display: grid; place-items: center; flex: none; padding: 0 10px 0 8px; border-left: 1px solid var(--ui-border); color: var(--ui-muted); }
+.next-step button:enabled:hover { background: var(--ui-hover); color: var(--ui-accent); }
+.next-step[data-started] { gap: 6px; padding: 5px 11px; color: var(--ui-muted); }
+.next-step[data-started] em { font-style: normal; color: var(--ui-success); }
+@media (pointer: coarse), (max-width: 720px) {
+  .next-step button { min-height: 44px; }
+  .next-step button + button { min-width: 44px; }
+}

@@ -7,8 +7,8 @@ import { z } from "zod"
 import { mcpActions, mcpOperation, safeManagementErrorDetail, skillActions, skillOperation, type GatewayRole } from "@moyai/shared"
 import { setHttpErrorDetail } from "../telemetry.js"
 import { connectorStartPath } from "./connector-oauth.js"
-import { readGatewayErrorText } from "./errors.js"
-import { mcpRequest, mcpResult } from "./mcp-management.js"
+import { readGatewayErrorText } from "@moyai/core"
+import { duplicateConnector, mcpRequest, mcpResult } from "./mcp-management.js"
 import { skillRequest } from "./skill-management.js"
 import type { ManagementRequest } from "./management-request.js"
 
@@ -17,6 +17,7 @@ const profile = z.object({
   user_info: z.object({ user_role: z.string(), user_id: z.string().min(1) }),
 })
 const gatewayError = z.object({ detail: z.unknown() })
+const nestedReason = z.object({ error: z.string() })
 const MAX_SKILL_RETRIES = 2
 const SKILL_BACKOFF_BUDGET_MS = 5000
 
@@ -28,10 +29,11 @@ function skillBackoff(response: Response, attempt: number) {
   return Math.max(250 * 2 ** attempt, retryAfterMs || 0) + Math.random() * 100
 }
 
-function managementErrorDetail(body: string) {
+function gatewayReason(status: number, body: string): unknown {
   try {
-    const parsed = gatewayError.safeParse(JSON.parse(body))
-    return parsed.success ? safeManagementErrorDetail(parsed.data.detail) : undefined
+    const detail = gatewayError.safeParse(JSON.parse(body)).data?.detail
+    // MCP routes nest their reason. Past a 400 it can hold a raw exception.
+    return status === 400 ? nestedReason.safeParse(detail).data?.error ?? detail : detail
   } catch {
     return undefined
   }
@@ -84,6 +86,8 @@ export async function gatewayPermissions(send: Send, mcp: Omit<McpContext, "tool
   if (access) return {
     skills: skillActions(access),
     mcp: mcp.enabled ? mcpActions(access, team, role === "proxy_admin_viewer") : [],
+    // Adding providers and models changes the gateway for everyone, so only its admins may.
+    models: access === "admin",
   }
 }
 
@@ -164,8 +168,11 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
       response = await sendAction()
     }
     if (!response.ok) {
-      const detail = managementErrorDetail(await readGatewayErrorText(response.body))
+      const reason = gatewayReason(response.status, await readGatewayErrorText(response.body))
+      const detail = (group === "mcp" && response.status === 400 && duplicateConnector(operation, reason)) || safeManagementErrorDetail(reason)
       if (detail) setHttpErrorDetail(reply, detail)
+      const retryAfter = response.headers.get("retry-after")
+      if (response.status === 429 && retryAfter) reply.header("retry-after", retryAfter)
       return reply.code(response.status >= 400 ? response.status : 502).send({ error: "Gateway rejected the action.", detail })
     }
     if (file && response.body) {

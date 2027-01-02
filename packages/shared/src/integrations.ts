@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { ReasoningEffortSchema } from "./model-policy.js"
 import type { ArtifactPublication, PreviewPublication } from "./publications.js"
 import type { Approval, RunStatus, Session, SessionPullRequestSummary } from "./sessions.js"
 
@@ -97,9 +98,17 @@ export const botAvatarPresets = [
 
 export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
-// Team and organization shares are chat-only. Public also lets members edit general settings.
-export const BotVisibility = z.enum(["private", "team", "organization", "public"])
-export type BotChatAccessChange = { addEmail: string } | { removeUserId: string }
+// Groups means the gateway teams or the organization named on the bot. The other
+// shared values predate it: the owner's Moyai team, and everyone in the workspace.
+// Groups edit and public also let those people edit general settings and pause scheduled runs.
+export const BotVisibility = z.enum(["private", "groups", "groups_edit", "team", "organization", "public"])
+export type BotChatAccessChange = { addEmail: string } | { removeUserId: string } | { removeEveryone: true }
+/** Someone a bot can be shared with. */
+export interface WorkspacePerson { name: string; email: string }
+/** The gateway teams and organizations a person belongs to, which are what they can share with. */
+export interface SharingGroups { teams: { id: string; name: string }[]; organizations: { id: string; name: string }[] }
+export const SharedTeamIds = z.array(z.string().min(1).max(255)).max(200)
+export const SharedOrganizationId = z.string().min(1).max(255).nullable()
 
 // Each ID must be one value in the gateway's comma-separated x-mcp-servers header.
 export function isMcpHeaderId(id: string) {
@@ -124,7 +133,7 @@ export const BotMcpAccessSchema = z.union([
 ])
 export type BotMcpAccess = z.infer<typeof BotMcpAccessSchema>
 
-// What members of a public bot may edit.
+// What the people a bot is shared with for editing may change.
 const generalSettings = {
   name: z.string().trim().min(1, "Enter a bot name."),
   description: z.string().default(""),
@@ -141,11 +150,16 @@ export const BotSchema = z.object({
   ...generalSettings,
   ownerId: z.string(),
   visibility: BotVisibility.optional(),
+  // Who a groups bot is shared with: these teams, or everyone in one organization.
+  sharedTeamIds: SharedTeamIds.optional(),
+  sharedOrganizationId: SharedOrganizationId.optional(),
   chatGuests: z.array(z.object({ userId: z.string(), email: z.string() })).optional(),
-  // The general settings as members of a public bot last saved them, with their
+  // The general settings as members of an editable bot last saved them, with their
   // own version. A member's save never changes the bot's own fields, so nothing
   // that runs as the owner reads a member's text or loses to a member's save.
   workspaceEdit: z.object({ ...generalSettings, updatedAt: z.string() }).nullish(),
+  // Only the owner can use it, and every session it starts is incognito.
+  incognito: z.boolean().optional(),
   mcpAccess: BotMcpAccessSchema.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
@@ -154,19 +168,27 @@ export const BotSchema = z.object({
   // Who GitHub sees when this bot's automation runs call GitHub tools: the
   // bot owner's linked account, or the Moyai GitHub App.
   githubIdentity: BotGitHubIdentity.optional(),
+  // Holds back recurring runs until the owner or an editor resumes them. Chats, events and one-time timers still work.
+  schedulePaused: z.boolean().optional(),
   enabled: z.boolean().default(true),
   createdAt: z.string(),
   updatedAt: z.string(),
 })
 export type Bot = z.infer<typeof BotSchema>
 
+/** Whether the people this bot is shared with may edit it, not only chat with it. */
+export function membersEditBot(bot: Pick<Bot, "visibility">) {
+  return bot.visibility === "public" || bot.visibility === "groups_edit"
+}
+
+/** For someone who can already use the bot. The server checks that first. */
 export function canEditBot(bot: Bot, userId: string) {
-  return bot.ownerId === userId || (bot.enabled && bot.visibility === "public")
+  return bot.ownerId === userId || (bot.enabled && membersEditBot(bot))
 }
 
 /** The bot as everyone except its owner sees and runs it. */
 export function sharedBot(bot: Bot): Bot {
-  return bot.visibility === "public" && bot.workspaceEdit ? { ...bot, ...bot.workspaceEdit } : bot
+  return membersEditBot(bot) && bot.workspaceEdit ? { ...bot, ...bot.workspaceEdit } : bot
 }
 
 export function botAvatarPreset(icon: Bot["avatarIcon"]): BotAvatarPreset {
@@ -186,6 +208,8 @@ export const AutomationRunStatusSchema = z.enum([
   "failed",
   "auth_required",
   "skipped_concurrency",
+  "condition_not_met",
+  "waiting_on_owner",
 ])
 export type AutomationRunStatus = z.infer<typeof AutomationRunStatusSchema>
 
@@ -215,10 +239,28 @@ export interface BotActivity {
   pendingApprovals: Array<Pick<Approval, "id" | "sessionId" | "summary" | "createdAt"> & { sessionTitle: string }>
 }
 
+export const AutomationVisibility = z.enum(["private", "team", "organization"])
+export type AutomationVisibility = z.infer<typeof AutomationVisibility>
+
 export const AutomationSchema = z.object({
   id: z.string(),
   name: z.string(),
+  // Whose access runs use. On a shared automation this moves to whoever last
+  // changed what a run does, so nobody's text ever runs with someone else's access.
   ownerId: z.string(),
+  // Who else can see, edit, pause and run it.
+  visibility: AutomationVisibility.default("private"),
+  // The gateway teams, or the one organization, it is shared with. Kept here so it
+  // stays with them when people move. Once private, they only decide whether sharedBy
+  // still has a say.
+  teamIds: SharedTeamIds.default([]),
+  organizationId: SharedOrganizationId.default(null),
+  // Who last chose that audience. They keep control of sharing and removal after ownerId moves, while
+  // they are in one of those groups.
+  sharedBy: z.string().nullable().default(null),
+  // Who last changed what a run does, when that is not the person it runs as. Only
+  // a bot set up to be lent allows it. Cleared once that person saves the version they see.
+  editedBy: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
   triggerType: z.enum(["cron", "webhook"]),
   cronExpression: z.string().nullable().default(null),
@@ -227,7 +269,15 @@ export const AutomationSchema = z.object({
   triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
   webhookToken: z.string().nullable().default(null),
   prompt: z.string(),
+  // Runs in the session sandbox before the harness starts. Exit 0 continues
+  // the run; any other exit skips it without an LLM call.
+  conditionScript: z.string().max(8192).nullable().default(null),
+  // The harness and model apply to runs without a bot. A bot brings its own.
   harnessId: z.string().default("claude-code"),
+  /** Null follows the workspace default model, read when each run starts. */
+  modelId: z.string().trim().min(1).max(512).nullable().default(null),
+  /** Null follows the model's default effort. */
+  reasoningEffort: ReasoningEffortSchema.nullable().default(null),
   blueprintId: z.string().default("portable-default"),
   maxConcurrency: z.number().int().min(1).default(1),
   enabled: z.boolean().default(true),
@@ -240,6 +290,21 @@ export const AutomationSchema = z.object({
   updatedAt: z.string(),
 })
 export type Automation = z.infer<typeof AutomationSchema>
+
+/** Who may change an automation's sharing or remove it. */
+export function managesAutomation(auto: Pick<Automation, "ownerId" | "sharedBy">, userId: string) {
+  return auto.ownerId === userId || auto.sharedBy === userId
+}
+
+/** What an automation's runs can reach through its bot, for the people deciding who may edit it. */
+export interface BotReach {
+  /** Whether others may change what a run does while it keeps using the bot. The rest is only sent to them when they may. */
+  lends: boolean
+  /** Connector tools, by name, through the bot owner's sign-in. */
+  tools?: "all" | string[]
+  secrets?: boolean
+  github?: BotGitHubIdentity
+}
 
 export const LiveSessionWakeSchema = z.object({
   id: z.string(),
@@ -270,6 +335,8 @@ export interface TeamsStatus {
   deployment: boolean
   /** The Azure Bot's messaging endpoint. */
   endpoint: string
+  /** Opens Moyai in Teams, where people without the app can add it. Unset while no bot is connected. */
+  openUrl?: string
   /** "Add to Microsoft Teams" can set the bot up from a Microsoft sign-in. False when this server can't offer it. */
   oneClick?: boolean
 }
@@ -292,3 +359,12 @@ export type TeamsSetupView = { id: string } & (
   | { state: "done"; status: TeamsStatus; teamsUrl: string | null }
   | { state: "failed"; error: string }
 )
+
+/** Public catalog fields only. Never expose the gateway's upstream configuration. */
+export interface GatewayAgent {
+  botId?: string
+  id: string
+  name: string
+  description: string
+  skills: string[]
+}

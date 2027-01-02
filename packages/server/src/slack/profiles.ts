@@ -187,7 +187,7 @@ export function profileListReply(
   return { text, blocks }
 }
 
-/** The agent control: a dropdown of agents; Save switches the thread to a linked session. */
+/** Save applies the selected harness to the conversation. */
 export function agentPickerReply(
   text: string,
   threadTs: string,
@@ -197,7 +197,7 @@ export function agentPickerReply(
 ): WorkspaceReply {
   if (!harnesses.length) return { text }
   const active = harnesses.find(agent => agent.id === current.harnessId)
-  const hint = "Search for a harness, then tap Save to continue in a linked session."
+  const hint = "Search for a harness, then tap Save to switch."
   return { text, blocks: [
     nowRunning(current, harnessName),
     ...picker(pickAgentBlock, threadTs, active && option(active.id, active.name), hint, { options: agentOptions(harnesses, "").options }),

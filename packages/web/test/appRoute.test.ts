@@ -9,28 +9,28 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   const routes: Array<[string, AppRoute]> = [
     ["/", { tab: "sessions", sessionId: null }],
     ["/sessions/sess.1%2Fwith%20space", { tab: "sessions", sessionId: "sess.1/with space" }],
-    ["/board", { tab: "board", scope: { kind: "all" }, layout: "board", q: "", harnessId: null }],
-    ["/board?layout=list", { tab: "board", scope: { kind: "all" }, layout: "list", q: "", harnessId: null }],
-    ["/board?layout=list&q=fix+%26+ship&harness=claude-code", {
-      tab: "board", scope: { kind: "all" }, layout: "list", q: "fix & ship", harnessId: "claude-code",
+    ["/board", { tab: "board", scope: { kind: "all" }, q: "", harnessId: null }],
+    ["/board?q=fix+%26+ship&harness=claude-code", {
+      tab: "board", scope: { kind: "all" }, q: "fix & ship", harnessId: "claude-code",
     }],
-    ["/board?view=unassigned", { tab: "board", scope: { kind: "unassigned" }, layout: "board", q: "", harnessId: null }],
-    ["/board?project=folder%2F1&layout=list", { tab: "board", scope: { kind: "project", folderId: "folder/1" }, layout: "list", q: "", harnessId: null }],
+    ["/board?view=unassigned", { tab: "board", scope: { kind: "unassigned" }, q: "", harnessId: null }],
+    ["/board?project=folder%2F1", { tab: "board", scope: { kind: "project", folderId: "folder/1" }, q: "", harnessId: null }],
     ["/customizations/knowledge", { tab: "customizations", section: "knowledge", q: "" }],
     ["/customizations/knowledge?q=helm", { tab: "customizations", section: "knowledge", q: "helm" }],
     ["/settings/connections?provider=microsoft-teams&view=workspace", { tab: "settings", section: "connections", provider: "microsoft-teams", workspace: true }],
     ["/settings/connections?provider=onepassword&view=workspace", { tab: "settings", section: "connections", provider: "onepassword", workspace: true }],
+    ["/automations", { tab: "automations", automationId: null, q: "" }],
+    ["/automations/auto%2F1?q=daily", { tab: "automations", automationId: "auto/1", q: "daily" }],
     ["/artifacts", { tab: "artifacts", artifactId: null, q: "" }],
     ["/artifacts/page%201?q=plan", { tab: "artifacts", artifactId: "page 1", q: "plan" }],
-    ["/bots", { tab: "bots", q: "", outcomeId: null, archived: false }],
-    ["/bots?q=review", { tab: "bots", q: "review", outcomeId: null, archived: false }],
-    ["/bots?view=archived&outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: true }],
-    ["/bots?outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: false }],
+    ["/bots", { tab: "bots", outcomeId: null }],
+    ["/bots?outcome=out_1", { tab: "bots", outcomeId: "out_1" }],
     ["/customizations/skills", { tab: "customizations", section: "skills", skillName: null, q: "" }],
     ["/customizations/skills?q=helper", { tab: "customizations", section: "skills", skillName: null, q: "helper" }],
     ["/customizations/skills/v1.0-helper%2F%E2%9C%A8", { tab: "customizations", section: "skills", skillName: "v1.0-helper/✨", q: "" }],
     ["/settings/connections", { tab: "settings", section: "connections" }],
     ["/settings/connections?provider=github&view=account", { tab: "settings", section: "connections", provider: "github" }],
+    ["/customizations/agents?q=help", { tab: "customizations", section: "agents", q: "help" }],
     ["/customizations/mcp", { tab: "customizations", section: "mcp", q: "" }],
     ["/customizations/mcp?q=tickets", { tab: "customizations", section: "mcp", q: "tickets" }],
     ["/settings", { tab: "settings", section: "profile" }],
@@ -44,8 +44,8 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   assert.deepEqual(parseAppRoute("/artifacts", "?view=shared-with-me&owner=ana%40example.com&q=plan"),
     { tab: "artifacts", artifactId: null, q: "from:ana@example.com plan" })
   assert.deepEqual(parseAppRoute("/artifacts", "?view=manage"), { tab: "artifacts", artifactId: null, q: "" })
-  assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", q: "", outcomeId: "out_1", archived: false })
-  assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
+  assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", outcomeId: "out_1" })
+  assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", outcomeId: null })
   for (const section of [
     "personal-credentials", "usage", "people-and-access",
     "security-privacy", "gateway", "harnesses", "session-execution", "session-preferences",
@@ -97,17 +97,19 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
   for (const [path, canonical] of [
     ["/sessions", "/"], ["/sessions/", "/"], ["/sessions/sess-1/", "/sessions/sess-1"],
     ["/sessions/%E0%A4%A", "/"], ["/sessions/%20%20", "/"], ["/sessions/a/extra", "/"],
+    // The API's event stream for the session list lives at this name, so it is never a session.
+    ["/sessions/stream", "/"],
     ["/unknown?q=ignore", "/"], ["/bots/unknown", "/"], ["/settings/feedback", "/settings"],
     ["/board/?view=all&q=&agent=", "/board"], ["/board?view=unknown&project=", "/board"],
-    ["/board?layout=list&q=bug&agent=codex", "/board?layout=list&q=bug&harness=codex"],
+    ["/board?layout=list&q=bug&agent=codex", "/board?q=bug&harness=codex"],
     ["/board?agent=codex&harness=claude-code", "/board?harness=claude-code"],
     ["/board?harness=&agent=codex", "/board"],
     ["/board?view=attention&project=42", "/board?project=42"],
     ["/board?view=active&layout=unknown&q=triage", "/board?q=triage"],
-    ["/automations?filter=paused&q=ping", "/bots"],
+    ["/automations?filter=paused&q=ping", "/automations?q=ping"],
     ["/customizations", "/customizations/knowledge"],
     ["/integrations", "/settings/connections"], ["/integrations?q=tickets", "/customizations/mcp?q=tickets"],
-    ["/integrations?tab=triggers&q=webhook", "/bots"], ["/settings/automation-triggers", "/bots"],
+    ["/integrations?tab=triggers&q=webhook", "/automations"], ["/settings/automation-triggers", "/automations"],
     ["/integrations?tab=connectors", "/customizations/mcp"], ["/integrations?tab=unknown", "/settings/connections"],
     ["/connectors", "/customizations/mcp"], ["/connectors?q=tickets", "/customizations/mcp?q=tickets"],
     ["/skills", "/customizations/skills"], ["/skills?q=check", "/customizations/skills?q=check"],
@@ -127,7 +129,7 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/settings/telemetry", "/settings/security-privacy"],
     ["/settings/runtime", "/settings/session-execution"],
     ["/settings/sandboxes", "/settings/session-execution"],
-    ["/bots/?q=one&q=two&unused=1", "/bots?q=one"],
+    ["/bots/?q=one&view=archived&outcome=out_1", "/bots?outcome=out_1"],
   ]) {
     const { pathname, search } = new URL(path, base)
     assert.equal(appRouteUrl(parseAppRoute(pathname, search)), canonical, path)
@@ -211,7 +213,7 @@ test("known settings sections fall back to profile when hidden for this account"
 test("SSO round-trips the whole app route and consumes it only once", () => {
   const { storage } = memoryStorage()
   for (const path of [
-    "/board?layout=list&q=triage&harness=codex", "/bots?q=triage",
+    "/board?q=triage&harness=codex", "/bots?outcome=out_1",
     "/settings/harnesses", "/settings/people-and-access?tab=team-members", "/sessions/sess-123", "/customizations/skills/helper",
     "/customizations/knowledge?q=helm", "/customizations/mcp?q=tickets", "/settings/connections?provider=github&view=workspace",
   ]) {
@@ -220,9 +222,9 @@ test("SSO round-trips the whole app route and consumes it only once", () => {
     assert.equal(consumePendingRoute("/", storage), null)
   }
   savePendingRoute("/board?layout=list&q=triage&agent=codex", storage)
-  assert.equal(consumePendingRoute("/", storage), "/board?layout=list&q=triage&harness=codex")
+  assert.equal(consumePendingRoute("/", storage), "/board?q=triage&harness=codex")
   savePendingRoute("/integrations?tab=triggers", storage)
-  assert.equal(consumePendingRoute("/", storage), "/bots")
+  assert.equal(consumePendingRoute("/", storage), "/automations")
   savePendingRoute("/settings/cloud-access#targets", storage)
   assert.equal(consumePendingRoute("/", storage), "/settings/security-privacy#targets")
   savePendingRoute("/settings/security-privacy#onepassword", storage)

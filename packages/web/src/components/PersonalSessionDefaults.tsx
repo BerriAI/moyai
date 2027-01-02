@@ -1,12 +1,13 @@
 import React from "react"
 import { Check } from "lucide-react"
-import { resolveSessionPreference, type HarnessEntry, type ReasoningEffort, type SessionPreference, type SessionProfiles } from "@moyai/shared"
+import { modelAvailableForHarness, resolveSessionPreference, type HarnessEntry, type ReasoningEffort, type SessionPreference, type SessionProfiles } from "@moyai/shared"
 import { api, type ModelItem, type SessionDefaults } from "../v2-api"
-import { modelAfterHarnessChange, selectDraftDefaults, suggestedModels } from "../modelSelection"
+import { modelAfterHarnessChange, modelLabel, selectDraftDefaults, suggestedModels } from "../modelSelection"
 import { EffortSelect } from "./EffortSelect"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { HarnessLogo } from "./HarnessLogo"
 import { ErrorNotice, Field, PanelHeader, errorMessage } from "./ManagementUI"
+import { ModelLogo } from "./ModelLogo"
 import { SearchSelect } from "./SearchSelect"
 
 // Saves run in order per account, even after leaving and reopening the page, so an older pick can't replace a newer one.
@@ -77,9 +78,10 @@ export function PersonalSessionDefaults({
 
   const presets = Object.entries(profiles ?? {}).sort(([a], [b]) => a.localeCompare(b, "en"))
   const suggested = pair ? suggestedModels(models, pair.harnessId) : []
+  const offered = pair ? models.filter(model => modelAvailableForHarness(model, pair.harnessId)) : []
   const modelOptions = [
-    ...suggested.map(({ id }) => ({ value: id, label: id, group: "Suggested" })),
-    ...models.filter(model => !suggested.includes(model)).map(({ id }) => ({ value: id, label: id, group: "All models" })),
+    ...suggested.map(({ id }) => ({ value: id, label: modelLabel(id), icon: <ModelLogo modelId={id} />, group: "Suggested" })),
+    ...offered.filter(model => !suggested.includes(model)).map(({ id }) => ({ value: id, label: modelLabel(id), icon: <ModelLogo modelId={id} />, group: "All models" })),
   ]
 
   return <section className="settings-section-group">
@@ -108,9 +110,9 @@ export function PersonalSessionDefaults({
         const selected = current?.kind === "profile" && current.id === name
         const harness = harnesses.find(({ id }) => id === harnessId)
         // An empty catalog is loading or failed to load, which says nothing about this preset.
-        const available = (!harnesses.length || harness) && (!models.length || models.some(({ id }) => id === modelId))
+        const available = (!harnesses.length || harness) && (!models.length || models.some(model => model.id === modelId && modelAvailableForHarness(model, harnessId)))
         return <button key={name} type="button" className="preset-use" aria-pressed={selected} disabled={!available || defaultLoading}
-          title={`${harness?.name ?? harnessId} · ${modelId}${available ? "" : " (unavailable)"}`}
+          title={`${harness?.name ?? harnessId} · ${modelLabel(modelId)}${available ? "" : " (unavailable)"}`}
           onClick={() => { if (!selected) void choose({ kind: "profile", id: name }) }}>
           <HarnessLogo harnessId={harnessId} size={15} />
           <span>{name}</span>

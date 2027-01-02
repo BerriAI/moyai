@@ -5,8 +5,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { AccountError, personalKey } from "../auth/accounts.js"
 import { SecretBox } from "../workspace/messages.js"
-import { gatewayRoot } from "./url.js"
-import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
+import { gatewayRoot, gatewayIdentityHeaders, isDirectProvider } from "@moyai/core"
 import type { GatewayAppOptions } from "./app-options.js"
 
 const key = "ai_gateway"
@@ -60,6 +59,15 @@ export class GatewaySettings {
   // Native LiteLLM login uses deployment configuration, not the accounts settings row.
   async botConnection() {
     return this.config.authMode === "litellm" ? this.seedInput() : this.current()
+  }
+
+  /** Agent registration is administration, not a user request. Only use the deployment
+   * credential at its original destination, even when users supply personal keys. */
+  async agentRegistrationConnection() {
+    const current = await this.botConnection()
+    if (!current || current.token) return current
+    const seed = this.seedInput()
+    return seed?.url === current.url ? seed : null
   }
 
   async seed(): Promise<void> {

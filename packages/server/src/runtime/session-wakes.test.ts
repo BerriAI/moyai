@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
+import { BotSchema } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { GitHubAccessError } from "../github.js"
@@ -9,6 +10,7 @@ import { SessionOrchestrator } from "./lifecycle.js"
 import { WarmEndpointPoolProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 import { SessionWakes } from "./session-wakes.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const database = process.env.MOYAI_TEST_DATABASE_URL
 
@@ -53,6 +55,43 @@ it("coalesces missed heartbeats, handles daylight saving changes and rejects sta
   await wakes.tick(new Date("2027-03-16T12:00:00Z"))
   assert.equal(calls, 1)
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+})
+
+it("skips recurring runs while the bot's schedule is paused and keeps one-time timers", async () => {
+  const store = new MemoryStore()
+  const sessions = fixture(store)
+  const now = new Date("2027-03-12T15:00:00Z")
+  const bot = BotSchema.parse({ id: "scout", name: "Scout", ownerId: "alex", createdAt: now.toISOString(), updatedAt: now.toISOString() })
+  await botStore(store).upsertBot(bot)
+  const session = await sessions.createSession({ userId: "alex", botId: bot.id })
+  const run = await store.createRun({
+    id: randomUUID(), sessionId: session.id, operationKey: randomUUID(), status: "running",
+    prompt: "Audit daily", harnessId: session.harnessId, modelId: session.modelId,
+    sandboxId: null, writerEpoch: 1, traceId: null, error: null, startedAt: now.toISOString(), finishedAt: null,
+  })
+  const started: string[] = []
+  const wakes = new SessionWakes(store, { async sessionPullRequestDetails() { throw new Error() } },
+    async (_tx, _session, wake) => () => { started.push(wake.prompt) })
+  await wakes.schedule(session, run, "daily", { cron: "0 17 * * *" }, now)
+  await wakes.schedule(session, run, "once", { at: "2027-03-12T18:00:00Z" }, now)
+  await store.updateRun(run.id, { finishedAt: now.toISOString(), status: "completed" })
+  await botStore(store).upsertBot({ ...bot, schedulePaused: true })
+  await wakes.tick(new Date("2027-03-12T19:00:00Z"))
+  assert.deepEqual(started, ["once"])
+  const left = await store.sessionWakes({ sessionId: session.id })
+  assert.deepEqual(left.map(wake => [wake.prompt, wake.dueAt]), [["daily", "2027-03-13T17:00:00.000Z"]])
+  await botStore(store).upsertBot({ ...bot, schedulePaused: false })
+  await wakes.tick(new Date("2027-03-13T17:00:00Z"))
+  assert.deepEqual(started, ["once", "daily"])
+
+  // Due while the chat is busy and paused: gone, not run late after a resume.
+  await botStore(store).upsertBot({ ...bot, schedulePaused: true })
+  await store.updateRun(run.id, { finishedAt: null, status: "running" })
+  await wakes.tick(new Date("2027-03-14T17:00:00Z"))
+  await botStore(store).upsertBot({ ...bot, schedulePaused: false })
+  await store.updateRun(run.id, { finishedAt: now.toISOString(), status: "completed" })
+  await wakes.tick(new Date("2027-03-14T18:00:00Z"))
+  assert.deepEqual(started, ["once", "daily"])
 })
 
 it("persists timers across restart and atomically queues one durable command across replicas", { skip: !database }, async t => {
@@ -209,6 +248,29 @@ it("upgrades a duplicate schedule to the owner's authority without ever downgrad
   assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].authorized, true)
 })
 
+it("keeps the owner's authority on every cron tick", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const delivered: Array<boolean | undefined> = []
+  const wakes = new SessionWakes(store, { async sessionPullRequestDetails() { throw new Error() } },
+    async (_tx, _session, wake) => { delivered.push(wake.authorized); return () => {} })
+  const turn = async (payload: Record<string, unknown>) => {
+    const live = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID(),
+      initiatorUserId: session.userId, initiatorSource: "web" })
+    await store.appendEvent(session.id, live.id, "user_message", { text: "check", ...payload })
+    return live
+  }
+  await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
+  const owner = await turn({ userId: session.userId })
+  const now = new Date("2027-01-01T00:00:00Z")
+  const cron = await wakes.schedule(session, owner, "Check", { cron: "*/15 * * * *" }, now)
+  assert.equal(cron.notice, undefined)
+  await store.updateRun(owner.id, { finishedAt: now.toISOString(), status: "completed" })
+  await wakes.tick(new Date("2027-01-01T00:15:00Z"))
+  await wakes.tick(new Date("2027-01-01T00:30:00Z"))
+  assert.deepEqual(delivered, [true, true])
+})
+
 it("keeps the owner's authority only for timers chained from an owner-authorized wake", async () => {
   const store = new MemoryStore()
   const { sessions, session, run } = await setup(store)
@@ -227,9 +289,11 @@ it("keeps the owner's authority only for timers chained from an owner-authorized
   for (const item of cases) {
     const caller = await store.createRun({ ...run, ...item.run, id: randomUUID(), operationKey: item.key })
     await store.appendEvent(session.id, caller.id, "user_message", item.event)
-    const { id } = await sessions.wakes.schedule(session, caller, item.name, { delaySeconds: 60 })
+    const { id, notice } = await sessions.wakes.schedule(session, caller, item.name, { delaySeconds: 60 })
     const saved = (await store.sessionWakes({ sessionId: session.id })).find(w => w.id === id)
     assert.equal(saved?.authorized, item.authorized, item.name)
+    if (item.authorized) assert.equal(notice, undefined, item.name)
+    else assert.match(notice ?? "", /without the owner's access/, item.name)
   }
 })
 

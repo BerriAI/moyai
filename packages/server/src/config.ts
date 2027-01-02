@@ -1,7 +1,8 @@
 import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema, memoryQuantityPattern, memoryRequestExceedsLimit } from "@moyai/shared"
-import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
+import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema, ephemeralStorageRequestExceedsLimit, memoryQuantityPattern, memoryRequestExceedsLimit } from "@moyai/shared"
+import { gatewayRoot, signInEndpoint } from "@moyai/core"
+import { parsePluginSources } from "./runtime/plugin-sources.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
 const CpuQuantity = z.union([z.number(), z.string()])
@@ -20,7 +21,11 @@ export const MemoryLimit = z.string()
   .regex(memoryQuantityPattern, "Include a memory unit, e.g. 512Mi or 32Gi")
   .refine(value => parseFloat(value) > 0, "Memory must be positive")
 
-export { memoryRequestExceedsLimit }
+export const EphemeralStorageQuantity = z.string()
+  .regex(memoryQuantityPattern, "Include a storage unit, e.g. 512Mi or 20Gi")
+  .refine(value => parseFloat(value) > 0, "Ephemeral storage must be positive")
+
+export { ephemeralStorageRequestExceedsLimit, memoryRequestExceedsLimit }
 
 const BlueprintResourcesSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
@@ -29,6 +34,8 @@ const BlueprintResourcesSchema = z.record(
     cpuRequest: CpuQuantity.optional(),
     memory: MemoryLimit.optional(),
     memoryRequest: MemoryLimit.optional(),
+    ephemeralStorageRequest: EphemeralStorageQuantity.optional(),
+    ephemeralStorageLimit: EphemeralStorageQuantity.optional(),
   }).strict(),
 ).superRefine((overrides, ctx) => {
   for (const blueprint of DEFAULT_BLUEPRINTS) {
@@ -135,6 +142,8 @@ const ConfigSchema = z.object({
   // compatible ready warm sandbox appears; create falls back to one per turn.
   openSandboxWarmPoolOverflow: z.enum(["queue", "create"]).default("queue"),
   sandboxImage: z.string().optional(),
+  /** Git sources server plugins may be installed from. Empty, the default, keeps server plugins off. */
+  pluginSources: z.string().default("").transform(parsePluginSources),
   blueprintResources: BlueprintResourcesSchema.optional(),
   blueprintIdleTimeouts: BlueprintIdleTimeoutsSchema.optional(),
   releaseTaskSandboxesAfterTurn: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
@@ -183,6 +192,7 @@ const ConfigSchema = z.object({
   teamsSetupClientId: z.string().min(1).optional(),
   webhookSecret: z.string().min(1).optional(),
   // Inbound agent-to-agent (A2A) verification (required outside isolated dev deployments).
+  a2aRegistration: z.enum(["auto", "manual"]).default("auto"),
   a2aSecret: z.string().min(1).optional(),
   a2aAdvertisedBaseUrl: z.string().refine(value => {
     if (!/^https?:\/\//i.test(value) || !URL.canParse(value)) return false
@@ -190,6 +200,8 @@ const ConfigSchema = z.object({
     return !url.username && !url.password && !url.href.includes("?") && !url.href.includes("#")
   }, "MOYAI_A2A_ADVERTISED_BASE_URL must be an HTTP or HTTPS URL without credentials, query or fragment.")
     .optional(),
+
+  /** OAuth callbacks MCP clients may use, besides loopback addresses and the AI gateway's own. */
 
   // Durable object storage (S3-compatible)
   s3Bucket: z.string().optional(),
@@ -203,6 +215,11 @@ const ConfigSchema = z.object({
   // Proxy mode verifies a shared secret from the deployment's identity-aware access proxy.
   // Accounts mode keeps users, roles and single sign-on settings in Moyai's database.
   authMode: z.enum(["accounts", "litellm", "proxy", "local", "dev"]).default("dev"),
+  // Set only by the loopback launcher: its signed-in owner does not need workspace setup.
+  localWorkspace: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
+  localHarnessAuthIds: z.string().default("").transform(value => value.split(",").map(id => id.trim()).filter(Boolean))
+    .refine(ids => ids.every(id => ["claude-code", "codex", "antigravity", "copilot"].includes(id)), "Unknown local harness"),
+  localGatewayEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
   authProxySecret: z.string().min(32).optional(),
   sessionSecret: z.string().default(DEFAULT_SESSION_SECRET),
   // Accounts mode: single sign-on saved on startup when none is saved yet.
@@ -217,6 +234,9 @@ const ConfigSchema = z.object({
 
   // Workload identity: per-session OIDC tokens for cloud federation (AWS STS, GCP WIF, Vault).
   workloadIdentity: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
+
+  // The spoken Moyai voice, handed to every runner. See docs/spoken-voice.md.
+  voiceEnv: z.record(z.string()).default({}),
 
   // OpenTelemetry
   otelEndpoint: z.string().optional(),
@@ -295,6 +315,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxRequireRunnerSandboxId: env.MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID,
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
+    pluginSources: env.MOYAI_PLUGIN_SOURCES,
     sandboxTestServices: sandboxTestServices(env),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
@@ -324,6 +345,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       : undefined,
     teamsSetupClientId: env.MOYAI_TEAMS_SETUP_CLIENT_ID?.trim() || undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
+    a2aRegistration: env.MOYAI_A2A_REGISTRATION,
     a2aSecret: env.MOYAI_A2A_SECRET || undefined,
     a2aAdvertisedBaseUrl: env.MOYAI_A2A_ADVERTISED_BASE_URL?.trim() || undefined,
     s3Bucket: env.MOYAI_S3_BUCKET,
@@ -332,10 +354,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     checkpointStorage: env.MOYAI_CHECKPOINT_STORAGE?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
+    localWorkspace: env.MOYAI_LOCAL_WORKSPACE,
+    localHarnessAuthIds: env.MOYAI_LOCAL_HARNESS_AUTH_IDS,
+    localGatewayEnabled: env.MOYAI_LOCAL_GATEWAY_ENABLED,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,
     sessionSecret: env.MOYAI_SESSION_SECRET,
     ssoSeed: env.MOYAI_AUTH_MODE === "accounts" ? ssoSeed(env) : undefined,
     workloadIdentity: env.MOYAI_WORKLOAD_IDENTITY?.trim().toLowerCase() || undefined,
+    voiceEnv: Object.fromEntries(["MOYAI_VOICE_MODEL", "MOYAI_VOICE", "MOYAI_VOICE_STYLE"]
+      .flatMap(name => env[name]?.trim() ? [[name, env[name].trim()]] : [])),
     otelEndpoint: env.OTEL_EXPORTER_OTLP_ENDPOINT,
     otelServiceName: env.OTEL_SERVICE_NAME,
     staticDir: env.MOYAI_STATIC_DIR,

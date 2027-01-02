@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { it, type TestContext } from "node:test"
 import pg from "pg"
 import { PostgresStore } from "./store.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
@@ -60,6 +61,17 @@ async function assertNoBootstrapDeadlocks(pool: pg.Pool) {
   assert.equal(deadlocks, 0, "PostgreSQL detected a deadlock (40P01) during schema bootstrap")
 }
 
+it("finds one session's approvals without reading every session's", { skip: !databaseUrl }, async t => {
+  const { pool } = await isolatedDatabase(t)
+  await pool.query(`INSERT INTO approvals (id, session_id, run_id, tool_name, summary)
+    SELECT 'approval-' || n, 'sess-' || (n % 500), 'run', 'Bash', 'Run a command' FROM generate_series(1, 5000) n`)
+  await pool.query("ANALYZE approvals")
+  const { rows } = await pool.query<{ "QUERY PLAN": string }>("EXPLAIN SELECT * FROM approvals WHERE session_id = 'sess-7'")
+  const plan = rows.map(row => row["QUERY PLAN"]).join("\n")
+  assert.match(plan, /approvals_session/)
+  assert.doesNotMatch(plan, /Seq Scan/)
+})
+
 it("drops the legacy session feedback table when upgrading", { skip: !databaseUrl }, async t => {
   const { pool, connectionString } = await isolatedDatabase(t)
   assert.equal((await pool.query("SELECT to_regclass('session_feedback') AS legacy")).rows[0].legacy, null)
@@ -69,6 +81,27 @@ it("drops the legacy session feedback table when upgrading", { skip: !databaseUr
   t.after(() => upgraded.close())
   await upgraded.init()
   assert.equal((await pool.query("SELECT to_regclass('session_feedback') AS legacy")).rows[0].legacy, null)
+})
+
+it("drops retired tools from outcome check-ins, keeps their owner's edits, and lets an outcome have no schedule", { skip: !databaseUrl }, async t => {
+  const { pool, connectionString } = await isolatedDatabase(t)
+  const dashboards = "Keep one to three simple dashboards current with upsert_dashboard so a person can see how it's going at a glance."
+  const feed = "Post to your feed with post_feed when there's something worth saying: what you did, what you're seeing, what's blocking you, or what you learned. Keep posts short and specific."
+  const prompt = ["You own this outcome.", dashboards, "Mind the owner's own note.", feed].join("\n")
+  await pool.query("INSERT INTO automations (id, name, owner_id, trigger_type, prompt) VALUES ('checkin', 'Outcome', 'owner', 'cron', $1), ('other', 'Mine', 'owner', 'cron', $1), ('edited', 'Outcome', 'owner', 'cron', $2)", [prompt, `You own this outcome.\n${feed}`])
+  await pool.query("INSERT INTO outcomes (id, owner_id, bot_id, statement, automation_id, cron_expression) VALUES ('o1', 'owner', 'bot', 'Grow', 'checkin', '0 9 * * *'), ('o3', 'owner', 'bot-3', 'Ship', 'edited', '0 9 * * *')")
+  const upgraded = new PostgresStore(connectionString)
+  try {
+    await upgraded.init()
+    const prompts = Object.fromEntries((await pool.query("SELECT id, prompt FROM automations")).rows.map(row => [row.id, row.prompt]))
+    assert.equal(prompts.checkin, "You own this outcome.\nMind the owner's own note.")
+    assert.equal(prompts.edited, "You own this outcome.")
+    assert.equal(prompts.other, prompt, "only an outcome's own check-in changes")
+    await pool.query("INSERT INTO outcomes (id, owner_id, bot_id, statement) VALUES ('o2', 'owner', 'bot', 'Answer')")
+    assert.equal((await outcomeStore(upgraded).getOutcome("o2"))?.cronExpression, null)
+  } finally {
+    await upgraded.close()
+  }
 })
 
 it("backfills only attributable unfinished legacy turns and preserves existing initiators", { skip: !databaseUrl }, async t => {
@@ -105,6 +138,32 @@ it("backfills only attributable unfinished legacy turns and preserves existing i
       source: row.id === "slack" ? "slack" : row.source,
     })).sort((a, b) => a.id.localeCompare(b.id)))
   }
+})
+
+it("turns Dot chats and the sessions they started into incognito chats once", { skip: !databaseUrl }, async t => {
+  const { pool, connectionString } = await isolatedDatabase(t)
+  const add = (id: string, parent: string | null = null) => pool.query(
+    "INSERT INTO sessions (id, title, user_id, harness_id, blueprint_id, model_id, parent_session_id) VALUES ($1, 'Chat', 'alex', 'claude-code', 'portable-default', 'example', $2)", [id, parent])
+  await add("sess-dot-1")
+  await add("sess-child", "sess-dot-1")
+  await add("sess-grandchild", "sess-child")
+  await add("sess-switched")
+  await pool.query("UPDATE sessions SET linked_from_session_id = 'sess-grandchild' WHERE id = 'sess-switched'")
+  await add("sess-other")
+  const upgrade = async () => {
+    const upgraded = new PostgresStore(new pg.Pool({ connectionString }))
+    await upgraded.init()
+    await upgraded.close()
+    const { rows } = await pool.query("SELECT id, incognito, pinned FROM sessions ORDER BY id")
+    return rows.map(row => [row.id, row.incognito, row.pinned])
+  }
+  assert.deepEqual(await upgrade(), [
+    ["sess-child", true, false], ["sess-dot-1", true, true], ["sess-grandchild", true, false], ["sess-other", false, false],
+    ["sess-switched", true, false],
+  ])
+  // A later start leaves an unpinned chat unpinned.
+  await pool.query("UPDATE sessions SET pinned = FALSE")
+  assert.deepEqual((await upgrade()).filter(row => row[2]), [])
 })
 
 it("clears the retired memory setting without deleting other app settings", { skip: !databaseUrl }, async t => {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { readDesktopRequest, sessionAlerts, updateUnseen } from "../src/desktop"
+import { allowsAlert, parseNotificationPreference } from "../src/notificationPreference"
 import { straightToSso } from "../src/sessionRecovery"
 
 const request = { key: "k".repeat(43), port: 50123, state: "s".repeat(32) }
@@ -38,6 +39,26 @@ test("alerts cover finished, failed and waiting sessions once, but not children 
     session("e", "idle", "a"), session("f", "idle"), session("new", "idle"),
   ]).map(({ id, body }) => [id, body]), [["a", "Finished"], ["b", "Failed"], ["c", "Needs your approval"], ["f", "Finished"]])
   assert.deepEqual(sessionAlerts(new Map([["a", "idle"]]), [session("a", "idle")]), [])
+})
+
+test("notification switches and mutes silence only what they name", () => {
+  const plain = { id: "s", botId: null, automationId: null }
+  const chat = { id: "c", botId: "b", automationId: null }
+  const run = { id: "r", botId: null, automationId: "a" }
+  const allowed = (saved: object | null) =>
+    [plain, chat, run].filter(session => allowsAlert(parseNotificationPreference(JSON.stringify(saved)), session, false)).map(({ id }) => id)
+  assert.deepEqual(allowed(null), ["s", "c", "r"])
+  assert.deepEqual(allowed({ all: false }), [])
+  assert.deepEqual(allowed({ automations: false }), ["s", "c"])
+  assert.deepEqual(allowed({ bots: false }), ["s", "r"])
+  assert.deepEqual(allowed({ muted: ["session:s"] }), ["c", "r"])
+  assert.deepEqual(allowed({ muted: ["bot:b"] }), ["s", "r"])
+  assert.deepEqual(allowed({ muted: ["automation:a"] }), ["s", "c"])
+  assert.deepEqual(allowed({ muted: ["bot:s"] }), ["s", "c", "r"])
+  assert.equal(allowsAlert(parseNotificationPreference("{broken"), plain, true), true)
+  const quietInFront = parseNotificationPreference(JSON.stringify({ focused: false }))
+  assert.equal(allowsAlert(quietInFront, plain, true), false)
+  assert.equal(allowsAlert(quietInFront, plain, false), true)
 })
 
 test("the desktop app never loads the identity provider in its own window", () => {

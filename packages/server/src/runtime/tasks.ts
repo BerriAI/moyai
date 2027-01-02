@@ -3,6 +3,7 @@ import type { Automation, Bot, Mention, Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { ChatSurfaceId } from "../agentchat/types.js"
 import { BotPolicy } from "./bot-policy.js"
+import { botStore } from "../plugins/bots/store.js"
 
 export interface TaskRequest {
   uploads?: string[]
@@ -45,6 +46,8 @@ export async function firstTaskMessageKey(store: Store, run: Run) {
 }
 
 export const wakePrefix = "session-wake:"
+/** Keys of sessions started by a person's MCP client, kept apart from the web app's. */
+export const mcpCreatePrefix = "mcp-create:"
 export const taskFollowupPrefix = "delegation-result:"
 /** Automatic turns that can keep the owner's access: a timer the owner set, or the result of a child their turn started. */
 export const ownerFollowupKey = (operationKey: string) => operationKey.startsWith(wakePrefix) || operationKey.startsWith(taskFollowupPrefix)
@@ -52,6 +55,9 @@ export const ownerFollowupKey = (operationKey: string) => operationKey.startsWit
 export function taskError(statusCode: number, message: string) {
   return Object.assign(new Error(message), { statusCode })
 }
+
+/** A title on one bounded line. Others can name what the owner's runs and chats show, and a line break could pass for a new turn. */
+export const titleLine = (title: string) => Array.from(title.replace(/[\s\p{Cc}]+/gu, " ").trim()).slice(0, 160).join("")
 
 export function chatSettings(bot: Bot) {
   return { title: bot.name, botId: bot.id, harnessId: bot.harnessId, blueprintId: bot.blueprintId, modelId: bot.modelId, isBotChat: true }
@@ -86,11 +92,12 @@ export async function admitTask(store: Store, input: TaskRequest): Promise<TaskA
       throw taskError(403, "Delegation requires the originating turn.")
     }
     if (parent.botId && parent.botId !== bot?.id) {
-      // Explicit delegation to a specialist is allowed from an owner's
-      // active chat. A shared bot or an automation cannot route private work.
+      // Explicit delegation to a specialist is allowed from the owner's own
+      // contexts: their chat, thread or automation, and task chains under
+      // them. A shared bot or a foreign delegation cannot route private work.
       const policy = await BotPolicy.load(store, parent)
-      if (!parentRunId || !policy?.isPrivateChat || !policy.bot.maxChildSessions) {
-        throw taskError(409, "Choose the bot for this chat.")
+      if (!parentRunId || !policy?.canDelegateAcrossBots || !policy.bot.maxChildSessions) {
+        throw taskError(409, "This session's bot cannot delegate to another bot.")
       }
     }
     if (parentRunId) {
@@ -108,8 +115,10 @@ export async function admitTask(store: Store, input: TaskRequest): Promise<TaskA
     if (await store.countTasks({ automationId: current.id }) >= current.maxConcurrency) return "concurrency"
   }
   if (bot) {
-    const current = await store.getBot(bot.id)
+    const current = await botStore(store).getBot(bot.id)
     if (current?.ownerId !== input.userId) throw taskError(404, "Bot not found")
+    // Before the version check: pausing changes the bot, and a paused occurrence is a skip, not a failure.
+    if (input.scheduled && current?.enabled && current.schedulePaused) return "rejected"
     if (!current?.enabled || current.updatedAt !== bot.updatedAt) throw taskError(409, "Bot settings changed. Reopen the bot and try again.")
     if (await store.countTasks({ botId: bot.id }) >= current.maxChildSessions) return "concurrency"
   }

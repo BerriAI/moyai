@@ -26,6 +26,7 @@ function GatewayOptionsForm({ options, showLoginRegistration, saved, onEdit, onC
   onEdit: () => void
   onChange: (next: GatewayOptionsView, message: string) => void
 }) {
+  const [adminMcpEnabled, setAdminMcpEnabled] = React.useState(options.adminMcpEnabled)
   const [requestTagsEnabled, setRequestTagsEnabled] = React.useState(options.requestTagsEnabled)
   const [extraTagsText, setExtraTagsText] = React.useState(options.extraRequestTags.join(", "))
   const [loginRegistration, setLoginRegistration] = React.useState("")
@@ -43,6 +44,7 @@ function GatewayOptionsForm({ options, showLoginRegistration, saved, onEdit, onC
         .map(tag => tag.trim())
         .filter(Boolean)
       const input: GatewayOptionsInput = {
+        adminMcpEnabled,
         requestTagsEnabled,
         extraRequestTags,
         ...(showLoginRegistration
@@ -81,6 +83,20 @@ function GatewayOptionsForm({ options, showLoginRegistration, saved, onEdit, onC
 
   return <form className="management-form" onSubmit={save}>
     {formError && <ErrorNotice>{formError}</ErrorNotice>}
+    <div className="settings-card">
+      <div className="settings-card-body">
+        <h3 className="settings-card-title">LiteLLM Admin MCP</h3>
+        <label className="management-check">
+          <input type="checkbox" checked={adminMcpEnabled} aria-describedby="admin-mcp-help"
+            onChange={e => { onEdit(); setAdminMcpEnabled(e.target.checked) }} />
+          Enable gateway management tools
+        </label>
+        <p className="management-muted" id="admin-mcp-help">
+          Starting next turn, users can manage models, keys and connectors in their own chats using their gateway permissions.
+          Requires <code>/admin/mcp</code> on LiteLLM. Bots and automations are excluded.
+        </p>
+      </div>
+    </div>
     <div className="settings-card">
       <div className="settings-card-body">
         <h3 className="settings-card-title">{showLoginRegistration ? "Request tags & login registration" : "Request tags"}</h3>

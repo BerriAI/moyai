@@ -4,14 +4,13 @@ import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import type { GitHubAccess, GitHubWriteMode, RepositoryWorkspaceContext } from "../github.js"
-import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
+import { safeGitHubApiPath, type GitHubAccess, type GitHubWriteMode, type RepositoryWorkspaceContext } from "../github.js"
 import type { SecretBox } from "../workspace/messages.js"
 import { GitHubProvider } from "../git-providers/github.js"
 import { GitProviderRegistry, type RepoRoute } from "../git-providers/registry.js"
 import { emptyWorkspace, repositoryWorkspace } from "../git-providers/workspace.js"
 import { relayGraphql } from "./github-graphql.js"
-import { activeCredentialGrant, humanRunPrincipal, inheritedTaskScope, runPrincipal, type CredentialGrant } from "./grants.js"
+import { activeCredentialGrant, githubPrincipal, humanRunPrincipal, inheritedTaskScope, runPrincipal, turnGrantExpiry, type CredentialGrant } from "./grants.js"
 
 const receivePackProbe = Buffer.from("0000")
 
@@ -31,9 +30,10 @@ export class GitHubCredentials {
     private readonly providers = new GitProviderRegistry([new GitHubProvider(github)])) {}
 
   async context(run: Run): Promise<RepositoryWorkspaceContext> {
-    const userId = await runPrincipal(this.store, run)
+    const userId = await githubPrincipal(this.store, run)
     if (userId && !await inheritedTaskScope(this.store, run)) {
-      const others = this.providers.all().filter(provider => provider.id !== "github")
+      // A bot's schedule holds only the owner's GitHub access, not their other Git hosts.
+      const others = await runPrincipal(this.store, run) ? this.providers.all().filter(provider => provider.id !== "github") : []
       return repositoryWorkspace(this.github.workspaceContext(userId), others, userId)
     }
     return emptyWorkspace()
@@ -64,19 +64,19 @@ export class GitHubCredentials {
 
   async openPullRequest(run: Run, input: OpenSessionPullRequest, push: () => Promise<void>, assertActive: () => Promise<void>,
     mode: GitHubWriteMode = "user-or-app") {
-    const userId = await runPrincipal(this.store, run)
+    const userId = await githubPrincipal(this.store, run)
     if (!userId) throw new Error("Pull requests require a linked user.")
     return (await this.providers.route(input.repository)).provider.changes.open(userId, input, () => push(), assertActive, mode)
   }
 
   async apiRelay(session: Session, run: Run, repositories: string[]) {
-    const userId = await runPrincipal(this.store, run)
+    const userId = await githubPrincipal(this.store, run)
     if (!userId || !session.sandboxId) return
     const allowed = [...new Set(repositories.flatMap(repository => parseRepository(repository)?.key ?? []))]
     if (!allowed.length) return
     const grant: CredentialGrant & { repositories: string[] } = {
       runId: run.id, sessionId: session.id, userId, sandboxId: session.sandboxId,
-      writerEpoch: session.writerEpoch, expires: Date.now() + RUN_CREDENTIAL_TTL_MS, repositories: allowed,
+      writerEpoch: session.writerEpoch, ...turnGrantExpiry(), repositories: allowed,
     }
     return {
       baseUrl: new URL("/api/internal/github/api/", this.config.internalUrl || this.config.publicUrl).toString(),
@@ -92,7 +92,7 @@ export class GitHubCredentials {
     const grant = this.gitBox.open<CredentialGrant & { repositories: string[] }>("github-api", token)
     if (!grant?.userId || !grant.repositories?.length || !await activeCredentialGrant(this.store, grant)) return
     if (usesDirectory(this.config) && !await isActiveDirectoryUser(this.store, grant.userId)) return
-    // Accept the two GitHub Enterprise prefixes emitted by gh. Only forward a
+    // Accept the two GitHub Enterprise prefixes emitted by gh. Credentials go only to a granted
     // repository REST path or a validated, single-repository GraphQL read.
     let normalized = apiPath.replace(/^\/api\/v3\//, "/")
     let repository: string
@@ -108,7 +108,30 @@ export class GitHubCredentials {
       const pathname = normalized.split("?")[0]!
       const match = /^\/repos\/([\w-]+\/[\w.-]+)(?:\/|$)/.exec(pathname)
       const parsed = match && parseRepository(match[1]!)
-      if (!parsed || !grant.repositories.includes(parsed.key)) return
+      if (!parsed || !grant.repositories.includes(parsed.key)) {
+        // Outside the grant, a live run can read what GitHub serves to anyone, with no credential.
+        if ((init.method !== "GET" && init.method !== "HEAD") || !safeGitHubApiPath(normalized)) return
+        const headers: Record<string, string> = { accept: "application/vnd.github+json", "user-agent": "moyai" }
+        for (const [key, value] of Object.entries(init.headers ?? {})) {
+          if (["accept", "if-none-match", "if-modified-since", "x-github-api-version"].includes(key.toLowerCase())) headers[key.toLowerCase()] = value
+        }
+        // The checked path starts with one slash; keeping it in the literal pins the host.
+        let url = `https://api.github.com/${normalized.slice(1)}`
+        for (let hop = 0; ; hop++) {
+          const response = await fetch(url, { method: init.method, headers, redirect: "manual", signal: init.signal })
+          // GitHub redirects a renamed or transferred repository to its new API path. Never leave the API host.
+          const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null
+          const next = location ? URL.parse(location, url) : null
+          if (next?.origin === "https://api.github.com" && hop < 3) {
+            await response.body?.cancel()
+            url = next.href
+            continue
+          }
+          if (await activeCredentialGrant(this.store, grant)) return response
+          await response.body?.cancel()
+          return
+        }
+      }
       repository = match[1]!
       body = init.body ? new Uint8Array(init.body) : undefined
     }
@@ -135,7 +158,7 @@ export class GitHubCredentials {
   }
 
   async gitRelay(session: Session, run: Run, repositories: string[]) {
-    const userId = await runPrincipal(this.store, run)
+    const userId = await githubPrincipal(this.store, run)
     if (!userId || !session.sandboxId) return
     const resolved = await this.providers.resolveMany(repositories)
     const parsed = repositories.flatMap((repository, index) => {
@@ -146,7 +169,7 @@ export class GitHubCredentials {
     if (!allowed.length) return
     const grant: CredentialGrant & { repositories: string[] } = {
       runId: run.id, sessionId: session.id, userId, sandboxId: session.sandboxId,
-      writerEpoch: session.writerEpoch, expires: Date.now() + RUN_CREDENTIAL_TTL_MS, repositories: allowed,
+      writerEpoch: session.writerEpoch, ...turnGrantExpiry(), repositories: allowed,
     }
     const hosts = [...new Set(parsed.flatMap(repository => repository.provider.id === "github" ? [] : [repository.repo.host]))]
     return {
@@ -158,7 +181,7 @@ export class GitHubCredentials {
   }
 
   async gitReadRelay(session: Session, repository: string, run?: Run) {
-    if (run && !await runPrincipal(this.store, run)) throw new Error("A Git read requires a human principal.")
+    if (run && !await githubPrincipal(this.store, run)) throw new Error("A Git read requires a human principal.")
     const parsed = await this.providers.resolve(repository)
     if (!parsed) throw new Error("Invalid Git repository.")
     const grant: GitReadGrant = {
@@ -183,9 +206,10 @@ export class GitHubCredentials {
     const anonymous = !grant.repositories?.includes(repository.toLowerCase())
     if (anonymous && (!grant.runId || push || parsed.provider.id !== "github")) return
     const active = async (store: Store) => {
-      if (grant.expires <= Date.now() || !grant.sandboxId
+      if (!grant.sandboxId
         || (usesDirectory(this.config) && !await isActiveDirectoryUser(store, grant.userId))) return false
       if (grant.runId) return !!await activeCredentialGrant(store, { ...grant, runId: grant.runId })
+      if (grant.expires <= Date.now()) return false
       const session = await store.getSession(grant.sessionId)
       return !!session && session.userId === grant.userId && session.sandboxId === grant.sandboxId
         && session.writerEpoch === grant.writerEpoch && canUseSessionGit(session.status)
@@ -208,7 +232,7 @@ export class GitHubCredentials {
   }
 
   async gitPushRelay(session: Session, input: OpenSessionPullRequest, run?: Run, mode: GitHubWriteMode = "user-or-app") {
-    if (run && !await runPrincipal(this.store, run)) throw new Error("A Git write requires a human principal.")
+    if (run && !await githubPrincipal(this.store, run)) throw new Error("A Git write requires a human principal.")
     const parsed = await this.providers.resolve(input.repository)
     if (!parsed) throw new Error("Invalid Git repository.")
     const grant: GitPushGrant = {

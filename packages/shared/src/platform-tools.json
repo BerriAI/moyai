@@ -132,6 +132,11 @@
           "name": "set_needs_you",
           "access": "write",
           "description": "Say in one line what this session is waiting on the user for."
+        },
+        {
+          "name": "set_next_steps",
+          "access": "write",
+          "description": "Suggest up to three follow-up tasks the user can start in one tap."
         }
       ]
     },
@@ -155,7 +160,7 @@
     },
     "outcomes": {
       "label": "Outcomes",
-      "description": "Measure and report on a long-running outcome a bot owns: its metrics, dashboards and feed.",
+      "description": "Set and track a bot's outcome: what it is for, and the number that shows it.",
       "readAllowed": ["interactive_user", "bot", "background"],
       "writeAllowed": ["bot", "background"],
       "tools": [
@@ -175,6 +180,11 @@
           "description": "Read an outcome's feed posts, newest first."
         },
         {
+          "name": "set_outcome",
+          "access": "write",
+          "description": "Set what the bot is for and the one number that tracks it"
+        },
+        {
           "name": "define_metric",
           "access": "write",
           "description": "Create or update a metric for the outcome this bot owns, with how it's computed."
@@ -185,14 +195,9 @@
           "description": "Record one or more dated values for a metric."
         },
         {
-          "name": "upsert_dashboard",
+          "name": "count_metric",
           "access": "write",
-          "description": "Create or replace a dashboard of stat, line, bar, table and note panels."
-        },
-        {
-          "name": "post_feed",
-          "access": "write",
-          "description": "Post an update, finding, blocker, win or lesson to the outcome's feed."
+          "description": "Count finished work toward the bot's number"
         }
       ]
     },

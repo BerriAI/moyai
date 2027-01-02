@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { ATTACHMENT_PROMPT, hasVisibleText, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { stripTrailingSlashes } from "../gateway/url.js"
+import { stripTrailingSlashes } from "@moyai/core"
 import type { HarnessPolicyConfig } from "../harness-policy.js"
 import {
   SecretBox, WorkspaceAccessRevoked, WorkspaceMessages, type SenderLogin, type TurnNotice, type WorkspaceSessions,
@@ -132,6 +132,9 @@ export abstract class AgentChatSurface {
   async currentInstallation(): Promise<string | undefined> {
     return this.installation
   }
+
+  /** Optional. A link that opens the bot on the platform, shown next to account linking. */
+  openUrl?(): Promise<string | undefined>
 
   /** Webhook surfaces: checks the request really came from the platform. */
   verifyRequest?(request: RawRequest): Promise<boolean>

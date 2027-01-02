@@ -7,6 +7,7 @@ export const slackToolNames = {
   readChannelHistory: "read_channel_history",
   readThread: "read_thread",
   sendMessage: "send_message",
+  sendUpdate: "send_update",
   startThread: "start_thread",
   requestConnectorAuth: "request_connector_auth",
   searchMessages: "search_messages",
@@ -15,6 +16,7 @@ export const slackToolNames = {
 export const slackToolErrorClasses = [
   "slack.access_denied", "slack.request_rejected", "slack.missing_scope", "slack.rate_limited",
   "slack.delivery_unconfirmed", "slack.delivery_rejected", "slack.unavailable",
+  "slack.not_in_channel", "slack.requester_not_in_channel", "slack.channel_not_found", "slack.thread_not_found",
 ] as const
 export type SlackToolErrorClass = typeof slackToolErrorClasses[number]
 
@@ -23,7 +25,7 @@ export const slackManifestReadScope = "app_configurations:read"
 export const slackManagerScopes = ["app_configurations:write", "managed_apps:install", slackManifestReadScope]
 export const BotSlackSetup = z.object({
   sessionId: z.string().min(1),
-  action: z.enum(["authorize", "install"]).optional(),
+  action: z.literal("install").optional(),
   name: z.string().trim().min(1).max(35).optional(),
 }).strict()
 export type BotSlackSetup = z.infer<typeof BotSlackSetup>
@@ -69,11 +71,13 @@ export const slackBotScopes = [...messageScopes, "users:read"]
 // Existing installations can still handle mentions without membership or file access.
 export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:read", "files:write", "reactions:write", slackCustomizeScope]
 export const slackManagedBotScopes = [
-  ...messageScopes, ...channelScopes, "channels:join", "files:read", "files:write", slackCustomizeScope,
+  ...messageScopes, ...channelScopes, "channels:join", "files:read", "files:write", "users:read", "reactions:write",
+  slackCustomizeScope,
 ] as const
-export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"] as const
+export const slackManagedBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"] as const
+// Slack shows its stop button only while a subscribed app has a thread status. Managed bots set none.
+export const slackBotEvents = [...slackManagedBotEvents, "agent_session_stopped"] as const
 export const slackAppHome = { messages_tab_enabled: true, messages_tab_read_only_enabled: false }
-export const slackManagedBotEvents = slackBotEvents
 export const slackEventsPath = "/hooks/slack/events"
 
 export function slackManagedEventsUrl(publicUrl: string, botId: string) {
@@ -256,7 +260,7 @@ export interface SlackThreadPage {
 // Slack turns can resume personal chats, but cannot run as a bot or a background task.
 // A saved backlog draft is excluded: a Slack reply would start the task without it.
 export function canSyncToSlack(session: Session) {
-  return session.status !== "archived" && !session.botId && !session.isBotChat &&
+  return session.status !== "archived" && !session.incognito && !session.botId && !session.isBotChat &&
     !session.taskKey && !session.automationId && !session.parentSessionId && !session.backlogDraft
 }
 
@@ -294,18 +298,19 @@ export function slackVisibleText(text: string, botUserId?: string, users?: Recor
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
-export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "effort", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal", "pin", "unpin"] as const
+export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "effort", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal", "pin", "unpin", "stop"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
   "Slack commands work in a thread or a DM with Moyai, sent bare (`!model`) or tagged (`@Moyai !model`); every command also takes `/` when tagged (`@Moyai /model`), but Slack intercepts a bare `/model`, so use `!` there, and other `/`-prefixed text such as `/review` goes to the coding harness as a prompt: " +
   "`!model` (show current harness and model, with a dropdown plus Save button), " +
   "`!model <model-id>` (switch model from the next turn; the provider prefix is optional), " +
   "`!harness` (pick a harness from a dropdown and tap Save to switch; legacy alias `!agent`), " +
-  "`!harness <harness> [model-id]` (switch harnesses in a linked session), " +
+  "`!harness <harness> [model-id]` (switch harnesses in this session when compatible), " +
   "`!effort` (show this session’s reasoning effort, with a dropdown plus Save button when the model supports levels), " +
   "`!effort <level>` (set the reasoning effort from the next turn; `!effort default` returns to the model’s default), " +
   "`!profile` (saved harness × model profiles, applied with a dropdown plus Save button; alias `!profiles`), " +
   "`!profile save <name>`, `!profile <name>`, and `!profile delete <name>` (save, apply, or delete a profile), " +
+  "`!stop` (stop the running task; anyone who can steer the session can use it), " +
   "`!allow @teammate` and `!revoke @teammate` (change who can steer), " +
   "`!goal <objective>` (work an objective persistently until it is met), with `!goal` or `!goal status`, `!goal pause`, `!goal resume`, and `!goal cancel` to inspect or control it, " +
   "`!pin` and `!unpin` (pin this session in the sender’s own Moyai sidebar), " +

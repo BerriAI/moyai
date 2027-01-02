@@ -4,12 +4,13 @@ import { StaleWriterError } from "../activity.js"
 import { sendFile } from "../file-response.js"
 import { registerTurnMcp } from "../turn-mcp.js"
 import { Computer } from "./computer.js"
-import { computerMcp } from "./mcp.js"
+import { computerMcp, type TestPasswords } from "./mcp.js"
+import type { Speak } from "../voice.js"
 
 // The human connection uses a separate capability bound to this session and
 // writer epoch. The adapter receives only the short-lived MCP capability.
-export function registerComputer(app: FastifyInstance) {
-  let computer = new Computer()
+export function registerComputer(app: FastifyInstance, workspaceDir = "/workspace") {
+  let computer = new Computer(workspaceDir)
   let ownerKey: string | undefined
   let epoch: number | undefined
   let turn: AbortSignal | undefined
@@ -40,7 +41,7 @@ export function registerComputer(app: FastifyInstance) {
       if (!params.success || epoch !== params.data.epoch) return socket.close(1008)
       const { clientId, mode } = params.data
       socket.on("error", () => socket.terminate())
-      void computer.connect(socket, clientId, mode === "control").catch(() => socket.close(1008))
+      void computer.connect(socket, clientId, mode).catch(() => socket.close(1008))
     })
   })
   app.addHook("onClose", async () => computer.close())
@@ -56,9 +57,9 @@ export function registerComputer(app: FastifyInstance) {
       mcp.end()
       turn = undefined
       await computer.close()
-      computer = new Computer()
+      computer = new Computer(workspaceDir)
     },
-    begin(req: RunnerTurnRequest, signal: AbortSignal) {
+    begin(req: RunnerTurnRequest, signal: AbortSignal, passwords?: TestPasswords, speak?: Speak) {
       if (!req.computerKey) return
       if (ownerKey && ownerKey !== req.computerKey) throw new StaleWriterError("Desktop binding changed")
       ownerKey = req.computerKey
@@ -66,7 +67,7 @@ export function registerComputer(app: FastifyInstance) {
       const endpoint = mcp.begin(signal, (active, reply) => {
         const connection = new AbortController()
         reply.raw.once("close", () => connection.abort())
-        return computerMcp(computer, AbortSignal.any([active, connection.signal]))
+        return computerMcp(computer, AbortSignal.any([active, connection.signal]), passwords, speak)
       })
       if (endpoint) turn = signal
       return endpoint

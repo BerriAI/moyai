@@ -3,7 +3,7 @@ import { CallToolResultSchema, JSONRPCResultResponseSchema, type RequestId } fro
 const artifactErrorClasses = [
   "artifact.auth_expired", "artifact.credential_rejected", "artifact.unauthorized", "artifact.not_found_or_inaccessible",
   "artifact.visibility_denied", "artifact.upload_unavailable", "artifact.upload_missing",
-  "artifact.rate_limited", "artifact.request_rejected", "artifact.upstream_error",
+  "artifact.rate_limited", "artifact.limit_reached", "artifact.request_rejected", "artifact.upstream_error",
 ] as const
 export type ArtifactErrorClass = typeof artifactErrorClasses[number]
 export const artifactClasses = new Set<string>(artifactErrorClasses)
@@ -68,4 +68,11 @@ export function artifactResultErrorClass(text: string): ArtifactErrorClass | und
   }
   if (/^(?:Invalid arguments for |Use tools\/list for the current )/.test(text)) return "artifact.request_rejected"
   if (text === "Gateway artifact tools are unavailable for this request") return "artifact.not_found_or_inaccessible"
+  if (/^You already have \d+ artifacts, the most this gateway allows\./.test(text)) return "artifact.limit_reached"
+  if (/^(?:The upload (?:declaration|destination) changed\.|This artifact changed\. Reopen it|The owner, the team or an invited user no longer exists\.|One or more share_with entries are not gateway users|An artifact can be shared with at most \d+ people\.|Nothing was changed\. )/.test(text)) {
+    return "artifact.request_rejected"
+  }
+  if (text === "Artifacts need a key that belongs to a gateway user") return "artifact.unauthorized"
+  if (text === "Only a proxy admin can manage all artifacts") return "artifact.not_found_or_inaccessible"
+  if (/^(?:Artifacts need a connected database$|The page could not be stored\.)/.test(text)) return "artifact.upstream_error"
 }

@@ -1,32 +1,34 @@
 import { publishedArtifact } from "./artifacts.js"
+import { adminMcpSession } from "../credentials/gateway.js"
 import { manageGateway } from "../gateway/management.js"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
-import { botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot-mcp.js"
+import { botMcpServers, hasInlineMcp, isManagementTool, reachesManagementServer, jsonRpcReply, mcpRequest, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
+import { createParser } from "eventsource-parser"
 import { z } from "zod"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, isDotSession, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, isArtifactTool, isMcpArgumentParseFailure, mcpCredentialMarker, mcpErrorTextForCaller, safeMcpErrorDetail, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
 import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { reservedParameter, scriptInput, scriptModels } from "../gateway/script-models.js"
 import { scriptTarget } from "../gateway/script-routes.js"
 import { generateImage, ImageError } from "../gateway/images.js"
-import { readGatewayErrorText, sanitizeGatewayError } from "../gateway/errors.js"
-import { isDirectProvider } from "../gateway/identity.js"
-import { gatewayRoot } from "../gateway/url.js"
+import { readGatewayErrorText, sanitizeGatewayError, isDirectProvider, gatewayRoot, withUpstreamRequest } from "@moyai/core"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "../gateway/login.js"
 import { earlyParentContext, extractTraceContext, getActiveRecordingSpan, getTracer, injectTraceHeaders, recordRunTiming, startEarlyParent, withSpan } from "../telemetry.js"
 import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
-import { withUpstreamRequest } from "../gateway/upstream.js"
 import { activeCredentialGrant, automationCreator, revokedDelegatedAutomation } from "../credentials/grants.js"
 import { recordGatewayUse } from "../telemetry/usage.js"
 
+const adminMcpPath = "/admin/mcp"
+
 interface RunAccess extends LoginRef {
+  adminMcp?: boolean
   connectorId?: string
   service?: boolean
   task?: boolean
@@ -46,11 +48,303 @@ interface RunAccess extends LoginRef {
 // and every request is fully authorized before the cache is consulted.
 const MCP_TOOL_LIST_FRESH_MS = 60_000
 const MCP_TOOL_LIST_CACHE_LIMIT = 256
+// Harnesses give up on tool discovery after 30 seconds and do not ask again.
+// A scope lookup slower than this falls back to the gateway's own discovery,
+// which leaves time for the listing itself.
+const MCP_TOOL_LIST_SCOPE_WAIT_MS = 10_000
 
 function mcpHttpErrorCode(status: number) {
   if (status === 504 || status === 408) return "upstream_timeout"
   if (status === 401 || status === 403) return "upstream_auth"
   if (status >= 500) return "upstream_error"
+}
+
+function mcpToolHttpErrorCode(status: number) {
+  return mcpHttpErrorCode(status) ?? (status === 429 ? "rate_limited"
+    : status === 404 ? "not_found" : status === 400 || status === 422 ? "invalid_arguments"
+    : status === 413 ? "response_too_large" : "http_error")
+}
+
+const mcpToolCauses = {
+  invalid_arguments: "Invalid connector arguments",
+  not_found: "Connector resource not found",
+  permission_denied: "Connector access denied",
+  upstream_auth: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
+  response_too_large: "Connector response exceeded the size limit",
+  upstream_timeout: "Connector request timed out",
+  upstream_connection_error: "Connector connection failed",
+  upstream_error: "Upstream connector request failed",
+  rate_limited: "Connector rate limit exceeded",
+  tool_unavailable: "Connector tool is unavailable in this turn",
+  cancelled: "Connector request was cancelled",
+  credential_handoff_required: "The original requester must start a fresh turn",
+  http_error: "Connector HTTP request failed",
+  tool_failed: "Connector did not provide a safe error detail",
+}
+type McpToolCode = keyof typeof mcpToolCauses
+
+// How long the connector asked the caller to wait, in whole seconds, from a
+// Retry-After value or wording such as "Please retry after 1 seconds". A
+// number followed by a unit this does not know is not read as seconds.
+const mcpRetryUnit = "ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?"
+const mcpRetryAfterSignal = new RegExp(
+  `\\bretry[-_ ]after\\b["']?\\s*[:=]?\\s*["']?(\\d{1,5}(?:\\.\\d{1,3})?)(?:\\s*(${mcpRetryUnit})\\b|(?!\\s*[a-z]|\\d|\\.\\d))` +
+  `|\\b(?:retry|try again|wait)\\s+(?:in|for)\\s+(\\d{1,5}(?:\\.\\d{1,3})?)\\s*(${mcpRetryUnit})\\b` +
+  // "It resets in about 3 minutes."
+  `|\\bresets\\s+in\\s+(?:about\\s+)?(\\d{1,5}(?:\\.\\d{1,3})?)\\s*(${mcpRetryUnit})\\b`, "i")
+
+function mcpRetryAfterSeconds(signal: string | null | undefined) {
+  const match = signal ? mcpRetryAfterSignal.exec(signal) : undefined
+  if (!match) return
+  const unit = (match[2] ?? match[4] ?? match[6] ?? "s").toLowerCase()
+  const seconds = Number(match[1] ?? match[3] ?? match[5]) * (unit.startsWith("ms") || unit.startsWith("milli") ? 0.001
+    : unit.startsWith("m") ? 60 : unit.startsWith("h") ? 3600 : unit.startsWith("d") ? 86_400 : 1)
+  return Math.min(Math.max(Math.ceil(seconds), 1), 3600)
+}
+
+// The result is all the model sees of a limit, so it says how long to wait.
+function mcpRateLimitMessage(detail: string | undefined, retryAfter: number | undefined, text?: string) {
+  // A limit whose wait could not be read keeps the connector's own words, which may state it.
+  if (retryAfter === undefined && text) {
+    return `${text.replace(/[.\s]+$/, "")}. Follow any wait stated above; otherwise wait at least 10 seconds before retrying, and send calls to this connector one at a time.`
+  }
+  const advice = retryAfter === undefined
+    ? "The connector gave no retry time, so wait at least 10 seconds before retrying, and send its calls one at a time."
+    : `Wait ${retryAfter} second${retryAfter === 1 ? "" : "s"} before retrying, and send calls to this connector one at a time.`
+  const cause = detail?.replace(/[.\s]+$/, "")
+  return `${cause && cause.length + advice.length < 198 ? cause : mcpToolCauses.rate_limited}. ${advice}`
+}
+
+function mcpToolRetryable(code: McpToolCode, status: number | undefined) {
+  return code === "upstream_timeout" || code === "upstream_connection_error" || code === "rate_limited" ||
+    (code === "upstream_error" && (status === 502 || status === 503 || status === 504))
+}
+
+function parseMcpJson(text: string): unknown {
+  try { return JSON.parse(text) } catch { return undefined }
+}
+
+function mcpErrorFields(value: unknown) {
+  if (!value || typeof value !== "object") return
+  return value as { code?: unknown; status?: unknown; detail?: unknown; message?: unknown }
+}
+
+function mcpSignalStatus(signal: string) {
+  // No multiline flag: a bare `NNN:` prefix is a status only at the start of the text, never on a later line.
+  return Number(/^(?:Error:\s*)?([45]\d{2}):(?=\s|$)|\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b|\bstatus(?:\s+code)?(?:\s*[:=]\s*|\s+)([45]\d{2})\b|\b(400)(?= Bad Request\b)|\b(401)(?= Unauthorized\b)|\b(403)(?= Forbidden\b)|\b(404)(?= Not Found\b)|\b(408)(?= Request Timeout\b)|\b(429)(?= Too Many Requests\b)|\b(500)(?= Internal Server Error\b)|\b(502)(?= Bad Gateway\b)|\b(503)(?= Service Unavailable\b)|\b(504)(?= Gateway Timeout\b)/i
+    .exec(signal)?.slice(1).find(Boolean)) || undefined
+}
+
+// A bare "timeout" is a transient failure unless the text is about a timeout argument ("timeout must be positive",
+// "invalid timeout"). "limit exceeded" is a rate or quota limit unless it names a size ("page size limit exceeded").
+const mcpTimeoutSignal = /\b(?:timed out|deadline exceeded|ETIMEDOUT|TimeoutError)\b|(?<!\b(?:invalid|unsupported|unknown|bad|negative|missing)\s)\btimeout\b(?!\s(?:must|should|cannot|can't|is (?:invalid|required|too|out of)|parameter|argument|option|field|setting)\b)/i
+// "reached its Query Data Source usage limit" is a quota the caller waits out.
+const mcpRateLimitSignal = /\b(?:rate[ -]limit(?:ed|ing)?|quota exceeded|too many requests)\b|\breached (?:its|the|your) [^.\r\n]{0,60}\b(?:usage|rate|request|quota) limit\b|(?<!\b(?:size|length|depth|page|rows?|results?|characters?|tokens?|lines?|bytes?|files?|memory|recursion)\s)\blimit (?:is )?exceeded\b/i
+
+function classifyMcpToolError(error: unknown, blocks: string[] = []) {
+  const fields = mcpErrorFields(error)
+  const candidates = [fields?.detail, fields?.message, typeof error === "string" ? error : undefined, ...blocks]
+  const signals = candidates.filter((candidate): candidate is string => typeof candidate === "string")
+    .map(candidate => candidate.trimStart())
+  const statuses = signals.map(mcpSignalStatus)
+  const status = typeof fields?.status === "number" && Number.isInteger(fields.status) && fields.status >= 400 && fields.status <= 599
+    ? fields.status : statuses.find(Boolean)
+  const matches = (pattern: RegExp) => signals.some(signal => pattern.test(signal))
+  const parseError = signals.map(signal => signal.split(/[\r\n\u2028\u2029]/, 1)[0]).find(isMcpArgumentParseFailure)
+  const code = typeof fields?.code === "string" && Object.hasOwn(mcpToolCauses, fields.code) ? fields.code as McpToolCode
+    : fields?.code === -32601 ? "tool_unavailable"
+    : status !== undefined ? mcpToolHttpErrorCode(status)
+    : fields?.code === -32602 && matches(/\bTool [\w.-]{1,128} not found\b/i) ? "tool_unavailable"
+    : fields?.code === -32602 || parseError ||
+      matches(/^(?:Error:\s*)?query parse error\b|\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|failed validation|unexpected additional propert(?:y|ies))\b|^(?:Error:\s*)?validating "arguments": validating \S/im) ? "invalid_arguments"
+    : matches(/\bresponse(?: body)? exceeds (?:the )?maximum size\b/i) ? "response_too_large"
+    : matches(/\b(?:requires authori[sz]ation|protected by organization SAML enforcement)\b/i) ? "upstream_auth"
+    : matches(/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden|not allowed to (?:use|access|call|perform))\b/i) ? "permission_denied"
+    : fields?.code === -32001 || matches(mcpTimeoutSignal) ? "upstream_timeout"
+    : matches(/\b(?:aborted|cancelled|canceled|AbortError)\b/i) ? "cancelled"
+    : matches(/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i) ? "credential_handoff_required"
+    : matches(/\b(?:not found|missing upload|upload (?:is )?missing)\b/i) ? "not_found"
+    : matches(mcpRateLimitSignal) ? "rate_limited"
+    : matches(/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN)\b/i) ? "upstream_connection_error"
+    : "tool_failed"
+  const detail = code === "invalid_arguments" && parseError && /\bfailed to parse filter_json:/i.test(parseError)
+    ? "Invalid filter JSON in filter_json."
+    : code === "upstream_auth" ? undefined : safeMcpErrorDetail(fields?.detail) ??
+      safeMcpErrorDetail(status === undefined ? undefined : signals[statuses.indexOf(status)]) ??
+      signals.map(safeMcpErrorDetail).find(Boolean) ??
+      (code === "invalid_arguments" ? signals.map(invalidArgumentsDetail).find(Boolean) : undefined)
+  const retryAfter = code === "rate_limited" ? signals.map(mcpRetryAfterSeconds).find(Boolean) : undefined
+  // The reconnect guidance replaces an authorization failure's own text.
+  // A parsed error gives only its detail or message. Its other fields, such as
+  // data, stay upstream, so beside one only blocks that are not JSON are used.
+  const text = code === "upstream_auth" ? undefined : mcpErrorTextForCaller(
+    [fields?.detail, fields?.message, error].find(value => typeof value === "string" && value.trim()) ??
+    blocks.filter(block => !fields || typeof parseMcpJson(block) !== "object").join("\n"))
+  return { code, status, detail, text, retryAfter }
+}
+
+// A rejection worded as a chain, such as "filter_json failed validation:
+// Invalid attribute for issue property number", names what to change. It is
+// kept only when every link is safe on its own, so a quoted body never leaks,
+// and never when the line labels a credential such as "password: ...".
+// A rule about a flag, such as "max_messages requires include_messages=true",
+// is kept with the flag's literal value, and only when true or false is the
+// whole value. A schema rejection keeps its "validating ..." path and the rule
+// that failed ("validating /properties/body_format: enum"). What follows is
+// the value the caller sent, so it stays out of telemetry.
+const mcpSchemaRule = /^(enum|const|type|required|format|pattern|(?:min|max)(?:imum|Length|Items|Properties)|exclusiveM(?:in|ax)imum|multipleOf|uniqueItems|additionalProperties|(?:one|any|all)Of|not): /
+function invalidArgumentsDetail(signal: string) {
+  const first = signal.split(/[\r\n\u2028\u2029]/, 1)[0].replace(/^failed to [a-z ]{1,60}:\s*/i, "")
+  if (mcpCredentialMarker.test(first)) return
+  // A later "validating /...: " can be text the caller sent, so only the first pointer is the validator's own.
+  // The list of unexpected property names is the one remainder the chain below reads, and only in that exact shape.
+  const path = /^(?:Error:\s*)?(validating "arguments": validating root: (?:validating \/[\w\/.~$-]{1,80}: )?)(.*)$/.exec(first)
+  const schema = path && !/^unexpected additional propert(?:y|ies) \[[^\[\]]{0,400}\]$/.test(path[2]) ? path : undefined
+  const line = schema ? (schema[1] + (mcpSchemaRule.exec(schema[2])?.[1] ?? "")).replace(/:\s*$/, "")
+    : first.replace(/\b([A-Za-z_]\w{0,63})=(true|false)(?=[.,;)]?(?:\s|$))/g, "$1 $2")
+  if (line !== first && !line.includes(": ")) return safeMcpErrorDetail(line)
+  const names = line
+    .replace(/\[("[A-Za-z_]\w{0,63}"(?:(?:,\s*|\s+)"[A-Za-z_]\w{0,63}"){0,4})(?:,\s*)?\]/g,
+      (_list, quoted: string) => Array.from(quoted.matchAll(/"(\w+)"/g), ([, name]) => name).join(", "))
+  const links = names.split(/:\s+/, 5).map(link => safeMcpErrorDetail(link))
+  if (links.length < 2 || links.some(link => !link)) return
+  return safeMcpErrorDetail(links.join(". "))
+}
+
+type McpToolFailure = { code: McpToolCode; status?: number; detail?: string; text?: string; retryAfter?: number }
+
+function mcpToolHttpFailure(response: Response): McpToolFailure {
+  const header = response.status === 429 ? response.headers.get("retry-after") : null
+  // Retry-After is whole seconds or an HTTP date.
+  const seconds = header === null ? NaN : /^\s*\d{1,5}\s*$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000
+  return {
+    code: mcpToolHttpErrorCode(response.status), status: response.status,
+    ...(seconds >= 0 && { retryAfter: Math.min(Math.max(Math.ceil(seconds), 1), 3600) }),
+  }
+}
+
+function mcpToolError(message: unknown, id: string | number): McpToolFailure | undefined {
+  if (!message || typeof message !== "object") return
+  const envelope = message as { jsonrpc?: unknown; id?: unknown; error?: unknown; result?: {
+    isError?: unknown; content?: unknown; structuredContent?: { error?: unknown }
+  } }
+  if (envelope.jsonrpc !== "2.0" || envelope.id !== id) return
+  if (envelope.error !== undefined) return classifyMcpToolError(envelope.error)
+  if (envelope.result?.isError !== true) return
+  const content = envelope.result.content
+  const blocks: string[] = Array.isArray(content) ? content.slice(0, 64)
+    .flatMap(block => block?.type === "text" && typeof block.text === "string" ? [block.text] : []) : []
+  const error = envelope.result.structuredContent?.error ?? blocks
+    .map(text => (parseMcpJson(text) as { error?: unknown } | undefined)?.error).find(value => value != null)
+  return classifyMcpToolError(error, blocks)
+}
+
+async function inspectMcpToolReply(source: Readable, id: string | number) {
+  const chunks: Buffer[] = []
+  let bytes = 0
+  const iterator = source[Symbol.asyncIterator]()
+  try {
+    for (;;) {
+      const { done, value } = await iterator.next()
+      if (done) {
+        const failure = mcpToolError(parseMcpJson(Buffer.concat(chunks).toString("utf8").replace(/^\uFEFF/, "")), id)
+        if (failure) {
+          source.destroy()
+          return { failure }
+        }
+        break
+      }
+      const chunk = value as Buffer
+      chunks.push(chunk)
+      bytes += chunk.length
+      if (bytes > GATEWAY_REQUEST_BYTES) break
+    }
+  } catch (error) {
+    source.destroy()
+    throw error
+  }
+  // Replay the untouched prefix, then resume the original stream.
+  return { source: Readable.from((async function* () {
+    try {
+      yield* chunks
+      for (;;) {
+        const { done, value } = await iterator.next()
+        if (done) break
+        yield value
+      }
+    } finally {
+      source.destroy()
+    }
+  })(), { objectMode: false }) }
+}
+
+function rewriteMcpToolEvents(source: Readable, id: string | number, rewrite: (failure: McpToolFailure) => object) {
+  async function* events() {
+    let pending = ""
+    let record: string[] = []
+    let recordSize = 0
+    let failure: ReturnType<typeof mcpToolError>
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true })
+    const parser = createParser({ onEvent: event => { failure = mcpToolError(parseMcpJson(event.data), id) } })
+    const linePattern = /([^\r\n]*)(\r\n|\n|\r(?!$))/y
+    const finalLinePattern = /([^\r\n]*)(\r\n|\n|\r)/y
+    const dataField = /^(?:\uFEFF)?data(?=[:\r\n])/
+    const iterator = source[Symbol.asyncIterator]()
+    try {
+      for (;;) {
+        const chunk = await iterator.next()
+        pending += chunk.done ? decoder.decode() : decoder.decode(chunk.value, { stream: true })
+        const lines = chunk.done ? finalLinePattern : linePattern
+        lines.lastIndex = 0
+        let offset = 0
+        for (let match = lines.exec(pending); match; match = lines.exec(pending)) {
+          const [raw, line, ending] = match
+          offset = lines.lastIndex
+          if (!record.length && !dataField.test(raw)) {
+            yield raw
+            continue
+          }
+          record.push(raw)
+          recordSize += raw.length
+          if (recordSize > GATEWAY_REQUEST_BYTES) break
+          if (line) continue
+          failure = undefined
+          parser.feed(record.join("").replace(/\r\n?/g, "\n"))
+          if (failure) {
+            const payload = "data: " + JSON.stringify(rewrite(failure)) + ending
+            const data = record.findIndex(field => dataField.test(field))
+            for (const [index, field] of record.entries()) {
+              if (index === data) yield payload
+              else if (!dataField.test(field)) yield field
+            }
+          } else yield record.join("")
+          record = []
+          recordSize = 0
+        }
+        pending = pending.slice(offset)
+        if (recordSize + pending.length > GATEWAY_REQUEST_BYTES || chunk.done) {
+          yield* record
+          if (pending) yield pending
+          if (chunk.done) break
+          for (;;) {
+            const next = await iterator.next()
+            if (next.done) {
+              const tail = decoder.decode()
+              if (tail) yield tail
+              break
+            }
+            yield decoder.decode(next.value, { stream: true })
+          }
+          break
+        }
+      }
+    } finally {
+      source.destroy()
+    }
+  }
+  const stream = Readable.from(events(), { objectMode: false })
+  stream.once("close", () => source.destroy())
+  return stream
 }
 
 function mcpConnectionErrorCode(error: unknown) {
@@ -66,6 +360,15 @@ function mcpConnectionErrorCode(error: unknown) {
     }
   }
 }
+
+// A stalled or dropped `initialize` fails every tool call the harness queued
+// behind it, and harnesses do not retry the handshake. A healthy handshake
+// answers in a second or two, so each attempt gets 10 seconds for headers and
+// body: two attempts still finish inside the 30 seconds MCP clients commonly
+// allow for startup. A session-less `initialize` has no side effect to repeat.
+const MCP_INITIALIZE_TIMEOUT_MS = 10_000
+const MCP_INITIALIZE_ATTEMPTS = 2
+const mcpRetryableStatus = (status: number) => status === 502 || status === 503 || status === 504
 
 // LiteLLM's /mcp rejects date-based protocol versions newer than the revision
 // it implements with HTTP 400, which harnesses then retry. Clamp newer
@@ -108,7 +411,17 @@ function relayPurpose(path: string) {
   if (path === managementPath) return "run-management"
   if (path === skillsPath) return "run-skills"
   if (path === imagesPath) return "run-images"
-  return path === "/mcp" ? "run-mcp" : "run"
+  return path === "/mcp" || path === adminMcpPath ? "run-mcp" : "run"
+}
+
+// A turn with secrets calls this relay without the runner's own relay in between. Claude Code
+// then sends its run credential as x-api-key, next to a placeholder bearer token.
+function openRunAccess(request: FastifyRequest, login: DelegatedGatewayLogin, path: string) {
+  const { authorization, "x-api-key": key } = request.headers
+  for (const token of [authorization?.startsWith("Bearer ") && authorization.slice(7), key]) {
+    const access = typeof token === "string" && login.open<RunAccess>(relayPurpose(path), token)
+    if (access) return access
+  }
 }
 
 export function extractGatewayRelayTraceparent(
@@ -117,10 +430,7 @@ export function extractGatewayRelayTraceparent(
 ): string | undefined {
   const path = request.url.split("?")[0]
   if (!path.startsWith("/api/internal/gateway/")) return undefined
-  const authorization = request.headers.authorization
-  const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
-  if (typeof token !== "string") return undefined
-  const access = login.open<RunAccess>(relayPurpose(path.slice("/api/internal/gateway".length)), token)
+  const access = openRunAccess(request, login, path.slice("/api/internal/gateway".length))
   if (!access || access.expires <= Date.now()) return undefined
   return access.traceparent || undefined
 }
@@ -205,6 +515,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
   const configuredKeepAlive = Number(process.env.MOYAI_GATEWAY_KEEPALIVE_MS)
   const keepAliveMs = Number.isInteger(configuredKeepAlive) && configuredKeepAlive >= 0 && configuredKeepAlive <= 2 ** 31 - 1
     ? configuredKeepAlive : 15_000
+  const configuredInitialize = Number(process.env.MOYAI_GATEWAY_MCP_INITIALIZE_TIMEOUT_MS)
+  const initializeTimeoutMs = Number.isInteger(configuredInitialize) && configuredInitialize > 0 && configuredInitialize <= 2 ** 31 - 1
+    ? configuredInitialize : MCP_INITIALIZE_TIMEOUT_MS
   const toolLists = new Map<string, { until: number; message: { result: unknown } }>()
   const readToolList = (key: string) => {
     const entry = toolLists.get(key)
@@ -231,14 +544,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
     register(scripts, "/v1/models", true)
     register(scripts, "/*", true)
   })
-  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, managementPath, imagesPath, geminiPath]) {
+  for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", adminMcpPath, skillsPath, managementPath, imagesPath, geminiPath]) {
     register(app, path, false)
   }
 
   function register(routes: FastifyInstance, registered: string, script: boolean) {
     const route = script ? `/scripts${registered}` : registered
     const catalog = registered === "/v1/models"
-    const mcp = registered === "/mcp"
+    const adminMcp = registered === adminMcpPath
+    const mcp = registered === "/mcp" || adminMcp
     const gemini = registered === geminiPath
     const modelRelay = !mcp && route !== managementPath && route !== skillsPath && route !== imagesPath
     const earlyTraceParent = modelRelay && !catalog
@@ -247,15 +561,27 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
       url: `/api/internal/gateway${route}`,
       bodyLimit: GATEWAY_REQUEST_BYTES,
       config: { earlyTraceParent },
+      // Fastify's body-limit rejection otherwise leaves no trace of which
+      // component refused the request or at what limit.
+      errorHandler(error, _request, reply) {
+        if ((error as { code?: string }).code === "FST_ERR_CTP_BODY_TOO_LARGE") {
+          getActiveRecordingSpan()?.setAttributes({
+            "moyai.gateway.rejection_reason": "request_too_large",
+            "moyai.gateway.request_byte_limit": GATEWAY_REQUEST_BYTES,
+          })
+          const message = `The request body exceeds the Moyai relay limit of ${GATEWAY_REQUEST_BYTES} bytes. Reduce the request size; repeating the same call cannot succeed.`
+          const payload = { type: "request_too_large", message }
+          return reply.code(413).send(registered.startsWith("/v1/messages") ? { type: "error", error: payload } : { error: payload })
+        }
+        return reply.send(error)
+      },
       async handler(request, reply) {
         let path = registered
         let search = ""
         if (gemini && !/^[\w./-]+:streamGenerateContent$/.test((request.params as { modelOperation: string }).modelOperation)) {
           return reply.code(404).send({ error: "Unknown Gemini operation." })
         }
-        const authorization = request.headers.authorization
-        const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : request.headers["x-api-key"]
-        const access = typeof token === "string" && login.open<RunAccess>(relayPurpose(route), token)
+        const access = openRunAccess(request, login, route)
         if (!access) return reply.code(401).send({ error: "Invalid run credential" })
         const activityExpiry = typeof access.runId === "string" && store instanceof PostgresStore
           ? await store.getTurnRelayExpiry(access.runId) : 0
@@ -291,8 +617,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           !await activeCredentialGrant(store, {
             runId: run.id, sessionId: session.id, userId: grantPrincipal, writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires,
           }, { creatorOptional: true })) return refuseInactive("grant_inactive")
+        if (adminMcp && (!access.adminMcp || !adminMcpSession(run, session) || !await gateway.adminMcpEnabled())) {
+          return refuseInactive("admin_mcp_disabled")
+        }
         const inlineMcp = modelRelay && hasInlineMcp(request.body)
         if ((access.service || run.initiatorSource === "connector") && inlineMcp) return refuseInactive("service_inline_mcp")
+        if (session.unpersonalized && inlineMcp) return reply.code(403).send({ error: "Connectors are off in this unpersonalized chat." })
+        if (inlineMcp && reachesManagementServer(request.body)) {
+          return reply.code(403).send({ error: "Use this session's own Moyai tools instead." })
+        }
         // Every creator credential an automation holds is rechecked against the
         // stored automation, creator and team on each request.
         if (automation && !access.service) {
@@ -380,6 +713,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           const archive = await gateway.skills.archive(access, input.skill)
           recordGatewayUse(store, "skills")
+          // The durable record of which skill a session loaded. Nothing else stores the name, so this
+          // stays even if the Usage dashboard that reads it changes. A load never fails over it.
+          const name = typeof input.skill === "string" ? input.skill : input.skill.name
+          await store.appendEvent(session.id, run.id, "skill_loaded", { name }).catch(() => {})
           return reply.type("application/zip").send(archive)
         }
 
@@ -401,11 +738,14 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         if (rpc?.method === "tools/call" && (rpc.params?.arguments as { litellm_tool_target?: string } | undefined)?.litellm_tool_target === "litellm_memory") {
           return reply.code(403).send({ error: "Use the knowledge tools for this session." })
         }
+        if (rpc?.method === "tools/call" && isManagementTool(rpc.params?.name)) {
+          return reply.code(403).send({ error: "Use this session's own Moyai tools instead." })
+        }
         const selection = policy?.mcpSelection
         const manual = usesMcp && Array.isArray(selection) ? selection : undefined
         let servers = manual && botMcpServers(manual, rpc)
         if (manual && !servers) return reply.code(403).send({ error: "This bot cannot use that MCP tool." })
-        if (access.perUser && !access.connectorId && rpc?.method === "tools/list") {
+        if (!adminMcp && access.perUser && !access.connectorId && rpc?.method === "tools/list") {
           // Scope only discovery. LiteLLM enforces the calling user's grants on
           // every invocation, including changes since discovery.
           // A gateway can allow /mcp without exposing its management API.
@@ -413,7 +753,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const revision = access.runRevision ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
           if (revision === null) return refuseInactive("grant")
           try {
-            servers = await gateway.connectedMcpScope(access.userId, revision, servers)
+            servers = await gateway.connectedMcpScope(access.userId, revision, servers, MCP_TOOL_LIST_SCOPE_WAIT_MS)
           } catch {
             if (!await login.hasActiveGrant(access.userId, revision)) return refuseInactive("grant")
           }
@@ -434,11 +774,20 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           "moyai.gateway.kind": script ? "script" : catalog ? "catalog" : mcp ? "mcp" : "model",
           ...(rpc ? { "mcp.method": rpc.method } : {}),
         }
+        const relayStartedAt = performance.timeOrigin + performance.now()
         const relayParent = earlyTraceParent ? startEarlyParent(spanName, attributes, parentCtx) : parentCtx
         const relaySpan = getTracer().startSpan(spanName, { kind: SpanKind.CLIENT, attributes }, relayParent)
         const relayCtx = earlyTraceParent ? earlyParentContext(relayParent, relaySpan) : trace.setSpan(relayParent, relaySpan)
         const abort = new AbortController()
         let firstTokenSpan: Span | undefined
+        let firstTextSpan: Span | undefined
+        const endFirstText = (outcome: "text" | "stream_end" | "error", receivedAt?: number) => {
+          if (!firstTextSpan) return
+          firstTextSpan.setAttribute("moyai.gateway.first_text.outcome", outcome)
+          if (outcome === "error") firstTextSpan.setStatus({ code: SpanStatusCode.ERROR })
+          firstTextSpan.end(receivedAt)
+          firstTextSpan = undefined
+        }
         const endFirstToken = (status: SpanStatusCode, kind?: string, receivedAt?: number) => {
           if (!firstTokenSpan) return
           abort.signal.removeEventListener("abort", abortFirstToken)
@@ -457,6 +806,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           if (spanEnded) return
           spanEnded = true
           endFirstToken(err ? SpanStatusCode.ERROR : SpanStatusCode.OK)
+          endFirstText(err || abort.signal.aborted ? "error" : "stream_end")
           if (err) {
             relaySpan.recordException(err instanceof Error ? err : new Error(String(err)))
             relaySpan.setStatus({
@@ -520,17 +870,38 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const mcpAuthFailure = (failure: GatewayMcpAuthFailure) => reply.code(401).header("cache-control", "no-store")
           .header(GATEWAY_MCP_ERROR_HEADER, failure.code).send(failure)
         const mcpToolCallId = rpc?.method === "tools/call" && !isArtifactTool(rpc.params?.name) ? rpc.id : undefined
-        const mcpToolFailure = (code: string, status?: number) => {
+        // The span keeps the safe detail. The model gets the connector's own words.
+        const mcpToolFailurePayload = ({ code, status, detail, text, retryAfter }: McpToolFailure) => {
+          const safe = code === "rate_limited" ? mcpRateLimitMessage(detail, retryAfter) : detail ?? mcpToolCauses[code]
+          const message = code === "rate_limited" ? mcpRateLimitMessage(detail, retryAfter, text) : text ?? safe
+          relaySpan.setAttributes({
+            "moyai.tool.error.type": "mcp." + code,
+            "moyai.tool.error.detail": safe,
+          })
           relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: "mcp." + code })
           endSpan()
-          return reply.code(200).header("cache-control", "no-store").send({
+          return {
             jsonrpc: "2.0", id: mcpToolCallId, result: { isError: true, content: [{
               type: "text", text: JSON.stringify({ error: {
-                code, status, ...(code === "upstream_auth" && {
-                  message: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
-                }),
+                code, status, message, retryable: mcpToolRetryable(code, status),
+                // The runner records this on its tool span in place of the longer message.
+                ...(message !== safe && { detail: safe }),
+                ...(retryAfter !== undefined && { retry_after_seconds: retryAfter }),
               } }),
             }] },
+          }
+        }
+        const mcpToolFailure = (failure: McpToolFailure) =>
+          reply.code(200).header("cache-control", "no-store").send(mcpToolFailurePayload(failure))
+        const mcpFailure = (status: number, code: string | undefined, cause: string, retryable: boolean) => {
+          relaySpan.setAttribute("http.response.status_code", status)
+          relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: cause })
+          endSpan()
+          return reply.code(status).header("cache-control", "no-store").send({
+            error: `LiteLLM could not complete this MCP request. (${cause})`,
+            code,
+            status,
+            ...(retryable && { retryable }),
           })
         }
         try {
@@ -580,7 +951,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
             const input = ImageRequestSchema.parse(request.body)
             const image = await context.with(relayCtx, () =>
-              generateImage(login, access, run.modelId, input, headers, abort.signal, isDotSession(session)))
+              generateImage(login, access, run.modelId, input, headers, abort.signal))
             // Generation can take minutes. Check revocation and sandbox ownership
             // again before a late result can enter the session or workspace.
             const live = await store.getRun(run.id)
@@ -607,7 +978,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           // A stateful MCP session can only be reused by the run that initialized it.
           const mcpSession = request.headers["mcp-session-id"]
-          const purpose = `mcp-session:${run.id}`
+          const purpose = adminMcp ? `admin-mcp-session:${run.id}` : `mcp-session:${run.id}`
           if (mcp && (closing || mcpSession !== undefined)) {
             const id = typeof mcpSession === "string" && login.open<{ id: string }>(purpose, mcpSession)?.id
             if (!id) {
@@ -668,12 +1039,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               const endpoint = gemini ? "gemini/streamGenerateContent" : path.slice("/v1/".length)
               const params = request.body as Record<string, unknown>
               const forwarded = applyModelPolicy(endpoint, gemini ? params : { ...params, model: modelId }, policy)
-              if (isDotSession(session)) forwarded["no-log"] = true
               if (endpoint === "messages" || endpoint === "responses" || endpoint === "chat/completions") {
                 const effort = modelThinkingEffort(endpoint, forwarded)
                 relaySpan.setAttributes({
                   "moyai.gateway.thinking_effort": effort ?? "none",
                   "moyai.gateway.thinking_effort_source": effort === undefined ? "none"
+                    // An effort pinned on the run is the person's choice, even when the request agrees.
+                    // A messages call without adaptive thinking never takes the pin.
+                    : policy?.reasoningEffortPinned && effort === policy.reasoningEffort
+                      && (endpoint !== "messages" || policy.adaptiveThinking) ? "run"
                     : effort === modelThinkingEffort(endpoint, params) ? "request" : "policy_default",
                 })
               }
@@ -708,6 +1082,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           let response: Response
           let toolListKey: string | undefined
           let closeNewSession: (() => void) | undefined
+          let initialized: Awaited<ReturnType<typeof jsonRpcReply>> | undefined
+          let retriedInitialize = false
           if (mcp) {
             if (!closing) {
               abort.signal.throwIfAborted()
@@ -725,7 +1101,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             // scope, the bot's tool selection and the forwarded (clamped)
             // protocol version, so a rotation or scope change never serves a
             // stale catalog.
-            const replayScope = !closing && rpc?.method === "tools/list" && rpc.id !== undefined &&
+            const replayScope = !adminMcp && !closing && rpc?.method === "tools/list" && rpc.id !== undefined &&
               mcpSession === undefined && rpc.params?.cursor === undefined && !access.perUser && !access.connectorId
               ? await login.sharedMcpDiscoveryScope(access.userId, revision) : undefined
             toolListKey = replayScope !== undefined
@@ -739,29 +1115,94 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               endSpan()
               return reply.header("cache-control", "no-store").send({ ...fresh, id: rpc!.id })
             }
-            const sendMcp = access.perUser ? login.connectorRequest.bind(login)
+            const sendMcp = adminMcp || access.perUser ? login.connectorRequest.bind(login)
               : access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
-            try {
-              response = await context.with(relayCtx, async () =>
-                sendMcp(access.userId, path, {
-                  method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
-                  // Give MCP DELETE a bounded chance to finish even after disconnect.
-                  signal: closing ? AbortSignal.timeout(4000) : abort.signal,
-                }, revision))
-            } catch (err) {
-              const code = mcpToolCallId !== undefined && !abort.signal.aborted ? mcpConnectionErrorCode(err) : undefined
-              if (code) return mcpToolFailure(code)
-              throw err
+            const dispatch = (signal: AbortSignal) => context.with(relayCtx, async () =>
+              sendMcp(access.userId, path, {
+                method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body), signal,
+              }, revision))
+            const closeUpstreamSession = (id: string) => {
+              const sessionHeaders = new Headers(headers)
+              sessionHeaders.set("mcp-session-id", id)
+              void sendMcp(access.userId, path, {
+                method: "DELETE", headers: sessionHeaders, signal: AbortSignal.timeout(4000),
+              }, revision).then(response => response.body?.cancel()).catch(() => {})
+            }
+            // Only a handshake that is not yet bound to a session is repeated:
+            // tools/call is not idempotent and session requests carry state.
+            const handshakeId = !closing && rpc?.method === "initialize" && mcpSession === undefined ? rpc.id : undefined
+            if (handshakeId !== undefined) {
+              for (let attempt = 1; ; attempt++) {
+                const last = attempt === MCP_INITIALIZE_ATTEMPTS
+                const expiry = new AbortController()
+                const timer = setTimeout(() => expiry.abort(new DOMException("The MCP handshake timed out.", "TimeoutError")),
+                  initializeTimeoutMs)
+                const deadline = AbortSignal.any([abort.signal, expiry.signal])
+                // The caller may already be gone, in which case no abort event follows.
+                const expired = new Promise<never>((_resolve, reject) => deadline.aborted ? reject(deadline.reason)
+                  : deadline.addEventListener("abort", () => reject(deadline.reason), { once: true }))
+                expired.catch(() => {})
+                // An abandoned attempt may already have opened a session.
+                const discard = (stale?: Response) => {
+                  const id = stale?.headers.get("mcp-session-id")
+                  if (id) closeUpstreamSession(id)
+                  void stale?.body?.cancel().catch(() => {})
+                }
+                let candidate: Response | undefined
+                let failure: { error: unknown; code?: string } | undefined
+                try {
+                  // Work ahead of the request, such as a credential refresh,
+                  // does not take the signal, so the wait itself is bounded.
+                  const pending = dispatch(deadline)
+                  pending.then(late => { if (failure) discard(late) }, () => {})
+                  candidate = await Promise.race([pending, expired])
+                  if (candidate.ok) {
+                    // The reply is buffered up to its JSON-RPC response so the
+                    // deadline also covers a body that stalls after headers.
+                    const reading = candidate.body ? jsonRpcReply(candidate, handshakeId)
+                      : Promise.reject(new Error("Missing gateway MCP response."))
+                    reading.catch(() => {})
+                    initialized = await Promise.race([reading, expired])
+                  }
+                } catch (error) {
+                  // Past the headers, any failure is a dropped or unusable reply.
+                  // A caller that disconnected is never retried.
+                  failure = { error, code: abort.signal.aborted ? undefined
+                    : mcpConnectionErrorCode(error) ?? (candidate ? "upstream_connection_error" : undefined) }
+                } finally {
+                  clearTimeout(timer)
+                }
+                if (candidate && !failure && (last || !mcpRetryableStatus(candidate.status))) {
+                  // A failed reply is never forwarded with its session, so the
+                  // caller could not close one it opened.
+                  const unusable = candidate.ok ? null : candidate.headers.get("mcp-session-id")
+                  if (unusable) closeUpstreamSession(unusable)
+                  response = candidate
+                  break
+                }
+                discard(candidate)
+                const code = failure ? failure.code : mcpHttpErrorCode(candidate!.status)
+                if (failure && !code) throw failure.error
+                if (failure && last) return mcpFailure(code === "upstream_timeout" ? 504 : 502, code, code!, true)
+                retriedInitialize = true
+                relaySpan.setAttribute("moyai.gateway.mcp_initialize_retry",
+                  failure ? code! : `HTTP ${candidate!.status}: ${code}`)
+              }
+            } else {
+              try {
+                // Give MCP DELETE a bounded chance to finish even after disconnect.
+                response = await dispatch(closing ? AbortSignal.timeout(4000) : abort.signal)
+              } catch (err) {
+                const code = mcpToolCallId !== undefined && !abort.signal.aborted ? mcpConnectionErrorCode(err) : undefined
+                if (code) return mcpToolFailure({ code })
+                throw err
+              }
             }
             const newSessionId = response.headers.get("mcp-session-id")
             if (rpc?.method === "tools/list" && mcpSession === undefined && newSessionId) {
               closeNewSession = () => {
                 closeNewSession = undefined
-                const sessionHeaders = new Headers(headers)
-                sessionHeaders.set("mcp-session-id", newSessionId)
-                void sendMcp(access.userId, path, {
-                  method: "DELETE", headers: sessionHeaders, signal: AbortSignal.timeout(4000),
-                }, revision).then(response => response.body?.cancel()).catch(() => {})
+                closeUpstreamSession(newSessionId)
               }
               if (!response.ok || abort.signal.aborted) closeNewSession()
               else reply.raw.once("close", () => {
@@ -774,14 +1215,31 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             response = await withModelRenewal(store, login, access, run, session, expires, abort.signal, keepAlive, sendModel)
           }
           relaySpan.setAttribute("http.response.status_code", response.status)
-          const mcpErrorCode = mcpToolCallId !== undefined ? mcpHttpErrorCode(response.status) : undefined
-          if (mcpErrorCode) {
+          // Which upstream credential path served the call, and the gateway's
+          // own request id, so a relay error links to the serving gateway pod.
+          relaySpan.setAttribute("moyai.gateway.upstream_selection",
+            access.service ? "service" : script ? "script"
+            : mcp && access.perUser ? "connector" : mcp && access.connectorId ? "exchange" : "login")
+          const upstreamRequestId = response.headers.get("x-litellm-call-id") ?? response.headers.get("x-request-id")
+          if (upstreamRequestId && /^[\w.-]{1,128}$/.test(upstreamRequestId)) {
+            relaySpan.setAttribute("moyai.gateway.upstream_request_id", upstreamRequestId)
+          }
+          const mcpErrorCode = mcp ? mcpHttpErrorCode(response.status) : undefined
+          // A 404 can also mean the upstream MCP session expired.
+          if (mcpToolCallId !== undefined && response.status >= 400 && response.status <= 599 &&
+            !(response.status === 404 && mcpSession !== undefined)) {
             void response.body?.cancel().catch(() => {})
-            return mcpToolFailure(mcpErrorCode, response.status)
+            return mcpToolFailure(mcpToolHttpFailure(response))
           }
           if (!response.ok || (!mcp && !script && !response.body)) {
             stopKeepAlive()
             endFirstToken(SpanStatusCode.ERROR)
+            if (mcp) {
+              void response.body?.cancel().catch(() => {})
+              const status = response.status
+              const cause = mcpErrorCode ? `HTTP ${status}: ${mcpErrorCode}` : `HTTP ${status}`
+              return mcpFailure(status, mcpErrorCode, cause, retriedInitialize && mcpRetryableStatus(status))
+            }
             const timer = streamingModel ? armIdleTimeout() : undefined
             let rawError: string
             try {
@@ -791,20 +1249,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               clearTimeout(timer)
             }
             if (response.ok) await response.body?.cancel()
-            const kind = mcp ? "MCP" : "model"
             const status = response.ok ? 502 : response.status
             const parsed = sanitizeGatewayError(rawError)
-            const fallback = `LiteLLM could not complete this ${kind} request.`
+            const fallback = "LiteLLM could not complete this model request."
             const safeMessage = parsed.message || fallback
             console.error(
-              `[moyai-gateway] ${kind} request failed (HTTP ${status}) run=${run.id} model=${direct ? "none" : modelId} path=${path}: ${safeMessage}`,
+              `[moyai-gateway] model request failed (HTTP ${status}) run=${run.id} model=${direct ? "none" : modelId} path=${path}: ${safeMessage}`,
             )
             relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${status}: ${safeMessage}` })
             endSpan()
             if (reply.raw.headersSent) return streamError(safeMessage)
-            if (mcp) {
-              return reply.code(status).header("cache-control", "no-store").send({ error: fallback })
-            }
             if (path.startsWith("/v1/messages")) {
               return reply.code(status).send({
                 type: "error",
@@ -836,6 +1290,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
             return reply.send()
           }
+          if (initialized) {
+            relaySpan.setStatus({ code: SpanStatusCode.OK })
+            endSpan()
+            return reply.send(initialized)
+          }
           if (access.perUser && rpc?.method === "tools/call" && rpc.id !== undefined &&
             (rpc.params?.name === "litellm_publish_artifact" || rpc.params?.name === "litellm_publish_files")) {
             const message = await publishedArtifact(response, rpc.id, login.publicUrl, async artifactId => {
@@ -862,6 +1321,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const contentType = response.headers.get("content-type") || "application/json"
           const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
           let source = Readable.fromWeb(response.body)
+          if (mcpToolCallId !== undefined && response.status === 200) {
+            if (isEventStream) {
+              source = rewriteMcpToolEvents(source, mcpToolCallId, mcpToolFailurePayload)
+            } else {
+              const inspected = await inspectMcpToolReply(source, mcpToolCallId)
+              if (inspected.failure) return mcpToolFailure(inspected.failure)
+              source = inspected.source
+            }
+          }
           if (streamingModel) {
             const upstream = source
             const chunks = upstream.iterator()
@@ -892,9 +1360,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             source = Readable.from(relayChunks(), { objectMode: false })
             source.once("close", () => upstream.destroy())
           }
-          const stream = !firstTokenSpan ? source
-            : path === "/v1/messages" && isEventStream ? observeAnthropicSse(source, relaySpan, onFirstToken)
-            : observeFirstChunk(source, onFirstToken)
+          let stream = source
+          if (firstTokenSpan && path === "/v1/messages" && isEventStream) {
+            firstTextSpan = getTracer().startSpan("moyai.gateway.first_text", {
+              startTime: relayStartedAt,
+              attributes: { "moyai.run_id": run.id },
+            }, relayCtx)
+            stream = observeAnthropicSse(source, relaySpan, onFirstToken, at => endFirstText("text", at))
+          } else if (firstTokenSpan) {
+            stream = observeFirstChunk(source, onFirstToken)
+          }
           stream.once("end", () => {
             if (!spanEnded) relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()

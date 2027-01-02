@@ -21,6 +21,7 @@ import { RunnerDisconnected, SessionOrchestrator, toolFirstProgress } from "./li
 import { OpenSandboxProvider, type SandboxProvider } from "./opensandbox.js"
 import { wakePrefix } from "./tasks.js"
 import { LocalWarmSlots } from "./warm-slots.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
@@ -265,6 +266,8 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   let reattachRun: string | undefined
   let fallbackRun: string | undefined
   let warmFollowUp: string | undefined
+  let unobservedModel = false
+  let deltas: string[] | undefined
   const submit = t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
     if (reattachRun) {
       assert.match(url, new RegExp(`^http://runner[.]test/turns/${reattachRun}/events[?]`))
@@ -288,9 +291,24 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       { type: "tool_call", callId: "compact", name: "Compact conversation", input: {} },
       { type: "tool_result", callId: "compact", output: "", isError: false },
     ] : []
-    const output = warmFollowUp ? [] : [{ type: "delta", text: "Warm turn worked" }]
-    return new Response([...compaction, ...output, { type: "complete", text: "Warm turn worked" }]
-      .map(event => JSON.stringify(event) + "\n").join(""))
+    const output = warmFollowUp ? [] : (deltas ?? ["Warm turn worked"]).map((text, index) => ({ type: "delta", text,
+      ...(fallbackRun || reattachRun || index ? {} : {
+        ttfr: { preparationMs: 1, setupMs: 2, promptMs: 3, ...(unobservedModel ? {} : { modelMs: 2 }) },
+      }) }))
+    if (!fallbackRun && !reattachRun && !warmFollowUp) await delay(10)
+    const lines = [...compaction, ...output, { type: "complete", text: deltas?.join("").trim() ?? "Warm turn worked" }]
+      .map(event => JSON.stringify(event) + "\n")
+    if (!deltas) return new Response(lines.join(""))
+    // Scripted deltas arrive apart, so a wait after the first one is measurable.
+    return new Response(new ReadableStream({
+      async start(controller) {
+        for (const [index, line] of lines.entries()) {
+          if (index) await delay(30)
+          controller.enqueue(new TextEncoder().encode(line))
+        }
+        controller.close()
+      },
+    }))
   })
   const execute = (runId: string) => sessions.recoverTurn({ id: runId, runId, sessionId: session.id, kind: "turn" }, new AbortController().signal)
   const principal = { source: "web" as const, userId: session.userId }
@@ -367,8 +385,19 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     if (mode === "fresh") {
       assert.equal(traced?.attributes["moyai.runner.output.kind"], id === run.id ? "delta" : "tool_call")
       assert.ok(Number(traced?.attributes["moyai.run.runner_first_output_ms"]) >= 0)
+      assert.equal(traced?.attributes["moyai.run.initiator_source"], "web")
+      // First activity shares first_token_ms's clock. A tool-first turn has it without any reply text.
+      const firstActivityMs = traced?.attributes["moyai.run.first_activity_ms"]
+      assert.ok(typeof firstActivityMs === "number" && firstActivityMs >= 0)
+      const firstTokenMs = traced?.attributes["moyai.run.first_token_ms"]
+      if (id === followUp.id) assert.equal(firstTokenMs, undefined)
+      else assert.ok(firstActivityMs <= Number(firstTokenMs))
+    } else {
+      assert.equal(traced?.attributes["moyai.run.first_activity_ms"], undefined)
     }
   }
+  assert.equal(exporter.getFinishedSpans().find(span => span.name === "moyai.session.run"
+    && span.attributes["moyai.run_id"] === wake.id)?.attributes["moyai.run.first_activity_ms"], undefined)
   for (const [id, count] of [[run.id, 1], [followUp.id, 0], [reattach.id, 0], [fallback.id, 1], [wake.id, 0]] as const) {
     const firstTokenTimes: number[] = []
     for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
@@ -376,11 +405,19 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       assert.ok(span, name)
       assert.equal(span.events.filter(event => event.name === "first_token").length, count, `${name} first_token count for ${id}`)
       const firstTokenMs = span.attributes["moyai.run.first_token_ms"]
+      const stages = ["pre_admission", "admission", "runner_transport", "runner_preparation", "harness_setup",
+        "model_stream_active", "harness_prompt_other", "runner_unresolved"].map(stage => span.attributes[`moyai.run.ttfr.${stage}_ms`])
       if (count) {
         assert.ok(typeof firstTokenMs === "number" && firstTokenMs >= 0)
+        assert.ok(stages.every(stage => typeof stage === "number" && stage >= 0), "missing TTFR stages")
+        assert.equal(stages.reduce<number>((sum, stage) => sum + Number(stage), 0), firstTokenMs)
+        assert.deepEqual(stages.slice(3, 7), id === run.id ? [1, 2, 2, 1] : [0, 0, 0, 0])
+        if (id === run.id) assert.equal(stages[7], 0)
+        else assert.equal(stages[2], 0, "legacy runner has no phase timings")
         firstTokenTimes.push(firstTokenMs)
       } else {
         assert.equal(firstTokenMs, undefined)
+        assert.deepEqual(stages, Array(8).fill(undefined))
       }
       if (id === fallback.id) {
         assert.deepEqual(span.events.filter(event => event.name === "runner_first_output" || event.name === "first_token")
@@ -402,6 +439,56 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       count: typeof point.value === "object" && "count" in point.value ? point.value.count : undefined,
     })), [{ mode, count }])
   }
+  fallbackRun = undefined
+  unobservedModel = true
+  const { run: bypass } = await sessions.startTurn({
+    sessionId: session.id, userId: session.userId, prompt: "Bypass relay", initiator: principal,
+  })
+  await execute(bypass.id)
+  for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
+    const span = exporter.getFinishedSpans().find(span => span.name === name && span.attributes["moyai.run_id"] === bypass.id)
+    assert.ok(span, name)
+    const attributes = span.attributes
+    assert.equal(attributes["moyai.run.ttfr.harness_prompt_unobserved_ms"], 3)
+    assert.equal(attributes["moyai.run.ttfr.model_stream_active_ms"], undefined)
+    assert.equal(attributes["moyai.run.ttfr.harness_prompt_other_ms"], undefined)
+    const stages = Object.entries(attributes).filter(([key]) => key.startsWith("moyai.run.ttfr."))
+    assert.equal(stages.reduce((sum, [, value]) => sum + Number(value), 0), attributes["moyai.run.first_token_ms"])
+  }
+  unobservedModel = false
+
+  // A turn that streams only blank text showed nobody anything, so it is neither
+  // a first reply nor first activity. Blank text ahead of the answer does not
+  // start the clock early, and the runner's phase timings still apply.
+  // An entity split across deltas is not visible until it turns out to be more than blank.
+  // A reply that ends on an unfinished entity is visible text, counted when the reply ends.
+  for (const [texts, replied] of [
+    [["\n\n"], false], [["&nb", "sp;"], false], [["\n\n", "Answer"], true], [["&nb", "sp;", "Answer"], true],
+    [["&copy"], true],
+  ] as const) {
+    deltas = [...texts]
+    const { run: turn } = await sessions.startTurn({
+      sessionId: session.id, userId: session.userId, prompt: "Blank", initiator: principal,
+    })
+    await execute(turn.id)
+    assert.equal((await store.getRun(turn.id))?.status, "completed")
+    for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
+      const span = exporter.getFinishedSpans().find(span => span.name === name && span.attributes["moyai.run_id"] === turn.id)
+      assert.ok(span, name)
+      assert.equal(span.events.filter(event => event.name === "first_token").length, replied ? 1 : 0, name)
+      assert.equal(typeof span.attributes["moyai.run.first_token_ms"], replied ? "number" : "undefined", name)
+      assert.equal(typeof span.attributes["moyai.run.first_activity_ms"], replied ? "number" : "undefined", name)
+      if (replied) {
+        assert.deepEqual(["runner_preparation", "harness_setup", "model_stream_active", "harness_prompt_other"]
+          .map(stage => span.attributes[`moyai.run.ttfr.${stage}_ms`]), [1, 2, 2, 1])
+        // The wait between the blank lead and the answer is harness time, not transport.
+        assert.ok(Number(span.attributes["moyai.run.ttfr.harness_prompt_unobserved_ms"]) >= 20 * (texts.length - 1), name)
+        const stages = Object.entries(span.attributes).filter(([key]) => key.startsWith("moyai.run.ttfr."))
+        assert.equal(stages.reduce((sum, [, value]) => sum + Number(value), 0), span.attributes["moyai.run.first_token_ms"])
+      }
+    }
+  }
+  deltas = undefined
 })
 
 // A worker handoff must not silence the tool-first fallback: the replacement
@@ -1058,7 +1145,7 @@ for (const noMcpTools of [false, true]) it(noMcpTools
   const ownerId = `bot-early-attach-${randomUUID()}`
   const botId = `bot-${randomUUID()}`
   const now = new Date().toISOString()
-  await store.upsertBot(BotSchema.parse({
+  await botStore(store).upsertBot(BotSchema.parse({
     id: botId, name: botId, ownerId, visibility: "organization", createdAt: now, updatedAt: now,
     ...(noMcpTools && { mcpAccess: [] }),
   }))
@@ -1067,7 +1154,7 @@ for (const noMcpTools of [false, true]) it(noMcpTools
     const cleanup = new PostgresStore(databaseUrl!)
     try {
       await cleanup.deleteSession(session.id)
-      await cleanup.deleteBot(botId)
+      await botStore(cleanup).deleteBot(botId)
     } finally { await cleanup.close() }
   })
   assert.equal((await store.getSession(session.id))?.botId, botId)

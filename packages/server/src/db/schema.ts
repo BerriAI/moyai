@@ -1,5 +1,5 @@
 import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { BoardStage, Bot, PermissionMode, Run, Session, UserRole } from "@moyai/shared"
+import type { Automation, BoardStage, Bot, PermissionMode, Run, Session, UserRole } from "@moyai/shared"
 
 // IANA zone names are plain identifiers, so they can be inlined into the
 // bootstrap SQL below; anything unexpected falls back to UTC.
@@ -20,6 +20,8 @@ export const sessionsTable = pgTable("sessions", {
   linkedFromSessionId: text("linked_from_session_id"),
   botId: text("bot_id"),
   isBotChat: boolean("is_bot_chat").notNull().default(false),
+  incognito: boolean("incognito").notNull().default(false),
+  unpersonalized: boolean("unpersonalized").notNull().default(false),
   botChatModelOverride: boolean("bot_chat_model_override").notNull().default(false),
   automationId: text("automation_id"),
   taskKey: text("task_key"),
@@ -32,6 +34,11 @@ export const sessionsTable = pgTable("sessions", {
   status: text("status").notNull().default("idle"),
   boardStage: text("board_stage").$type<BoardStage>(),
   needsYou: text("needs_you"),
+  nextSteps: jsonb("next_steps").$type<string[]>(),
+  activity: text("activity"),
+  proof: text("proof"),
+  // The run whose tool named the activity, so that run finishing clears it and a later run's is left alone.
+  activityRunId: text("activity_run_id"),
   backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
   nativeSessionId: text("native_session_id"),
   sandboxId: text("sandbox_id"),
@@ -40,6 +47,9 @@ export const sessionsTable = pgTable("sessions", {
   workspaceRestartNotice: text("workspace_restart_notice"),
   writerEpoch: integer("writer_epoch").notNull().default(0),
   checkpointStartedAt: timestamp("checkpoint_started_at", { withTimezone: true }),
+  checkpointAfterFailure: boolean("checkpoint_after_failure").notNull().default(false),
+  checkpointKeepsSandbox: boolean("checkpoint_keeps_sandbox").notNull().default(false),
+  liveSaveRefusedFor: text("live_save_refused_for"),
   idleCheckpointRetry: jsonb("idle_checkpoint_retry").$type<NonNullable<Session["idleCheckpointRetry"]>>(),
   latestCheckpointKey: text("latest_checkpoint_key"),
   checkpointNativeSessionId: text("checkpoint_native_session_id"),
@@ -71,6 +81,8 @@ export const runsTable = pgTable(
     finishedAt: timestamp("finished_at", { withTimezone: true }),
     ttfrObservations: jsonb("ttfr_observations").$type<string[]>().notNull().default([]),
     githubPermissionDenials: jsonb("github_permission_denials").$type<Record<string, string>>().notNull().default({}),
+    slackChannelDenials: jsonb("slack_channel_denials").$type<Record<string, string>>().notNull().default({}),
+    moyaiApiDenials: jsonb("moyai_api_denials").notNull().default({}),
   },
   (t) => [uniqueIndex("runs_session_op_idx").on(t.sessionId, t.operationKey)],
 )
@@ -113,7 +125,10 @@ export const botsTable = pgTable("bots", {
   ownerId: text("owner_id").notNull(),
   visibility: text("visibility").$type<NonNullable<Bot["visibility"]>>().notNull().default("private"),
   chatGuests: jsonb("chat_guests").$type<NonNullable<Bot["chatGuests"]>>().notNull().default([]),
+  sharedTeamIds: text("shared_team_ids").array().notNull().default([]),
+  sharedOrganizationId: text("shared_organization_id"),
   workspaceEdit: jsonb("workspace_edit").$type<NonNullable<Bot["workspaceEdit"]>>(),
+  incognito: boolean("incognito").notNull().default(false),
   mcpAccess: jsonb("mcp_access").$type<NonNullable<Bot["mcpAccess"]>>().notNull().default("all"),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
@@ -121,6 +136,7 @@ export const botsTable = pgTable("bots", {
   systemPrompt: text("system_prompt").notNull().default(""),
   maxChildSessions: integer("max_child_sessions").notNull().default(5),
   githubIdentity: text("github_identity").$type<NonNullable<Bot["githubIdentity"]>>().notNull().default("owner"),
+  schedulePaused: boolean("schedule_paused").notNull().default(false),
   enabled: boolean("enabled").notNull().default(true),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -130,6 +146,11 @@ export const automationsTable = pgTable("automations", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
   ownerId: text("owner_id").notNull(),
+  visibility: text("visibility").$type<Automation["visibility"]>().notNull().default("private"),
+  teamIds: text("team_ids").array().notNull().default([]),
+  organizationId: text("organization_id"),
+  sharedBy: text("shared_by"),
+  editedBy: text("edited_by"),
   botId: text("bot_id"),
   triggerType: text("trigger_type").notNull(),
   cronExpression: text("cron_expression"),
@@ -138,7 +159,10 @@ export const automationsTable = pgTable("automations", {
   triggerFilter: jsonb("trigger_filter").$type<Record<string, unknown> | null>(),
   webhookToken: text("webhook_token"),
   prompt: text("prompt").notNull(),
+  conditionScript: text("condition_script"),
   harnessId: text("harness_id").notNull().default("claude-code"),
+  modelId: text("model_id"),
+  reasoningEffort: text("reasoning_effort").$type<Automation["reasoningEffort"]>(),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   maxConcurrency: integer("max_concurrency").notNull().default(1),
   enabled: boolean("enabled").notNull().default(true),
@@ -311,14 +335,21 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `ALTER TABLE session_folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS board_stage TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS needs_you TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS next_steps JSONB`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS activity TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS proof TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS activity_run_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS incognito BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS unpersonalized BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS bot_chat_model_override BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_started_at TIMESTAMPTZ`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_after_failure BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE OR REPLACE FUNCTION clear_session_checkpoint_start() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   NEW.checkpoint_started_at := NULL;
@@ -332,8 +363,16 @@ $$`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_native_session_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS sandbox_boot_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS idle_checkpoint_retry JSONB`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_keeps_sandbox BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS live_save_refused_for TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS workspace_restart_notice TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE`,
+// Dot chats, and the sessions they started, become incognito once. Only the chats themselves are pinned.
+`WITH RECURSIVE dot AS (
+  SELECT id FROM sessions WHERE id LIKE 'sess-dot-%' AND NOT incognito
+  UNION SELECT child.id FROM sessions child JOIN dot ON dot.id IN (child.parent_session_id, child.linked_from_session_id)
+)
+UPDATE sessions SET incognito = TRUE, pinned = pinned OR id LIKE 'sess-dot-%' WHERE id IN (SELECT id FROM dot)`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS permission_mode TEXT NOT NULL DEFAULT 'yolo'`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS reasoning_effort TEXT`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat`,
@@ -457,6 +496,8 @@ $$`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS ttfr_observations JSONB NOT NULL DEFAULT '[]'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS github_permission_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS slack_channel_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS moyai_api_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS executing_at TIMESTAMPTZ`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
 CREATE TABLE IF NOT EXISTS session_commands (
@@ -569,6 +610,8 @@ WHERE kind IN ('artifact_published', 'preview_published')`,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `ALTER TABLE approvals ADD COLUMN IF NOT EXISTS always BOOLEAN NOT NULL DEFAULT FALSE`,
+// Opening a session lists its approvals. The table holds every session's, so it is found by session.
+`CREATE INDEX IF NOT EXISTS approvals_session ON approvals (session_id)`,
 `CREATE TABLE IF NOT EXISTS bots (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -589,11 +632,15 @@ WHERE kind IN ('artifact_published', 'preview_published')`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS chat_guests JSONB NOT NULL DEFAULT '[]'::jsonb`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS workspace_edit JSONB`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS incognito BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS mcp_access JSONB NOT NULL DEFAULT '"all"'::jsonb`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'moyai', ALTER COLUMN avatar_color SET DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN model_id SET DEFAULT 'anthropic/claude-fable-5'`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS github_identity TEXT NOT NULL DEFAULT 'owner'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS schedule_paused BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS shared_team_ids TEXT[] NOT NULL DEFAULT '{}'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS shared_organization_id TEXT`,
 `CREATE TABLE IF NOT EXISTS automations (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -631,6 +678,14 @@ END $tz$`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS last_start_error TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS trigger_filter JSONB`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS webhook_token TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS condition_script TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS model_id TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS reasoning_effort TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS team_ids TEXT[] NOT NULL DEFAULT '{}'`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS organization_id TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS shared_by TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS edited_by TEXT`,
 `-- Deletion also needs a durable signal to remove the schedule in Temporal.
 CREATE TABLE IF NOT EXISTS schedule_changes (
   automation_id TEXT PRIMARY KEY,
@@ -743,4 +798,17 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   visitors INTEGER NOT NULL,
   PRIMARY KEY (day, page)
 )`,
+// Work already counted toward an outcome, so counting the same work again changes nothing.
+`CREATE TABLE IF NOT EXISTS outcome_counts (
+  outcome_id TEXT NOT NULL REFERENCES outcomes(id) ON DELETE CASCADE,
+  key TEXT NOT NULL,
+  PRIMARY KEY (outcome_id, key)
+)`,
+// An outcome no longer needs a schedule. Its old check-in prompts named two
+// tools that are gone, so drop just those lines and keep any edits.
+`ALTER TABLE outcomes ALTER COLUMN cron_expression DROP NOT NULL`,
+`UPDATE automations SET prompt = REPLACE(REPLACE(prompt,
+  E'\\nKeep one to three simple dashboards current with upsert_dashboard so a person can see how it''s going at a glance.', ''),
+  E'\\nPost to your feed with post_feed when there''s something worth saying: what you did, what you''re seeing, what''s blocking you, or what you learned. Keep posts short and specific.', '')
+  WHERE (prompt LIKE '%upsert_dashboard%' OR prompt LIKE '%post_feed%') AND id IN (SELECT automation_id FROM outcomes)`,
 ]

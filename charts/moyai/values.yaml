@@ -254,6 +254,13 @@ auth:
     teamClaim: ""
     audience: ""
 
+# The spoken Moyai voice for Talk, narrated demo videos and voice notes. Empty keeps the default.
+# See docs/spoken-voice.md.
+voice:
+  model: ""  # Gateway speech model, such as openai/tts-1-hd
+  name: ""   # Voice that model offers, such as sage
+  style: ""  # Speaking style, in a sentence
+
 # OpenTelemetry OTLP export
 otel:
   endpoint: "http://grafana-alloy.grafana-alloy.svc.cluster.local:4318"

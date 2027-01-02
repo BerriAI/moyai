@@ -8,16 +8,55 @@ import { usesDirectory, type AuthUser } from "./auth/auth.js"
 import { isActiveDirectoryUser } from "./auth/accounts.js"
 import { withSpan } from "./telemetry.js"
 import { SecretBox } from "./workspace/messages.js"
-import { RUN_CREDENTIAL_TTL_MS } from "./runtime/turn-limits.js"
+import { turnGrantExpiry, unexpiredGrant } from "./credentials/grants.js"
 import { RepositoryPageCache } from "./repository-page-cache.js"
 import { cachedGitHubPermission, githubPermissionDenialsActive, saveGitHubPermissionDenial, verifyGitHubPermission, type AppPermissionScope, type GitHubPermissionDenial } from "./github-permission-denials.js"
 
 export { GitHubAccessError } from "./github-connections.js"
 
 export class GitHubApiError extends GitHubAccessError {
+  /** Identifier-like resource.field: code entries from GitHub's validation errors; safe to show the agent. */
+  rejectedFields?: string
+  /** GitHub's free-text validation errors. Matched against known refusals only; never shown to the agent. */
+  upstreamErrors?: string[]
+  /** What GitHub said about the rate limit that refused this request, if it was one. */
+  rateLimit?: GitHubRateLimit
   constructor(message: string, statusCode: number, readonly failureStatus: number, upstreamStatus: number) {
     super(message, statusCode, undefined, { errorClass: "http", statusCode: upstreamStatus })
   }
+}
+
+// GitHub validation errors carry a structured errors array. Resource, field
+// and code are identifier-like, unlike the free-text message, so only they are
+// surfaced to the agent as the rejected fields.
+export function githubRejectedFields(body: unknown): string | undefined {
+  if (!body || typeof body !== "object") return
+  const errors = (body as { errors?: unknown }).errors
+  if (!Array.isArray(errors)) return
+  const identifier = /^[A-Za-z_][\w.-]{0,63}$/
+  const entries: string[] = []
+  for (const entry of errors.slice(0, 3)) {
+    if (!entry || typeof entry !== "object") continue
+    const { resource, field, code } = entry as { resource?: unknown; field?: unknown; code?: unknown }
+    const parts = [resource, field].filter((part): part is string => typeof part === "string" && identifier.test(part))
+    const safeCode = typeof code === "string" && identifier.test(code) ? code : undefined
+    if (!parts.length && !safeCode) continue
+    entries.push(`${parts.join(".") || "request"}: ${safeCode ?? "invalid"}`)
+  }
+  return entries.length ? entries.join("; ") : undefined
+}
+
+// Some refusals (approving your own pull request, a comment outside the diff) arrive
+// only as plain strings in the errors array, beside a generic top-level message.
+export function githubUpstreamErrors(body: unknown): string[] | undefined {
+  if (!body || typeof body !== "object") return
+  const errors = (body as { errors?: unknown }).errors
+  if (!Array.isArray(errors)) return
+  const texts = errors.slice(0, 10).flatMap(entry => typeof entry === "string" ? [entry]
+    : entry && typeof entry === "object" && typeof (entry as { message?: unknown }).message === "string"
+      ? [(entry as { message: string }).message] : [])
+    .map(text => text.slice(0, 300))
+  return texts.length ? texts : undefined
 }
 
 export class GitHubToolGuidanceError extends GitHubAccessError {}
@@ -29,6 +68,7 @@ const githubAppPermissionNames = new Map([
   ["pull_requests", "Pull requests"],
   ["contents", "Contents"],
   ["issues", "Issues"],
+  ["discussions", "Discussions"],
   ["deployments", "Deployments"],
   ["administration", "Administration"],
   ["metadata", "Metadata"],
@@ -92,6 +132,28 @@ export function githubHttpFailureStatus(response: Response, detail: string) {
     response.headers.has("retry-after") || /rate limit|abuse detection/i.test(detail)) ? 429 : response.status
 }
 
+export type GitHubRateLimit = { retryAfterSeconds?: number; contentCreation: boolean }
+
+// GitHub blocks new comments, reviews, issues and pull requests for an account that creates
+// too many in a short time, while reads keep working, and it extends the block when requests
+// keep arriving. The wait and the kind of block are the two facts a caller needs to stop retrying.
+export function githubRateLimit(response: Response, detail: string, limited?: boolean): GitHubRateLimit | undefined {
+  if (!(limited ?? (response.status === 429 || githubHttpFailureStatus(response, detail) === 429))) return
+  const header = response.headers.get("retry-after")?.trim() ?? ""
+  const seconds = /^\d{1,5}$/.test(header) ? Number(header) : 0
+  return { ...(seconds > 0 && { retryAfterSeconds: seconds }), contentCreation: /content creation/i.test(detail) }
+}
+
+/** Agent-safe guidance built only from fixed wording and GitHub's own wait in seconds. */
+export function githubRateLimitHint(limit: GitHubRateLimit | undefined, plain: string) {
+  if (!limit || (!limit.contentCreation && limit.retryAfterSeconds === undefined)) return plain
+  const wait = limit.retryAfterSeconds === undefined ? "Wait at least a minute before retrying"
+    : `Wait ${limit.retryAfterSeconds} second${limit.retryAfterSeconds === 1 ? "" : "s"} before retrying`
+  return limit.contentCreation
+    ? `GitHub is temporarily blocking new comments, reviews, issues and pull requests from this account. Reads still work. ${wait}: each attempt during the block extends it. Then combine what is left into fewer writes.`
+    : `GitHub rate limit reached. ${wait}.`
+}
+
 function githubTransportError(error: unknown) {
   const timeout = error instanceof DOMException && error.name === "TimeoutError"
   return new GitHubAccessError("GitHub could not be reached. Try again shortly.", 502, timeout ? "github_timeout" : "github_transport_error",
@@ -137,6 +199,7 @@ const RepositoryPageSchema = z.object({
 const maxRepositoryPages = 10_000
 const repositoryPageConcurrency = 8
 const installationTokenCacheLimit = 128
+const APP_PERMISSION_TTL_MS = 5 * 60_000
 /** A page this fresh is served without a conditional GET; after that the stored ETag revalidates it. */
 const REPOSITORY_PAGE_FRESH_MS = 60_000
 const runnerGitHubAuthorizationMaxAgeMs = 5_000
@@ -190,7 +253,7 @@ function installationScope(installation: Installation): InstallationScope {
   return { permissions }
 }
 
-type GraphqlWrite = "pull_requests" | "auto-merge"
+type GraphqlWrite = "pull_requests" | "auto-merge" | "discussions"
 type RepositoryAccess = GraphqlWrite | "git-read" | "pr-read" | "api-read" | "open-pr" | "comment" |
   "contents" | "issues" | "actions"
 type RepositoryCredential = { token: string; scope?: AppPermissionScope; installationId?: number; permissions?: Record<string, string> }
@@ -199,7 +262,7 @@ function repositoryPermissions(installation: Installation, access: RepositoryAcc
   const granted = installation.permissions
   const requested: Record<string, string> = {}
   if (access === "api-read") {
-    for (const key of ["contents", "pull_requests", "issues", "checks", "actions", "statuses", "deployments", "administration", "metadata"]) {
+    for (const key of ["contents", "pull_requests", "issues", "discussions", "checks", "actions", "statuses", "deployments", "administration", "metadata"]) {
       if (permission(granted[key]) !== "none") requested[key] = "read"
     }
     if (!Object.keys(requested).length) throw githubAppPermissionError()
@@ -304,6 +367,18 @@ export function withMoyaiPrAttribution(body: string): string {
   const kept = body.split("\n").filter(line => !harnessFooter.test(line) || moyaiFooter.test(line)).join("\n").trimEnd()
   if (kept.split("\n").some(line => moyaiFooter.test(line))) return kept
   return (kept ? kept + "\n\n" : "") + MOYAI_PR_ATTRIBUTION
+}
+
+/**
+ * Whether fetch would send this API path as written. Validates segments before fetch can
+ * normalize them and keeps query values opaque. Encoded separators and dot segments are
+ * inspected without changing valid literal percent signs in label names and branch refs.
+ */
+export function safeGitHubApiPath(path: string) {
+  const pathname = path.split("?")[0]!
+  const decodedPath = pathname.replace(/%(?:25)*2f/gi, "/").replace(/%(?:25)*2e/gi, ".")
+  return pathname.startsWith("/") && !/[\s#\\]/.test(path) && !decodedPath.includes("//") && !/%(?:25)*5c/i.test(pathname) &&
+    !decodedPath.split("/").some(segment => segment === "." || segment === "..")
 }
 
 export class GitHubAccess {
@@ -510,6 +585,71 @@ export class GitHubAccess {
     }
   }
 
+  // Installation records already pass through here at every turn start and on every App-token call.
+  // Keeping the newest one per organization tells whether the App holds a permission before a tool is offered.
+  private readonly appPermissions = new Map<string, {
+    expires: number; asked: number; granted?: Record<string, string>; pending?: Promise<Record<string, string> | undefined>
+  }>()
+
+  private appClientId?: Promise<boolean | undefined>
+  private linkedClientIsApp?: boolean
+
+  // asked is when the request for this record left. Answers can arrive out of order, and the newest question wins.
+  private rememberInstallation(app: AppKey, installation: Installation, asked: number) {
+    const key = `${app.id}:${installation.account.login.toLowerCase()}`
+    if ((this.appPermissions.get(key)?.asked ?? 0) > asked) return
+    this.appPermissions.set(key, {
+      expires: Date.now() + APP_PERMISSION_TTL_MS, asked, granted: installation.suspended_at ? undefined : installation.permissions,
+    })
+  }
+
+  /**
+   * The level the GitHub App holds for one permission in the repository's organization, when that level
+   * bounds the credential making the call: the App's own token, or a linked account's token issued by the
+   * same App. Undefined when it cannot be told. With cached set, answers from the last record this server
+   * saw without waiting on GitHub, and refreshes an old or missing record in the background.
+   */
+  async appPermission(repository: string, key: string, options: { userId?: string; cached?: boolean } = {}):
+  Promise<"none" | "read" | "write" | undefined> {
+    const owner = repository.split("/")[0]!.toLowerCase()
+    const settings = await this.connections.settings()
+    const app = this.connections.app(settings)
+    if (!app || !this.matchesOrganization(owner)) return
+    // A separately configured OAuth client may be another GitHub App with its own permissions. The App
+    // reports its own client ID, read once per server, which tells whether the linked token is the App's.
+    const client = this.connections.legacyClient
+    if (client && options.userId && await this.connections.link(options.userId, client)) {
+      this.appClientId ??= this.request("/app", this.appJwt(app))
+        .then(async response => z.object({ client_id: z.string() }).safeParse(response.ok ? await this.readJson(response) : null).data?.client_id)
+        .then(id => (this.linkedClientIsApp = id === undefined ? undefined : id === client.id), () => undefined)
+        .finally(() => { if (this.linkedClientIsApp === undefined) this.appClientId = undefined })
+      if (!(options.cached ? this.linkedClientIsApp : await this.appClientId)) return
+    }
+    const cacheKey = `${app.id}:${owner}`
+    const entry = this.appPermissions.get(cacheKey)
+    let granted = entry?.granted
+    if (!entry || entry.expires <= Date.now()) {
+      const lookup = async () => {
+        if (this.connections.legacyApp) return this.organization ? await this.findInstallation() : null
+        const stored = settings?.installations.find(item => item.organization.toLowerCase() === owner)
+        return stored ? this.findInstallationById(app, stored.id) : null
+      }
+      const asked = Date.now()
+      const pending: Promise<Record<string, string> | undefined> = entry?.pending ?? lookup()
+        .then(found => found && !found.suspended_at ? found.permissions : undefined, () => undefined)
+        .then(found => {
+          // A record saved while this lookup was in flight is newer than its answer, so it stays.
+          const current = this.appPermissions.get(cacheKey)
+          if (current?.pending !== pending) return current?.granted
+          this.appPermissions.set(cacheKey, { expires: Date.now() + APP_PERMISSION_TTL_MS, asked, granted: found })
+          return found
+        })
+      this.appPermissions.set(cacheKey, { expires: entry?.expires ?? 0, asked: entry?.asked ?? 0, granted, pending })
+      if (!options.cached) granted = await pending
+    }
+    return granted && permission(granted[key])
+  }
+
   async assertGitHubPermissions(userId: string | undefined, repository: string, permissions: readonly string[]) {
     if (!githubPermissionDenialsActive()) return
     const settings = await this.connections.settings()
@@ -538,6 +678,7 @@ export class GitHubAccess {
         const denial = await cachedGitHubPermission(scope, [pushPermission])
         if (denial) throw new GitHubAppPermissionDenial(denial)
       }
+      const asked = Date.now()
       const installed = await this.request(`${repoPath}/installation`, this.appJwt(app!))
       if (!installed.ok) throw await pullRequestError(installed)
       const installation = InstallationSchema.safeParse(await this.readJson(installed))
@@ -545,6 +686,7 @@ export class GitHubAccess {
         throw new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.",
           404, "invalid_github_response", { errorClass: "invalid_response", statusCode: installed.status })
       }
+      if (String(installation.data.app_id) === app!.id) this.rememberInstallation(app!, installation.data, asked)
       if (installation.data.suspended_at ||
           String(installation.data.app_id) !== app!.id ||
           installation.data.account.login.toLowerCase() !== owner!.toLowerCase() ||
@@ -597,14 +739,7 @@ export class GitHubAccess {
   ): Promise<Response> {
     const { repository, method = "GET" } = options
     const pathname = path.split("?")[0]!
-    // Validate segments before fetch can normalize the path. Keep query values opaque.
-    // Inspect encoded separators and dot segments without changing valid literal
-    // percent signs in label names and branch refs on the outbound request.
-    const decodedPath = pathname.replace(/%(?:25)*2f/gi, "/").replace(/%(?:25)*2e/gi, ".")
-    if (/[\s#\\]/.test(path) || decodedPath.includes("//") || /%(?:25)*5c/i.test(pathname) ||
-        decodedPath.split("/").some(segment => segment === "." || segment === "..")) {
-      throw new GitHubAccessError("Invalid GitHub API path.", 403)
-    }
+    if (!safeGitHubApiPath(path)) throw new GitHubAccessError("Invalid GitHub API path.", 403)
     const prefix = `/repos/${repository}`
     const graphql = path === "/graphql" && method === "POST"
     if (!graphql && pathname !== prefix && !pathname.startsWith(prefix + "/")) {
@@ -730,15 +865,20 @@ export class GitHubAccess {
     const payload = await this.readJson(response) as { data?: T; message?: string; errors?: Array<{ message?: string; type?: string }> }
     if (!response.ok) {
       const msg = payload?.errors?.map(e => e.message).filter(Boolean).join("; ") || `GitHub GraphQL error (${response.status})`
-      throw new GitHubApiError(msg, response.status >= 400 && response.status < 500 ? response.status : 502,
-        githubHttpFailureStatus(response, typeof payload?.message === "string" ? payload.message : msg), response.status)
+      const detail = typeof payload?.message === "string" ? payload.message : msg
+      const error = new GitHubApiError(msg, response.status >= 400 && response.status < 500 ? response.status : 502,
+        githubHttpFailureStatus(response, detail), response.status)
+      error.rateLimit = githubRateLimit(response, detail)
+      throw error
     }
     if (payload?.errors?.length) {
       const message = payload.errors.map(e => e.message).filter(Boolean).join("; ") || "GitHub GraphQL error"
       const type = payload.errors[0]?.type
       const failureStatus = type === "RATE_LIMITED" || /\brate limit\b/i.test(message) ? 429 : type === "FORBIDDEN" ? 403
         : type === "NOT_FOUND" ? 404 : type === "INTERNAL" ? 502 : 422
-      throw new GitHubApiError(message, 422, failureStatus, response.status)
+      const error = new GitHubApiError(message, 422, failureStatus, response.status)
+      error.rateLimit = githubRateLimit(response, message, failureStatus === 429)
+      throw error
     }
     if (payload?.data == null) throw new GitHubAccessError("GitHub returned no GraphQL data.")
     return payload.data
@@ -1199,7 +1339,8 @@ export class GitHubAccess {
     return {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
-        "Use .moyai/repositories.json at the workspace root to find authorized repos. Reuse checkouts. Clone only what you need into repositories/<owner>/<name> and keep origin on the catalog HTTPS URL.",
+        "Use .moyai/repositories.json at the workspace root to find authorized repos. Reuse checkouts. For new GitHub checkouts, use git clone --filter=blob:none with the catalog HTTPS URL into repositories/<owner>/<name> and keep origin on that URL. Uncached history needs the relay.",
+        'After installing dependencies or building, you may declare regenerable outputs in the workspace-root .moyai/disposable-outputs.json: {"uv":["workspace/relative/project"],"cargo":["workspace/relative/crate"]} (use "." for the root). Checkpoints omit the declared default .venv or target when the project has its lockfile and manifest. After restore, use the notice to regenerate what you need: run uv sync --frozen or cargo build --locked in the corresponding project. Declare only outputs you generated and verified contain no user work.',
         "Questions and reviews are read-only. When the current requester asks for code or docs changes, open or update a PR by default using their linked GitHub account.",
         "Use a task branch off the requested base or the default branch. Before publishing an existing branch, fetch it and bring any remote commits into your local branch without force-pushing. Commit locally, then call the open_pull_request tool on the moyai MCP server with the repository, branch name, current HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
@@ -1239,15 +1380,15 @@ export class GitHubAccess {
   turnRefresh(binding: TurnBinding, grant: RefreshGrant) {
     if (!this.turnCredentials || !Object.keys(grant.scopes).length) return undefined
     return {
-      capability: this.turnCredentials.seal(refreshPurpose, { ...binding, scopes: grant.scopes, expires: this.now() + RUN_CREDENTIAL_TTL_MS }),
+      capability: this.turnCredentials.seal(refreshPurpose, { ...binding, scopes: grant.scopes, ...turnGrantExpiry(this.now()) }),
       expiresAt: grant.expiresAt,
       repositories: Object.keys(grant.scopes),
     }
   }
 
   async refreshTurnCredential(capability: string, repository: string) {
-    const access = this.turnCredentials?.open<TurnBinding & { scopes: Record<string, RefreshScope>; expires: number }>(refreshPurpose, capability)
-    if (!access || access.expires <= this.now() || !Object.hasOwn(access.scopes, repository)) return null
+    const access = this.turnCredentials?.open<TurnBinding & { scopes: Record<string, RefreshScope>; expires: number; renews?: true }>(refreshPurpose, capability)
+    if (!access || !Object.hasOwn(access.scopes, repository)) return null
     const scope = access.scopes[repository]!
     const active = async () => {
       const run = await this.store.getRun(access.runId)
@@ -1255,7 +1396,7 @@ export class GitHubAccess {
       return run?.status === "running" && !run.finishedAt && run.sessionId === access.sessionId &&
         run.writerEpoch === access.writerEpoch && run.sandboxId === access.sandboxId &&
         session?.writerEpoch === access.writerEpoch && session.sandboxId === access.sandboxId && run.initiatorUserId === access.userId &&
-        (!usesDirectory(this.config) || await isActiveDirectoryUser(this.store, access.userId)) && access.expires > this.now()
+        (!usesDirectory(this.config) || await isActiveDirectoryUser(this.store, access.userId)) && await unexpiredGrant(this.store, access, this.now())
     }
     if (!await active()) return null
     const currentApp = async () => {
@@ -1386,6 +1527,7 @@ export class GitHubAccess {
 
   private async findInstallation(): Promise<Installation | null> {
     return withSpan("moyai.github.find_installation", { "moyai.github.organization": this.organization ?? "" }, async () => {
+      const asked = Date.now()
       const response = await this.request(`/orgs/${encodeURIComponent(this.organization!)}/installation`, this.appJwt(this.connections.legacyApp!))
       if (response.status === 404) return null
       if (!response.ok) throw new GitHubAccessError(`GitHub repository access could not be checked (${response.status}). Ask your organization administrator to check the app installation.`,
@@ -1395,6 +1537,7 @@ export class GitHubAccess {
         || String(parsed.data.app_id) !== this.config.githubAppId!.trim()) {
         throw new GitHubAccessError("GitHub returned an installation outside the configured organization or app.")
       }
+      this.rememberInstallation(this.connections.legacyApp!, parsed.data, asked)
       return parsed.data
     })
   }
@@ -1430,6 +1573,7 @@ export class GitHubAccess {
 
   private async findInstallationById(app: AppKey, id: number): Promise<Installation | null> {
     return withSpan("moyai.github.installation_check", { "moyai.github.installation_id": id }, async () => {
+      const asked = Date.now()
       const response = await this.request(`/app/installations/${id}`, this.appJwt(app))
       if (response.status === 404) return null
       if (!response.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.",
@@ -1437,6 +1581,7 @@ export class GitHubAccess {
       const parsed = InstallationSchema.safeParse(await this.readJson(response))
       if (!parsed.success || parsed.data.id !== id || String(parsed.data.app_id) !== app.id ||
         !this.matchesOrganization(parsed.data.account.login)) return null
+      this.rememberInstallation(app, parsed.data, asked)
       return parsed.data
     })
   }
@@ -1649,12 +1794,17 @@ export class GitHubAccess {
 async function pullRequestError(response: Response, validation = "") {
   const upstream = { errorClass: "http" as const, statusCode: response.status }
   let status = githubHttpFailureStatus(response, "")
-  if (status === 403) status = githubHttpFailureStatus(response, await response.text().catch(() => ""))
+  let detail = ""
+  if (response.status === 403 || response.status === 429) {
+    detail = await response.text().catch(() => "")
+    status = githubHttpFailureStatus(response, detail)
+  }
   switch (status) {
     case 401: return new GitHubToolGuidanceError("GitHub authorization expired or was revoked. Reconnect your GitHub account in Settings.", 403, "github_auth_expired", upstream)
     case 403: return new GitHubToolGuidanceError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "github_access_denied", upstream)
     case 404: return new GitHubToolGuidanceError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.", 404, "repo_not_found", upstream)
-    case 429: return new GitHubToolGuidanceError("GitHub rate limit reached. Try again shortly.", 429, "github_rate_limited", upstream)
+    case 429: return new GitHubToolGuidanceError(
+      githubRateLimitHint(githubRateLimit(response, detail), "GitHub rate limit reached. Try again shortly."), 429, "github_rate_limited", upstream)
     case 422: {
       if (/no commits between/i.test(validation)) {
         return new GitHubToolGuidanceError("There are no commits to open a pull request with. Commit changes on your branch first.", 422, "no_commits", upstream)

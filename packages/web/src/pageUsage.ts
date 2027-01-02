@@ -1,14 +1,16 @@
 import React from "react"
-import { isDotSession, type Page } from "@moyai/shared"
+import type { Page } from "@moyai/shared"
 import type { AppRoute } from "./appRoute"
 
 const STORAGE_KEY = "moyai-pages-today"
 type Visits = { day: string; pages: string[] }
 
-export function pageForRoute(route: AppRoute): Page {
+/** The page a route counts as. A plugin's tab is not a page the server counts. */
+export function pageForRoute(route: AppRoute): Page | null {
   switch (route.tab) {
-    case "sessions": return !route.sessionId ? "home" : isDotSession({ id: route.sessionId }) ? "dot" : "session"
+    case "sessions": return route.sessionId ? "session" : "home"
     case "customizations": return route.section
+    case "plugin": return null
     default: return route.tab
   }
 }
@@ -84,5 +86,5 @@ export async function reportView(page: Page, post = postView, storage = browserS
 /** Counts a view each time the page changes. Sends only the page name; failures are ignored. */
 export function usePageUsage(route: AppRoute): void {
   const page = pageForRoute(route)
-  React.useEffect(() => { void reportView(page).catch(() => {}) }, [page])
+  React.useEffect(() => { if (page) void reportView(page).catch(() => {}) }, [page])
 }

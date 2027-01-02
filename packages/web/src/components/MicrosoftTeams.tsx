@@ -93,12 +93,12 @@ export default function MicrosoftTeams() {
     {dialog && status && <ManagementDialog open onOpenChange={open => {
       if (!open && !busy) closeDialog()
     }} title={installing ? "Install Moyai in Teams" : disconnecting ? "Disconnect Microsoft Teams?" : editing ? "Edit Teams credentials" : "Connect Microsoft Teams"}
-      description={installing ? "If Moyai is already in your organization’s Teams app catalog, open it from Apps in Teams."
+      description={installing ? "If Moyai is already in your organization’s Teams app catalog, open it in Teams and choose Add."
         : disconnecting ? "This removes the credentials saved in Moyai. If your deployment provides a Teams bot, Moyai will use it instead. Account links for the saved bot won’t carry over."
         : editing ? "Use the same app and tenant IDs to replace the secret without breaking account links."
         : "Set up a bot in Azure, then connect it to this workspace."}
       footer={installing ? <>
-        <Button variant="outline" asChild><a href="https://teams.microsoft.com/" target="_blank" rel="noreferrer">Open Teams<ExternalLink /></a></Button>
+        <Button variant="outline" asChild><a href={status.openUrl} target="_blank" rel="noreferrer">Open in Teams<ExternalLink /></a></Button>
         <Button asChild><a href={api.teamsPackageUrl} download><Download />Download app package</a></Button>
       </> : <>
         <Button variant="ghost" disabled={busy} onClick={closeDialog}>Cancel</Button>

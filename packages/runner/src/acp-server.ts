@@ -70,7 +70,7 @@ export function registerAcpServer(
     return binding
   }
 
-  app.post("/acp", async (request, reply) => {
+  app.post("/acp", { config: { ownToken: true } }, async (request, reply) => {
     const active = authorize(request, reply)
     if (!active) return
     const parsed = JsonRpcRequestSchema.safeParse(request.body)
@@ -166,7 +166,7 @@ export function registerAcpServer(
     return rpcError(id, -32601, `Method not found: ${method}`)
   })
 
-  app.get("/acp/events", async (request, reply) => {
+  app.get("/acp/events", { config: { ownToken: true } }, async (request, reply) => {
     const active = authorize(request, reply)
     if (!active) return
     const stream = deps.currentTurn()

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
+import Fastify from "fastify"
 import { it } from "node:test"
-import { mcpActions, mcpOperation } from "@moyai/shared"
+import { mcpActions, mcpOperation, safeManagementErrorDetail } from "@moyai/shared"
+import { manageGateway } from "./management.js"
 import { mcpRequest, mcpResult } from "./mcp-management.js"
 
 it("distinguishes team submissions, direct creation and read-only access", () => {
@@ -48,4 +50,49 @@ it("never forwards approval fields, secret material, executable commands or URL 
   const input = { items: [{ server_id: "docs", credentials: { name: "hidden" }, env: {}, command: "example",
     args: [], url: "https://example.org/mcp", static_headers: {}, has_user_credential: true }] }
   assert.deepEqual(JSON.parse(JSON.stringify(input, mcpResult)), { items: [{ server_id: "docs", has_user_credential: true }] })
+})
+
+it("explains a rejected connector without exposing the one that already has its name", async t => {
+  const app = Fastify()
+  t.after(() => app.close())
+  let role = "internal_user"
+  let rejection: { status: number; detail: unknown }
+  app.post("/management", (request, reply) => manageGateway(request.body, async path =>
+    path === "/user/info?admin_mcp=true"
+      ? Response.json({ user_info: { user_role: role, user_id: "alice" } })
+      : Response.json({ detail: rejection.detail }, { status: rejection.status }),
+  reply, async () => true, { enabled: true, team: true, personalKey: false, tools: async () => [] }))
+  const reject = async (detail: unknown, { action = "request", status = 400, server = {} } = {}) => {
+    rejection = { status, detail }
+    const response = await app.inject({ method: "POST", url: "/management", payload: {
+      group: "mcp", operation: { action, server: { server_name: "pylon", url: "https://example.org/mcp", ...server } },
+    } })
+    assert.equal(response.statusCode, status)
+    assert.doesNotMatch(response.body, /hidden-server/)
+    return response.json().detail
+  }
+  // LiteLLM's mcp_identifier_conflict_message. It fills in a missing alias, so the field is usually alias.
+  const duplicate = (field: string, value: string) => ({ error: `An MCP server with ${field} '${value}' already exists `
+    + "(server_id=hidden-server). MCP server names and aliases must be unique, case-insensitive." })
+  const ask = (name: string) => `A connector named “${name}” already exists on the gateway. If it isn’t in your list, ask a gateway admin for access to “${name}”.`
+
+  assert.equal(await reject(duplicate("alias", "pylon")), ask("pylon"))
+  assert.equal(await reject(duplicate("server_name", "pylon"), { server: { alias: "support" } }), ask("pylon"))
+  assert.equal(await reject(duplicate("alias", "support"), { server: { alias: "support" } }), ask("support"))
+
+  // manage_mcp filters the reason again, so a name that filter refuses must not cost the explanation.
+  const long = "customer_support_ticket_search"
+  const unnamed = await reject(duplicate("alias", long), { server: { server_name: long } })
+  assert.equal(unnamed, "A connector with that name already exists on the gateway. If it isn’t in your list, ask a gateway admin for access to it by name.")
+  for (const reason of [unnamed, ask("pylon")]) assert.equal(safeManagementErrorDetail(reason), reason)
+
+  const team = "Registration requires an API key associated with a team. Use a team-scoped key."
+  assert.equal(await reject({ error: team }), team)
+  assert.equal(await reject(team), team)
+  assert.equal(await reject({ error: "Rejected client_secret=hidden-server" }), undefined)
+  assert.equal(await reject({ error: { message: team } }), undefined)
+  assert.equal(await reject({ error: "Error registering mcp server" }, { status: 500 }), undefined, "keep upstream exceptions private")
+
+  role = "proxy_admin"
+  assert.equal(await reject(duplicate("alias", "pylon"), { action: "create" }), "A connector named “pylon” already exists on the gateway.")
 })

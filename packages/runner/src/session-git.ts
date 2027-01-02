@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { trace } from "@opentelemetry/api"
-import { GitHubRepoName, GitRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type LocalHandoffInput, type RunnerGitPush, type RunnerGitPushConflictReason, type RunnerGitRebase, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
+import { GIT_PUSH_MISSING_OBJECTS_GUIDANCE, GitHubRepoName, GitRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type LocalHandoffInput, type RunnerGitPush, type RunnerGitPushConflictReason, type RunnerGitRebase, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness } from "./agent-isolation.js"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
@@ -380,9 +380,10 @@ type CheckoutMismatch = "path" | "repository" | "branch" | "head" | "unresolved"
 export class GitPushError extends Error {
   constructor(message: string, statusCode: 409, reason?: RunnerGitPushConflictReason, checkoutMismatch?: CheckoutMismatch)
   constructor(message: string, statusCode: 413, reason: "request_body_limit")
+  constructor(message: string, statusCode: 422, reason: "missing_objects")
   constructor(message: string, statusCode: 403 | 404 | 502, reason: "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed")
   constructor(message: string, readonly statusCode: number,
-    readonly reason?: RunnerGitPushConflictReason | "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed" | "request_body_limit",
+    readonly reason?: RunnerGitPushConflictReason | "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed" | "request_body_limit" | "missing_objects",
     readonly checkoutMismatch?: CheckoutMismatch) { super(message) }
 }
 
@@ -499,6 +500,13 @@ function gitRelayEnv(isolatedEnv: NodeJS.ProcessEnv, url: URL, capability: strin
   return env
 }
 
+/** More missing objects than this are left to the push, which then reports them instead of fetching them. */
+const PUSH_MISSING_OBJECT_LIMIT = 1_000
+
+/**
+ * The push runs in a repository that cannot fetch on demand, so fetch what it needs first: the remote's tips, and
+ * objects in the pushed range that a partial clone never downloaded.
+ */
 async function prefetchPushTips(bare: string, isolatedEnv: NodeJS.ProcessEnv, url: URL, input: z.infer<typeof RunnerGitPush>) {
   if (!input.readCapability) return
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.pushPrefetchMs)
@@ -518,13 +526,26 @@ async function prefetchPushTips(bare: string, isolatedEnv: NodeJS.ProcessEnv, ur
       const type = await localGit(["cat-file", "-t", oid]).catch(() => "")
       return type.trim() === "commit" ? undefined : ref
     }))).filter(ref => ref !== undefined)
-    if (!missing.length) return
-    const shallow = (await localGit(["rev-parse", "--is-shallow-repository"])).trim() === "true"
-    await localGit(["update-ref", "refs/moyai/local", input.commit])
-    await remoteGit(["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
-      ...(shallow ? ["--depth=1"] : []), "--", url.href,
-      ...missing.map(ref => `${ref}:refs/moyai/${ref === "HEAD" ? "default" : "destination"}`),
-    ])
+    if (missing.length) {
+      const shallow = (await localGit(["rev-parse", "--is-shallow-repository"])).trim() === "true"
+      await localGit(["update-ref", "refs/moyai/local", input.commit])
+      await remoteGit(["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+        ...(shallow ? ["--depth=1"] : []), "--", url.href,
+        ...missing.map(ref => `${ref}:refs/moyai/${ref === "HEAD" ? "default" : "destination"}`),
+      ])
+    }
+    // Without a remote tip to stop at, the walk would cover all of history, where a partial clone lacks most blobs.
+    if (!tips.size) return
+    // With --quiet only the missing objects are printed, so a large range does not overflow the output buffer.
+    const objects = (await git(bare, ["rev-list", "--quiet", "--objects", "--missing=print",
+      input.commit, "--not", ...new Set(tips.values())], isolatedEnv, SESSION_GIT_TIMEOUTS.pushPrefetchMs, signal, true)).split("\n")
+      .flatMap(line => /^\?[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(line) ? [line.slice(1)] : [])
+    if (!objects.length) return
+    trace.getActiveSpan()?.setAttribute("moyai.git.push.missing_objects", objects.length)
+    if (objects.length > PUSH_MISSING_OBJECT_LIMIT) return
+    // As in Git's own on-demand fetch, offering no commits keeps the remote from assuming the checkout has these objects.
+    await remoteGit(["-c", "fetch.negotiationAlgorithm=noop", "fetch", "--no-tags", "--no-write-fetch-head",
+      "--no-auto-maintenance", "--recurse-submodules=no", "--", url.href, ...objects])
   } catch {
     const errorClass = signal.aborted ? "timeout" : "git_failed"
     trace.getActiveSpan()?.setAttribute("moyai.git.push.prefetch_error_class", errorClass)
@@ -573,15 +594,21 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
           output.replaceAll(input.relay.url, "the remote").replaceAll(input.relay.capability, "[redacted]")), 403, "relay_denied")
       }
       const span = trace.getActiveSpan()
+      const timedOut = error.killed && error.signal === "SIGTERM"
+      // Git could not build the pack, so nothing was sent. The disconnect it then reports is its own, not the relay's.
+      if (!relayStatus && !timedOut && /^(?:fatal|error): (?:unable to read|Could not read|bad (?:tree|blob) object|missing (?:blob|tree|commit) object) '?[a-f0-9]{40,64}\b/m.test(stderr)) {
+        span?.setAttribute("moyai.git.push.error_class", "missing_objects")
+        throw new GitPushError(GIT_PUSH_MISSING_OBJECTS_GUIDANCE, 422, "missing_objects")
+      }
       if (relayStatus) span?.setAttribute("moyai.git.push.relay_status", Number(relayStatus))
       span?.setAttribute("moyai.git.push.error_class", relayStatus === "413" ? "request_body_limit"
-        : relayStatus ? "relay_http" : error.killed && error.signal === "SIGTERM" ? "git_timeout"
+        : relayStatus ? "relay_http" : timedOut ? "git_timeout"
           : /failed to connect|could not resolve|connection reset|timed out|early EOF|unexpected disconnect|remote end hung up/i.test(output)
             ? "relay_transport" : "git_exit")
       if (relayStatus === "413") {
         throw new GitPushError("The push is too large for Moyai's Git relay (64 MiB limit). If your checkout is stale, fetch the latest base branch; if it is still out of date, rebase your commits before retrying. If your commits contain large files, remove them from the commits being pushed or share a patch instead.", 413, "request_body_limit")
       }
-      const reason = error.killed && error.signal === "SIGTERM"
+      const reason = timedOut
         ? `The push did not finish within ${SESSION_GIT_TIMEOUTS.pushMs / 1000} seconds.` : ""
       throw new GitPushError(["Could not push the branch to GitHub.", reason, detail && `Git said:\n${detail}`]
         .filter(Boolean).join(" "), 502, "git_failed")

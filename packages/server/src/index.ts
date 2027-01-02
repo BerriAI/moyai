@@ -16,13 +16,18 @@ import { readSessionDefaults } from "./session-defaults.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { readTelemetryEnabled, startHeartbeat } from "./telemetry/index.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
+import { LocalStore } from "./db/local-store.js"
+import { recoverLocalSessions } from "./runtime/local-recovery.js"
 import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, waitForSandboxController, type SandboxProvider } from "./runtime/opensandbox.js"
 import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
-import { SessionOrchestrator } from "./runtime/lifecycle.js"
+import { PluginRegistry } from "./runtime/plugin-registry.js"
+import type { TurnHooks } from "./runtime/turn-hooks.js"
+import { pluginSourceAllowed } from "./runtime/plugin-sources.js"
+import { PARTICIPATED_LIMIT, SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
 import { AccountLogin } from "./auth/account-login.js"
@@ -30,9 +35,13 @@ import { SsoConfiguration } from "./auth/sso.js"
 import { extractGatewayRelayTraceparent, registerGatewayRelay, rewriteArtifactUploadUrl } from "./routes/gateway-relay.js"
 import { ConnectorOAuth } from "./gateway/connector-oauth.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
+import { syncBotAgents } from "./gateway/agents.js"
 import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
-import { stripTrailingSlashes } from "./gateway/url.js"
+import { HookRunner, stripTrailingSlashes } from "@moyai/core"
+import { GatewaySpendClient } from "./gateway/spend.js"
+import { UsageAnalyticsService } from "./analytics/usage.js"
+import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerPageUsageRoutes } from "./routes/page-usage.js"
 import { registerSessionDefaultsRoutes, registerSettingsRoutes } from "./routes/settings.js"
@@ -40,11 +49,13 @@ import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
 import { registerAppSettingsRoutes, registerPostHogSettingsRoutes } from "./routes/app-settings.js"
 import { RuntimeSettings } from "./runtime/runtime-settings.js"
 import { GatewayAppOptions } from "./gateway/app-options.js"
+import { A2AGatewayOptions } from "./gateway/a2a-gateway.js"
 import { registerCredentialRoutes } from "./routes/credentials.js"
 import { ProfileStore } from "./profiles.js"
 import { registerProfileRoutes } from "./routes/profiles.js"
 import { SecretBox, WorkspaceAccessRevoked } from "./workspace/messages.js"
 import { registerComputerRoutes } from "./routes/computer.js"
+import { registerTalkRoutes } from "./routes/talk.js"
 import { registerUploads } from "./routes/uploads.js"
 import { registerPublications } from "./routes/publications.js"
 import { createPreviewServer, registerPreviewLink } from "./routes/preview.js"
@@ -53,16 +64,22 @@ import { PostHogFeedback } from "./posthog-feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerSandboxRoutes } from "./routes/sandboxes.js"
+import { registerPluginRoutes } from "./routes/plugins.js"
+import { PluginGrants } from "./runtime/plugin-grants.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
+import { createMcpOAuth, registerManagementMcp, mcpCallbacks } from "./routes/management-mcp.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
+import { registerIncognitoGuard } from "./runtime/incognito.js"
 import { registerOutcomeRoutes } from "./routes/outcomes.js"
 import { OutcomeService } from "./runtime/outcomes.js"
-import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
+import { registerAutomationRoutes, type AutomationScheduler } from "./routes/automations.js"
 import { registerA2ARoutes } from "./routes/a2a.js"
-import { AutomationService } from "./runtime/automation-service.js"
+import { automationsPlugin } from "./plugins/automations.js"
+import { createPluginHost, type PluginHost } from "./plugins/host.js"
 import { registerPlatformToolCatalogRoutes } from "./runtime/platform-tools.js"
+import { gatewayGroupSource, useGroupSource } from "./runtime/sharing-groups.js"
 import { registerIntegrationRoutes } from "./routes/integrations.js"
 import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
@@ -92,7 +109,13 @@ import {
 export interface ServerDeps {
   config?: AppConfig
   store?: Store
+  /** The local launcher's private data folder; hosted deployments use DATABASE_URL. */
+  localDataDir?: string
+  /** Original provider environment, delegated only to explicitly selected local existing agents. */
+  localHarnessEnv?: Record<string, string>
   sandboxes?: SandboxProvider
+  /** Tests allow local repositories. Deployments use MOYAI_PLUGIN_SOURCES. */
+  allowPluginSource?: (repoUrl: string) => boolean
   storage?: CheckpointStorage
   github?: GitHubAccess
 }
@@ -103,8 +126,11 @@ export interface MoyaiServer {
   config: AppConfig
   store: Store
   sandboxes: SandboxProvider
+  /** The plugins an admin installed from Git. It loads each one and hands it to `plugins`, where it runs. */
+  pluginRegistry: PluginRegistry
   orchestrator: SessionOrchestrator
   scheduler: AutomationScheduler
+  plugins: PluginHost
   close(): Promise<void>
 }
 
@@ -121,7 +147,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     connectionString: config.databaseUrl,
     max: config.databasePoolMax,
   }) : undefined
-  const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
+  const localStore = !deps.store && !mainPool && deps.localDataDir
+    ? await LocalStore.open(resolve(deps.localDataDir, "store.bin")) : undefined
+  const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : localStore ?? new MemoryStore())
   if (store instanceof PostgresStore) store.attachments.bucket = store.media.bucket = createUploadBucket(config)
   const gatewayOptions = new GatewayAppOptions(config, store)
   const postHogFeedback = new PostHogFeedback(config, store)
@@ -147,6 +175,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
   await store.init()
+  if (localStore) await recoverLocalSessions(store)
   const runtimeSettings = new RuntimeSettings(config, store)
   await runtimeSettings.load().catch(err => {
     console.warn("Failed to load runtime settings at startup; using defaults:", err instanceof Error ? err.message : String(err))
@@ -207,6 +236,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     workloadIdentity,
     sandboxRegistry,
     runtimeSettings,
+    config.localWorkspace ? deps.localHarnessEnv : undefined,
   )
   const slack = config.databaseUrl
     ? new SlackWorkspace(
@@ -244,27 +274,38 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       }
     })
   }
-  const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
+  const automations = automationsPlugin(config, store, orchestrator)
+  const scheduler = automations.scheduler
   const checkpointPool = checkpointBackend === "postgres" ? createCheckpointPool(config.databaseUrl!) : undefined
   const checkpoints = checkpointPool
     ? new PostgresCheckpointStore(checkpointPool, { maxBytes: () => runtimeSettings.snapshot().checkpointMaxBytes })
     : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
+  // Recovery can dispatch turns, and a turn must not run before installed plugins have registered their hooks. So it
+  // starts once they have loaded, further down, like the session worker.
+  let startRecovery: (() => Promise<void>) | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
-    await orchestrator.recoverAbandonedRuns()
-    abandonedTimer = setInterval(() => void orchestrator.recoverAbandonedRuns().catch(() => {}), 60_000)
-    abandonedTimer.unref()
+    startRecovery = async () => {
+      await orchestrator.recoverAbandonedRuns()
+      abandonedTimer = setInterval(() => void orchestrator.recoverAbandonedRuns().catch(() => {}), 60_000)
+      abandonedTimer.unref()
+    }
   }
   sandboxes.warmup?.(orchestrator.getBlueprint())
   const isReady = async () => await sandboxes.controllerReady?.().catch(() => false) ?? true
   const workerStartup = new AbortController()
   let stopWorker: (() => Promise<void>) | undefined
+  // The worker runs turns too, so it also starts once plugins have loaded.
+  let pluginsLoaded = (): void => {}
+  const afterPlugins = new Promise<void>(resolve => { pluginsLoaded = resolve })
+  let startWorker: (() => Promise<void>) | undefined
   const deferWorkerStart = config.temporalEnabled && store instanceof PostgresStore && Boolean(config.openSandboxReadyReserve)
   if (config.temporalEnabled && store instanceof PostgresStore) {
     const { startSessionWorker } = await import("./runtime/temporal.js")
     const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes, workerStartup.signal)
     if (deferWorkerStart) {
       void (async () => {
+        await afterPlugins
         if (!await waitForSandboxController(sandboxes, workerStartup.signal, 200)) return
         const stop = await start()
         if (workerStartup.signal.aborted) await stop?.()
@@ -279,7 +320,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
         process.kill(process.pid, "SIGTERM")
       })
     } else {
-      stopWorker = await start()
+      startWorker = async () => { stopWorker = await start() }
     }
   }
 
@@ -350,7 +391,13 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin, telemetryAvailable)
   registerPageUsageRoutes(app, config, store, telemetryAvailable ? mainPool : undefined)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
-  registerAppSettingsRoutes(app, config, gatewayOptions)
+  const botSettings = gatewaySettings ?? new GatewaySettings(config, store)
+  const a2aGateway = new A2AGatewayOptions(config, store, botSettings)
+  const syncAgents = () => {
+    if (gatewayLogin) void syncBotAgents(config, store, botSettings, a2aGateway)
+      .catch(() => app.log.warn("Bot A2A registration failed. Will retry."))
+  }
+  registerAppSettingsRoutes(app, config, gatewayOptions, a2aGateway, syncAgents)
   registerPostHogSettingsRoutes(app, config, postHogFeedback)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, chats, slack, postHogFeedback)
@@ -359,15 +406,28 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPublications(app, config, store, orchestrator)
   registerPreviewLink(app, config, store)
   const previews = await createPreviewServer(config, store, orchestrator)
+  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin, gatewayOptions), undefined,
+    // Only sessions the viewer has joined are checked, as in the sidebar: asking Slack about every session in the
+    // workspace cannot finish within a page load.
+    slack ? async (viewer, sessions) => {
+      const shown = new Set(sessions.map(session => session.id))
+      const joined = (await store.participatedSessions(viewer.id, PARTICIPATED_LIMIT)).filter(session => shown.has(session.id))
+      return new Set((await slack.participating(viewer, joined)).sessions.map(session => session.id))
+    } : undefined,
+    userId => gateway.listMcpServers(userId))
+  registerAnalyticsRoutes(app, config, analytics)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
+  registerTalkRoutes(app, config, store, gateway, orchestrator)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
   registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
   if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
-    gateway.botKnowledge = new BotKnowledge(store, gatewaySettings ?? new GatewaySettings(config, store), gatewayLogin)
+    gateway.botKnowledge = new BotKnowledge(store, botSettings, gatewayLogin)
   }
   const syncBots = () => {
-    void gateway.botKnowledge?.sync().catch(() => app.log.warn("Bot knowledge registration failed. Will retry."))
+    syncAgents()
+    // The app logger is off, so app.log would drop this.
+    void gateway.botKnowledge?.sync().catch(() => console.warn("Bot knowledge registration failed. Will retry."))
   }
   if (gateway.botKnowledge) {
     let timer: NodeJS.Timeout
@@ -377,17 +437,35 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     })
     app.addHook("onClose", async () => clearInterval(timer))
   }
+  const groupSource = gatewayGroupSource(config, store, gateway)
+  if (groupSource) useGroupSource(store, groupSource)
+  registerIncognitoGuard(app, store)
   registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
-  const automationService = new AutomationService(config, store, scheduler)
+  const automationService = automations.service
   registerDelegation(app, config, store, orchestrator, github)
   const outcomeService = new OutcomeService(store, automationService)
-  registerOrchestration(app, config, store, orchestrator, automationService, outcomeService)
-  registerOutcomeRoutes(app, config, outcomeService)
+  registerOrchestration(app, config, store, orchestrator, automationService, outcomeService,
+    slack && (async (session, source) => Boolean(await slack.managed.authorize(session, source).catch(() => undefined))),
+    a2aGateway)
+  registerOutcomeRoutes(app, config, store, outcomeService)
   registerSessionLookup(app, config, store)
+  registerManagementMcp(app, config, store, createMcpOAuth(config, store, async () => {
+    const gateway = (await botSettings.botConnection())?.url ?? config.litellmApiBase
+    return [...await mcpCallbacks(store), `${stripTrailingSlashes(gateway).replace(/\/v1$/, "")}/callback`]
+  }, gatewayLogin))
   registerAutomationRoutes(app, config, store, scheduler, automationService)
   registerPlatformToolCatalogRoutes(app, config, orchestrator.git)
   registerA2ARoutes(app, config, store, orchestrator, authenticate)
-  registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
+  registerIntegrationRoutes(app, config, store, gateway, connectorFlow, a2aGateway)
+  // Features register through the plugin host. Automations ship with the server and load by default.
+  // Plugins register turn hooks on this runner. The turn loop is only told about it while a plugin has a hook, so
+  // a server whose plugins register none behaves exactly as one with no hooks.
+  const turnHooks: TurnHooks = new HookRunner()
+  const plugins = createPluginHost(app, {
+    hooks: turnHooks,
+    onHooksChanged: count => { orchestrator.turnHooks = count > 0 ? turnHooks : undefined },
+  })
+  plugins.load(automations)
   registerSlackRoutes(app, config, slack, store)
   if (slack) {
     if (tools) {
@@ -486,6 +564,22 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     await registerStaticWeb(app, staticDir, config.previewDomain, mainPool && new PostgresWebAssets(mainPool))
   }
 
+  // The registry records the plugins an admin installed from Git. It fetches and checks each one, then hands it to the
+  // plugin host above: the plugin's setup gets a host scope as its API, so the host is the one place plugins register
+  // and run. There are none unless the operator set MOYAI_PLUGIN_SOURCES. They load last, after every route of the
+  // server's own, so a plugin that wants a path the server has is the one refused. A broken plugin is skipped and
+  // reported, never fatal.
+  const pluginRegistry = new PluginRegistry(store, {
+    allowSource: deps.allowPluginSource ?? (repoUrl => pluginSourceAllowed(config.pluginSources, repoUrl)),
+    apiFor: plugin => plugins.scope(plugin.id),
+  })
+  const pluginGrants = new PluginGrants(store)
+  registerPluginRoutes(app, config, pluginRegistry, () => pluginRegistry.loaded(), id => plugins.removeHooks(id), pluginGrants)
+  await pluginRegistry.loadAll()
+  pluginsLoaded()
+  await startRecovery?.()
+  await startWorker?.()
+
   let closing: Promise<void> | undefined
   async function close() {
     drainingHttp = true
@@ -493,7 +587,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     clearInterval(abandonedTimer)
     stopHeartbeat?.()
     orchestrator.stopIdleReaper()
-    scheduler.stopAll()
+    plugins.stop()
     await orchestrator.wakes.stop()
     await orchestrator.goals.stop()
     const timeout = setTimeout(() => {
@@ -508,6 +602,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }
     await stopWorker?.()
     await sandboxes.close()
+    await pluginRegistry.close()
     await store.close()
     await shutdownTelemetry()
   }
@@ -518,8 +613,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     config,
     store,
     sandboxes,
+    pluginRegistry,
     orchestrator,
     scheduler,
+    plugins,
     close() {
       return closing ??= close()
     },
@@ -530,7 +627,7 @@ const isMain = import.meta.url === `file://${process.argv[1]}`
 if (isMain) {
   createServer().then(async (server) => {
     server.orchestrator.startIdleReaper()
-    await server.scheduler.syncAll()
+    await server.plugins.start()
     await server.previews?.listen({ port: 8789, host: server.config.host })
     await server.app.listen({ port: server.config.port, host: server.config.host })
     console.log(

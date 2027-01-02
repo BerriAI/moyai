@@ -9,6 +9,7 @@
 import { randomUUID } from "node:crypto"
 import { MemoryStore } from "../packages/server/src/db/store.js"
 import { GoalManager } from "../packages/server/src/runtime/goals.js"
+import { goalStore } from "../packages/server/src/plugins/goals/store.js"
 import { SessionWakes } from "../packages/server/src/runtime/session-wakes.js"
 import { loadConfig } from "../packages/server/src/config.js"
 import { SessionOrchestrator } from "../packages/server/src/runtime/lifecycle.js"
@@ -137,6 +138,6 @@ update = await goals.update(session, run, {
 await finishRun(run)
 say("server", `goal_update(done) from verification → state=${update.state}; pending wakes: ${(await store.sessionWakes({ sessionId: session.id })).length}`)
 
-const final = await store.sessionGoal(session.id)
+const final = await goalStore(store).sessionGoal(session.id)
 console.log(`\n=== goal finished: state=${final?.state}, ${final?.ticks} working turns, evidence: "${final?.note}" ===`)
 if (final?.state !== "done") process.exit(1)

@@ -6,7 +6,7 @@
   "scripts": {
     "build": "vite build --config src/vite.config.ts",
     "dev": "vite --config src/vite.config.ts",
-    "test": "node --import tsx --test test/*.test.ts src/*.test.ts",
+    "test": "node --import tsx --test --test-timeout=600000 test/*.test.ts src/*.test.ts",
     "pretypecheck": "tsc -b ../shared",
     "typecheck": "tsc --project tsconfig.json --noEmit"
   },
@@ -32,8 +32,10 @@
     "rehype-sanitize": "^6.0.0",
     "remark-breaks": "^4.0.0",
     "remark-gfm": "^4.0.1",
+    "remark-parse": "^11.0.0",
     "simple-icons": "16.41.0",
     "tailwind-merge": "^3.3.1",
+    "unified": "^11.0.5",
     "yaml": "^2.9.1"
   },
   "devDependencies": {

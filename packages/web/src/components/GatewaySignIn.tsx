@@ -2,7 +2,7 @@ import React from "react"
 import { useLocation, useNavigate } from "react-router"
 import { ArrowLeft, ArrowRight } from "lucide-react"
 import "./sign-in.css"
-import type { AuthOptions, Permission, SessionPreference, UserRole } from "@moyai/shared"
+import type { AuthOptions, KnowledgeSkips, Permission, SessionPreference, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
@@ -10,7 +10,9 @@ import liteLLMWhite from "../assets/litellm-logo-white.png"
 import { consumePendingRoute, savePendingRoute } from "../appRoute"
 import { createSessionLoader, createSessionRecovery, shouldRetrySessionLoadOnPageShow, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
+import { dropBootRequests, takeBootRequest } from "../bootRequests"
 import { desktop } from "../desktop"
+import { keepSame } from "../sameData"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
 export interface GatewayAccount {
@@ -22,6 +24,7 @@ export interface GatewayAccount {
   teamAlias?: string | null
   sessionPreference?: SessionPreference | null
   responsePreference?: string | null
+  knowledgeSkips?: KnowledgeSkips | null
   role: UserRole
   /** Resolved for the session's role; gates which settings surfaces appear. */
   permissions?: Permission[]
@@ -34,6 +37,8 @@ export interface GatewayAccount {
   gatewaySignIn?: boolean
   skillsEnabled?: boolean
   skillsHubUrl?: string
+  /** Whether a LiteLLM gateway is connected. Unset where the deployment cannot say. */
+  gatewayConnected?: boolean
   /** Gateway usage dashboard pre-filtered to Moyai's request tag. */
   usageUrl?: string
   canSignOut?: boolean
@@ -52,6 +57,16 @@ const SIGNIN_MESSAGES: Record<string, string> = {
 
 export type AccountUpdate = (patch: Partial<GatewayAccount>) => void
 
+/** The account as the app holds it, from what `/api/me` answered. */
+function accountFrom(me: Record<string, unknown> & { user: object }, mode: AuthOptions["mode"]): GatewayAccount {
+  const { user, directoryId, teamAlias, sessionPreference, responsePreference, knowledgeSkips, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, gatewayConnected, usageUrl } = me
+  return {
+    ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, knowledgeSkips, signIn, personalGateway, skillsEnabled, skillsHubUrl, gatewayConnected, usageUrl, mode,
+    gatewaySignIn: gatewaySignIn ?? mode === "litellm",
+    canSignOut: mode === "accounts" || mode === "litellm",
+  } as GatewayAccount
+}
+
 function saveCurrentRoute() {
   savePendingRoute(location.pathname + location.search + location.hash)
 }
@@ -63,6 +78,10 @@ export function GatewaySignIn({ children }: {
   const routerNavigate = useNavigate()
   const locationRef = React.useRef(routerLocation)
   locationRef.current = routerLocation
+  // The router hands out a new navigate function whenever the path changes. Reading it through a ref keeps
+  // `load` the same function, so opening a session does not check the sign-in again and redraw the app twice.
+  const navigateRef = React.useRef(routerNavigate)
+  navigateRef.current = routerNavigate
   const [emailLogin, setEmailLogin] = React.useState(() => new URLSearchParams(routerLocation.search).has("local"))
   const [status, setStatus] = React.useState<"loading" | "ready" | "login" | "setup" | "error">("loading")
   const statusRef = React.useRef(status)
@@ -75,22 +94,32 @@ export function GatewaySignIn({ children }: {
   const [inBrowser, setInBrowser] = React.useState(false)
   const [error, setError] = React.useState(() => SIGNIN_MESSAGES[new URLSearchParams(routerLocation.search).get("signin") ?? ""] ?? "")
 
-  const updateAccount = React.useCallback<AccountUpdate>(patch => setAccount(current => current && { ...current, ...patch }), [])
+  // The fields the app itself changed while a read of the account was on its way. That read keeps them as they
+  // are, since its answer was asked for before the change and would put the old value back.
+  const changedMeanwhile = React.useRef<Set<string> | undefined>(undefined)
+  const updateAccount = React.useCallback<AccountUpdate>(patch => {
+    for (const field of Object.keys(patch)) changedMeanwhile.current?.add(field)
+    setAccount(current => current && { ...current, ...patch })
+  }, [])
 
   const load = React.useCallback(async () => {
     await loaderRef.current!.run(async (signal, isCurrent) => {
       const config = await api.authConfig(signal)
       if (!isCurrent()) return
-      setOptions(config)
+      setOptions(known => keepSame(known, config))
       const signedIn = config.mode === "accounts" || config.mode === "litellm" || config.mode === "proxy"
-      const response = await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
-      if (!isCurrent()) return
+      const response = (await takeBootRequest("/api/me")) ?? await fetch("/api/me", { cache: "no-store", signal }).catch(() => null)
+      if (!isCurrent()) {
+        // An answer the page fetched early has no signal to stop it, so a load that was left cancels it here.
+        void response?.body?.cancel().catch(() => {})
+        return
+      }
       if (signedIn && response?.status === 401) {
         if (config.setupRequired && config.mode === "accounts") return setStatus("setup")
         if (straightToSso(config, location.search)) {
           try {
             saveCurrentRoute()
-            const { url } = await api.startOidcLogin(signal)
+            const { url } = config.mode === "litellm" ? await api.startGatewayLogin(signal) : await api.startOidcLogin(signal)
             if (!isCurrent()) return
             return location.replace(url)
           } catch (err) {
@@ -102,23 +131,19 @@ export function GatewaySignIn({ children }: {
       }
       if (signedIn && !response?.ok) throw new Error()
       if (response?.ok) {
-        const { user, directoryId, teamAlias, sessionPreference, responsePreference, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl } = await response.json()
+        const account = accountFrom(await response.json(), config.mode)
         if (!isCurrent()) return
-        setAccount({
-          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, usageUrl, mode: config.mode,
-          gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
-          canSignOut: config.mode === "accounts" || config.mode === "litellm",
-        })
+        setAccount(known => keepSame(known, account))
       }
       if (config.setupRequired && claimsSetup(config.mode)) {
         setStatus("setup")
         return
       }
       const pendingRoute = consumePendingRoute(locationRef.current.pathname)
-      if (pendingRoute) routerNavigate(pendingRoute, { replace: true })
+      if (pendingRoute) navigateRef.current(pendingRoute, { replace: true })
       setStatus("ready")
     })
-  }, [routerNavigate])
+  }, [])
 
   React.useEffect(() => {
     const loader = loaderRef.current!
@@ -126,7 +151,11 @@ export function GatewaySignIn({ children }: {
       void load().catch(() => setStatus("error"))
     }
     runLoad()
-    const onPageHide = () => loader.abort()
+    const onPageHide = () => {
+      loader.abort()
+      // A page restored later asks again, as it did before the page fetched anything early.
+      dropBootRequests()
+    }
     const onPageShow = (event: PageTransitionEvent) => {
       if (!shouldRetrySessionLoadOnPageShow(event.persisted, statusRef.current, loader.wasInterrupted())) return
       setStatus("loading")
@@ -142,6 +171,42 @@ export function GatewaySignIn({ children }: {
   }, [load])
 
   React.useEffect(() => {
+    if (status !== "loading" && status !== "ready") dropBootRequests()
+  }, [status])
+
+  const mode = options?.mode
+  const signedIn = Boolean(account)
+  React.useEffect(() => {
+    // A role, a team or a login can change while the tab is away, so the account is read again on the way back.
+    // The same answer changes nothing, a failed read keeps what is shown, and a login that ended goes to sign-in.
+    // Without an account there is nothing to read again, and no login that could have ended.
+    if (status !== "ready" || !mode || !signedIn) return
+    let request: AbortController | undefined
+    const refresh = async () => {
+      if (document.visibilityState !== "visible") return
+      request?.abort()
+      const { signal } = request = new AbortController()
+      const changed = changedMeanwhile.current = new Set<string>()
+      // Asked like any other request, so an ended login is handled in one place and signing out is not mistaken for one.
+      const me = await api.me(signal).catch(() => null)
+      if (!me || signal.aborted) return
+      setAccount(known => {
+        if (!known) return known
+        const answer = accountFrom(me, mode)
+        // Someone else signed in from another tab: nothing the app changed for the last person carries over.
+        if (answer.id !== known.id) return answer
+        const kept = Object.fromEntries([...changed].map(field => [field, known[field as keyof GatewayAccount]]))
+        return keepSame(known, { ...answer, ...kept })
+      })
+    }
+    document.addEventListener("visibilitychange", refresh)
+    return () => {
+      request?.abort()
+      document.removeEventListener("visibilitychange", refresh)
+    }
+  }, [status, mode, signedIn])
+
+  React.useEffect(() => {
     // Login attempts can also return 401. Only an active session can expire.
     if (status !== "ready") return
     const recovery = createSessionRecovery()
@@ -151,6 +216,7 @@ export function GatewaySignIn({ children }: {
         options,
         search: location.search,
         startOidcLogin: api.startOidcLogin,
+        startGatewayLogin: api.startGatewayLogin,
         savePendingRoute: saveCurrentRoute,
         replace: url => location.replace(url),
         showLogin: () => setStatus("login"),
@@ -258,7 +324,7 @@ export function GatewaySignIn({ children }: {
       {error && <ErrorNotice>{error}</ErrorNotice>}
       {showSso && <div className="sign-in-actions">
         <Button size="lg" onClick={() => void startSso()} disabled={busy}>
-          {busy ? "Signing in…" : options.mode === "litellm" ? "Continue with LiteLLM" : "Continue with SSO"}
+          {busy ? "Signing in…" : options.mode === "litellm" && !options.localWorkspace ? "Continue with LiteLLM" : "Continue with SSO"}
           <ArrowRight aria-hidden />
         </Button>
         {inBrowser && <p className="muted" role="status">Finish signing in in your browser. Nothing opened? Try again.</p>}

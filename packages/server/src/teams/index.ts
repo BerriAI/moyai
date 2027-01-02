@@ -125,11 +125,25 @@ export class TeamsChat extends AgentChatSurface {
     return (await this.current())?.installation
   }
 
+  /**
+   * The bot's chat, where Teams offers to add the app first if the person doesn't have it. An app link
+   * would need the org catalog ID, which Moyai doesn't have when an admin uploads the package.
+   */
+  override async openUrl() {
+    const bot = await this.current()
+    if (!bot) return undefined
+    const url = new URL("https://teams.microsoft.com/l/chat/0/0")
+    // With several allowed tenants, Teams has to use the one the person is signed in to.
+    if (bot.allowedTenants.length === 1) url.searchParams.set("tenantId", bot.allowedTenants[0])
+    url.searchParams.set("users", `28:${bot.appId}`)
+    return url.href
+  }
+
   async status(): Promise<TeamsStatus> {
-    const saved = await this.saved()
+    const [saved, openUrl] = await Promise.all([this.saved(), this.openUrl()])
     return {
       revision: saved?.revision ?? null, clientId: saved?.clientId, tenantId: saved?.tenantId,
-      deployment: !saved && !!this.provided, endpoint: this.messagingEndpoint,
+      deployment: !saved && !!this.provided, endpoint: this.messagingEndpoint, openUrl,
     }
   }
 

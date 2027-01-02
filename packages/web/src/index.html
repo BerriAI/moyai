@@ -7,8 +7,60 @@
     <meta name="color-scheme" content="dark" />
     <meta name="theme-color" content="#191a1d" />
     <link rel="icon" type="image/svg+xml" href="/assets/moyai-favicon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="apple-mobile-web-app-title" content="Moyai" />
+    <script>
+      // Run while the app's script is still downloading, so its first answers are already on the way when it starts.
+      // bootRequests.ts hands them to the app. A request that fails here is simply asked again by the app.
+      (() => {
+        const requests = {};
+        const start = path => {
+          const response = fetch(path, { cache: "no-store" });
+          response.catch(() => {});
+          requests[path] = { at: Date.now(), response };
+        };
+        window.moyaiBoot = { requests };
+        start("/api/auth/config");
+        start("/api/me");
+        // A fragment carries a Slack or Teams sign-in, which opens its own page instead of the app.
+        if (location.hash) return;
+        // "stream" is the session list's event stream on the API, which never ends, and not a session.
+        const session = /^\/sessions\/(?!stream$)([\w-]+)$/.exec(location.pathname);
+        if (!session && location.pathname !== "/") return;
+        // A session and the session list can be large. They wait until the app's script has downloaded, so they
+        // never slow that download. A session link asks only for its session, which is what the reader is waiting for,
+        // and only for its latest events, exactly as the app does: the app finds this answer by its path.
+        let asked = false;
+        let observer;
+        const downloads = new Set();
+        const check = () => {
+          const app = document.querySelector('script[type="module"][src]');
+          if (app && downloads.has(app.src)) large();
+        };
+        const large = () => {
+          if (asked) return;
+          asked = true;
+          observer?.disconnect();
+          document.removeEventListener("load", check, true);
+          start(session ? "/api/sessions/" + session[1] + "?tail=100" : "/api/sessions");
+        };
+        try {
+          observer = new PerformanceObserver(entries => {
+            for (const entry of entries.getEntries()) downloads.add(entry.name);
+            check();
+          });
+          observer.observe({ type: "resource", buffered: true });
+        } catch {}
+        // A script kept by the browser finishes downloading before its tag is parsed. The stylesheet after that
+        // tag loads once the tag is there, so the download is recognised then instead of after the script has run.
+        document.addEventListener("load", check, true);
+        // The app's script has run by now and has not asked yet. After this the app asks for itself.
+        document.addEventListener("DOMContentLoaded", large);
+      })();
+    </script>
     <script src="/assets/appearance.js"></script>
     <title>Moyai</title>
   </head>
-  <body><div id="root"></div><script type="module" src="/main.tsx"></script></body>
+  <body><div id="root"><main class="center" aria-busy="true"><span class="moyai-brand"><img src="/assets/moyai-mark-184.png" width="23" height="23" alt="" />Moyai</span></main></div><script type="module" src="/main.tsx"></script></body>
 </html>

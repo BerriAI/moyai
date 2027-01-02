@@ -7,7 +7,7 @@ import type {
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SecretBox } from "../workspace/messages.js"
-import { gatewayRoot, signInEndpoint } from "../gateway/url.js"
+import { gatewayRoot, signInEndpoint } from "@moyai/core"
 
 export const GATEWAY_OPTIONS_KEY = "gateway_options"
 const CACHE_MS = 5_000
@@ -28,12 +28,14 @@ export const GatewayRegistrationSchema = z.object({
 export type GatewayRegistration = z.infer<typeof GatewayRegistrationSchema>
 
 export const GatewayOptionsInputSchema = z.object({
+  adminMcpEnabled: z.boolean().optional(),
   requestTagsEnabled: z.boolean().nullable().optional(),
   extraRequestTags: z.array(TagSchema).max(50).nullable().optional(),
   loginRegistration: z.string().max(16_384).nullable().optional(),
 }).strict()
 
 const StoredGatewayOptionsSchema = z.object({
+  adminMcpEnabled: z.boolean().optional(),
   requestTagsEnabled: z.boolean().optional(),
   extraRequestTags: z.array(TagSchema).optional(),
   loginRegistrationSealed: z.string().optional(),
@@ -43,6 +45,7 @@ const StoredGatewayOptionsSchema = z.object({
 type StoredGatewayOptions = z.infer<typeof StoredGatewayOptionsSchema>
 
 export interface EffectiveGatewayOptions {
+  adminMcpEnabled: boolean
   gatewayRequestTagsEnabled: boolean
   gatewayExtraRequestTags: string[]
   gatewayLoginRegistration?: string
@@ -120,6 +123,7 @@ function dedupeTags(tags: string[]): string[] {
 
 function optionsSignature(effective: EffectiveGatewayOptions): string {
   return JSON.stringify({
+    adminMcpEnabled: effective.adminMcpEnabled,
     gatewayRequestTagsEnabled: effective.gatewayRequestTagsEnabled,
     gatewayExtraRequestTags: effective.gatewayExtraRequestTags,
     gatewayLoginRegistration: effective.gatewayLoginRegistration ?? null,
@@ -163,6 +167,7 @@ export class GatewayAppOptions {
       ? undefined
       : (this.openRegistration(stored) ?? this.config.gatewayLoginRegistration)
     return {
+      adminMcpEnabled: stored.adminMcpEnabled ?? true,
       gatewayRequestTagsEnabled: stored.requestTagsEnabled ?? this.config.gatewayRequestTagsEnabled,
       gatewayExtraRequestTags: stored.extraRequestTags ?? this.config.gatewayExtraRequestTags,
       ...(reg ? { gatewayLoginRegistration: reg } : {}),
@@ -217,6 +222,7 @@ export class GatewayAppOptions {
     if (readVersion === this.version) this.apply(effective)
     const summary = summarizeRegistration(effective.gatewayLoginRegistration)
     return {
+      adminMcpEnabled: effective.adminMcpEnabled,
       requestTagsEnabled: effective.gatewayRequestTagsEnabled,
       extraRequestTags: effective.gatewayExtraRequestTags,
       hasLoginRegistration: Boolean(effective.gatewayLoginRegistration),
@@ -236,6 +242,7 @@ export class GatewayAppOptions {
       const previous = this.parseStored((await tx.getSetting(GATEWAY_OPTIONS_KEY))?.value)
       const next: StoredGatewayOptions = { ...previous }
 
+      if (input.adminMcpEnabled !== undefined) next.adminMcpEnabled = input.adminMcpEnabled
       if (input.requestTagsEnabled !== undefined) {
         if (input.requestTagsEnabled === null) delete next.requestTagsEnabled
         else next.requestTagsEnabled = input.requestTagsEnabled
@@ -256,7 +263,8 @@ export class GatewayAppOptions {
         }
       }
 
-      const empty = next.requestTagsEnabled === undefined
+      const empty = next.adminMcpEnabled === undefined
+        && next.requestTagsEnabled === undefined
         && next.extraRequestTags === undefined
         && next.loginRegistrationSealed === undefined
         && !next.loginRegistrationCleared
