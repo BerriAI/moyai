@@ -29,6 +29,8 @@
 .loading-hint { animation: loading-hint-reveal 0.15s ease 0.4s backwards; }
 @keyframes loading-hint-reveal { from { opacity: 0; } }
 .management-count { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.management-waiting { display: inline-flex; align-items: center; gap: var(--ui-space-3); color: var(--ui-muted); font-size: var(--ui-text-xs); white-space: nowrap; }
+.management-more { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ui-space-4) var(--ui-space-6); }
 .management-filters { display: flex; flex-wrap: wrap; gap: 4px; }
 .management-filters button {
   display: inline-flex; gap: 7px; align-items: center;
@@ -50,6 +52,13 @@
 .management-status.active { color: var(--ui-success); }
 
 .management-overlay { position: fixed; inset: 0; z-index: 1000; background: var(--ui-overlay); }
+/* The page keeps its own pointer events while a dialog, a menu or the phone menu is open, so it is not restyled. An overlay
+   or scrim lies over it and takes every press. Alerts are the one part of the page stacked above those, so they are
+   turned off by name and still show. */
+#root.behind-modal { pointer-events: auto; }
+#root.behind-modal :is(.app-alerts, .action-toast) { pointer-events: none; }
+/* A menu has no overlay of its own, so this clear sheet sits between it and everything else while it is open. */
+.page-scrim { position: fixed; inset: 0; z-index: 1005; pointer-events: auto; }
 .management-dialog {
   --inset: 26px;
   position: fixed; z-index: 1001; top: 50%; left: 50%; transform: translate(-50%, -50%);

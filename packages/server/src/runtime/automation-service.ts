@@ -13,6 +13,8 @@ import { resolveSessionDefaults } from "../session-defaults.js"
 import { BotPolicy } from "./bot-policy.js"
 import { groupIdsOf, sharedWithGroups, shareRefusal, type GroupIds } from "./sharing-groups.js"
 import { titleLine } from "./tasks.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const NOT_LENT = "This automation runs with someone else’s bot, and that bot isn’t set up for others to change its work. Its owner can allow it by choosing the bot’s connectors and setting its GitHub to the Moyai GitHub App. To run this with your own access, choose Moyai or one of your bots under Run with."
 
@@ -28,6 +30,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
   conditionScript: true,
   harnessId: true,
   modelId: true,
+  reasoningEffort: true,
   blueprintId: true,
   maxConcurrency: true,
   enabled: true,
@@ -45,10 +48,10 @@ const EditableAutomationSchema = AutomationSchema.pick({
 // Everything that decides what a run reads, executes or reaches. The name,
 // schedule, concurrency and pause switch only decide when the same work happens.
 function runContent(auto: Automation) {
-  const { prompt, conditionScript, botId, triggerType, webhookProvider, triggerFilter, harnessId, modelId, blueprintId } = auto
+  const { prompt, conditionScript, botId, triggerType, webhookProvider, triggerFilter, harnessId, modelId, reasoningEffort, blueprintId } = auto
   return {
     prompt: prompt.trim(), conditionScript: conditionScript?.trim() || null,
-    botId, triggerType, webhookProvider, triggerFilter, harnessId, modelId, blueprintId,
+    botId, triggerType, webhookProvider, triggerFilter, harnessId, modelId, reasoningEffort, blueprintId,
   }
 }
 
@@ -63,6 +66,7 @@ export type CreateAutomationInput = {
   webhookProvider?: "slack" | "webhook" | "github" | null
   harnessId?: string
   modelId?: string | null
+  reasoningEffort?: Automation["reasoningEffort"]
   blueprintId?: string
   maxConcurrency?: number
   enabled?: boolean
@@ -144,7 +148,7 @@ export class AutomationService {
       // deliveries. Compare the original zone under the same lock as the edit.
       if (previous && (await tx.getAutomation(auto.id))?.timezone !== previous.timezone) return null
       if (botId && !pauseOnly) {
-        const bot = await tx.getBot(botId)
+        const bot = await botStore(tx).getBot(botId)
         if (bot?.ownerId !== auto.ownerId) throw serviceError(404, "Bot not found")
         // Its owner may have changed the bot since this edit was allowed.
         if (lent && !BotPolicy.lends(bot)) throw serviceError(403, NOT_LENT)
@@ -161,7 +165,7 @@ export class AutomationService {
   private async botReach(automations: Automation[], userId: string): Promise<Record<string, BotReach>> {
     const ids = [...new Set(automations.flatMap((auto) => auto.botId ? [auto.botId] : []))]
     return Object.fromEntries((await Promise.all(ids.map(async (id): Promise<[string, BotReach][]> => {
-      const bot = await this.store.getBot(id)
+      const bot = await botStore(this.store).getBot(id)
       if (!bot) return []
       const lends = BotPolicy.lends(bot)
       if (!lends && bot.ownerId !== userId) return [[id, { lends }]]
@@ -180,7 +184,7 @@ export class AutomationService {
     // Someone who left those teams or that organization leaves the automation behind with them.
     if (!sharedWithGroups(auto, await groups())) return null
     // Nobody but its owner may learn of an incognito bot, whatever was shared before.
-    if (auto.botId && (await this.store.getBot(auto.botId))?.incognito) return null
+    if (auto.botId && (await botStore(this.store).getBot(auto.botId))?.incognito) return null
     return manages ? "manage" : "edit"
   }
 
@@ -274,6 +278,7 @@ export class AutomationService {
       conditionScript: normalizedCondition(body.conditionScript),
       harnessId: body.harnessId ?? fallbackHarness,
       modelId: body.modelId ?? null,
+      reasoningEffort: body.reasoningEffort ?? null,
       blueprintId: body.blueprintId ?? defaults?.blueprintId ?? "portable-default",
       maxConcurrency: body.maxConcurrency ?? 1,
       enabled: body.enabled ?? true,
@@ -295,11 +300,11 @@ export class AutomationService {
   private async assertShareable(auto: Automation, previous: Automation, userId: string, teamId: string | null) {
     const refused = await shareRefusal(this.store, { id: userId, teamId }, auto, previous.visibility === "private" ? undefined : previous)
     if (refused) throw serviceError(400, refused)
-    if (auto.botId && (await this.store.getBot(auto.botId))?.incognito) {
+    if (auto.botId && (await botStore(this.store).getBot(auto.botId))?.incognito) {
       throw serviceError(400, "Only you can use an incognito bot, so its automations can’t be shared.")
     }
     // The outcome rewrites this automation's instructions, which must stay its owner's.
-    if ((await this.store.listOutcomes(auto.ownerId)).some((outcome) => outcome.automationId === auto.id)) {
+    if ((await outcomeStore(this.store).listOutcomes(auto.ownerId)).some((outcome) => outcome.automationId === auto.id)) {
       throw serviceError(400, "This automation belongs to a bot’s outcome and can’t be shared.")
     }
   }
@@ -353,10 +358,10 @@ export class AutomationService {
     const others = current.ownerId !== userId
     // A bot its owner set up to be lent holds only what they chose, so others may
     // change the work and leave it running as before.
-    const bot = others && !takeOver && merged.botId === current.botId && current.botId ? await this.store.getBot(current.botId) : null
+    const bot = others && !takeOver && merged.botId === current.botId && current.botId ? await botStore(this.store).getBot(current.botId) : null
     const lends = bot?.ownerId === current.ownerId && BotPolicy.lends(bot)
     // The bot brings its own, and these would apply again if its owner stopped using it.
-    if (lends) Object.assign(merged, { harnessId: current.harnessId, modelId: current.modelId, blueprintId: current.blueprintId })
+    if (lends) Object.assign(merged, { harnessId: current.harnessId, modelId: current.modelId, reasoningEffort: current.reasoningEffort, blueprintId: current.blueprintId })
     const changed = !isDeepStrictEqual(runContent(current), runContent(merged))
     const lent = lends && changed
     // Otherwise runs hold ownerId's secrets, GitHub and Slack. Whoever decides what a run
@@ -368,7 +373,7 @@ export class AutomationService {
       merged.conditionScript = current.conditionScript
     }
     if (handover) {
-      if (merged.botId && (await this.store.getBot(merged.botId))?.ownerId !== userId) {
+      if (merged.botId && (await botStore(this.store).getBot(merged.botId))?.ownerId !== userId) {
         throw serviceError(403, merged.botId === current.botId && !takeOver ? NOT_LENT
           : "To run this with your own access, choose Moyai or one of your bots under Run with.")
       }

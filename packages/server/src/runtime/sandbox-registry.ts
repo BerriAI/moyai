@@ -15,6 +15,7 @@ import {
 import type { Store } from "../db/store.js"
 import { GitPluginLoader } from "./git-plugin-loader.js"
 import { readSandboxPoolsConfig, SANDBOX_POOLS_CONFIG_KEY } from "./sandbox-pools.js"
+import { botStore } from "../plugins/bots/store.js"
 
 export interface SandboxListFilter {
   teamId?: string | null
@@ -289,7 +290,7 @@ export class SandboxRegistry {
     }
     if (!this.custom.has(id)) return false
     if (!options.force) {
-      const bots = await this.store.listBots()
+      const bots = await botStore(this.store).listBots()
       const referencing = bots.filter(bot => bot.blueprintId === id)
       if (referencing.length > 0) {
         throw Object.assign(

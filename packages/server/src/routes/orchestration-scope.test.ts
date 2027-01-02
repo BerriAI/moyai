@@ -11,6 +11,7 @@ import type { Store } from "../db/store.js"
 import { createServer } from "../index.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
+import { botStore } from "../plugins/bots/store.js"
 
 type ToolResult = { isError?: boolean; content: Array<{ type: string; text: string }> }
 
@@ -141,7 +142,7 @@ describe("orchestration tools offered per caller", () => {
     await turn(botSession.id, "run-bot", { text: "go" })
     const background = await orchestrator.createSession({ userId, title: "Background" })
     await turn(background.id, "run-background", { text: "go", background: true })
-    const botsBefore = (await store.listBots()).length
+    const botsBefore = (await botStore(store).listBots()).length
 
     for (const [runId, name, args] of [
       ["run-child", "moyai_api_routes", {}],
@@ -158,7 +159,7 @@ describe("orchestration tools offered per caller", () => {
       assert.equal(result.isError, true, `${runId} ${name}`)
       assert.ok(result.content[0]!.text.startsWith(`Moyai tool error: mcp.tool_unavailable\n${name} is unavailable in this turn.`), `${runId} ${name}`)
     }
-    assert.equal((await store.listBots()).length, botsBefore)
+    assert.equal((await botStore(store).listBots()).length, botsBefore)
     assert.deepEqual(await store.listAutomations(), [])
   })
 })
@@ -433,7 +434,7 @@ describe("orchestration create_session refusals", () => {
     const helper = await create("Helper", 2)
     const chatOnly = await create("Chat only", 0)
     const disabled = await create("Disabled", 2)
-    await store.upsertBot({ ...(await store.getBot(disabled.id))!, enabled: false })
+    await botStore(store).upsertBot({ ...(await botStore(store).getBot(disabled.id))!, enabled: false })
     const userId = helper.ownerId
     const stage = async (runId: string, botId: string, owner = userId, run: Partial<Run> = {}) => {
       const session = await orchestrator.createSession({ userId: owner, title: runId, botId })

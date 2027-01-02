@@ -12,6 +12,7 @@ import { BotPolicy } from "./bot-policy.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { WarmEndpointPoolProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const owner = "owner"
 const teammate = "teammate"
@@ -23,7 +24,7 @@ async function setup() {
   const sessions = new SessionOrchestrator(config, store, new WarmEndpointPoolProvider([]),
     createCheckpointStorage(config), new LiteLLMGateway(config))
   const now = new Date().toISOString()
-  const addBot = (overrides: Partial<Bot> = {}) => store.upsertBot(BotSchema.parse({
+  const addBot = (overrides: Partial<Bot> = {}) => botStore(store).upsertBot(BotSchema.parse({
     id: randomUUID(), ownerId: owner, name: "Scout", visibility: "organization", createdAt: now, updatedAt: now, ...overrides,
   }))
   const bot = await addBot()
@@ -90,27 +91,27 @@ describe("BotPolicy task chains and bot lookups", () => {
     const kinds = async () => Promise.all([base, chat, shared].map(async on => (await load(on))?.kind))
     assert.deepEqual(await kinds(), ["owner-thread", "private-chat", "shared-chat"])
     // The owner keeps a bot they stopped sharing. The teammate's chat loses it.
-    await store.upsertBot({ ...bot, visibility: "private" })
+    await botStore(store).upsertBot({ ...bot, visibility: "private" })
     assert.deepEqual(await kinds(), ["owner-thread", "private-chat", undefined])
-    await store.upsertBot({ ...bot, enabled: false })
+    await botStore(store).upsertBot({ ...bot, enabled: false })
     assert.deepEqual(await kinds(), [undefined, undefined, undefined])
-    await store.upsertBot(bot)
+    await botStore(store).upsertBot(bot)
     assert.deepEqual(await kinds(), ["owner-thread", "private-chat", "shared-chat"])
-    await store.deleteBot(bot.id)
+    await botStore(store).deleteBot(bot.id)
     assert.deepEqual(await kinds(), [undefined, undefined, undefined])
   })
 
   it("runs a teammate's chat on the text members saved and the owner's chat on the owner's own", async () => {
     const { store, bot, session, load } = await setup()
     const edit = { name: "Edited", description: "By a member", avatarIcon: bot.avatarIcon, avatarColor: bot.avatarColor, systemPrompt: "Member text", updatedAt: new Date().toISOString() }
-    await store.upsertBot({ ...bot, systemPrompt: "Owner text", visibility: "public", workspaceEdit: edit })
+    await botStore(store).upsertBot({ ...bot, systemPrompt: "Owner text", visibility: "public", workspaceEdit: edit })
     const mine = await load(await session({ isBotChat: true }))
     const theirs = await load(await session({ isBotChat: true, userId: teammate }))
     assert.deepEqual([mine?.kind, mine?.bot.name, mine?.bot.systemPrompt], ["private-chat", "Scout", "Owner text"])
     assert.deepEqual([theirs?.kind, theirs?.bot.name, theirs?.bot.systemPrompt], ["shared-chat", "Edited", "Member text"])
     assert.equal(theirs?.bot.id, bot.id)
     // A bot that members may only chat with never runs a member's text.
-    await store.upsertBot({ ...bot, systemPrompt: "Owner text", visibility: "organization", workspaceEdit: edit })
+    await botStore(store).upsertBot({ ...bot, systemPrompt: "Owner text", visibility: "organization", workspaceEdit: edit })
     assert.equal((await load(await session({ isBotChat: true, userId: teammate })))?.bot.systemPrompt, "Owner text")
   })
 

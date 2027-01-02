@@ -12,6 +12,7 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { scheduleExpressions, scheduleSpec } from "../runtime/schedules.js"
 import { admitTask } from "../runtime/tasks.js"
 import { AutomationScheduler, OWNER_WAIT_MS, automationPrompt, registerAutomationRoutes } from "./automations.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const timestamp = "2026-01-01T00:00:00.000Z"
 function automation(patch: Partial<Automation> = {}) {
@@ -46,7 +47,7 @@ describe("automation management", () => {
   it("lets owners pause schedules linked to missing or foreign bots without granting access", async t => {
     const { app, store, close } = setup()
     t.after(close)
-    const foreignBot = await store.upsertBot(BotSchema.parse({
+    const foreignBot = await botStore(store).upsertBot(BotSchema.parse({
       id: "bot-foreign", name: "Foreign bot", ownerId: "other-user", harnessId: "codex",
       modelId: "selected-model", blueprintId: "portable-default", createdAt: timestamp, updatedAt: timestamp,
     }))
@@ -94,7 +95,7 @@ describe("automation management", () => {
   it("requires an App-identity bot for GitHub triggers and replaces their filters on edit", async t => {
     const { app, store, close } = setup()
     t.after(close)
-    const bot = (id: string, githubIdentity: "owner" | "app") => store.upsertBot(BotSchema.parse({
+    const bot = (id: string, githubIdentity: "owner" | "app") => botStore(store).upsertBot(BotSchema.parse({
       id, name: id, ownerId: "user-dev", harnessId: "codex", modelId: "selected-model", blueprintId: "portable-default",
       githubIdentity, createdAt: timestamp, updatedAt: timestamp,
     }))
@@ -257,7 +258,7 @@ describe("automation management", () => {
     const context = setup()
     t.after(context.close)
     const bot = BotSchema.parse({ id: "paused", name: "Paused", ownerId: automation().ownerId, schedulePaused: true, createdAt: timestamp, updatedAt: timestamp })
-    await context.store.upsertBot(bot)
+    await botStore(context.store).upsertBot(bot)
     const auto = automation({ cronExpression: "* * * * *", botId: bot.id })
     await context.store.upsertAutomation(auto)
     const fire = () => context.scheduler.fire(auto.id, timestamp, "tick", new Date(timestamp))
@@ -266,18 +267,18 @@ describe("automation management", () => {
     await context.scheduler.trigger(auto)
     await context.scheduler.trigger(auto, "{}", undefined, false, true)
     assert.equal(context.calls.length, 2)
-    await context.store.upsertBot({ ...bot, schedulePaused: false })
+    await botStore(context.store).upsertBot({ ...bot, schedulePaused: false })
     await fire()
     assert.equal(context.calls.length, 3)
     // Paused after the scheduler read the bot: admission skips the occurrence and still refuses other changes.
-    const paused = await context.store.upsertBot({ ...bot, updatedAt: "2026-01-02T00:00:00.000Z" })
+    const paused = await botStore(context.store).upsertBot({ ...bot, updatedAt: "2026-01-02T00:00:00.000Z" })
     const task = { userId: bot.ownerId, bot: { ...bot, schedulePaused: false }, automation: auto, prompt: auto.prompt }
     assert.equal(await admitTask(context.store, { ...task, scheduled: true }), "rejected")
     await assert.rejects(() => admitTask(context.store, task), /Bot settings changed/)
     // A real failure is recorded even if the bot was paused meanwhile.
-    await context.store.upsertBot({ ...bot, schedulePaused: false })
+    await botStore(context.store).upsertBot({ ...bot, schedulePaused: false })
     t.mock.method(context.orchestrator, "startTask", async () => {
-      await context.store.upsertBot(paused)
+      await botStore(context.store).upsertBot(paused)
       throw new Error("Sandbox allocation timed out.")
     })
     await assert.rejects(fire, /Sandbox allocation timed out/)
@@ -304,6 +305,27 @@ describe("automation management", () => {
     assert.equal((await create({ harnessId: "no-such-harness" })).statusCode, 400)
     assert.equal((await patch({ harnessId: "no-such-harness" })).statusCode, 400)
     assert.equal((await patch({ modelId: " " })).statusCode, 400)
+  })
+
+  it("stores a reasoning effort, keeps it on other edits, and clears it with null", async t => {
+    const { app, store, close } = setup()
+    t.after(close)
+    const create = (payload: object) => app.inject({ method: "POST", url: "/api/automations", payload: {
+      name: "Sweep", prompt: "Review tickets", cronExpression: "0 9 * * *", ...payload,
+    } })
+    assert.equal((await create({})).json().automation.reasoningEffort, null)
+    const created = await create({ modelId: "anthropic/claude-opus-5-5", reasoningEffort: "high" })
+    assert.equal(created.statusCode, 201)
+    const { id, reasoningEffort } = created.json().automation
+    assert.equal(reasoningEffort, "high")
+    const patch = (payload: object) => app.inject({ method: "PATCH", url: `/api/automations/${id}`, payload })
+    assert.equal((await patch({ name: "Renamed" })).json().automation.reasoningEffort, "high")
+    assert.equal((await patch({ reasoningEffort: "max" })).json().automation.reasoningEffort, "max")
+    assert.equal((await store.getAutomation(id))?.reasoningEffort, "max")
+    assert.equal((await patch({ reasoningEffort: null })).statusCode, 200)
+    assert.equal((await store.getAutomation(id))?.reasoningEffort, null)
+    assert.equal((await create({ reasoningEffort: "extreme" })).statusCode, 400)
+    assert.equal((await patch({ reasoningEffort: "extreme" })).statusCode, 400)
   })
 
   it("still edits an automation whose saved harness no longer exists", async t => {
@@ -399,7 +421,7 @@ describe("automation management", () => {
     const context = setup()
     const auto = automation({ botId: "bot-test" })
     await context.store.upsertAutomation(auto)
-    await context.store.upsertBot(BotSchema.parse({ id: "bot-test", name: "CI Doctor", ownerId: "user-dev", harnessId: "codex", modelId: "selected-model", blueprintId: "custom-environment", systemPrompt: "Investigate before changing code.", createdAt: timestamp, updatedAt: timestamp }))
+    await botStore(context.store).upsertBot(BotSchema.parse({ id: "bot-test", name: "CI Doctor", ownerId: "user-dev", harnessId: "codex", modelId: "selected-model", blueprintId: "custom-environment", systemPrompt: "Investigate before changing code.", createdAt: timestamp, updatedAt: timestamp }))
     try {
       assert.equal(await context.scheduler.trigger(auto, "build failed"), "session-test")
       assert.equal(context.calls[0].bot?.harnessId, "codex")
@@ -641,11 +663,11 @@ describe("automation management", () => {
     const bot = BotSchema.parse({ id: "helper", name: "Helper", ownerId: queued.ownerId, schedulePaused: true, createdAt: timestamp, updatedAt: timestamp })
     const assigned = automation({ ...last, botId: bot.id })
     await context.store.upsertAutomation(assigned)
-    await context.store.upsertBot(bot)
+    await botStore(context.store).upsertBot(bot)
     assert.equal(await context.scheduler.trigger(assigned, undefined, "paused", true), null)
     assert.equal(await status(), "succeeded")
 
-    await context.store.upsertBot({ ...bot, schedulePaused: false, enabled: false })
+    await botStore(context.store).upsertBot({ ...bot, schedulePaused: false, enabled: false })
     assert.equal(await context.scheduler.trigger(assigned, undefined, "unavailable", true), null)
     assert.equal(await status(), "failed")
   })
@@ -967,7 +989,7 @@ describe("shared automations", () => {
 
   it("counts a different bot, event filter or event source as a change to the work", async t => {
     const { store, call, edit, create, ana, ben } = await shared(t)
-    await store.upsertBot(BotSchema.parse({ id: "ben-bot", name: "Ben's", ownerId: "ben", createdAt: timestamp, updatedAt: timestamp }))
+    await botStore(store).upsertBot(BotSchema.parse({ id: "ben-bot", name: "Ben's", ownerId: "ben", createdAt: timestamp, updatedAt: timestamp }))
     const slack = { triggerType: "webhook", webhookProvider: "slack", cronExpression: null, triggerFilter: { channelId: "C1" } }
     for (const [setup, patch] of [[{}, { botId: "ben-bot" }], [slack, { triggerFilter: { channelId: "C2" } }], [slack, { webhookProvider: "webhook" }]] as const) {
       const { id } = await create(setup)
@@ -1060,7 +1082,7 @@ describe("shared automations", () => {
 
   it("lets others schedule and pause a bot's automation, but change its work only without that bot", async t => {
     const { store, call, edit, create, ana, ben } = await shared(t)
-    const bot = (id: string, ownerId: string, patch = {}) => store.upsertBot(BotSchema.parse({ id, name: id, ownerId, createdAt: timestamp, updatedAt: timestamp, ...patch }))
+    const bot = (id: string, ownerId: string, patch = {}) => botStore(store).upsertBot(BotSchema.parse({ id, name: id, ownerId, createdAt: timestamp, updatedAt: timestamp, ...patch }))
     await bot("ana-bot", "ana")
     await bot("ben-bot", "ben")
     const { id } = await create({ botId: "ana-bot" })
@@ -1085,7 +1107,7 @@ describe("shared automations", () => {
   /** An automation running a bot Ana set up to be lent, shared with her team. */
   async function lending(t: TestContext, patch: object = {}) {
     const all = await shared(t)
-    const bot = (id: string, ownerId: string, settings: Partial<Bot> = {}) => all.store.upsertBot(BotSchema.parse({ id, name: id, ownerId, createdAt: timestamp, updatedAt: timestamp, ...settings }))
+    const bot = (id: string, ownerId: string, settings: Partial<Bot> = {}) => botStore(all.store).upsertBot(BotSchema.parse({ id, name: id, ownerId, createdAt: timestamp, updatedAt: timestamp, ...settings }))
     const lentBot = await bot("ana-bot", "ana", { mcpAccess: [{ serverId: "notion", tools: ["notion-search"] }], githubIdentity: "app" })
     await bot("ben-bot", "ben")
     await all.store.updateGatewayGrant("bot-secrets:ana-bot", async () => "sealed")
@@ -1113,7 +1135,7 @@ describe("shared automations", () => {
       assert.deepEqual([saved.harnessId, saved.modelId, saved.blueprintId], [before.harnessId, before.modelId, before.blueprintId], "the bot brings its own")
     }
     assert.partialDeepStrictEqual(await now(), { prompt: "Ben's work", conditionScript: "test -f go", triggerType: "cron" })
-    assert.deepEqual(await store.getBot("ana-bot"), lentBot, "its connectors and GitHub are untouched")
+    assert.deepEqual(await botStore(store).getBot("ana-bot"), lentBot, "its connectors and GitHub are untouched")
     assert.equal(await store.getGatewayGrant("bot-secrets:ana-bot"), "sealed")
     assert.equal((await call(ben, "POST", `/${id}/run`)).status, 200)
     assert.deepEqual([started.at(-1)?.ownerId, started.at(-1)?.botId, started.at(-1)?.prompt], ["ana", "ana-bot", "Ben's work"])

@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import Fastify from "fastify"
 import sharp from "sharp"
+import { fetch as fetchHttp, Pool } from "undici"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import { context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
@@ -28,6 +29,7 @@ import { workspaceReply } from "../workspace/reply.js"
 import { slackThreadContext, threadMessage } from "./thread.js"
 import { registerSlackTools } from "./tools.js"
 import { deliverSlackReply, formatSlackReply, SlackWorkspace } from "./workspace.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -62,6 +64,7 @@ async function fixture(
     writers: [] as Array<{ method: string; token?: string }>,
     botAbsent: new Set<string>(), botMissingScope: false, botRateLimited: false,
     workspaceAbsent: new Set<string>(), readers: [] as Array<string | undefined>,
+    memberReads: [] as Array<string | undefined>,
     replyReaders: [] as Array<string | undefined>,
     directoryReaders: [] as Array<string | undefined>, managedDirectoryMissingScope: false,
     botUnseen: new Set<string>(), infos: [] as string[],
@@ -175,8 +178,11 @@ async function fixture(
       throw new WebAPIPlatformError({ ok: false, error: "channel_not_found" })
     }
     if (managed && method === "conversations.info" && controls.botAbsent.has(String(args.channel))) {
-      return { ok: true, channel: { id: args.channel, is_member: false } }
+      return { ok: true, channel: { id: args.channel, is_channel: true, is_member: false } }
     }
+    // Slack hides private channels from an app outside them.
+    if (!managed && method === "conversations.info" && controls.workspaceAbsent.has(String(args.channel))
+      && controls.channels.get(String(args.channel))?.is_private) throw new WebAPIPlatformError({ ok: false, error: "channel_not_found" })
     if (!managed && method === "conversations.info" && controls.workspaceAbsent.has(String(args.channel))) {
       return { ok: true, channel: {
         id: args.channel, is_member: false, is_channel: true, context_team_id: "T1",
@@ -236,17 +242,21 @@ async function fixture(
         await controls.lookup()
         return { ok: true, user: { id: args.user, team_id: "T1", profile: controls.profile, ...controls.user } }
       case "conversations.info": return { ok: true, channel: {
-        id: args.channel, name: args.channel === "C1" ? "dev" : undefined, is_member: args.channel !== "C3", is_mpim: args.channel === "G1", is_channel: true,
+        id: args.channel, name: args.channel === "C1" ? "dev" : undefined,
+        is_member: args.channel !== "C3" && (managed || !controls.workspaceAbsent.has(String(args.channel))),
+        is_mpim: args.channel === "G1", is_channel: true,
         context_team_id: "T1", is_archived: false, is_private: args.channel === "C4", is_shared: false, is_ext_shared: false,
         ...controls.channels.get(String(args.channel)),
       } }
       case "conversations.members":
+        controls.memberReads.push(this.token)
         await controls.beforeMembers(String(args.channel))
         if (controls.missingMembershipScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
         return args.cursor
           ? { ok: true, members: controls.member && args.channel !== "C2" ? ["U2"] : [] }
           : { ok: true, members: controls.teammate ? ["U1", "U3"] : ["U1"], response_metadata: { next_cursor: "next" } }
       case "conversations.history":
+        if (!managed && controls.workspaceAbsent.has(String(args.channel))) throw new WebAPIPlatformError({ ok: false, error: "not_in_channel" })
         controls.reads.push(String(args.channel))
         controls.readers.push(this.token)
         controls.historyArgs.push(args)
@@ -256,7 +266,9 @@ async function fixture(
         }
         return { ok: true, messages: [{ ts: "1700.202", user: "U3", text: "Search evidence" }] }
       case "conversations.replies":
+        controls.readers.push(this.token as string | undefined)
         controls.replyReaders.push(this.token)
+        if (!managed && controls.workspaceAbsent.has(String(args.channel))) throw new WebAPIPlatformError({ ok: false, error: "not_in_channel" })
         if (controls.unlinkOnRead) await dm("unlink")
         if (controls.leaveOnRead) controls.member = false
         if (controls.replies.length) return { ok: true, messages: controls.replies }
@@ -1813,6 +1825,50 @@ test("Slack avatar downloads cancel a stalled image stream at the deadline", asy
   assert.equal(cancelled, true)
 })
 
+test("An unexplained Slack file failure names its cause on the span without the host", async t => {
+  const { start, app, controls } = await fixture(t)
+  const turn = await start()
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => {
+    context.disable()
+    trace.disable()
+    await provider.shutdown()
+  })
+  const avatar = async () => {
+    exporter.reset()
+    const response = await app.inject({
+      method: "POST", url: "/api/internal/slack/avatar",
+      headers: { authorization: "Bearer " + turn.slackToken }, payload: { user: "U2" },
+    })
+    const span = exporter.getFinishedSpans().find(span => span.name === "POST /api/internal/slack/avatar")
+    assert.ok(span)
+    return { status: response.statusCode, attributes: span.attributes }
+  }
+  controls.profile = { image_512: "https://secure.gravatar.com/avatar/example.jpg" }
+  let failure: unknown = new TypeError("fetch failed", {
+    cause: Object.assign(new Error("Connect Timeout Error (attempted address: secure.gravatar.com:443)"), {
+      code: "UND_ERR_CONNECT_TIMEOUT",
+    }),
+  })
+  t.mock.method(globalThis, "fetch", async () => { throw failure })
+  const unreachable = await avatar()
+  assert.equal(unreachable.status, 502)
+  assert.equal(unreachable.attributes["moyai.slack.file_failure"], "TypeError:UND_ERR_CONNECT_TIMEOUT")
+  assert.doesNotMatch(JSON.stringify(unreachable.attributes), /gravatar|fetch failed|Connect Timeout/i)
+
+  failure = Object.assign(new Error("secure.gravatar.com"), { name: "secure.gravatar.com", code: "not a code" })
+  assert.equal((await avatar()).attributes["moyai.slack.file_failure"], "Error")
+  failure = "secure.gravatar.com"
+  assert.equal((await avatar()).attributes["moyai.slack.file_failure"], "unknown")
+
+  controls.profile = { image_512: "https://files.slack.com/files-pri/example/plot.png" }
+  const refused = await avatar()
+  assert.equal(refused.status, 403)
+  assert.equal(refused.attributes["moyai.slack.file_failure"], undefined, "a recognised refusal is not a failure")
+})
+
 test("Slack avatar downloads verify every host and raster content and never send credentials", async t => {
   const { start, app, controls } = await fixture(t)
   const turn = await start()
@@ -1937,6 +1993,55 @@ test("Slack upload denials return and trace only a safe reason", async t => {
   assert.equal(files.posts.length, 0)
 })
 
+for (const [status, reason] of [[403, "destination_mismatch"], [400, "invalid_framing"]] as const) {
+  test(`a streaming Slack upload can succeed immediately after an early ${status}`, async t => {
+    const { app, start, files } = await fixture(t)
+    const { slackToken } = await start()
+    const address = await app.listen({ host: "127.0.0.1", port: 0 })
+    const pool = new Pool(address, { connections: 1 })
+    t.after(() => pool.destroy())
+    t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+      assert.equal(url.hostname, "files.slack.com")
+      assert.equal((await new Request(url, init).arrayBuffer()).byteLength, 4)
+      return new Response("ok")
+    })
+    const upload = (metadata: Buffer, length: number, body: AsyncIterable<Buffer>, size: number, signal: AbortSignal) =>
+      fetchHttp(address + "/api/internal/slack/upload", {
+        method: "POST", dispatcher: pool, duplex: "half", signal, body,
+        headers: {
+          authorization: "Bearer " + slackToken, "content-type": "application/vnd.moyai.slack-file",
+          "content-length": String(metadata.length + size), "x-moyai-upload-length": String(length),
+        },
+      })
+    const rejected = Buffer.from(JSON.stringify({ requestId: 1, filename: "plot.png", channel: "C2" }))
+    const chunkSize = 128 * 1024
+    const firstUpload = new AbortController()
+    t.after(() => firstUpload.abort())
+    const firstSignal = AbortSignal.any([firstUpload.signal, AbortSignal.timeout(5_000)])
+    async function* slowFile() {
+      yield rejected
+      for (let i = 0; i < 4; i++) {
+        await delay(1_000, undefined, { signal: firstSignal })
+        yield Buffer.alloc(chunkSize)
+      }
+    }
+    const first = await upload(rejected, status === 400 ? 0 : rejected.length, slowFile(), 4 * chunkSize, firstSignal)
+    assert.equal(first.status, status)
+    assert.deepEqual(await first.json(), { reason })
+
+    const accepted = Buffer.from(JSON.stringify({ requestId: 2, filename: "plot.png" }))
+    async function* smallFile() {
+      yield accepted
+      yield Buffer.from("plot")
+    }
+    const second = await upload(accepted, accepted.length, smallFile(), 4, AbortSignal.timeout(3_000))
+    assert.equal(second.status, 200)
+    assert.deepEqual(await second.json(), { channel: "C1", fileId: "F2" })
+    assert.equal(files.posts.length, 1)
+    assert.equal(first.headers.get("connection"), "close")
+  })
+}
+
 test("Invalid Slack uploads report their rejected preflight without exposing request values", async t => {
   const { app, start, files } = await fixture(t)
   const turn = await start(false)
@@ -1969,6 +2074,7 @@ test("Invalid Slack uploads report their rejected preflight without exposing req
     })
     assert.equal(response.statusCode, 400, reason)
     assert.deepEqual(response.json(), { reason })
+    assert.equal(response.headers.connection, "close", reason)
     const span = exporter.getFinishedSpans().find(span => span.name === "POST /api/internal/slack/upload")
     assert.equal(span?.attributes["moyai.slack.upload_invalid"], reason)
     assert.equal(span?.attributes["moyai.slack.upload_stage"], undefined)
@@ -2997,7 +3103,7 @@ test("start_thread from a bot's Slack thread posts through the bot's own app", a
   const { app, store, workspace, sessions, turns, controls, call, rpc } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0456", name: "Oncall", ownerId: owner.id, createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -3941,7 +4047,7 @@ test("legacy managed manifest migration preserves Slack settings and only reinst
   const { store, workspace, sessions } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0123", name: "Docs Bot", ownerId: owner.id, createdAt: now, updatedAt: now,
   }))
   const { installation } = (await workspace.current())!
@@ -4003,7 +4109,7 @@ test("opening Slack settings and reauthorizing share one in-flight managed migra
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0123", name: "Docs Bot", ownerId: owner.id, createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -4079,7 +4185,7 @@ test("managed bot installation and signed mentions keep public threads separate 
   const { app, store, workspace, sessions, turns, complete, controls, notices, sends } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0123", name: "Docs Bot", ownerId: owner.id, harnessId: "codex",
     avatarIcon: "fox", avatarColor: "violet",
     systemPrompt: "Check spelling carefully.", createdAt: now, updatedAt: now,
@@ -4238,9 +4344,9 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.equal((await app.inject({ method: "GET", url: forged.pathname + forged.search })).statusCode, 404)
   forged.searchParams.delete("sig")
   assert.equal((await app.inject({ method: "GET", url: forged.pathname + forged.search })).statusCode, 404)
-  await store.upsertBot({ ...bot, enabled: false })
+  await botStore(store).upsertBot({ ...bot, enabled: false })
   assert.equal((await app.inject({ method: "GET", url: image.pathname + image.search })).statusCode, 404)
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   // Setting commands get an answer from the bot, never a turn or a changed model.
   const answered = controls.ephemeralAuthors.length
   const started = turns.length
@@ -4292,7 +4398,7 @@ test("a managed bot shares files and channel posts through its own app, and stop
   const { app, store, workspace, sessions, turns, controls, files, sends, rpc } = await fixture(t, undefined, "channel", undefined, true)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0456", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   await store.createUser({
@@ -4393,6 +4499,71 @@ test("a managed bot shares files and channel posts through its own app, and stop
   assert.equal((await workspace.managed.get(installation, bot.id))!.directoryEnabled, undefined)
 })
 
+test("a managed bot's thread never depends on the workspace app's sleep state or membership", async t => {
+  const { app, store, workspace, sessions, turns, controls, sends, rpc } = await fixture(t, undefined, "channel", undefined, true)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
+    id: "bot-0789", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
+  }))
+  await store.createUser({
+    id: owner.id, email: "owner@example.com", name: "Owner", role: "member", teamId: owner.teamId,
+    passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null,
+  })
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth)
+  await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  await workspace.handleEvent({ type: "event_callback", team_id: "T1", api_app_id: "A42", event: {
+    type: "app_mention", channel_type: "channel", user: "U2", channel: "C1", ts: "1700.123", text: "<@U42> Share the plot here",
+  } }, (await workspace.current())!, bot.id)
+  for (let i = 0; i < 100 && !turns.length; i++) await delay(5)
+  const { slackToken, sessionId, runId } = turns[0]
+  assert.ok(slackToken)
+  // Muting @Moyai in the same Slack thread mutes the workspace app's session
+  // there, never the bot's own posts, which deliver as the bot's app.
+  t.mock.method(workspace.steering, "asleep", async () => true)
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    await new Request(url, init).text()
+    return new Response("ok")
+  })
+  const metadata = Buffer.from(JSON.stringify({ requestId: "file-1", filename: "plot.png", text: "Shipped" }))
+  const payload = Buffer.concat([metadata, Buffer.from("plot")])
+  const upload = await app.inject({
+    method: "POST", url: "/api/internal/slack/upload", payload,
+    headers: {
+      authorization: "Bearer " + slackToken, "content-type": "application/vnd.moyai.slack-file",
+      "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
+    },
+  })
+  assert.equal(upload.statusCode, 200)
+  const post = async (id: number) =>
+    (await rpc(id, "send_update", { text: "Plot shared, writing the summary" }, slackToken)).json().result as { isError?: boolean; content: { text: string }[] }
+  const first = await post(1)
+  assert.equal(first.isError, undefined, first.content[0].text)
+  assert.equal(sends.at(-1)?.username, bot.name)
+  // A credential handoff notice reaches the bot's thread through the bot's own
+  // app: membership is checked with its token and the ephemeral carries its name.
+  const session = (await store.getSession(sessionId))!
+  const run = (await store.getRun(runId))!
+  controls.memberReads.length = 0
+  await workspace.notifyCredentialHandoff(session, run, "Approve pr abc in a fresh message.")
+  assert.deepEqual([...new Set(controls.memberReads)], ["example-managed"])
+  assert.deepEqual(controls.ephemeralReplies.at(-1), {
+    target: { channel: "C1", threadTs: "1700.123", senderId: "U2" }, text: "Approve pr abc in a fresh message.",
+  })
+  assert.equal(controls.ephemeralAuthors.at(-1)?.username, bot.name)
+  // The bypass follows the app that posts, not the bot grant: once the bot's
+  // own app is gone the same post would leave as Moyai, so the sleep holds.
+  const { installation } = (await workspace.current())!
+  await store.updateGatewayGrant(`slack:managed:${installation}:${bot.id}`, async () => null)
+  const posted = sends.length
+  const paused = await post(2)
+  assert.equal(paused.isError, true, paused.content[0].text)
+  assert.match(paused.content[0].text, /paused/)
+  assert.equal(sends.length, posted)
+})
+
 test("ordinary sessions still post as Moyai", async t => {
   const { start, call, controls, sends } = await fixture(t)
   await start()
@@ -4401,11 +4572,78 @@ test("ordinary sessions still post as Moyai", async t => {
   assert.ok(controls.writers.every(({ token }) => token === "example-bot"))
 })
 
+test("a managed bot's thread stays readable when the workspace app is not in its channel", async t => {
+  const { app, store, workspace, sessions, turns, controls, rpc } = await fixture(t, undefined, "channel", undefined, true)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
+    id: "bot-0789", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
+  }))
+  await store.createUser({
+    id: owner.id, email: "owner@example.com", name: "Owner", role: "member", teamId: owner.teamId,
+    passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null,
+  })
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth)
+  await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  // The bot's app received the mention in a channel the workspace app was never invited to.
+  controls.workspaceAbsent.add("C1")
+  await workspace.handleEvent({ type: "event_callback", team_id: "T1", api_app_id: "A42", event: {
+    type: "app_mention", channel_type: "channel", user: "U2", channel: "C1", ts: "1700.123", text: "<@U42> Summarize this thread",
+  } }, (await workspace.current())!, bot.id)
+  for (let i = 0; i < 100 && !turns.length; i++) await delay(5)
+  const { slackToken } = turns[0]
+  assert.ok(slackToken)
+  const call = async (id: number, name: string, args: object) =>
+    (await rpc(id, name, args, slackToken)).json().result as { isError?: boolean; content: { text: string }[] }
+  const thread = await call(1, "read_thread", {})
+  assert.equal(thread.isError, undefined, thread.content[0].text)
+  assert.match(thread.content[0].text, /Thread context/)
+  const history = await call(2, "read_channel_history", {})
+  assert.equal(history.isError, undefined, history.content[0].text)
+  const found = await call(3, "search_messages", { query: "evidence" })
+  assert.equal(found.isError, undefined, found.content[0].text)
+  assert.match(found.content[0].text, /Search evidence/)
+  // Every history read went out through the bot's own app.
+  assert.ok(controls.readers.length >= 3)
+  assert.ok(controls.readers.every(token => token === "example-managed"))
+
+  // Profile lookups stay on the workspace app, which has the scope for them.
+  controls.profile = { image_512: "https://avatars.slack-edge.com/example.png" }
+  t.mock.method(globalThis, "fetch", async () => new Response(Buffer.from("89504e470d0a1a0a", "hex")))
+  const avatar = await app.inject({
+    method: "POST", url: "/api/internal/slack/avatar", headers: { authorization: "Bearer " + slackToken }, payload: { user: "U3" },
+  })
+  assert.equal(avatar.statusCode, 200, avatar.body)
+
+  controls.channels.set("C1", { is_private: true })
+  assert.equal((await call(4, "read_thread", {})).isError, undefined)
+
+  // The bot's app does not widen access: the requester must still be a member.
+  controls.member = false
+  assert.match((await call(5, "read_thread", {})).content[0].text, /slack\.requester_not_in_channel/)
+  controls.member = true
+
+  // With the workspace app present, reads stay on it whatever the bot's app can do.
+  controls.workspaceAbsent.clear()
+  controls.readers.length = 0
+  assert.equal((await call(7, "read_thread", {})).isError, undefined)
+  assert.deepEqual([...new Set(controls.readers)], ["example-bot"])
+
+  // With neither app in the channel, the answer says what fixes it. Checked last: it ends reads there for the run.
+  controls.workspaceAbsent.add("C1")
+  controls.botAbsent.add("C1")
+  const absent = JSON.parse((await call(8, "read_thread", {})).content[0].text)
+  assert.equal(absent.reason, "bot_not_in_channel")
+  assert.match(absent.message, /Ask its owner to add it/)
+})
+
 test("one approval installs the bot, then upgrades, renames and channel joins reuse it", async t => {
   const { store, workspace, sessions, controls } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-af01", name: "Docs", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -4485,7 +4723,7 @@ test("an older approval still counts, and is only renewed when a change needs it
   const { store, workspace, sessions, controls } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-af03", name: "Docs", ownerId: owner.id, createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -4507,7 +4745,7 @@ test("an older approval still counts, and is only renewed when a change needs it
   assert.equal((await managed.status(owner, bot.id)).name, "Docs Helper")
   assert.equal(controls.manifestUpdates.length, updates + 1)
   // Archiving stops the bot, not its owner's say over who it is shared with.
-  await store.upsertBot({ ...bot, enabled: false })
+  await botStore(store).upsertBot({ ...bot, enabled: false })
   const archived = await managed.status(owner, bot.id)
   assert.deepEqual((await managed.saveAccess(owner, bot.id, { ...archived.access!, members: [] })).members, [])
   await assert.rejects(managed.choices(owner, bot.id, "channels"), /unavailable/)
@@ -4555,7 +4793,7 @@ test("managed app retries a lost manifest response and preserves revocations acr
   const { store, workspace, sessions, controls } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-af02", name: "Docs", ownerId: owner.id, createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -4597,7 +4835,7 @@ test("managed DMs and thread follow-ups belong to the shared sender and honor re
   const { store, workspace, sessions, turns, complete, controls, notices } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-aaa1", name: "Docs", ownerId: owner.id, harnessId: "codex",
     systemPrompt: "Explain the docs.", createdAt: now, updatedAt: now,
   }))
@@ -4772,7 +5010,7 @@ test("a bot automation's task turn posts through the bot's own Slack app, only w
   })
   const { installation } = (await workspace.current())!
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now,
   }))
   // Install the bot's own managed Slack app. Nobody picks channels for it: being in one is enough.
@@ -4850,7 +5088,7 @@ test("inviting a bot's own Slack app to a channel grants reads there without the
   })
   const { installation } = (await workspace.current())!
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now,
   }))
   const owner = { id: actor.userId, teamId: actor.teamId }
@@ -4895,7 +5133,7 @@ test("inviting a bot's own Slack app to a channel grants reads there without the
   // Removing the bot's app from the channel ends the access.
   controls.botAbsent.add("C7")
   const gone = await call(3, "search_messages", { query: "evidence", channel: "C7" })
-  assert.equal(gone.isError, true)
+  assert.equal(JSON.parse(gone.content[0].text).reason, "bot_not_in_channel")
 })
 
 test("the web chat reads a bot session's thread and attachments through the bot's own app", async t => {
@@ -4903,7 +5141,7 @@ test("the web chat reads a bot session's thread and attachments through the bot'
   const { app, store, sessions, workspace, turns, controls } = await fixture(t, attachment)
   const owner = { id: actor.userId, teamId: actor.teamId }
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-0456", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
   }))
   const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
@@ -4974,7 +5212,7 @@ test("a bot-app turn reads the Slack directory as the bot's own app, falling bac
   })
   const { installation } = (await workspace.current())!
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now,
   }))
   const owner = { id: actor.userId, teamId: actor.teamId }
@@ -5023,7 +5261,7 @@ test("a bot automation turn without an authorized Slack app gets no Slack tools"
   })
   await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId }, false, false)
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({
+  const bot = await botStore(store).upsertBot(BotSchema.parse({
     id: "bot-aaa1", name: "Docs", ownerId: actor.userId, createdAt: now, updatedAt: now,
   }))
   const automation = AutomationSchema.parse({

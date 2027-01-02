@@ -8,7 +8,7 @@ import type { BlueprintOverrideInput } from "@moyai/shared"
 import React, { act } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router"
-import { createServer } from "vite"
+import { createServer } from "./viteServer"
 import { ComposerDraft, useComposerDrafts } from "../src/components/composerDraft"
 import type { KanbanBoard } from "../src/components/KanbanBoard"
 import type { PersonalSessionDefaults } from "../src/components/PersonalSessionDefaults"
@@ -19,23 +19,43 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
 }
 
-// A cached query is dropped by a five-minute timer, which must not keep a finished test file running.
+// A cached query is dropped by a five-minute timer, which must not keep a finished test file running. Until it
+// fires the timer also holds its query, and through it the test's window, so each test starts by dropping the
+// timers the one before it left.
+const pendingQueryTimers = new Set<NodeJS.Timeout>()
 const queryTimers = {
-  setTimeout: (run: () => void, delay?: number) => setTimeout(run, delay).unref(), clearTimeout: (id?: NodeJS.Timeout) => clearTimeout(id),
+  setTimeout: (run: () => void, delay?: number) => {
+    const id = setTimeout(() => { pendingQueryTimers.delete(id); run() }, delay).unref()
+    pendingQueryTimers.add(id)
+    return id
+  },
+  clearTimeout: (id?: NodeJS.Timeout) => { if (id) pendingQueryTimers.delete(id); clearTimeout(id) },
   setInterval: (run: () => void, delay?: number) => setInterval(run, delay), clearInterval: (id?: NodeJS.Timeout) => clearInterval(id),
 }
+
+test.beforeEach(() => {
+  for (const id of pendingQueryTimers) clearTimeout(id)
+  pendingQueryTimers.clear()
+})
 
 // The dev server behind a test's window, for a test that asks which modules were loaded.
 const testServers = new WeakMap<object, Awaited<ReturnType<typeof createServer>>>()
 
-async function sessionView(t: TestContext, initialPath = "/", phone = false) {
+// The test runner keeps every hook until the file ends, and a hook holds everything in the function it was written
+// in. Written inside sessionView, this one kept each test's window, dev server and loaded modules for the whole
+// run. Here it holds only the list, which it empties.
+function closeAfter(t: TestContext, cleanup: (() => unknown | Promise<unknown>)[]) {
+  t.after(async () => {
+    for (const close of cleanup.splice(0).reverse()) await close()
+  })
+}
+
+async function sessionView(t: TestContext, initialPath = "/", phone = false, transcriptLoaded = true) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/" })
   // The app reads the phone width once, as it loads.
   if (phone) Object.assign(window, { matchMedia: (query: string) => ({ matches: query === "(max-width: 720px)", addEventListener() {}, removeEventListener() {} }) })
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
-  t.after(async () => {
-    for (const close of cleanup.reverse()) await close()
-  })
+  closeAfter(t, cleanup)
   const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, CustomEvent: window.CustomEvent,
     Element: window.Element, HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
     Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver, FormData: window.FormData,
@@ -50,10 +70,20 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   }
   window.HTMLElement.prototype.scrollIntoView = () => {}
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
-  cleanup.push(() => server.close())
+  cleanup.push(async () => {
+    await server.close()
+    // The Tailwind plugin keeps every dev server it was given, so a closed one is never freed. Drop the code it
+    // transformed, which is most of what it holds.
+    for (const environment of Object.values(server.environments)) environment.moduleGraph.invalidateAll()
+  })
   testServers.set(window, server)
-  const { SessionView, preloadPromptInput } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  const { SessionView, loadTranscript, preloadPromptInput } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { Transcript } = await server.ssrLoadModule("/components/Transcript.tsx") as typeof import("../src/components/Transcript")
+  // SessionView fetches the transcript when a session is chosen and these panels when they first open. Loading them
+  // here lets a test see a session or a panel as soon as it is drawn.
+  if (transcriptLoaded) await loadTranscript()
+  await server.ssrLoadModule("/components/ArtifactPanel.tsx")
+  await server.ssrLoadModule("/components/PullRequestPanel.tsx")
   const { BotsHome, BotSidebar } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { OutcomeDetailPanel } = await server.ssrLoadModule("/components/OutcomesPanel.tsx") as typeof import("../src/components/OutcomesPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
@@ -82,7 +112,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
   const show = (next: typeof mode) => { mode = next }
   const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, sessions: Session[] = [],
     overrides?: Partial<React.ComponentProps<typeof SessionView>>) => act(() => root.render(React.createElement(AccountQueries, null,
-    React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(React.Activity, { mode, children: React.createElement(SessionView, {
+    React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(React.Activity, { mode, children: React.createElement(React.Suspense, { fallback: "Opening session…" }, React.createElement(SessionView, {
       key: session?.id, composerDraft: draftFor(session?.id),
       session, sessions, timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
       models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
@@ -93,7 +123,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
       onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
       onDecideApproval: async () => {},
       ...overrides,
-    }) })),
+    })) })),
   )))
   const form = () => container.querySelector("form.composer")!
   const renderBots = (props: Partial<React.ComponentProps<typeof BotsHome>> = {}) => act(async () => root.render(React.createElement(AccountQueries, null, React.createElement(MemoryRouter, null,
@@ -189,7 +219,7 @@ async function sessionView(t: TestContext, initialPath = "/", phone = false) {
       ...props,
     }))))
   }
-  return { show, window, container, form, render, preloadPromptInput, renderBots, renderBotSidebar, renderOutcomePage, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
+  return { show, window, container, form, render, loadTranscript, preloadPromptInput, renderBots, renderBotSidebar, renderOutcomePage, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderTeamsAccount, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline, Transcript }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -299,7 +329,7 @@ test("opening and closing the phone menu leaves the page behind it alone", async
   assert.ok(drawer())
   // The dialog turns pointer events off on body, which everything inherits. The page is marked to keep its own value.
   assert.equal(window.document.body.style.pointerEvents, "none")
-  assert.ok(page.classList.contains("behind-menu"))
+  assert.ok(page.classList.contains("behind-modal"))
   // The mark must outlast body's change on the way out, or the whole page would be restyled once more.
   const bodyWhenUnmarked: string[] = []
   const remove = page.classList.remove.bind(page.classList)
@@ -307,11 +337,12 @@ test("opening and closing the phone menu leaves the page behind it alone", async
   await act(() => menu.closeMobileMenu())
   assert.equal(drawer(), null)
   assert.deepEqual(bodyWhenUnmarked, [""])
-  assert.equal(page.classList.contains("behind-menu"), false)
+  assert.equal(page.classList.contains("behind-modal"), false)
 
+  const shared = readFileSync(new URL("../src/components/management.css", import.meta.url), "utf8")
+  assert.match(shared, /^#root\.behind-modal \{ pointer-events: auto; \}$/m, "the marked page keeps its pointer events")
+  assert.match(shared, /^#root\.behind-modal :is\(\.app-alerts, \.action-toast\) \{ pointer-events: none; \}$/m, "alerts stack above the scrim, so they are turned off by name")
   const css = readFileSync(new URL("../src/components/sidebar.css", import.meta.url), "utf8")
-  assert.match(css, /#root\.behind-menu \{ pointer-events: auto; \}/, "the marked page keeps its pointer events")
-  assert.match(css, /#root\.behind-menu :is\(\.app-alerts, \.action-toast\) \{ pointer-events: none; \}/, "alerts stack above the scrim, so they are turned off by name")
   assert.match(css, /\.mobile-sidebar \{[^}]*pointer-events: auto;/, "the menu does not inherit body's value either")
 })
 
@@ -611,6 +642,142 @@ test("an attachment chip opens rendered Markdown and switches to the source", as
   assert.ok(container.querySelector(".artifact-panel-slot:not([hidden]) .artifact-panel"))
 })
 
+test("a shared video fetches nothing until it is within a screen of the view, and taking its size moves no one's place", async t => {
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const near: { node: Element; options?: IntersectionObserverInit; notify: (entries: object[]) => void }[] = []
+  const sized: { node: Element; notify: () => void; watching: boolean }[] = []
+  Object.assign(globalThis, {
+    ResizeObserver: class {
+      private entries: typeof sized = []
+      constructor(private notify: () => void) {}
+      observe(node: Element) { const entry = { node, notify: this.notify, watching: true }; this.entries.push(entry); sized.push(entry) }
+      disconnect() { for (const entry of this.entries) entry.watching = false }
+    },
+    IntersectionObserver: class {
+      constructor(private notify: (entries: object[]) => void, private options?: IntersectionObserverInit) {}
+      observe(node: Element) { near.push({ node, options: this.options, notify: this.notify }) }
+      disconnect() {}
+    },
+  })
+  t.after(() => { Reflect.deleteProperty(globalThis, "ResizeObserver"); Reflect.deleteProperty(globalThis, "IntersectionObserver") })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "shared-video", userId: "alex", title: "Demo", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const files = Array.from({ length: 8 }, () => ({ name: `${crypto.randomUUID()}.mp4`, kind: "video", mimeType: "video/mp4", size: 2048, filename: "demo.mp4" }))
+  const events: SessionEvent[] = [
+    ...files.map((file, index): SessionEvent => ({ id: `shown-${index}`, sessionId: session.id, runId: "run", seq: index + 1, createdAt: now, kind: "shared_file", payload: file })),
+    { id: "answer", sessionId: session.id, runId: "run", seq: 9, createdAt: now, kind: "assistant_message", payload: { text: "Here they are." } },
+  ]
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot() })
+  const videos = [...container.querySelectorAll<HTMLVideoElement>(".transcript video")]
+  assert.deepEqual(videos.map(video => video.getAttribute("src")), files.map(file => `/api/sessions/shared-video/media/${file.name}`))
+  assert.deepEqual(videos.map(video => video.getAttribute("preload")), files.map(() => "none"))
+  const region = container.querySelector<HTMLElement>(".transcript")!
+  region.getBoundingClientRect = () => ({ top: 0 }) as DOMRect
+  // A region 400px tall over 1300px of conversation rests on the latest message at 900.
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 400 })
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  let top = 0
+  Object.defineProperty(region, "scrollTop", { configurable: true, get: () => top,
+    set: (value: number) => { top = Math.max(0, Math.min(value, region.scrollHeight - region.clientHeight)) } })
+  const scrollTo = async (top: number) => {
+    region.scrollTop = top
+    await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
+  }
+  /** Brings a video near at one height, then gives it its real size at another. */
+  const load = async (video: HTMLVideoElement, top: number, before: number, after: number, arrive = async () => {}) => {
+    let box = { top, height: before }
+    video.getBoundingClientRect = () => box as DOMRect
+    // The conversation scrolls inside its own region, so nearness is judged against that region, a screen either way.
+    const watch = near.find(entry => entry.node === video)!
+    assert.equal(watch.options?.root, region)
+    assert.equal(watch.options?.rootMargin, "100% 0px")
+    await act(async () => watch.notify([{ isIntersecting: false }]))
+    assert.equal(video.getAttribute("preload"), "none")
+    await act(async () => watch.notify([{ isIntersecting: true }]))
+    assert.equal(video.getAttribute("preload"), "metadata")
+    const size = sized.find(entry => entry.node === video)!
+    await act(async () => size.notify())
+    await arrive()
+    Object.defineProperty(video, "readyState", { configurable: true, value: 1 })
+    box = { top, height: after }
+    await act(async () => size.notify())
+    return size
+  }
+
+  // The view starts out resting on the latest message.
+  await scrollTo(900)
+  // A video that cannot be played gives way to a short notice. Above a reader, the view follows by what that took away.
+  await scrollTo(500)
+  videos[6].closest("figure")!.getBoundingClientRect = () => ({ top: -300, height: 250 }) as DOMRect
+  window.HTMLSpanElement.prototype.getBoundingClientRect = () => ({ top: -300, height: 20 }) as DOMRect
+  await act(async () => { videos[6].dispatchEvent(new window.Event("error")) })
+  Reflect.deleteProperty(window.HTMLSpanElement.prototype, "getBoundingClientRect")
+  assert.match(container.querySelector(".transcript-body")!.textContent!, /Video unavailable/)
+  assert.equal(region.scrollTop, 270)
+  // Above a reader who has scrolled up, the view follows by as much as the video grew, since this page has no
+  // scroll anchoring of its own. It is told once.
+  await scrollTo(100)
+  const first = await load(videos[0], -300, 150, 205)
+  assert.equal(region.scrollTop, 155)
+  assert.equal(first.watching, false)
+  // A reader a little above the end is still reading, even when a shorter video brings the end within reach.
+  await scrollTo(800)
+  await load(videos[1], -300, 150, 115, async () => { Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1210 }) })
+  assert.equal(region.scrollTop, 765)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  // On screen it moves nothing above the reader, and neither does one that reaches into the view from above.
+  await load(videos[2], 40, 150, 260)
+  assert.equal(region.scrollTop, 765)
+  await load(videos[7], -100, 150, 205)
+  assert.equal(region.scrollTop, 765)
+  // Its size can arrive while the conversation is hidden. The place is kept when it is drawn again.
+  await scrollTo(300)
+  const hidden = await load(videos[3], -300, 150, 0)
+  assert.equal(region.scrollTop, 300)
+  assert.equal(hidden.watching, true)
+  videos[3].getBoundingClientRect = () => ({ top: -300, height: 205 }) as DOMRect
+  await act(async () => hidden.notify())
+  assert.equal(region.scrollTop, 355)
+  // A view resting on the latest message stays there, whichever way the video changed.
+  await scrollTo(900)
+  region.scrollTop = 700
+  await load(videos[4], -300, 150, 60)
+  assert.equal(region.scrollTop, 900)
+  // That holds for a video first measured while hidden, whose earlier height is not known.
+  region.scrollTop = 700
+  await load(videos[5], -300, 0, 205)
+  assert.equal(region.scrollTop, 900)
+  // A video on screen is followed the moment its size arrives, ahead of any scroll event, unless the conversation is hidden.
+  region.scrollTop = 700
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 900)
+  // The page can grow under a resting view before a scroll event on its way is read. The view is short of the
+  // end then, but no higher than it was put, so the reader has not moved up and it is still followed.
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1355 })
+  await act(async () => { region.dispatchEvent(new window.Event("scroll")) })
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 955)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  // A scroll event from a hidden conversation, which has no height, says nothing about where the reader is.
+  await scrollTo(300)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 0 })
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 0 })
+  await scrollTo(0)
+  Object.defineProperty(region, "scrollHeight", { configurable: true, value: 1300 })
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 400 })
+  region.scrollTop = 300
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 300)
+  await scrollTo(900)
+  region.scrollTop = 700
+  Object.defineProperty(region, "clientHeight", { configurable: true, value: 0 })
+  await act(async () => { videos[5].dispatchEvent(new window.Event("loadedmetadata")) })
+  assert.equal(region.scrollTop, 700)
+})
+
 test("artifact links in the conversation open the viewer beside it", async t => {
   const [own, other] = [crypto.randomUUID(), crypto.randomUUID()]
   t.mock.method(globalThis, "fetch", async (input: string) => {
@@ -654,6 +821,66 @@ test("artifact links in the conversation open the viewer beside it", async t => 
   assert.equal(viewer(), "Other page")
 })
 
+test("new output follows a reader at the end and never pulls back one who has started up", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  const { createRoot } = await import("react-dom/client")
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "following", userId: "alex", title: "Following", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "running", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  const draw = (replies: number) => act(() => root.render(React.createElement(Transcript, {
+    session, sessions: [], approvals: [], harnesses: [], running: true,
+    timeline: createSessionTimeline(Array.from({ length: replies + 1 }, (_, index): SessionEvent => ({
+      id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+      kind: index ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))).snapshot(),
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  })))
+  await draw(3)
+  const transcript = host.querySelector<HTMLElement>(".transcript")!
+  // jsdom lays nothing out, so the test supplies the sizes: a 700px window, and 100px more for each new reply.
+  let height = 2000
+  let top = 1300
+  Object.defineProperties(transcript, {
+    scrollHeight: { get: () => height }, clientHeight: { value: 700 },
+    scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, height - 700) } },
+  })
+  const scrollTo = (value: number) => act(() => { top = value; transcript.dispatchEvent(new window.Event("scroll")) })
+  let replies = 3
+  const grow = () => { height += 100; return draw(++replies) }
+  const offered = () => Boolean(host.querySelector('[aria-label="Jump to latest message"]'))
+
+  await scrollTo(1300)
+  await grow()
+  assert.equal(top, 1400, "at the end, the view follows new output")
+  // A finger moving slowly has gone 5px by the time the page learns of it, far less than the reply grew.
+  await scrollTo(1395)
+  await grow()
+  assert.equal(top, 1395, "a reader who has started up is left where they are, however little they moved")
+  assert.equal(offered(), true)
+  // Coming back down short of the end is not coming back, nor is a resting finger wobbling there.
+  await scrollTo(1470)
+  await scrollTo(1471)
+  await grow()
+  assert.equal(top, 1471)
+  assert.equal(offered(), true)
+  // Reaching the end follows again.
+  await scrollTo(1600)
+  assert.equal(offered(), false)
+  await grow()
+  assert.equal(top, 1700)
+  // The page getting shorter moves a reader at the end up with it. That is not leaving.
+  height -= 60
+  await scrollTo(height - 700)
+  await grow()
+  assert.equal(top, height - 700, "a reader held at the end by a shorter page still follows")
+  await act(() => root.unmount())
+})
+
+
+
 test("a long conversation ends up with its whole history in order, after drawing the latest messages first", async t => {
   const { container, render, createSessionTimeline, Transcript } = await sessionView(t)
   const now = new Date().toISOString()
@@ -671,9 +898,83 @@ test("a long conversation ends up with its whole history in order, after drawing
     onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
   }))
   assert.deepEqual(first.match(/Message \d+\./g), ["Message 38.", "Message 39.", "Message 40."])
-  await render(false, session, [], undefined, [], { timeline })
+  // Earlier history is asked for once everything loaded is on screen, never while steps are still to be drawn.
+  const drawn: number[] = []
+  await render(false, session, [], undefined, [], { timeline, onTranscriptDrawn: id => {
+    assert.equal(id, session.id)
+    drawn.push(container.querySelectorAll(".transcript .message").length)
+  } })
   const shown = [...container.querySelectorAll(".transcript .message")].map(message => message.textContent!.match(/Message \d+\./)![0])
   assert.deepEqual(shown, events.map(event => event.payload.text))
+  assert.deepEqual(drawn, [40])
+})
+
+test("pages that load above a run of pages still say when everything is drawn", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Not found" }, { status: 404 }))
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const observer = (entry: object) => class {
+    constructor(private notify: (entries: object[]) => void) {}
+    observe() { this.notify([entry]) }
+    disconnect() {}
+  }
+  Object.assign(globalThis, { ResizeObserver: observer({ contentRect: { width: 480 } }), IntersectionObserver: observer({ isIntersecting: false }) })
+  t.after(() => { Reflect.deleteProperty(globalThis, "ResizeObserver"); Reflect.deleteProperty(globalThis, "IntersectionObserver") })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "page-history", userId: "alex", title: "Pages", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 12 }, (_, index): SessionEvent => ({
+    id: `page-${index}`, sessionId: session.id, runId: "run", seq: index + 1, createdAt: now,
+    kind: "gateway_artifact", payload: { artifactId: crypto.randomUUID() } }))
+  let drawn = 0
+  const show = (from: number) => render(false, session, [], undefined, [], {
+    timeline: createSessionTimeline(events.slice(from)).snapshot(), onTranscriptDrawn: () => { drawn++ } })
+  await show(10)
+  assert.equal(drawn, 1)
+  // Pages next to each other share one grid, so the earlier ones are drawn with it at once and no step follows.
+  await show(0)
+  assert.equal(container.querySelectorAll(".inline-artifacts").length, 1)
+  assert.equal(drawn, 2, "the next page of history is not left waiting")
+})
+
+test("history that loads above a reader who scrolled up joins the conversation without moving them", async t => {
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "late-history", userId: "alex", title: "Late", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 40 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: `run-${index >> 1}`, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  const shown = () => [...container.querySelectorAll(".transcript .message")].map(message => message.textContent!.match(/Message \d+\./)![0])
+  // The conversation opens on its last event, an answer, before the reader's own messages have loaded.
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events.slice(39)).snapshot() })
+  assert.deepEqual(shown(), ["Message 40."])
+  // The view gets a size and rests on the latest message, 600 tall at the end of 2000.
+  const viewport = container.querySelector<HTMLElement>(".transcript")!
+  const scrolled = () => act(async () => { viewport.dispatchEvent(new (viewport.ownerDocument.defaultView!.Event)("scroll")) })
+  let jumps = 0
+  let top = 1400
+  Object.defineProperties(viewport, {
+    scrollHeight: { value: 2000 }, clientHeight: { value: 600 },
+    // Going to the latest message sets the full height. Holding the reader's place adds how far their row moved.
+    scrollTop: { get: () => top, set: (next: number) => { if (next === 2000) jumps++ } },
+  })
+  await scrolled()
+  assert.equal(container.querySelector(".jump-to-latest"), null, "a view resting on the latest message is following it")
+  // The reader scrolls up. From here only a message they send may bring the view back down.
+  top = 0
+  await scrolled()
+  assert.ok(container.querySelector(".jump-to-latest"), "the reader is away from the latest message")
+  assert.equal(jumps, 0, "scrolling up is not undone")
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(events).snapshot() })
+  assert.deepEqual(shown(), events.map(event => event.payload.text))
+  assert.equal(jumps, 0, "an earlier message of theirs is not one they just sent")
+  const sent: SessionEvent = { ...events[0], id: "event-sent", seq: 41, runId: "run-sent", payload: { text: "Message 41." } }
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline([...events, sent]).snapshot() })
+  assert.equal(jumps, 1, "sending a message still returns to the latest one")
 })
 
 test("history arriving above keeps the reader's place when the page has moved the conversation in the meantime", async t => {
@@ -927,6 +1228,181 @@ test("opening a long conversation parses each finished reply once, reopening par
   await open([...asked, event(asked.length, "assistant_delta", "Writing [a capture](sandbox:/workspace/new.png) and more")], second)
   assert.equal(parses, replies + 2)
   await act(async () => second.unmount())
+})
+
+test("a long conversation's history arrives in a few growing steps, and so does history that lands while it is open", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  // Steps are sized by how long the page took over the last one. The test owns the clock, so the sizes below hold
+  // wherever it runs: every reading is a thousandth of a millisecond after the last, until the test makes it more.
+  let clock = 0, pace = 0.001
+  t.mock.method(performance, "now", () => clock += pace)
+  const { createRoot } = await import("react-dom/client")
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "history-steps", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 300 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  // How many messages are drawn after each time React changes the page.
+  let counts: number[] = []
+  const show = (shown: SessionEvent[]) => act(async () => root.render(React.createElement(React.Profiler, {
+    id: "transcript", onRender: () => { counts.push(host.querySelectorAll(".transcript .message").length) },
+  }, React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(shown).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))))
+  const drawn = () => [...host.querySelectorAll(".transcript .message")].map(message => Number(message.textContent!.match(/Message (\d+)\./)![1]))
+  // How many messages each of those changes added, since the last look.
+  let seen = 0
+  const steps = () => {
+    const added = counts.map((count, at) => count - (at ? counts[at - 1] : seen)).filter(Boolean)
+    seen = counts.at(-1) ?? seen
+    counts = []
+    return added
+  }
+  // Opening with only the latest part of the conversation known, as before its earlier history has been read.
+  await show(events.slice(200))
+  assert.deepEqual(drawn(), events.slice(200).map((_, index) => index + 201))
+  // Three rows first, then six, then twice as many each time up to a ceiling: a hundred rows in six steps, not seventeen.
+  assert.deepEqual(steps(), [3, 6, 12, 24, 24, 24, 7])
+  // The earlier history lands above what is drawn. It joins the steps, so it never arrives as one block.
+  // The row that was first is gone from the longer history, as a prompt is when Slack's copy of it takes its place.
+  const longer = events.filter((_, index) => index !== 200)
+  await show(longer)
+  assert.deepEqual(drawn(), longer.map(event => Number(event.id.slice(6)) + 1))
+  const arrived = steps()
+  assert.equal(arrived.reduce((sum, added) => sum + added, 0), 199)
+  assert.ok(Math.max(...arrived) <= 24, `a step added ${Math.max(...arrived)} rows at once`)
+  // A few rows above are drawn at once: steps are for history, not for every message.
+  await show([...Array.from({ length: 4 }, (_, index): SessionEvent => ({ ...events[0], id: `before-${index}`, seq: 0, payload: { text: `Message ${index - 3}.` } })), ...longer])
+  assert.deepEqual(steps(), [4])
+  await act(async () => root.unmount())
+  // A page that takes twice the time allowed over every step gets no larger steps than the six rows it started with.
+  pace = 120
+  seen = 0
+  const slow = createRoot(host)
+  await act(async () => slow.render(React.createElement(React.Profiler, {
+    id: "transcript", onRender: () => { counts.push(host.querySelectorAll(".transcript .message").length) },
+  }, React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(events.slice(0, 40)).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))))
+  assert.deepEqual(steps(), [3, 6, 6, 6, 6, 6, 6, 1])
+  await act(async () => slow.unmount())
+})
+
+test("a reader who scrolls up between two steps of history keeps their place, and one at the latest message stays there when the view loses room", async t => {
+  const { window, createSessionTimeline, Transcript } = await sessionView(t)
+  const { createRoot } = await import("react-dom/client")
+  // A page with sizes: every row is 1000 tall, the conversation shows 800 of them, and scrolling stops at the end.
+  const element = HTMLElement.prototype
+  const scrolled = new WeakMap<Element, number>()
+  let room = 800
+  const sized = (node: Element) => node.classList.contains("transcript")
+  const tall = (node: Element) => node.querySelector(".transcript-body")!.children.length * 1000
+  const box = element.getBoundingClientRect
+  Object.defineProperties(element, {
+    clientHeight: { configurable: true, get(this: Element) { return sized(this) ? room : 0 } },
+    scrollHeight: { configurable: true, get(this: Element) { return sized(this) ? tall(this) : 0 } },
+    scrollTop: { configurable: true,
+      get(this: Element) { return scrolled.get(this) ?? 0 },
+      set(this: Element, top: number) { scrolled.set(this, sized(this) ? Math.max(0, Math.min(top, tall(this) - room)) : top) } },
+  })
+  element.getBoundingClientRect = function (this: HTMLElement) {
+    const rows = this.parentElement?.classList.contains("transcript-body") ? this.parentElement : undefined
+    if (!rows) return box.call(this)
+    return { ...box.call(this), top: [...rows.children].indexOf(this) * 1000 - (scrolled.get(rows.parentElement!) ?? 0) }
+  }
+  const observers: Array<() => void> = []
+  Object.assign(globalThis, { ResizeObserver: class { constructor(notify: () => void) { observers.push(notify) } observe() {} disconnect() {} } })
+  t.after(() => {
+    for (const name of ["clientHeight", "scrollHeight", "scrollTop"]) Reflect.deleteProperty(element, name)
+    element.getBoundingClientRect = box
+    Reflect.deleteProperty(globalThis, "ResizeObserver")
+  })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "scroll-between-steps", userId: "alex", title: "Long", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "chat", status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const events = Array.from({ length: 60 }, (_, index): SessionEvent => ({
+    id: `event-${index}`, sessionId: session.id, runId: null, seq: index + 1, createdAt: now,
+    kind: index % 2 ? "assistant_message" : "user_message", payload: { text: `Message ${index + 1}.` } }))
+  const host = window.document.body.appendChild(window.document.createElement("div"))
+  const root = createRoot(host)
+  const view = () => host.querySelector<HTMLElement>(".transcript")!
+  const fromEnd = () => view().scrollHeight - view().scrollTop - view().clientHeight
+  // Where the row that was drawn first sits in the view, before and after each draw.
+  let marked: HTMLElement | undefined
+  const seen: Array<{ top: number; fromEnd: number }> = []
+  let draws = 0
+  const show = (shown: SessionEvent[], onDraw?: () => void) => act(async () => root.render(React.createElement(React.Profiler, {
+    id: "transcript", onRender: () => { draws++; onDraw?.(); if (marked) seen.push({ top: marked.getBoundingClientRect().top, fromEnd: fromEnd() }) },
+  }, React.createElement(Transcript, {
+    session, sessions: [], timeline: createSessionTimeline(shown).snapshot(), approvals: [], harnesses: [], running: false,
+    onSelectSession() {}, onDecideApproval: async () => {}, onOpenTab() {}, onOpenArtifact() {},
+  }))))
+  await show(events, () => {
+    if (draws !== 1) return
+    // The latest three rows are drawn and the view is on the latest message. The reader scrolls up 400 now, and
+    // the browser has not reported it by the time the next step of history is drawn.
+    assert.equal(fromEnd(), 0)
+    view().scrollTop -= 400
+    marked = host.querySelector<HTMLElement>(".transcript-body > .message")!
+  })
+  assert.equal(host.querySelectorAll(".transcript .message").length, 60)
+  assert.ok(seen.length > 3, "history arrived in several steps after the scroll")
+  // The row stays where it was to the pixel through every step, and the view is never thrown to the latest message.
+  assert.deepEqual([...new Set(seen.map(draw => draw.top))], [seen[0].top])
+  assert.deepEqual([...new Set(seen.map(draw => draw.fromEnd))], [400])
+  // When the browser does report the scroll, the way back to the latest message is offered.
+  await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
+  assert.ok(host.querySelector(".jump-to-latest"))
+  await act(async () => host.querySelector<HTMLElement>(".jump-to-latest")!.click())
+  assert.equal(fromEnd(), 0)
+  // A picture that finishes loading keeps a reader at the latest message there, but not one who has just scrolled
+  // up and whose scroll the browser has not reported yet.
+  Object.assign(globalThis, { HTMLImageElement: window.HTMLImageElement })
+  t.after(() => { Reflect.deleteProperty(globalThis, "HTMLImageElement") })
+  const picture = host.querySelector(".transcript-body > .message")!.appendChild(window.document.createElement("img"))
+  await act(async () => { picture.dispatchEvent(new window.Event("load")) })
+  assert.equal(fromEnd(), 0)
+  view().scrollTop -= 300
+  await act(async () => { picture.dispatchEvent(new window.Event("load")) })
+  assert.equal(fromEnd(), 300)
+  picture.remove()
+  await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
+  await act(async () => host.querySelector<HTMLElement>(".jump-to-latest")!.click())
+  assert.equal(fromEnd(), 0)
+  // The composer grows and takes 92 from the view. Nobody scrolled, so the view stays on the latest message and
+  // offers no way back to it, whether the browser reports the new size or a scroll first.
+  room = 708
+  assert.equal(fromEnd(), 92)
+  await act(async () => { for (const notify of observers) notify() })
+  assert.equal(fromEnd(), 0)
+  assert.equal(host.querySelector(".jump-to-latest"), null)
+  room = 616
+  await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
+  assert.equal(fromEnd(), 0)
+  assert.equal(host.querySelector(".jump-to-latest"), null)
+  // A reader who moves up even a little while the view loses room is reading, and is not put back.
+  room = 520
+  view().scrollTop -= 20
+  await act(async () => { for (const notify of observers) notify() })
+  assert.equal(fromEnd(), 116)
+  assert.ok(host.querySelector(".jump-to-latest"))
+  // A reader who has scrolled up is left where they are when the view loses room.
+  view().scrollTop -= 500
+  await act(async () => { view().dispatchEvent(new window.Event("scroll", { bubbles: true })) })
+  room = 480
+  await act(async () => { for (const notify of observers) notify() })
+  assert.equal(fromEnd(), 656)
+  assert.ok(host.querySelector(".jump-to-latest"))
+  await act(async () => root.unmount())
 })
 
 test("a published artifact card opens the viewer and keeps the running tool live", async t => {
@@ -1928,6 +2404,259 @@ async function draftScenario(t: TestContext) {
   }
 }
 
+/** A session's composer whose send answers when the test says, and a conversation the test can add recorded messages to. */
+async function sendScenario(t: TestContext) {
+  const v = await draftScenario(t)
+  const recorded: SessionEvent[] = []
+  let answer!: (result?: { runId?: string }) => void, refuse!: (error: Error) => void
+  const submit = t.mock.fn<React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["onSubmitPrompt"]>(
+    () => new Promise((resolve, reject) => { answer = resolve; refuse = reject }))
+  const draft = new ComposerDraft()
+  let session: Session = v.a, extra: Partial<React.ComponentProps<typeof import("../src/components/SessionView").SessionView>> = {}
+  const draw = () => v.render(false, session, [], undefined, [], {
+    composerDraft: draft, onSubmitPrompt: submit, timeline: v.createSessionTimeline(recorded).snapshot(), ...extra })
+  return {
+    ...v, draft, submit,
+    open: (next: Session, overrides: typeof extra = {}) => {
+      if (next.id !== session.id) recorded.length = 0
+      session = next
+      extra = overrides
+      return draw()
+    },
+    /** The server's event for a message reaches the conversation. */
+    record: (seq: number, text: string, runId: string | null, payload: SessionEvent["payload"] = { userAuthored: true }) => {
+      recorded.push({ id: `event-${seq}`, sessionId: session.id, runId, seq, createdAt: new Date(0).toISOString(), kind: "user_message", payload: { text, ...payload } })
+      return draw()
+    },
+    answer: (result?: { runId?: string }) => act(async () => answer(result)),
+    refuse: (message: string) => act(async () => refuse(new Error(message))),
+    messages: () => [...v.container.querySelectorAll(".transcript .user-message")].map(message => message.querySelector("p, div")?.textContent ?? message.textContent),
+  }
+}
+
+test("a sent message shows in the conversation and leaves the composer at the tap, and is not shown twice when the server records it", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.type("hello")
+  await v.send()
+  // Nothing has come back from the server yet.
+  assert.equal(v.submit.mock.callCount(), 1)
+  assert.equal(v.messages().length, 1)
+  assert.match(v.messages()[0]!, /hello/)
+  assert.equal(v.text(), "")
+  await v.answer({ runId: "run-1" })
+  assert.equal(v.messages().length, 1)
+  await v.record(1, "hello", "run-1")
+  assert.equal(v.messages().length, 1)
+  assert.deepEqual(v.draft.get().sends, [])
+  // The same words again are a second message: nothing is matched by its text.
+  await v.type("hello")
+  await v.send()
+  assert.equal(v.messages().length, 2)
+  await v.answer({ runId: "run-2" })
+  await v.record(2, "hello", "run-2")
+  assert.equal(v.messages().length, 2)
+})
+
+test("the recorded message takes the shown one's place without pulling a reader who scrolled up back down", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.record(1, "earlier", "run-0")
+  const conversation = v.container.querySelector<HTMLElement>(".transcript")!
+  // jsdom lays nothing out, so the conversation is given a height to scroll in.
+  Object.defineProperties(conversation, { scrollHeight: { value: 2000 }, clientHeight: { value: 500 } })
+  await v.type("hello")
+  await v.send()
+  assert.equal(conversation.scrollTop, 2000, "a message just sent is gone to")
+  await act(() => {
+    conversation.scrollTop = 300
+    conversation.dispatchEvent(new v.window.Event("scroll", { bubbles: true }))
+  })
+  await v.answer({ runId: "run-1" })
+  await v.record(2, "hello", "run-1")
+  assert.equal(v.messages().length, 2)
+  assert.equal(conversation.scrollTop, 300)
+  // A second message sent while the first is still only shown is new too, and is gone to.
+  await v.type("one")
+  await v.send()
+  await v.answer({ runId: "run-2" })
+  await act(async () => {
+    conversation.scrollTop = 300
+    conversation.dispatchEvent(new v.window.Event("scroll", { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 5))
+  })
+  await v.type("two")
+  await v.send()
+  assert.equal(v.messages().length, 4)
+  assert.equal(conversation.scrollTop, 2000)
+})
+
+test("a recorded message that arrives before the server's answer takes the shown one's place at once", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.record(1, "earlier", "run-0")
+  await v.type("hello")
+  await v.send()
+  assert.equal(v.messages().length, 2)
+  // A message from Slack in the same moment is someone else's and leaves the shown one where it is.
+  await v.record(2, "from Slack", "run-s", { source: { kind: "slack" } })
+  assert.equal(v.messages().length, 3)
+  await v.record(3, "hello", "run-1")
+  assert.equal(v.messages().length, 3)
+  await v.answer({ runId: "run-1" })
+  assert.equal(v.messages().length, 3)
+  assert.deepEqual(v.draft.get().sends, [])
+})
+
+test("a send that fails takes its message out of the conversation and puts the words and files back, with the error", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.type("with file")
+  await v.attach()
+  await v.send()
+  await v.finishUpload()
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [1, "", 0])
+  // Words written while it was on its way stay, after the ones that come back.
+  await v.type("and more")
+  await v.refuse("The server is busy.")
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [0, "with file\nand more", 1])
+  assert.equal(v.alert(), "The server is busy.")
+  // Sending again uses the file that is already uploaded.
+  await v.send()
+  assert.deepEqual(v.submit.mock.calls[1].arguments[2]?.uploadIds, ["file-a"])
+  await v.answer({ runId: "run-1" })
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [1, "", 0])
+})
+
+test("words written while a message's files upload stay in the composer when it is sent", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.type("with file")
+  await v.attach()
+  await v.send()
+  await v.type("with file and one more thing")
+  await v.finishUpload()
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [1, "with file and one more thing", 0])
+  assert.equal(v.submit.mock.calls[0].arguments[0], "with file")
+  await v.refuse("The server is busy.")
+  assert.deepEqual([v.messages().length, v.text(), v.files()], [0, "with file and one more thing", 1])
+})
+
+test("an answer that names no run leaves nothing to wait for, so the shown message goes", async t => {
+  const v = await sendScenario(t)
+  await v.open(v.a)
+  await v.type("hello")
+  await v.send()
+  assert.equal(v.messages().length, 1)
+  await v.answer()
+  assert.deepEqual([v.messages().length, v.text(), v.draft.get().sends.length], [0, "", 0])
+})
+
+test("a message sent while a turn is running shows at once, and gives way to the recorded one whether it was queued or steered in", async t => {
+  const v = await sendScenario(t)
+  const queued = [{ id: "run-q" }]
+  await v.open({ ...v.a, status: "running" }, { queuesFollowUps: true, activeRunId: "run-a", followUpRuns: queued, runningRunId: "run-a" })
+  await v.record(1, "first", "run-a")
+  await v.type("second")
+  await v.send()
+  assert.equal(v.messages().length, 2)
+  await v.answer({ runId: "run-q" })
+  await v.record(2, "second", "run-q")
+  assert.equal(v.messages().length, 2)
+  assert.match(v.container.querySelector(".transcript .queue-badge")?.textContent ?? "", /Queued · 1 of 1/)
+  // A steered message is recorded under the run that was already going, so it is known by coming after the tap.
+  await v.type("third")
+  await v.send()
+  assert.equal(v.messages().length, 3)
+  await v.answer({ runId: "run-a" })
+  assert.equal(v.messages().length, 3)
+  await v.record(3, "third", "run-a", { steered: true })
+  assert.equal(v.messages().length, 3)
+  assert.deepEqual(v.draft.get().sends, [])
+})
+
+test("Home, a command and a teammate's session keep their words until the server has answered", async t => {
+  const v = await sendScenario(t)
+  await v.render(false, null, [], undefined, [], { composerDraft: v.draft, onSubmitPrompt: v.submit })
+  await v.type("start something")
+  await v.send()
+  assert.equal(v.text(), "start something")
+  assert.deepEqual(v.draft.get().sends, [])
+  await v.answer()
+  assert.equal(v.text(), "")
+  await v.open({ ...v.a, sharedBy: "Sam" })
+  await v.type("for Sam")
+  await v.send()
+  assert.deepEqual([v.text(), v.messages().length], ["for Sam", 0])
+  await v.answer()
+  assert.equal(v.text(), "")
+  await v.open(v.b)
+  await v.type("!help")
+  await v.send()
+  assert.deepEqual([v.text(), v.messages().length], ["!help", 0])
+  await v.answer()
+})
+
+test("a bot chat and a session started in Slack show a sent message at the tap like any other", async t => {
+  const { bot, chat } = botChat()
+  const v = await sendScenario(t)
+  await v.open(chat(bot.ownerId))
+  await v.type("to the bot")
+  await v.send()
+  assert.deepEqual([v.text(), v.messages().length], ["", 1])
+  await v.answer({ runId: "run-1" })
+  await v.record(1, "to the bot", "run-1")
+  assert.equal(v.messages().length, 1)
+  await v.open(v.b, { slackDestination: "#general" })
+  await v.record(2, "from the thread", "run-s", { source: { kind: "slack" } })
+  await v.type("from the web")
+  await v.send()
+  assert.deepEqual([v.text(), v.messages().length], ["", 2])
+  await v.answer({ runId: "run-2" })
+  await v.record(3, "from the web", "run-2")
+  assert.equal(v.messages().length, 2)
+})
+
+test("a send that fails while its page is hidden has its words back in the mention editor when the page is shown", async t => {
+  const v = await mentionScenario(t)
+  const draft = new ComposerDraft()
+  draft.setMessage({ text: "keep this", mentions: [] })
+  let refuse!: (error: Error) => void
+  const submit = t.mock.fn(() => new Promise<void>((_resolve, reject) => { refuse = reject }))
+  await act(() => v.preloadPromptInput())
+  const draw = () => v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft, onSubmitPrompt: submit })
+  await draw()
+  await v.send()
+  v.show("hidden")
+  await draw()
+  await act(async () => refuse(new Error("No connection.")))
+  v.show("visible")
+  await draw()
+  assert.equal(v.form().querySelector<HTMLElement>("[contenteditable]")?.textContent, "keep this")
+  assert.equal(draft.get().message.text, "keep this")
+})
+
+test("a failed send puts its words back in the mention editor", async t => {
+  const v = await mentionScenario(t)
+  const draft = new ComposerDraft()
+  draft.setMessage({ text: "ask @github now", mentions: [{ kind: "connector", name: "github", start: 4 }] })
+  let refuse!: (error: Error) => void
+  const submit = t.mock.fn(() => new Promise<void>((_resolve, reject) => { refuse = reject }))
+  await act(() => v.preloadPromptInput())
+  await v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft, onSubmitPrompt: submit })
+  const editor = v.form().querySelector<HTMLElement>("[contenteditable]")!
+  // The editor draws a mention as its name beside an icon.
+  assert.equal(editor.textContent, "ask github now")
+  await v.send()
+  assert.equal(editor.textContent, "")
+  assert.equal(v.container.querySelectorAll(".transcript .user-message").length, 1)
+  await act(async () => refuse(new Error("No connection.")))
+  assert.equal(editor.textContent, "ask github now")
+  assert.deepEqual(draft.get().message, { text: "ask @github now", mentions: [{ kind: "connector", name: "github", start: 4 }] })
+  assert.equal(v.container.querySelectorAll(".transcript .user-message").length, 0)
+  assert.equal(v.alert(), "No connection.")
+})
+
 test("each session keeps its own unsent text and files while another is open", async t => {
   const v = await draftScenario(t)
   await v.render(false, v.a)
@@ -2010,6 +2739,106 @@ test("the composer takes words while the mention editor loads, then hands them a
   assert.equal(editor?.textContent, "half typed")
   assert.equal(v.form().querySelector("textarea"), null)
   assert.equal(v.editorFocused(), true)
+})
+
+/** jsdom cannot focus an editable element, and an editor asked to try reads its selection back from a page that never
+    moved it. So the request is answered here: where the editor's selection was when it was asked is kept, and it is
+    told it has focus. */
+async function editorFocusRequests(t: TestContext) {
+  const { createEditor, $getSelection, $isRangeSelection } = await import("lexical")
+  type Editor = ReturnType<typeof createEditor>
+  const selections: unknown[] = []
+  t.mock.method(Object.getPrototypeOf(createEditor()) as Editor, "focus", function (this: Editor, done?: () => void) {
+    selections.push(this.read(() => {
+      const selection = $getSelection()
+      return $isRangeSelection(selection) ? { from: selection.anchor.offset, to: selection.focus.offset, text: selection.getTextContent() } : null
+    }))
+    done?.()
+  })
+  return selections
+}
+
+test("typing carries on in the mention editor at the caret or selection the plain box held", async t => {
+  const v = await mentionScenario(t)
+  const selections = await editorFocusRequests(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await v.type("half typed")
+  plain.setSelectionRange(2, 7)
+  assert.ok(await v.editor())
+  assert.deepEqual(selections, [{ from: 2, to: 7, text: "lf ty" }])
+  // A selection made right to left is handed over that way round, so extending it goes on leftward.
+  await v.render(false, v.b, [], undefined, [], { ...v.mentions, mentionsEnabled: false })
+  const second = v.form().querySelector("textarea")!
+  second.focus()
+  await v.type("half typed")
+  second.setSelectionRange(2, 7, "backward")
+  await v.render(false, v.b, [], undefined, [], v.mentions)
+  assert.deepEqual(selections.at(-1), { from: 7, to: 2, text: "lf ty" })
+})
+
+test("a / written in the plain box opens the editor's picker when the editor arrives", async t => {
+  const v = await mentionScenario(t)
+  await editorFocusRequests(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await v.type("/")
+  plain.setSelectionRange(1, 1)
+  const editor = (await v.editor())!
+  await act(async () => {
+    editor.dispatchEvent(new v.window.FocusEvent("focusin", { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.ok(editor.getAttribute("aria-controls"), "the picker is open")
+  assert.ok([...v.window.document.querySelectorAll('[role="option"]')].some(option => option.textContent?.startsWith("/goal")))
+})
+
+test("an IME composition in the plain box is finished there before the mention editor takes its place", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionstart", { bubbles: true })) })
+  await v.type("say にほ")
+  assert.ok(!await v.editor(), "the editor waits")
+  assert.ok(v.form().querySelector("textarea") === plain, "the box being composed in stays")
+  // Some browsers report the composed words only after the composition ends, so they are read from the box then.
+  Object.getOwnPropertyDescriptor(v.window.HTMLTextAreaElement.prototype, "value")!.set!.call(plain, "say 日本")
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionend", { bubbles: true, data: "日本" })) })
+  const editor = v.form().querySelector<HTMLElement>("[contenteditable]")
+  assert.equal(editor?.textContent, "say 日本")
+  assert.equal(v.form().querySelector("textarea"), null)
+  assert.equal(v.editorFocused(), true)
+})
+
+test("a composition still under way when its box is left is not cut by the mention editor", async t => {
+  const v = await mentionScenario(t)
+  await v.render(false, v.a, [], undefined, [], v.mentions)
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionstart", { bubbles: true })) })
+  await v.type("say にほ")
+  // A tap elsewhere can take focus before the keyboard has handed over the words.
+  await act(() => { plain.blur() })
+  assert.ok(!await v.editor(), "the editor waits")
+  Object.getOwnPropertyDescriptor(v.window.HTMLTextAreaElement.prototype, "value")!.set!.call(plain, "say 日本")
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionend", { bubbles: true, data: "日本" })) })
+  assert.equal(v.form().querySelector<HTMLElement>("[contenteditable]")?.textContent, "say 日本")
+})
+
+test("a composition that changes nothing in the plain box leaves the draft's mentions alone", async t => {
+  const v = await mentionScenario(t)
+  const draft = new ComposerDraft()
+  const held = { text: "ask @github now", mentions: [{ kind: "connector" as const, name: "github", start: 4 }] }
+  draft.setMessage(held)
+  await v.render(false, v.a, [], undefined, [], { ...v.mentions, composerDraft: draft })
+  const plain = v.form().querySelector("textarea")!
+  plain.focus()
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionstart", { bubbles: true })) })
+  await act(() => { plain.dispatchEvent(new v.window.CompositionEvent("compositionend", { bubbles: true, data: "" })) })
+  assert.deepEqual(draft.get().message, held)
 })
 
 test("a mention editor does not take focus from a box that was left before it arrived", async t => {
@@ -2947,6 +3776,24 @@ test("a bot chat says when its work needs an approval, and only a linked approva
   assert.doesNotMatch(container.textContent, /This approval was already handled/)
 })
 
+test("a session waits for its transcript's code, so a linked approval still takes focus when the code arrives late", async t => {
+  const { bot, chat } = botChat()
+  const session = { ...chat(bot.ownerId), id: "task", isBotChat: false, botId: null }
+  const approval = ApprovalSchema.parse({
+    id: "ask", sessionId: session.id, runId: "run", toolName: "Review", summary: "Confirm this step", createdAt: bot.createdAt,
+  })
+  t.mock.method(globalThis, "fetch", async () => Response.json({ repositories: [], approvals: [approval], bots: [] }))
+  const { window, container, render, loadTranscript } = await sessionView(t, "/", false, false)
+  Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", { value: () => {} })
+  // Home needs no transcript, so it is drawn at once.
+  await render(false)
+  assert.ok(container.querySelector("form.composer"))
+  await render(false, session, [], undefined, [], { initialApprovalId: approval.id, approvals: [approval] })
+  await act(async () => { await loadTranscript() })
+  assert.ok(container.querySelector(".transcript-wrap"))
+  assert.equal(document.activeElement?.id, "approval-ask")
+})
+
 test("a regular parent session still opens its child from the header", async t => {
   const { bot, chat } = botChat()
   const parent = { ...chat(bot.ownerId), botId: null, isBotChat: false }
@@ -3316,6 +4163,25 @@ test("Settings Profile changes the theme, saves the choice, and follows appearan
 
   await renderSettings({ account, section: "connections", onSelectSection: () => {} })
   assert.equal(container.querySelector('select[aria-label="Theme"]'), null)
+})
+
+test("Settings Profile shows what this browser timed, ready to copy, and says nothing about the account", async t => {
+  const { renderSettings, container } = await sessionView(t)
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "accounts" } as const
+  await renderSettings({ account, section: "profile", onSelectSection: () => {} })
+  const heading = [...container.querySelectorAll("h2")].find(node => node.textContent === "Speed on this device")
+  const section = heading?.closest("section")
+  assert.ok(section, "Profile has the speed section")
+  const report = section.querySelector("pre")?.textContent ?? ""
+  // Nothing has been timed in this page, and a browser that cannot measure something says so.
+  assert.match(report, /^Moyai speed on this device\n/)
+  assert.match(report, /\nLoad: not measured\n/)
+  assert.match(report, /\nSlowest input under 200 ms\.\nOver 200 ms: 0 inputs, 0 long tasks\.$/)
+  assert.doesNotMatch(report, /alex/i)
+  assert.ok(section.querySelector('button[aria-label="Copy speed report"]'))
+
+  await renderSettings({ account, section: "connections", onSelectSection: () => {} })
+  assert.equal([...container.querySelectorAll("h2")].some(node => node.textContent === "Speed on this device"), false)
 })
 
 test("The sidebar keeps the theme toggle only when there is no account to open Settings", async t => {
@@ -4327,4 +5193,25 @@ test("Home marks a call in progress itself, so hiding what is under the orb cost
   await render(false, null, [], undefined, [], { talk: { ...talk!, on: false, phase: "off" } as typeof talk })
   assert.ok(container.querySelector(".home-content:not([data-talking])"))
   assert.equal(container.querySelector(".talk-stage"), null)
+})
+
+test("a session marks a call in progress itself, so looking for an approval costs a keystroke nothing", async t => {
+  const { container, render } = await sessionView(t)
+  const talk = { on: true, phase: "listening", mic: true, muted: false, working: false, caption: "", error: undefined,
+    orb: { current: null }, start() {}, end() {}, mute() {} } as unknown as React.ComponentProps<typeof import("../src/components/SessionView").SessionView>["talk"]
+  const session = SessionSchema.parse({
+    id: "spoken", userId: "alex", title: "Spoken", harnessId: "claude-code", modelId: "test-model", blueprintId: "portable-default",
+    status: "idle", sandboxId: "sandbox", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", lastActiveAt: "2026-01-01T00:00:00.000Z",
+  })
+  await render(false, session, [], undefined, [session], { talk })
+  // The mark is there exactly when the orb is, which is what the rules used to search the chat for.
+  assert.ok(container.querySelector(".chat[data-talking] > .composer-wrap > .talk-stage"))
+  const css = readFileSync(new URL("../src/components/talk.css", import.meta.url), "utf8").replace(/\/\*[^]*?\*\//g, "")
+  // Every rule that looks through the chat for an approval asks for the mark first, so without a call it is never tried.
+  const searching = [...css.matchAll(/([^{};]+)\{/g)].map(rule => rule[1].trim()).filter(selector => /\.chat[^\s>]*:has\(/.test(selector))
+  assert.ok(searching.length >= 5)
+  for (const selector of searching) assert.match(selector, /^\.chat\[data-talking\]:not\(:has\(/, selector)
+  await render(false, session, [], undefined, [session], { talk: { ...talk!, on: false, phase: "off" } as typeof talk })
+  assert.ok(container.querySelector(".chat:not([data-talking])"))
+  assert.equal(container.querySelector(".chat .talk-stage"), null)
 })

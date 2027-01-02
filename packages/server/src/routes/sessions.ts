@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { trace } from "@opentelemetry/api"
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyRequest } from "fastify"
 import type { ServerResponse } from "node:http"
 import { z } from "zod"
 import {
@@ -46,6 +46,11 @@ import { GitHubAccessError } from "../github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
 import { keepTalkTurns } from "./talk.js"
+import { goalStore } from "../plugins/goals/store.js"
+import { botStore } from "../plugins/bots/store.js"
+import { sessionThumbnail } from "./session-thumbnail.js"
+import { askedInto, postComment } from "../plugins/notifications/comments.js"
+import { notificationStore } from "../plugins/notifications/store.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -71,13 +76,29 @@ const SessionGitPatchQuery = z.object({
 })
 const unpersonalizedMentions = "This chat is unpersonalized, so skills and connectors are off. Start a personalized chat to use them."
 const SessionGitChangesQuery = z.object({ path: z.string().min(1).max(512) })
+// A comment keeps the connection open but a browser never shows it to the page. A client that asks with
+// ?ping=1 gets an event it can see, so it can tell a dead connection from a quiet one.
+const heartbeatFrame = (request: { query: unknown }) =>
+  (request.query as { ping?: string }).ping === "1" ? "event: ping\ndata: {}\n\n" : ": ping\n\n"
+// Past this many changed rows the list stream tells its client to load the whole list.
+const MAX_SIGNALLED_ROWS = 20
 const WorkspaceListQuery = z.object({ dir: z.string().min(1).max(1024).default(".") })
 const WorkspaceFileQuery = z.object({ file: z.string().min(1).max(1024) })
+
+// How many events one request for part of a conversation may ask for, and how many a page of history holds by default.
+const MAX_EVENT_PAGE = 2000
+const HISTORY_PAGE = 500
+/** Query values arrive as text. Only plain digits from 1 to `max` count, so "1e3" or a repeated parameter is refused with null, not guessed at. */
+function eventCount(value: string, max: number) {
+  const count = /^\d{1,10}$/.test(value) ? Number(value) : 0
+  return count >= 1 && count <= max ? count : null
+}
 
 // What a participant can do with someone else's session. Everything else stays with its owner.
 const participantRoutes = new Set([
   "GET /api/sessions/:id",
   "GET /api/sessions/:id/events",
+  "GET /api/sessions/:id/history",
   "GET /api/sessions/:id/images/:name",
   "GET /api/sessions/:id/media/:name",
   "GET /api/sessions/:id/uploads/:fileId",
@@ -93,6 +114,18 @@ const participantRoutes = new Set([
   "PATCH /api/sessions/:id",
   "POST /api/sessions/:id/messages",
   "POST /api/sessions/:id/feedback",
+])
+
+// What someone asked into a session can do with it: read the conversation, and reply to its owner.
+const askedRoutes = new Set([
+  "GET /api/sessions/:id",
+  "GET /api/sessions/:id/events",
+  "GET /api/sessions/:id/history",
+  "GET /api/sessions/:id/images/:name",
+  "GET /api/sessions/:id/media/:name",
+  "GET /api/sessions/:id/uploads/:fileId",
+  "GET /api/sessions/:id/artifacts/:artifactId",
+  "POST /api/sessions/:id/messages",
 ])
 
 export function registerSessionRoutes(
@@ -111,7 +144,7 @@ export function registerSessionRoutes(
   // Goals still in flight ride the session list and its live stream so the
   // sidebar can show them; finished goals stay on the session page only.
   async function attachGoals(sessions: Session[]): Promise<Session[]> {
-    const goals = await store.listGoals(LIVE_GOAL_STATES)
+    const goals = await goalStore(store).listGoals(LIVE_GOAL_STATES)
     if (!goals.length) return sessions
     const bySession = new Map(goals.map(goal => [goal.sessionId, goal]))
     return sessions.map(session => {
@@ -143,7 +176,7 @@ export function registerSessionRoutes(
   async function sharedFields(session: Session): Promise<Partial<Session>> {
     const owner = await findDirectoryUser(store, session.userId)
     return { sharedBy: owner?.name || owner?.email || "a teammate",
-      folderId: null, boardStage: null, needsYou: null, nextSteps: null, backlogDraft: null }
+      folderId: null, boardStage: null, needsYou: null, nextSteps: null, activity: null, proof: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
   async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: string[] }> {
@@ -167,6 +200,8 @@ export function registerSessionRoutes(
   })
   // Slack channel members may open a session whose thread they can steer.
   const isParticipant = async (user: AuthUser, session: Session) => Boolean(await slack?.participant(user, session))
+  // Someone the owner mentioned may open the session they were asked into. An agent acting as them may not.
+  const isAsked = async (user: AuthUser, session: Session, request: FastifyRequest) => !actingUser(request) && askedInto(store, user, session)
   // All operations on a session, including replay, switching and approvals, use its owner's grant.
   app.addHook("preHandler", async (request, reply) => {
     const path = request.routeOptions.url
@@ -180,13 +215,14 @@ export function registerSessionRoutes(
     if (session && session.incognito && (actingUser(request) || session.userId !== user.id)) {
       return reply.status(404).send({ error: "Session not found" })
     }
-    if (session && session.userId !== user.id && participantRoutes.has(`${request.method === "HEAD" ? "GET" : request.method} ${path}`)
-      && await isParticipant(user, session)) return
+    const route = `${request.method === "HEAD" ? "GET" : request.method} ${path}`
+    if (session && session.userId !== user.id && askedRoutes.has(route) && await isAsked(user, session, request)) return
+    if (session && session.userId !== user.id && participantRoutes.has(route) && await isParticipant(user, session)) return
     if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
       return reply.status(404).send({ error: "Session not found" })
     }
     if (request.method === "POST" && path === "/api/sessions/:id/messages" && session.botId) {
-      const bot = await store.getBot(session.botId)
+      const bot = await botStore(store).getBot(session.botId)
       if (!bot || (session.taskKey && bot.ownerId !== user.id) || !await canUseBot(store, bot, user.id, user.teamId)) {
         return reply.status(404).send({ error: "Bot not found" })
       }
@@ -276,14 +312,28 @@ export function registerSessionRoutes(
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    // A client the stream told which rows changed asks for those alone, and only those are read: the stream
+    // speaks for the person's own sessions, and their list can hold thousands.
+    const { ids } = request.query as { ids?: string }
+    if (typeof ids === "string") {
+      const wanted = await store.listSessions(user.id, { sidebar: true, ids: [...new Set(ids.split(","))].slice(0, MAX_SIGNALLED_ROWS) })
+      const sessions = await attachReports(await attachCheckIns(user, await attachGoals(wanted.filter(session => !session.incognito || !actingUser(request)))))
+      return { partial: true, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
+    }
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
     const sessions = await attachReports(await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]
       .filter(session => !session.incognito || (!actingUser(request) && session.userId === user.id)))))
-    return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
+    const rows = sessions.map(session => ({ ...session, sandboxEndpoint: null }))
+    const body = JSON.stringify({ folders, sessions: rows,
       // Slack was slow about these. The client asks again shortly.
-      ...(shared.pending.length && { sharedPending: shared.pending }) }
+      ...(shared.pending.length && { sharedPending: shared.pending }) })
+    // A client that already holds this exact list gets a 304 instead of the whole list again.
+    const etag = `W/"${createHash("sha1").update(body).digest("base64url")}"`
+    reply.header("etag", etag)
+    if (request.headers["if-none-match"] === etag) return reply.code(304).send()
+    return reply.type("application/json; charset=utf-8").send(body)
   })
 
   app.get("/api/sessions/stream", async (request, reply) => {
@@ -307,6 +357,35 @@ export function registerSessionRoutes(
         reply.raw.write(`data: ${JSON.stringify(data)}\n\n`)
       }
     }
+    // A client that asks for signals is told which rows changed and fetches them, so a change to one
+    // session does not send the whole list. Without the flag every frame carries the whole list, as before.
+    const { signal, rows: placesRows } = request.query as { signal?: string; rows?: string }
+    const signals = signal === "1"
+    // A client that also sends `rows=1` can place a new row and drop a removed one, so a session that appears
+    // or goes away is named like any other change. Agents start sessions all the time, and without this each
+    // one sends the whole list again.
+    const places = placesRows === "1"
+    let sentRows: Map<string, string> | null = null
+    let sentRest: string | null = null
+    const changedRows = (sessions: Session[], rest: string): { changed: string[] | "all"; added?: string[]; removed?: string[] } => {
+      const rows = new Map(sessions.map(session => [session.id, createHash("sha1").update(JSON.stringify(session)).digest("base64")]))
+      const previous = sentRows
+      const sameRest = previous !== null && rest === sentRest
+      sentRows = rows
+      sentRest = rest
+      if (!sameRest || (!places && rows.size !== previous.size)) return { changed: "all" }
+      const changed: string[] = []
+      const added: string[] = []
+      for (const [id, row] of rows) {
+        const before = previous.get(id)
+        if (before === undefined) added.push(id)
+        else if (before !== row) changed.push(id)
+      }
+      const removed = [...previous.keys()].filter(id => !rows.has(id))
+      const named = changed.length + added.length + removed.length
+      if (!named || named > MAX_SIGNALLED_ROWS || (!places && added.length + removed.length)) return { changed: "all" }
+      return { changed, ...(added.length && { added }), ...(removed.length && { removed }) }
+    }
 
     let closed = false
     let unsubscribe = () => {}
@@ -329,7 +408,7 @@ export function registerSessionRoutes(
       }
     }
 
-    let pendingSessions: Session[] | null = null
+    let pendingSessions: { sessions: Session[]; rest: string } | null = null
     let flushing = false
     const flushSessions = async () => {
       if (flushing || closed) return
@@ -349,7 +428,8 @@ export function registerSessionRoutes(
           }
           if (closed || reply.raw.writableEnded) return
           // A snapshot without goals, check-ins or report-back flags is still worth sending.
-          sendSse({ sessions: await attachReports(await attachCheckIns(user, await attachGoals(next).catch(() => next))) })
+          const sessions = await attachReports(await attachCheckIns(user, await attachGoals(next.sessions).catch(() => next.sessions)))
+          sendSse(signals ? changedRows(sessions, next.rest) : { sessions })
         }
       } finally {
         flushing = false
@@ -358,9 +438,9 @@ export function registerSessionRoutes(
 
     unsubscribe = orchestrator.watchSessions(
       user.id,
-      sessions => {
+      (sessions, rest) => {
         if (closed) return
-        pendingSessions = sessions
+        pendingSessions = { sessions, rest }
         void flushSessions()
       },
       () => { close() },
@@ -376,7 +456,7 @@ export function registerSessionRoutes(
           close()
           return
         }
-        if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
+        if (!reply.raw.writableEnded) reply.raw.write(heartbeatFrame(request))
         if (authState === "valid" && pendingSessions) void flushSessions()
       }).finally(() => {
         heartbeatChecking = false
@@ -392,7 +472,7 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const input = CreateSessionInputSchema.parse(request.body ?? {})
-    if (input.botId && (await store.getBot(input.botId))?.ownerId !== user.id) {
+    if (input.botId && (await botStore(store).getBot(input.botId))?.ownerId !== user.id) {
       return reply.code(404).send({ error: "Bot not found" })
     }
     const parent = input.parentSessionId ? await store.getSession(input.parentSessionId) : undefined
@@ -493,24 +573,49 @@ export function registerSessionRoutes(
     const { id } = request.params as { id: string }
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
-    const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
+    const query = request.query as { metadataOnly?: string; tail?: string }
+    const metadataOnly = query.metadataOnly === "true"
+    // A long conversation is megabytes of events. A reader who asks for its tail gets only the latest ones,
+    // and the cursor they start after, and reads the rest from /history. Without it every event is returned.
+    const tail = query.tail === undefined ? undefined : eventCount(query.tail, MAX_EVENT_PAGE)
+    if (tail === null) return reply.code(400).send({ error: `Tail must be a whole number from 1 to ${MAX_EVENT_PAGE}` })
+    const eventsAfter = tail === undefined ? 0 : Math.max(0, session.latestEventSeq - tail)
     const shared = session.userId !== user.id
-    const [events, runs, approvals, policy, goal, handoffs] = await Promise.all([
-      metadataOnly ? [] : store.listEvents(id, 0),
+    const asked = shared && await isAsked(user, session, request)
+    const [events, runs, approvals, policy, goal, handoffs, asks] = await Promise.all([
+      metadataOnly ? [] : store.listEvents(id, eventsAfter),
       // The event snapshot may predate a just-queued run or be omitted entirely.
       store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
       BotPolicy.load(store, session),
-      store.sessionGoal(id),
+      goalStore(store).sessionGoal(id),
       shared ? undefined : store.listLocalHandoffs(id),
+      // Who was asked in and who has answered, for the owner and for the people asked.
+      shared && !asked ? undefined : notificationStore(store).sessionAsks(id),
     ])
     return {
       session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal),
         ...(shared && { ...await sharedFields(session), pinned: undefined }) },
       // Only the owner can decide an approval.
       events, approvals: shared ? [] : approvals, runs,
+      ...(asks?.length && { asks }),
+      ...(tail !== undefined && !metadataOnly && { eventsAfter }),
       ...(handoffs && { localHandoffs: handoffs.map(handoff => ({ ...handoff, url: orchestrator.localHandoffUrl(id, handoff.runId) })) }),
     }
+  })
+
+  // Earlier events are read a page at a time, so no response has to carry a whole conversation. A page ends
+  // just before `before`, and its `eventsAfter` is 0 once the first event has been reached.
+  app.get("/api/sessions/:id/history", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const query = request.query as { before?: string; limit?: string }
+    const before = eventCount(query.before ?? "", 2 ** 31 - 1)
+    const limit = query.limit === undefined ? HISTORY_PAGE : eventCount(query.limit, MAX_EVENT_PAGE)
+    if (before === null || limit === null) {
+      return reply.code(400).send({ error: `Expected an event sequence to read before, and a limit from 1 to ${MAX_EVENT_PAGE}` })
+    }
+    const eventsAfter = Math.max(0, before - 1 - limit)
+    return { events: await store.listEvents(id, eventsAfter, undefined, before - 1), eventsAfter }
   })
 
   app.get<{ Params: { id: string; name: string } }>("/api/sessions/:id/images/:name", async (request, reply) => {
@@ -526,6 +631,29 @@ export function registerSessionRoutes(
       .header("cross-origin-resource-policy", "same-origin")
       .header("content-disposition", `inline; filename="${name}"`)
       .send(bytes)
+  })
+
+  // A small still of a picture the session showed, for its sidebar row. The name never changes what it holds,
+  // so a browser keeps it. Videos have no still.
+  app.get<{ Params: { id: string; source: string; name: string } }>("/api/sessions/:id/thumbnails/:source/:name", async (request, reply) => {
+    const { id, source, name } = request.params
+    reply.header("cache-control", "private, no-store")
+    if (request.headers["sec-fetch-site"] === "cross-site") return reply.code(404).send()
+    let bytes: Buffer | undefined
+    if (source === "images" && GeneratedImageName.safeParse(name).success) {
+      bytes = await store.getImage(id, name)
+    } else if (source === "media" && SharedMediaName.safeParse(name).success) {
+      const media = await store.media.get(id, name)
+      const body = media?.mimeType.startsWith("image/") && await store.media.read(id, name, 0, media.size - 1)
+      if (body) bytes = Buffer.concat(await body.toArray())
+    }
+    const thumbnail = bytes && await sessionThumbnail(bytes)
+    if (!thumbnail) return reply.code(404).send()
+    return reply.type("image/webp")
+      .header("cache-control", "private, max-age=86400, immutable")
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .send(thumbnail)
   })
 
   app.route<{ Params: { id: string; name: string } }>({
@@ -567,7 +695,7 @@ export function registerSessionRoutes(
     // A live goal is a standing commitment; deleting the session ends it silently.
     const { force } = request.query as { force?: string }
     if (force !== "true") {
-      const goal = await store.sessionGoal(id)
+      const goal = await goalStore(store).sessionGoal(id)
       if (goal && LIVE_GOAL_STATES.includes(goal.state)) {
         return reply.status(409).send({ error: `This session has a ${goal.state} goal. Cancel it first, or delete with ?force=true.` })
       }
@@ -724,6 +852,14 @@ export function registerSessionRoutes(
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const target = await store.getSession(id)
+    // A message that names teammates, or comes from one of them, is a comment between people. The agent does not run.
+    if (target && (input.people?.length || (target.userId !== user.id && await isAsked(user, target, request)))) {
+      // Asking someone in is the person's own choice. An agent acting as them cannot do it for them.
+      if (actingUser(request)) return reply.code(403).send({ error: "Only a person can ask a teammate into a session." })
+      if (uploads || input.mentions?.length) return reply.code(400).send({ error: "A message to a teammate carries text only, without files or tools." })
+      const comment = await postComment(store, orchestrator, user, target, { ...input, operationKey: input.operationKey })
+      return reply.status(202).send(comment ? { comment } : { deduplicated: true })
+    }
     if (target && target.userId !== user.id) {
       if (uploads || input.mentions?.length) {
         return reply.code(400).send({ error: "Attach files and tools in the Slack thread. Only text can be sent here." })
@@ -887,9 +1023,11 @@ export function registerSessionRoutes(
     })
 
     const heartbeat = setInterval(() => {
-      if (!reply.raw.writableEnded) reply.raw.write(": ping\n\n")
-      // Leaving the channel, unlinking or an owner's revoke ends a participant's stream.
-      if (session.userId !== user.id) void isParticipant(user, session).then(allowed => { if (!allowed) reply.raw.end() }, () => {})
+      if (!reply.raw.writableEnded) reply.raw.write(heartbeatFrame(request))
+      // Leaving the channel, unlinking, an owner's revoke or the session turning incognito ends another person's stream.
+      if (session.userId !== user.id) void store.getSession(id)
+        .then(async now => Boolean(now && !now.incognito && (await isAsked(user, now, request) || await isParticipant(user, now))))
+        .then(allowed => { if (!allowed) reply.raw.end() }, () => {})
     }, 15_000)
 
     reply.raw.on("close", () => {

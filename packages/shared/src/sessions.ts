@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
+import { PersonMentions } from "./people-mentions.js"
 import { PermissionModeSchema, RuntimeProfileSchema } from "./catalog.js"
 import { ReasoningEffortSchema } from "./model-policy.js"
 import { UploadIds } from "./uploads.js"
@@ -110,6 +111,10 @@ export const SessionSchema = z.object({
   needsYou: z.string().nullable().optional(),
   // Follow-up tasks the agent suggested when its turn ended. The user's next message clears them.
   nextSteps: z.array(z.string()).nullable().optional(),
+  /** What the agent is doing now: the short label of its latest tool call. Cleared by the next message and when the run that named it finishes. */
+  activity: z.string().nullable().optional(),
+  /** The picture or video the session last showed, as `images/<name>` or `media/<name>`, for its sidebar row. */
+  proof: z.string().nullable().optional(),
   pullRequests: z.array(SessionPullRequestSummarySchema).optional(),
   backlogDraft: z.object({ content: z.string(), mentions: Mentions.optional() }).nullable().optional(),
   nativeSessionId: z.string().nullable().default(null),
@@ -202,6 +207,7 @@ export const SessionEventKindSchema = z.enum([
   "harness_switched",
   "status",
   "error",
+  "comment",
 ])
 export type SessionEventKind = z.infer<typeof SessionEventKindSchema>
 
@@ -260,6 +266,8 @@ export type CreateSessionInput = z.infer<typeof CreateSessionInputSchema>
 export const SendMessageInputSchema = z.object({
   content: z.string().min(1),
   mentions: Mentions.optional(),
+  /** Teammates to ask in. A message that names any is a comment for them, and the agent does not run. */
+  people: PersonMentions.optional(),
   modelId: z.string().optional(),
   reasoningEffort: ReasoningEffortSchema.optional(),
   operationKey: z.string().optional(),

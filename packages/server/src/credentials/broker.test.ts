@@ -230,6 +230,9 @@ test("stock Git pushes small packs from stale checkouts but rejects oversized ar
       child.stdout.on("data", chunk => chunks.push(chunk))
       child.on("error", reject)
       child.on("close", code => code === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error("Git HTTP backend failed")))
+      // Git can answer and exit before it has read the request, and the write it leaves behind fails with EPIPE.
+      // Its exit code is the result, so only that error is ignored.
+      child.stdin.on("error", (error: NodeJS.ErrnoException) => { if (error.code !== "EPIPE") reject(error) })
       child.stdin.end(body)
     })
     const end = output.indexOf("\r\n\r\n")

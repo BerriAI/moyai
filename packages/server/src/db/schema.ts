@@ -35,6 +35,10 @@ export const sessionsTable = pgTable("sessions", {
   boardStage: text("board_stage").$type<BoardStage>(),
   needsYou: text("needs_you"),
   nextSteps: jsonb("next_steps").$type<string[]>(),
+  activity: text("activity"),
+  proof: text("proof"),
+  // The run whose tool named the activity, so that run finishing clears it and a later run's is left alone.
+  activityRunId: text("activity_run_id"),
   backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
   nativeSessionId: text("native_session_id"),
   sandboxId: text("sandbox_id"),
@@ -158,6 +162,7 @@ export const automationsTable = pgTable("automations", {
   conditionScript: text("condition_script"),
   harnessId: text("harness_id").notNull().default("claude-code"),
   modelId: text("model_id"),
+  reasoningEffort: text("reasoning_effort").$type<Automation["reasoningEffort"]>(),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
   maxConcurrency: integer("max_concurrency").notNull().default(1),
   enabled: boolean("enabled").notNull().default(true),
@@ -331,6 +336,9 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS board_stage TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS needs_you TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS next_steps JSONB`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS activity TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS proof TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS activity_run_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS backlog_draft JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
@@ -388,6 +396,23 @@ UPDATE sessions SET incognito = TRUE, pinned = pinned OR id LIKE 'sess-dot-%' WH
   payload JSONB NOT NULL
 )`,
 `CREATE INDEX IF NOT EXISTS session_goals_state ON session_goals(state)`,
+// One row per person, session and direction: asking the same person again replaces their row.
+`CREATE TABLE IF NOT EXISTS session_notifications (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  recipient_id TEXT NOT NULL,
+  recipient_name TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  actor_name TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('asked', 'replied')),
+  event_seq INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  read_at TIMESTAMPTZ,
+  answered_at TIMESTAMPTZ,
+  UNIQUE (session_id, recipient_id, actor_id, kind)
+)`,
+`CREATE INDEX IF NOT EXISTS session_notifications_recipient ON session_notifications(recipient_id, created_at DESC)`,
 `CREATE TABLE IF NOT EXISTS session_attachments (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   reference TEXT NOT NULL,
@@ -481,7 +506,10 @@ UPDATE sessions SET incognito = TRUE, pinned = pinned OR id LIKE 'sess-dot-%' WH
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS reasoning_effort TEXT`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS relay_activity_expires_at TIMESTAMPTZ`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_user_id TEXT`,
-`CREATE INDEX IF NOT EXISTS runs_started_at ON runs (started_at)`,
+// CONCURRENTLY so upgrading a deployment with a large runs table doesn't block new turns.
+// Bootstrap runs each statement in its own implicit transaction, which CONCURRENTLY needs.
+// bootstrapSchema drops an invalid copy left by an interrupted build before this runs.
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS runs_started_at ON runs (started_at)`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS ttfr_observations JSONB NOT NULL DEFAULT '[]'::jsonb`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS github_permission_denials JSONB NOT NULL DEFAULT '{}'::jsonb`,
@@ -586,6 +614,21 @@ WHERE kind = 'preview_published'`,
 `CREATE INDEX IF NOT EXISTS session_events_publications ON session_events (session_id, seq)
 WHERE kind IN ('artifact_published', 'preview_published')`,
 `DROP TABLE IF EXISTS session_feedback`,
+// The first event of each tool call and skill load, without its payload, so Usage counts calls
+// without reading transcripts. countToolUse fills it in; session_tool_use_progress holds the last
+// event folded in per session. Like the events, rows outlive their session.
+`CREATE TABLE IF NOT EXISTS session_tool_use (
+  session_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (session_id, kind, call_id)
+)`,
+`CREATE TABLE IF NOT EXISTS session_tool_use_progress (
+  session_id TEXT PRIMARY KEY,
+  seq INTEGER NOT NULL
+)`,
 `CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -669,6 +712,7 @@ END $tz$`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS webhook_token TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS condition_script TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS model_id TEXT`,
+`ALTER TABLE automations ADD COLUMN IF NOT EXISTS reasoning_effort TEXT`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS team_ids TEXT[] NOT NULL DEFAULT '{}'`,
 `ALTER TABLE automations ADD COLUMN IF NOT EXISTS organization_id TEXT`,

@@ -49,8 +49,6 @@ export class PageUsage {
 
 /** One daily event for one deployment. */
 export class HeartbeatPayload {
-  readonly windowHours = 24
-
   constructor(
     /** Random UUID generated on first start. Not derived from anything about the deployment. */
     readonly deploymentId: string,
@@ -58,6 +56,8 @@ export class HeartbeatPayload {
     readonly gateways: GatewayUsage,
     readonly activity: DeploymentActivity,
     readonly pages: PageUsage,
+    /** Hours since the previous heartbeat, so windows line up back to back. Usually about 24. */
+    readonly windowHours = 24,
   ) {}
 
   /** Flat properties as they appear in PostHog. */
@@ -83,9 +83,11 @@ export class HeartbeatPayload {
   }
 
   /** Body for PostHog's capture endpoint. `$process_person_profile: false` keeps PostHog from building a person profile. */
-  toCaptureEvent(apiKey: string, timestamp: Date) {
+  toCaptureEvent(apiKey: string, timestamp: Date, uuid?: string) {
     return {
       api_key: apiKey,
+      // A fixed uuid lets PostHog drop a resent copy of the same event.
+      ...(uuid ? { uuid } : {}),
       event: HEARTBEAT_EVENT,
       distinct_id: this.deploymentId,
       timestamp: timestamp.toISOString(),

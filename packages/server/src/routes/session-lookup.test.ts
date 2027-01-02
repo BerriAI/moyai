@@ -7,6 +7,7 @@ import { MemoryStore, PostgresStore, type Store } from "../db/store.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
@@ -202,7 +203,7 @@ describe("session lookup MCP", () => {
     await store.updateRun("run-mine", { status: "completed", finishedAt: new Date().toISOString() })
     assert.equal((await call("run-mine", undefined, "search_sessions", {})).statusCode, 403)
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
-    await store.upsertBot({ ...bot, visibility: "organization" })
+    await botStore(store).upsertBot({ ...bot, visibility: "organization" })
     const chat = await orchestrator.createSession({ userId: "alex", botId: bot.id, isBotChat: true })
     await activeRun(store, chat.id, "run-bot")
     assert.equal((await call("run-bot", undefined, "search_sessions", {})).statusCode, 403)
@@ -212,7 +213,7 @@ describe("session lookup MCP", () => {
     assert.equal((await call("run-private", undefined, "search_sessions", {})).statusCode, 200)
     const denied = await call("run-private", undefined, "read_session", { sessionId: chat.id })
     assert.equal(JSON.parse(denied.result!.content[0].text).retryable, false)
-    await store.upsertBot({ ...bot, enabled: false })
+    await botStore(store).upsertBot({ ...bot, enabled: false })
     assert.equal((await call("run-private", undefined, "search_sessions", {})).statusCode, 403)
   })
 

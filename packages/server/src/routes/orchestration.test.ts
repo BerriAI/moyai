@@ -22,6 +22,8 @@ import { acpPeerToken, internalMcpAccess } from "../runtime/delegation-access.js
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { ATTACHED_FILE_CHUNK_BYTES, moyaiApiFailure } from "./orchestration.js"
+import { outcomeStore } from "../plugins/outcomes/store.js"
+import { botStore } from "../plugins/bots/store.js"
 
 function fixture(mode = "dev", endpoints: string[] = [], store?: Store) {
   return createServer({
@@ -524,7 +526,7 @@ describe("control plane orchestration MCP", () => {
     assert.equal(await store.getSession(childId), null)
 
     // list_bots returns enabled bots only
-    await store.upsertBot({
+    await botStore(store).upsertBot({
       id: "bot-enabled",
       name: "Reviewer",
       description: "Reviews code",
@@ -540,7 +542,7 @@ describe("control plane orchestration MCP", () => {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     })
-    await store.upsertBot({
+    await botStore(store).upsertBot({
       id: "bot-disabled",
       name: "Disabled",
       description: "Off",
@@ -2105,6 +2107,14 @@ describe("platform tools catalog and conversational automations", () => {
       id: created.automation.id, harnessId: "codex", modelId: "openai/gpt-test",
     })).result)
     assert.deepEqual([picked.automation.harnessId, picked.automation.modelId], ["codex", "openai/gpt-test"])
+    const effort = parseJson((await call("run-alice", undefined, "update_automation", {
+      id: created.automation.id, reasoningEffort: "high",
+    })).result)
+    assert.equal(effort.automation.reasoningEffort, "high")
+    const cleared = parseJson((await call("run-alice", undefined, "update_automation", {
+      id: created.automation.id, reasoningEffort: null,
+    })).result)
+    assert.equal(cleared.automation.reasoningEffort, null)
 
     // Background caller can list, but mutation tools are not registered.
     const listedBg = parseJson((await call("run-bg", undefined, "list_automations")).result)
@@ -2186,10 +2196,33 @@ describe("platform tools catalog and conversational automations", () => {
     const pick = { harnessId: "codex", modelId: "openai/gpt-test" }
     assert.deepEqual(await start("own", pick), ["codex", "openai/gpt-test", "codex", "openai/gpt-test"])
     assert.deepEqual(await start("default", { harnessId: "claude-code" }), ["claude-code", config.defaultModel, "claude-code", config.defaultModel])
-    const bot = await store.upsertBot(BotSchema.parse({
+    const bot = await botStore(store).upsertBot(BotSchema.parse({
       id: "bot-pair", name: "Pair", ownerId: "alice", harnessId: "claude-code", modelId: "bot-model", createdAt: now, updatedAt: now,
     }))
     assert.deepEqual(await start("with-bot", { ...pick, botId: bot.id }, bot), ["claude-code", "bot-model", "claude-code", "bot-model"])
+  })
+
+  it("starts an automation's run at its reasoning effort, the model default when unset, and the bot's when a bot runs it", async (t) => {
+    const { store, orchestrator, close } = await fixture()
+    t.after(close)
+    const now = new Date().toISOString()
+    const start = async (id: string, patch: object, bot?: Bot) => {
+      const automation = AutomationSchema.parse({
+        id, name: id, ownerId: "alice", triggerType: "cron", cronExpression: "0 9 * * *", prompt: "Go", createdAt: now, updatedAt: now, ...patch,
+      })
+      await store.upsertAutomation(automation)
+      const task = await orchestrator.startTask({ automation, bot, userId: "alice", prompt: "Go" })
+      assert.ok(task)
+      return [task.session.reasoningEffort, task.run.reasoningEffort ?? null]
+    }
+    const pick = { harnessId: "claude-code", modelId: "anthropic/claude-opus-5-5", reasoningEffort: "high" }
+    assert.deepEqual(await start("effort", pick), ["high", "high"])
+    assert.deepEqual(await start("default-effort", { modelId: pick.modelId }), [null, null])
+    assert.deepEqual(await start("workspace-model", { reasoningEffort: "low" }), ["low", "low"])
+    const bot = await botStore(store).upsertBot(BotSchema.parse({
+      id: "bot-effort", name: "Effort", ownerId: "alice", harnessId: "claude-code", modelId: "bot-model", createdAt: now, updatedAt: now,
+    }))
+    assert.deepEqual(await start("effort-bot", { ...pick, botId: bot.id }, bot), [null, null])
   })
 
   it("classifies moyai_api calls that throw before any HTTP response with a failed terminal", async (t) => {
@@ -2423,7 +2456,7 @@ describe("platform tools catalog and conversational automations", () => {
       ...setup.metric, id: "done", kind: "count",
     } })).ok, true)
     assert.equal(parseJson(await invoke("count_metric", { key: "worked", id: "done" })).counted, true)
-    t.mock.method(store, "updateOutcomeData", async () => { throw new Error("Storage unavailable") })
+    t.mock.method(outcomeStore(store), "updateOutcomeData", async () => { throw new Error("Storage unavailable") })
     const failed = await invoke("count_metric", { key: "example", id: "done" })
     assert.equal(failed.isError, true)
     assert.match(failed.content[0].text, /^Moyai tool error: orchestration\.operation_failed\n/)
@@ -2453,9 +2486,9 @@ describe("platform tools catalog and conversational automations", () => {
       state: "active" as const, automationId: null, cronExpression: "0 0 * * *", timezone: "UTC", createdAt: now, updatedAt: now,
     }
     const hiddenBot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Hidden bot", incognito: true } })).json().bot
-    await store.upsertOutcome(own)
-    await store.upsertOutcome({ ...own, id: "foreign-outcome", ownerId: "bob" })
-    await store.upsertOutcome({ ...own, id: "hidden-outcome", botId: hiddenBot.id })
+    await outcomeStore(store).upsertOutcome(own)
+    await outcomeStore(store).upsertOutcome({ ...own, id: "foreign-outcome", ownerId: "bob" })
+    await outcomeStore(store).upsertOutcome({ ...own, id: "hidden-outcome", botId: hiddenBot.id })
 
     for (const tool of ["outcome_state", "read_feed"]) {
       await t.test(tool, async () => {
@@ -2501,7 +2534,7 @@ describe("platform tools catalog and conversational automations", () => {
         assertCause(foreign, "orchestration.target_access_denied")
         assertCause(hidden, "orchestration.target_access_denied")
 
-        const lookup = t.mock.method(store, "getOutcome", async () => { throw new Error("Private lookup diagnostic") })
+        const lookup = t.mock.method(outcomeStore(store), "getOutcome", async () => { throw new Error("Private lookup diagnostic") })
         try {
           const failed = await read("missing-outcome")
           assert.equal(failed.result?.isError, true)
@@ -2527,8 +2560,8 @@ describe("platform tools catalog and conversational automations", () => {
       id: "alice-outcome", ownerId: "alice", botId: "example-bot", statement: "Follow up",
       state: "active" as const, automationId: null, cronExpression: "0 0 * * *", timezone: "UTC", createdAt: now, updatedAt: now,
     }
-    await store.upsertOutcome(outcome)
-    await store.upsertOutcome({ ...outcome, id: "bob-outcome", ownerId: "bob" })
+    await outcomeStore(store).upsertOutcome(outcome)
+    await outcomeStore(store).upsertOutcome({ ...outcome, id: "bob-outcome", ownerId: "bob" })
 
     const read = async (outcomeId?: string) => {
       const { result } = await call("run-feed", undefined, "read_feed", outcomeId ? { outcomeId } : {})
@@ -2541,12 +2574,12 @@ describe("platform tools catalog and conversational automations", () => {
       assert.equal(result.isError, true)
       assert.match(result.content[0].text, /^Moyai tool error: orchestration\.not_found_or_inaccessible\n/)
     }
-    store.listOutcomePosts = async () => { throw new Error("Private diagnostic") }
+    outcomeStore(store).listOutcomePosts = async () => { throw new Error("Private diagnostic") }
     const failed = await read(outcome.id)
     assert.equal(failed.isError, true)
     assert.match(failed.content[0].text, /^Moyai tool error: orchestration\.operation_failed\n/)
     assert.doesNotMatch(JSON.stringify(failed), /Private diagnostic/)
-    store.getOutcome = async () => { throw new Error("Private lookup diagnostic") }
+    outcomeStore(store).getOutcome = async () => { throw new Error("Private lookup diagnostic") }
     assert.match((await read(outcome.id)).content[0].text, /^Moyai tool error: orchestration\.operation_failed\n/)
   })
 
@@ -2568,7 +2601,7 @@ describe("platform tools catalog and conversational automations", () => {
     })).result)
     assert.equal(created.status, 201)
     assert.equal(created.body.bot.ownerId, "alice")
-    assert.equal((await store.getBot(created.body.bot.id))?.name, "stampbot")
+    assert.equal((await botStore(store).getBot(created.body.bot.id))?.name, "stampbot")
     const mine = parseJson((await call("run-alice", undefined, "moyai_api", { method: "GET", path: "/api/bots?scope=mine" })).result)
     assert.deepEqual(mine.body.bots.map((bot: { name: string }) => bot.name), ["stampbot"])
 
@@ -2780,11 +2813,11 @@ describe("platform tools catalog and conversational automations", () => {
     const { app, config, store, orchestrator, close } = await fixture("dev")
     t.after(close)
     const now = new Date().toISOString()
-    for (const id of ["lent", "other"]) await store.upsertBot(BotSchema.parse({ id, name: id, ownerId: "alex", createdAt: now, updatedAt: now }))
+    for (const id of ["lent", "other"]) await botStore(store).upsertBot(BotSchema.parse({ id, name: id, ownerId: "alex", createdAt: now, updatedAt: now }))
     const automation = AutomationSchema.parse({ id: "auto-lent", name: "Lent work", ownerId: "alex", botId: "lent", triggerType: "cron", cronExpression: "0 9 * * *", prompt: "work", createdAt: now, updatedAt: now })
     await store.upsertAutomation(automation)
     await store.upsertAutomation({ ...automation, id: "auto-private", name: "Private work", botId: null })
-    for (const botId of ["lent", "other"]) await store.upsertOutcome({ id: `outcome-${botId}`, botId, ownerId: "alex", statement: `About ${botId}`, state: "active", automationId: null, cronExpression: "0 0 * * *", timezone: "UTC", createdAt: now, updatedAt: now })
+    for (const botId of ["lent", "other"]) await outcomeStore(store).upsertOutcome({ id: `outcome-${botId}`, botId, ownerId: "alex", statement: `About ${botId}`, state: "active", automationId: null, cronExpression: "0 0 * * *", timezone: "UTC", createdAt: now, updatedAt: now })
     const base = await orchestrator.createSession({ userId: "alex", title: "Run", botId: "lent" })
     const session = await store.createSession({ ...base, id: "sess-lent-run", automationId: automation.id, taskKey: "op-run-lent" })
     await activeRun(store, session.id, "run-lent", "automation")
@@ -2806,7 +2839,7 @@ describe("platform tools catalog and conversational automations", () => {
     assert.match(delegated.content.at(-1)!.text, /cannot delegate to another bot/)
     assert.equal((await store.listSessions("alex")).some(item => item.botId === "other"), false)
     // Archiving the bot leaves the run going, with no more in sight than before.
-    await store.upsertBot({ ...(await store.getBot("lent"))!, enabled: false })
+    await botStore(store).upsertBot({ ...(await botStore(store).getBot("lent"))!, enabled: false })
     assert.deepEqual(await seen("run-lent"), { bots: [], automations: ["auto-lent"], outcomes: ["outcome-lent"], other: true })
   })
 

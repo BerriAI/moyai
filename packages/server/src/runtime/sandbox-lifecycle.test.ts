@@ -20,6 +20,7 @@ import { runnerBindKeys } from "./runner-bind.fixture.js"
 import { readSandboxPoolsConfig, SANDBOX_POOLS_CONFIG_KEY } from "./sandbox-pools.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import { LocalWarmSlots, type WarmSlot, type WarmSlots } from "./warm-slots.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const blueprint = DEFAULT_BLUEPRINTS[0]
 const idleActivity = { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null }
@@ -713,7 +714,7 @@ describe("sandbox registry", () => {
       },
     })
     const now = new Date().toISOString()
-    await store.upsertBot(BotSchema.parse({
+    await botStore(store).upsertBot(BotSchema.parse({
       id: "bot-1", name: "Deploy Bot", ownerId: "alice", blueprintId: "team-sandbox", createdAt: now, updatedAt: now,
     }))
 

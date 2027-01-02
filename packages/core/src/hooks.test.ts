@@ -201,6 +201,30 @@ test("an async error reporter that rejects leaves no unhandled rejection", async
   }
 });
 
+test("a caller's signal stops a running before hook: its own signal aborts and the chain is blocked", async () => {
+  const runner = new HookRunner<Payloads>();
+  const stop = new AbortController();
+  let told: unknown;
+  let laterRan = false;
+  runner.before("tool", (_payload, { signal }) => new Promise(() => {
+    signal.addEventListener("abort", () => { told = signal.reason; });
+    queueMicrotask(() => stop.abort(new Error("caller left")));
+  }), { name: "slow" });
+  runner.before("tool", () => { laterRan = true; });
+
+  const result = await runner.runBefore("tool", { name: "bash", args: [] }, stop.signal);
+
+  assert.equal(result.blocked, true);
+  assert.equal(result.blocked && result.hook, "slow");
+  assert.equal((told as Error).message, "caller left");
+  assert.equal(laterRan, false);
+  // A signal that is already aborted blocks without starting any hook.
+  let started = 0;
+  runner.before("tool", () => { started++; }, { order: -1 });
+  assert.equal((await runner.runBefore("tool", { name: "bash", args: [] }, stop.signal)).blocked, true);
+  assert.equal(started, 0);
+});
+
 test("bad registrations are rejected", () => {
   const { runner } = collect();
   assert.throws(() => runner.before("turn", () => {}, { timeoutMs: 0 }), RangeError);

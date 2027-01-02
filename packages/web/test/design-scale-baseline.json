@@ -1,0 +1,214 @@
+{
+  "src/brand.css": {
+    "space": 1,
+    "font-weight": 2
+  },
+  "src/components/analytics.css": {
+    "space": 46,
+    "radius": 5,
+    "font-size": 4,
+    "font-weight": 2,
+    "colour": 12,
+    "duration": 1
+  },
+  "src/components/artifact-library.css": {
+    "space": 3,
+    "radius": 1,
+    "font-size": 1
+  },
+  "src/components/artifact-panel.css": {
+    "space": 4,
+    "radius": 3,
+    "colour": 2,
+    "font-size": 1
+  },
+  "src/components/artifacts.css": {
+    "colour": 9,
+    "font-size": 1,
+    "radius": 1,
+    "space": 3
+  },
+  "src/components/attachment.css": {
+    "space": 10,
+    "font-size": 1,
+    "font-weight": 2,
+    "radius": 2
+  },
+  "src/components/automations.css": {
+    "space": 11
+  },
+  "src/components/bots.css": {
+    "radius": 4,
+    "space": 36,
+    "font-weight": 3,
+    "duration": 1,
+    "colour": 1,
+    "font-size": 2
+  },
+  "src/components/computer.css": {
+    "space": 5,
+    "font-weight": 1,
+    "colour": 1
+  },
+  "src/components/customizations.css": {
+    "space": 3,
+    "font-weight": 1
+  },
+  "src/components/details.css": {
+    "radius": 1,
+    "space": 5
+  },
+  "src/components/effort-select.css": {
+    "space": 2,
+    "colour": 6
+  },
+  "src/components/gateway-models.css": {
+    "colour": 3,
+    "font-weight": 2,
+    "radius": 2,
+    "space": 5,
+    "font-size": 4
+  },
+  "src/components/github-access.css": {
+    "font-weight": 3,
+    "space": 5
+  },
+  "src/components/harness-settings.css": {
+    "font-weight": 2,
+    "space": 5
+  },
+  "src/components/integrations.css": {
+    "radius": 2,
+    "space": 12,
+    "font-size": 5,
+    "font-weight": 2
+  },
+  "src/components/kanban.css": {
+    "duration": 11,
+    "space": 22,
+    "radius": 4,
+    "font-weight": 3,
+    "colour": 3,
+    "font-size": 9
+  },
+  "src/components/knowledge.css": {
+    "space": 16,
+    "font-weight": 12,
+    "font-size": 8,
+    "colour": 4
+  },
+  "src/components/management.css": {
+    "space": 25,
+    "font-size": 4,
+    "font-weight": 8,
+    "duration": 2,
+    "radius": 1
+  },
+  "src/components/markdown.css": {
+    "space": 3,
+    "font-weight": 1
+  },
+  "src/components/outcomes.css": {
+    "font-size": 16,
+    "space": 20,
+    "font-weight": 5,
+    "radius": 5,
+    "colour": 1
+  },
+  "src/components/pdf-preview.css": {
+    "space": 1,
+    "colour": 1
+  },
+  "src/components/pull-request.css": {
+    "space": 21,
+    "font-size": 1,
+    "colour": 2
+  },
+  "src/components/search-select.css": {
+    "font-weight": 2,
+    "space": 6
+  },
+  "src/components/session.css": {
+    "space": 57,
+    "radius": 11,
+    "font-weight": 13,
+    "font-size": 4,
+    "colour": 4,
+    "duration": 1
+  },
+  "src/components/settings.css": {
+    "space": 32,
+    "font-size": 11,
+    "font-weight": 18,
+    "colour": 1
+  },
+  "src/components/setup-picker.css": {
+    "font-weight": 4,
+    "space": 17
+  },
+  "src/components/share-audience.css": {
+    "space": 10,
+    "font-weight": 1,
+    "font-size": 1,
+    "radius": 1
+  },
+  "src/components/sidebar.css": {
+    "space": 30,
+    "radius": 4,
+    "font-weight": 6,
+    "font-size": 2,
+    "duration": 2,
+    "colour": 6
+  },
+  "src/components/sign-in.css": {
+    "font-size": 2,
+    "space": 2
+  },
+  "src/components/skills.css": {
+    "font-size": 3,
+    "font-weight": 2,
+    "space": 12,
+    "radius": 2,
+    "colour": 1
+  },
+  "src/components/speech.css": {
+    "space": 2,
+    "radius": 1,
+    "duration": 1
+  },
+  "src/components/sso.css": {
+    "radius": 2,
+    "space": 6,
+    "font-weight": 2
+  },
+  "src/components/talk-invite.css": {
+    "radius": 2,
+    "duration": 1,
+    "font-weight": 1,
+    "space": 2
+  },
+  "src/components/talk.css": {
+    "space": 1,
+    "colour": 3,
+    "duration": 5,
+    "font-weight": 1
+  },
+  "src/components/workspace.css": {
+    "duration": 1,
+    "space": 8,
+    "radius": 2
+  },
+  "src/mobile.css": {
+    "space": 37,
+    "font-size": 14,
+    "radius": 3,
+    "font-weight": 4,
+    "duration": 2
+  },
+  "src/style.css": {
+    "duration": 2,
+    "font-weight": 5,
+    "font-size": 2,
+    "space": 5
+  }
+}

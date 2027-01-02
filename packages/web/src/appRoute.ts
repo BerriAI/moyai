@@ -1,3 +1,4 @@
+import { settingsSection } from "./settingsSection"
 import type { BoardScope } from "./components/kanbanState"
 import { navTab } from "./navTab"
 
@@ -6,7 +7,9 @@ const settingsSections = [
   "security-privacy", "gateway", "harnesses", "session-execution", "notifications",
 ] as const
 
-export type SettingsSection = typeof settingsSections[number]
+export type BuiltInSettingsSection = typeof settingsSections[number]
+/** A built-in section, or one a plugin added to the `settings.section` slot. */
+export type SettingsSection = BuiltInSettingsSection | (string & {})
 const connectionProviders = ["github", "gitlab", "slack", "microsoft-teams", "onepassword"] as const
 export type ConnectionProvider = typeof connectionProviders[number]
 const peopleAccessTabs = ["users", "team-members", "teams", "roles", "sso"] as const
@@ -103,9 +106,17 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
   }
   const [, page, segment] = /^\/([^/]+)(?:\/([^/]+))?\/?$/.exec(pathname) ?? []
   switch (page) {
-    case "sessions": return { tab: page, sessionId: decodeSegment(segment)?.trim() || null }
+    case "sessions": {
+      const sessionId = decodeSegment(segment)?.trim() || null
+      // The API keeps the session list's event stream at this name. Read as a session, it would never finish loading.
+      return { tab: page, sessionId: sessionId === "stream" ? null : sessionId }
+    }
     case "settings": {
       const segmentValue = decodeSegment(segment)
+      // A section a plugin added owns its address, ahead of the former addresses below.
+      if (segmentValue && !settingsSections.some(value => value === segmentValue) && settingsSection.get(segmentValue)) {
+        return { tab: page, section: segmentValue }
+      }
       if (segmentValue === "knowledge") return { tab: "customizations", section: "knowledge", q }
       if (segmentValue === "automation-triggers") return defaultRoute("automations")
       if (isOnePasswordLocator(segmentValue) || (
@@ -191,7 +202,7 @@ export function appRouteUrl(
   switch (route.tab) {
     case "sessions": path = route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/"; break
     case "settings":
-      if (route.section !== "profile") path += "/" + route.section
+      if (route.section !== "profile") path += "/" + encodeURIComponent(route.section)
       if (route.section === "connections" && route.provider) {
         params.set("provider", route.provider)
         params.set("view", route.workspace || route.provider === "onepassword" ? "workspace" : "account")

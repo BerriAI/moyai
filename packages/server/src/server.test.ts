@@ -44,6 +44,7 @@ import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { registerStaticWeb } from "./static-web.js"
 import { getMoyaiMetrics, recordRunTiming } from "./telemetry.js"
+import { botStore } from "./plugins/bots/store.js"
 
 it("serves readiness without connecting the Temporal worker until the pool controller is ready", async t => {
   const config = loadConfig({
@@ -1936,7 +1937,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const { session: regular } = created.json()
     const now = new Date().toISOString()
     const bot = BotSchema.parse({ id: "review-bot", ownerId: regular.userId, name: "Reviewer", createdAt: now, updatedAt: now })
-    await server.store.upsertBot(bot)
+    await botStore(server.store).upsertBot(bot)
     const task = await server.orchestrator.startTask({ userId: regular.userId, bot, prompt: "Start work" })
     assert.ok(task)
     const { session, run } = task
@@ -2031,6 +2032,36 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(state.json().session.status, "idle")
     assert.deepEqual(state.json(), { ...detail.json(), events: [], runs: [queued] })
     t.diagnostic(`Session refresh: 808 events / ${Buffer.byteLength(detail.body)} bytes before; 0 events / ${Buffer.byteLength(state.body)} bytes after`)
+
+    // A reader opens on the latest events and pages back through the rest. Together they are the whole log.
+    const seqs = (body: { events: { seq: number }[] }) => body.events.map(event => event.seq)
+    const latest = await server.app.inject({ method: "GET", url: `${url}?tail=100` })
+    assert.equal(latest.statusCode, 200)
+    const metadata = ({ events: _events, eventsAfter: _eventsAfter, ...rest }: Record<string, unknown>) => rest
+    assert.deepEqual(metadata(latest.json()), metadata(detail.json()))
+    assert.equal(latest.json().eventsAfter, 708)
+    assert.deepEqual(seqs(latest.json()), seqs(detail.json()).slice(708))
+    const read = [...latest.json().events]
+    for (let after = latest.json().eventsAfter, pages = 0; after > 0; pages++) {
+      assert.ok(pages < 2, "two pages of 500 reach the first event")
+      const page = await server.app.inject({ method: "GET", url: `${url}/history?before=${after + 1}` })
+      assert.equal(page.statusCode, 200)
+      assert.equal(page.json().eventsAfter, Math.max(0, after - 500))
+      read.unshift(...page.json().events)
+      after = page.json().eventsAfter
+    }
+    assert.deepEqual(read, detail.json().events)
+    const small = await server.app.inject({ method: "GET", url: `${url}/history?before=10&limit=3` })
+    assert.deepEqual([seqs(small.json()), small.json().eventsAfter], [[7, 8, 9], 6])
+    assert.deepEqual((await server.app.inject({ method: "GET", url: `${url}/history?before=1` })).json(), { events: [], eventsAfter: 0 })
+    // A tail longer than the conversation is all of it, and metadata stays free of events.
+    const whole = await server.app.inject({ method: "GET", url: `${url}?tail=2000` })
+    assert.deepEqual([whole.json().events.length, whole.json().eventsAfter], [808, 0])
+    assert.deepEqual((await server.app.inject({ method: "GET", url: `${url}?metadataOnly=true&tail=100` })).json(), state.json())
+    for (const bad of ["?tail=0", "?tail=2001", "?tail=1.5", "?tail=-1", "/history", "/history?before=0", "/history?before=x", "/history?before=9&limit=0", "/history?before=9&limit=2001"]) {
+      assert.equal((await server.app.inject({ method: "GET", url: url + bad })).statusCode, 400, bad)
+    }
+    t.diagnostic(`Session open: ${Buffer.byteLength(detail.body)} bytes for every event; ${Buffer.byteLength(latest.body)} bytes for the latest 100`)
   })
 
   it("rejects invalid afterSeq and Last-Event-ID cursors before opening SSE", async t => {
@@ -3043,6 +3074,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
           assert.equal(image.sourceSession, undefined)
           const preview = await server.app.inject({ url: `/api/sessions/${id}/images/${image.name}` })
           assert.equal(preview.statusCode, 200)
+          assert.equal((await server.store.getSession(id))?.proof, `images/${image.name}`, "the linked session's sidebar row keeps the still")
           assert.deepEqual(preview.rawPayload, bytes)
           assert.deepEqual(copied.map(event => [event.runId, event.kind, event.payload.sourceRunId]),
             events.map(([sourceRunId, kind]) => [null, kind, sourceRunId]))
@@ -3218,6 +3250,30 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(handoff.match(/> Tool call: Run tests/g)?.length, runIds.size)
     assert.doesNotMatch(handoff, /tests\.Renamed/)
     assert.equal(handoff.split(segments[0]).length - 1, 2, "completed turns must not repeat deltas flushed before tool calls")
+  })
+
+  it("names the step a running session is on for its sidebar row", async t => {
+    const { server, runnerStreams, createSource, send } = await harnessSwitchFixture(t)
+    const id = await createSource("Inspect the repo")
+    const shown: unknown[] = []
+    const append = server.store.appendEvent.bind(server.store)
+    server.store.appendEvent = async (...args) => {
+      const event = await append(...args)
+      const activity = (await server.store.getSession(id))?.activity ?? null
+      if (activity !== shown.at(-1)) shown.push(activity)
+      return event
+    }
+    runnerStreams.set("Ship it", [
+      { type: "tool_call", callId: "a", name: "Run npm test -- --token secret", input: {}, details: { kind: "execute", command: "npm test -- --token secret" } },
+      { type: "tool_call", callId: "b", name: "Bash", input: {} },
+      { type: "tool_call", callId: "c", name: "mcp__images__generate_image", input: {} },
+      // Late output from the first command must not take the row back from the step that started after it.
+      { type: "tool_call", callId: "a", name: "Bash", input: {}, details: { kind: "execute", command: "npm test", output: "ok" } },
+      { type: "complete", text: "Shipped." },
+    ])
+    await send(id, "Ship it")
+    assert.deepEqual(shown, [null, "Run command", "Generate image"], "the row names each new step, never the command itself")
+    assert.equal((await server.store.getSession(id))?.activity, null, "a finished turn leaves no step for the next one")
   })
 
   it("reconstructs a legacy completion after redacting a secret split across deltas", async t => {
@@ -4412,6 +4468,186 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const afterDelete = await nextFrame()
     assert.deepEqual(afterDelete.sessions, [])
     await reader.cancel()
+  })
+
+  it("names the changed rows on a signal stream instead of sending the list again", async t => {
+    const server = await createServer({
+      config: loadConfig({
+        MOYAI_AUTH_MODE: "dev",
+        MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_TEMPORAL_ENABLED: "false",
+      }),
+    })
+    t.after(() => server.close())
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const first = await server.orchestrator.createSession({ userId: "user-dev", title: "First" })
+    const second = await server.orchestrator.createSession({ userId: "user-dev", title: "Second" })
+
+    const open = async (path: string) => {
+      const controller = new AbortController()
+      t.after(() => controller.abort())
+      const response = await fetch(`${address}${path}`, { signal: controller.signal })
+      assert.equal(response.status, 200)
+      const reader = response.body!.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ""
+      const nextFrame = async (): Promise<{ frame: { changed?: unknown; sessions?: unknown[] }; bytes: number }> => {
+        while (true) {
+          const split = buffer.indexOf("\n\n")
+          if (split !== -1) {
+            const block = buffer.slice(0, split)
+            buffer = buffer.slice(split + 2)
+            const dataLine = block.split("\n").find(line => line.startsWith("data: "))
+            if (dataLine) return { frame: JSON.parse(dataLine.slice(6)), bytes: block.length }
+            continue
+          }
+          const { value, done } = await reader.read()
+          if (done) throw new Error("SSE stream ended before frame arrived")
+          buffer += decoder.decode(value, { stream: true })
+        }
+      }
+      return { nextFrame, close: () => controller.abort() }
+    }
+
+    const signals = await open("/api/sessions/stream?signal=1")
+    const legacy = await open("/api/sessions/stream")
+    // A new connection knows nothing, so its first frame says to load the whole list.
+    assert.deepEqual((await signals.nextFrame()).frame, { changed: "all" })
+    const whole = await legacy.nextFrame()
+    assert.equal(whole.frame.sessions?.length, 2)
+
+    await server.store.updateSession(second.id, { title: "Second, renamed" })
+    const renamed = await signals.nextFrame()
+    assert.deepEqual(renamed.frame, { changed: [second.id] })
+    assert.ok(renamed.bytes < 100, `a one-row change cost ${renamed.bytes} bytes`)
+    // A client that did not ask for signals still gets the whole list in every frame.
+    assert.deepEqual((await legacy.nextFrame()).frame.sessions?.map(session => (session as { title: string }).title).sort(), ["First", "Second, renamed"])
+
+    // Rows that changed together are named together.
+    await Promise.all([server.store.updateSession(first.id, { title: "First, renamed" }), server.store.updateSession(second.id, { title: "Second again" })])
+    const named = new Set<string>()
+    while (named.size < 2) {
+      const { frame } = await signals.nextFrame()
+      assert.ok(Array.isArray(frame.changed))
+      for (const id of frame.changed as string[]) named.add(id)
+    }
+    assert.deepEqual([...named].sort(), [first.id, second.id].sort())
+
+    // A session that appears or goes away changes which rows exist, and so does a project.
+    // A client that can place rows itself is told which session is new or gone. Any other loads the whole list.
+    const placing = await open("/api/sessions/stream?signal=1&rows=1")
+    assert.deepEqual((await placing.nextFrame()).frame, { changed: "all" })
+    const third = await server.orchestrator.createSession({ userId: "user-dev", title: "Third" })
+    assert.deepEqual((await signals.nextFrame()).frame, { changed: "all" })
+    const appeared = await placing.nextFrame()
+    assert.deepEqual(appeared.frame, { changed: [], added: [third.id] })
+    assert.ok(appeared.bytes < 120, `a new session cost ${appeared.bytes} bytes`)
+    await server.orchestrator.deleteSession(third.id)
+    assert.deepEqual((await signals.nextFrame()).frame, { changed: "all" })
+    assert.deepEqual((await placing.nextFrame()).frame, { changed: [], removed: [third.id] })
+    await server.store.saveFolder("user-dev", "Project")
+    assert.deepEqual((await signals.nextFrame()).frame, { changed: "all" })
+    assert.deepEqual((await placing.nextFrame()).frame, { changed: "all" })
+
+    // A client that dropped its connection missed signals, so the new connection starts from the whole list.
+    signals.close()
+    await server.store.updateSession(first.id, { title: "Changed while away" })
+    const again = await open("/api/sessions/stream?signal=1")
+    assert.deepEqual((await again.nextFrame()).frame, { changed: "all" })
+    await server.store.updateSession(first.id, { title: "Changed after return" })
+    assert.deepEqual((await again.nextFrame()).frame, { changed: [first.id] })
+  })
+
+  it("answers GET /api/sessions with a 304 for an unchanged list and with named rows for ?ids", async t => {
+    const server = await createServer({
+      config: loadConfig({
+        MOYAI_AUTH_MODE: "dev",
+        MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_TEMPORAL_ENABLED: "false",
+      }),
+    })
+    t.after(() => server.close())
+    const first = await server.orchestrator.createSession({ userId: "user-dev", title: "First" })
+    const second = await server.orchestrator.createSession({ userId: "user-dev", title: "Second" })
+    await server.orchestrator.createSession({ userId: "other-user", title: "Private session" })
+
+    const whole = await server.app.inject({ method: "GET", url: "/api/sessions" })
+    assert.equal(whole.statusCode, 200)
+    assert.match(String(whole.headers["content-type"]), /application\/json/)
+    const etag = String(whole.headers.etag)
+    assert.match(etag, /^W\/".+"$/)
+    assert.deepEqual(whole.json().sessions.map((session: { id: string }) => session.id).sort(), [first.id, second.id].sort())
+    assert.deepEqual(whole.json().folders, [])
+
+    const unchanged = await server.app.inject({ method: "GET", url: "/api/sessions", headers: { "if-none-match": etag } })
+    assert.equal(unchanged.statusCode, 304)
+    assert.equal(unchanged.body, "")
+    assert.equal(unchanged.headers.etag, etag)
+
+    await server.store.updateSession(first.id, { title: "First, renamed" })
+    const changed = await server.app.inject({ method: "GET", url: "/api/sessions", headers: { "if-none-match": etag } })
+    assert.equal(changed.statusCode, 200)
+    assert.notEqual(changed.headers.etag, etag)
+    assert.ok(changed.json().sessions.some((session: { title: string }) => session.title === "First, renamed"))
+
+    const rows = await server.app.inject({ method: "GET", url: `/api/sessions?ids=${first.id},sess-missing` })
+    assert.equal(rows.statusCode, 200)
+    assert.equal(rows.json().partial, true)
+    assert.deepEqual(rows.json().sessions.map((session: { id: string; title: string; sandboxEndpoint: unknown }) => [session.id, session.title, session.sandboxEndpoint]),
+      [[first.id, "First, renamed", null]])
+    // A row is the same row the whole list carries.
+    assert.deepEqual(rows.json().sessions[0], changed.json().sessions.find((session: { id: string }) => session.id === first.id))
+    // Another person's session is not a row of this list, whatever the request names.
+    const theirs = (await server.store.listSessions("other-user"))[0]
+    assert.deepEqual((await server.app.inject({ method: "GET", url: `/api/sessions?ids=${theirs.id}` })).json().sessions, [])
+    // Only the named rows are read. The list can hold thousands, and a row is asked for with every change.
+    const reads = t.mock.method(server.store, "listSessions")
+    assert.equal((await server.app.inject({ method: "GET", url: `/api/sessions?ids=${second.id},${second.id}` })).json().sessions.length, 1)
+    assert.deepEqual(reads.mock.calls.map(call => call.arguments), [["user-dev", { sidebar: true, ids: [second.id] }]])
+  })
+
+  it("sends a heartbeat the page can see to stream clients that ask with ?ping=1", async t => {
+    const server = await createServer({
+      config: loadConfig({
+        MOYAI_AUTH_MODE: "dev",
+        MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_TEMPORAL_ENABLED: "false",
+      }),
+    })
+    t.after(() => server.close())
+    const session = await server.orchestrator.createSession({ userId: "user-dev", title: "Quiet" })
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    // The streams start their heartbeat timers when they open.
+    t.mock.timers.enable({ apis: ["setInterval"] })
+    const open = async (path: string) => {
+      const controller = new AbortController()
+      t.after(() => controller.abort())
+      const response = await fetch(`${address}${path}`, { signal: controller.signal })
+      assert.equal(response.status, 200)
+      const reader = response.body!.getReader()
+      const decoder = new TextDecoder()
+      let text = ""
+      return async (frame: string) => {
+        while (!text.includes(frame)) {
+          const { value, done } = await reader.read()
+          if (done) throw new Error(`Stream ended before ${JSON.stringify(frame)} arrived`)
+          text += decoder.decode(value, { stream: true })
+        }
+        return text
+      }
+    }
+    const streams = await Promise.all([
+      `/api/sessions/${session.id}/events?afterSeq=0&ping=1`, "/api/sessions/stream?signal=1&ping=1",
+      `/api/sessions/${session.id}/events?afterSeq=0`, "/api/sessions/stream",
+    ].map(open))
+    t.mock.timers.tick(15_000)
+    const [events, list, legacyEvents, legacyList] = await Promise.all([
+      streams[0]("event: ping\ndata: {}\n\n"), streams[1]("event: ping\ndata: {}\n\n"),
+      streams[2](": ping\n\n"), streams[3](": ping\n\n"),
+    ])
+    // A comment is enough for a client that did not ask, and all an older client can parse.
+    assert.doesNotMatch(events + list, /^: ping$/m)
+    assert.doesNotMatch(legacyEvents + legacyList, /event: ping/)
   })
 
   it("rejects unauthenticated GET /api/sessions/stream with 401", async t => {

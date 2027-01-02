@@ -9,18 +9,17 @@ import { ArtifactViewer } from "./Artifacts"
 import { ComputerPanel } from "./ComputerPanel"
 import { WorkspacePanel } from "./WorkspacePanel"
 import { DetailsLink, noDetailRows, SessionDetails, sessionDetailRows, SessionToggles } from "./SessionDetails"
-import { ArtifactPanel } from "./ArtifactPanel"
+import "./artifact-panel.css"
 import { tabFromHash, tabKey, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 import type { MessageFiles } from "../v2-api"
 import { useComposerUploads } from "./ComposerUploads"
-import { Transcript } from "./Transcript"
 import { SearchSelect } from "./SearchSelect"
 import { SetupPicker } from "./SetupPicker"
 import { SidePanelSplitter, useSidePanelWidth } from "./SidePanelSplitter"
 import { SessionStatus } from "./SessionStatus"
-import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
-import { PullRequestPanel } from "./PullRequestPanel"
+import { lastSentSeq, lastUserPrompt, unrecordedSends, withPendingSends, type SessionTimeline } from "./sessionTimeline"
+import "./pull-request.css"
 import { reviewablePullRequests } from "./pullRequestState"
 import { SessionMediaButton, SessionMediaPanel } from "./SessionMedia"
 import { sessionSidePanel, type SessionSidePanelProps } from "./sessionSidePanel"
@@ -53,6 +52,9 @@ import { IncognitoBadge, IncognitoControls, IncognitoIntro, type IncognitoMode }
 import { ComposerBots, ComposerMenu } from "./ComposerMenu"
 import { HomeActivity } from "./HomeActivity"
 import { usePhone } from "../phone"
+import { timing } from "../timing"
+import { loadMarkdown } from "./LazyMarkdown"
+import { lazyChunk } from "../lazyChunk"
 import { withLatestHandlers } from "../latestHandlers"
 
 type PromptInputComponent = typeof import("./PromptInput").default
@@ -74,7 +76,11 @@ export function preloadPromptInput() {
 
 /** The mention editor, with the plain box in its place while its chunk is on the way. It is not suspended: a Suspense
     retry ranks below the transitions that draw a long transcript's history, so the editor arrived only when they ended. */
-function MentionInput({ plain, ...props }: React.ComponentProps<PromptInputComponent> & { plain: React.ReactNode }) {
+function MentionInput({ plain, hold, ...props }: React.ComponentProps<PromptInputComponent> & {
+  plain: React.ReactNode
+  /** Keeps the plain box while it must not be taken away, as in the middle of an IME composition. */
+  hold: boolean
+}) {
   const [Input, setInput] = React.useState(() => promptInput)
   const [failure, setFailure] = React.useState<{ error: unknown }>()
   React.useEffect(() => {
@@ -85,8 +91,16 @@ function MentionInput({ plain, ...props }: React.ComponentProps<PromptInputCompo
   }, [Input])
   // The page's error boundary reloads once when a chunk of an older deploy is gone.
   if (failure) throw failure.error
-  return Input ? <Input {...props} /> : plain
+  return Input && !hold ? <Input {...props} /> : plain
 }
+
+// The transcript and the Markdown it draws. Home needs neither, so they load when a session is first chosen.
+const Transcript = lazyChunk(() => Promise.all([import("./Transcript"), loadMarkdown()]).then(([module]) => module.Transcript))
+export const loadTranscript = () => Transcript.load()
+export const preloadTranscriptWhenIdle = () => Transcript.preloadWhenIdle()
+// These panels draw Markdown too and open on request.
+const ArtifactPanel = lazyChunk(() => import("./ArtifactPanel").then(module => module.ArtifactPanel))
+const PullRequestPanel = lazyChunk(() => import("./PullRequestPanel").then(module => module.PullRequestPanel))
 
 /** The form being written in. A phone composer rests on one line until it is tapped, and again after a tap elsewhere.
     Focus alone can't decide: iOS moves it away as soon as a button in the composer is tapped. */
@@ -170,7 +184,8 @@ interface SessionViewProps {
   onChangeModel: (id: string) => void | Promise<void>
   selectedEffort?: ReasoningEffort | null
   onChangeEffort?: (effort: ReasoningEffort | null) => void | Promise<void>
-  onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
+  /** Resolves once the server has taken the message, with the run it started or steered for it if it named one. */
+  onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void | { runId?: string }>
   /** Starts a suggested next step as its own session, set up like this one, without leaving it. */
   onQueueSession?: (prompt: string, from: Session) => Promise<void>
   hasRuns: boolean
@@ -181,16 +196,18 @@ interface SessionViewProps {
   onDecideApproval: (approvalId: string, approved: boolean, always?: boolean) => Promise<void>
   onGoalChange?: (goal: Session["goal"]) => void
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
+  /** Everything loaded of this session's conversation is on screen. */
+  onTranscriptDrawn?: (sessionId: string) => void
 }
 
 // An open file or preview stays mounted while the panel is closed, so its frame keeps its state.
 function FilesPanel({ session, timeline, open, expanded, onExpand, files }: SessionSidePanelProps) {
   return <>
     {files.active && <div className="artifact-panel-slot" hidden={!open}>
-      <ArtifactPanel session={session} tabs={files.tabs} publications={files.publications} active={files.active}
+      <React.Suspense fallback={null}><ArtifactPanel session={session} tabs={files.tabs} publications={files.publications} active={files.active}
         expanded={expanded} onSelect={files.onSelectTab} onAdd={files.onAddTab} onRemove={files.onRemoveTab}
         resumeDisabled={files.resumeDisabled} onExpand={() => onExpand(!expanded)} onClose={files.onClose}
-        onResume={files.onResume} />
+        onResume={files.onResume} /></React.Suspense>
     </div>}
     {open && !files.active && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
       timeline={timeline} expanded={expanded} onExpand={onExpand}
@@ -207,9 +224,9 @@ sessionSidePanel.register({
   id: "pullRequest",
   available: state => state.pullRequests.length > 0,
   Panel: ({ session, timeline, expanded, onExpand, onClose, pullRequests, pullRequest, onSelectPullRequest }) =>
-    <PullRequestPanel key={`pull-request-${session.id}`} sessionId={session.id}
+    <React.Suspense fallback={null}><PullRequestPanel key={`pull-request-${session.id}`} sessionId={session.id}
       pullRequests={pullRequests} selected={pullRequest} onSelect={onSelectPullRequest} completedTurn={timeline.completedTurn}
-      expanded={expanded} onExpand={onExpand} onClose={onClose} />,
+      expanded={expanded} onExpand={onExpand} onClose={onClose} /></React.Suspense>,
 })
 sessionSidePanel.register({
   id: "media",
@@ -274,8 +291,11 @@ export function SessionView({
   onDecideApproval,
   onGoalChange,
   onSendNow,
+  onTranscriptDrawn,
   composerDraft,
 }: SessionViewProps) {
+  // A session waits for its transcript's code, so nothing below looks for a message before the conversation is drawn.
+  if (session) Transcript.suspend()
   const { search } = useLocation()
   const botChat = useBotChatView(session, Boolean(queued || (session && ["running", "allocating"].includes(session.status))), mentionsEnabled)
   const approvalTarget = useApprovalTarget(session?.id, approvals, initialApprovalId)
@@ -304,8 +324,12 @@ export function SessionView({
   // Pausing can release the sandbox. Keep saved media, PRs and recorded edits reachable.
   const loadingMedia = Boolean(!shared && session?.sandboxId && !computer.state && (!session.botId || session.botPersonalTools))
   const hasSessionItems = loadingMedia || Boolean(computer.state?.media?.length || session?.pullRequests?.length)
+  // The slot can change after this view is drawn: a plugin's panel is added when the server's list arrives, and
+  // removed when an admin takes its approval back. Following the slot draws the view again each time.
+  const sidePanels = React.useSyncExternalStore(sessionSidePanel.subscribe, sessionSidePanel.list)
   // The open panel comes from the session.sidePanel slot. Shared layout reads openPanel; these name the built-in ones the header toggles.
-  const panelAvailable = Boolean(panel && sessionSidePanel.get(panel)?.available({ canShowFiles, hasSessionItems, pullRequests }))
+  const panelState = { canShowFiles, hasSessionItems, pullRequests }
+  const panelAvailable = Boolean(panel && sidePanels.find(({ id }) => id === panel)?.available(panelState))
   const openPanel = !computer.open && panelAvailable ? panel : null
   const filesOpen = openPanel === "files"
   const mediaOpen = openPanel === "media"
@@ -346,7 +370,7 @@ export function SessionView({
     !session?.isBotChat && (window.matchMedia?.("(min-width: 1180px)").matches ?? true))
   const phone = usePhone()
   const [composing, setComposing] = useComposing()
-  const { message: draft, submitting, error: sendError } = React.useSyncExternalStore(composerDraft.subscribe, composerDraft.get)
+  const { message: draft, submitting, error: sendError, sends } = React.useSyncExternalStore(composerDraft.subscribe, composerDraft.get)
   const prompt = draft.text
   // A failed send is kept with its draft. Other errors describe an action in this view and leave with it.
   const [actionError, setActionError] = React.useState("")
@@ -360,28 +384,39 @@ export function SessionView({
   const editor = React.useRef<PromptEditor>(null)
   const promptRef = React.useRef<HTMLTextAreaElement>(null)
   const focusOnMount = React.useRef(Boolean(session?.isBotChat && !phone && !approvalTarget.active && !returningFromSlack(search)))
-  const focusComposer = React.useCallback((input: Pick<PromptEditor, "focus"> | null) => {
+  const focusComposer = React.useCallback((input: { focus(): void } | null) => {
     if (!input || !focusOnMount.current) return
     focusOnMount.current = false
     input.focus()
   }, [])
   // The plain box is written in while the mention editor loads. When the editor takes its place, whoever was typing
-  // carries on in it. Both refs change in that one commit, so the claim is dropped right after it: a box that only
-  // left the screen while focused, because its page was hidden, must not move focus to an editor that arrives later.
-  const typing = React.useRef(false)
+  // carries on in it, at the caret or selection the box held. Both refs change in that one commit, so the claim is
+  // dropped right after it: a box that only left the screen while focused, because its page was hidden, must not
+  // move focus to an editor that arrives later.
+  const typing = React.useRef<{ anchor: number; focus: number }>(undefined)
+  // A composition in the plain box would be cut short if the editor took its place, so the editor waits for its end.
+  const [composingText, setComposingText] = React.useState(false)
   const setEditor = React.useCallback((input: PromptEditor | null) => {
     editor.current = input
-    if (input && typing.current) input.focus()
+    if (input && typing.current) input.focus(typing.current)
     else if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
   }, [approvalTarget.active, botChat.view, focusComposer])
   const setPrompt = React.useCallback((input: HTMLTextAreaElement | null) => {
     if (!input && promptRef.current && promptRef.current === document.activeElement) {
-      typing.current = true
-      queueMicrotask(() => { typing.current = false })
+      const { selectionStart: start, selectionEnd: end, selectionDirection } = promptRef.current
+      typing.current = selectionDirection === "backward" ? { anchor: end, focus: start } : { anchor: start, focus: end }
+      queueMicrotask(() => { typing.current = undefined })
     }
     promptRef.current = input
     if (botChat.view !== "settings" && !approvalTarget.active) focusComposer(input)
   }, [approvalTarget.active, botChat.view, focusComposer])
+  // A message shows in the conversation from the tap on Send. It gives way to the recorded one when that arrives.
+  const conversation = React.useMemo(() => session?.id ? withPendingSends(timeline, session.id, sends) : timeline,
+    [timeline, session?.id, sends])
+  React.useEffect(() => {
+    // Once the server has named a message's run and the recorded message is here, there is nothing left to show for it.
+    if (unrecordedSends(timeline, sends) !== sends) composerDraft.update(held => ({ sends: unrecordedSends(timeline, held.sends) }))
+  }, [timeline, sends, composerDraft])
   // The transcript echoes sent messages with a delay, so remember the newest one locally too.
   const sent = React.useRef<{ sessionId?: string; text: string }>(null)
   const lastSent = (sent.current && sent.current.sessionId === session?.id ? sent.current.text : undefined)
@@ -493,17 +528,32 @@ export function SessionView({
     composerDraft.update(() => ({ submitting: true }))
     setSubmissionError("")
     setRefusal(null)
+    let undo: (() => void) | undefined
+    const began = timing.submitting()
     try {
       if (local && uploads.hasFiles) throw new Error("Remove attachments before sending a command.")
       const batch = uploads.hasFiles ? await uploads.prepare() : undefined
       if (uploads.hasFiles && !batch) return
-      await onSubmitPrompt(trimmed, mentions, batch)
+      // A message to a session of one's own shows in the conversation and leaves the composer on the tap, without
+      // waiting for the server. A command is not a message, Home has no conversation to show it in, and a teammate's
+      // session answers through Slack without naming a run to know the message by.
+      const key = session && !local && !shared ? crypto.randomUUID() : undefined
+      if (key) {
+        undo = composerDraft.send({ key, text: trimmed, mentions, at: new Date().toISOString(), after: lastSentSeq(timeline) }, prompt)
+        // The composer is empty from here, so Up recalls this message and not the one before it.
+        sent.current = { sessionId: session?.id, text: trimmed }
+      }
+      const result = await onSubmitPrompt(trimmed, mentions, batch)
       sent.current = { sessionId: session?.id, text: trimmed }
-      composerDraft.sent(prompt)
+      if (key) composerDraft.settle(key, result?.runId)
+      else composerDraft.sent(prompt)
     } catch (error) {
+      // The words and files go back in the composer.
+      undo?.()
       const message = error instanceof Error ? error.message : "Could not send your message. Please try again."
       composerDraft.update(() => ({ error: message }))
     } finally {
+      timing.submitted(began)
       composerDraft.update(() => ({ submitting: false }))
     }
   }
@@ -555,6 +605,14 @@ export function SessionView({
     <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session || mentionsEnabled ? 1 : 4}
       disabled={awaitingSkill}
       onChange={e => composerDraft.setMessage({ text: e.target.value, mentions: [] })}
+      onCompositionStart={() => setComposingText(true)}
+      onCompositionEnd={e => {
+        // Some browsers report the composed words only after this, which would be after the box is gone. A
+        // composition that changed nothing leaves the draft, and any mentions in it, as they are.
+        const text = e.currentTarget.value
+        if (text !== composerDraft.get().message.text) composerDraft.setMessage({ text, mentions: [] })
+        setComposingText(false)
+      }}
       onKeyDown={e => {
         if (e.nativeEvent.isComposing) return
         if (e.key === "Enter" && !e.shiftKey) {
@@ -568,7 +626,7 @@ export function SessionView({
       }} />
   )
   const input = mentionsEnabled
-    ? <MentionInput plain={plain} ref={setEditor} botId={session?.botId ?? undefined} value={draft} placement={session ? "top" : "bottom"} onChange={composerDraft.setMessage} onSend={() => void submit()}
+    ? <MentionInput plain={plain} hold={composingText} ref={setEditor} botId={session?.botId ?? undefined} value={draft} placement={session ? "top" : "bottom"} onChange={composerDraft.setMessage} onSend={() => void submit()}
         pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} />
     : plain
 
@@ -597,7 +655,7 @@ export function SessionView({
           ? <span key={step} className="next-step" data-started><span>{step}</span><em>Started as a new session</em></span>
           : <span key={step} className="next-step">
             <button type="button" title="Send in this session" disabled={busy || !acceptsSubmission(step, flags)}
-              onClick={() => void perform(() => onSubmitPrompt(step, []))}>{step}</button>
+              onClick={() => void perform(async () => { await onSubmitPrompt(step, []) })}>{step}</button>
             {/* A new session would not ask before tools or run as this bot, so those sessions only send here. */}
             {session.permissionMode !== "ask" && !session.botId && !session.isBotChat &&
               <button type="button" aria-label={`Start "${step}" as a new session`} title="Start as a new session" disabled={busy || submitting}
@@ -671,7 +729,7 @@ export function SessionView({
       {!incognito && talkInvite}
       <div className="home-content" data-talking={talk?.on || undefined}>
         {talk?.on ? <TalkStage talk={talk} size="large" /> : incognito ? <IncognitoIntro mode={incognito} /> : <h1>What are we building?</h1>}
-        {phone && !incognito && <HomeActivity sessions={sessions} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
+        {phone && !incognito && <HomeActivity sessions={sessions} slack={slack} onOpen={onSelectSession} onOpenMenu={group => onOpenMenu?.(group)} />}
         <div className="home-prompt">{composer}</div>
         <div>
           <div className="session-access">
@@ -690,7 +748,11 @@ export function SessionView({
   const viewerOpen = Boolean(artifact && !panelOpen)
   const media = computer.state?.media ?? []
   const otherPullRequests = (session.pullRequests?.length ?? 0) - pullRequests.length
-  const detailRows = rows ?? (phone && (latest || pullRequests.length || media.length || otherPullRequests) ? noDetailRows : null)
+  // Third-party panels the slot holds beyond the built-in ones. Each is opened from a row in the details card.
+  const extraPanels = sidePanels.flatMap(({ id, title, available }) =>
+    title && available(panelState) ? [{ id, title, onOpen: () => selectPanel(id) }] : [])
+  // A session with nothing else to show still needs the card when a plugin has a panel to open.
+  const detailRows = rows ?? (extraPanels.length || (phone && (latest || pullRequests.length || media.length || otherPullRequests)) ? noDetailRows : null)
   const showDetails = Boolean(detailRows && detailsOpen && !panelOpen && !artifact && botChat.view !== "settings")
   // Work the bot started runs in its own session, so say here when one is waiting for an approval.
   const awaiting = session.isBotChat && !shared ? botSessions(session.botId ?? undefined, sessions).filter(item => item.status === "waiting_approval") : []
@@ -782,12 +844,12 @@ export function SessionView({
       <div className={`workspace${showDetails ? " details-open" : ""}${computer.expanded && computer.open ? " computer-expanded" : ""}${openPanel && panelExpanded ? " files-expanded" : ""}${filesOpen && active ? " artifact-split" : ""}`}
         data-split={split} style={sideWidth === null ? undefined : { "--side-width": `${sideWidth}%` } as React.CSSProperties}>
         {split && <SidePanelSplitter width={sideWidth} onResize={setSideWidth} />}
-        <div className="chat" {...(shared ? {} : uploads.dropZone)}>
+        <div className="chat" data-talking={talk?.on || undefined} {...(shared ? {} : uploads.dropZone)}>
           {approvalTarget.handled && <div className="bot-approval-notice management-muted">
             <span role="status">This approval was already handled.</span>
             <Button variant="ghost" size="sm" onClick={approvalTarget.dismiss}>Dismiss</Button>
           </div>}
-          {session.isBotChat && !timeline.items.length && !running && !approvals.length && !compactionStartedAt
+          {session.isBotChat && !conversation.items.length && !running && !approvals.length && !compactionStartedAt
             ? <div className="bot-chat-welcome">
                 {botChat.bot && <BotAvatar bot={botChat.bot} />}
                 <h2>{botChat.owner ? `What should ${botChat.bot!.name} do?` : `Ask ${botChat.bot?.name ?? "this bot"}`}</h2>
@@ -797,13 +859,14 @@ export function SessionView({
                     onClick={() => { composerDraft.setMessage({ text: example.message, mentions: [] }); (editor.current ?? promptRef.current)?.focus() }}>{example.summary}</button>)}</div>}
                 </> : botChat.bot?.description && <p>{botChat.bot.description}</p>}
               </div>
-            : <Conversation key={session.id} session={session} sessions={sessions} timeline={timeline} approvals={approvals}
+            : <Conversation key={session.id} session={session} sessions={sessions} timeline={conversation} approvals={approvals}
                 harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
                 onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow}
                 onOpenTab={selectTab} openArtifact={artifact}
-                onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} bot={botChat.bot} yoloAllowed={yoloAllowed} />}
+                onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} bot={botChat.bot} yoloAllowed={yoloAllowed}
+                onDrawn={onTranscriptDrawn && (() => onTranscriptDrawn(session.id))} />}
           <div className="composer-wrap">
             {backlogDraft && <section className="backlog-draft" aria-label="Saved draft">
               <div className="backlog-draft-header">
@@ -826,6 +889,7 @@ export function SessionView({
         {phone && showDetails && <button type="button" className="details-shade" aria-label="Close session details" onClick={toggleDetails} />}
         {detailRows && <React.Activity mode={showDetails ? "visible" : "hidden"}>
           <SessionDetails session={session} rows={detailRows}
+            panels={extraPanels}
             links={phone && (latest || pullRequests.length > 0 || media.length > 0 || otherPullRequests > 0) && <>
               {latest && <DetailsLink icon={<FileText size={16} aria-hidden />} label="Artifacts" value={timeline.artifacts.length}
                 onClick={() => { selectPanel(null); setArtifact(latest[0]) }} />}
@@ -841,7 +905,7 @@ export function SessionView({
             onOpenPullRequest={shared ? undefined : openPullRequest} />
         </React.Activity>}
         {computer.open && <ComputerPanel key={`${session.id}:${session.writerEpoch}`} computer={computer} session={session} />}
-        {sessionSidePanel.list().map(({ id, keepMounted, Panel }) => (openPanel === id || keepMounted) &&
+        {sidePanels.map(({ id, keepMounted, Panel }) => (openPanel === id || keepMounted) &&
           <Panel key={id} session={session} timeline={timeline} open={openPanel === id}
             expanded={panelExpanded} onExpand={setPanelExpanded} onClose={() => selectPanel(null)}
             files={{
@@ -858,7 +922,7 @@ export function SessionView({
                   setActiveTab(next && tabKey(next))
                 }
               },
-              onResume: tab => void perform(() => onSubmitPrompt(`Restart the application for the existing preview named ${JSON.stringify(tab.name)}. Use publish_preview with the same name once it is running.`)),
+              onResume: tab => void perform(async () => { await onSubmitPrompt(`Restart the application for the existing preview named ${JSON.stringify(tab.name)}. Use publish_preview with the same name once it is running.`) }),
               onClose: closeFiles,
             }}
             pullRequests={pullRequests} pullRequest={pullRequest} onSelectPullRequest={setPullRequest}

@@ -13,14 +13,16 @@ import { TaskNotice, taskDuration } from "./TaskNotice"
 import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
 import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
-import { hasOtherSpeakers, stoppedReplies, transcriptRows, type HeadingRow, type TranscriptRow, type WorkRow } from "./transcriptRows"
+import { firstKeptRow, hasOtherSpeakers, stoppedReplies, transcriptRows, type HeadingRow, type TranscriptRow, type WorkRow } from "./transcriptRows"
 import { BotAvatar } from "./BotAvatar"
 import { ErrorNotice } from "./ManagementUI"
-import mark from "../assets/moyai-mark.png"
+import mark from "../assets/moyai-mark-184.png"
 import { Button } from "@/components/ui/button"
 import { linkedArtifact, tabHref, workspaceTab, type ArtifactTab } from "./artifactTabs"
 import { InlineArtifact, type ArtifactCache } from "./Artifacts"
 import { eventSlot, registerEvent, type EventSlot, type TranscriptView } from "./transcriptEvent"
+import { EARLIER_ROWS, LATEST_ROWS, nextStep } from "./historySteps"
+import { useTranscriptTiming } from "../timing"
 
 function CopyResponse({ text }: { text: string }) {
   const [result, setResult] = React.useState<"copied" | "error">()
@@ -137,17 +139,80 @@ function TurnWork({ row, draw }: { row: WorkRow; draw: React.ComponentProps<type
   </Disclosure>
 }
 
+/** How a row tells the conversation it changed height after it was drawn, and by how much. */
+type KeepPlace = (row: Element, grew: number) => void
+const Place = React.createContext<React.RefObject<KeepPlace> | undefined>(undefined)
+
+/** A shared video fetches nothing until it is within a screen of the view. One far up in history would
+ * otherwise start downloading as soon as it is drawn, alongside the conversation being opened. */
+function SharedVideo({ url, label, onError }: { url: string; label: string; onError: () => void }) {
+  const place = React.useContext(Place)
+  const video = React.useRef<HTMLVideoElement>(null)
+  const [near, setNear] = React.useState(false)
+  // How tall the video is drawn while its own size is not known yet. Unset once that size has been accounted for.
+  const drawn = React.useRef<number>(undefined)
+  React.useEffect(() => {
+    const node = video.current
+    if (near || !node) return
+    const load = () => {
+      drawn.current = node.getBoundingClientRect().height
+      setNear(true)
+    }
+    if (typeof IntersectionObserver === "undefined") return load()
+    const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) load() },
+      { root: node.closest(".transcript"), rootMargin: "100% 0px" })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [near])
+  // The video takes its real height once its size arrives, and the conversation has to hear of it once.
+  React.useEffect(() => {
+    const node = video.current
+    if (!near || !node || drawn.current === undefined || typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(() => {
+      const height = node.getBoundingClientRect().height
+      // Hidden along with the conversation: the change is accounted for when it is drawn again.
+      if (!height) return
+      if (node.readyState < node.HAVE_METADATA) { drawn.current = height; return }
+      // Drawn while hidden, its earlier height is not known. The conversation still hears that it changed.
+      if (height !== drawn.current) place?.current(node, drawn.current ? height - drawn.current : 0)
+      drawn.current = undefined
+      observer.disconnect()
+    })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [near, place])
+  return <video ref={video} src={url} controls preload={near ? "metadata" : "none"} playsInline aria-label={label} onError={onError} />
+}
+
 // An image or video the agent showed in chat: a relay-generated image, or a file shared with send_file.
 function SharedMedia({ url, kind, filename, text, label = filename }: {
   url: string; kind: "image" | "video"; filename: string; text?: string; label?: string
 }) {
+  const place = React.useContext(Place)
   const [failed, setFailed] = React.useState(false)
-  if (failed) return <span className="management-muted">{kind === "video" ? "Video" : "Image"} unavailable</span>
-  return <figure className="generated-image">
+  const shown = React.useRef<HTMLElement>(null)
+  const notice = React.useRef<HTMLSpanElement>(null)
+  // How tall it was drawn when it failed. The short notice that takes its place changes the page by the difference.
+  const was = React.useRef<number>(undefined)
+  const fail = () => {
+    was.current = shown.current?.getBoundingClientRect().height
+    setFailed(true)
+  }
+  React.useLayoutEffect(() => {
+    const node = notice.current, before = was.current
+    if (!node || before === undefined) return
+    // Told once: coming back to a conversation that was left for another page runs this again.
+    was.current = undefined
+    const height = node.getBoundingClientRect().height
+    // Failing while the conversation is hidden leaves nothing to measure.
+    if (before && height) place?.current(node, height - before)
+  }, [failed, place])
+  if (failed) return <span ref={notice} className="management-muted">{kind === "video" ? "Video" : "Image"} unavailable</span>
+  return <figure ref={shown} className="generated-image">
     {kind === "video"
-      ? <video src={url} controls preload="metadata" playsInline aria-label={label} onError={() => setFailed(true)} />
+      ? <SharedVideo url={url} label={label} onError={fail} />
       : <ImagePreview src={url} name={filename}>
-        <img src={url} alt={label} loading="lazy" onError={() => setFailed(true)} />
+        <img src={url} alt={label} loading="lazy" onError={fail} />
       </ImagePreview>}
     {text && <figcaption>{text}</figcaption>}
     <a href={url} download={filename} className="copy-response"><Download size={15} />Download</a>
@@ -247,6 +312,22 @@ event("user", message("user_message"), ({ row: { event, event: { payload }, text
 })
 event("slack", (item): item is MessageRow => message("user_message")(item) && Boolean(item.event.payload.slack),
   ({ row: { event: { payload } }, view: { session } }) => <SlackMessage sessionId={session.id} message={payload.slack as SlackMessageView} />)
+// What was said in a voice call, read back as the messages it was: the person's words and the voice's replies.
+event("spoken", message("talk_turn"), ({ row: { event, text }, view: { session, media } }) => {
+  // The call was the session owner's, so someone it is shared with sees their name on it, as on a typed message.
+  const author = session.sharedBy
+  if (event.payload.role === "user") return <article className={author ? "message shared-message" : "message user-message"} aria-label={`${author ?? "You"}, spoken`} tabIndex={0}>
+    {author && <strong>{author}</strong>}
+    <MessageText text={text} mentions={undefined} />
+    <MessageTime at={event.createdAt} />
+  </article>
+  // The voice is not the coding agent, and is named so its words are not taken for the agent's answer.
+  return <article className="message assistant-message" aria-label="Moyai voice">
+    <small>Moyai voice</small>
+    <ResponseText sessionId={session.id} media={media} text={text} finished streaming={false} />
+    <div className="response-actions"><CopyResponse text={text} /><MessageTime at={event.createdAt} /></div>
+  </article>
+})
 event("task", message("task_started", "task_result"), ({ row: { event, taskStartedAt }, view: { sessions, onSelectSession } }) => {
   const taskId = String(event.payload.taskId)
   return <TaskNotice event={event} startedAt={taskStartedAt}
@@ -259,9 +340,19 @@ function rowKey(item: TranscriptRow) {
   return item.kind === "heading" || item.kind === "byline" || item.kind === "work" || item.kind === "activity" ? `${item.kind}-${item.id}` : item.id
 }
 
-/** The rows a conversation draws first, enough to fill a screen, and how many earlier ones each later step adds. */
-const LATEST_ROWS = 3
-const EARLIER_ROWS = 6
+/**
+ * Runs `read` just before React changes the page, while it still shows what the reader sees. No hook runs then.
+ * Only a draw in which one of `when` changed counts: reading the page's sizes makes the browser lay it out, and a
+ * draw that changes nothing in the conversation should not pay for that.
+ */
+class BeforeDraw extends React.Component<{ read: () => void; when: unknown[] }> {
+  getSnapshotBeforeUpdate(before: { when: unknown[] }) {
+    if (before.when.some((value, index) => value !== this.props.when[index])) this.props.read()
+    return null
+  }
+  componentDidUpdate() {}
+  render() { return null }
+}
 
 interface TranscriptProps {
   session: Session
@@ -283,10 +374,12 @@ interface TranscriptProps {
   openArtifact?: string
   onOpenArtifact: (id: string) => void
   bot?: Bot
+  /** Everything loaded so far is on screen. Earlier history is only read after that. */
+  onDrawn?: () => void
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, yoloAllowed = true }: TranscriptProps) {
-  const { items, lastUserMessageId } = timeline
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, onDrawn, yoloAllowed = true }: TranscriptProps) {
+  const { items, lastUserMessageId, latestSeq } = timeline
   const shared = Boolean(session.sharedBy) || hasOtherSpeakers(items)
   // Other people in the chat already get names of their own.
   const headings = session.isBotChat === true && !shared
@@ -296,23 +389,50 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // Opening a long conversation draws its latest rows at once, since those are the ones on screen.
   // The history above them follows in steps that yield to touches and typing.
   const [skipped, setSkipped] = React.useState(() => Math.max(0, rows.length - LATEST_ROWS))
+  const step = React.useRef({ rows: LATEST_ROWS, began: 0 })
   React.useEffect(() => {
-    if (skipped) React.startTransition(() => setSkipped(count => Math.max(0, count - EARLIER_ROWS)))
+    if (skipped) React.startTransition(() => setSkipped(count => Math.max(0, count - step.current.rows)))
   }, [skipped])
+  useTranscriptTiming(session.id, rows.length, skipped, lastUserMessageId, shared)
   let start = skipped ? Math.min(skipped, Math.max(0, rows.length - LATEST_ROWS)) : 0
+  // History can also arrive while the conversation is open, as a Slack thread does once it is read. Whatever then
+  // lands above the rows already drawn is held back from this draw and joins the steps, so a long thread never
+  // arrives as one block.
+  const before = React.useRef<{ rows: number; shown: TranscriptRow[] }>({ rows: rows.length, shown: [] })
+  let held = false
+  if (rows.length > before.current.rows) {
+    const kept = firstKeptRow(before.current.shown, rows, rowKey)
+    const above = kept < 0 ? Math.max(0, rows.length - LATEST_ROWS) : kept
+    // Even one row is held back: a step is what keeps the place of a reader who scrolled up.
+    held = above > start
+    if (held) start = above
+  }
   // Pages next to each other share one grid, so the drawn part never starts inside such a run: a grid that
   // gained earlier pages would be drawn anew.
   while (start > 0 && rows[start].kind === "page" && rows[start - 1].kind === "page") start--
   const shown = start ? rows.slice(start) : rows
+  React.useLayoutEffect(() => {
+    before.current = { rows: rows.length, shown }
+    if (held) setSkipped(start)
+  })
+  // Reading earlier history competes with drawing what is already here, so it is asked for only once that is done.
+  // What counts is where this draw started: rows held back can still all be drawn, when a run of pages reaches the top.
+  const drawnAll = React.useRef(onDrawn)
+  React.useLayoutEffect(() => { drawnAll.current = onDrawn })
+  React.useEffect(() => {
+    if (!start) drawnAll.current?.()
+  }, [start, rows])
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
   const follow = React.useRef(true)
   const previousUserMessageId = React.useRef<string | undefined>(undefined)
+  const shownThrough = React.useRef(0)
   const [showJump, setShowJump] = React.useState(false)
   const pending = approvals.filter(a => a.status === "pending")
   const [artifactCache] = React.useState<ArtifactCache>(() => new Map())
   // A published page can land while its tool is still running. Keep that activity live.
-  const last = items.filter(item => item.kind !== "page").at(-1)
+  // So can something said in a voice call, which is no part of the agent's turn.
+  const last = items.filter(item => item.kind !== "page" && !(item.kind === "message" && item.event.kind === "talk_turn")).at(-1)
   const live = running && !pending.length
   const active = selectLiveActivity(last, live, queued, compactionStartedAt)
   const streaming = last?.kind === "message" && last.event.kind === "assistant_delta"
@@ -344,9 +464,20 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // Held by this render's rows, so a turn that draws its steps later still files them with the view they were drawn from.
   const keptRows = drawn.current.rows
 
+  // Where the view last rested on the latest message. A page that grows under it leaves it short of the end
+  // without the reader having moved, so they count as having scrolled up only once the view is above this.
+  const landed = React.useRef(Infinity)
+  // Where the view was last put or found, and how tall it was. Anything else means the reader has scrolled since,
+  // or the room for the conversation changed, even if the browser has not said so yet.
+  const seen = React.useRef({ top: 0, height: 0 })
   function jump() {
     const node = viewport.current
-    if (node) node.scrollTop = node.scrollHeight
+    if (node) {
+      node.scrollTop = node.scrollHeight
+      // A hidden conversation has no height, and so nowhere to rest.
+      landed.current = node.clientHeight ? node.scrollTop : Infinity
+      seen.current = { top: node.scrollTop, height: node.clientHeight }
+    }
     follow.current = true
     setShowJump(false)
   }
@@ -356,26 +487,98 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // it moved on screen is how far the view has to follow.
   const body = React.useRef<HTMLDivElement>(null)
   const place = React.useRef<{ row: Element; top: number }>(undefined)
+  React.useLayoutEffect(() => { step.current.began = performance.now() }, [skipped])
   // Measured from the conversation's own box. The page around it can move it without drawing it again, as a notice
   // closing above it does, and that must not be taken for history arriving.
   const offset = (row: Element) => row.getBoundingClientRect().top - (viewport.current?.getBoundingClientRect().top ?? 0)
+  const loading = React.useRef(false)
   const mark = () => {
-    const row = skipped ? body.current?.firstElementChild : undefined
+    const row = loading.current ? body.current?.firstElementChild : undefined
     place.current = row ? { row, top: offset(row) } : undefined
+  }
+  // The browser reports a scroll some time after it happened, and a step of history, a streamed word or a picture
+  // loading can come in between. So the view is also looked at just before it is acted on: a reader who has moved
+  // is no longer following and is held where they are now, and a view that only lost room to the composer stays on
+  // the latest message. It returns whether the reader scrolled. Moves the transcript made itself do not count.
+  function moved(node: HTMLDivElement) {
+    const { top, height } = seen.current
+    // A hidden conversation has no height, and reads as resting at the end wherever the reader left it.
+    if (!node.clientHeight || node.scrollTop === top && node.clientHeight === height) return false
+    // Losing or gaining room never moves the view up short of the end, and moves it down by no more than the room
+    // itself. Anything else is the reader, even a small move up while the keyboard opens.
+    if (follow.current && node.scrollTop >= top - 1 && node.scrollTop - top <= Math.abs(node.clientHeight - height)) {
+      jump()
+      return false
+    }
+    seen.current = { top: node.scrollTop, height: node.clientHeight }
+    mark()
+    // The view rests where it is while it is at the end, or was resting and has not moved up. Moving up is
+    // leaving, even by a little: a reply that keeps growing would otherwise pull a slow drag back before it
+    // got clear, and again each time the finger wobbled. Dense screens lose a pixel or two to rounding.
+    const atEnd = node.scrollHeight - node.scrollTop - node.clientHeight <= 2
+    landed.current = atEnd || node.scrollTop >= landed.current - 1 ? node.scrollTop : Infinity
+    follow.current = landed.current !== Infinity
+    return true
   }
   React.useLayoutEffect(() => {
     const node = viewport.current
     const held = place.current
-    if (node && held?.row.isConnected && !follow.current) node.scrollTop += offset(held.row) - held.top
+    if (node && held?.row.isConnected && !follow.current) {
+      node.scrollTop += offset(held.row) - held.top
+      seen.current = { top: node.scrollTop, height: node.clientHeight }
+    }
   }, [skipped])
 
   React.useLayoutEffect(() => {
-    const sent = lastUserMessageId && lastUserMessageId !== previousUserMessageId.current
+    const changed = lastUserMessageId && lastUserMessageId !== previousUserMessageId.current
+    // Earlier history can hold the reader's last message when the part loaded first had none. Only a message
+    // newer than everything shown before was just sent.
+    const sent = changed && items.some(item => item.kind === "message" && item.event.id === lastUserMessageId && item.event.seq > shownThrough.current)
     previousUserMessageId.current = lastUserMessageId
+    shownThrough.current = latestSeq
     if (follow.current || sent) jump()
-  }, [items, lastUserMessageId, approvals, running, skipped])
+  }, [items, lastUserMessageId, latestSeq, approvals, running, skipped])
 
-  React.useLayoutEffect(mark)
+  // The place is marked once and kept while history arrives. Marking it again after every step would add each
+  // step's rounding to the last, and the line being read would creep.
+  React.useLayoutEffect(() => {
+    loading.current = skipped > 0
+    if (!skipped || !place.current?.row.isConnected) mark()
+  })
+  // By now the step's rows are laid out: keeping the view in place just read where they ended up.
+  React.useLayoutEffect(() => {
+    step.current.rows = nextStep(step.current.rows, performance.now() - step.current.began)
+  }, [skipped])
+
+  // The composer growing or the keyboard opening takes room from the conversation without any scroll.
+  React.useEffect(() => {
+    const node = viewport.current
+    if (!node || typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(() => {
+      moved(node)
+      setShowJump(!follow.current)
+    })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+
+  // A row that changes height after it is drawn, such as a video whose size has just arrived, would push the latest
+  // message out of view, or move what a reader further up is reading where the browser does not hold their place.
+  const keepPlace = React.useRef<KeepPlace>(() => {})
+  React.useLayoutEffect(() => {
+    keepPlace.current = (row, grew) => {
+      const node = viewport.current
+      // A hidden conversation has no height to measure against.
+      if (!node?.clientHeight) return
+      if (follow.current) return jump()
+      const held = getComputedStyle(node).overflowAnchor === "auto"
+      // Only a row that ended above the view pushes what is being read. One that reaches into it is being looked at.
+      const box = row.getBoundingClientRect()
+      if (!held && box.top + box.height - grew <= node.getBoundingClientRect().top) node.scrollTop += grew
+      // Whoever moved the view, the first row drawn moved with it, and history arriving above is measured from where it sits.
+      mark()
+    }
+  })
 
   // Modified clicks keep the browser's own behavior, such as opening a new tab.
   function followArtifact(event: React.MouseEvent<HTMLElement>) {
@@ -411,15 +614,21 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   return <div className="transcript-wrap">
     <div className="transcript" role="region" aria-label="Conversation" tabIndex={0} ref={viewport}
       onScroll={event => {
-        const node = event.currentTarget
-        mark()
-        follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
+        moved(event.currentTarget)
         setShowJump(!follow.current)
       }}>
       <div ref={body} className={shared ? "transcript-body shared-transcript" : headings ? "transcript-body bot-transcript" : "transcript-body"} onClick={followArtifact} onLoadCapture={event => {
-        if (follow.current && event.target instanceof HTMLImageElement) jump()
+        if (!(event.target instanceof HTMLImageElement) || !viewport.current) return
+        // A picture can finish loading between a scroll and the browser reporting it.
+        moved(viewport.current)
+        if (follow.current) jump()
+      }} onLoadedMetadataCapture={() => {
+        // A video on screen takes its real height now, and following it at once keeps the latest message in view.
+        // A hidden conversation has no height to follow, and is put right when it is drawn again.
+        if (follow.current && viewport.current?.clientHeight) jump()
       }}>
-        {shown.map(renderRow)}
+        <BeforeDraw read={() => { if (viewport.current) moved(viewport.current) }} when={[items, lastUserMessageId, approvals, running, skipped]} />
+        <Place value={keepPlace}>{shown.map(renderRow)}</Place>
         {waiting && shared && last?.kind === "message" && last.event.kind === "user_message" && <MoyaiByline />}
         {waiting &&
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />

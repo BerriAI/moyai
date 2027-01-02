@@ -1,6 +1,8 @@
 import React from "react"
 import { DropdownMenu, Tabs } from "radix-ui"
-import { BarChart3, Bell, Blocks, Check, Cpu, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { MenuTrigger } from "./MenuTrigger"
+import { PageBehind } from "./PageBehind"
+import { BarChart3, Check, Minus, MoreHorizontal, Plus, ShieldCheck, Tag, Users, UsersRound } from "lucide-react"
 import { BASELINE_PERMISSIONS, GRANTABLE_PERMISSIONS, PERMISSIONS, PERMISSION_GROUPS, isBuiltInRole, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type Permission, type RoleView, type SessionProfiles, type SsoSettingsView, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
@@ -27,11 +29,13 @@ import { SpeechSettings } from "./SpeechSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { resolveSettingsSection, type PeopleAccessTab, type SettingsSection } from "../appRoute"
+import { SettingsSectionView, settingsGroups } from "../builtInSettingsSections"
 import { currentAppearance, setAppearance, subscribeAppearance, type Appearance } from "../appearance"
 import { archiveAfterDays, setArchiveAfterDays, subscribeArchiveAfter, type ArchiveAfterDays } from "../archivePreference"
 import { desktop } from "../desktop"
 import { NotificationSettings } from "./NotificationSettings"
 import { lazyChunk } from "../lazyChunk"
+import { SpeedReport } from "./SpeedReport"
 import "./settings.css"
 
 // The Administration sections are most of the Settings code and members never open them, so each is its own
@@ -49,6 +53,10 @@ const sectionPages: Partial<Record<SettingsSection, SectionChunk>> = {
 // Every section with code of its own. The last two draw the rest of their page without it.
 const sectionChunks: Partial<Record<SettingsSection, SectionChunk>> = {
   ...sectionPages, gateway: GatewayModelsCard, "security-privacy": WorkloadIdentitySettings,
+}
+// A plugin may name its section anything, so a name such as "constructor" must not find an inherited property.
+function ownChunk(chunks: Partial<Record<SettingsSection, SectionChunk>>, id: SettingsSection): SectionChunk | undefined {
+  return Object.hasOwn(chunks, id) ? chunks[id] : undefined
 }
 const sectionLoading = <p role="status">Loading settings…</p>
 
@@ -78,8 +86,6 @@ function canAuthorizeRole(roleId: string, roles: RoleView[] | undefined, held: r
   if (!role) return isAdmin || roleId === "member"
   return role.permissions.every(permission => held.includes(permission))
 }
-type SettingsNavItem = [SettingsSection, string, LucideIcon]
-
 export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onModelsChange, onOpenSession, onSpeechChange }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
@@ -117,29 +123,10 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   const passwordAccounts = account?.mode === "accounts" || account?.mode === "litellm"
   // Role managers reach the Users tab to assign roles; every other user action needs users.manage.
   const canSeeUsers = canDo("users.manage") || canDo("roles.manage")
-  const workspace: SettingsNavItem[] = [
-    ["usage", "Usage", BarChart3], ["connections", "Connections", Plug],
-  ]
-  if (directory) workspace.unshift(["people-and-access", "People & access", UsersRound])
-  // Surfaces without a grantable permission (organization instructions, session execution,
-  // telemetry, PostHog) stay Admin-only, matching the server's fail-closed admin routes.
-  const administration: SettingsNavItem[] = [
-    ...(admin ? [["session-execution", "Session execution", Cpu] as SettingsNavItem] : []),
-    ...(canDo("harnesses.manage") || canDo("defaults.manage") ? [["harnesses", "Harnesses", Blocks] as SettingsNavItem] : []),
-    ...(canDo("gateway.manage") ? [["gateway", "AI Gateway", Server] as SettingsNavItem] : []),
-    ...(admin || canDo("cloud.manage") ? [["security-privacy", "Security & privacy", Shield] as SettingsNavItem] : []),
-  ]
-  const groups: Array<{ label: string; items: SettingsNavItem[] }> = [
-    { label: "Personal", items: [
-      ["profile", "Profile", UserRound], ["session-preferences", "Session preferences", SlidersHorizontal], ["personal-credentials", "Personal credentials", KeyRound],
-    ] },
-    ...(desktop ? [{ label: "Desktop App", items: [["notifications", "Notifications", Bell] as SettingsNavItem] }] : []),
-    { label: "Workspace", items: workspace },
-    ...(administration.length ? [{ label: "Administration", items: administration }] : []),
-  ]
+  const groups = settingsGroups({ admin, can: canDo, directory, desktop: Boolean(desktop) })
   const items = groups.flatMap(group => group.items)
-  const active = resolveSettingsSection(section, items.map(([id]) => id))
-  const activeLabel = items.find(([id]) => id === active)?.[1]
+  const active = resolveSettingsSection(section, items.map(({ id }) => id))
+  const activeLabel = items.find(({ id }) => id === active)?.label
   const peopleTabs: Array<{ id: PeopleAccessTab; label: string }> = []
   if (canSeeUsers) peopleTabs.push({ id: "users", label: "Users" })
   peopleTabs.push({ id: "team-members", label: "Team members" })
@@ -164,13 +151,13 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   // already showing, and then draws once. It is the section this account may open, so nobody waits for code they
   // cannot use. Switching sections later never waits here: that section shows its own loading line in the frame.
   const [opened] = React.useState(active)
-  const openedPage = active === opened ? sectionPages[active] : undefined
+  const openedPage = active === opened ? ownChunk(sectionPages, active) : undefined
   openedPage?.suspend()
   // Once Settings is open the next tap is likely another section, so the ones this account can open are
   // fetched while the page is idle.
-  const ahead = items.map(([id]) => id).filter(id => sectionChunks[id]).join(" ")
+  const ahead = items.map(({ id }) => id).filter(id => ownChunk(sectionChunks, id)).join(" ")
   React.useEffect(() => {
-    const cancels = ahead.split(" ").map(id => sectionChunks[id as SettingsSection]?.preloadWhenIdle())
+    const cancels = ahead.split(" ").map(id => ownChunk(sectionChunks, id)?.preloadWhenIdle())
     return () => cancels.forEach(cancel => cancel?.())
   }, [ahead])
   React.useLayoutEffect(() => {
@@ -181,7 +168,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
     <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} header={<h2>Settings</h2>}>
       {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>
         <h3>{group.label}</h3>
-        {group.items.map(([id, label, Icon]) => <button key={id} className="sidebar-link" type="button" aria-current={active === id ? "page" : undefined} onClick={() => {
+        {group.items.map(({ id, label, icon: Icon }) => <button key={id} className="sidebar-link" type="button" aria-current={active === id ? "page" : undefined} onClick={() => {
           if (id === "people-and-access") setUsersRoleFilter("")
           if (id !== "people-and-access" || active !== id) onSelectSection(id)
         }}>
@@ -193,11 +180,11 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
       <label>
         <span>Settings</span>
         <Select aria-label="Settings section" value={active} onChange={event => {
-          const selected = items.find(([id]) => id === event.currentTarget.value)
-          if (selected && selected[0] !== active) onSelectSection(selected[0])
+          const selected = items.find(({ id }) => id === event.currentTarget.value)
+          if (selected && selected.id !== active) onSelectSection(selected.id)
         }}>
           {groups.map(group => <optgroup key={group.label} label={group.label}>
-            {group.items.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            {group.items.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
           </optgroup>)}
         </Select>
       </label>
@@ -207,29 +194,33 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
         <header className="settings-location">
           Settings <span aria-hidden="true">/</span> <span aria-current="page">{activeLabel}</span>
         </header>
-        {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
-        {active === "profile" && <AppearanceSettings />}
-        {active === "profile" && account && <PersonalResponsePreferences key={"preferences:" + account.id} account={account} onAccountChange={onAccountChange} />}
-        {active === "personal-credentials" && <>
+        <SettingsSectionView id={active} views={{
+        profile: () => <>
+          <ProfileSettings account={account} onAccountChange={onAccountChange} />
+          <AppearanceSettings />
+          <SpeedReport />
+          {account && <PersonalResponsePreferences key={"preferences:" + account.id} account={account} onAccountChange={onAccountChange} />}
+        </>,
+        "personal-credentials": () => <>
           <PanelHeader title="Personal credentials" description="Only you can use these credentials in Moyai." />
           <PersonalSecrets />
           {account?.personalGateway && <PersonalGateway key={account.id} accountId={account.id} />}
-        </>}
-        {active === "session-preferences" && <div className="settings-section">
+        </>,
+        "session-preferences": () => <div className="settings-section">
           <PanelHeader title="Session preferences" />
           {account && <PersonalSessionDefaults key={account.id} account={account} onAccountChange={onAccountChange}
             harnesses={harnesses} defaults={defaults} defaultLoading={defaultLoading} defaultError={defaultError}
             models={models} modelLoadFailed={modelLoadFailed} profiles={profiles} profileError={profileError} />}
           <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
             onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />
-        </div>}
-        {active === "notifications" && <NotificationSettings />}
-        {active === "usage" && (
+        </div>,
+        notifications: () => <NotificationSettings />,
+        usage: () => (
           <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
-            <UsageAnalyticsPanel onOpenSession={onOpenSession} gatewayUsageUrl={account?.usageUrl} />
+            <UsageAnalyticsPanel onOpenSession={onOpenSession} gatewayUsageUrl={account?.usageUrl} accountId={account?.id} />
           </React.Suspense>
-        )}
-        {active === "people-and-access" && <Tabs.Root className="settings-section" value={selectedPeopleTab} activationMode="manual"
+        ),
+        "people-and-access": () => <Tabs.Root className="settings-section" value={selectedPeopleTab} activationMode="manual"
           onValueChange={value => {
             const tab = peopleTabs.find(({ id }) => id === value)
             if (tab) onSelectSection("people-and-access", tab.id)
@@ -251,8 +242,8 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
             {tab === "roles" && <RolesSettings canManage={canDo("roles.manage")} canSeeUsers={canSeeUsers} held={held}
               onOpenUsersForRole={openUsersForRole} onPermissionsChanged={refreshSignedInAccount} />}
           </Tabs.Content>)}
-        </Tabs.Root>}
-        {active === "gateway" && canDo("gateway.manage") && <>
+        </Tabs.Root>,
+        gateway: () => canDo("gateway.manage") && <>
           {account?.mode === "accounts"
             ? <GatewaySettings onSave={settings => { setGatewaySaves(saves => saves + 1); onGatewayChange(settings) }} signedInWithSso={account.signIn === "sso"} onModelsChange={onModelsChange} />
             : <section className="settings-section">
@@ -264,23 +255,24 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
                 <A2AGatewayCard />
               </section>}
           <SpeechSettings revision={gatewaySaves} onSaved={onSpeechChange} />
-        </>}
-        {active === "harnesses" && <React.Suspense fallback={sectionLoading}>
+        </>,
+        harnesses: () => <React.Suspense fallback={sectionLoading}>
           <HarnessSettings directory={directory && canDo("harnesses.manage")} onChanged={onCatalogChange}
             defaults={<>
               {canDo("defaults.manage") && <SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />}
               {admin && <OrganizationInstructions />}
             </>} />
-        </React.Suspense>}
-        {active === "session-execution" && admin && <React.Suspense fallback={sectionLoading}><SessionExecutionSettings /></React.Suspense>}
-        {active === "connections" && connections}
-        {active === "security-privacy" && <>
+        </React.Suspense>,
+        "session-execution": () => admin && <React.Suspense fallback={sectionLoading}><SessionExecutionSettings /></React.Suspense>,
+        connections: () => connections,
+        "security-privacy": () => <>
           <PanelHeader title="Security & privacy" description="Manage your organization’s cloud access and privacy settings." />
           {canDo("cloud.manage") && <React.Suspense fallback={sectionLoading}><WorkloadIdentitySettings /></React.Suspense>}
           {admin && directory && <TelemetrySettings />}
           {admin && <McpCallbackSettings />}
           {admin && <PostHogSettings />}
-        </>}
+        </>,
+        }} />
       </div>
     </div>
   </div>
@@ -498,7 +490,7 @@ function RolesSettings({ canManage, canSeeUsers, held, onOpenUsersForRole, onPer
               <span className="settings-role-head">
                 <span className="settings-role-name">{role.name}</span>
                 {canManage && <DropdownMenu.Root>
-                  <DropdownMenu.Trigger asChild><Button variant="ghost" size="icon" aria-label={`Actions for ${role.name}`}><MoreHorizontal size={14} /></Button></DropdownMenu.Trigger>
+                  <MenuTrigger asChild><Button variant="ghost" size="icon" aria-label={`Actions for ${role.name}`}><MoreHorizontal size={14} /></Button></MenuTrigger>
                   <DropdownMenu.Portal>
                     <DropdownMenu.Content className="menu settings-menu" align="end" sideOffset={4}>
                       {!role.builtIn && <DropdownMenu.Item className="settings-menu-item" onSelect={() => setDialog({ kind: "edit", role })}>Edit role</DropdownMenu.Item>}
@@ -507,6 +499,7 @@ function RolesSettings({ canManage, canSeeUsers, held, onOpenUsersForRole, onPer
                         <DropdownMenu.Separator className="settings-menu-separator" />
                         <DropdownMenu.Item className="settings-menu-item settings-menu-danger" onSelect={() => setDialog({ kind: "remove", role })}>Remove role</DropdownMenu.Item>
                       </>}
+                      <PageBehind scrim />
                     </DropdownMenu.Content>
                   </DropdownMenu.Portal>
                 </DropdownMenu.Root>}
@@ -746,7 +739,7 @@ function UsersSettings({ currentUserId, passwordAccounts, canManageUsers, canMan
           <td className="settings-muted-cell">{user.disabled ? <span className="settings-tag settings-tag-danger">Disabled</span> : lastActive(user)}</td>
           <td className="settings-actions-cell">
             {canManageUsers && manageable && <DropdownMenu.Root>
-              <DropdownMenu.Trigger asChild><Button variant="ghost" size="icon" aria-label={`Actions for ${user.name}`}><MoreHorizontal size={16} /></Button></DropdownMenu.Trigger>
+              <MenuTrigger asChild><Button variant="ghost" size="icon" aria-label={`Actions for ${user.name}`}><MoreHorizontal size={16} /></Button></MenuTrigger>
               <DropdownMenu.Portal>
                 <DropdownMenu.Content className="menu settings-menu" align="end" sideOffset={4}>
                   <DropdownMenu.Item className="settings-menu-item" onSelect={() => setDialog({ kind: "edit", user })}>Edit details</DropdownMenu.Item>
@@ -755,6 +748,7 @@ function UsersSettings({ currentUserId, passwordAccounts, canManageUsers, canMan
                   </DropdownMenu.Item>
                   <DropdownMenu.Separator className="settings-menu-separator" />
                   <DropdownMenu.Item className="settings-menu-item settings-menu-danger" onSelect={() => setDialog({ kind: "remove", user })}>Remove user</DropdownMenu.Item>
+                  <PageBehind scrim />
                 </DropdownMenu.Content>
               </DropdownMenu.Portal>
             </DropdownMenu.Root>}

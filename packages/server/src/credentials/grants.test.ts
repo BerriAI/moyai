@@ -11,6 +11,7 @@ import { internalMcpAccess, internalMcpGrant } from "../runtime/delegation-acces
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { CredentialBroker } from "./broker.js"
 import { activeCredentialGrant, delegatedAutomationCreator, githubPrincipal, inheritedTaskScope, revokedDelegatedAutomation, runPrincipal } from "./grants.js"
+import { botStore } from "../plugins/bots/store.js"
 
 const grantFor = (run: { id: string; sessionId: string }) => ({
   runId: run.id, sessionId: run.sessionId, userId: "alice", writerEpoch: 1, sandboxId: "sandbox", expires: Date.now() + 60_000,
@@ -107,7 +108,7 @@ test("the delegated automation grant stays off bot, task and automation sessions
 test("a bot's own schedule may use its owner's GitHub, and nothing else of theirs", async () => {
   const { store, automation } = await fixture()
   const now = new Date().toISOString()
-  const bot = await store.upsertBot(BotSchema.parse({ id: "bot-1", name: "Mobile", ownerId: "alice", createdAt: now, updatedAt: now }))
+  const bot = await botStore(store).upsertBot(BotSchema.parse({ id: "bot-1", name: "Mobile", ownerId: "alice", createdAt: now, updatedAt: now }))
   await store.upsertAutomation({ ...automation, botId: bot.id })
   const start = async (id: string, ownerSchedule: boolean) => {
     await store.createSession(SessionSchema.parse({
@@ -126,11 +127,11 @@ test("a bot's own schedule may use its owner's GitHub, and nothing else of their
   assert.equal(await runPrincipal(store, scheduled), null, "Slack, secrets and other tools stay withheld")
   // Strangers can write a webhook's text, even if the automation is a schedule by now.
   assert.equal(await githubPrincipal(store, await start("webhook", false)), null)
-  await store.upsertBot({ ...bot, githubIdentity: "app" })
+  await botStore(store).upsertBot({ ...bot, githubIdentity: "app" })
   assert.equal(await githubPrincipal(store, scheduled), null, "a bot set to the GitHub App never uses the owner's account")
-  await store.upsertBot({ ...bot, enabled: false })
+  await botStore(store).upsertBot({ ...bot, enabled: false })
   assert.equal(await githubPrincipal(store, scheduled), null)
-  await store.upsertBot(bot)
+  await botStore(store).upsertBot(bot)
   await store.upsertAutomation({ ...automation, botId: bot.id, ownerId: "mallory" })
   assert.equal(await githubPrincipal(store, scheduled), null, "rechecked on every use")
 })

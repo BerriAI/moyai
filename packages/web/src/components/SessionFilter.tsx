@@ -1,5 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
+import { MenuTrigger } from "./MenuTrigger"
+import { PageBehind } from "./PageBehind"
 import { Check, ChevronRight, Folder, ListFilter, Monitor, Slack, Users } from "lucide-react"
 import { Initials } from "../brand"
 import type { SessionFolder } from "@moyai/shared"
@@ -36,10 +38,10 @@ export function SessionFilterMenu({ filter, options, teamName, onChange }: {
   const setBy = (by: string) => onChange({ ...filter, by: by as SessionFilter["by"] })
   const teamChoice = filter.by === "team" ? "Everyone" : filter.by.startsWith("user:") ? label.split(" · ")[0] : ""
   return <DropdownMenu.Root>
-    <DropdownMenu.Trigger className="session-filter" data-active={label ? "" : undefined} title="Filter sessions"
+    <MenuTrigger className="session-filter" data-active={label ? "" : undefined} title="Filter sessions"
       aria-label={label ? `Filter sessions, showing ${label}` : "Filter sessions"}>
       <ListFilter size={14} aria-hidden />
-    </DropdownMenu.Trigger>
+    </MenuTrigger>
     <DropdownMenu.Portal>
       <DropdownMenu.Content className="menu filter-menu" align="end" sideOffset={4} collisionPadding={8}>
         {options.shared && <>
@@ -84,6 +86,7 @@ export function SessionFilterMenu({ filter, options, teamName, onChange }: {
             <Choice value="none">No project</Choice>
           </DropdownMenu.RadioGroup>
         </>}
+        <PageBehind scrim />
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
   </DropdownMenu.Root>

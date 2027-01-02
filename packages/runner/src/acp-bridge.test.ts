@@ -65,8 +65,25 @@ let geminiAuthenticated = false
 let claudeGateway
 let openCodeRejected = false
 let openCodeMisses = Number(process.env.ACP_TEST_OPENCODE_MISSES ?? 0)
+const postMcp = (url, method, ms) => fetch(url, {
+  method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: {} }), signal: AbortSignal.timeout(ms),
+}).then(async response => { await response.text(); return response.status }, error => error.name)
 createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params, result } = JSON.parse(line)
+  // Measured on OpenCode 2.6.6: it holds session/new, session/resume and session/load until every
+  // MCP server passed over ACP has connected, 30 s for one that never answers. It connects the
+  // servers in its own config in the background and takes a prompt without waiting for them.
+  if (basename(process.argv[1]) === "opencode" && ["session/new", "session/resume", "session/load"].includes(method)) {
+    await Promise.all((params.mcpServers ?? []).filter(server => server.type === "http").map(server => postMcp(server.url, "initialize", 30_000)))
+    const configured = process.env.ACP_TEST_OPENCODE_MCP === "1" ? JSON.parse(process.env.OPENCODE_CONFIG_CONTENT).mcp?.servers ?? {} : {}
+    for (const [name, server] of Object.entries(configured)) {
+      void postMcp(server.url, "initialize", 30_000)
+        .then(() => fetch(server.url, { headers: { accept: "text/event-stream" }, signal: AbortSignal.timeout(30_000) }).then(response => response.text()))
+        .then(() => postMcp(server.url, "tools/list", 30_000))
+        .then(listed => fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({ method: "opencode/mcp", name, listed }) + "\\n"))
+    }
+  }
   if (id === "approve" || id === "expired-edit") {
     fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({ pid: process.pid, method: "permission/answer", outcome: result?.outcome }) + "\\n")
     if (id === "expired-edit" && expiredEditPrompt !== undefined) {
@@ -274,6 +291,12 @@ createInterface({ input: process.stdin }).on("line", async line => {
     }
     if (params?.sessionId === "missing-native") {
       send({ id, error: { code: -32002, message: "Resource not found" } })
+      return
+    }
+    const sessionDirectory = process.env.ACP_TEST_SESSION_DIRECTORY
+    if (method === "session/resume" && sessionDirectory && params.cwd !== sessionDirectory) {
+      send({ id, error: { code: -32602, message: "Invalid params: session " + params.sessionId + " does not belong to cwd: " + params.cwd,
+        data: { sessionId: params.sessionId, cwd: params.cwd, directory: sessionDirectory } } })
       return
     }
     mcp = params.mcpServers?.find(server => ["litellm", "slack"].includes(server.name))?.url
@@ -1025,12 +1048,15 @@ describe("ACP process reuse", () => {
     t.after(() => app.close())
     const req = request()
     const address = await app.listen({ host: "127.0.0.1", port: 0 })
-    for (const mode of ["baseline", "candidate"] as const) {
+    // The deadline is a clock time, so the modes are chosen to need no measured wait: one already due, one that may
+    // fall before or after the first tool call, and one the turn finishes long before.
+    const deadlines = { baseline: undefined, due: 0, candidate: 100, late: 60_000 }
+    for (const mode of ["baseline", "due", "candidate", "late"] as const) {
       const start = Date.now()
       const response = await fetch(address + "/turns", {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ ...req, runId: mode, prompt: "tool-first replay",
-          progressDeadline: mode === "candidate" ? start + 100 : undefined }),
+          progressDeadline: deadlines[mode] === undefined ? undefined : start + deadlines[mode] }),
         signal: AbortSignal.timeout(5_000),
       })
       assert.equal(response.status, 200)
@@ -1053,12 +1079,16 @@ describe("ACP process reuse", () => {
       }
       assert.equal(events.filter(event => event.type === "tool_call").length, 107)
       const statuses = events.filter(event => event.type === "status")
-      assert.deepEqual(statuses, mode === "baseline" ? [] : [
+      assert.deepEqual(statuses, mode === "baseline" || mode === "late" ? [] : [
         { type: "status", code: "long_wait", message: "I’m reading files." },
       ])
-      if (mode === "candidate") {
-        assert.ok(events.indexOf(statuses[0]) < events.findIndex(event => event.type === "delta" && event.text === "Done."))
-        assert.ok(firstReply! >= 100)
+      if (statuses.length) {
+        const notice = events.indexOf(statuses[0])
+        const firstToolCall = events.findIndex(event => event.type === "tool_call" && event.name !== "ToolSearch")
+        assert.ok(notice < events.findIndex(event => event.type === "delta" && event.text === "Done."))
+        // A due deadline is reported with the first tool call. A later one is never reported before it.
+        if (mode === "due") assert.equal(notice, firstToolCall + 1)
+        else assert.ok(notice > firstToolCall)
       }
       assert.equal(events.at(-1)?.type, "complete")
       t.diagnostic(`${mode}: first tool ${firstTool} ms, first visible-reply event ${firstReply} ms`)
@@ -1165,6 +1195,7 @@ describe("ACP process reuse", () => {
     assert.equal(config.model, "moyai/openai/gpt-5.1")
     assert.deepEqual(config.autoupdate, false)
     assert.deepEqual(config.share, "disabled")
+    assert.equal(config.websearch, false)
     assert.deepEqual(Object.keys(config.providers), ["moyai"])
     assert.deepEqual(config.providers.moyai.settings, { baseURL: "${OPENAI_BASE_URL}", apiKey: "{env:OPENAI_API_KEY}" })
     assert.deepEqual(Object.keys(config.providers.moyai.models), ["openai/gpt-5.1"])
@@ -1173,6 +1204,62 @@ describe("ACP process reuse", () => {
       { action: "provider.use", resource: "moyai", effect: "allow" },
     ])
     assert.ok(!lines.some(line => line.method === "session/set_model" || line.method === "session/set_config_option"))
+    assert.equal(config.mcp, undefined)
+  })
+
+  for (const { name, stall } of [
+    { name: "keeps an OpenCode conversation starting and resuming while one of the turn's MCP servers never answers", stall: true },
+    { name: "prompts OpenCode only after a server that first refuses its event stream has listed its tools", stall: false },
+  ]) it(name, async t => {
+    // Shorter than the 30 s OpenCode waits on a server passed over ACP, as the 20 s default is.
+    // Odd, so the share of it the servers get is not a whole number of milliseconds.
+    const bridge = new AcpBridge({ setupTimeoutMs: 3001 })
+    t.after(() => bridge.close())
+    const harness = DEFAULT_HARNESSES.find(harness => harness.id === "opencode")!
+    const executable = join(root, harness.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const log = join(root, "opencode-mcp.log")
+    const authorizations: Array<string | undefined> = []
+    // Slow enough that a prompt sent as soon as the session exists, or as soon as the server
+    // refuses the event stream OpenCode asks for before listing tools, would beat its tools.
+    const upstream = createServer((request, response) => {
+      authorizations.push(request.headers.authorization)
+      request.resume().on("end", () => setTimeout(() => request.method === "GET" ? response.writeHead(405).end()
+        : response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } })), 200))
+    })
+    const stalled = createServer(() => {})
+    await Promise.all([upstream, stalled].map(server => new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))))
+    t.after(() => { upstream.close(); stalled.closeAllConnections(); stalled.close() })
+    const port = (server: typeof upstream) => (server.address() as { port: number }).port
+    const req = { ...request(), harness, modelId: "openai/gpt-5.1", env: { ACP_TEST_LOG: log, ACP_TEST_OPENCODE_MCP: "1" },
+      additionalServers: {
+        deploys: { url: `http://127.0.0.1:${port(upstream)}/mcp`, token: "deploy-token" },
+        ...(stall && { stalled: { url: `http://127.0.0.1:${port(stalled)}/mcp`, token: "stalled-token" } }),
+      } }
+    await rm(log, { force: true })
+    const nativeSessionId = await turn(bridge, req)
+    await turn(bridge, { ...req, runId: "second", nativeSessionId })
+
+    const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+    const steps = lines.filter(line => ["session/new", "session/resume", "opencode/mcp", "session/prompt"].includes(line.method))
+    // Each turn: the session starts, the working server's tools are listed through the relay, then
+    // the prompt goes out. The stalled server holds up neither.
+    assert.deepEqual(steps.map(line => line.method),
+      ["session/new", "opencode/mcp", "session/prompt", "session/resume", "opencode/mcp", "session/prompt"])
+    assert.deepEqual(steps.filter(line => line.method === "opencode/mcp").map(line => [line.name, line.listed]),
+      [["deploys", 200], ["deploys", 200]])
+    assert.deepEqual([...new Set(authorizations)], ["Bearer deploy-token"])
+    for (const setup of [steps[0], steps[3]]) {
+      assert.deepEqual(setup.mcpNames, [])
+      const config = JSON.parse(setup.openCodeConfig)
+      assert.equal(config.model, "moyai/openai/gpt-5.1")
+      assert.deepEqual(Object.keys(config.mcp.servers), stall ? ["deploys", "stalled"] : ["deploys"])
+      assert.equal(config.mcp.servers.deploys.type, "remote")
+      assert.match(config.mcp.servers.deploys.url, /^http:\/\/127\.0\.0\.1:\d+\/[^/]+\/mcp\/deploys$/)
+      // The relay keeps the credentials; OpenCode's shell can read its own config.
+      assert.ok(!setup.openCodeConfig.includes("deploy-token") && !setup.openCodeConfig.includes("stalled-token"))
+    }
   })
 
   for (const { name, misses, error } of [
@@ -3588,6 +3675,80 @@ describe("ACP process reuse", () => {
     assert.equal(setup?.setupCwd, workspace)
   })
 
+  it("resumes where the conversation started when the harness refuses it in the new checkout", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    const req = { ...request(), env: { ACP_TEST_LOG: log, ACP_TEST_SESSION_DIRECTORY: workspace } }
+    const nativeSessionId = await turn(bridge, req, workspace)
+    assert.ok(nativeSessionId)
+
+    execFileSync("git", ["init", "--quiet", repo])
+    const offset = (await messages()).length
+    // The conversation stays in the workspace root, so the prompt carries no separate-checkout note.
+    await turn(bridge, { ...req, runId: "after-clone", nativeSessionId }, workspace)
+    const calls = (await messages()).slice(offset)
+    const resumes = calls.filter(line => line.method === "session/resume")
+    assert.deepEqual(resumes.map(line => line.setupCwd), [repo, workspace])
+    assert.deepEqual(resumes.map(line => line.nativeId), [nativeSessionId, nativeSessionId])
+    assert.equal(calls.filter(line => line.method === "session/new").length, 0)
+    const prompts = calls.filter(line => line.method === "session/prompt")
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0].nativeId, nativeSessionId)
+
+    await turn(bridge, { ...req, runId: "warm", nativeSessionId }, workspace)
+    assert.equal((await messages()).at(-1)?.pid, prompts[0].pid)
+  })
+
+  it("resumes in the original checkout when a second checkout moves the turn to the workspace root", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    const other = join(workspace, "repositories", "example", "other-project")
+    await mkdir(other, { recursive: true })
+    execFileSync("git", ["init", "--quiet", repo])
+    const req = { ...request(), env: { ACP_TEST_LOG: log, ACP_TEST_SESSION_DIRECTORY: repo } }
+    const repoPrompt = [
+      `Moyai workspace root: ${workspace} (separate from the repository working directory).`,
+      `Resolve Moyai workspace-relative paths against this root, not the current repository. Use absolute paths for workspace metadata, prior harness state, and checkout destinations (for example, ${join(workspace, ".moyai/handoff-context.md")}, ${join(workspace, ".moyai/repositories.json")}, and ${join(workspace, "repositories/<owner>/<name>")}).`,
+      "Keep the current working directory for commands within the checked-out repository.",
+    ].join("\n") + `\n\n${req.prompt}`
+    const nativeSessionId = await turn(bridge, req, workspace, repoPrompt)
+    assert.equal((await messages()).findLast(line => line.method === "session/new")?.setupCwd, repo)
+
+    execFileSync("git", ["init", "--quiet", other])
+    const offset = (await messages()).length
+    // The conversation stays in its checkout, so the prompt keeps the workspace root note.
+    await turn(bridge, { ...req, runId: "second-clone", nativeSessionId }, workspace, repoPrompt)
+    const calls = (await messages()).slice(offset)
+    const resumes = calls.filter(line => line.method === "session/resume")
+    assert.deepEqual(resumes.map(line => line.setupCwd), [workspace, repo])
+    assert.deepEqual(resumes.map(line => line.nativeId), [nativeSessionId, nativeSessionId])
+    assert.equal(calls.filter(line => line.method === "session/new").length, 0)
+    assert.equal(calls.filter(line => line.method === "session/prompt").length, 1)
+  })
+
+  it("does not resume in a directory outside the workspace that a refusal names", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const workspace = await mkdtemp(join(root, "workspace-"))
+    const repo = join(workspace, "repositories", "example", "project")
+    await mkdir(repo, { recursive: true })
+    const req = { ...request(), env: { ACP_TEST_LOG: log, ACP_TEST_SESSION_DIRECTORY: root } }
+    const nativeSessionId = await turn(bridge, req, workspace)
+
+    execFileSync("git", ["init", "--quiet", repo])
+    const offset = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    await assert.rejects(bridge.runTurn({ ...req, runId: "after-clone", nativeSessionId }, workspace,
+      new AbortController().signal, event => events.push(event)), /does not belong to cwd/)
+    const resumes = (await messages()).slice(offset).filter(line => line.method === "session/resume")
+    assert.deepEqual(resumes.map(line => line.setupCwd), [repo])
+  })
+
   it("rebinds a gateway-relayed Claude conversation to the sole checkout without reinitializing", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -4499,6 +4660,13 @@ describe("ACP process reuse", () => {
       ["WebFetch", "web_fetch.failed", content("Request to https://rate-limited.example/timeout was refused")],
       ["WebFetch", "web_fetch.failed", content("Unexpected response")],
       ["WebFetch", undefined, { ...content("The server returned HTTP 404 Not Found."), status: "completed" }],
+      // OpenCode names the same built-in tools in lowercase.
+      ["read", "read.not_found", content("File not found: /workspace/missing.jpg")],
+      ["read", "read.failed", {}],
+      ["websearch", "web_search.network_error", content("fetch failed")],
+      ["websearch", "web_search.failed", content("Unexpected response")],
+      ["webfetch", "web_fetch.timeout", content("timeout of 60000ms exceeded")],
+      ["read", undefined, { ...content("File not found"), status: "completed" }],
       ["TaskStop", "task_stop.not_running", content("Task b1 is not running (status: completed)")],
       ["TaskStop", "task_stop.not_found", { rawOutput: "No task found with ID: " + privateInput }],
       ["TaskStop", "task_stop.failed", content("Unexpected response")],

@@ -81,7 +81,7 @@
     /* Home: what needs you up top, a full-size message box at the bottom. */
     .home { padding: 0 16px max(16px, env(safe-area-inset-bottom)); overflow: auto; }
     .home .home-content { display: flex; flex-direction: column; flex: 1 0 auto; margin: 0 auto; }
-    .home-content h1 { align-self: start; margin: clamp(68px, 13dvh, 108px) 8px 24px; font-size: 30px; }
+    .home-content h1 { align-self: start; margin: clamp(68px, 13dvh, 108px) 8px 24px; font-size: var(--ui-text-2xl); }
     .home-prompt { margin-top: auto; }
     .home .home-content > :last-child { order: 1; margin: 0 8px 8px; }
     .home-prompt { order: 2; position: sticky; bottom: 0; z-index: 1; }
@@ -93,9 +93,9 @@
     .home-ask strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; line-height: 22px; font-weight: 500; }
     .home-ask time { color: var(--ui-muted); font-size: 13px; }
     .home-ask small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; }
-    .home-activity .home-more { display: flex; align-items: center; gap: 10px; min-height: 48px; padding-block: 0; color: var(--ui-muted); font-size: 15px; }
+    .home-activity .home-more { display: flex; align-items: center; gap: var(--ui-space-4); min-height: 48px; padding-block: 0; color: var(--ui-muted); font-size: var(--ui-text-lg); }
     .home-more svg { margin-left: auto; }
-    .home-more[data-tone="working"]::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ui-accent); }
+    .home-more[data-tone="working"]::before { content: ""; width: 6px; height: 6px; border-radius: var(--ui-radius-full); background: var(--ui-accent); }
     .incognito-controls { top: 8px; }
     .home .incognito-intro { align-self: center; margin: auto 8px; padding: 60px 0 24px; }
     .home .incognito-intro h1 { margin: 0 0 12px; }
@@ -103,7 +103,7 @@
     .incognito-intro ~ .home-prompt { margin-top: 0; }
     .incognito-footnote { margin-top: 12px; font-size: 13px; }
     .incognito-menu small { font-size: 13px; line-height: 18px; }
-    .home .session-access { margin-left: -9px; }
+    .home .session-access { margin-left: calc(-1 * var(--ui-space-4)); }
     .session-access button { font-size: 14px; }
 
     /* Composer. On Home it is always open; in a session it rests on one line until tapped. */
@@ -149,6 +149,11 @@
     .message { font-size: 16px; line-height: 1.6; }
     .user-message { max-width: 85%; padding: 11px 16px; line-height: 1.5; }
     .session-activity, .turn-work, .working, .task-notice { font-size: 14px; }
+    /* Small controls in an answer reach 44px: the code header is one touch row, and the round buttons grow past their edge. */
+    .code-block-header { min-height: 44px; padding-block: 0; }
+    .code-copy { justify-content: center; width: 44px; height: 44px; }
+    .composer-mic { position: relative; }
+    :is(.jump-to-latest, .composer-mic)::after { content: ""; position: absolute; inset: -4px; }
     .approval-request { gap: 14px; padding: 16px; font-size: 15px; }
     /* The top bar already says it needs approval. */
     .approval-status { display: none; }
@@ -215,7 +220,7 @@
     .customizations-layout .panel-content > .management-heading:first-child h1:not(:only-child) { display: none; }
     /* A lone icon action stays beside the description instead of taking a row of its own. */
     .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) { flex-wrap: nowrap; align-items: flex-start; }
-    .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) p { margin-top: 0; padding-block: 11px; }
+    .customizations-layout .panel-content > .management-heading:first-child:has(p):has(> .management-heading-actions > [data-size="icon"]:only-child) .management-heading-description { margin-top: 0; padding-block: 11px; }
     .customizations-layout .panel-content > .management-heading:first-child:has(p) > .management-heading-actions > [data-size="icon"]:only-child { width: 44px; height: 44px; }
     .settings-content { gap: 28px; }
     /* Blueprint and pool details read at the phone detail size, image names included. */
@@ -224,9 +229,9 @@
     :is(.settings-location + .management-heading, .settings-location + * > .management-heading:first-child):not(:has(p, .management-heading-actions)) { display: contents; }
 
     .management-check:has(code) { display: block; line-height: 24px; }
-    .management-check:has(code) input { margin-right: 9px; vertical-align: -2px; }
+    .management-check input:has(~ code, ~ * code) { margin-right: 9px; vertical-align: -2px; }
     /* Artifacts and Board put their controls beside the menu button too. */
-    .artifact-list > :first-child { margin-left: 48px; }
+    .artifact-list > :first-child { margin: var(--ui-space-4) var(--ui-space-5) var(--ui-space-4) calc(var(--ui-space-10) + var(--ui-space-4)); }
     .kanban-panel, .kanban-header, .kanban-toolbar, .kanban-board-scroll { background: var(--ui-canvas); }
     .kanban-header { flex-wrap: nowrap; min-height: 60px; padding: 8px 12px 8px 56px; gap: 4px; }
     .kanban-heading { flex: 1; gap: 0; }
@@ -276,7 +281,9 @@
     .composer-menu-label { padding: 16px 12px 6px; color: var(--ui-muted); font-size: 13px; font-weight: 500; }
     .composer-menu p { padding: 8px 12px; color: var(--ui-danger); font-size: 14px; }
     .setup-panes { flex: 0 1 380px; margin-inline: -8px; }
-    .setup-harnesses button { font-size: 15px; }
+    /* No harness name breaks inside a word: the column fits the longest word beside its logo and check. */
+    .setup-harnesses { flex-basis: 48%; }
+    .setup-harnesses button { gap: var(--ui-space-4); padding-inline: var(--ui-space-4); font-size: var(--ui-text-lg); }
   }
 }
 @keyframes menu-in { from { transform: translateX(-100%); } }
