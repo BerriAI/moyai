@@ -101,10 +101,19 @@ it("removing a plugin drops its approval, so the same commit installed again sta
   assert.equal((await first.app.inject({ method: "DELETE", url: `${url}/notes` })).statusCode, 200)
   assert.deepEqual(await grants.approved(installed), [], "the stored approval is gone, not just hidden")
 
-  // The same repository, folder and commit again, on a restarted server that loads it.
+  // The same repository, folder and commit again.
   assert.equal((await first.app.inject({ method: "POST", url: `${url}/install`, payload: { repoUrl: repo.url } })).statusCode, 201)
+  // A replica that loaded this install keeps running while the plugin is removed and installed once more
+  // elsewhere. It did not see the removal, and it must not approve the newer install it has not loaded.
+  const replica = await start()
+  assert.equal((await first.app.inject({ method: "DELETE", url: `${url}/notes` })).statusCode, 200)
+  assert.equal((await first.app.inject({ method: "POST", url: `${url}/install`, payload: { repoUrl: repo.url } })).statusCode, 201)
+  const late = await replica.app.inject({ method: "PUT", url: `${url}/notes/permissions`, payload: { approved: ["session.read.meta"] } })
+  assert.equal(late.statusCode, 409, late.body)
+  assert.deepEqual((await replica.app.inject({ url })).json().plugins[0].permissions, { requested: null, approved: [] })
   // An approval that was already on its way when the plugin was removed lands late. It is for the old install.
   await grants.approve(installed, ["session.read.meta"], ["session.read.meta"], "admin-1")
+  // A restarted server loads the newest install, and it has nothing approved.
   const second = await start()
   const again = (await second.app.inject({ url })).json().plugins[0]
   assert.equal(again.commitSha, installed.commitSha)
