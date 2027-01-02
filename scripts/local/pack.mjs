@@ -26,8 +26,8 @@ rmSync(out, { recursive: true, force: true })
 mkdirSync(dist, { recursive: true })
 
 // The terminal app installs on its own, outside the workspace.
-if (!existsSync(join(root, "packages/cli/node_modules"))) {
-  execFileSync("npm", ["ci", "--no-audit", "--no-fund"], { cwd: join(root, "packages/cli"), stdio: "inherit" })
+if (!existsSync(join(root, "interfaces/cli/node_modules"))) {
+  execFileSync("npm", ["ci", "--no-audit", "--no-fund"], { cwd: join(root, "interfaces/cli"), stdio: "inherit" })
 }
 // Launching reuses an earlier build. A package must hold the current code, so always compile first.
 execFileSync("npm", ["run", "build"], { cwd: root, stdio: "inherit" })

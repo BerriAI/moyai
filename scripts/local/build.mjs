@@ -31,8 +31,8 @@ export async function build(root, terminal) {
     renameSync(partial, server)
   }
   // The terminal app is its own package and is not part of the workspace build.
-  const cli = join(output("cli"), "main.cjs")
+  const cli = join(root, "interfaces/cli/dist/main.cjs")
   // Packing it takes a tenth of a second, so do it on every terminal launch and never run a stale one.
-  if (terminal) execFileSync(process.execPath, ["build.mjs"], { cwd: join(root, "packages/cli"), stdio: "inherit" })
+  if (terminal) execFileSync(process.execPath, ["build.mjs"], { cwd: join(root, "interfaces/cli"), stdio: "inherit" })
   return { server, runner, cli }
 }

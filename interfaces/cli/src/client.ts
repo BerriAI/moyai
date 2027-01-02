@@ -1,11 +1,11 @@
 import { spawn } from "node:child_process"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { cookieExpiry, SIGN_IN_COOKIES, startSignIn } from "../../desktop/src/browser-sign-in"
-import { StateFile } from "../../desktop/src/state"
-import { hasOrigin, serverOrigin } from "../../desktop/src/urls"
-import { modelAvailableForHarness } from "../../shared/src/session-preference"
-import type { Approval, Run, Session, SessionEvent } from "../../shared/src/sessions"
+import { cookieExpiry, SIGN_IN_COOKIES, startSignIn } from "../../../packages/desktop/src/browser-sign-in"
+import { StateFile } from "../../../packages/desktop/src/state"
+import { hasOrigin, serverOrigin } from "../../../packages/desktop/src/urls"
+import { modelAvailableForHarness } from "../../../packages/shared/src/session-preference"
+import type { Approval, Run, Session, SessionEvent } from "../../../packages/shared/src/sessions"
 
 export type { Approval, Run, Session, SessionEvent }
 

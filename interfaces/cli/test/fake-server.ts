@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
-import { sealSignIn } from "../../shared/src/desktop-sign-in"
+import { sealSignIn } from "../../../packages/shared/src/desktop-sign-in"
 
 type Payload = Record<string, unknown>
 export type Script = { kind: string; payload: Payload; wait?: number }[]
