@@ -137,7 +137,7 @@ describe("automation routes on the assembled server", () => {
       botId: null, triggerType: "cron", cronExpression: FAR_OFF, timezone: "UTC",
       webhookProvider: null, triggerFilter: null, webhookToken: null,
       prompt: "Sweep the queue", conditionScript: null,
-      harnessId: "claude-code", modelId: null, blueprintId: "portable-default",
+      harnessId: "claude-code", modelId: null, reasoningEffort: null, blueprintId: "portable-default",
       maxConcurrency: 1, enabled: true,
       lastRunAt: null, lastRunSessionId: null, lastRunStatus: null, lastRunError: null, lastStartError: null,
       createdAt: automation.createdAt, updatedAt: automation.createdAt,
